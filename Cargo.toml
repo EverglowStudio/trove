@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/trove-core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "8686481e13d201efc759efaba81aceba9ea6ce44" }
+weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "8686481e13d201efc759efaba81aceba9ea6ce44" }
+futures = "0.3"
+
+[profile.dev]
+debug = 0
+[profile.test]
+debug = 0
+[profile.release]
+debug = 0
+strip = "debuginfo"

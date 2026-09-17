@@ -1,0 +1,16 @@
+[package]
+name = "trove-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+weft-core.workspace = true
+weft-ui.workspace = true
+futures.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+tempfile = "3"

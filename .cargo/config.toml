@@ -1,0 +1,6 @@
+[build]
+jobs = 2
+incremental = false
+
+[net]
+git-fetch-with-cli = true
