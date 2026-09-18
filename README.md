@@ -19,7 +19,7 @@ The crate re-exports `DocumentUiState`, `DocumentUiOutcome`, `DocumentPeerVersio
 
 ## Dependencies and validation
 
-Rust is pinned to 1.98.0. Both Weft dependencies use Git revision `8686481e13d201efc759efaba81aceba9ea6ce44`. The crate does not depend on the demo or declare a separate UniFFI dependency. The demo supplies the existing single FFI host.
+The Rust toolchain is pinned in `rust-toolchain.toml`. Both Weft dependencies use the same full Git revision declared in the root `Cargo.toml`; `Cargo.lock` records the resolved graph. The crate does not depend on the demo or declare a separate UniFFI dependency. The demo supplies the existing single FFI host.
 
 Native integration tests use real SQLite to cover fixed application and workspace isolation with reused document/command IDs, file-backed recovery, expected-version conflicts, independent close, and drop cancellation while an owned native stream survives. Temporary databases use the platform's existing `tempfile` testing pattern and are removed after their owners close.
 

@@ -2561,7 +2561,7 @@ dependencies = [
 [[package]]
 name = "sqlite-wasm-vfs"
 version = "0.2.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=5ed3046df714a4c21a9c7970b9bba1d3f9d158bc#5ed3046df714a4c21a9c7970b9bba1d3f9d158bc"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=3927087daa409e5431034c90b67442f1561a06d7#3927087daa409e5431034c90b67442f1561a06d7"
 dependencies = [
  "indexed_db_futures",
  "js-sys",
@@ -3230,7 +3230,7 @@ dependencies = [
 [[package]]
 name = "weft-core"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=5ed3046df714a4c21a9c7970b9bba1d3f9d158bc#5ed3046df714a4c21a9c7970b9bba1d3f9d158bc"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=3927087daa409e5431034c90b67442f1561a06d7#3927087daa409e5431034c90b67442f1561a06d7"
 dependencies = [
  "async-stream",
  "blake3",
@@ -3268,7 +3268,7 @@ dependencies = [
 [[package]]
 name = "weft-storage"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=5ed3046df714a4c21a9c7970b9bba1d3f9d158bc#5ed3046df714a4c21a9c7970b9bba1d3f9d158bc"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=3927087daa409e5431034c90b67442f1561a06d7#3927087daa409e5431034c90b67442f1561a06d7"
 dependencies = [
  "futures",
  "js-sys",
@@ -3285,7 +3285,7 @@ dependencies = [
 [[package]]
 name = "weft-ui"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=5ed3046df714a4c21a9c7970b9bba1d3f9d158bc#5ed3046df714a4c21a9c7970b9bba1d3f9d158bc"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=3927087daa409e5431034c90b67442f1561a06d7#3927087daa409e5431034c90b67442f1561a06d7"
 dependencies = [
  "async-stream",
  "futures",
