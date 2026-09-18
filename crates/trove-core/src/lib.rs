@@ -1,5 +1,7 @@
 //! Minimal Trove document sessions backed by the shared Weft runtime.
 
+pub mod library;
+
 use std::sync::Arc;
 use weft_core::client::Client;
 use weft_ui::documents::DocumentUiSession;
