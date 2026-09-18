@@ -10,8 +10,8 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "8686481e13d201efc759efaba81aceba9ea6ce44" }
-weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "8686481e13d201efc759efaba81aceba9ea6ce44" }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ed3046df714a4c21a9c7970b9bba1d3f9d158bc" }
+weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ed3046df714a4c21a9c7970b9bba1d3f9d158bc" }
 futures = "0.3"
 
 [profile.dev]
