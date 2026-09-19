@@ -9,8 +9,8 @@ use weft_core::{
 
 pub use weft_core::items::{
     Item, ItemBatchReceipt, ItemEdge, ItemEntry, ItemFile, ItemKind, ItemList, ItemMutation,
-    ItemMutationResult, ItemProperties, ItemRef, ItemSpaceKey, ItemSpaceState, ItemSummary,
-    ItemVersion,
+    ItemMutationResult, ItemOrderTarget, ItemProperties, ItemRef, ItemSpaceKey, ItemSpaceState,
+    ItemSummary, ItemVersion,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

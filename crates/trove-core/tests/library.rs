@@ -84,6 +84,7 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
                 create("root", ItemKind::Folder, "Root"),
                 create("doc", ItemKind::Document, "Notes"),
                 ItemMutation::Link {
+                    order: weft_core::items::ItemOrderTarget::End,
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("root".into()),
                     child: ItemRef::Temp("doc".into()),
@@ -224,6 +225,46 @@ async fn imports_hierarchy_empty_folders_and_verified_files_then_adds_a_second_p
         .children(Some(root.clone()), String::new(), 128)
         .await
         .unwrap();
+    let first_edge = children.entries[0].edge.as_ref().unwrap().clone();
+    let last_edge = children
+        .entries
+        .last()
+        .unwrap()
+        .edge
+        .as_ref()
+        .unwrap()
+        .clone();
+    library
+        .apply(
+            "reorder-imported".into(),
+            None,
+            vec![ItemMutation::ReorderEdge {
+                edge_id: last_edge.id.clone(),
+                order: trove_core::library::ItemOrderTarget::Start,
+            }],
+        )
+        .await
+        .unwrap();
+    let ordered_first = library
+        .children(Some(root.clone()), String::new(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        ordered_first.entries[0].edge.as_ref().unwrap().id,
+        last_edge.id
+    );
+    let ordered_second = library
+        .children(Some(root.clone()), ordered_first.through, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        ordered_second.entries[0].edge.as_ref().unwrap().id,
+        first_edge.id
+    );
+    assert_eq!(
+        ordered_second.entries[0].edge.as_ref().unwrap().position,
+        first_edge.position
+    );
     assert_eq!(
         children
             .entries
@@ -317,6 +358,7 @@ async fn imports_hierarchy_empty_folders_and_verified_files_then_adds_a_second_p
             vec![
                 create("folder", ItemKind::Folder, "Favorites"),
                 ItemMutation::Link {
+                    order: weft_core::items::ItemOrderTarget::End,
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("folder".into()),
                     child: ItemRef::Id(first.clone()),

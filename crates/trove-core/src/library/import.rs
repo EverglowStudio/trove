@@ -391,6 +391,7 @@ impl Importer {
             };
             if let Some(parent) = parent {
                 mutations.push(ItemMutation::Link {
+                    order: weft_core::items::ItemOrderTarget::End,
                     temp_id: format!("edge-{index}"),
                     parent,
                     child: ItemRef::Temp(temp_id.clone()),

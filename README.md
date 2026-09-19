@@ -12,11 +12,15 @@ This repository implements Rust document sessions and a typed Item library in `c
 
 `watch()` is an owned Rust stream of `Result<ItemSpaceState, ConnectError>`. It follows the borrowed Client's lifetime. Dropping a Library does not close the Client or Owner.
 
+`Link` requires an `ItemOrderTarget`: `Start`, `End`, `Before { edge_id }`, or `After { edge_id }`. `ReorderEdge { edge_id, order }` changes only that edge's position within its parent; the same Item can have a different order under another parent. `children(Some(parent), ...)` returns the replicated order from SQL and exposes each edge's canonical uppercase hex `position`. Roots have no manual sequence, and `parents` remains an identity listing. Cursors are live keysets; restart pagination on a watch change rather than assuming a snapshot survives reordering.
+
 ## Native directory import
 
 `Library::local(owner, workspace_id)` enables `import_directory(source, parent)`, where `parent: Option<String>` selects an existing parent Item or a new graph root. Configure the Owner's CAS once with `Owner::attach_files`; opening its `FileStore` belongs on a native blocking worker.
 
 Every import creates a root folder using the selected directory's name, preserves relative hierarchy and empty folders, and creates distinct Items for files even when their content hashes match. File descriptors initially use `application/octet-stream`. There is no MIME sniffing, old file-store migration, path closure table or EAV implementation.
+
+Imported edges explicitly use `ItemOrderTarget::End`, preserving their committed scan order under each directory. Filesystem enumeration is not a locale-aware name sort. Users can reorder the imported edges through the same Library operations; the positions persist and synchronize with the graph.
 
 The importer opens and inspects directories on blocking workers. It retains one directory iterator, rejects repeated directory identities, and bounds traversal by Weft's Item space capacity. Each source entry must have a UTF-8 name and be a regular file or directory. Symlinks, special files, inaccessible entries, detected directory changes and sizes outside SQL's signed 64-bit representation fail explicitly. There is no 8 MiB file quota. The import is a live, bounded traversal, not an atomic filesystem snapshot, and actual file capacity depends on the host filesystem and available space.
 
