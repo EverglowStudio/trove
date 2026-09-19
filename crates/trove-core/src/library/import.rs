@@ -95,7 +95,7 @@ pub enum ImportError {
     NonUtf8Name { path: PathBuf },
     #[error("directory entry has no usable Item title: {path:?}")]
     InvalidName { path: PathBuf },
-    #[error("file exceeds the 8 MiB limit ({size} bytes): {path:?}")]
+    #[error("file size cannot be represented in storage ({size} bytes): {path:?}")]
     FileTooLarge { path: PathBuf, size: u64 },
     #[error("directory changed during import: {path:?}")]
     DirectoryChanged { path: PathBuf },
@@ -318,30 +318,46 @@ impl Importer {
             let mut prepared = Vec::with_capacity(nodes.len());
             for node in nodes {
                 self.cancel.check()?;
-                let file =
-                    if node.kind == ItemKind::File {
-                        // Keep waiting if cancellation arrives during a managed import: the runtime
-                        // owns the I/O, and a caller must never mistake a detached scan for completion.
-                        let manifest = self.files.import_file(&node.path).await.map_err(
-                            |error| match error {
-                                ManagedFileError::Closed
-                                | ManagedFileError::File(FileError::Cancelled) => {
-                                    ImportError::Cancelled
-                                }
-                                error => ImportError::File {
-                                    path: node.path.clone(),
-                                    error: Arc::new(error),
-                                },
-                            },
-                        )?;
-                        Some(ItemFile {
-                            hash: manifest.hash,
-                            size: manifest.size,
-                            media_type: "application/octet-stream".into(),
-                        })
-                    } else {
-                        None
+                let file = if node.kind == ItemKind::File {
+                    // The runtime owns the scan; signal cancellation and still await its cleanup.
+                    let operation_stop = CancellationToken::new();
+                    let importing = self
+                        .files
+                        .import_file_cancellable(&node.path, operation_stop.clone());
+                    tokio::pin!(importing);
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.cancel.requested.cancelled() => {
+                            operation_stop.cancel();
+                            importing.await
+                        },
+                        _ = self.cancel.owner.cancelled() => {
+                            operation_stop.cancel();
+                            importing.await
+                        },
+                        _ = self.cancel.client.cancelled() => {
+                            operation_stop.cancel();
+                            importing.await
+                        },
+                        result = &mut importing => result,
                     };
+                    let manifest = result.map_err(|error| match error {
+                        ManagedFileError::Closed | ManagedFileError::File(FileError::Cancelled) => {
+                            ImportError::Cancelled
+                        }
+                        error => ImportError::File {
+                            path: node.path.clone(),
+                            error: Arc::new(error),
+                        },
+                    })?;
+                    Some(ItemFile {
+                        hash: manifest.hash,
+                        size: manifest.size,
+                        media_type: "application/octet-stream".into(),
+                    })
+                } else {
+                    None
+                };
                 prepared.push(PreparedNode { node, file });
             }
             self.cancel.check()?;

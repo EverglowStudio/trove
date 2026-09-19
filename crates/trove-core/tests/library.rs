@@ -1,7 +1,14 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use futures::{StreamExt, future::BoxFuture};
-use std::{collections::BTreeSet, fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Read, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use trove_core::library::{
@@ -11,8 +18,8 @@ use trove_core::library::{
 use weft_core::{
     ConnectError, ErrorCode,
     client::Client,
-    files::{FileRemote, FileResult, FileStore, Manifest},
-    items::{ApplyItems, ItemSpaceKey, LocalFileStatus, MAX_ITEM_FILE_BYTES},
+    files::{FileRemote, FileResult, FileStore, Manifest, ManifestPage},
+    items::{ApplyItems, ItemSpaceKey, LocalFileStatus},
     service::Owner,
 };
 
@@ -426,7 +433,10 @@ impl FileRemote for PausedRemote {
             futures::future::pending().await
         })
     }
-    fn chunk<'a>(&'a self, _: &'a str, _: u32) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+    fn manifest_page<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async { panic!("paused manifest must never request a page") })
+    }
+    fn chunk<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
         Box::pin(async { panic!("paused manifest must never request chunks") })
     }
 }
@@ -513,17 +523,64 @@ async fn failed_after_root(source: &Path, expected: impl FnOnce(&ImportError)) {
 }
 
 #[tokio::test]
-async fn oversized_file_returns_partial_report_without_removing_source() {
+async fn imports_real_large_file_and_preserves_source_with_verified_local_fact() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("oversized");
+    let source = dir.path().join("large-folder");
     fs::create_dir(&source).unwrap();
-    let path = source.join("too-large");
-    fs::File::create(&path)
+    let path = source.join("large.bin");
+    let size = 32 * 1024 * 1024 + 13;
+    let buffer = vec![173u8; 256 * 1024];
+    let mut input = fs::File::create(&path).unwrap();
+    let mut remaining = size;
+    while remaining > 0 {
+        let length = remaining.min(buffer.len());
+        input.write_all(&buffer[..length]).unwrap();
+        remaining -= length;
+    }
+    input.sync_all().unwrap();
+    drop(input);
+    let (owner, library) = local(&dir).await;
+    let report = library
+        .import_directory(&source, None)
         .unwrap()
-        .set_len(MAX_ITEM_FILE_BYTES + 1)
+        .wait()
+        .await;
+    assert_eq!(report.phase, ImportPhase::Complete, "{report:?}");
+    assert_eq!(report.committed_items, 2);
+    assert_eq!(report.ready_files, 1);
+    let id = imported(&report, "large.bin");
+    let file = library.get(id.clone()).await.unwrap().summary.file.unwrap();
+    assert_eq!(file.size, size as u64);
+    let key = library.space();
+    let state = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .item_local_file(&key, &id)
+                    .await
+                    .map_err(|error| ConnectError::internal(error.to_string()))
+            })
+        })
+        .await
+        .unwrap()
         .unwrap();
-    failed_after_root(&source, |error| assert!(matches!(error, ImportError::FileTooLarge { size, .. } if *size == MAX_ITEM_FILE_BYTES + 1))).await;
-    assert_eq!(fs::metadata(path).unwrap().len(), MAX_ITEM_FILE_BYTES + 1);
+    assert_eq!(state.status, LocalFileStatus::Ready);
+    assert_eq!(state.verified_bytes, size as u64);
+    assert!(!state.selected);
+    let ready = owner.files().unwrap().ready_path(&file.hash).await.unwrap();
+    for checked in [path, ready] {
+        assert_eq!(fs::metadata(&checked).unwrap().len(), size as u64);
+        let mut file = fs::File::open(checked).unwrap();
+        let mut actual = vec![0; buffer.len()];
+        let mut remaining = size;
+        while remaining > 0 {
+            let length = remaining.min(actual.len());
+            file.read_exact(&mut actual[..length]).unwrap();
+            assert_eq!(&actual[..length], &buffer[..length]);
+            remaining -= length;
+        }
+    }
+    owner.close().await.unwrap();
 }
 
 #[cfg(unix)]
