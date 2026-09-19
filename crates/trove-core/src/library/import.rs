@@ -376,7 +376,6 @@ impl Importer {
                 kind: node.node.kind,
                 title: node.node.name.clone(),
                 properties: Default::default(),
-                body: None,
                 file: node.file.clone(),
             });
             let parent = match &node.node.parent {

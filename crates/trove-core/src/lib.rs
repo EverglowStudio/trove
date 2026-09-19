@@ -1,41 +1,124 @@
-//! Minimal Trove document sessions backed by the shared Weft runtime.
+//! Item document sessions backed by the shared Weft runtime.
 
 pub mod library;
 
 use std::sync::Arc;
-use weft_core::client::Client;
-use weft_ui::documents::DocumentUiSession;
+use weft_core::{
+    client::Client,
+    items::{ApplyItems, ItemKind, ItemMutation},
+};
+use weft_ui::documents::ItemDocumentSession as SharedItemDocumentSession;
 
+pub use weft_core::items::{
+    ItemBatchReceipt, ItemBodyAvailability, ItemBodyKey, ItemBodyMutationResult, ItemBodySnapshot,
+    ItemBodyState, ItemMutationResult, ItemPeerVersion, ItemSnapshot, ItemSpaceKey, ItemVersion,
+};
 pub use weft_ui::{
     UiError, UiPhase,
-    documents::{
-        DocumentAck, DocumentKey, DocumentPeerVersion, DocumentSnapshot, DocumentUiOutcome,
-        DocumentUiState,
-    },
+    documents::{ItemDocumentSaveState, ItemDocumentUiOutcome, ItemDocumentUiState},
 };
 
-/// A document session in the fixed `trove` application namespace.
+/// The canonical Item identity and the original durable creation receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedDocument {
+    pub key: ItemBodyKey,
+    pub receipt: ItemBatchReceipt,
+}
+
+/// Explicitly create a document Item and its empty, independently stored body.
+///
+/// Reusing the same command and title returns the original Item and a duplicate receipt.
+/// Creation does not open a session or select the body for local synchronization.
+pub async fn create_document(
+    client: Client,
+    workspace_id: String,
+    command_id: String,
+    title: String,
+) -> Result<CreatedDocument, UiError> {
+    let space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id,
+    };
+    let mut result = client
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id,
+            expected_version: None,
+            mutations: vec![ItemMutation::Create {
+                temp_id: "document".into(),
+                kind: ItemKind::Document,
+                title,
+                properties: Default::default(),
+                file: None,
+            }],
+        })
+        .await
+        .map_err(UiError::write)?;
+    if !result.receipt.durable || !result.receipt.applied {
+        return Err(UiError::unknown(
+            "document creation was not durably acknowledged",
+        ));
+    }
+    // The platform generates canonical Graph IDs. Resolve the temporary reference in Rust,
+    // preserving the original command for an explicit retry if its response is incomplete.
+    let item_id = result
+        .created_items
+        .remove("document")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| UiError::unknown("document creation receipt has no Item ID"))?;
+    Ok(CreatedDocument {
+        key: ItemBodyKey { space, item_id },
+        receipt: result.receipt,
+    })
+}
+
+/// An existing document Item in the fixed `trove` application namespace.
 ///
 /// The session borrows the client's lifetime. Closing or dropping it only cancels
 /// its own work; the caller remains responsible for closing the client.
-pub struct DocumentSession {
-    inner: Arc<DocumentUiSession>,
+pub struct ItemDocumentSession {
+    inner: Arc<SharedItemDocumentSession>,
 }
 
-impl DocumentSession {
-    pub async fn create(
+impl ItemDocumentSession {
+    /// Observe and edit an existing Item without changing body selection, including remotely.
+    /// This never creates a document or resolves a title to an ID.
+    pub async fn open(
         client: Client,
         workspace_id: String,
-        document_id: String,
+        item_id: String,
     ) -> Result<Self, UiError> {
         Ok(Self {
-            inner: DocumentUiSession::create(
+            inner: SharedItemDocumentSession::open(
                 client,
-                DocumentKey {
-                    app_id: "trove".into(),
-                    workspace_id,
-                    document_id,
-                    ..Default::default()
+                ItemBodyKey {
+                    space: ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id,
+                    },
+                    item_id,
+                },
+            )
+            .await?,
+        })
+    }
+
+    /// Select the body on the addressed local Owner, then observe and edit the existing Item.
+    /// Remote selection errors are propagated; selection persists after this session closes.
+    pub async fn open_selected(
+        client: Client,
+        workspace_id: String,
+        item_id: String,
+    ) -> Result<Self, UiError> {
+        Ok(Self {
+            inner: SharedItemDocumentSession::open_selected(
+                client,
+                ItemBodyKey {
+                    space: ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id,
+                    },
+                    item_id,
                 },
             )
             .await?,
@@ -44,30 +127,49 @@ impl DocumentSession {
 
     /// Independent, coalescing snapshots that do not borrow or keep this session alive.
     /// The stream is Send on native targets and local on WASM.
-    pub fn states(&self) -> impl futures::Stream<Item = DocumentUiState> + use<> {
+    pub fn states(&self) -> impl futures::Stream<Item = ItemDocumentUiState> + use<> {
         self.inner.states()
     }
 
-    /// Edit against the session's observed version; identical retries retain their original version.
-    pub async fn edit(
+    /// Save against the observed organization version; identical retries retain their version.
+    pub async fn save_title(
         &self,
         command_id: String,
         title: String,
-        text: String,
-    ) -> Result<(), UiError> {
-        self.inner.edit(command_id, title, text).await
+    ) -> Result<ItemMutationResult, UiError> {
+        self.inner.save_title(command_id, title).await
     }
 
-    /// Submit a draft against its starting version, preserving shared conflict handling.
-    pub async fn edit_expected(
+    /// Submit a title draft against its starting organization version.
+    pub async fn save_title_expected(
         &self,
         command_id: String,
-        expected_version: Vec<DocumentPeerVersion>,
+        expected_version: ItemVersion,
         title: String,
-        text: String,
-    ) -> Result<(), UiError> {
+    ) -> Result<ItemMutationResult, UiError> {
         self.inner
-            .edit_expected(command_id, expected_version, title, text)
+            .save_title_expected(command_id, expected_version, title)
+            .await
+    }
+
+    /// Save against the observed body version, independently of title commands and outcomes.
+    pub async fn save_body(
+        &self,
+        command_id: String,
+        text: String,
+    ) -> Result<ItemBodyMutationResult, UiError> {
+        self.inner.save_body(command_id, text).await
+    }
+
+    /// Submit a body draft against its starting body version.
+    pub async fn save_body_expected(
+        &self,
+        command_id: String,
+        expected_version: ItemVersion,
+        text: String,
+    ) -> Result<ItemBodyMutationResult, UiError> {
+        self.inner
+            .save_body_expected(command_id, expected_version, text)
             .await
     }
 

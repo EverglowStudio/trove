@@ -19,7 +19,9 @@ use weft_core::{
     ConnectError, ErrorCode,
     client::Client,
     files::{FileRemote, FileResult, FileStore, Manifest, ManifestPage},
-    items::{ApplyItems, ItemSpaceKey, LocalFileStatus},
+    items::{
+        ApplyItems, EditItemBody, ItemBodyAvailability, ItemBodyKey, ItemSpaceKey, LocalFileStatus,
+    },
     service::Owner,
 };
 
@@ -43,7 +45,6 @@ fn create(temp: &str, kind: ItemKind, title: &str) -> ItemMutation {
         kind,
         title: title.into(),
         properties: Default::default(),
-        body: (kind == ItemKind::Document).then(|| "document body 🦀".into()),
         file: None,
     }
 }
@@ -97,8 +98,37 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
     let root = created.created_items["root"].clone();
     let document = created.created_items["doc"].clone();
     assert_eq!(
-        library.get(document.clone()).await.unwrap().body.as_deref(),
-        Some("document body 🦀")
+        library
+            .get(document.clone())
+            .await
+            .unwrap()
+            .body_ref
+            .as_ref(),
+        Some(&document)
+    );
+    let body_key = ItemBodyKey {
+        space: library.space(),
+        item_id: document.clone(),
+    };
+    let body = client.item_body_get(body_key.clone()).await.unwrap();
+    assert_eq!(body.state.availability, ItemBodyAvailability::Ready);
+    assert_eq!(body.text.as_deref(), Some(""));
+    let edited_body = client
+        .item_body_edit(EditItemBody {
+            key: body_key.clone(),
+            command_id: "body".into(),
+            expected_version: Some(body.state.applied_version.clone()),
+            text: "document body 🦀".into(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(
+        edited_body.snapshot.state.applied_version,
+        body.state.applied_version
+    );
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        created.state.applied_version
     );
     assert_eq!(
         library
@@ -157,11 +187,11 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
     let stale = created.state.applied_version;
     library
         .apply(
-            "body".into(),
-            None,
-            vec![ItemMutation::SetBody {
+            "title".into(),
+            Some(stale.clone()),
+            vec![ItemMutation::SetTitle {
                 item: ItemRef::Id(document.clone()),
-                body: "updated".into(),
+                title: "Updated title".into(),
             }],
         )
         .await
@@ -179,8 +209,12 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Aborted);
     assert_eq!(
-        library.get(document).await.unwrap().body.as_deref(),
-        Some("updated")
+        library.get(document).await.unwrap().summary.title,
+        "Updated title"
+    );
+    assert_eq!(
+        client.item_body_get(body_key).await.unwrap(),
+        edited_body.snapshot
     );
     assert!(
         matches!(library.import_directory("unused", None), Err(error) if error.code == ErrorCode::FailedPrecondition)
