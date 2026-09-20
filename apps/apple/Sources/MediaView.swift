@@ -11,20 +11,32 @@ struct MediaView: View {
             Form {
                 Section("Source") {
                     value("File", model.sourceName, id: "source-name")
+                    Button("Choose File") { importing = true }
+                        .accessibilityIdentifier("trove.choose")
+                        .disabled(model.transitioning || model.quitting)
+                    Text("Open images, comic archives and videos. Source availability and format support are checked when opened.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    value("Preview", model.selectionKind.rawValue, id: "source-route")
+                    HStack {
+                        Button("Open") { model.setOpen(true) }.accessibilityIdentifier("trove.open")
+                            .disabled(model.isOpen || model.transitioning || model.quitting)
+                        Spacer()
+                        Button("Close") { model.setOpen(false) }.accessibilityIdentifier("trove.close")
+                            .disabled(!model.isOpen || model.transitioning || model.quitting)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                if let image = model.image { ImageReaderControls(presentation: image) }
+                if let comic = model.comic { ComicReaderControls(presentation: comic).id(ObjectIdentifier(comic)) }
+                VideoControls(model: model)
+                SelectedFiles(model: model)
+                Section("Session details") {
                     value("Fixture", model.fixture, id: "fixture")
                     if let source = model.state?.source {
                         value("Identity", identity(source.identity), id: "source-identity")
                         value("Size", "\(source.size) bytes", id: "source-size")
                     }
-                    Button("Choose File") { importing = true }
-                        .accessibilityIdentifier("trove.choose")
-                        .disabled(model.transitioning || model.quitting)
-                    Text("Choose a video for native playback, or inspect a source with bounded reads.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    value("Route", model.selectionKind.rawValue, id: "source-route")
-                }
-                VideoControls(model: model)
-                Section("Session") {
+
                     value("Host", model.lifecycle, id: "lifecycle")
                     if let state = model.state {
                         value("Rust phase", String(describing: state.phase), id: "phase")
@@ -36,24 +48,18 @@ struct MediaView: View {
                             value("Close result", close.error.map { String(describing: $0) } ?? "Success", id: "close-result")
                         }
                     }
-                    HStack {
-                        Button("Open") { model.setOpen(true) }.accessibilityIdentifier("trove.open")
-                            .disabled(model.isOpen || model.transitioning || model.quitting)
-                        Spacer()
-                        Button("Close") { model.setOpen(false) }.accessibilityIdentifier("trove.close")
-                            .disabled(!model.isOpen || model.transitioning || model.quitting)
-                    }
-                    .buttonStyle(.bordered)
                 }
-                Section("Bounded read") {
-                    Button("Read First 256 KiB") { model.read() }
-                        .accessibilityIdentifier("trove.read").disabled(!model.canRead)
-                    Button("Cancel Read") { model.cancelRead() }
-                        .accessibilityIdentifier("trove.cancel").disabled(!model.reading)
-                    Button("Release Bytes") { model.releaseBytes() }
-                        .accessibilityIdentifier("trove.release").disabled(!model.hasBytes)
-                    Text(model.readReceipt).font(.footnote.monospaced()).textSelection(.enabled)
-                        .accessibilityIdentifier("trove.read-receipt")
+                if model.selectionKind == .source {
+                    Section("Bounded read") {
+                        Button("Read First 256 KiB") { model.read() }
+                            .accessibilityIdentifier("trove.read").disabled(!model.canRead)
+                        Button("Cancel Read") { model.cancelRead() }
+                            .accessibilityIdentifier("trove.cancel").disabled(!model.reading)
+                        Button("Release Bytes") { model.releaseBytes() }
+                            .accessibilityIdentifier("trove.release").disabled(!model.hasBytes)
+                        Text(model.readReceipt).font(.footnote.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("trove.read-receipt")
+                    }
                 }
                 if let error = model.hostError {
                     Section("Host error") {
@@ -63,7 +69,7 @@ struct MediaView: View {
             }
             .navigationTitle("Trove")
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data],
-                allowsMultipleSelection: false, onCompletion: model.select)
+                allowsMultipleSelection: true, onCompletion: model.select)
         }
     }
 

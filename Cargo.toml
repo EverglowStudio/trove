@@ -13,6 +13,7 @@ publish = false
 weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "160c6c19d3bf4cf313ad2ba36ac645c8fa93784a" }
 weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "160c6c19d3bf4cf313ad2ba36ac645c8fa93784a" }
 weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "160c6c19d3bf4cf313ad2ba36ac645c8fa93784a" }
+weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "160c6c19d3bf4cf313ad2ba36ac645c8fa93784a" }
 uniffi = { git = "https://github.com/EverglowStudio/weft.git", rev = "160c6c19d3bf4cf313ad2ba36ac645c8fa93784a", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
 futures = "0.3"
 serde_json = "1"

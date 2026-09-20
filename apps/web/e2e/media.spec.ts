@@ -1,3 +1,4 @@
+import { visibleRgbImage } from "./image-product.ts";
 import { boot, closed, expect, remote, sample, test } from "./fixtures.ts";
 
 test("actual WASM opens an immutable image, closes, and reopens without retained resources", async ({ page }, info) => {
@@ -7,8 +8,7 @@ test("actual WASM opens an immutable image, closes, and reopens without retained
   const image = sample("image-rgb");
   for (let iteration = 0; iteration < 3; iteration++) {
     await page.getByLabel("Choose media files").setInputFiles(image.path);
-    await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
-    expect(await page.locator(".native-surface img").evaluate((element: HTMLImageElement) => element.complete && element.naturalWidth > 0)).toBe(true);
+    await visibleRgbImage(page);
     const result = await page.evaluate(() => {
       const session = window.__troveMedia.session()!;
       const descriptor = session.snapshot().source;
@@ -69,11 +69,11 @@ test("video reports actual playback/seek events and rejects old generations and 
   await closed(page);
 });
 
-test("real HTTP ranges keep their version and Blob reservation until surface disposal", async ({ page, rangeServer }, info) => {
+test("real HTTP ranges keep their version and image reservations until surface disposal", async ({ page, rangeServer }, info) => {
   await boot(page);
   const first = rangeServer.requests.length;
   await remote(page, "image");
-  await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
+  await visibleRgbImage(page);
   const image = sample("image-rgb");
   const rows = rangeServer.requests.slice(first);
   expect(rows.length).toBeGreaterThanOrEqual(2);
@@ -84,7 +84,12 @@ test("real HTTP ranges keep their version and Blob reservation until surface dis
     expect(row.bytes).toBeGreaterThan(0);
     expect(row.bytes).toBeLessThanOrEqual(262_144);
   }
-  expect(await page.evaluate(() => window.__troveMedia.inspect().budget!.compressed)).toBe(String(image.bytes));
+  const retained = await page.evaluate(() => window.__troveMedia.inspect().budget!);
+  // The real M08 input owner retains assembly/decoder copies and transient FFI
+  // headroom. No additional compressed read buffer survives a submitted still.
+  expect(BigInt(retained.compressed)).toBe(3n * BigInt(image.bytes) + 2n * 1024n * 1024n);
+  expect(BigInt(retained.decoded)).toBeGreaterThan(0n);
+  expect(retained.resources).toBeGreaterThan(0);
   await info.attach("http-range-contract.json", { body: JSON.stringify(rows, null, 2), contentType: "application/json" });
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await closed(page);
@@ -97,7 +102,7 @@ for (const endpoint of ["changed", "wrong-range", "redirect"]) {
     await remote(page, endpoint);
     await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Failed");
     expect(rangeServer.requests.slice(first).some(row => row.path.endsWith("/redirected"))).toBe(false);
-    await expect(page.locator(".native-surface img, .native-surface video")).toHaveCount(0);
+    await expect(page.locator(".native-surface canvas, .native-surface video")).toHaveCount(0);
     await page.getByRole("button", { name: "Close", exact: true }).click();
     await closed(page);
     expect(await page.evaluate(() => window.__troveMedia.inspect().closeError)).not.toBeNull();
@@ -123,15 +128,15 @@ test("corrupt input exposes a Rust failure and a 320px viewport remains usable",
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Failed");
   expect(await page.evaluate(async () => {
     const api = (await window.__troveMedia.ready).trove_ffi;
-    const error = window.__troveMedia.session()!.snapshot().error;
+    const error = window.__troveMedia.inspect().image!.error;
     return { declared: error instanceof api.MediaError, variant: error?.variant };
-  })).toEqual({ declared: true, variant: "Backend" });
+  })).toEqual({ declared: true, variant: "Integrity" });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await closed(page);
-  expect(await page.evaluate(() => window.__troveMedia.inspect().closeError)).toBe("Backend");
+  expect(await page.evaluate(() => window.__troveMedia.inspect().closeError)).toBe("Integrity");
   await page.getByLabel("Choose media files").setInputFiles(sample("image-rgb").path);
-  await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
+  await visibleRgbImage(page);
   await page.screenshot({ path: info.outputPath("image-320px.png"), fullPage: true });
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await closed(page);

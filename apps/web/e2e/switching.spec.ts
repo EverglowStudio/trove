@@ -1,3 +1,4 @@
+import { visibleRgbImage } from "./image-product.ts";
 import { basename } from "node:path";
 import type { Page } from "playwright/test";
 import { boot, closed, expect, sample, test } from "./fixtures.ts";
@@ -18,16 +19,13 @@ async function visibleSample(page: Page, identity: string): Promise<void> {
     await expect(surface).toBeVisible();
     await expect.poll(() => surface.evaluate((element: HTMLVideoElement) =>
       element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && element.videoWidth > 0)).toBe(true);
-    await expect(page.locator(".native-surface img")).toHaveCount(0);
+    await expect(page.locator(".native-surface canvas, .native-surface img")).toHaveCount(0);
+    await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
+    expect(await page.evaluate(() => window.__troveMedia.session()!.snapshot().capabilities?.kind)).toBe("Video");
   } else {
-    const surface = page.locator(".native-surface img");
-    await expect(surface).toBeVisible();
-    await expect.poll(() => surface.evaluate((element: HTMLImageElement) =>
-      element.complete && element.naturalWidth > 0)).toBe(true);
+    await visibleRgbImage(page);
     await expect(page.locator(".native-surface video")).toHaveCount(0);
   }
-  await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
-  expect(await page.evaluate(() => window.__troveMedia.session()!.snapshot().capabilities?.kind)).toBe(video ? "Video" : "Image");
   await expect(page.getByRole("button", { name: "Open files", exact: true })).toBeEnabled();
 }
 
@@ -50,7 +48,7 @@ for (const direction of [
       await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Playing");
       await expect.poll(() => page.evaluate(() => Number(window.__troveMedia.session()!.snapshot().presentedReports))).toBeGreaterThan(0);
     }
-    const previousElement = await page.locator(".native-surface img, .native-surface video").elementHandle();
+    const previousElement = await page.locator(".native-surface canvas, .native-surface video").elementHandle();
     if (!previousElement) throw new Error("The active media surface is missing");
     const previousSession = await page.evaluateHandle(() => window.__troveMedia.session());
     try {
@@ -59,6 +57,10 @@ for (const direction of [
       await visibleSample(page, direction.to);
       expect(await previousElement.evaluate(element => ({ connected: element.isConnected, src: element.getAttribute("src") })))
         .toEqual({ connected: false, src: null });
+      if (direction.from === "image-rgb") {
+        expect(await previousElement.evaluate(element => ({ width: (element as HTMLCanvasElement).width, height: (element as HTMLCanvasElement).height })))
+          .toEqual({ width: 0, height: 0 });
+      }
       expect(await previousSession.evaluate(async session => {
         if (!session) throw new Error("The previous Rust session is missing");
         const api = (await window.__troveMedia.ready).trove_ffi;
@@ -85,7 +87,7 @@ test("replacing failed media preserves its real close error while the new image 
   await boot(page);
   await page.getByLabel("Choose media files").setInputFiles({ name: "broken.png", mimeType: "image/png", buffer: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) });
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Failed");
-  expect(await page.evaluate(() => window.__troveMedia.session()!.snapshot().error?.variant)).toBe("Backend");
+  expect(await page.evaluate(() => window.__troveMedia.inspect().image!.error?.variant)).toBe("Integrity");
   await chooseSample(page, "image-rgb");
   await visibleSample(page, "image-rgb");
   await expect(page.getByRole("alert")).toContainText("The previous media closed with an error.");

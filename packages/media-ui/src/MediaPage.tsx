@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
+import { ComicControls, ImageControls } from "./VisualControls.tsx";
+import type { VisualProps } from "./VisualControls.tsx";
 import type { MediaCommand, MediaState } from "./bindings.ts";
 
 export interface OpenItem { id: string; name: string; size: number; location: "This device" | "Media channel" }
 export interface RemoteDraft { path: string; version: string; size: string; name: string }
-export interface MediaPageProps {
+export interface MediaPageProps extends VisualProps {
   state: MediaState | null;
   runtime: "loading" | "ready" | "unavailable";
   issue: string | null;
@@ -15,6 +17,7 @@ export interface MediaPageProps {
   onFiles(files: File[]): void;
   onRemote(draft: RemoteDraft): void;
   onSelect(id: string): void;
+  onThumbnail(id: string, mount: HTMLElement | null): void;
   onClose(): void;
   onCommand(command: MediaCommand): void;
 }
@@ -41,9 +44,17 @@ export function MediaPage(props: MediaPageProps) {
   const remote = useRef<HTMLDialogElement>(null);
   const [dragging, setDragging] = useState(false);
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
+  const [filePage, setFilePage] = useState(0);
+  useEffect(() => setFilePage(0), [props.items]);
+  const pageCount = Math.max(1, Math.ceil(props.items.length / 4));
+  const visibleItems = props.items.slice(Math.min(filePage, pageCount - 1) * 4, (Math.min(filePage, pageCount - 1) + 1) * 4);
   const active = props.items.find(item => item.id === props.selectedId);
   const state = props.state;
-  const phase = state?.phase;
+  const comicFailure = props.comic?.error && state?.phase !== "Closed" ? (props.comic.error.variant === "Unsupported" ? "Unsupported" : "Failed") : null;
+  const phase = props.image?.phase ?? comicFailure ?? (props.comic?.reader ? (props.comic.reader.closed ? "Closed" : "Reading") : state?.phase);
+  const loading = props.busy || (props.route === "image" && ["Probing", "AwaitingMetadata"].includes(props.image?.phase ?? "Probing"))
+    || (props.route === "comic" && !props.comic?.info && !props.issue) || (["source", "video"].includes(props.route) && phase === "Opening" && !props.issue);
+  const label = props.image ? props.image.phase : comicFailure ?? (props.comic?.reader ? (props.comic.reader.closed ? "Closed" : "Reading") : phaseLabel(state, props.runtime));
   useEffect(() => setSeekDraft(null), [props.selectedId, state?.generation]);
   const terminal = !state || ["Closed", "Closing", "Failed", "Unsupported"].includes(state.phase);
   const video = state?.capabilities?.kind === "Video";
@@ -72,12 +83,14 @@ export function MediaPage(props: MediaPageProps) {
     <aside className="library-panel" aria-label="Open files">
       <div className="section-heading"><h2>In this window</h2><span>{props.items.length}</span></div>
       {props.items.length ? <nav className="file-list" aria-label="Media files">
-        {props.items.map(item => <button key={item.id} className={`file-row ${item.id === props.selectedId ? "selected" : ""}`}
-          aria-current={item.id === props.selectedId ? "true" : undefined} onClick={() => props.onSelect(item.id)} disabled={props.busy}>
-          <span className="file-symbol" aria-hidden="true">▧</span><span className="file-description"><strong>{item.name}</strong><span>{size(item.size)} · {item.location}</span></span>
-          {item.id === props.selectedId && <span className="selection-dot" aria-hidden="true" />}
-        </button>)}
-      </nav> : <div className="library-empty"><p>Your open files appear here.</p><p>Drop a photo or video into this window to begin.</p></div>}
+        {visibleItems.map(item => <FileRow key={item.id} item={item} selected={item.id === props.selectedId}
+          busy={props.busy} onSelect={props.onSelect} onThumbnail={props.onThumbnail} />)}
+      </nav> : <div className="library-empty"><p>Your open files appear here.</p><p>Drop images, comic archives or videos to begin. Select a video with its WebVTT files to add subtitles.</p></div>}
+      {props.items.length > 4 && <nav className="file-pagination" aria-label="File pages">
+        <button className="button" disabled={filePage === 0} onClick={() => setFilePage(page => page - 1)}>Previous files</button>
+        <span>{filePage + 1} / {pageCount}</span>
+        <button className="button" disabled={filePage >= pageCount - 1} onClick={() => setFilePage(page => page + 1)}>Next files</button>
+      </nav>}
       <div className="library-footnote"><span className="privacy-dot" /> Local files stay on this device.</div>
     </aside>
 
@@ -85,20 +98,30 @@ export function MediaPage(props: MediaPageProps) {
       <div className="viewer-heading"><div><p className="eyebrow">{active?.location ?? "Your media, in view"}</p><h1>{active?.name ?? "A little room to explore."}</h1></div>
         <button className="button button-quiet" onClick={props.onClose} disabled={!state || phase === "Closed" || props.busy}>Close</button>
       </div>
-      <div className={`media-stage ${dragging ? "dragging" : ""}`} aria-label="Media viewer" aria-busy={phase === "Opening" || phase === "Closing"}>
+      <div className={`media-stage ${dragging ? "dragging" : ""}`} aria-label="Media viewer" aria-busy={loading || phase === "Closing"} tabIndex={0} onKeyDown={event => {
+          if (!props.comic?.reader || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+          event.preventDefault();
+          const forward = (event.key === "ArrowRight") === (props.comic.reader.direction === "LeftToRight");
+          props.onComicTurn(forward ? "Forward" : "Backward");
+        }} onWheel={event => {
+          if (!props.image?.viewport || !event.ctrlKey) return;
+          props.onImageView({ ...props.image.viewport, zoom: Math.max(1, Math.min(8, props.image.viewport.zoom * (event.deltaY > 0 ? .8 : 1.25))) });
+        }}>
         <div ref={props.surface} className="native-surface" />
         {(!state || phase === "Closed") && <div className="stage-message empty-message">
           <div className="empty-art" aria-hidden="true"><span className="art-sun" /><span className="art-hill art-hill-back" /><span className="art-hill" /></div>
           <h2>{phase === "Closed" ? "All clear." : "Open something worth a closer look."}</h2>
-          <p>{phase === "Closed" ? "Choose a file from the list, or bring in something new." : "Photos and videos, with space to see the details."}</p>
+          <p>{phase === "Closed" ? "Choose a file from the list, or bring in something new." : "Images, comics and videos, with space to see the details."}</p>
           <button className="button button-primary" onClick={choose} disabled={props.runtime !== "ready" || props.busy}>Choose a file</button>
           <span className="drop-hint">or drop files anywhere</span>
         </div>}
-        {(phase === "Opening" || phase === "Closing") && <div className="stage-message loading-message"><span className="spinner" />{phaseLabel(state, props.runtime)}</div>}
+        {(loading || phase === "Closing") && <div className="stage-message loading-message"><span className="spinner" />{label}</div>}
         {(phase === "Failed" || phase === "Unsupported") && <div className="stage-message"><span className="error-glyph" aria-hidden="true">!</span><h2>{phase === "Unsupported" ? "This file needs another viewer." : "We couldn’t open this media."}</h2><p>{phase === "Unsupported" ? "This browser surface supports common photos and videos. Try another file." : "The file may be incomplete, unavailable, or no longer match the selected version."}</p><button className="button" onClick={props.onClose}>Close media</button></div>}
         {dragging && <div className="drop-overlay">Drop to open</div>}
       </div>
 
+      <ImageControls {...props} />
+      <ComicControls {...props} />
       {video && <div className="playback-controls" aria-label="Playback controls">
         <button className="icon-button" aria-label={state.desired.intent === "Playing" ? "Pause" : "Play"} disabled={!canControl}
           onClick={() => props.onCommand({ tag: state.desired.intent === "Playing" ? "Pause" : "Play" })}>{state.desired.intent === "Playing" ? "Ⅱ" : "▶"}</button>
@@ -109,10 +132,17 @@ export function MediaPage(props: MediaPageProps) {
         <span className="playback-time duration">{time(duration)}</span>
         <select aria-label="Playback speed" value={state.desired.rate} disabled={!canControl}
           onChange={event => props.onCommand({ tag: "SetRate", rate: Number(event.target.value) })}>
-          {[0.5, 1, 1.5, 2].map(rate => <option key={rate} value={rate}>{rate}×</option>)}
+          {[0.5, 1, 1.5, 2, 4].map(rate => <option key={rate} value={rate}>{rate}×</option>)}
         </select>
       </div>}
-      <footer className="viewer-footer"><span role="status" data-testid="media-phase" data-phase={phase ?? "Empty"}><span className={`status-dot ${phase === "Failed" || phase === "Unsupported" ? "status-error" : ""}`} />{phaseLabel(state, props.runtime)}</span><span>{active ? `${size(active.size)} · ${video ? "Browser video" : state?.capabilities?.kind === "Image" ? "Browser image" : "Original file"}` : "Nothing leaves your device unless you open a media channel."}</span></footer>
+      {video && <div className="track-controls">{(["Audio", "Subtitle"] as const).map(kind => <label key={kind}>{kind === "Audio" ? "Audio track" : "Subtitles"}
+        <select aria-label={kind === "Audio" ? "Audio track" : "Subtitles"} disabled={!canControl}
+          value={(kind === "Audio" ? state.desired.audioTrack : state.desired.subtitleTrack) ?? ""}
+          onChange={event => props.onCommand({ tag: "SelectTrack", kind, id: event.target.value || null })}>
+          <option value="">{kind === "Audio" ? "Default" : "Off"}</option>
+          {state.capabilities?.tracks.filter(track => track.kind === kind).map(track => <option key={track.id} value={track.id}>{track.label}</option>)}
+        </select></label>)}</div>}
+      <footer className="viewer-footer"><span role="status" data-testid="media-phase" data-phase={phase ?? "Empty"}><span className={`status-dot ${phase === "Failed" || phase === "Unsupported" ? "status-error" : ""}`} />{label}</span><span>{active ? `${size(active.size)} · ${video ? "Video" : props.route === "image" ? "Image" : props.route === "comic" ? "Comic archive" : "Original file"}` : "Nothing leaves your device unless you open a media channel."}</span></footer>
       {props.issue && <p className="issue-banner" role="alert">{props.issue}</p>}
     </main>
 
@@ -129,4 +159,15 @@ export function MediaPage(props: MediaPageProps) {
       </form>
     </dialog>
   </div>;
+}
+
+function FileRow({ item, selected, busy, onSelect, onThumbnail }: { item: OpenItem; selected: boolean; busy: boolean;
+  onSelect(id: string): void; onThumbnail(id: string, mount: HTMLElement | null): void }) {
+  const thumbnail = useCallback((node: HTMLSpanElement | null) => onThumbnail(item.id, node), [item.id, onThumbnail]);
+  return <button className={`file-row ${selected ? "selected" : ""}`} aria-current={selected ? "true" : undefined}
+    onClick={() => onSelect(item.id)} disabled={busy}>
+    <span className="file-thumbnail" ref={thumbnail} aria-hidden="true" />
+    <span className="file-description"><strong>{item.name}</strong><span>{size(item.size)} · {item.location}</span></span>
+    {selected && <span className="selection-dot" aria-hidden="true" />}
+  </button>;
 }

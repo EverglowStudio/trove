@@ -56,7 +56,7 @@ def sources(offline: bool = False) -> dict:
     platform = unique(data, "weft-core")
     root = Path(platform["manifest_path"]).resolve().parents[2]
     source = platform["source"]
-    for name in ("weft-core", "weft-storage", "weft-ui", "weft-media"):
+    for name in ("weft-core", "weft-storage", "weft-ui", "weft-media", "weft-archive"):
         package = unique(data, name)
         if (Path(package["manifest_path"]).resolve() != root / "crates" / name / "Cargo.toml"
                 or package["source"] != source):

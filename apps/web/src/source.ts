@@ -133,6 +133,7 @@ async function readRange(api: Api, url: URL, version: string, size: number, offs
   const reader = response.body.getReader();
   const bytes = new Uint8Array(length);
   let received = 0;
+  let failure: { error: unknown } | undefined;
   try {
     while (true) {
       const next = await reader.read();
@@ -142,8 +143,18 @@ async function readRange(api: Api, url: URL, version: string, size: number, offs
       received += next.value.byteLength;
     }
     if (received !== length) fail(api, "Integrity");
-    return bytes;
-  } finally {
-    try { await reader.cancel(); } finally { reader.releaseLock(); }
+  } catch (error) { failure = { error }; }
+  // Drain the actual reader without replacing the first read/content failure
+  // with a second rejection from cancelling an already errored body.
+  try { await reader.cancel(); }
+  catch (error) { failure ??= { error }; }
+  finally { reader.releaseLock(); }
+  if (failure) {
+    const { error } = failure;
+    // Native fetch bodies may use an AbortError distinct from signal.reason.
+    // Normalize only this body's actual abort; other I/O and typed errors survive.
+    if (signal.aborted && error instanceof DOMException && error.name === "AbortError") throw signal.reason;
+    throw error;
   }
+  return bytes;
 }

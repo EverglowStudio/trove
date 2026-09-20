@@ -7,13 +7,14 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-native-file-bindings = []
+native-file-bindings = ["weft-archive/native-libarchive"]
 
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 weft-media.workspace = true
+weft-archive.workspace = true
 uniffi.workspace = true
 futures.workspace = true
 thiserror.workspace = true

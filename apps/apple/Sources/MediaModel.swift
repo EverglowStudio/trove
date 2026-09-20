@@ -43,6 +43,11 @@ final class MediaModel: ObservableObject {
     @Published private(set) var quitting = false
     @Published private(set) var selectionKind = MediaSelectionKind.source
     @Published private(set) var video: AppleVideoBackend?
+    @Published private(set) var image: ImagePresentation?
+    @Published private(set) var comic: ComicPresentation?
+    @Published private(set) var lastImageState: ImageState?
+    @Published private(set) var selections: [URL] = []
+    let thumbnails = FileThumbnails()
 
     private var selectedURL: URL?
     private var scopedURL: URL?
@@ -111,34 +116,41 @@ final class MediaModel: ObservableObject {
         }
     }
 
-    /// Selection is serialized with closure; security scope lasts through actual Rust drain.
+    /// Selection is serialized with closure; security scope lasts through Rust drain.
     func select(_ result: Result<[URL], Error>) {
         guard !transitioning, !quitting else { return }
         do {
-            guard let url = try result.get().first else { return }
-            wantsOpen = true
-            transitioning = true
-            transition = Task {
-                defer {
-                    transitioning = false
-                    transition = nil
-                    endBackgroundClose()
-                }
-                do {
-                    try await closeRuntime()
-                    selectedURL = url
-                    while wantsOpen != isOpen {
-                        if wantsOpen { try await openRuntime() }
-                        else { try await closeRuntime() }
-                    }
-                } catch {
-                    hostError = String(describing: error)
-                    wantsOpen = false
-                    do { try await closeRuntime() }
-                    catch { hostError = "\(hostError ?? "")\nClose: \(error)" }
-                }
-            }
+            let urls = try result.get()
+            guard let first = urls.first else { return }
+            selections = Array(NSOrderedSet(array: urls)) as? [URL] ?? urls
+            choose(first)
         } catch { hostError = String(describing: error) }
+    }
+
+    func choose(_ url: URL) {
+        guard !transitioning, !quitting else { return }
+        wantsOpen = true
+        transitioning = true
+        transition = Task {
+            defer {
+                transitioning = false
+                transition = nil
+                endBackgroundClose()
+            }
+            do {
+                try await closeRuntime()
+                selectedURL = url
+                while wantsOpen != isOpen {
+                    if wantsOpen { try await openRuntime() }
+                    else { try await closeRuntime() }
+                }
+            } catch {
+                hostError = String(describing: error)
+                wantsOpen = false
+                do { try await closeRuntime() }
+                catch { hostError = "\(hostError ?? "")\nClose: \(error)" }
+            }
+        }
     }
 
     private func openRuntime() async throws {
@@ -173,9 +185,20 @@ final class MediaModel: ObservableObject {
                     if let self, self.observation == identity { self.hostError = String(describing: error) }
                 }
             }
-            // M08 opens ImageSession only on the image route. Do not attach a
-            // video backend before that source-only ownership decision.
-            if selectionKind == .video {
+            // Classification precedes video attachment. Failure stays on this source.
+            var classifiedImage = false
+            if selectionKind != .comic { classifiedImage = try await isImageSource(media: opened) }
+            if selectionKind == .image || classifiedImage {
+                selectionKind = .image
+                lastImageState = nil
+                image = try ImagePresentation(media: opened) { [weak self] error in
+                    self?.hostError = String(describing: error)
+                }
+            } else if let format = MediaSelectionKind.comicFormat(url: url) {
+                comic = ComicPresentation(media: opened, format: format) { [weak self] error in
+                    self?.hostError = String(describing: error)
+                }
+            } else if selectionKind == .video {
                 let bridge = TroveVideoBridge(session: opened) { [weak self] error in
                     self?.hostError = String(describing: error)
                 }
@@ -259,14 +282,24 @@ final class MediaModel: ObservableObject {
     private func closeRuntime() async throws {
         lifecycle = "Closing source"
         var failure: Error?
-        // Start Rust close before drain so late work cannot publish into this session.
+        await thumbnails.close()
+        if let image {
+            do { try await image.close() } catch { failure = error }
+            lastImageState = image.state
+            self.image = nil
+        }
+        if let comic {
+            do { try await comic.close() } catch { failure = failure ?? error }
+            self.comic = nil
+        }
+        // Video/source close retains the existing backend acknowledgement contract.
         do {
             if let close = try session?.command(command: .close), let bridge = videoBridge {
                 // Direct delivery makes close independent of stream scheduling;
                 // duplicate delivery of the same Rust request is harmless.
                 video?.submit(try bridge.request(close))
             }
-        } catch { failure = error }
+        } catch { failure = failure ?? error }
         readHandle?.cancel()
         await readWork?.value
         releaseBytes()

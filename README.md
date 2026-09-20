@@ -2,9 +2,13 @@
 
 File application, developed through [Weft Workspace](https://github.com/EverglowStudio/weft-workspace).
 
-This repository implements Rust document sessions and a typed Item library in `crates/trove-core`. The library exposes folder/document/file metadata, direct parent/child queries, graph mutations and native directory import. `crates/trove-ffi` provides shared typed media bindings, and `apps/apple` is a Tuist iPhone/iPad/Mac Catalyst host. It opens real files, observes Rust state, reads bounded bytes and drains resources on close. M06 connects Weft's independent AVFoundation adapter and native video controls. The recorded simulator and Catalyst matrix covers playback, seeking, track controls and resource cleanup; original MKV remains unsupported. A complete media UI and real Agent are not implemented by this host.
+Trove implements Rust document sessions and a typed Item library in `crates/trove-core`. The library exposes folder/document/file metadata, direct parent/child queries, graph mutations and native directory import. `crates/trove-ffi` provides shared typed media bindings. The React Web host and Tuist iPhone/iPad/Mac Catalyst host display images, video and archive pages, observe Rust state, read bounded bytes and drain resources on close.
 
-See [the media binding contract](crates/trove-ffi/README.md), [Apple build/runtime instructions](apps/apple/README.md), and the [video validation scope](apps/apple/VIDEO.md).
+Images support fit, zoom, pan, animation where the platform decoder supports it, and four selected-file thumbnails at a time. Archive controls expose paged, double-page, right-to-left and bounded vertical-strip reading. Web supports CBZ; native libarchive also supplies RAR/7z pages. Unsupported formats and oversized decode plans remain explicit. Selected files are not a directory page source, and these hosts do not yet connect NAS playback, mounted files or automatic media derivation. Safari GIF decoding is unsupported in the recorded production run.
+
+Apple video uses Weft's independent AVFoundation adapter; original MKV remains unsupported there. Web video uses the native element or bounded MSE remux path, including tested MKV audio-track selection. The actual supported inputs, pixel, cancellation and close evidence are recorded separately for Chrome, Safari, Simulator and Catalyst; these results do not establish every format or total process/GPU memory usage.
+
+See [the media binding contract](crates/trove-ffi/README.md), [media UI contracts and support matrix](tools/media-ui/README.md), [Apple build/runtime instructions](apps/apple/README.md), and the [video validation scope](apps/apple/VIDEO.md).
 
 ## Item library
 
@@ -60,7 +64,7 @@ The crate re-exports the shared Item body, metadata, version and receipt types, 
 
 ## Dependencies and validation
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. All Weft crates, the UniFFI runtime/macros and the standalone generator must resolve from one Weft source. All four platform dependencies are pinned to one published full Weft revision, with the resolved graph recorded in `Cargo.lock`. M06 also requires `apple/WeftMedia` in that actual source. No product depends on the demo or owns a fork checkout. Trove's Apple and Web generators locate the existing `tools/weft-bindgen` in the actual Cargo source.
+The Rust toolchain is pinned in `rust-toolchain.toml`. All Weft crates, the UniFFI runtime/macros and the standalone generator resolve from one published full Weft revision, with the resolved graph recorded in `Cargo.lock`. Apple video also requires `apple/WeftMedia` in that actual source. Archive bindings use `weft-archive`; native libarchive is enabled by the Apple `native-file-bindings` feature. No product depends on the demo or owns a fork checkout. Trove's Apple and Web generators locate the existing `tools/weft-bindgen` in the actual Cargo source.
 
 Document integration tests use real SQLite to cover explicit and idempotent creation, observation without selection with editing still enabled, fixed application and workspace isolation with reused titles and command IDs, file-backed recovery, independent title/body versions and outcomes, expected-version conflicts, deletion/restore, independent close, and drop cancellation while an owned native stream survives. Two-replica tests copy one creation and its body initialization before editing the same Item ID on both nodes; organization-only synchronization leaves the body awaiting initialization. Library integration tests additionally exercise real SQLite/CAS hierarchy, empty folders, local availability, multi-parent links, keyset pagination, bounded batches, cancellation and partial failure reports. Temporary databases use the platform's existing `tempfile` testing pattern and are removed after their owners close.
 

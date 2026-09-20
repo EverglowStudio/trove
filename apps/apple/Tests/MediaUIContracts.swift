@@ -1,0 +1,195 @@
+import CoreGraphics
+import CryptoKit
+import Foundation
+import SwiftUI
+import TroveFfiApple
+import UIKit
+import XCTest
+@testable import Trove
+
+/// Real source/decoder/UI-owner contracts. Screen observation remains a separate run.
+@MainActor
+final class MediaUIContracts: XCTestCase {
+    private var window: UIWindow?
+    private var media: TroveMediaSession?
+    private var image: ImagePresentation?
+    private var comic: ComicPresentation?
+
+    override func tearDown() async throws {
+        var failure: Error?
+        if let image { do { try await image.close() } catch { failure = error } }
+        if let comic { do { try await comic.close() } catch { failure = failure ?? error } }
+        if let media { do { try await media.close() } catch { failure = failure ?? error } }
+        window?.isHidden = true; window?.rootViewController = nil; window = nil
+        image = nil; comic = nil; media = nil
+        if let failure { throw failure }
+    }
+
+    private func corpus() -> URL {
+        if let path = ProcessInfo.processInfo.environment["TROVE_M11_CORPUS"] { return URL(fileURLWithPath: path) }
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("M11")
+    }
+    private func verified(_ relative: String, sha256: String) throws -> URL {
+        let url = corpus().appendingPathComponent(relative)
+        let bytes = try Data(contentsOf: url)
+        XCTAssertEqual(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(), sha256)
+        return url
+    }
+    private func fixture(_ relative: String) throws -> URL {
+        let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: corpus().appendingPathComponent("manifest.json"))) as! [String: Any]
+        let rows = manifest["samples"] as! [[String: Any]]
+        let expected = try XCTUnwrap(rows.first(where: { $0["path"] as? String == relative })?["sha256"] as? String)
+        return try verified(relative, sha256: expected)
+    }
+    private func mount<V: View>(_ view: V) throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.makeKeyAndVisible(); self.window = window
+    }
+    private func openImage(_ path: String) async throws -> ImagePresentation {
+        let media = try await TroveMediaSession.openFile(path: fixture(path).path)
+        self.media = media
+        let image = try ImagePresentation(media: media) { error in XCTFail("Unexpected image failure: \(error)") }
+        self.image = image
+        try mount(Form { ImageReaderControls(presentation: image) })
+        try await eventually { image.state.phase == .submitted }
+        XCTAssertNil(media.snapshot().capabilities)
+        return image
+    }
+    private func pixels(_ image: ImagePresentation) throws -> [[Int]] {
+        let data = try AppleImageEvidence.capture(image.pipeline)
+        let object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        return try XCTUnwrap(object["quadrantRgba"] as? [[Int]])
+    }
+    private func closeImage() async throws {
+        try await image?.close(); try await media?.close()
+        XCTAssertEqual(media?.snapshot().budget.resources, 0)
+        XCTAssertEqual(media?.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(media?.snapshot().budget.decodedBytes, 0)
+        XCTAssertEqual(media?.snapshot().budget.inFlight, 0)
+        image = nil; media = nil
+        window?.isHidden = true; window = nil
+    }
+
+    func testOrientedImagePixelsZoomAndDrain() async throws {
+        let image = try await openImage("image/orientation-6.jpg")
+        XCTAssertEqual(image.state.metadata?.width, 360)
+        XCTAssertEqual(image.state.metadata?.height, 640)
+        let expected = [[32, 64, 220, 255], [220, 32, 32, 255], [230, 210, 32, 255], [32, 200, 32, 255]]
+        let actual = try pixels(image)
+        for (index, pixel) in actual.enumerated() {
+            for (channel, value) in pixel.enumerated() { XCTAssertLessThanOrEqual(abs(value - expected[index][channel]), 18) }
+        }
+        let generation = image.state.generation
+        image.zoom(2)
+        try await eventually { image.state.submitted?.generation == image.state.generation && image.state.generation > generation }
+        XCTAssertEqual(image.state.viewport?.zoom, 2)
+        image.zoom(1, centerX: 0.5, centerY: 0.5)
+        try await eventually { image.state.viewport?.zoom == 1 && image.state.phase == .submitted }
+        try await closeImage()
+    }
+
+    func testAlphaSurvivesActualImageIOSurface() async throws {
+        let image = try await openImage("image/alpha.png")
+        for (pixel, expected) in zip(try pixels(image), [0, 64, 128, 255]) { XCTAssertLessThanOrEqual(abs(pixel[3] - expected), 1) }
+        try await closeImage()
+    }
+
+    func testDisplayClockDrawsGifMarkerThenCloseFencesTheSurface() async throws {
+        let image = try await openImage("image/animation.gif")
+        image.animate(true)
+        var previous: UInt32 = 0
+        for _ in 0..<4 {
+            try await eventually { image.state.phase == .submitted && (image.state.submitted?.frameIndex ?? 0) > 0 && image.state.submitted?.frameIndex != previous }
+            let frame = try XCTUnwrap(image.state.submitted).frameIndex
+            let surface = try XCTUnwrap(image.pipeline.imageView.image?.cgImage)
+            let data = try XCTUnwrap(surface.dataProvider?.data)
+            let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+            let x = Int((Double(frame * 16 + 12) / 384 * Double(surface.width)).rounded(.down))
+            let y = Int((120.0 / 216 * Double(surface.height)).rounded(.down))
+            let offset = y * surface.bytesPerRow + x * 4
+            for channel in 0..<4 { XCTAssertGreaterThanOrEqual(bytes[offset + channel], 245) }
+            previous = frame
+        }
+        try await closeImage()
+        XCTAssertNil(image.pipeline.imageView.image)
+        XCTAssertEqual(image.state.phase, .closed)
+    }
+
+    func testComicRealPagesNaturalIndexDoubleDirectionStripAndClose() async throws {
+        let media = try await TroveMediaSession.openFile(path: fixture("comic/pages.cbz").path)
+        self.media = media
+        let comic = ComicPresentation(media: media, format: .zip) { error in XCTFail("Unexpected archive error: \(error)") }
+        self.comic = comic
+        try mount(Form { ComicReaderControls(presentation: comic) })
+        try await eventually { comic.pages.first?.image.state.phase == .submitted }
+        XCTAssertEqual(comic.index?.pages.map(\.name), ["page-1.png", "page-2.jpg", "page-3-broken.png", "page-10.png"])
+        comic.layout(.doublePage, direction: .rightToLeft)
+        try await eventually { comic.pages.count == 2 && comic.pages.allSatisfy { $0.image.state.phase == .submitted } }
+        XCTAssertEqual(comic.state?.visible, [1, 0])
+        XCTAssertEqual(comic.pages.first?.image.state.metadata?.width, 360)
+        comic.layout(.verticalStrip, direction: .leftToRight)
+        comic.strip(first: 0, count: 2)
+        try await eventually { comic.state?.visible == [0, 1] && comic.pages.count == 2 }
+        try await comic.close(); try await media.close()
+        XCTAssertEqual(media.snapshot().budget.resources, 0)
+        XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(comic.state?.closed, true)
+        XCTAssertTrue(comic.pages.isEmpty)
+    }
+
+    func testProductSelectionAndBackgroundDrainWithoutVideoAttachment() async throws {
+        let model = MediaModel()
+        try mount(MediaView(model: model))
+        model.select(.success([try fixture("image/animation.gif"), try fixture("image/orientation-6.jpg")]))
+        try await eventually { model.image?.state.phase == .submitted && !model.transitioning }
+        model.image?.animate(true)
+        model.choose(try fixture("image/orientation-6.jpg"))
+        try await eventually { model.image?.state.metadata?.width == 360 && !model.transitioning }
+        XCTAssertNil(model.video)
+        model.setActive(false)
+        try await eventually { !model.isOpen && !model.transitioning }
+        XCTAssertEqual(model.state?.budget.resources, 0)
+        XCTAssertEqual(model.lastImageState?.phase, .closed)
+        XCTAssertNil(model.hostError)
+    }
+
+    func testNativeRar5AndSevenZipPixelsAndSequentialCost() async throws {
+        for (name, format, hash) in [
+            ("native/rar5-solid.rar", ComicFormat.rar, "86d2d9caa117704c4592e53b2b467462d01da480582790df9756abda5d74e468"),
+            ("native/7zip.7z", ComicFormat.sevenZip, "2e3d18828cbcdda1891f8ca287d4ec93cddc0051d2bfb1f9dbe19d92582a6200"),
+        ] {
+            let source = try await TroveMediaSession.openFile(path: verified(name, sha256: hash).path)
+            media = source
+            let reader = ComicPresentation(media: source, format: format) { error in XCTFail("Native archive failed: \(error)") }
+            comic = reader
+            try mount(Form { ComicReaderControls(presentation: reader) })
+            try await eventually { reader.pages.first?.image.state.phase == .submitted }
+            XCTAssertEqual(reader.info?.access, .sequentialReplay)
+            XCTAssertNil(reader.info?.decoderScratchBytes)
+            let displayed = reader.pages
+            XCTAssertEqual(displayed.first?.page.cost().access, .sequentialReplay)
+            XCTAssertNotNil(displayed.first?.image.pipeline.imageView.image?.cgImage)
+            try await reader.close(); try await source.close()
+            for page in displayed {
+                XCTAssertNil(page.image.pipeline.imageView.image)
+                XCTAssertEqual(page.media.snapshot().budget.resources, 0)
+            }
+            XCTAssertEqual(source.snapshot().budget.resources, 0)
+            comic = nil; media = nil
+            window?.isHidden = true; window = nil
+        }
+    }
+
+    private func eventually(_ predicate: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for real M11 source, decoder or drain")
+                throw NSError(domain: "M11", code: 1)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}

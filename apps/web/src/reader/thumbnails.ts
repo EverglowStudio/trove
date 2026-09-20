@@ -1,0 +1,74 @@
+import { ready } from "@trove/media-ui/bindings";
+import type { TroveMediaSession } from "@trove/media-ui/bindings";
+import { createSource } from "../source.ts";
+import type { SourceInput } from "../source.ts";
+import { BrowserImageView } from "./image-view.ts";
+
+export interface ThumbnailTarget { id: string; input: SourceInput; mount: HTMLElement; }
+
+/** Four visible file thumbnails; old decodes drain before the next batch starts. */
+export class BrowserThumbnails {
+  private wanted: readonly ThumbnailTarget[] = [];
+  private revision = 0;
+  private running: Promise<void> | null = null;
+  private held: Array<{ image: BrowserImageView; media: TroveMediaSession }> = [];
+  private finished = 0;
+  private failure: string | null = null;
+  private draining = 0;
+  private lastClosed: Array<{ compressed: string; decoded: string; resources: number; inFlight: number }> = [];
+
+  set(targets: readonly ThumbnailTarget[]): Promise<void> {
+    this.wanted = targets.slice(0, 4);
+    this.revision++;
+    for (const entry of this.held) entry.image.beginClose();
+    if (!this.running) {
+      this.running = this.reconcile();
+    }
+    return this.running;
+  }
+  private async reconcile(): Promise<void> {
+    try {
+      const api = (await ready).trove_ffi;
+      while (this.finished !== this.revision) {
+        const revision = this.revision;
+        this.draining = this.held.length;
+        this.lastClosed = [];
+        for (const entry of this.held.splice(0)) {
+          try { await entry.image.close(); } catch (error) { this.failure ??= String(error); }
+          try { await entry.media.close(); } catch (error) { this.failure ??= String(error); }
+          const budget = entry.media.snapshot().budget;
+          this.lastClosed.push({ compressed: String(budget.compressedBytes), decoded: String(budget.decodedBytes), resources: budget.resources, inFlight: budget.inFlight });
+          entry.media.dispose();
+          this.draining--;
+        }
+        if (revision !== this.revision) continue;
+        for (const target of this.wanted) {
+          if (revision !== this.revision) break;
+          // Explicit image hints avoid opening movies/archives just for a list icon.
+          if (!("file" in target.input) || !/\.(png|jpe?g|gif|tiff?)$/i.test(target.input.file.name)) continue;
+          let media: TroveMediaSession | null = null;
+          try {
+            const source = createSource(api, target.input);
+            try { media = api.TroveMediaSession.openSource(source.callback); }
+            catch (error) { await source.callback.close(); throw error; }
+            if (revision !== this.revision) { await media.close(); media.dispose(); media = null; break; }
+            const image = new BrowserImageView(api, media, target.mount, state => {
+              target.mount.dataset.phase = state.phase;
+              target.mount.title = state.derivative ? "Preview requires a derived image" : state.phase;
+            }, () => { target.mount.title = "Thumbnail unavailable"; }, { thumbnail: true });
+            this.held.push({ image, media }); media = null;
+          } catch (error) {
+            if (media) { try { await media.close(); } catch (closeError) { this.failure ??= String(closeError); } media.dispose(); }
+            target.mount.title = "Thumbnail unavailable";
+          }
+        }
+        this.finished = revision;
+      }
+    } finally {
+      // Release ownership before this async operation settles. A later promise
+      // callback leaves a window where new mounts see a finished runner as busy.
+      this.running = null;
+    }
+  }
+  inspect() { return { retained: this.held.length, draining: this.draining, working: this.running !== null, lastClosed: [...this.lastClosed], failure: this.failure }; }
+}
