@@ -14,6 +14,8 @@ See [the media binding contract](crates/trove-ffi/README.md), [media UI contract
 
 [`trove-management`](crates/trove-management/README.md) provides typed Connect management and the `trove --socket PATH` CLI for accounts, sources, subscriptions, associations, credentials, provider execution and durable ingest. Native execution, cancellation and close are owned by Rust; the module does not start a background scheduler or add management controls to the media UI. Credentials and explicit route configuration remain local to their configured node.
 
+[`trove-host`](crates/trove-host/README.md) composes the same-node Weft FileHost with management and private Unix endpoints. `trove-daemon init` explicitly creates a new store; `run` strictly opens an existing one. Local import uses the real provider, durable ingest and shared CAS, and same-instance reads return bounded verified bytes. Closing the host drains management and transports before the shared Owner and file store. The host does not yet mount a filesystem or expose a remote media byte server.
+
 ## Item library
 
 `trove_core::library::Library::new(client, workspace_id)` uses the fixed `trove` application namespace. `apply(command_id, expected_version, mutations)` accepts Weft's typed `ItemMutation` values, including titles, JSON properties and `Link`/`Unlink`; document body text uses the independent Item body API. `get`, `children`, `parents`, `state` and `watch` delegate to the typed Client API over the existing direct, IPC or Connect transport. There is no application namespace override or second business protocol.

@@ -1,0 +1,69 @@
+use crate::{Error, Result, TroveHost};
+use futures::FutureExt;
+use std::path::PathBuf;
+use tracing::instrument::WithSubscriber;
+
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    pub management: PathBuf,
+    pub platform: PathBuf,
+}
+
+impl TroveHost {
+    /// Local OS access to the private directory authorizes these UDS listeners.
+    /// Credentials/account/route choices remain explicit P17 requests.
+    pub fn listen(&self) -> Result<Endpoints> {
+        let mut admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() || admission.transport.is_some() {
+            return Err(Error::Invalid("listeners already started or host closing"));
+        }
+        let management = self.files.bind_local("management.sock")?;
+        let platform = self.files.bind_local("platform.sock")?;
+        let endpoints = Endpoints {
+            management: self.files.root().join("management.sock"),
+            platform: self.files.root().join("platform.sock"),
+        };
+        let local_stop = self.local_stop.clone();
+        let platform_stop = self.platform_stop.clone();
+        let local = tokio::spawn(
+            trove_management::rpc::serve_local(
+                self.management.clone(),
+                management,
+                local_stop.clone(),
+            )
+            .with_subscriber(self.files.logging().dispatch()),
+        );
+        let core = tokio::spawn(
+            weft_core::server::serve_unix(platform, self.files.owner(), platform_stop.clone())
+                .with_subscriber(self.files.logging().dispatch()),
+        );
+        let task = tokio::spawn(async move {
+            let local = async move { local.await?.map_err(Error::from) }
+                .boxed()
+                .shared();
+            let core = async move { core.await?.map_err(Error::from) }
+                .boxed()
+                .shared();
+            tokio::select! { _ = local.clone() => {}, _ = core.clone() => {} }
+            local_stop.cancel();
+            platform_stop.cancel();
+            Error::combine(local.await, core.await)
+        });
+        admission.transport = Some(async move { task.await? }.boxed().shared());
+        Ok(endpoints)
+    }
+    /// The daemon selects this result against SIGINT/SIGTERM, then always closes.
+    pub async fn wait_stopped(&self) -> Result<()> {
+        let done = self
+            .admission
+            .lock()
+            .expect("Trove host admission")
+            .transport
+            .clone()
+            .ok_or(Error::Invalid("listeners have not started"))?;
+        tokio::select! {
+            result = done => result,
+            error = self.files.wait_failure() => Err(error.into()),
+        }
+    }
+}

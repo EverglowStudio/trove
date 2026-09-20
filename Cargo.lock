@@ -4090,6 +4090,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "trove-host"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "futures",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "trove-management",
+ "uuid",
+ "weft-core",
+ "weft-file-host",
+ "weft-ingest",
+ "weft-plugin-host",
+ "weft-storage",
+]
+
+[[package]]
 name = "trove-management"
 version = "0.1.0"
 dependencies = [
@@ -4528,6 +4550,27 @@ dependencies = [
  "web-time",
  "webpki-roots",
  "weft-route-client",
+ "weft-storage",
+]
+
+[[package]]
+name = "weft-file-host"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
+dependencies = [
+ "futures",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "weft-core",
+ "weft-host-logging",
+ "weft-ingest",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
  "weft-storage",
 ]
 

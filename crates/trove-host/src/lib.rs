@@ -1,0 +1,177 @@
+//! Trove's native lifetime owner. Product policy stays in trove-management.
+#![cfg(unix)]
+#![forbid(unsafe_code)]
+mod error;
+mod transport;
+pub use error::{Error, Result};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use std::sync::{Arc, Mutex};
+pub use transport::Endpoints;
+use trove_management::{Management, ManagementStore};
+use weft_file_host::FileHost;
+
+#[derive(Clone)]
+pub struct Config {
+    pub files: weft_file_host::Config,
+    /// None enables the existing direct route runtime. Proxy routes require a verified engine.
+    pub routes: Option<weft_core::routes::RouteEngineConfig>,
+}
+type Completion = Shared<BoxFuture<'static, Result<()>>>;
+#[derive(Default)]
+struct Admission {
+    close: Option<Completion>,
+    transport: Option<Completion>,
+}
+pub struct TroveHost {
+    files: Arc<FileHost>,
+    management: Arc<Management>,
+    local_stop: tokio_util::sync::CancellationToken,
+    platform_stop: weft_core::CancellationToken,
+    admission: Mutex<Admission>,
+}
+impl TroveHost {
+    pub async fn initialize(config: Config) -> Result<Arc<Self>> {
+        Self::launch(config, true).await
+    }
+    pub async fn open(config: Config) -> Result<Arc<Self>> {
+        Self::launch(config, false).await
+    }
+    async fn launch(config: Config, initialize: bool) -> Result<Arc<Self>> {
+        tokio::spawn(async move {
+            let files = if initialize {
+                FileHost::initialize(config.files).await?
+            } else {
+                FileHost::open(config.files).await?
+            };
+            let opened = async {
+                let platform = files.platform();
+                if !initialize {
+                    existing_management(&platform).await?;
+                }
+                let store = ManagementStore::open(&platform).await?;
+                let routes = files.owner().attach_routes(config.routes).await?;
+                Ok::<_, Error>(Arc::new(Management::new(
+                    store,
+                    platform,
+                    files.ingest(),
+                    files.plugins(),
+                    Some(routes),
+                    files.logging(),
+                )))
+            }
+            .await;
+            match opened {
+                Ok(management) => Ok(Arc::new(Self {
+                    files,
+                    management,
+                    local_stop: tokio_util::sync::CancellationToken::new(),
+                    platform_stop: weft_core::CancellationToken::new(),
+                    admission: Mutex::new(Admission::default()),
+                })),
+                Err(error) => Error::combine(Err(error), files.close().await.map_err(Error::from)),
+            }
+        })
+        .await?
+    }
+    pub fn files(&self) -> Arc<FileHost> {
+        self.files.clone()
+    }
+    pub fn management(&self) -> Arc<Management> {
+        self.management.clone()
+    }
+
+    /// Same-instance reads stay in Rust and enforce Trove's fixed Item namespace.
+    pub async fn read_file(
+        &self,
+        workspace_id: String,
+        item_id: String,
+        offset: u64,
+        length: u32,
+    ) -> Result<weft_file_host::ReadChunk> {
+        Ok(self
+            .files
+            .read_item(
+                weft_core::items::ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id,
+                },
+                item_id,
+                offset,
+                length,
+            )
+            .await?)
+    }
+    fn start_close(&self) -> Completion {
+        let mut admission = self.admission.lock().expect("Trove host admission");
+        if let Some(done) = &admission.close {
+            return done.clone();
+        }
+        self.local_stop.cancel();
+        self.platform_stop.cancel();
+        self.files.ingest().begin_close();
+        let transport = admission.transport.clone();
+        let management = self.management.clone();
+        let files = self.files.clone();
+        let task = tokio::spawn(async move {
+            // Stop P17 admission while existing transport requests drain.
+            // Both joins complete before the shared Owner/CAS can close.
+            let (transport, management) = tokio::join!(
+                async move {
+                    match transport {
+                        Some(done) => done.await,
+                        None => Ok(()),
+                    }
+                },
+                management.close(),
+            );
+            let result = Error::combine(transport, management.map_err(Error::from));
+            Error::combine(result, files.close().await.map_err(Error::from))
+        });
+        let done = async move { task.await? }.boxed().shared();
+        admission.close = Some(done.clone());
+        done
+    }
+    /// The owned join survives a dropped observer and preserves the final failure.
+    pub async fn close(&self) -> Result<()> {
+        self.start_close().await
+    }
+}
+impl Drop for TroveHost {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.start_close());
+        } else {
+            self.local_stop.cancel();
+            self.platform_stop.cancel();
+            self.files.ingest().begin_close();
+        }
+    }
+}
+
+async fn existing_management(store: &weft_storage::Store) -> Result<()> {
+    use weft_storage::sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    // Only an existence guard: P17 owns and validates the schema. Refuse its
+    // initialize-empty branch on a product reopen, even if every product table is absent.
+    let query = Query::select()
+        .column(Alias::new("name"))
+        .from(Alias::new("sqlite_schema"))
+        .and_where(Expr::col(Alias::new("type")).eq("table"))
+        .and_where(Expr::col(Alias::new("name")).eq("trove_management_metadata"))
+        .to_owned();
+    if store
+        .connection()
+        .query_one(&query)
+        .await
+        .map_err(trove_management::Error::from)?
+        .is_none()
+    {
+        return Err(trove_management::Error::Schema.into());
+    }
+    Ok(())
+}
