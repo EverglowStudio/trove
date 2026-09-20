@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import TroveFfiApple
 import UIKit
+import WeftMediaApple
 #if targetEnvironment(macCatalyst)
 import Darwin
 #endif
@@ -40,6 +41,8 @@ final class MediaModel: ObservableObject {
     @Published private(set) var readReceipt = "No bytes read"
     @Published private(set) var hostError: String?
     @Published private(set) var quitting = false
+    @Published private(set) var selectionKind = MediaSelectionKind.source
+    @Published private(set) var video: AppleVideoBackend?
 
     private var selectedURL: URL?
     private var scopedURL: URL?
@@ -49,12 +52,25 @@ final class MediaModel: ObservableObject {
     private var readWork: Task<Void, Never>?
     private var readHandle: TroveMediaReadTask?
     private var held: HeldBytes?
+    private var videoBridge: TroveVideoBridge?
+    private var backendStream: UniFfiStream<BackendRequest>?
+    private var backendReader: Task<Void, Never>?
     private var transition: Task<Void, Never>?
     private var wantsOpen = false
     private var observation = UUID()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
-    var canRead: Bool { isOpen && !transitioning && !reading && !quitting }
+    var canRead: Bool { isOpen && !transitioning && !reading && !quitting && selectionKind == .source }
+    var canControlVideo: Bool {
+        isOpen && !transitioning && !quitting && video != nil && state?.capabilities != nil
+            && state?.error == nil && state?.phase != .unsupported
+    }
+
+    func videoCommand(_ command: MediaCommand) {
+        guard canControlVideo else { return }
+        do { _ = try session?.command(command: command) }
+        catch { hostError = String(describing: error) }
+    }
 
     func setActive(_ active: Bool) {
         guard !quitting else { return }
@@ -137,6 +153,7 @@ final class MediaModel: ObservableObject {
             url = sample.url
         }
         sourceName = url.lastPathComponent
+        selectionKind = MediaSelectionKind(url: url)
         if url.startAccessingSecurityScopedResource() { scopedURL = url }
         do {
             let opened = try await TroveMediaSession.openFile(path: url.path)
@@ -156,10 +173,38 @@ final class MediaModel: ObservableObject {
                     if let self, self.observation == identity { self.hostError = String(describing: error) }
                 }
             }
+            // M08 opens ImageSession only on the image route. Do not attach a
+            // video backend before that source-only ownership decision.
+            if selectionKind == .video {
+                let bridge = TroveVideoBridge(session: opened) { [weak self] error in
+                    self?.hostError = String(describing: error)
+                }
+                let backend = AppleVideoBackend(bridge: bridge,
+                    contentType: MediaSelectionKind.videoContentType(url: url))
+                let requests = try opened.attachBackend()
+                videoBridge = bridge
+                video = backend
+                backendStream = requests
+                backendReader = Task { [weak self] in
+                    do {
+                        for try await request in requests {
+                            backend.submit(try bridge.request(request))
+                        }
+                    } catch {
+                        self?.hostError = String(describing: error)
+                        // The stream cannot substitute for backend cleanup.
+                        if let close = try? opened.command(command: .close), let request = try? bridge.request(close) {
+                            backend.submit(request)
+                        }
+                    }
+                }
+            }
             isOpen = true
             lifecycle = "Source open"
         } catch {
-            releaseSecurityScope()
+            // Once a session exists, the caller drains it through closeRuntime;
+            // its source must retain security scope until that cleanup finishes.
+            if session == nil { releaseSecurityScope() }
             throw error
         }
     }
@@ -215,10 +260,23 @@ final class MediaModel: ObservableObject {
         lifecycle = "Closing source"
         var failure: Error?
         // Start Rust close before drain so late work cannot publish into this session.
-        do { _ = try session?.command(command: .close) } catch { failure = error }
+        do {
+            if let close = try session?.command(command: .close), let bridge = videoBridge {
+                // Direct delivery makes close independent of stream scheduling;
+                // duplicate delivery of the same Rust request is harmless.
+                video?.submit(try bridge.request(close))
+            }
+        } catch { failure = error }
         readHandle?.cancel()
         await readWork?.value
         releaseBytes()
+        await backendReader?.value
+        await video?.waitUntilClosed()
+        do { try await backendStream?.close() } catch { failure = failure ?? error }
+        backendReader = nil
+        backendStream = nil
+        video = nil
+        videoBridge = nil
         do { try await session?.close() } catch { failure = failure ?? error }
         await reader?.value
         do { try await stream?.close() } catch { failure = failure ?? error }

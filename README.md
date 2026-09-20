@@ -2,9 +2,9 @@
 
 File application, developed through [Weft Workspace](https://github.com/EverglowStudio/weft-workspace).
 
-This repository implements Rust document sessions and a typed Item library in `crates/trove-core`. The library exposes folder/document/file metadata, direct parent/child queries, graph mutations and native directory import. `crates/trove-ffi` provides shared typed media bindings, and `apps/apple` is a Tuist iPhone/iPad/Mac Catalyst source host. It opens real files, observes Rust state, reads bounded bytes and drains resources on close. A playback decoder, complete media UI and a real Agent are not implemented by this host.
+This repository implements Rust document sessions and a typed Item library in `crates/trove-core`. The library exposes folder/document/file metadata, direct parent/child queries, graph mutations and native directory import. `crates/trove-ffi` provides shared typed media bindings, and `apps/apple` is a Tuist iPhone/iPad/Mac Catalyst host. It opens real files, observes Rust state, reads bounded bytes and drains resources on close. M06 connects Weft's independent AVFoundation adapter and native video controls. The recorded simulator and Catalyst matrix covers playback, seeking, track controls and resource cleanup; original MKV remains unsupported. A complete media UI and real Agent are not implemented by this host.
 
-See [the media binding contract](crates/trove-ffi/README.md) and [Apple build/runtime instructions](apps/apple/README.md). These describe prepared implementation and central validation steps, not a claim that this candidate has passed platform execution.
+See [the media binding contract](crates/trove-ffi/README.md), [Apple build/runtime instructions](apps/apple/README.md), and the [video validation scope](apps/apple/VIDEO.md).
 
 ## Item library
 
@@ -60,7 +60,7 @@ The crate re-exports the shared Item body, metadata, version and receipt types, 
 
 ## Dependencies and validation
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. All Weft crates, the UniFFI runtime/macros and the standalone generator must resolve from one Weft source. All four platform dependencies are pinned to one published full Weft revision, with the resolved graph recorded in `Cargo.lock`. No product depends on the demo or owns a fork checkout. Trove's Apple and Web generators locate the existing `tools/weft-bindgen` in the actual Cargo source.
+The Rust toolchain is pinned in `rust-toolchain.toml`. All Weft crates, the UniFFI runtime/macros and the standalone generator must resolve from one Weft source. All four platform dependencies are pinned to one published full Weft revision, with the resolved graph recorded in `Cargo.lock`. M06 also requires `apple/WeftMedia` in that actual source. No product depends on the demo or owns a fork checkout. Trove's Apple and Web generators locate the existing `tools/weft-bindgen` in the actual Cargo source.
 
 Document integration tests use real SQLite to cover explicit and idempotent creation, observation without selection with editing still enabled, fixed application and workspace isolation with reused titles and command IDs, file-backed recovery, independent title/body versions and outcomes, expected-version conflicts, deletion/restore, independent close, and drop cancellation while an owned native stream survives. Two-replica tests copy one creation and its body initialization before editing the same Item ID on both nodes; organization-only synchronization leaves the body awaiting initialization. Library integration tests additionally exercise real SQLite/CAS hierarchy, empty folders, local availability, multi-parent links, keyset pagination, bounded batches, cancellation and partial failure reports. Temporary databases use the platform's existing `tempfile` testing pattern and are removed after their owners close.
 

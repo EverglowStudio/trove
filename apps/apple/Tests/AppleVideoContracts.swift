@@ -1,0 +1,218 @@
+import AVFoundation
+import Foundation
+import TroveFfiApple
+import UIKit
+import WeftMediaApple
+import XCTest
+@testable import Trove
+
+@MainActor
+final class AppleVideoContracts: XCTestCase {
+    private var directory: URL?
+    private var harness: Harness?
+
+    override func tearDown() async throws {
+        if let harness { try? await harness.close() }
+        harness = nil
+        if let directory { try FileManager.default.removeItem(at: directory) }
+        directory = nil
+    }
+
+    private func fixture() async throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        self.directory = directory
+        let url = directory.appendingPathComponent("changing.mp4")
+        try await VideoFixture.write(to: url)
+        return url
+    }
+
+    private func open() async throws -> Harness {
+        let url = try await fixture()
+        let value = try await Harness.open(url: url)
+        harness = value
+        try await eventually { value.session.snapshot().capabilities != nil }
+        return value
+    }
+
+    func testRealOpenPlayPauseSeekRateEndedAndClose() async throws {
+        let host = try await open()
+        XCTAssertEqual(host.session.snapshot().capabilities?.backend, "AVFoundation")
+        XCTAssertNil(host.session.snapshot().budget.decoderScratchBytes)
+        XCTAssertNil(host.session.snapshot().budget.gpuBytes)
+        _ = try host.session.command(command: .play)
+        try await eventually {
+            let state = host.session.snapshot()
+            return state.phase == .playing && (state.observedPositionUs ?? 0) > 300_000 && state.presentedReports > 0
+        }
+        _ = try host.session.command(command: .pause)
+        try await eventually { host.session.snapshot().phase == .paused && host.session.snapshot().observedRate == 0 }
+        let first = try host.session.command(command: .seek(positionUs: 2_000_000))
+        let last = try host.session.command(command: .seek(positionUs: 700_000))
+        XCTAssertGreaterThan(last.generation, first.generation)
+        _ = try host.session.command(command: .setRate(rate: 2))
+        try await eventually {
+            let state = host.session.snapshot()
+            return state.generation == last.generation && state.phase != .seeking
+                && abs(Int64(state.observedPositionUs ?? 0) - 700_000) < 100_000
+        }
+        _ = try host.session.command(command: .play)
+        try await eventually { host.session.snapshot().phase == .playing && host.session.snapshot().observedRate == 2 }
+        try await eventually { host.session.snapshot().phase == .ended }
+        try await host.close()
+        XCTAssertEqual(host.session.snapshot().phase, .closed)
+        XCTAssertNil(host.session.snapshot().closeResult?.error)
+        XCTAssertEqual(host.session.snapshot().budget.resources, 0)
+        XCTAssertEqual(host.session.snapshot().budget.inFlight, 0)
+        XCTAssertEqual(host.session.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(host.session.snapshot().budget.decodedBytes, 0)
+    }
+
+    func testRapidSeekAndCloseCannotPublishOldFrames() async throws {
+        let host = try await open()
+        _ = try host.session.command(command: .play)
+        try await eventually { host.session.snapshot().presentedReports > 0 }
+        for position in [2_500_000, 200_000, 2_000_000, 500_000] {
+            _ = try host.session.command(command: .seek(positionUs: UInt64(position)))
+        }
+        try await host.close()
+        let state = host.session.snapshot()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(host.session.snapshot(), state)
+        XCTAssertEqual(state.phase, .closed)
+        XCTAssertEqual(state.budget.resources, 0)
+        XCTAssertNil(state.closeResult?.error)
+    }
+
+    func testAVFoundationDataRetainsRustBudgetThroughActualLastRelease() async throws {
+        let url = try await fixture()
+        let lengths: [UInt32] = [1, 2, 14, 15, 1024]
+        for length in lengths {
+            try await retainedBytes(url: url, length: length)
+        }
+    }
+
+    private func retainedBytes(url: URL, length: UInt32) async throws {
+        let session = try await TroveMediaSession.openFile(path: url.path)
+        let bridge = TroveVideoBridge(session: session, onError: { _ in })
+        let read = try bridge.read(generation: session.snapshot().generation, offset: 0, length: length)
+        var data: VideoBytes? = try await read.value()
+        XCTAssertEqual(data?.count, Int(length))
+        XCTAssertEqual(session.snapshot().budget.resources, 2)
+        XCTAssertEqual(session.snapshot().budget.inFlight, 0)
+        let close = Task { try await session.close() }
+        try await eventually { session.snapshot().phase == .closing }
+        XCTAssertNil(session.snapshot().closeResult)
+        XCTAssertGreaterThan(session.snapshot().budget.compressedBytes, 0)
+        data = nil
+        try await eventually { session.snapshot().closeResult != nil }
+        try await close.value
+        XCTAssertEqual(session.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(session.snapshot().budget.resources, 0)
+    }
+
+    func testImageAndGenericSourcesDoNotRouteToVideo() {
+        XCTAssertEqual(MediaSelectionKind(url: URL(fileURLWithPath: "/fixture.png")), .image)
+        XCTAssertEqual(MediaSelectionKind(url: URL(fileURLWithPath: "/fixture.gif")), .image)
+        XCTAssertEqual(MediaSelectionKind(url: URL(fileURLWithPath: "/fixture.bin")), .source)
+        XCTAssertEqual(MediaSelectionKind(url: URL(fileURLWithPath: "/fixture.mkv")), .video)
+    }
+
+    func testChangedNativeVersionNeverPublishesBytes() async throws {
+        let url = try await fixture()
+        let session = try await TroveMediaSession.openFile(path: url.path)
+        let bridge = TroveVideoBridge(session: session, onError: { _ in })
+        let file = try FileHandle(forWritingTo: url)
+        try file.seekToEnd()
+        try file.write(contentsOf: Data([0]))
+        try file.close()
+        do {
+            _ = try await bridge.read(generation: session.snapshot().generation, offset: 0, length: 16).value()
+            XCTFail("Changed source produced bytes")
+        } catch { XCTAssertEqual(error as? MediaError, .SourceChanged) }
+        do { try await session.close(); XCTFail("Close lost the source error") }
+        catch { XCTAssertEqual(error as? MediaError, .SourceChanged) }
+        XCTAssertEqual(session.snapshot().budget.resources, 0)
+    }
+
+    func testCorruptMovieCannotBecomePlayingAndStillCloses() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        self.directory = directory
+        let url = directory.appendingPathComponent("corrupt.mp4")
+        try Data(repeating: 0x53, count: 4096).write(to: url)
+        let host = try await Harness.open(url: url)
+        harness = host
+        try await eventually { [.unsupported, .failed].contains(host.session.snapshot().phase) }
+        XCTAssertNil(host.session.snapshot().capabilities)
+        XCTAssertEqual(host.session.snapshot().presentedReports, 0)
+        try? await host.close()
+        XCTAssertEqual(host.session.snapshot().phase, .closed)
+        XCTAssertEqual(host.session.snapshot().budget.resources, 0)
+    }
+
+    private func eventually(_ predicate: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for actual backend state")
+                throw VideoFixture.FixtureError.timeout
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+@MainActor
+private final class Harness {
+    let session: TroveMediaSession
+    let bridge: TroveVideoBridge
+    let backend: AppleVideoBackend
+    let requests: UniFfiStream<BackendRequest>
+    let window: UIWindow
+    var reader: Task<Void, Never>?
+
+    static func open(url: URL) async throws -> Harness {
+        let session = try await TroveMediaSession.openFile(path: url.path)
+        let bridge = TroveVideoBridge(session: session, onError: { error in XCTFail("Unexpected report failure: \(error)") })
+        let backend = AppleVideoBackend(bridge: bridge, contentType: "public.mpeg-4")
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            try await session.close()
+            throw VideoFixture.FixtureError.missingWindow
+        }
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        backend.layer.frame = CGRect(x: 0, y: 0, width: 320, height: 192)
+        controller.view.layer.addSublayer(backend.layer)
+        window.makeKeyAndVisible()
+        let requests = try session.attachBackend()
+        let harness = Harness(session: session, bridge: bridge, backend: backend, requests: requests, window: window)
+        harness.reader = Task {
+            do {
+                for try await request in requests { backend.submit(try bridge.request(request)) }
+            } catch { XCTFail("Backend stream failed: \(error)") }
+        }
+        return harness
+    }
+
+    private init(session: TroveMediaSession, bridge: TroveVideoBridge, backend: AppleVideoBackend,
+                 requests: UniFfiStream<BackendRequest>, window: UIWindow) {
+        self.session = session; self.bridge = bridge; self.backend = backend
+        self.requests = requests; self.window = window
+    }
+
+    func close() async throws {
+        let request = try session.command(command: .close)
+        backend.submit(try bridge.request(request))
+        await reader?.value
+        await backend.waitUntilClosed()
+        var failure: Error?
+        do { try await session.close() } catch { failure = error }
+        do { try await requests.close() } catch { failure = failure ?? error }
+        window.isHidden = true
+        backend.layer.removeFromSuperlayer()
+        window.rootViewController = nil
+        if let failure { throw failure }
+    }
+}

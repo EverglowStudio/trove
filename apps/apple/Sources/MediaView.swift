@@ -19,9 +19,11 @@ struct MediaView: View {
                     Button("Choose File") { importing = true }
                         .accessibilityIdentifier("trove.choose")
                         .disabled(model.transitioning || model.quitting)
-                    Text("Open a file to inspect its source and bounded bytes. Media playback is not available yet.")
+                    Text("Choose a video for native playback, or inspect a source with bounded reads.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    value("Route", model.selectionKind.rawValue, id: "source-route")
                 }
+                VideoControls(model: model)
                 Section("Session") {
                     value("Host", model.lifecycle, id: "lifecycle")
                     if let state = model.state {

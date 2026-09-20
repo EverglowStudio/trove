@@ -2,7 +2,7 @@ import ProjectDescription
 
 let project = Project(
     name: "Trove",
-    packages: [.local(path: ".build/RustPackage")],
+    packages: [.local(path: ".build/RustPackage"), .local(path: ".build/WeftMedia")],
     settings: .settings(base: [
         "SWIFT_VERSION": "6.0",
         "SWIFT_STRICT_CONCURRENCY": "complete",
@@ -22,11 +22,29 @@ let project = Project(
                 "UIApplicationSceneManifest": ["UIApplicationSupportsMultipleScenes": false],
             ]),
             sources: ["Sources/**"],
-            dependencies: [.package(product: "TroveFfiApple")],
+            dependencies: [.package(product: "TroveFfiApple"), .package(product: "WeftMediaApple")],
             settings: .settings(base: [
                 "SUPPORTS_MACCATALYST": "YES",
                 "DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER": "NO",
             ])
+        ),
+        .target(
+            name: "TroveVideoTests",
+            destinations: [.iPhone, .iPad, .macCatalyst],
+            product: .unitTests,
+            bundleId: "studio.everglow.trove.video-tests",
+            deploymentTargets: .iOS("16.0"),
+            infoPlist: .default,
+            sources: ["Tests/**"],
+            dependencies: [.target(name: "Trove"), .package(product: "TroveFfiApple"), .package(product: "WeftMediaApple")]
+        ),
+    ],
+    schemes: [
+        .scheme(name: "Trove", buildAction: .buildAction(targets: ["Trove"])),
+        .scheme(
+            name: "TroveVideoContracts",
+            buildAction: .buildAction(targets: ["Trove", "TroveVideoTests"]),
+            testAction: .targets(["TroveVideoTests"], configuration: .debug)
         ),
     ]
 )

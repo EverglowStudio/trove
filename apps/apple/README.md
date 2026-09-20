@@ -1,4 +1,4 @@
-# Trove Apple source host (M04)
+# Trove Apple media host
 
 This SwiftUI host consumes the actual shared `trove-ffi` media session. Tuist
 declares iPhone, iPad and Mac Catalyst destinations in one project. The page opens
@@ -7,10 +7,12 @@ a versioned native file, shows its Rust identity/size/state/budget, reads at mos
 sample is 384 KiB and contains Unicode text; Choose File opens an actual selected
 file under a retained security scope. A filesystem path is never a CAS hash.
 
-No backend attaches in M04. The Rust phase remains `Opening` while a source is
-open: no decoder has supplied `Opened` or a playback observation. Source lifecycle
-is shown separately. M06 owns Apple playback. There is no format-playability
-claim, FSKit target, database mirror or synthetic `Playing` event here.
+Generic sources remain source-only and show Rust `Opening`. Images are routed
+before backend attachment for M08's exclusive ImageSession ownership. The M06
+video adapter attaches Weft's AVFoundation backend and shows a native layer,
+play/pause/seek/rate and track controls. Only actual backend observations advance
+Rust playback state. See [video contracts, executed scope and central commands](VIDEO.md).
+Format support follows the actual source and backend; hardware decode is not measured.
 
 ## Lifetimes
 
@@ -51,10 +53,9 @@ an existing read. This is a stat observation, not a cryptographic content versio
 ## Central build
 
 Run from the integrated Trove root after the coordinator publishes and pins the
-M01-containing Weft revision and updates the lockfile. All platform dependencies
-must use that one full revision. The temporary M01 worktree paths are preparation
-only and must be removed before integration. No build/install/test was executed
-by the implementation worker.
+M06-containing Weft revision and updates the lockfile. All platform dependencies
+must use that one full revision. No build/install/test was executed by the M06
+implementation worker.
 
 ```sh
 export CARGO_TARGET_DIR='<coordinator-assigned shared Cargo target>'
@@ -69,7 +70,7 @@ python3 tools/apple.py --offline build --platform catalyst
 
 Only the coordinator runs these commands, serialized with other heavy work.
 `bindings` builds the actual Weft `tools/weft-bindgen`, then invokes `artifacts
-build --target apple --managed-layout` for `aarch64-apple-ios-sim` and
+build --target apple --cargo-feature native-file-bindings --managed-layout` for `aarch64-apple-ios-sim` and
 `aarch64-apple-ios-macabi`. Optional `bindings --device-slice` adds physical iOS.
 Offline mode uses only cached dependencies; it never installs a missing target.
 The generator is not copied or replaced by a prebuilt probe. M05 Web generation
@@ -81,6 +82,9 @@ graph, runtime/macros/generator and UniFFI gitlink, exact Rust inputs and genera
 package hashes. Swift sources, Tuist manifests and orchestration scripts are
 separately hashed during the app build. A mismatch records specific input paths
 and fails; Tuist `Derived/` files are generated output, not source input.
+The shared Apple package is staged at `apps/apple/.build/WeftMedia` from
+`apple/WeftMedia` in that same Cargo-resolved Weft source. Its manifest and source
+hashes participate in the build guard; no worker/probe path is fixed in the project.
 
 XCFramework slices and app/embedded framework Mach-O platforms must match
 `IOSSIMULATOR` or `MACCATALYST`. Linked-library inspection must find
@@ -172,6 +176,8 @@ For computer use, start by selecting the actual launched app by bundle ID
 Inspect source identity/size, read and release bytes, close/reopen, and use the
 app's Quit Trove command. Relaunch with the same fixture and compare source and
 read digest. Preserve screenshots and signed artifact identity; signing changes
-the compile-time hash. If installation/signing/launch is blocked, record the
-concrete error and mark Catalyst runtime skipped/blocked, separately from compile
-success. Simulator execution does not establish physical-device performance.
+the compile-time hash. Diagnose and fix installation, signing, Auto Layout, and
+runtime failures before repeating validation. Only when computer use itself
+cannot operate or continue may Catalyst runtime be recorded as blocked/skipped,
+with the concrete cause kept separately from compilation results. Simulator
+execution does not establish physical-device performance.

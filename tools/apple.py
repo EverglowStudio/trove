@@ -60,8 +60,14 @@ def orchestration_inputs() -> dict:
 
 
 def apple_inputs(facts: dict, artifacts: dict) -> dict:
+    shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
+    if not (shared / "Package.swift").is_file():
+        raise RuntimeError("实际 Cargo Weft 来源缺少 apple/WeftMedia；请先发布并固定 M06 来源")
     return {"rust": rust_inputs(facts), "package": artifacts["sha256"],
+            "platform_apple": {"root": str(shared), "manifest": digest(shared / "Package.swift"),
+                               "sources": hashes(shared / "Sources")},
             "consumer": hashes(APP / "Sources"),
+            "consumer_tests": hashes(APP / "Tests"),
             "manifests": {name: digest(APP / name) for name in ("Project.swift", "Tuist.swift")},
             "orchestration": orchestration_inputs()}
 
@@ -128,7 +134,8 @@ def bindings(args, evidence: Path, env: dict) -> None:
     run(["cargo", "build", "--locked", "--manifest-path", manifest], evidence, "generator", env=env)
     command = [Path(env["CARGO_TARGET_DIR"]) / "debug/weft-bindgen", "artifacts", "build",
                "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
-               "--cargo-feature", "native-file-bindings", "--managed-layout", "--package-dir", OUT / "bindings", "--no-format"]
+               "--cargo-feature", "native-file-bindings",
+               "--managed-layout", "--package-dir", OUT / "bindings", "--no-format"]
     for target in targets:
         command += ["--apple-target", target]
     run(command, evidence, "bindings", env=env)
@@ -162,6 +169,12 @@ def build(args, evidence: Path, env: dict) -> None:
     elif staged.exists():
         raise RuntimeError(f"不覆盖已有目录：{staged}")
     staged.symlink_to(PACKAGE, target_is_directory=True)
+    shared = APP / ".build/WeftMedia"
+    if shared.is_symlink():
+        shared.unlink()
+    elif shared.exists():
+        raise RuntimeError(f"不覆盖已有目录：{shared}")
+    shared.symlink_to(Path(inputs["platform_apple"]["root"]), target_is_directory=True)
     run(["tuist", "version"], evidence, "tuist-version", env=env)
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
