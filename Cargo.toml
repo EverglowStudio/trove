@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/trove-core"]
+members = ["crates/trove-core", "crates/trove-ffi"]
 resolver = "3"
 
 [workspace.package]
@@ -10,8 +10,10 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "f48d559af37ae4023ded3ebc56cabfa8ae5eecda" }
-weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "f48d559af37ae4023ded3ebc56cabfa8ae5eecda" }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "23403182c0c4c73dd988b16af4527af4856bdcb1" }
+weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "23403182c0c4c73dd988b16af4527af4856bdcb1" }
+weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "23403182c0c4c73dd988b16af4527af4856bdcb1" }
+uniffi = { git = "https://github.com/EverglowStudio/weft.git", rev = "23403182c0c4c73dd988b16af4527af4856bdcb1", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
 futures = "0.3"
 serde_json = "1"
 thiserror = "2"

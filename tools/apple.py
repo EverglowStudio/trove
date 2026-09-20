@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Build Trove Apple artifacts using the generator resolved from its Cargo platform source."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import time
+
+from apple_sources import ROOT, digest, hashes, output, sources
+
+APP = ROOT / "apps/apple"
+OUT = ROOT / ".artifacts/apple"
+PACKAGE = OUT / "bindings/artifacts/apple"
+REPORT = OUT / "bindings.json"
+TARGETS = ("aarch64-apple-ios-sim", "aarch64-apple-ios-macabi")
+PLATFORMS = {"simulator": "IOSSIMULATOR", "maccatalyst": "MACCATALYST", "device": "IOS"}
+
+
+def write(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def rust_inputs(facts: dict) -> dict:
+    # The product checkout is audit context, not a Rust input: it also contains
+    # Swift, documentation and generated Tuist files. Exact Rust files are
+    # already covered by trove_inputs. Preserve all dependency source guards.
+    return {key: value for key, value in facts.items() if key != "trove"}
+
+
+def changes(before: dict, after: dict, prefix: str = "") -> list[str]:
+    changed = []
+    for key in sorted(before.keys() | after.keys()):
+        path = f"{prefix}/{key}" if prefix else key
+        if key not in before or key not in after:
+            changed.append(path)
+        elif isinstance(before[key], dict) and isinstance(after[key], dict):
+            changed.extend(changes(before[key], after[key], path))
+        elif before[key] != after[key]:
+            changed.append(path)
+    return changed
+
+
+def require_unchanged(before: dict, after: dict, evidence: Path) -> None:
+    changed = changes(before, after)
+    write(evidence / "inputs-after.json", after)
+    write(evidence / "input-changes.json", {"changed": changed})
+    if changed:
+        raise RuntimeError("执行期间输入变化；不能记录本次通过：" + ", ".join(changed))
+
+
+def orchestration_inputs() -> dict:
+    return {name: digest(ROOT / "tools" / name) for name in ("apple.py", "apple_sources.py")}
+
+
+def apple_inputs(facts: dict, artifacts: dict) -> dict:
+    return {"rust": rust_inputs(facts), "package": artifacts["sha256"],
+            "consumer": hashes(APP / "Sources"),
+            "manifests": {name: digest(APP / name) for name in ("Project.swift", "Tuist.swift")},
+            "orchestration": orchestration_inputs()}
+
+
+def run(argv: list, evidence: Path, name: str, *, env: dict, cwd: Path = ROOT) -> str:
+    command = list(map(str, argv))
+    print(f"执行 {name}；日志：{evidence / (name + '.log')}", file=sys.stderr, flush=True)
+    with (evidence / (name + ".log")).open("w") as log:
+        result = subprocess.run(command, cwd=cwd, env=env, text=True, stdout=log, stderr=subprocess.STDOUT)
+    write(evidence / (name + ".json"), {"argv": command, "cwd": str(cwd), "exit_code": result.returncode})
+    if result.returncode:
+        raise RuntimeError(f"{name} 失败：{evidence / (name + '.log')}")
+    return (evidence / (name + ".log")).read_text()
+
+
+def check_binary(binary: Path, variant: str) -> None:
+    if not binary.is_file():
+        raise RuntimeError(f"缺少原生制品：{binary}")
+    actual = output(["xcrun", "vtool", "-show-build", str(binary)])
+    if not re.search(r"\bplatform\s+" + PLATFORMS[variant] + r"\b", actual):
+        raise RuntimeError(f"制品平台错误（需要 {variant}）：{binary}\n{actual}")
+
+
+def check_package(package: Path) -> dict:
+    manifest = package / "Package.swift"
+    if not manifest.is_file() or "TroveFfiApple" not in manifest.read_text():
+        raise RuntimeError("需要 trove-ffi 真实生成的 TroveFfiApple Swift package")
+    if ".macCatalyst(" not in manifest.read_text():
+        raise RuntimeError("生成的 Swift package 缺少 macCatalyst 平台声明")
+    frameworks = list(package.glob("*.xcframework"))
+    if len(frameworks) != 1:
+        raise RuntimeError("Swift package 必须包含唯一 XCFramework")
+    with (frameworks[0] / "Info.plist").open("rb") as stream:
+        libraries = plistlib.load(stream)["AvailableLibraries"]
+    found = set()
+    for library in libraries:
+        variant = library.get("SupportedPlatformVariant", "device")
+        if library["SupportedPlatform"] != "ios" or variant not in PLATFORMS:
+            raise RuntimeError("Apple 包包含非 iOS/Catalyst slice")
+        if "arm64" not in library["SupportedArchitectures"]:
+            raise RuntimeError(f"{variant} slice 缺少 arm64")
+        framework = frameworks[0] / library["LibraryIdentifier"] / library["LibraryPath"]
+        check_binary(framework / framework.stem, variant)
+        found.add(variant)
+    if not {"simulator", "maccatalyst"}.issubset(found):
+        raise RuntimeError("需要真实 simulator 与 macabi 两种 slice")
+    return {"libraries": libraries, "sha256": hashes(package)}
+
+
+def bindings(args, evidence: Path, env: dict) -> None:
+    # An interrupted rebuild must not leave an old successful receipt usable.
+    REPORT.unlink(missing_ok=True)
+    before = sources(args.offline)
+    write(evidence / "sources.json", before)
+    inputs = {"rust": rust_inputs(before), "orchestration": orchestration_inputs()}
+    write(evidence / "inputs-before.json", inputs)
+    env["CARGO_TARGET_DIR"] = before["cargo_target_directory"]
+    targets = [*TARGETS, *(["aarch64-apple-ios"] if args.device_slice else [])]
+    installed = output(["rustup", "target", "list", "--installed"]).splitlines()
+    missing = set(targets) - set(installed)
+    if missing:
+        raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
+    manifest = before["generator_manifest"]
+    run(["cargo", "build", "--locked", "--manifest-path", manifest], evidence, "generator", env=env)
+    command = [Path(env["CARGO_TARGET_DIR"]) / "debug/weft-bindgen", "artifacts", "build",
+               "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
+               "--managed-layout", "--package-dir", OUT / "bindings", "--no-format"]
+    for target in targets:
+        command += ["--apple-target", target]
+    run(command, evidence, "bindings", env=env)
+    artifacts = check_package(PACKAGE)
+    after = sources(args.offline)
+    write(evidence / "sources-after.json", after)
+    require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
+    write(REPORT, {"package": str(PACKAGE), "sources": before, "artifacts": artifacts,
+                   "evidence": str(evidence), "build": "passed", "runtime": "not run"})
+    print(PACKAGE)
+
+
+def build(args, evidence: Path, env: dict) -> None:
+    if not REPORT.is_file():
+        raise RuntimeError("请先用 bindings 子命令生成并核验正式来源制品")
+    receipt = json.loads(REPORT.read_text())
+    before = sources(args.offline)
+    artifacts = check_package(PACKAGE)
+    write(evidence / "sources.json", before)
+    stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"]},
+                    {"rust": rust_inputs(before), "artifacts": artifacts})
+    if stale:
+        write(evidence / "stale-bindings.json", {"changed": stale})
+        raise RuntimeError("Rust 来源或生成包已变化；需重新生成 bindings：" + ", ".join(stale))
+    inputs = apple_inputs(before, artifacts)
+    write(evidence / "inputs-before.json", inputs)
+    staged = APP / ".build/RustPackage"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    if staged.is_symlink():
+        staged.unlink()
+    elif staged.exists():
+        raise RuntimeError(f"不覆盖已有目录：{staged}")
+    staged.symlink_to(PACKAGE, target_is_directory=True)
+    run(["tuist", "version"], evidence, "tuist-version", env=env)
+    run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
+    run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
+    catalyst = args.platform == "catalyst"
+    variant = "maccatalyst" if catalyst else "simulator"
+    destination = "generic/platform=macOS,variant=Mac Catalyst" if catalyst else "generic/platform=iOS Simulator"
+    derived = APP / f".build/DerivedData-{args.platform}"
+    # Let the Catalyst destination specialize SwiftPM's SDKROOT/SDK_VARIANT=auto.
+    # A global -sdk macosx override made the Aster host link Release/*.o while
+    # SwiftPM emitted Release-maccatalyst/*.o with this same invocation.
+    sdk_args = [] if catalyst else ["-sdk", "iphonesimulator"]
+    run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", "Trove",
+         "-configuration", "Release", *sdk_args,
+         "-destination", destination, "-derivedDataPath", derived, "-jobs", "2",
+         "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
+         "CODE_SIGNING_REQUIRED=NO", "build"], evidence, "xcodebuild", env=env, cwd=APP)
+    suffix = "maccatalyst" if catalyst else "iphonesimulator"
+    product = derived / f"Build/Products/Release-{suffix}/Trove.app"
+    binary = product / ("Contents/MacOS/Trove" if catalyst else "Trove")
+    check_binary(binary, variant)
+    frameworks = product / ("Contents/Frameworks" if catalyst else "Frameworks")
+    check_binary(frameworks / "trove_ffiFFI.framework/trove_ffiFFI", variant)
+    linked = run(["xcrun", "otool", "-L", binary], evidence, "linked-libraries", env=env)
+    if "trove_ffiFFI.framework/" not in linked:
+        raise RuntimeError("App 未链接实际生成的 Trove framework")
+    after = sources(args.offline)
+    write(evidence / "sources-after.json", after)
+    require_unchanged(inputs, apple_inputs(after, {"sha256": hashes(PACKAGE)}), evidence)
+    write(evidence / "result.json", {"build": "passed", "runtime": "not run", "app": str(product),
+        "sources": before, "artifacts": artifacts, "consumer_sha256": inputs["consumer"],
+        "app_sha256": hashes(product), "platform": args.platform})
+    print(product)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Trove Apple 正式来源生成与构建（不安装、不启动 App）")
+    parser.add_argument("--offline", action="store_true", help="仅使用已缓存依赖")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("sources", help="核验并输出实际 Cargo/UniFFI/生成器来源")
+    binding = sub.add_parser("bindings", help="生成 simulator 和 macabi Swift package")
+    binding.add_argument("--device-slice", action="store_true", help="同时生成 iOS 真机 slice")
+    app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
+    app.add_argument("--platform", choices=("simulator", "catalyst"), required=True)
+    args = parser.parse_args()
+    if args.command == "sources":
+        print(json.dumps(sources(args.offline), indent=2, ensure_ascii=False))
+        return
+    evidence = OUT / "evidence" / f"{time.time_ns()}-{args.command}"
+    evidence.mkdir(parents=True)
+    env = {**os.environ, "CARGO_BUILD_JOBS": "2", "CARGO_INCREMENTAL": "0",
+           "IPHONEOS_DEPLOYMENT_TARGET": "16.0", "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0"}
+    if args.offline:
+        env["CARGO_NET_OFFLINE"] = "true"
+    try:
+        if args.command == "bindings":
+            bindings(args, evidence, env)
+        else:
+            build(args, evidence, env)
+    except Exception as error:
+        write(evidence / "failure.json", {"error": str(error), "build": "failed", "runtime": "not run"})
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        print(f"失败：{error}", file=sys.stderr)
+        raise SystemExit(1)

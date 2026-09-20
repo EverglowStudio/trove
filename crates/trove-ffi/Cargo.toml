@@ -1,0 +1,21 @@
+[package]
+name = "trove-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+weft-media.workspace = true
+uniffi.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
