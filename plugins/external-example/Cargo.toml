@@ -1,0 +1,36 @@
+[package]
+name = "weft-external-example"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+# Copy this entire directory into an independent project; no parent is needed.
+[workspace]
+resolver = "3"
+
+[dependencies]
+weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "d992327e95aba28a88370f9789765c4274625a96" }
+async-stream = "0.3"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }
+
+[dev-dependencies]
+weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "d992327e95aba28a88370f9789765c4274625a96" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "process", "sync"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
