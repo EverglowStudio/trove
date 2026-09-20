@@ -18,7 +18,7 @@ mod import;
 #[cfg(not(target_arch = "wasm32"))]
 pub use import::{
     DirectoryImport, IMPORT_BATCH_NODES, ImportBatch, ImportError, ImportPhase, ImportProgress,
-    ImportReport, ImportedItem,
+    ImportReport, ImportedItem, MAX_DIRECTORY_IMPORT_ITEMS,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect; native

@@ -1,7 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+mod support;
+
 use futures::{Stream, StreamExt};
 use std::time::Duration;
+use support::sync_organization;
 use trove_core::{
     ItemBodyAvailability, ItemBodyKey, ItemDocumentSession, ItemDocumentUiOutcome,
     ItemDocumentUiState, ItemSnapshot, ItemSpaceKey, UiPhase, create_document,
@@ -9,8 +12,8 @@ use trove_core::{
 use weft_core::{
     client::Client,
     items::{
-        ApplyItems, EditItemBody, GetItem, ImportItemBody, ImportItems, ItemBodyImport, ItemImport,
-        ItemKind, ItemMutation, ItemRef, PageItemBody, PageItems,
+        ApplyItems, EditItemBody, GetItem, ImportItemBody, ItemBodyImport, ItemKind, ItemMutation,
+        ItemRef, PageItemBody,
     },
     service::Owner,
 };
@@ -60,46 +63,6 @@ async fn metadata(client: &Client, key: &ItemBodyKey) -> ItemSnapshot {
         })
         .await
         .unwrap()
-}
-
-async fn sync_organization(source: &Client, target: &Client, space: &ItemSpaceKey) {
-    let mut after = 0;
-    loop {
-        let page = source
-            .item_page(PageItems {
-                space: space.clone(),
-                after,
-                limit: 64,
-            })
-            .await
-            .unwrap();
-        if page.entries.is_empty() {
-            assert_eq!(after, page.state.head);
-            break;
-        }
-        assert!(page.through > after);
-        let count = page.entries.len();
-        let imported = target
-            .item_import(ImportItems {
-                space: space.clone(),
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(|batch| ItemImport {
-                        batch_id: batch.batch_id,
-                        bytes: batch.bytes,
-                    })
-                    .collect(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(imported.receipts.len(), count);
-        assert!(imported.receipts.iter().all(|receipt| receipt.durable));
-        after = page.through;
-        if after == page.state.head {
-            break;
-        }
-    }
 }
 
 async fn sync_body(source: &Client, target: &Client, key: &ItemBodyKey) {

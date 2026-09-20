@@ -1,14 +1,14 @@
 //! A bounded breadth-first scan retains one open directory and never follows directory entries
 //! through symlinks. Every method runs on a blocking worker, including directory metadata checks.
 
-use super::{Cancellation, IMPORT_BATCH_NODES, ImportError};
+use super::{Cancellation, IMPORT_BATCH_NODES, ImportError, MAX_DIRECTORY_IMPORT_ITEMS};
 use std::{
     collections::{HashSet, VecDeque},
     fs::{self, Metadata, ReadDir},
     path::{Path, PathBuf},
     sync::Arc,
 };
-use weft_core::items::{ItemKind, MAX_ITEM_FILE_BYTES, MAX_ITEM_TITLE_BYTES, MAX_SPACE_ITEMS};
+use weft_core::items::{ItemKind, MAX_ITEM_FILE_BYTES, MAX_ITEM_TITLE_BYTES};
 
 pub(super) struct Node {
     pub path: PathBuf,
@@ -116,7 +116,7 @@ impl Scanner {
                 return Err(ImportError::UnsupportedEntry { path });
             };
             self.nodes += 1;
-            if self.nodes > MAX_SPACE_ITEMS {
+            if self.nodes > MAX_DIRECTORY_IMPORT_ITEMS {
                 return Err(ImportError::Capacity);
             }
             nodes.push(Node {

@@ -89,6 +89,7 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("root".into()),
                     child: ItemRef::Temp("doc".into()),
+                    name: "Notes".into(),
                     properties: Default::default(),
                 },
             ],
@@ -130,26 +131,18 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
         library.state().await.unwrap().applied_version,
         created.state.applied_version
     );
-    assert_eq!(
-        library
-            .children(Some(root.clone()), String::new(), 1)
-            .await
-            .unwrap()
-            .entries[0]
-            .item
-            .id,
-        document
-    );
-    assert_eq!(
-        library
-            .parents(document.clone(), String::new(), 1)
-            .await
-            .unwrap()
-            .entries[0]
-            .item
-            .id,
-        root
-    );
+    let children = library
+        .children(Some(root.clone()), String::new(), 1)
+        .await
+        .unwrap();
+    assert_eq!(children.entries[0].item.id, document);
+    assert_eq!(children.entries[0].edge.as_ref().unwrap().name, "Notes");
+    let parents = library
+        .parents(document.clone(), String::new(), 1)
+        .await
+        .unwrap();
+    assert_eq!(parents.entries[0].item.id, root);
+    assert_eq!(parents.entries[0].edge.as_ref().unwrap().name, "Notes");
     tokio::time::timeout(DEADLINE, async {
         loop {
             let state = watch.next().await.unwrap().unwrap();
@@ -259,6 +252,9 @@ async fn imports_hierarchy_empty_folders_and_verified_files_then_adds_a_second_p
         .children(Some(root.clone()), String::new(), 128)
         .await
         .unwrap();
+    for entry in &children.entries {
+        assert_eq!(entry.edge.as_ref().unwrap().name, entry.item.title);
+    }
     let first_edge = children.entries[0].edge.as_ref().unwrap().clone();
     let last_edge = children
         .entries
@@ -396,6 +392,7 @@ async fn imports_hierarchy_empty_folders_and_verified_files_then_adds_a_second_p
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("folder".into()),
                     child: ItemRef::Id(first.clone()),
+                    name: "a.bin".into(),
                     properties: Default::default(),
                 },
             ],

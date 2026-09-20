@@ -16,7 +16,7 @@ use weft_core::{
     CancellationToken, ConnectError,
     files::FileError,
     items::{
-        ApplyItems, ItemMutation, ItemRef, ItemSpaceKey, LocalFileStatus, MAX_ITEM_BATCH_BYTES,
+        ApplyItems, ItemMutation, ItemRef, ItemSpaceKey, LocalFileStatus, MAX_ITEM_COMMAND_BYTES,
         MAX_ITEM_MUTATIONS,
     },
     managed_files::{ManagedFileError, ManagedFiles},
@@ -24,6 +24,8 @@ use weft_core::{
 };
 
 pub const IMPORT_BATCH_NODES: usize = 64;
+/// Maximum source Items per legacy directory import, including its root; not a library limit.
+pub const MAX_DIRECTORY_IMPORT_ITEMS: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportPhase {
@@ -101,7 +103,7 @@ pub enum ImportError {
     DirectoryChanged { path: PathBuf },
     #[error("directory was encountered more than once: {path:?}")]
     RepeatedDirectory { path: PathBuf },
-    #[error("directory exceeds the Item space capacity")]
+    #[error("directory import exceeds its item or command capacity")]
     Capacity,
     #[error("filesystem operation failed for {path:?}: {error}")]
     Io {
@@ -394,6 +396,7 @@ impl Importer {
                     temp_id: format!("edge-{index}"),
                     parent,
                     child: ItemRef::Temp(temp_id.clone()),
+                    name: node.node.name.clone(),
                     properties: Default::default(),
                 });
             }
@@ -414,7 +417,7 @@ impl Importer {
             &request.mutations,
         ))
         .map_err(|_| ImportError::Protocol("mutation serialization failed"))?;
-        if request.mutations.len() > MAX_ITEM_MUTATIONS || payload.len() > MAX_ITEM_BATCH_BYTES {
+        if request.mutations.len() > MAX_ITEM_MUTATIONS || payload.len() > MAX_ITEM_COMMAND_BYTES {
             return Err(ImportError::Capacity);
         }
         self.cancel.check()?;
