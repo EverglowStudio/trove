@@ -1,10 +1,12 @@
 //! Shared Trove product bindings for native and WASM media hosts.
 
 mod convert;
+pub mod images;
 pub mod resources;
 pub mod source;
 pub mod types;
 
+pub use images::*;
 pub use resources::*;
 pub use source::{MediaByteSource, MediaReadCancellation};
 pub use types::*;

@@ -1,0 +1,167 @@
+import Foundation
+import QuartzCore
+import TroveFfiApple
+import UIKit
+
+/// Owned by the existing host, not a second product model or player. Rust owns
+/// view requests, frame timing, generation, source identity and resource budgets.
+@MainActor
+final class AppleImagePipeline {
+    let image: TroveImageSession
+    let imageView = UIImageView()
+    private let media: TroveMediaSession
+    private let decoder = ImageIODecoder()
+    private var input: Data?
+    private var inputLease: TroveMediaLease?
+    private var displayed: TroveImageWork?
+    private var loading: Task<Void, Error>?
+    private var rendering: Task<Void, Error>?
+    private var closing: Task<Void, Error>?
+    private var isClosed = false
+    private let startedAt = CACurrentMediaTime()
+    private(set) var realDecodes = 0
+    private(set) var firstDecodeLatencyMs: Double?
+    private(set) var firstSubmissionLatencyMs: Double?
+    private(set) var drawSubmissions = 0
+    private(set) var staleDrops = 0
+    private(set) var maximumRead = 0
+
+    init(media: TroveMediaSession) throws {
+        self.media = media
+        self.image = try TroveImageSession.open(media: media)
+        imageView.contentMode = .scaleAspectFit
+        imageView.isAccessibilityElement = true
+        imageView.accessibilityLabel = "Image preview"
+        imageView.backgroundColor = .clear
+    }
+
+    func load() async throws {
+        if let loading { return try await loading.value }
+        let task = Task { try await self.loadInput() }
+        loading = task
+        try await task.value
+    }
+
+    private func loadInput() async throws {
+        do {
+            let state = try await image.probe()
+            if state.derivative != nil { return }
+            guard let header = state.header else { throw MediaError.Integrity }
+            inputLease = try image.reserveInput()
+            var data = Data(capacity: Int(state.source.size))
+            var offset: UInt64 = 0
+            while offset < state.source.size {
+                if isClosed { throw MediaError.Cancelled }
+                let length = UInt32(min(1024 * 1024, state.source.size - offset))
+                // Scoped references release each Rust buffer and FFI copy before
+                // the next read; reserveInput accounts for transient copies.
+                let task = try media.readAt(generation: state.sourceGeneration, offset: offset,
+                    length: length, priority: .visible)
+                let buffer = try await task.wait()
+                try autoreleasepool {
+                    let copy = try buffer.copyBytes()
+                    guard copy.count == Int(length) else { throw MediaError.Integrity }
+                    data.append(copy)
+                }
+                maximumRead = max(maximumRead, Int(length))
+                offset += UInt64(length)
+            }
+            input = data
+            try inputLease?.finish()
+            if isClosed { throw MediaError.Cancelled }
+            let metadata = try await decoder.open(data, header: header)
+            if isClosed { throw MediaError.Cancelled }
+            try image.configure(metadata: metadata)
+        } catch {
+            image.reportFailure(generation: image.snapshot().generation, error: mediaError(error))
+            throw error
+        }
+    }
+
+    func setView(_ view: ImageViewport) async throws {
+        // Invalidates before waiting for any previous ImageIO operation to finish.
+        _ = try image.setView(view: view)
+        try await load()
+        if image.snapshot().derivative == nil { try await render() }
+    }
+
+    func setAnimating(_ animating: Bool) throws { try image.setAnimating(animating: animating) }
+
+    /// Feed the existing host CADisplayLink. A tick is not evidence of painting.
+    func tick(timestamp: CFTimeInterval) async throws {
+        if isClosed || rendering != nil || image.snapshot().derivative != nil { return }
+        if try image.advance(nowUs: UInt64(max(0, timestamp) * 1_000_000)) { try await render() }
+    }
+
+    private func render() async throws {
+        if let rendering { return try await rendering.value }
+        let task = Task { try await self.renderLatest() }
+        rendering = task
+        defer { rendering = nil }
+        try await task.value
+    }
+
+    private func renderLatest() async throws {
+        while !isClosed, let pass = try image.nextPass() {
+            var work: TroveImageWork? = try image.beginFrame(pass: pass)
+            let request = try work!.request()
+            var candidate: ImageIOFrame?
+            var drew = false
+            defer { candidate = nil; work = nil }
+            do {
+                candidate = try await decoder.decode(request)
+                realDecodes += 1
+                if firstDecodeLatencyMs == nil { firstDecodeLatencyMs = (CACurrentMediaTime() - startedAt) * 1000 }
+                guard let candidate else { throw MediaError.Backend }
+                try work!.decoded(width: UInt32(candidate.image.width), height: UInt32(candidate.image.height),
+                    durationUs: candidate.durationUs, retainedBytes: candidate.retainedBytes)
+                try work!.ensureCurrent()
+                // Same MainActor, no suspension between validation and assignment.
+                imageView.image = UIImage(cgImage: candidate.image, scale: 1, orientation: .up)
+                drew = true
+                _ = try work!.submitted(nowUs: UInt64(CACurrentMediaTime() * 1_000_000))
+                drawSubmissions += 1
+                if firstSubmissionLatencyMs == nil { firstSubmissionLatencyMs = (CACurrentMediaTime() - startedAt) * 1000 }
+                // UIKit's old CPU surface is detached before its accounting.
+                displayed = nil
+                displayed = work
+                work = nil
+            } catch {
+                if drew { imageView.image = nil; displayed = nil }
+                try work?.failed(error: mediaError(error))
+                if isCancellation(error) { staleDrops += 1 }
+                else { throw error }
+            }
+        }
+    }
+
+    func snapshot() -> ImageState { image.snapshot() }
+    func budget() -> BudgetUsage { media.snapshot().budget }
+
+    func close() async throws {
+        if let closing { return try await closing.value }
+        isClosed = true
+        image.beginClose()
+        let task = Task { @MainActor in
+            // Swift task cancellation is not ImageIO cancellation. Await actual
+            // serial decoder completion before closing inputs or releasing leases.
+            _ = await self.loading?.result
+            _ = await self.rendering?.result
+            await self.decoder.close()
+            self.imageView.image = nil
+            self.imageView.removeFromSuperview()
+            self.displayed = nil
+            self.input = nil
+            self.inputLease = nil
+            try await self.image.close()
+        }
+        closing = task
+        try await task.value
+    }
+
+    private func mediaError(_ error: Error) -> MediaError { (error as? MediaError) ?? .Backend }
+    private func isCancellation(_ error: Error) -> Bool {
+        guard let error = error as? MediaError else { return false }
+        switch error { case .Cancelled, .Stale, .Closed: return true; default: return false }
+    }
+}

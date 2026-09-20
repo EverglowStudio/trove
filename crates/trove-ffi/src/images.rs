@@ -1,0 +1,128 @@
+//! Additive M08 bindings. Register `mod images; pub use images::*;` in lib.rs.
+//! Existing M04 media bindings remain the byte source and budget owner.
+pub mod types;
+pub use types::*;
+
+use crate::{MediaError, MediaReadCancellation, TroveMediaLease, TroveMediaSession};
+use futures::StreamExt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use uniffi::async_runtime::BoxStream;
+use weft_media::images as image;
+
+#[uniffi::export]
+pub async fn is_image_source(media: Arc<TroveMediaSession>) -> Result<bool, MediaError> {
+    image::is_image_source(&media.inner)
+        .await
+        .map_err(Into::into)
+}
+
+#[derive(uniffi::Object)]
+pub struct TroveImageSession {
+    inner: Arc<image::ImageSession>,
+}
+
+#[uniffi::export]
+impl TroveImageSession {
+    #[uniffi::constructor]
+    pub fn open(media: Arc<TroveMediaSession>) -> Result<Arc<Self>, MediaError> {
+        Ok(Arc::new(Self {
+            inner: image::ImageSession::open(media.inner.clone())?,
+        }))
+    }
+    pub fn snapshot(&self) -> ImageState {
+        self.inner.snapshot().into()
+    }
+    pub fn states(&self) -> BoxStream<'static, Result<ImageState, MediaError>> {
+        Box::pin(self.inner.states().map(|state| Ok(state.into())))
+    }
+    pub async fn probe(&self) -> Result<ImageState, MediaError> {
+        Ok(self.inner.probe().await?.into())
+    }
+    pub fn reserve_input(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
+        Ok(Arc::new(TroveMediaLease {
+            inner: Mutex::new(self.inner.reserve_input()?),
+        }))
+    }
+    pub fn reserve_probe_surface(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
+        Ok(Arc::new(TroveMediaLease {
+            inner: Mutex::new(self.inner.reserve_probe_surface()?),
+        }))
+    }
+    pub fn configure(&self, metadata: ImageMetadata) -> Result<(), MediaError> {
+        self.inner.configure(metadata.into()).map_err(Into::into)
+    }
+    pub fn set_view(&self, view: ImageViewport) -> Result<ImageState, MediaError> {
+        Ok(self.inner.set_view(view.into())?.into())
+    }
+    pub fn next_pass(&self) -> Result<Option<ImagePass>, MediaError> {
+        Ok(self.inner.next_pass()?.map(Into::into))
+    }
+    pub fn begin_frame(&self, pass: ImagePass) -> Result<Arc<TroveImageWork>, MediaError> {
+        Ok(Arc::new(TroveImageWork {
+            inner: Mutex::new(self.inner.begin_frame(pass.into())?),
+        }))
+    }
+    pub fn set_animating(&self, animating: bool) -> Result<(), MediaError> {
+        self.inner.set_animating(animating).map_err(Into::into)
+    }
+    pub fn advance(&self, now_us: u64) -> Result<bool, MediaError> {
+        self.inner.advance(now_us).map_err(Into::into)
+    }
+    pub fn report_failure(&self, generation: u64, error: MediaError) {
+        self.inner.report_failure(generation, error.into());
+    }
+    pub fn begin_close(&self) {
+        self.inner.begin_close();
+    }
+    pub async fn close(&self) -> Result<(), MediaError> {
+        self.inner.close().await.map_err(Into::into)
+    }
+}
+
+/// The host must destroy its pixels before disposing this accounting handle.
+#[derive(uniffi::Object)]
+pub struct TroveImageWork {
+    inner: Mutex<image::ImageWork>,
+}
+
+impl TroveImageWork {
+    fn lock(&self) -> Result<MutexGuard<'_, image::ImageWork>, MediaError> {
+        self.inner.lock().map_err(|_| MediaError::Worker)
+    }
+}
+
+#[uniffi::export]
+impl TroveImageWork {
+    pub fn request(&self) -> Result<ImageDecodeRequest, MediaError> {
+        Ok(self.lock()?.request().into())
+    }
+    pub fn reserved_bytes(&self) -> Result<u64, MediaError> {
+        Ok(self.lock()?.reserved_bytes())
+    }
+    pub fn cancellation(&self) -> Result<Arc<MediaReadCancellation>, MediaError> {
+        Ok(Arc::new(MediaReadCancellation {
+            inner: self.lock()?.cancellation(),
+        }))
+    }
+    pub fn ensure_current(&self) -> Result<(), MediaError> {
+        self.lock()?.ensure_current().map_err(Into::into)
+    }
+    pub fn decoded(
+        &self,
+        width: u32,
+        height: u32,
+        duration_us: Option<u64>,
+        retained_bytes: u64,
+    ) -> Result<(), MediaError> {
+        self.lock()?
+            .decoded(width, height, duration_us, retained_bytes)
+            .map_err(Into::into)
+    }
+    pub fn submitted(&self, now_us: u64) -> Result<ImageReceipt, MediaError> {
+        Ok(self.lock()?.submitted(now_us)?.into())
+    }
+    pub fn failed(&self, error: MediaError) -> Result<(), MediaError> {
+        self.lock()?.failed(error.into());
+        Ok(())
+    }
+}
