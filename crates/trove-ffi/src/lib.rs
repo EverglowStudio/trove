@@ -1,9 +1,9 @@
 //! Shared Trove product bindings for native and WASM media hosts.
 
 mod convert;
-mod resources;
-mod source;
-mod types;
+pub mod resources;
+pub mod source;
+pub mod types;
 
 pub use resources::*;
 pub use source::{MediaByteSource, MediaReadCancellation};
@@ -102,10 +102,10 @@ impl TroveMediaSession {
 }
 
 #[cfg(unix)]
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveMediaSession {
     /// Ordinary file identity is a checked local version, never a content hash.
-    #[uniffi::constructor]
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub async fn open_file(path: String) -> Result<Arc<Self>, MediaError> {
         let source = tokio::task::spawn_blocking(move || weft_media::LocalFileSource::open(path))
             .await

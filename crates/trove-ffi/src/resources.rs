@@ -23,10 +23,10 @@ impl TroveMediaReadTask {
 impl TroveMediaReadTask {
     pub fn cancel(&self) {
         self.cancel.cancel();
-        if let Ok(task) = self.task.lock() {
-            if let Some(task) = task.as_ref() {
-                task.cancel();
-            }
+        if let Ok(task) = self.task.lock()
+            && let Some(task) = task.as_ref()
+        {
+            task.cancel();
         }
     }
 

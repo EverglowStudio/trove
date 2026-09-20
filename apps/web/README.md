@@ -1,0 +1,179 @@
+# Trove Web media host
+
+This React/Bun/Vite/Tailwind application consumes the real `trove-ffi` WASM
+bindings shared with Apple. `packages/media-ui` is the presentation layer.
+The browser owns file selection, ephemeral navigation, input drafts, native HTML
+surfaces and platform I/O. `TroveMediaSession` owns playback intent, observed
+state, request sequence, generation, cancellation, admission and close. There is
+no TypeScript business RPC, mock media runtime or handwritten binding declaration.
+
+The host imports `target/bindings/wasm/src/ffi/browser/index.js`. Its `ready`
+promise initializes the generated WASM host; the `trove_ffi` namespace is the
+actual generated API. Missing or stale artifacts fail the build. The generator
+comes from the Weft checkout selected by Cargo, through M04's shared
+`tools/apple_sources.py`; no sibling worktree or separately cloned fork is used.
+
+## Current surface and source contract
+
+- Local selection retains an immutable `File` snapshot with an opaque unique
+  identity. Filename, path and modification time are never used as a content
+  hash. Rust reads the real source prefix before choosing an HTML surface;
+  subsequent platform reads use an object URL for that same retained snapshot.
+  File contents are not uploaded. Changing the underlying file may make browser
+  snapshot reads fail; the host never silently reopens its path.
+- Source callbacks return exactly the original descriptor and at most 256 KiB
+  per call. File reads cannot be aborted, so cancellation waits for the actual
+  `arrayBuffer()` operation. Range reads abort fetch and drain its reader before
+  completing. The generated cancellation object is disposed in `finally` after
+  its observer finishes. A cancelled token does not erase a rejected File read
+  or a typed integrity/version failure during drain. Only a rejection identical
+  to this adapter's aborted fetch signal reason is classified as cancellation.
+  Successful File reads check cancellation after length validation. A session
+  read requests at most 1 MiB.
+- A remote preview requires an explicit same-origin path without credentials,
+  query or fragment, a strong quoted ETag, and a fixed size from 1 byte to 8 MiB. Each read
+  sends `Range` and `If-Match`, with `credentials: same-origin`, `mode:
+  same-origin`, `redirect: error` and `cache: no-store`. The response must be 206
+  with the exact ETag, Content-Range, Content-Length and an unencoded body.
+  There is no direct CDN fallback, redirect following or renewable URL claim.
+  Authentication belongs to the same-origin server session; the UI does not
+  accept or store credentials. Deployment must explicitly serve/proxy that
+  stable channel on the application's origin.
+- Small remote media is materialized through Rust `readAt`, not handed to HTML
+  as a mutable URL. It keeps Rust buffers until their copied chunks have been
+  consumed, reserves compressed leases for chunks/FFI copy peaks and the second
+  Blob allocation, and drops temporary chunks before releasing their leases.
+  The resident Blob lease remains charged after `finish()` until the element is
+  detached, its source cleared, and the object URL revoked. At the 8 MiB limit,
+  eight retained Rust buffers + 8 MiB chunks + 8 MiB Blob + 2 MiB temporary copy
+  allowance + one source block remain below the 32 MiB compressed admission
+  limit. This is not a browser RSS bound.
+- Native image/video decoding and GPU allocations are browser-owned and opaque.
+  Their memory is **unknown**, not reported as zero, and is not covered by a
+  decoded-memory guarantee. M05 does not predecode large photos or implement
+  image tiling, full video backends, track selection, hardware-decode detection
+  or long remote playback. Those remain M07–M09 work. Local native video is
+  read on demand and is not assembled into a whole-file JS buffer.
+- Format signatures only select a candidate browser surface. `load` or
+  `loadeddata` supplies the actual opened evidence; `playing`, `pause`,
+  `waiting`, `ended`, `ratechange` and `seeked` supply platform observations.
+  `requestVideoFrameCallback` reports presentation callbacks, not measured FPS
+  or proof of physical display. Codec, hardware decoding and decoder memory
+  remain unknown. Capability is not inferred from a filename or a manifest.
+- Each handler echoes its request's sequence **and** generation. A seek replaces
+  the native element, cancels old listeners/frame callbacks and releases old
+  source materialization before opening the requested generation. Rust rejects
+  stale reports. UI controls never write observed playback state.
+- Close keeps the backend stream alive while Rust cancels reads. The backend
+  clears the native surface and object URLs before acknowledging `Closed`;
+  `session.close()` waits for actual source drain. Only then are streams and
+  the generated session disposed. Cleanup failures stay visible. Page exit
+  starts the same cleanup but cannot promise async completion after the browser
+  destroys the page. No worker/OPFS state machine has been added.
+
+## Central integration commands
+
+M04 owns `crates/trove-ffi`, root Cargo configuration and `tools/apple_sources.py`.
+Integrate M04 and M05 into the same Trove checkout first. The coordinator pins
+all four Weft/UniFFI dependencies to one published Weft revision containing M01
+and the UniFFI ordinary-error-value fix, then generates Cargo.lock centrally.
+The M01 baseline `23403182c0c4c73dd988b16af4527af4856bdcb1` predates that runtime
+fix. Publish the fork, update Weft's gitlink, and pin Trove to the resulting
+complete Weft revision before generating the M05 validation artifact.
+Do not run this application against the old V05-only Cargo graph. M01 source
+reference is the official `weft/crates/weft-media` checkout; its development
+worktree is no longer an integration dependency.
+
+The following commands are for the coordinating agent, from that integrated
+Trove checkout. The central run passed all 18 real Chrome contracts on 2026-09-20, including
+active-file replacement, plus type checking and contract/production builds. Set `TROVE_WEB_TARGET` to the
+coordinator's assigned Cargo cache and `TROVE_MEDIA_CORPUS` to the existing M02
+corpus directory containing `manifest.json`; neither is discovered by guessing a
+neighboring worktree. Cargo caches must not be written by concurrent builds.
+
+```sh
+export CARGO_BUILD_JOBS=2
+export CARGO_INCREMENTAL=0
+: "${TROVE_WEB_TARGET:?Set the centrally assigned Cargo cache}"
+: "${TROVE_MEDIA_CORPUS:?Set the existing M02 corpus directory}"
+python3 tools/web-bindings.py sources
+python3 tools/web-bindings.py build --target-dir "$TROVE_WEB_TARGET"
+bun install
+python3 tools/web-bindings.py --offline check
+bun run web:typecheck
+bun run --cwd apps/web build:contract
+bun run web:test
+```
+
+The first `bun install` creates the lock centrally. Subsequent installs should
+use `bun install --frozen-lockfile`. The preparation command neither installs
+Rust targets nor invokes browser installers: required Rust/WASM toolchain tools
+and installed Chrome must already be prepared by the coordinator. It limits
+Cargo to two jobs and disables incremental builds. `--offline` can precede
+`build` when every dependency is already cached.
+
+After those central preparation steps, the selected P1 contracts and existing
+media/HTTP regression entry are:
+
+```sh
+bun run --cwd apps/web test:browser e2e/error-fields.spec.ts e2e/source-errors.spec.ts e2e/media.spec.ts e2e/switching.spec.ts
+```
+
+`error-fields.spec.ts` sends generated `MediaError` instances in ordinary
+`BackendEvent.Failed` and `BackendEvent.Closed` fields through real WASM, then
+checks generated classes in snapshots, state streams and retained close
+results, including null and repeated close. The host keeps the generated class
+contract; no cast, string substitute or alternative business DTO is used.
+
+For the ordinary application, use `bun run web:dev` (127.0.0.1:5186), or
+`bun run web:build` followed by `bun run --cwd apps/web preview`
+(127.0.0.1:4186). Both serve COOP/COEP/CORP headers. The generated WASM backend
+runs in the same browser realm; no worker, SharedArrayBuffer or OPFS requirement
+is invented. Actual browser isolation and initialization are checked by the
+contracts. Production hosting must serve `.wasm` as `application/wasm`.
+
+## Evidence and limits
+
+`tools/web-bindings.py` invalidates the previous receipt before generating,
+checks the actual generated host's FFI/media/UniFFI dependencies, hashes its
+JS/declarations/WASM/host manifests, and rejects source changes during generation.
+The receipt is `.artifacts/web/bindings.json`; build logs and source evidence
+remain in the adjacent ignored artifact directory. This proves artifact origin,
+not successful playback. No credentials or media bytes are recorded there.
+
+Chrome contracts use the actual application and installed `chrome` channel,
+one worker, no retries, and no build/install in the runner. A separate
+`build:contract` exposes the actual generated session, namespace `ready` promise
+and application source adapter for assertions;
+it does not substitute Rust or synthesize successful backend observations.
+The default build excludes this diagnostic entry. Both builds use the identical
+WASM artifact and platform host code.
+
+Contracts check the downloaded WASM bytes against the receipt, M02 input
+hashes/sizes, native image load, actual video playback and seek, stale generation
+and sequence rejection, corrupt input, repeated close/reopen and released
+resources. A negative test deliberately injects a stale event; it is not
+successful playback evidence. The HTTP fixture is a real loopback Node server
+on port 4196, reached through the contract preview's explicit same-origin proxy.
+It checks actual Range/If-Match requests, serves real corpus bytes and exercises
+changed versions, malformed ranges, redirects and cancellation. It does not
+replace `fetch`, source callbacks, Rust or the media decoder.
+
+`source-errors.spec.ts` additionally gates the browser File boundary and injects
+a rejected `arrayBuffer()` or short result. The actual source adapter, generated
+cancellation object, Rust read task, reservations and close remain in use. Its
+four contracts cover rejection before cancellation, rejection and integrity
+failure after cancellation, and a successful read drained after cancellation.
+They require close to wait for the gate, retain real errors on repeated close,
+and release the reservation only after drain. This is deterministic platform
+fault injection, not evidence of a physical disk failure. The existing real
+HTTP slow-response contract separately checks this adapter's fetch abort.
+
+Reports, traces and desktop/320px screenshots are written under
+`.artifacts/web/`. Ordinary app builds have no fixture proxy. No account, NAS,
+external CDN, codec matrix, reliable browser RSS or long-video renewal result is
+claimed. The 2026-09-20 central run passed generation, type checking, 18 installed-Chrome
+contracts and production build. Computer-use verification additionally opened a
+local image, replaced the active image directly with a video, observed actual
+playback, and closed the session. These checks do not establish the deferred
+capabilities above.

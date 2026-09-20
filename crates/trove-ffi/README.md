@@ -124,3 +124,13 @@ No fork checkout, generator copy or temporary probe is shipped in Trove.
 Native, WASM, generated bindings and actual platform checks are run centrally by
 the coordinating agent. Source preparation is not a passed compilation or runtime
 claim. The root Cargo manifest pins the published M01-containing Weft revision; source receipts record its exact resolved runtime, macros and generator.
+
+## Target-specific exports
+
+Apple generation explicitly enables the `native-file-bindings` Cargo feature.
+It exports the Unix `open_file` constructor; the ordinary Rust Unix method
+remains available without that feature. Browser generation uses the default
+feature set and exports `open_source` with the retained callback contract.
+This keeps the native metadata and generated WASM host on the same available
+API. The exported type/resource/source modules are public because the generated
+Rust host invokes their canonical module paths. The root re-exports remain.

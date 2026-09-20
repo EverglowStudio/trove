@@ -128,7 +128,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
     run(["cargo", "build", "--locked", "--manifest-path", manifest], evidence, "generator", env=env)
     command = [Path(env["CARGO_TARGET_DIR"]) / "debug/weft-bindgen", "artifacts", "build",
                "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
-               "--managed-layout", "--package-dir", OUT / "bindings", "--no-format"]
+               "--cargo-feature", "native-file-bindings", "--managed-layout", "--package-dir", OUT / "bindings", "--no-format"]
     for target in targets:
         command += ["--apple-target", target]
     run(command, evidence, "bindings", env=env)
