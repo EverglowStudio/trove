@@ -60,10 +60,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "anstream"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "824a212faf96e9acacdbd09febd34438f8f711fb84e09a8916013cd7815ca28d"
+dependencies = [
+ "anstyle",
+ "anstyle-parse",
+ "anstyle-query",
+ "anstyle-wincon",
+ "colorchoice",
+ "is_terminal_polyfill",
+ "utf8parse",
+]
+
+[[package]]
 name = "anstyle"
 version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
+
+[[package]]
+name = "anstyle-parse"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52ce7f38b242319f7cabaa6813055467063ecdc9d355bbb4ce0c68908cd8130e"
+dependencies = [
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle-query"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "anstyle-wincon"
+version = "3.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
+dependencies = [
+ "anstyle",
+ "once_cell_polyfill",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "anyhow"
@@ -247,6 +291,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-buffer"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "buffa"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -343,6 +396,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "chardetng"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -363,6 +427,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap"
+version = "4.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa8876b300ab35ba921adea3dfd70157a46249b33f95c9084ae5709785478946"
+dependencies = [
+ "clap_builder",
+ "clap_derive",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9c751b79415d4e559e3d1fcf128e09e720eb673a06d26cf6f392d37d75b66e0"
+dependencies = [
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -372,6 +476,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -379,6 +489,12 @@ checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.20",
 ]
+
+[[package]]
+name = "colorchoice"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "combine"
@@ -393,7 +509,7 @@ dependencies = [
 [[package]]
 name = "connectrpc"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "async-trait",
  "base64",
@@ -430,7 +546,7 @@ dependencies = [
 [[package]]
 name = "connectrpc-build"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "buffa",
@@ -442,7 +558,7 @@ dependencies = [
 [[package]]
 name = "connectrpc-codegen"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "buffa",
@@ -553,6 +669,24 @@ checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
  "typenum",
+]
+
+[[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
+name = "ctutils"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+dependencies = [
+ "cmov",
 ]
 
 [[package]]
@@ -695,8 +829,19 @@ version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
- "block-buffer",
- "crypto-common",
+ "block-buffer 0.10.4",
+ "crypto-common 0.1.7",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "ctutils",
 ]
 
 [[package]]
@@ -816,6 +961,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "etcetera"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de48cc4d1c1d97a20fd819def54b890cadde72ed3ad0c614822a0a433361be96"
+dependencies = [
+ "cfg-if",
  "windows-sys 0.61.2",
 ]
 
@@ -1056,7 +1211,7 @@ dependencies = [
 [[package]]
 name = "generic-btree"
 version = "0.10.7"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "arref",
  "heapless 0.9.3",
@@ -1102,6 +1257,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -1263,6 +1419,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1306,6 +1480,15 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "hybrid-array"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+dependencies = [
+ "typenum",
+]
 
 [[package]]
 name = "hyper"
@@ -1560,6 +1743,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 
 [[package]]
+name = "is_terminal_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
 name = "itertools"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1736,7 +1925,7 @@ dependencies = [
 [[package]]
 name = "loro"
 version = "1.16.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "enum-as-inner 0.6.1",
  "generic-btree",
@@ -1751,7 +1940,7 @@ dependencies = [
 [[package]]
 name = "loro-common"
 version = "1.16.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "arbitrary",
  "enum-as-inner 0.6.1",
@@ -1768,7 +1957,7 @@ dependencies = [
 [[package]]
 name = "loro-delta"
 version = "1.13.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "arrayvec",
  "enum-as-inner 0.5.1",
@@ -1779,7 +1968,7 @@ dependencies = [
 [[package]]
 name = "loro-internal"
 version = "1.16.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "append-only-bytes",
  "arref",
@@ -1825,7 +2014,7 @@ dependencies = [
 [[package]]
 name = "loro-kv-store"
 version = "1.16.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "bytes",
  "ensure-cov",
@@ -1841,7 +2030,7 @@ dependencies = [
 [[package]]
 name = "loro-rle"
 version = "1.6.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "append-only-bytes",
  "num",
@@ -1857,7 +2046,7 @@ checksum = "3f3d053a135388e6b1df14e8af1212af5064746e9b87a06a345a7a779ee9695a"
 [[package]]
 name = "loro_fractional_index"
 version = "1.13.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "once_cell",
  "rand 0.8.8",
@@ -1982,6 +2171,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2139,6 +2338,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "once_cell_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openssl-probe"
@@ -2496,6 +2701,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
+dependencies = [
+ "chacha20",
+ "getrandom 0.4.3",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rand_chacha"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2532,6 +2748,12 @@ checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rand_xoshiro"
@@ -3133,7 +3355,18 @@ checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
- "digest",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -3257,7 +3490,7 @@ dependencies = [
 [[package]]
 name = "sqlite-wasm-vfs"
 version = "0.2.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "indexed_db_futures",
  "js-sys",
@@ -3277,6 +3510,7 @@ checksum = "378620ccc25c62c89d8be1c819e76a88d59bdcc3304733330788948e619bfd71"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
+ "sqlx-postgres",
  "sqlx-sqlite",
 ]
 
@@ -3303,14 +3537,17 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
- "sha2",
+ "serde_json",
+ "sha2 0.10.9",
  "smallvec",
  "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3341,12 +3578,48 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "sqlx-core",
+ "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "sqlx-postgres"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a2bdd6e83f6b3ea525ca9fee568030508b58355a43d0b2c1674d5f79dcd65e"
+dependencies = [
+ "atoi",
+ "base64",
+ "bitflags",
+ "byteorder",
+ "crc",
+ "dotenvy",
+ "etcetera",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "hex",
+ "hkdf",
+ "hmac",
+ "itoa",
+ "log",
+ "md-5",
+ "memchr",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "smallvec",
+ "sqlx-core",
+ "stringprep",
+ "thiserror 2.0.20",
+ "tracing",
+ "whoami",
 ]
 
 [[package]]
@@ -3384,6 +3657,17 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stringprep"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
+dependencies = [
+ "unicode-bidi",
+ "unicode-normalization",
+ "unicode-properties",
+]
 
 [[package]]
 name = "strsim"
@@ -3806,6 +4090,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "trove-management"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "blake3",
+ "buffa",
+ "chrono",
+ "clap",
+ "connectrpc",
+ "connectrpc-build",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-normalization",
+ "uuid",
+ "weft-core",
+ "weft-host-logging",
+ "weft-ingest",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
+ "weft-storage",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3830,6 +4146,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3843,6 +4165,12 @@ checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
 
 [[package]]
 name = "unicode-width"
@@ -3859,7 +4187,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 [[package]]
 name = "uniffi"
 version = "0.32.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "uniffi_core",
@@ -3870,7 +4198,7 @@ dependencies = [
 [[package]]
 name = "uniffi_core"
 version = "0.32.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "async-compat",
@@ -3890,7 +4218,7 @@ dependencies = [
 [[package]]
 name = "uniffi_internal_macros"
 version = "0.32.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -3902,7 +4230,7 @@ dependencies = [
 [[package]]
 name = "uniffi_macros"
 version = "0.32.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "camino",
  "fs-err",
@@ -3918,7 +4246,7 @@ dependencies = [
 [[package]]
 name = "uniffi_meta"
 version = "0.32.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "quote",
@@ -3931,7 +4259,7 @@ dependencies = [
 [[package]]
 name = "uniffi_pipeline"
 version = "0.32.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "anyhow",
  "heck 0.5.0",
@@ -3963,6 +4291,12 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
+
+[[package]]
+name = "utf8parse"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
@@ -4136,7 +4470,7 @@ dependencies = [
 [[package]]
 name = "weft-archive"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "async-stream",
  "blake3",
@@ -4155,7 +4489,7 @@ dependencies = [
 [[package]]
 name = "weft-core"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "async-stream",
  "blake3",
@@ -4179,7 +4513,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.20",
  "tokio",
@@ -4198,9 +4532,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-host-logging"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "weft-ingest"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
+dependencies = [
+ "blake3",
+ "futures",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "weft-core",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
+ "weft-storage",
+]
+
+[[package]]
 name = "weft-media"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "async-stream",
  "bytes",
@@ -4214,9 +4578,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-plugin-host"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
+dependencies = [
+ "connectrpc",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "weft-plugin-sdk",
+]
+
+[[package]]
+name = "weft-plugin-sdk"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
+dependencies = [
+ "async-stream",
+ "buffa",
+ "connectrpc",
+ "connectrpc-build",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "weft-route-client"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "bytes",
  "reqwest",
@@ -4230,7 +4625,7 @@ dependencies = [
 [[package]]
 name = "weft-storage"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "blake3",
  "futures",
@@ -4244,6 +4639,7 @@ dependencies = [
  "sqlite-wasm-rs",
  "sqlite-wasm-vfs",
  "thiserror 2.0.20",
+ "tokio",
  "unicode-normalization",
  "uniffi_core",
  "uuid",
@@ -4252,7 +4648,7 @@ dependencies = [
 [[package]]
 name = "weft-ui"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=160c6c19d3bf4cf313ad2ba36ac645c8fa93784a#160c6c19d3bf4cf313ad2ba36ac645c8fa93784a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=be2beea242918baafd92afd4789a251fe0865768#be2beea242918baafd92afd4789a251fe0865768"
 dependencies = [
  "async-stream",
  "futures",
@@ -4261,6 +4657,12 @@ dependencies = [
  "uniffi_core",
  "weft-core",
 ]
+
+[[package]]
+name = "whoami"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626c4bac6755d76ffc12cb01b2eac751db1996b9e0041de9aa02c8c211ddc82c"
 
 [[package]]
 name = "winapi-util"

@@ -1,0 +1,21 @@
+//! Trove identities, explicit provider execution, and typed management transport.
+#[allow(clippy::all)]
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"));
+}
+pub use proto::trove::management::v1 as api;
+
+#[cfg(unix)]
+mod error;
+#[cfg(unix)]
+pub mod rpc;
+#[cfg(unix)]
+mod runtime;
+#[cfg(unix)]
+mod store;
+#[cfg(unix)]
+pub use error::{Error, Failure, Result};
+#[cfg(unix)]
+pub use runtime::{Execution, Management};
+#[cfg(unix)]
+pub use store::ManagementStore;

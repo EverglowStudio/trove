@@ -1,0 +1,309 @@
+use std::{
+    path::PathBuf,
+    process::{Output, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+use trove_management::{Management, ManagementStore, api};
+use weft_core::{
+    files::FileStore, managed_files::ManagedFiles, routes::RouteRuntime, service::Owner,
+};
+use weft_host_logging::Logging;
+use weft_ingest::{Config, IngestRuntime};
+use weft_plugin_host::{Endpoint, Executable, Host, Registration};
+use weft_plugin_sdk::*;
+use weft_storage::Store;
+pub const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
+
+#[allow(dead_code)] // Shared by the targeted SQLite/PostgreSQL contracts.
+pub async fn lock_metadata(store: &Store) -> sea_orm::DatabaseTransaction {
+    use sea_orm::{
+        ConnectionTrait, TransactionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    let tx = store.connection().begin().await.unwrap();
+    let updated = tx
+        .execute(
+            Query::update()
+                .table(Alias::new("trove_management_metadata"))
+                .value(Alias::new("sequence"), Expr::col(Alias::new("sequence")))
+                .and_where(Expr::col(Alias::new("id")).eq(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    tx
+}
+
+#[allow(dead_code)]
+pub async fn hold_pool(store: &Store) -> Vec<sea_orm::DatabaseTransaction> {
+    use sea_orm::{DbBackend, TransactionTrait};
+    let connection = store.connection();
+    let capacity = match connection.get_database_backend() {
+        DbBackend::Sqlite => connection
+            .get_sqlite_connection_pool()
+            .options()
+            .get_max_connections(),
+        #[cfg(feature = "postgres")]
+        DbBackend::Postgres => connection
+            .get_postgres_connection_pool()
+            .options()
+            .get_max_connections(),
+        _ => unreachable!("contract database"),
+    };
+    let mut transactions = Vec::new();
+    for _ in 0..capacity {
+        transactions.push(connection.begin().await.unwrap());
+    }
+    transactions
+}
+
+#[allow(dead_code)]
+pub async fn route_counts(h: &Harness, active: usize, queued: usize) {
+    let mut status = h.routes.status();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = status.borrow().clone();
+            if current.active_leases == active && current.queued_leases == queued {
+                return;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+pub struct Fixture;
+impl Plugin for Fixture {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: "management-fixture".into(),
+            artifact: "v1".into(),
+            capabilities: vec!["resolve".into(), "read".into()],
+            ..Default::default()
+        }
+    }
+    async fn resolve(
+        &self,
+        call: Call,
+        request: ResolveRequest,
+    ) -> Result<ResolveResponse, ConnectError> {
+        let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
+        assert_eq!(context["route"]["kind"], "direct");
+        if request.target == "auth-failure" {
+            return Err(ConnectError::unauthenticated(
+                "fixture authentication rejected",
+            ));
+        }
+        Ok(ResolveResponse {
+            invocation: Some(call.invocation).into(),
+            target: Some(Target {
+                id: request.target,
+                display_name: "fixture.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+    }
+    async fn discover(
+        &self,
+        _: Call,
+        _: DiscoverRequest,
+    ) -> Result<DiscoverResponse, ConnectError> {
+        Err(ConnectError::unimplemented("file fixture"))
+    }
+    async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
+        if request.target.id == "blocked" {
+            let _event =
+                tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
+                    .await
+                    .unwrap();
+            call.cancelled.cancelled().await;
+            return Err(ConnectError::canceled("fixture cancelled"));
+        }
+        let stream = async_stream::try_stream! {
+            yield ReadFrame { invocation:Some(call.invocation.clone()).into(), sequence:1, offset:0,
+                data:CONTENT.to_vec(), ..Default::default() };
+            yield ReadFrame { invocation:Some(call.invocation).into(), sequence:2, offset:CONTENT.len() as u64,
+                complete:true, ..Default::default() };
+        };
+        Ok(Box::pin(stream))
+    }
+}
+pub fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+pub fn mutation(source: api::Source) -> api::Mutation {
+    api::Mutation {
+        command_id: id(),
+        record: Some(api::Record {
+            value: Some(api::record::Value::Source(source.into())),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+pub fn start(command_id: &str) -> api::Start {
+    api::Start {
+        command_id: command_id.into(),
+        anonymous: true,
+        route: Some(api::RouteChoice {
+            selection: Some(api::route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+pub struct Harness {
+    pub root: tempfile::TempDir,
+    pub url: String,
+    pub platform: Arc<Store>,
+    pub files: Arc<ManagedFiles>,
+    pub host: Arc<Host>,
+    pub route_owner: Arc<Owner>,
+    pub routes: Arc<RouteRuntime>,
+    pub logging: Arc<Logging>,
+    pub ingest: Arc<IngestRuntime>,
+    pub management: Arc<Management>,
+    pub socket: PathBuf,
+    pub transport_stop: CancellationToken,
+    pub server: tokio::task::JoinHandle<std::io::Result<()>>,
+    pub events: tokio::net::UnixListener,
+}
+impl Harness {
+    #[allow(dead_code)] // Shared with the separate feed integration executable.
+    pub async fn finish(self) -> Option<String> {
+        self.transport_stop.cancel();
+        self.server.await.unwrap().unwrap();
+        let error = self.management.close().await.err().map(|e| e.id);
+        self.host.close().await.unwrap();
+        self.routes.close().await.unwrap();
+        self.route_owner.close().await.unwrap();
+        self.files.close().await.unwrap();
+        self.logging.close().await.unwrap();
+        drop(self.management);
+        drop(self.ingest);
+        Arc::try_unwrap(self.platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        error
+    }
+    pub async fn open() -> Self {
+        Self::database(None).await
+    }
+    pub async fn database(database: Option<String>) -> Self {
+        // Keep UDS paths below macOS sockaddr_un's limit.
+        let root = tempfile::Builder::new()
+            .prefix("p17-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let url =
+            database.unwrap_or_else(|| format!("sqlite:{}", root.path().join("data.db").display()));
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let route_owner = Owner::open(&url).await.unwrap();
+        let routes = route_owner.attach_routes(None).await.unwrap();
+        let files = Arc::new(ManagedFiles::new(
+            FileStore::open(root.path().join("cas")).unwrap(),
+        ));
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.path().join("staging"),
+                Config {
+                    lease_ms: 3000,
+                    call_timeout: Duration::from_secs(15),
+                    max_staging_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let host = Arc::new(Host::new());
+        let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
+        let events_path = root.path().join("events.sock");
+        let events = tokio::net::UnixListener::bind(&events_path).unwrap();
+        let mut executable = Executable::new(std::env::current_exe().unwrap());
+        executable.args = vec![
+            "--exact".into(),
+            "fixture_plugin".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+        ];
+        executable
+            .env
+            .insert("TROVE_FIXTURE_EVENTS".into(), events_path.into_os_string());
+        let plugin = host
+            .register(Registration {
+                plugin_id: "management-fixture".into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::Executable(executable),
+                startup_timeout: Duration::from_secs(15),
+                shutdown_timeout: Duration::from_secs(3),
+            })
+            .await
+            .unwrap();
+        let management = Arc::new(Management::new(
+            store,
+            platform.clone(),
+            ingest.clone(),
+            host.clone(),
+            Some(routes.clone()),
+            logging.clone(),
+        ));
+        management.attach_plugin(plugin).await.unwrap();
+        let socket = root.path().join("management.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let transport_stop = CancellationToken::new();
+        let server = tokio::spawn(trove_management::rpc::serve_local(
+            management.clone(),
+            listener,
+            transport_stop.clone(),
+        ));
+        Self {
+            root,
+            url,
+            platform,
+            files,
+            host,
+            route_owner,
+            routes,
+            logging,
+            ingest,
+            management,
+            socket,
+            transport_stop,
+            server,
+            events,
+        }
+    }
+    pub async fn cli(&self, args: &[&str], bytes: &[u8]) -> Output {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_trove"))
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}

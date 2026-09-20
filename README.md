@@ -10,6 +10,10 @@ Apple video uses Weft's independent AVFoundation adapter; original MKV remains u
 
 See [the media binding contract](crates/trove-ffi/README.md), [media UI contracts and support matrix](tools/media-ui/README.md), [Apple build/runtime instructions](apps/apple/README.md), and the [video validation scope](apps/apple/VIDEO.md).
 
+## Native management
+
+[`trove-management`](crates/trove-management/README.md) provides typed Connect management and the `trove --socket PATH` CLI for accounts, sources, subscriptions, associations, credentials, provider execution and durable ingest. Native execution, cancellation and close are owned by Rust; the module does not start a background scheduler or add management controls to the media UI. Credentials and explicit route configuration remain local to their configured node.
+
 ## Item library
 
 `trove_core::library::Library::new(client, workspace_id)` uses the fixed `trove` application namespace. `apply(command_id, expected_version, mutations)` accepts Weft's typed `ItemMutation` values, including titles, JSON properties and `Link`/`Unlink`; document body text uses the independent Item body API. `get`, `children`, `parents`, `state` and `watch` delegate to the typed Client API over the existing direct, IPC or Connect transport. There is no application namespace override or second business protocol.

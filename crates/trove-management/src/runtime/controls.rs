@@ -1,0 +1,97 @@
+use super::*;
+
+impl Management {
+    pub async fn routes(&self) -> Result<RouteList> {
+        let catalog = self
+            .platform
+            .route_catalog()
+            .await
+            .map_err(weft_core::routes::RouteError::from)?;
+        let status = self
+            .routes
+            .as_ref()
+            .map(|runtime| runtime.status().borrow().clone());
+        Ok(RouteList {
+            nodes: catalog
+                .active
+                .nodes
+                .into_iter()
+                .map(|node| RouteNode {
+                    id: node.id,
+                    name: node.name,
+                    enabled: node.enabled,
+                    ..Default::default()
+                })
+                .collect(),
+            pools: catalog
+                .active
+                .pools
+                .into_iter()
+                .map(|pool| RoutePool {
+                    id: pool.id,
+                    node_ids: pool.node_ids,
+                    selected_node: pool.selected_node,
+                    ..Default::default()
+                })
+                .collect(),
+            direct_enabled: catalog.active.direct_enabled,
+            generation: catalog.generation,
+            active: status.as_ref().map_or(0, |s| s.active_leases as u64),
+            queued: status.as_ref().map_or(0, |s| s.queued_leases as u64),
+            closed: status.as_ref().is_none_or(|s| s.closed),
+            failure: status.and_then(|s| s.failure).map(|e| e.to_string()),
+            ..Default::default()
+        })
+    }
+    fn route_runtime(&self) -> Result<&RouteRuntime> {
+        self.routes
+            .as_deref()
+            .ok_or(Error::Invalid("route runtime is not attached"))
+    }
+    pub async fn enable_route(&self, request: RouteEnable) -> Result<()> {
+        self.route_runtime()?
+            .set_enabled(request.node_id, request.enabled)
+            .await?;
+        Ok(())
+    }
+    pub async fn put_route_pool(&self, request: RoutePool) -> Result<()> {
+        self.route_runtime()?
+            .put_pool(weft_core::routes::RoutePool {
+                id: request.id,
+                node_ids: request.node_ids,
+                selected_node: request.selected_node,
+            })
+            .await?;
+        Ok(())
+    }
+    pub async fn import_routes(&self, request: RouteImport) -> Result<()> {
+        let port = u16::try_from(request.first_port).map_err(|_| Error::Invalid("route port"))?;
+        self.route_runtime()?
+            .import_subscription(request.subscription_id, request.url, request.content, port)
+            .await?;
+        Ok(())
+    }
+    pub fn log_status(&self) -> LogStatus {
+        let counts = self.logging.counts();
+        let state = match self.logging.observer().status() {
+            weft_host_logging::Status::Running => "running",
+            weft_host_logging::Status::Closing => "closing",
+            weft_host_logging::Status::Closed(_) => "closed",
+            weft_host_logging::Status::Failed(_) => "failed",
+        };
+        LogStatus {
+            state: state.into(),
+            dropped: counts.dropped,
+            oversized: counts.oversized,
+            io_errors: counts.io_errors,
+            ..Default::default()
+        }
+    }
+    pub fn set_log_filter(&self, request: LogFilter) -> Result<LogStatus> {
+        self.logging.set_filter(&request.filter)?;
+        Ok(self.log_status())
+    }
+    pub(crate) fn dispatch(&self) -> tracing::Dispatch {
+        self.logging.dispatch()
+    }
+}

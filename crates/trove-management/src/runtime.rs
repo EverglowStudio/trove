@@ -1,0 +1,426 @@
+mod controls;
+pub(crate) mod execution;
+
+use crate::{
+    Error, Failure, ManagementStore, Result,
+    api::*,
+    store::{self, Binding},
+};
+use futures::future::{BoxFuture, FutureExt, Shared};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+use weft_core::routes::RouteRuntime;
+use weft_host_logging::Logging;
+use weft_ingest::{IngestRuntime, JobSnapshot, JobState};
+use weft_plugin_host::{Host, PluginHandle, Registration};
+use weft_storage::Store;
+
+/// Shared observation of one owned execution. Dropping it never drops the work.
+#[derive(Clone)]
+pub struct Execution {
+    done: Completion<Job>,
+    cancel: CancellationToken,
+}
+impl Execution {
+    pub async fn wait(&self) -> std::result::Result<Job, Failure> {
+        self.done.clone().await
+    }
+}
+struct Admission {
+    closed: bool,
+    executions: BTreeMap<String, Execution>,
+}
+type Completion<T> = Shared<BoxFuture<'static, std::result::Result<T, Failure>>>;
+
+/// Both the task and its shared join retain failures even without an observer.
+fn owned<T: Clone + Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+    operation: &'static str,
+    logging: &Logging,
+    first_failure: Arc<Mutex<Option<Failure>>>,
+) -> Completion<T> {
+    use tracing::instrument::WithSubscriber;
+    let retain = move |error: Error| {
+        let failure = Failure::record(error, operation);
+        let mut first = first_failure.lock().expect("management failure");
+        if first.is_none() {
+            *first = Some(failure.clone());
+        }
+        failure
+    };
+    let task_retain = retain.clone();
+    let task = tokio::spawn(
+        async move { work.await.map_err(task_retain) }.with_subscriber(logging.dispatch()),
+    );
+    async move { task.await.map_err(|error| retain(error.into()))? }
+        .with_subscriber(logging.dispatch())
+        .boxed()
+        .shared()
+}
+impl Admission {
+    fn execution_capacity(&self, id: &str) -> Result<()> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if self
+            .executions
+            .values()
+            .filter(|e| e.done.clone().now_or_never().is_none())
+            .count()
+            >= 136
+            || !self.executions.contains_key(id)
+                && self.executions.len() >= weft_storage::jobs::MAX_JOBS as usize
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+}
+
+/// The native product coordinator borrows shared services. `close` pauses and
+/// joins ingest and releases every route; P18 then closes Host/routes/files/DB
+/// and finally its single logging owner.
+pub struct Management {
+    pub store: ManagementStore,
+    platform: Arc<Store>,
+    pub(crate) ingest: Arc<IngestRuntime>,
+    host: Arc<Host>,
+    pub(crate) routes: Option<Arc<RouteRuntime>>,
+    pub(crate) logging: Arc<Logging>,
+    plugins: tokio::sync::Mutex<BTreeMap<String, PluginHandle>>,
+    admission: Mutex<Admission>,
+    pub(crate) stop: CancellationToken,
+    pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
+}
+impl Management {
+    pub fn new(
+        store: ManagementStore,
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+        host: Arc<Host>,
+        routes: Option<Arc<RouteRuntime>>,
+        logging: Arc<Logging>,
+    ) -> Self {
+        Self {
+            store,
+            platform,
+            ingest,
+            host,
+            routes,
+            logging,
+            plugins: Default::default(),
+            admission: Mutex::new(Admission {
+                closed: false,
+                executions: BTreeMap::new(),
+            }),
+            stop: CancellationToken::new(),
+            first_failure: Default::default(),
+        }
+    }
+    pub async fn register(&self, registration: Registration) -> Result<Plugin> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let mut plugins = self.plugins.lock().await;
+        if plugins.contains_key(&registration.plugin_id) || plugins.len() >= 64 {
+            return Err(Error::Conflict);
+        }
+        let plugin = self.host.register(registration).await?;
+        let result = plugin_wire(&plugin);
+        plugins.insert(result.plugin_id.clone(), plugin);
+        Ok(result)
+    }
+    /// Attach a handle already registered by P18 without owning another host.
+    pub async fn attach_plugin(&self, plugin: PluginHandle) -> Result<()> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let mut plugins = self.plugins.lock().await;
+        let id = plugin.manifest().plugin_id.clone();
+        if plugins.contains_key(&id) || plugins.len() >= 64 {
+            return Err(Error::Conflict);
+        }
+        plugins.insert(id, plugin);
+        Ok(())
+    }
+    pub async fn remove_plugin(&self, id: &str) -> Result<()> {
+        let mut plugins = self.plugins.lock().await;
+        if !plugins.contains_key(id) {
+            return Err(Error::NotFound);
+        }
+        let result = self.host.remove(id).await;
+        plugins.remove(id);
+        result?;
+        Ok(())
+    }
+    pub async fn plugins(&self) -> Plugins {
+        Plugins {
+            plugins: self
+                .plugins
+                .lock()
+                .await
+                .values()
+                .map(plugin_wire)
+                .collect(),
+            ..Default::default()
+        }
+    }
+    pub(crate) async fn plugin(&self, id: &str) -> Result<PluginHandle> {
+        self.plugins
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    pub async fn submit(&self, input: Submit) -> Result<Job> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let binding = self.store.bind_job(input).await?;
+        let snapshot = self.ingest.submit(binding.request.clone()).await?;
+        Ok(job_wire(&binding, &snapshot))
+    }
+    pub async fn job(&self, command_id: &str) -> Result<Job> {
+        let binding = self.store.binding(command_id).await?;
+        let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
+        let mut value = job_wire(&binding, &snapshot);
+        if let Some(execution) = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(command_id)
+            && let Some(Err(failure)) = execution.done.clone().now_or_never()
+        {
+            value.error_id = Some(failure.id);
+        }
+        Ok(value)
+    }
+    pub async fn jobs(&self, page: JobPage) -> Result<Jobs> {
+        if !page.after.is_empty() {
+            store::uuid(&page.after)?;
+        }
+        let rows = self
+            .ingest
+            .jobs()
+            .list("trove", &page.after, page.limit)
+            .await?;
+        let next = if rows.len() == page.limit as usize {
+            rows.last()
+                .map(|r| r.request.key.command_id.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut jobs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let binding = self.store.binding(&row.request.key.command_id).await?;
+            jobs.push(job_wire(&binding, &row));
+        }
+        Ok(Jobs {
+            jobs,
+            next,
+            ..Default::default()
+        })
+    }
+    /// The mapping is the P12 transaction's durable result, not a second catalog
+    /// populated after a successful-looking provider response.
+    pub async fn mappings(&self, page: MappingPage) -> Result<Mappings> {
+        let binding = self.store.binding(&page.command_id).await?;
+        if !page.after.is_empty()
+            && (page.after.len() != 64
+                || !page
+                    .after
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+        {
+            return Err(Error::Invalid("invalid target cursor"));
+        }
+        let targets = self
+            .ingest
+            .jobs()
+            .targets(&binding.request.key, &page.after, page.limit)
+            .await?;
+        let next = if targets.len() == page.limit as usize {
+            targets.last().map(|r| r.key.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mappings = targets
+            .into_iter()
+            .filter_map(|target| {
+                let item_id = target.item_id?;
+                Some(Mapping {
+                    provider: binding.request.plugin_id.clone(),
+                    source_id: binding.source_id.clone(),
+                    remote_id: target.source.id,
+                    version: target.source.version,
+                    directory: target.source.directory,
+                    item_id,
+                    entry_id: target.edge_id,
+                    parent_item_id: target.parent_item_id,
+                    target_key: target.key,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Ok(Mappings {
+            mappings,
+            next,
+            ..Default::default()
+        })
+    }
+    pub async fn resolve_local_source(&self, request: ResolveLocal) -> Result<Receipt> {
+        store::uuid(&request.command_id)?;
+        store::uuid(&request.source_id)?;
+        let root = std::path::Path::new(&request.root);
+        if !root.is_absolute() || request.root.len() > 4096 {
+            return Err(Error::Invalid("absolute local root required"));
+        }
+        let plugin = self.plugin("weft.local-import").await?;
+        let attempt = weft_plugin_host::Attempt::new(request.command_id.clone(), 1)?;
+        let context = serde_json::to_vec(&serde_json::json!({"root": request.root}))
+            .map_err(|_| Error::Invalid("local root"))?;
+        let response = plugin
+            .resolve(
+                &attempt,
+                weft_plugin_sdk::ResolveRequest {
+                    context,
+                    ..Default::default()
+                },
+                Duration::from_secs(30),
+            )
+            .await?;
+        let target = response
+            .target
+            .into_option()
+            .ok_or(Error::Invalid("local root resolution missing"))?;
+        self.store
+            .mutate(Mutation {
+                command_id: request.command_id,
+                record: Some(Record {
+                    value: Some(record::Value::Source(
+                        Source {
+                            id: request.source_id,
+                            workspace_id: request.workspace_id,
+                            provider: "weft.local-import".into(),
+                            remote_id: target.id,
+                            label: target.display_name,
+                            entry_name: request.entry_name,
+                            parent_item_id: request.parent_item_id,
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+    }
+    pub async fn wait(&self, command_id: &str) -> std::result::Result<Job, Failure> {
+        let execution = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(command_id)
+            .cloned();
+        match execution {
+            Some(execution) => execution.wait().await,
+            None => self
+                .job(command_id)
+                .await
+                .and_then(|job| {
+                    if matches!(job.state.as_str(), "completed" | "cancelled" | "paused") {
+                        Ok(job)
+                    } else {
+                        Err(Error::Invalid(
+                            "job has no local execution; explicitly start it",
+                        ))
+                    }
+                })
+                .map_err(|e| Failure::record(e, "get_job")),
+        }
+    }
+    pub async fn cancel(&self, command_id: &str) -> std::result::Result<Job, Failure> {
+        let execution = self
+            .cancel_execution(command_id)
+            .map_err(|e| Failure::record(e, "cancel_job"))?;
+        execution.wait().await
+    }
+    pub async fn close(&self) -> std::result::Result<(), Failure> {
+        let executions = {
+            let mut admission = self.admission.lock().expect("management admission");
+            admission.closed = true;
+            self.stop.cancel();
+            self.ingest.begin_close();
+            admission.executions.values().cloned().collect::<Vec<_>>()
+        };
+        let result = self.ingest.close().await;
+        for execution in executions {
+            if let Err(error) = execution.wait().await {
+                let mut failure = self.first_failure.lock().expect("management failure");
+                if failure.is_none() {
+                    *failure = Some(error);
+                }
+            }
+        }
+        let mut failure = self.first_failure.lock().expect("management failure");
+        if failure.is_none()
+            && let Err(error) = result
+        {
+            *failure = Some(Failure::record(error.into(), "close"));
+        }
+        match failure.clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for Management {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.ingest.begin_close();
+    }
+}
+fn plugin_wire(plugin: &PluginHandle) -> Plugin {
+    let m = plugin.manifest();
+    Plugin {
+        plugin_id: m.plugin_id.clone(),
+        artifact: m.artifact.clone(),
+        instance_id: m.instance_id.clone(),
+        capabilities: m.capabilities.clone(),
+        ..Default::default()
+    }
+}
+fn job_wire(binding: &Binding, snapshot: &JobSnapshot) -> Job {
+    Job {
+        command_id: snapshot.request.key.command_id.clone(),
+        source_id: binding.source_id.clone(),
+        state: match snapshot.state {
+            JobState::Pending => "pending",
+            JobState::Running => "running",
+            JobState::Paused => "paused",
+            JobState::Completed => "completed",
+            JobState::Cancelled => "cancelled",
+            JobState::Failed => "failed",
+        }
+        .into(),
+        attempt: snapshot.attempt,
+        revision: snapshot.revision,
+        targets: snapshot.targets,
+        published_files: snapshot.published_files,
+        published_bytes: snapshot.published_bytes,
+        failure_kind: snapshot.failure.as_ref().map(|f| format!("{:?}", f.kind)),
+        ..Default::default()
+    }
+}

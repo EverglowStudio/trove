@@ -1,0 +1,171 @@
+syntax = "proto3";
+package trove.management.v1;
+
+// Stable business identities. Credentials and execution state are node-local.
+message Account {
+  string id = 1;
+  string provider = 2;
+  string remote_id = 3;
+  string label = 4;
+  bool enabled = 5;
+}
+message Source {
+  string id = 1;
+  string workspace_id = 2;
+  string provider = 3;
+  string remote_id = 4;
+  string label = 5;
+  string entry_name = 6;
+  optional string parent_item_id = 7;
+  bool enabled = 8;
+}
+message Subscription {
+  string id = 1;
+  string workspace_id = 2;
+  string label = 3;
+  bool enabled = 4;
+}
+message Association {
+  string id = 1;
+  string subscription_id = 2;
+  string source_id = 3;
+  bool enabled = 4;
+}
+message Record {
+  uint64 revision = 1;
+  oneof value {
+    Account account = 2;
+    Source source = 3;
+    Subscription subscription = 4;
+    Association association = 5;
+  }
+}
+message Mutation {
+  string command_id = 1;
+  uint64 expected_revision = 2; // Zero creates; otherwise exact compare-and-set.
+  Record record = 3;
+}
+message Receipt {
+  string command_id = 1;
+  uint64 sequence = 2;
+  bool duplicate = 3;
+  Record record = 4;
+}
+message Key { string kind = 1; string id = 2; }
+message RemoteKey { string kind = 1; string provider = 2; string workspace_id = 3; string remote_id = 4; }
+message Page {
+  string kind = 1;
+  string after = 2;
+  uint32 limit = 3;
+  string workspace_id = 4;
+  string provider = 5;
+  string subscription_id = 6;
+  string source_id = 7;
+}
+message Records { repeated Record records = 1; string next = 2; }
+message ChangesRequest { uint64 after = 1; uint32 limit = 2; }
+message Change { uint64 sequence = 1; Mutation mutation = 2; }
+message Changes { repeated Change changes = 1; uint64 next = 2; }
+
+// Never returned by any read/list/change method. Opaque provider JSON omits route.
+message CredentialWrite { string account_id = 1; bytes context_json = 2; }
+message AccountKey { string account_id = 1; }
+message CredentialStatus { bool present = 1; }
+message Empty {}
+message Submit {
+  string command_id = 1;
+  string source_id = 2;
+  optional string association_id = 3;
+  string artifact = 4;
+  uint64 max_file_bytes = 5;
+}
+message JobKey { string command_id = 1; }
+message JobPage { string after = 1; uint32 limit = 2; }
+message Job {
+  string command_id = 1;
+  string source_id = 2;
+  string state = 3;
+  uint64 attempt = 4;
+  uint64 revision = 5;
+  uint64 targets = 6;
+  uint64 published_files = 7;
+  uint64 published_bytes = 8;
+  optional string failure_kind = 9;
+  optional string error_id = 10;
+}
+message Jobs { repeated Job jobs = 1; string next = 2; }
+message RouteChoice {
+  oneof selection {
+    bool local = 1; // Only the filesystem-only local-import plugin.
+    bool direct = 2;
+    string node = 3;
+    string pool = 4;
+  }
+}
+message Start {
+  string command_id = 1;
+  optional string account_id = 2;
+  bool anonymous = 3;
+  RouteChoice route = 4;
+  bytes context_json = 5; // Per-call non-account context, read from stdin by CLI.
+}
+message MappingPage { string command_id = 1; string after = 2; uint32 limit = 3; }
+message Mapping {
+  string provider = 1;
+  string remote_id = 2;
+  string version = 3;
+  string item_id = 4;
+  optional string entry_id = 5;
+  optional string parent_item_id = 6;
+  bool directory = 7;
+  string source_id = 8;
+  string target_key = 9;
+}
+message Mappings { repeated Mapping mappings = 1; string next = 2; }
+message ResolveLocal {
+  string root = 1;
+  string source_id = 2;
+  string command_id = 3;
+  string workspace_id = 4;
+  string entry_name = 5;
+  optional string parent_item_id = 6;
+}
+message PluginRegistration { string plugin_id = 1; string artifact = 2; string executable = 3; }
+message PluginKey { string plugin_id = 1; }
+message Plugin { string plugin_id = 1; string artifact = 2; string instance_id = 3; repeated string capabilities = 4; }
+message Plugins { repeated Plugin plugins = 1; }
+message RouteNode { string id = 1; string name = 2; bool enabled = 3; }
+message RoutePool { string id = 1; repeated string node_ids = 2; string selected_node = 3; }
+message RouteList { repeated RouteNode nodes = 1; repeated RoutePool pools = 2; bool direct_enabled = 3; uint64 generation = 4; uint64 active = 5; uint64 queued = 6; bool closed = 7; optional string failure = 8; }
+message RouteEnable { string node_id = 1; bool enabled = 2; }
+message RouteImport { string subscription_id = 1; string url = 2; bytes content = 3; uint32 first_port = 4; }
+message LogFilter { string filter = 1; }
+message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; }
+
+service ManagementService {
+  rpc Mutate(Mutation) returns (Receipt);
+  rpc Get(Key) returns (Record);
+  rpc LookupRemote(RemoteKey) returns (Record);
+  rpc List(Page) returns (Records);
+  rpc ReadChanges(ChangesRequest) returns (Changes);
+  rpc PutCredential(CredentialWrite) returns (CredentialStatus);
+  rpc DeleteCredential(AccountKey) returns (CredentialStatus);
+  rpc CredentialState(AccountKey) returns (CredentialStatus);
+  rpc SubmitJob(Submit) returns (Job);
+  rpc StartJob(Start) returns (Job);
+  rpc WaitJob(JobKey) returns (Job);
+  rpc CancelJob(JobKey) returns (Job);
+  rpc GetJob(JobKey) returns (Job);
+  rpc ListJobs(JobPage) returns (Jobs);
+  rpc ListMappings(MappingPage) returns (Mappings);
+  rpc ResolveLocalSource(ResolveLocal) returns (Receipt);
+  rpc RegisterPlugin(PluginRegistration) returns (Plugin);
+  rpc RemovePlugin(PluginKey) returns (Empty);
+  rpc ListPlugins(Empty) returns (Plugins);
+  rpc ListRoutes(Empty) returns (RouteList);
+  rpc EnableRoute(RouteEnable) returns (Empty);
+  rpc PutRoutePool(RoutePool) returns (Empty);
+  rpc ImportRoutes(RouteImport) returns (Empty);
+  rpc SetLogFilter(LogFilter) returns (LogStatus);
+  rpc GetLogStatus(Empty) returns (LogStatus);
+}
