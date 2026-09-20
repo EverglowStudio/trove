@@ -2,17 +2,17 @@ import type {
   Api, BackendCapabilities, BackendEvent, BackendRequest, TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
 } from "@trove/media-ui/bindings";
 import type { PlatformSource } from "./source.ts";
+import { VideoSurface } from "./video/surface.ts";
 
 type Format = { kind: "Image" | "Video"; mime: string };
-const us = (seconds: number) => BigInt(Math.max(0, Math.round(seconds * 1_000_000)));
 
 /** A platform backend: requests and all playback state remain in the Rust session. */
 export class HtmlSurface {
-  private element: HTMLImageElement | HTMLVideoElement | null = null;
+  private element: HTMLImageElement | null = null;
+  private video: VideoSurface | null = null;
   private url: string | null = null;
   private blobLease: TroveMediaLease | null = null;
   private listeners: AbortController | null = null;
-  private frame: number | null = null;
   private request: BackendRequest | null = null;
   private format: Format | null = null;
 
@@ -20,10 +20,11 @@ export class HtmlSurface {
     private readonly source: PlatformSource, private readonly mount: HTMLElement) {}
 
   async apply(request: BackendRequest): Promise<void> {
+    if (this.video) return this.video.apply(request);
     const previous = this.request;
     this.request = request;
     if (request.target.intent === "Closed") {
-      this.disposeSurface();
+      await this.closeSurface();
       this.report(request, { tag: "Closed", error: null });
       return;
     }
@@ -36,6 +37,10 @@ export class HtmlSurface {
         this.disposeSurface();
         const format = await this.detectFormat(request);
         if (!format) { this.report(request, { tag: "Unsupported" }); return; }
+        if (format.kind === "Video") {
+          this.video = new VideoSurface(this.api, this.session, this.source, this.mount);
+          return this.video.apply(request);
+        }
         this.format = format;
         let blob: Blob | null = this.source.file ?? await this.remoteBlob(request, format.mime);
         if (this.session.snapshot().generation !== request.generation) {
@@ -46,25 +51,15 @@ export class HtmlSurface {
         }
         this.url = URL.createObjectURL(blob);
         blob = null;
-        if (format.kind === "Image") {
-          const element = document.createElement("img");
-          element.alt = this.source.name;
-          element.decoding = "async";
-          this.element = element;
-        } else {
-          const element = document.createElement("video");
-          element.playsInline = true;
-          element.preload = "auto";
-          // Native controls would mutate playback outside the Rust command contract.
-          element.controls = false;
-          this.element = element;
-        }
+        const element = document.createElement("img");
+        element.alt = this.source.name;
+        element.decoding = "async";
+        this.element = element;
         this.bindEvents(request);
         this.mount.replaceChildren(this.element);
         this.element.src = this.url;
       } else {
         this.bindEvents(request);
-        this.applyTarget(request);
       }
     } catch (error) {
       this.disposeSurface();
@@ -83,12 +78,11 @@ export class HtmlSurface {
     catch (error) { if (!this.isCancelled(error)) throw error; }
   }
 
-  private capabilities(element: HTMLImageElement | HTMLVideoElement): BackendCapabilities {
-    const duration = element instanceof HTMLVideoElement && Number.isFinite(element.duration) ? us(element.duration) : null;
+  private capabilities(): BackendCapabilities {
     return {
-      backend: "html-media", platform: "browser", kind: this.format!.kind, container: this.format!.mime,
-      videoCodec: null, audioCodec: null, profile: null, output: element instanceof HTMLVideoElement ? "HTMLVideoElement" : "HTMLImageElement",
-      hardwareDecode: "Pending", seamlessRenewal: "Unsupported", durationUs: duration, tracks: [],
+      backend: "html-media", platform: "browser", kind: "Image", container: this.format!.mime,
+      videoCodec: null, audioCodec: null, profile: null, output: "HTMLImageElement",
+      hardwareDecode: "Pending", seamlessRenewal: "Unsupported", durationUs: null, tracks: [],
     };
   }
 
@@ -98,66 +92,12 @@ export class HtmlSurface {
     if (!element) return;
     const listeners = new AbortController();
     this.listeners = listeners;
-    const on = (name: string, callback: () => void) => element.addEventListener(name, () => {
-      try { callback(); } catch { this.report(request, { tag: "Failed", error: new this.api.MediaError("Browser event failed", "Backend") }); }
-    }, { signal: listeners.signal });
-    on("error", () => this.report(request, { tag: "Failed", error: new this.api.MediaError("Browser could not decode media", "Backend") }));
-    if (element instanceof HTMLImageElement) {
-      on("load", () => this.report(request, { tag: "Opened", capabilities: this.capabilities(element) }));
-      return;
-    }
-    const playback = (phase: "Playing" | "Paused" | "Buffering" | "Ended") => this.report(request, {
-      tag: "Playback", phase, positionUs: us(element.currentTime), rate: element.paused ? 0 : element.playbackRate,
-    });
-    on("loadeddata", () => {
-      this.report(request, { tag: "Opened", capabilities: this.capabilities(element) });
-      this.applyTarget(request);
-    });
-    on("playing", () => { if (!element.paused && !element.seeking) playback("Playing"); });
-    on("pause", () => { if (element.paused && this.session.snapshot().capabilities) playback("Paused"); });
-    on("waiting", () => { if (this.session.snapshot().capabilities) playback("Buffering"); });
-    on("ended", () => playback("Ended"));
-    on("ratechange", () => {
-      const state = this.session.snapshot();
-      // Rate changes do not prove that playback started or buffering ended.
-      if (!element.seeking && state.capabilities
-        && ["Playing", "Paused", "Buffering", "Ended"].includes(state.phase)) {
-        this.report(request, { tag: "Playback", phase: state.phase,
-          positionUs: us(element.currentTime), rate: element.paused ? 0 : element.playbackRate });
-      }
-    });
-    on("seeked", () => {
-      // A queued event is evidence only for the currently requested, completed platform seek.
-      if (element.seeking || request.target.seekUs === null || this.session.snapshot().phase !== "Seeking"
-        || Math.abs(element.currentTime - Number(request.target.seekUs) / 1_000_000) > 0.25) return;
-      this.report(request, { tag: "Seeked", positionUs: us(element.currentTime) });
-      this.applyTarget(request);
-    });
-    if ("requestVideoFrameCallback" in element) {
-      const frame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
-        if (listeners.signal.aborted) return;
-        if (this.session.snapshot().capabilities && !element.seeking) this.report(request, { tag: "Presented", positionUs: us(metadata.mediaTime) });
-        this.frame = element.requestVideoFrameCallback(frame);
-      };
-      this.frame = element.requestVideoFrameCallback(frame);
-    }
-  }
-
-  private applyTarget(request: BackendRequest): void {
-    const element = this.element;
-    if (!(element instanceof HTMLVideoElement) || element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
-    if (this.session.snapshot().phase === "Seeking" && request.target.seekUs !== null) {
-      element.currentTime = Number(request.target.seekUs) / 1_000_000;
-      return;
-    }
-    element.playbackRate = request.target.rate;
-    if (request.target.intent === "Playing") {
-      void element.play().catch(() => {
-        if (!this.listeners?.signal.aborted && this.request === request) this.report(request, { tag: "Failed", error: new this.api.MediaError("Browser could not start playback", "Backend") });
-      });
-    } else {
-      element.pause();
-    }
+    element.addEventListener("error", () => this.report(request, {
+      tag: "Failed", error: new this.api.MediaError("Browser could not decode media", "Backend"),
+    }), { signal: listeners.signal });
+    element.addEventListener("load", () => this.report(request, {
+      tag: "Opened", capabilities: this.capabilities(),
+    }), { signal: listeners.signal });
   }
 
   private async detectFormat(request: BackendRequest): Promise<Format | null> {
@@ -230,16 +170,14 @@ export class HtmlSurface {
   private detachEvents(): void {
     this.listeners?.abort();
     this.listeners = null;
-    if (this.frame !== null && this.element instanceof HTMLVideoElement) this.element.cancelVideoFrameCallback(this.frame);
-    this.frame = null;
   }
 
   disposeSurface(): void {
+    this.video?.stop();
     this.detachEvents();
     const element = this.element;
     this.element = null;
-    if (element instanceof HTMLVideoElement) { element.pause(); element.removeAttribute("src"); element.load(); }
-    else element?.removeAttribute("src");
+    element?.removeAttribute("src");
     element?.remove();
     this.mount.replaceChildren();
     if (this.url) URL.revokeObjectURL(this.url);
@@ -249,7 +187,13 @@ export class HtmlSurface {
     this.blobLease = null;
   }
 
-  resources(): { elements: number; objectUrls: number } {
-    return { elements: Number(this.element !== null), objectUrls: Number(this.url !== null) };
+  async closeSurface(): Promise<void> {
+    this.disposeSurface();
+    await this.video?.dispose();
+    this.video = null;
+  }
+
+  resources(): { elements: number; objectUrls: number; video?: ReturnType<VideoSurface["resources"]>["video"] } {
+    return this.video?.resources() ?? { elements: Number(this.element !== null), objectUrls: Number(this.url !== null) };
   }
 }

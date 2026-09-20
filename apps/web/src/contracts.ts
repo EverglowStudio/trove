@@ -6,7 +6,8 @@ declare global { interface Window { __troveMedia: ReturnType<typeof installContr
 
 export function installContracts(host: WebMediaHost) {
   // No replacement backend: Chrome contracts call the actual generated Rust object.
-  const probe = { session: () => host.contractSession(), inspect: () => host.inspect(), ready, createSource };
+  const probe = { session: () => host.contractSession(), inspect: () => host.inspect(), ready, createSource,
+    open: host.open.bind(host), close: host.close.bind(host) };
   window.__troveMedia = probe;
   return probe;
 }

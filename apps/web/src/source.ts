@@ -1,5 +1,11 @@
-import type { Api, MediaByteSource, MediaReadCancellation, SourceDescriptor, SourceRead } from "@trove/media-ui/bindings";
+import type { Api, MediaByteSource, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
 import type { RemoteDraft } from "@trove/media-ui";
+import { createVideoChannel } from "./video/channel.ts";
+import type { VideoChannelInput } from "./video/channel.ts";
+import type { VideoSubtitleInput } from "./video/surface.ts";
+
+export { createVideoChannel } from "./video/channel.ts";
+export type { VideoChannelInput } from "./video/channel.ts";
 
 export const MAX_CALLBACK_BYTES = 256 * 1024;
 export const MAX_REMOTE_BYTES = 8 * 1024 * 1024;
@@ -10,12 +16,20 @@ export interface PlatformSource {
   name: string;
   size: number;
   counters: SourceCounters;
+  bindSession?: (session: TroveMediaSession) => void;
+  videoSubtitles?: readonly VideoSubtitleInput[];
 }
-export type SourceInput = { file: File } | { remote: RemoteDraft };
+export type SourceInput = { file: File; videoSubtitles?: readonly VideoSubtitleInput[] }
+  | { remote: RemoteDraft } | { videoChannel: VideoChannelInput; videoSubtitles?: readonly VideoSubtitleInput[] };
 
 function fail(api: Api, variant: string): never { throw new api.MediaError("Media source could not complete the request", variant); }
 
 export function createSource(api: Api, input: SourceInput): PlatformSource {
+  if ("videoChannel" in input) {
+    const source = createVideoChannel(api, input.videoChannel);
+    if (input.videoSubtitles) source.videoSubtitles = input.videoSubtitles.map(value => ({ ...value }));
+    return source;
+  }
   let file = "file" in input ? input.file : null;
   let remote: { url: URL; version: string } | null = null;
   const name = "file" in input ? input.file.name : input.remote.name.trim();
@@ -97,7 +111,9 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
       remote = null;
     },
   };
-  return { callback, file, name, size, counters };
+  const source: PlatformSource = { callback, file, name, size, counters };
+  if ("file" in input && input.videoSubtitles) source.videoSubtitles = input.videoSubtitles.map(value => ({ ...value }));
+  return source;
 }
 
 async function readRange(api: Api, url: URL, version: string, size: number, offset: bigint, length: number, signal: AbortSignal): Promise<Uint8Array> {

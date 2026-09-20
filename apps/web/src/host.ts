@@ -69,6 +69,7 @@ export class WebMediaHost {
       let session: TroveMediaSession;
       try { session = this.api.TroveMediaSession.openSource(source.callback); }
       catch (error) { await source.callback.close(); throw error; }
+      source.bindSession?.(session);
       const surface = new HtmlSurface(this.api, session, source, mount);
       const attachment: Attachment = {
         session, source, surface, states: session.states(), requests: session.attachBackend(),
@@ -114,9 +115,14 @@ export class WebMediaHost {
       try {
         if (attachment.session.snapshot().closeResult === null) {
           const request = attachment.session.command({ tag: "Close" });
-          attachment.surface.disposeSurface();
-          attachment.session.reportBackend({ sequence: request.sequence, generation: request.generation,
-            event: { tag: "Closed", error: new this.api!.MediaError("Browser backend stream failed", "Worker") } });
+          const workerError = new this.api!.MediaError("Browser backend stream failed", "Worker");
+          void attachment.surface.closeSurface().catch(closeError => {
+            attachment.streamFailure ??= closeError;
+          }).then(() => {
+            try { attachment.session.reportBackend({ sequence: request.sequence, generation: request.generation,
+              event: { tag: "Closed", error: workerError } }); }
+            catch (closeError) { attachment.streamFailure ??= closeError; }
+          });
         }
       } catch (closeError) { attachment.streamFailure ??= closeError; }
     }
@@ -147,8 +153,9 @@ export class WebMediaHost {
       attachment.cancellingStreams = true;
       const streams = await Promise.allSettled([attachment.states.cancel(), attachment.requests.cancel()]);
       await Promise.all([attachment.statePump, attachment.backendPump]);
-      attachment.surface.disposeSurface();
+      try { await attachment.surface.closeSurface(); } catch (error) { failure ??= error; }
       attachment.source.file = null;
+      attachment.source.videoSubtitles = [];
       attachment.session.dispose();
       if (this.active === attachment) this.active = null;
       for (const result of streams) if (result.status === "rejected" && !failure) failure = result.reason;
