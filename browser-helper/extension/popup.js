@@ -79,8 +79,9 @@ element("scan").addEventListener("click", async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (blockPendingEdit()) return;
     if (!tab?.id || !tab.url) throw new Error("Open a regular web page first.");
-    networkUrl(tab.url);
-    const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: capturePage });
+    const host = networkUrl(tab.url).hostname;
+    const scanner = capturePage;
+    const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: scanner });
     if (blockPendingEdit()) return;
     snapshot = result.result;
     tabId = tab.id;
@@ -152,13 +153,14 @@ element("send").addEventListener("click", async () => {
     if (!pairing || pairing.expires_at_ms <= Date.now()) throw new Error("Reconnect to the helper first.");
     if (!pending) {
       const tab = await chrome.tabs.get(tabId);
-      if (networkUrl(tab.url).href !== networkUrl(snapshot.url).href) throw new Error("The page changed. Scan it again.");
+      if (snapshot.provider ? tab.url !== snapshot.url : networkUrl(tab.url).href !== networkUrl(snapshot.url).href) throw new Error("The page changed. Scan it again.");
       const selection = [...element("media").querySelectorAll("input:checked")].map((input) => Number(input.value));
       const chosen = selection.map((index) => snapshot.media[index]);
       const includeSession = element("session").checked;
       if (!chosen.length) throw new Error("Choose at least one file.");
       const headers = await headersFor(chosen, includeSession);
-      pending = { capture: prepareCapture(snapshot, chosen, headers.media, crypto.randomUUID(), Date.now(), headers.page),
+      const prepare = prepareCapture;
+      pending = { capture: prepare(snapshot, chosen, headers.media, crypto.randomUUID(), Date.now(), headers.page),
         selection, includeSession };
       renderControls();
     }
