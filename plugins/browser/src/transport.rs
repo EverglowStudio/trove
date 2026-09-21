@@ -125,7 +125,7 @@ impl BrowserHttp {
                 response = request.send() => response.map_err(transport_error)?,
             };
             if !response.status().is_redirection() {
-                return BrowserResponse::new(response, self);
+                return BrowserResponse::new(response, self, captured_headers);
             }
             if hop == MAX_REDIRECTS {
                 return Err(ConnectError::failed_precondition(
@@ -167,6 +167,8 @@ pub struct BrowserResponse {
     status: StatusCode,
     headers: HeaderMap,
     resource_scope: String,
+    final_url: Url,
+    captured_headers_retained: bool,
     body: Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, wreq::Error>> + Send>>,
     pending: bytes::Bytes,
     failed: bool,
@@ -175,7 +177,11 @@ pub struct BrowserResponse {
 }
 
 impl BrowserResponse {
-    fn new(response: Response, http: &BrowserHttp) -> Result<Self, ConnectError> {
+    fn new(
+        response: Response,
+        http: &BrowserHttp,
+        captured_headers_retained: bool,
+    ) -> Result<Self, ConnectError> {
         // A strong ETag is scoped to the final resource, not the captured redirect
         // entry point. Preserve query identity without exposing a signed locator.
         let final_uri = http_url(&response.uri().to_string()).map_err(contract_error)?;
@@ -186,6 +192,8 @@ impl BrowserResponse {
             status: response.status(),
             headers: response.headers().clone(),
             resource_scope,
+            final_url: final_uri,
+            captured_headers_retained,
             body: Box::pin(response.bytes_stream()),
             pending: bytes::Bytes::new(),
             failed: false,
@@ -194,7 +202,17 @@ impl BrowserResponse {
         })
     }
 
-    pub(crate) fn resource_scope(&self) -> &str {
+    /// Ephemeral final URL for resolving relative site resources; never persist it.
+    pub fn final_url(&self) -> &Url {
+        &self.final_url
+    }
+
+    /// False once any redirect crossed origins, even if a later hop returned.
+    pub fn captured_headers_retained(&self) -> bool {
+        self.captured_headers_retained
+    }
+
+    pub fn resource_scope(&self) -> &str {
         &self.resource_scope
     }
 
