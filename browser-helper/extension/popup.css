@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
+body { width: 370px; padding: 18px; margin: 0; }
+h1 { margin: 0; font-size: 23px; }
+p { margin: 10px 0; }
+label { display: block; }
+input[type=password] { display: block; box-sizing: border-box; width: 100%; margin: 6px 0 10px; padding: 8px; }
+button { cursor: pointer; padding: 7px 10px; border-radius: 5px; }
+button:disabled { cursor: default; }
+.row { display: flex; gap: 8px; margin: 14px 0; }
+.detail { opacity: .75; font-size: 12px; }
+.consent { margin-top: 16px; }
+#media { max-height: 260px; overflow: auto; border-block: 1px solid #8886; }
+#media label { padding: 7px 0; overflow-wrap: anywhere; }
+#status { font-size: 13px; }

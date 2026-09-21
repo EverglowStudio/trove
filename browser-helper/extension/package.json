@@ -1,0 +1,6 @@
+{
+  "name": "trove-browser-helper-extension",
+  "private": true,
+  "type": "module",
+  "scripts": { "test:contract": "node --test tests/*.test.mjs" }
+}

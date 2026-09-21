@@ -1,0 +1,88 @@
+# Trove Browser Helper extension
+
+This directory is a directly loadable Manifest V3 extension. No npm installation,
+build, service worker, persistent content script, site-wide network listener or
+management console is needed. It uses the platform's
+[activeTab user gesture](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab)
+for an explicit Scan, followed by selected-file Send. Business identities, route
+selection, tasks, validation and byte reads live in Rust.
+
+The helper receiver listens at `http://127.0.0.1:19281`. Supply its capture token
+as the connection code. The extension keeps it only in
+[storage.session](https://developer.chrome.com/docs/extensions/reference/api/storage),
+restricted to trusted extension contexts, for up to an hour or browser shutdown.
+It never receives the consumer token or P06 route endpoint. Captured URLs/cookies
+stay in popup memory only. Closing the popup discards unsent or uncertain payloads;
+check host status before capturing again after an unknown submission outcome.
+
+Scan reads at most 4,096 DOM elements, selecting up to 128 unique direct image,
+audio or video URLs and a 200 KiB locator budget. Blob/MSE and playlists are not
+complete files and are excluded. The current DOM page title and display labels
+are presentation only. Rust computes the stable target IDs. A site-specific
+provider is needed for API discovery, signed-link renewal, segmented media or
+stable remote task identity.
+
+Sign-in capture is optional and off by default. Enabling it requests the
+[cookies API and exact site permission](https://developer.chrome.com/docs/extensions/reference/api/cookies)
+under a user gesture. Only Send reads cookies for the page and each selected media
+URL on the scanned page's exact origin, using that tab's cookie store. Page-session
+headers have their own scope for site adapters. Cross-origin media gets
+no page cookies. Only unpartitioned cookies are supported; any returned partitioned
+cookie is rejected, and a session relying on omitted partitioned state may fail
+upstream authentication. No background collection,
+cookie persistence, local/session storage scraping or remote account automation is
+implemented. These code paths have not been invoked against user credentials.
+
+A receipt reports only that the local inbox accepted a five-minute handoff. The
+host must claim it and execute the transfer. Stop sending aborts the HTTP request
+but cannot assert that acceptance did not occur. A retry reuses the exact pending
+capture ID and payload. An unconfirmed handoff displays its original selected
+files and sign-in authorization and changes the action to **Retry original
+handoff**. Media, sign-in, scanning and connection controls remain locked, including
+after network failure or Stop sending. Retry neither reads cookies again nor
+creates a new ID. A validated receipt releases the controls for an explicit new
+selection. Remove pending handoff revokes only an unclaimed capture. It never
+claims to cancel a task already running on NAS.
+
+Central validation after authorized compilation of the receiver:
+
+```sh
+node --test browser-helper/extension/tests/protocol.test.mjs
+TROVE_BROWSER_HELPER_BIN=/absolute/path/to/trove-browser-helper node --test browser-helper/extension/tests/helper-loopback.test.mjs
+```
+
+The second contract starts the real Rust helper, imports the same JavaScript
+envelope/submission functions used by the popup, and exercises the typed receiver
+and host-only claim with synthetic loopback URLs. It does not automate Chrome,
+collect cookies, prove extension permissions or download a fixture. The separate
+Rust helper/UDS contract covers actual bytes. No dependency installation is needed.
+
+The coordinator's focused V11-R2 interaction contract is separate from the default
+Node contract glob, so it cannot launch Chrome during the non-browser checks:
+
+```sh
+TROVE_BROWSER_TEST_PACKAGE=$WORKSPACE/trove/apps/web/package.json node --test browser-helper/extension/tests/popup-pending.browser.mjs
+```
+
+Run from the V11 worktree after browser execution is authorized. The package path
+selects the coordinator's existing Playwright dependency; use the corresponding
+absolute path on another host. The test requires already installed Chrome and
+creates a fresh temporary automation profile. It serves the actual popup HTML and
+modules on loopback and drives real DOM controls with synthetic Chrome API and
+helper response adapters. Both network failure and Stop sending must lock the
+original cookie authorization and media selection, reject conflicting edits,
+resend identical payload bytes on explicit retry, and allow a new cookie-free
+selection only after a definite receipt. It uses only a synthetic cookie and
+does not prove real extension permissions or helper/NAS completion. This worker
+has not executed it.
+
+For the separately authorized real-browser check, `node
+browser-helper/extension/fixtures/server.mjs` serves a public synthetic page and
+SVG at `http://127.0.0.1:19282/page`, with HEAD/strong ETag/Range support. The
+`/page-session` link sets only a clearly synthetic HttpOnly cookie. This lets the
+coordinator verify extension gestures, optional cookie scope and the typed receipt
+without visiting a private account. The source worker did not start this fixture.
+
+Actual extension loading, optional permission prompts, current Chrome behavior,
+authorized account capture, Mac-to-NAS forwarding and real NAS downloads remain
+central verification. This worker did not run a browser or any tests.

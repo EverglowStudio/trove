@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Send to Trove</title><link rel="stylesheet" href="popup.css"></head>
+<body>
+  <h1>Send to Trove</h1>
+  <p>Select files on this page. Your helper receives a temporary handoff for the Trove host.</p>
+  <form id="connect-form">
+    <label for="token">Helper connection code</label>
+    <input id="token" type="password" minlength="32" maxlength="256" autocomplete="off" required>
+    <button id="connect" type="submit">Connect for this session</button>
+  </form>
+  <div class="row"><button id="scan" type="button">Scan current page</button><button id="forget" type="button">Disconnect</button></div>
+  <label class="consent"><input id="session" type="checkbox"> Include this site's sign-in cookies when sending</label>
+  <p class="detail">Optional. Matching cookies for this page and selected files on its origin are read only after permission and Send. Other sites are excluded.</p>
+  <div id="media" aria-label="Available files"></div>
+  <section id="pending" hidden aria-label="Original handoff awaiting confirmation">
+    <p id="pending-summary"></p>
+    <ul id="pending-media"></ul>
+    <p id="pending-auth"></p>
+    <p class="detail">Choices stay locked until the original result is confirmed. Check Trove before closing this popup after an unknown result.</p>
+  </section>
+  <div class="row"><button id="send" type="button" disabled>Send selected files</button><button id="cancel" type="button" disabled>Stop sending</button></div>
+  <button id="revoke" type="button" disabled>Remove pending handoff</button>
+  <p id="status" role="status" aria-live="polite">Connect to your local Trove helper to begin.</p>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

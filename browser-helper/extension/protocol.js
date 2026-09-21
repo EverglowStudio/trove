@@ -1,0 +1,77 @@
+export const ENDPOINT = "http://127.0.0.1:19281/v1/browser/captures";
+export const MAX_MEDIA = 128;
+export const MAX_CAPTURE_BYTES = 512 * 1024;
+
+export function networkUrl(value) {
+  if (typeof value !== "string" || value.length > 16 * 1024) throw new Error("Invalid media URL.");
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("Choose a complete HTTP media file.");
+  }
+  url.hash = "";
+  return url;
+}
+
+// This is only the wire envelope. Rust owns stable IDs, validation and task policy.
+export function prepareCapture(snapshot, media, headers, id = crypto.randomUUID(), now = Date.now(), pageHeaders = []) {
+  if (media.length === 0 || media.length > MAX_MEDIA) throw new Error("Choose 1–128 files.");
+  const capture = {
+    version: 1, capture_id: id, provider: "browser", captured_at_ms: now, expires_at_ms: now + 300_000,
+    page: { url: networkUrl(snapshot.url).href, title: snapshot.title, source_key: null,
+      headers: { origin: networkUrl(snapshot.url).origin, values: pageHeaders } },
+    media: media.map((item, index) => ({
+      url: networkUrl(item.url).href, display_name: item.display_name, source_key: null,
+      headers: { origin: networkUrl(item.url).origin, values: headers[index] ?? [] }
+    }))
+  };
+  if (new TextEncoder().encode(JSON.stringify(capture)).length > MAX_CAPTURE_BYTES) {
+    throw new Error("The selection is too large. Select fewer files.");
+  }
+  return capture;
+}
+
+export async function boundedJson(response) {
+  if (!response.body) throw new Error("No helper response.");
+  const reader = response.body.getReader();
+  let size = 0;
+  const chunks = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 32 * 1024) throw new Error("Helper response exceeds its budget.");
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+export async function submitCapture(capture, token, signal, endpoint = ENDPOINT) {
+  const response = await fetch(endpoint, {
+    method: "POST", redirect: "error", credentials: "omit", cache: "no-store", signal,
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify(capture)
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    const descriptions = {
+      400: "The capture format is not supported.", 401: "Authorization or capture expired. Reconnect and capture again.",
+      403: "The helper rejected this extension or credential origin.",
+      409: "This capture was already used. Check the existing handoff.",
+      413: "The selection exceeds the capture budget.", 429: "The helper inbox is full. Try after earlier captures expire."
+    };
+    throw new Error(descriptions[response.status] ?? "The helper could not receive this capture.");
+  }
+  const receipt = await boundedJson(response);
+  if (receipt.version !== 1 || receipt.capture_id !== capture.capture_id
+      || !["accepted", "claimed", "revoked"].includes(receipt.state)
+      || !Array.isArray(receipt.media_ids) || receipt.media_ids.length !== capture.media.length
+      || receipt.expires_at_ms !== capture.expires_at_ms) throw new Error("Invalid helper receipt.");
+  return receipt;
+}

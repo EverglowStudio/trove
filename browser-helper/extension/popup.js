@@ -1,0 +1,196 @@
+import { capturePage } from "./capture.js";
+import { ENDPOINT, networkUrl, prepareCapture, submitCapture } from "./protocol.js";
+
+const element = (id) => document.getElementById(id);
+const status = (message) => { element("status").textContent = message; };
+let snapshot;
+let tabId;
+let pending;
+let receipt;
+let controller;
+let pairing;
+
+function renderControls() {
+  const busy = Boolean(controller);
+  const locked = busy || Boolean(pending);
+  for (const id of ["scan", "session", "forget", "token", "connect"]) element(id).disabled = locked;
+  for (const checkbox of element("media").querySelectorAll("input")) {
+    checkbox.disabled = locked;
+    if (pending) checkbox.checked = pending.selection.includes(Number(checkbox.value));
+  }
+  element("send").disabled = busy || (!pending && !snapshot?.media.length);
+  element("send").textContent = pending ? "Retry original handoff" : "Send selected files";
+  element("cancel").disabled = !busy;
+  element("revoke").disabled = locked || receipt?.state !== "accepted";
+  element("pending").hidden = !pending;
+  if (pending) {
+    element("session").checked = pending.includeSession;
+    element("pending-summary").textContent = busy ? "Sending this original handoff."
+      : "The previous result is unconfirmed. Retry resends this original handoff.";
+    element("pending-auth").textContent = `Original sign-in authorization: ${pending.includeSession ? "included" : "not included"}.`;
+    element("pending-media").replaceChildren(...pending.capture.media.map((media) => {
+      const item = document.createElement("li");
+      item.textContent = media.display_name;
+      return item;
+    }));
+  }
+}
+
+function blockPendingEdit() {
+  if (!pending && !controller) return false;
+  renderControls();
+  status("Confirm the original handoff's result before changing its selection, sign-in authorization or connection.");
+  return true;
+}
+
+await chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+pairing = (await chrome.storage.session.get("pairing")).pairing;
+if (pairing?.expires_at_ms <= Date.now()) {
+  await chrome.storage.session.remove("pairing");
+  pairing = undefined;
+}
+if (pairing) status("Connected for this browser session. Scan the current page.");
+renderControls();
+
+element("connect-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (blockPendingEdit()) return;
+  const token = element("token").value.trim();
+  if (token.length < 32 || token.length > 256 || /\s/.test(token)) { status("Enter a valid connection code."); return; }
+  pairing = { token, expires_at_ms: Date.now() + 3_600_000 };
+  await chrome.storage.session.set({ pairing });
+  element("token").value = "";
+  status("Connection code saved in memory for one hour or until this browser closes.");
+});
+
+element("forget").addEventListener("click", async () => {
+  if (blockPendingEdit()) return;
+  pairing = undefined;
+  pending = undefined;
+  receipt = undefined;
+  element("revoke").disabled = true;
+  await chrome.storage.session.remove("pairing");
+  status("Disconnected. Existing host tasks must be checked in Trove.");
+});
+
+element("scan").addEventListener("click", async () => {
+  if (blockPendingEdit()) return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (blockPendingEdit()) return;
+    if (!tab?.id || !tab.url) throw new Error("Open a regular web page first.");
+    networkUrl(tab.url);
+    const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: capturePage });
+    if (blockPendingEdit()) return;
+    snapshot = result.result;
+    tabId = tab.id;
+    pending = undefined;
+    element("media").replaceChildren();
+    for (const [index, media] of snapshot.media.entries()) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = String(index);
+      label.append(checkbox, document.createTextNode(` ${media.display_name}`));
+      element("media").append(label);
+    }
+    renderControls();
+    status(snapshot.media.length ? "Choose files to send." : "No complete media URLs found. Streaming playlists and blob media need a site provider.");
+  } catch { status("Could not scan this page. Open a regular web page and try again."); }
+});
+
+element("session").addEventListener("change", async () => {
+  if (blockPendingEdit()) return;
+  if (!element("session").checked) return;
+  if (!snapshot) { element("session").checked = false; status("Scan the page first."); return; }
+  const origin = networkUrl(snapshot.url).origin;
+  try {
+    const granted = await chrome.permissions.request({ permissions: ["cookies"], origins: [`${origin}/*`] });
+    if (blockPendingEdit()) return;
+    if (!granted) { element("session").checked = false; status("Cookie permission was not granted."); }
+  } catch {
+    if (blockPendingEdit()) return;
+    element("session").checked = false;
+    status("Cookie permission is unavailable for this page.");
+  }
+});
+
+element("media").addEventListener("change", () => { blockPendingEdit(); });
+
+async function headersFor(media, includeSession) {
+  const origin = networkUrl(snapshot.url).origin;
+  let storeId;
+  if (includeSession) {
+    const permitted = await chrome.permissions.contains({ permissions: ["cookies"], origins: [`${origin}/*`] });
+    if (!permitted) throw new Error("Enable the sign-in option again to grant this site's permission.");
+    const stores = await chrome.cookies.getAllCookieStores();
+    storeId = stores.find((store) => store.tabIds.includes(tabId))?.id;
+    if (!storeId) throw new Error("The tab's cookie store is unavailable.");
+  }
+  const headers = [];
+  // Page-session material lets site adapters resolve authenticated page/API facts
+  // without incorrectly applying page cookies to a different media origin.
+  for (const item of [{ url: snapshot.url }, ...media]) {
+    const values = [{ name: "user-agent", value: snapshot.user_agent }];
+    if (includeSession && networkUrl(item.url).origin === origin) {
+      const cookies = await chrome.cookies.getAll({ url: item.url, storeId });
+      if (cookies.some((cookie) => cookie.partitionKey)) throw new Error("Partitioned sign-in cookies require a site provider.");
+      const value = cookies.sort((a, b) => b.path.length - a.path.length).map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
+      if (new TextEncoder().encode(value).length > 28 * 1024) throw new Error("The site's cookies exceed the handoff budget.");
+      if (value) values.push({ name: "cookie", value });
+    }
+    headers.push(values);
+  }
+  return { page: headers[0], media: headers.slice(1) };
+}
+
+element("send").addEventListener("click", async () => {
+  if (controller) return;
+  controller = new AbortController();
+  renderControls();
+  try {
+    if (!pairing || pairing.expires_at_ms <= Date.now()) throw new Error("Reconnect to the helper first.");
+    if (!pending) {
+      const tab = await chrome.tabs.get(tabId);
+      if (networkUrl(tab.url).href !== networkUrl(snapshot.url).href) throw new Error("The page changed. Scan it again.");
+      const selection = [...element("media").querySelectorAll("input:checked")].map((input) => Number(input.value));
+      const chosen = selection.map((index) => snapshot.media[index]);
+      const includeSession = element("session").checked;
+      if (!chosen.length) throw new Error("Choose at least one file.");
+      const headers = await headersFor(chosen, includeSession);
+      pending = { capture: prepareCapture(snapshot, chosen, headers.media, crypto.randomUUID(), Date.now(), headers.page),
+        selection, includeSession };
+      renderControls();
+    }
+    controller.signal.throwIfAborted();
+    status("Sending the displayed original selection and sign-in authorization…");
+    receipt = await submitCapture(pending.capture, pairing.token, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]));
+    status(receipt.state === "accepted" ? "Handoff received. It expires in five minutes; this does not mean a download is complete."
+      : receipt.state === "claimed" ? "The host already claimed this handoff. Check its task status in Trove."
+      : "This handoff was removed.");
+    pending = undefined;
+  } catch (error) {
+    status(error.name === "AbortError" || error.name === "TimeoutError"
+      ? "Sending stopped; acceptance may be unknown. Retry the same handoff or check Trove."
+      : error instanceof TypeError ? "Could not reach the helper. Retrying sends the same handoff ID." : error.message);
+  } finally {
+    controller = undefined;
+    renderControls();
+  }
+});
+
+element("cancel").addEventListener("click", () => controller?.abort());
+element("revoke").addEventListener("click", async () => {
+  if (blockPendingEdit()) return;
+  if (!receipt || !pairing) return;
+  try {
+    const response = await fetch(`${ENDPOINT}/${receipt.capture_id}`, {
+      method: "DELETE", redirect: "error", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15_000),
+      headers: { authorization: `Bearer ${pairing.token}` }
+    });
+    await response.body?.cancel();
+    if (response.status !== 204) throw new Error();
+    element("revoke").disabled = true;
+    status("Pending handoff removed. This does not cancel an already claimed host task.");
+  } catch { status("The handoff may already be claimed or expired. Check Trove before retrying."); }
+});
