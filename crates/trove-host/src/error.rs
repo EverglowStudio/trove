@@ -4,6 +4,15 @@ use std::sync::Arc;
 pub enum Error {
     #[error("invalid Trove host state: {0}")]
     Invalid(&'static str),
+    #[cfg(target_os = "macos")]
+    #[error("native mount startup was cancelled")]
+    MountCancelled,
+    #[cfg(target_os = "macos")]
+    #[error("native {operation} command failed (exit code {code:?})")]
+    MountCommand {
+        operation: &'static str,
+        code: Option<i32>,
+    },
     #[error(transparent)]
     Files(#[from] weft_file_host::Error),
     #[error("Trove management operation failed")]

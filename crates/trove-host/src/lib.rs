@@ -2,6 +2,8 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 mod error;
+#[cfg(target_os = "macos")]
+pub mod mount;
 mod transport;
 pub use error::{Error, Result};
 use futures::{
@@ -24,6 +26,8 @@ type Completion = Shared<BoxFuture<'static, Result<()>>>;
 struct Admission {
     close: Option<Completion>,
     transport: Option<Completion>,
+    #[cfg(target_os = "macos")]
+    mount: Option<mount::Lifetime>,
 }
 pub struct TroveHost {
     files: Arc<FileHost>,
@@ -115,7 +119,20 @@ impl TroveHost {
         let transport = admission.transport.clone();
         let management = self.management.clone();
         let files = self.files.clone();
+        #[cfg(target_os = "macos")]
+        let mount = admission.mount.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(mount) = &mount {
+            mount.request_close();
+        }
         let task = tokio::spawn(async move {
+            // Native Complete/Reclaim transport outlives unmount and every
+            // accepted native reply. The shared Owner is still open here.
+            #[cfg(target_os = "macos")]
+            let mounted = match mount {
+                Some(mount) => mount.close().await,
+                None => Ok(()),
+            };
             // Stop P17 admission while existing transport requests drain.
             // Both joins complete before the shared Owner/CAS can close.
             let (transport, management) = tokio::join!(
@@ -128,6 +145,8 @@ impl TroveHost {
                 management.close(),
             );
             let result = Error::combine(transport, management.map_err(Error::from));
+            #[cfg(target_os = "macos")]
+            let result = Error::combine(mounted, result);
             Error::combine(result, files.close().await.map_err(Error::from))
         });
         let done = async move { task.await? }.boxed().shared();
@@ -147,6 +166,10 @@ impl Drop for TroveHost {
             self.local_stop.cancel();
             self.platform_stop.cancel();
             self.files.ingest().begin_close();
+            #[cfg(target_os = "macos")]
+            if let Some(mount) = &self.admission.lock().expect("Trove host admission").mount {
+                mount.request_close();
+            }
         }
     }
 }

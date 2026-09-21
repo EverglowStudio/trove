@@ -1,0 +1,107 @@
+//! Owned, bounded child supervision. Output can contain a resource credential;
+//! it stays private and is never used in an error, log or Debug representation.
+use crate::{Error, Result};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use std::process::{ExitStatus, Stdio};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
+use tokio_util::sync::CancellationToken;
+
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct Output {
+    pub(super) status: ExitStatus,
+    pub(super) stdout: Vec<u8>,
+    overflow: bool,
+    cancelled: bool,
+}
+
+impl Output {
+    pub(super) fn success(&self, operation: &'static str) -> Result<()> {
+        if self.cancelled {
+            Err(Error::MountCancelled)
+        } else if !self.status.success() {
+            Err(Error::MountCommand {
+                operation,
+                code: self.status.code(),
+            })
+        } else if self.overflow {
+            Err(Error::Invalid("mount command output exceeds its bound"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn run(
+    mut command: Command,
+    stop: Option<CancellationToken>,
+) -> Shared<BoxFuture<'static, Result<Output>>> {
+    let task = tokio::spawn(async move {
+        if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::MountCancelled);
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false)
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped child stdout");
+        let stderr = child.stderr.take().expect("piped child stderr");
+        let wait = async {
+            let mut cancelled = false;
+            let mut kill = Ok(());
+            if let Some(stop) = stop {
+                tokio::select! {
+                    status = child.wait() => return status.map(|status| (status, cancelled)).map_err(Error::from),
+                    _ = stop.cancelled() => {
+                        cancelled = true;
+                        // Only the Child handle we spawned is signalled. No PID
+                        // from the extension, mount table or a caller is killed.
+                        kill = child.start_kill().map_err(Error::from);
+                    },
+                }
+            }
+            let waited = child
+                .wait()
+                .await
+                .map(|status| (status, cancelled))
+                .map_err(Error::from);
+            Error::combine(waited, kill)
+        };
+        let (waited, out, err) = tokio::join!(wait, capture(stdout), capture(stderr));
+        // Join both pipes and the actual child even after cancellation/read failure.
+        let (status, cancelled) = waited?;
+        let (stdout, out_overflow) = out?;
+        let (_, err_overflow) = err?;
+        Ok(Output {
+            status,
+            stdout,
+            overflow: out_overflow || err_overflow,
+            cancelled,
+        })
+    });
+    async move { task.await? }.boxed().shared()
+}
+
+async fn capture(mut reader: impl AsyncRead + Unpin) -> Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    (&mut reader)
+        .take(OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    let overflow = bytes.len() > OUTPUT_LIMIT;
+    if overflow {
+        bytes.truncate(OUTPUT_LIMIT);
+        // Continue draining so a noisy child cannot block on a full pipe.
+        tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
+    }
+    Ok((bytes, overflow))
+}

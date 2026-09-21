@@ -54,6 +54,13 @@ impl TroveHost {
     }
     /// The daemon selects this result against SIGINT/SIGTERM, then always closes.
     pub async fn wait_stopped(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let mount = self
+            .admission
+            .lock()
+            .expect("Trove host admission")
+            .mount
+            .clone();
         let done = self
             .admission
             .lock()
@@ -64,6 +71,13 @@ impl TroveHost {
         tokio::select! {
             result = done => result,
             error = self.files.wait_failure() => Err(error.into()),
+            result = async move {
+                #[cfg(target_os = "macos")]
+                if let Some(mount) = mount {
+                    return mount.wait_stopped().await;
+                }
+                futures::future::pending::<Result<()>>().await
+            } => result,
         }
     }
 }
