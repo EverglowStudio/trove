@@ -86,6 +86,179 @@ reopening the database. Tests do not compile providers or install tools.
 These import/read contracts do not establish FSKit or Finder/TextEdit/IINA
 acceptance. The mount contracts below must be verified separately.
 
+## P22 product runtime adapter
+
+`trove-product-runtime --product-runtime-request-fd FD` consumes P20's
+`weft-product-runtime-v2` request from one inherited regular descriptor, with a
+64 KiB input/output limit. It supports `check`, `init`, `recover`, `run`, `health`
+and `drain` for the exact format `trove-p22-v2-root5-items6-body2-jobs2-management2-cas02`.
+P20 owns artifact receipts, source/build provenance, instance metadata and
+same-format switching; this executable does not mint build receipts.
+
+This adapter only accepts new v2 instances. It does not open or migrate a v1
+instance, and historical v1 artifacts and evidence remain separate. The stable
+`instance.json` carries only schema/name/role/instance_id/scope/target. One
+`active.json` selects the complete artifact/format/generation/generation_sha256
+tuple. The generation is 32 lowercase hex; its immutable `generation.json`
+original bytes must match the selected SHA-256. Unknown keys and mixed tuples
+are rejected. This format requires P17I's jobs2 and Management2 together. The
+previous Management1 v2 artifacts and historical root2 conversion capsules
+retain their original formats and evidence; they are not aliases for this build.
+
+The explicit `instance_root` is private, canonical and nonsymlink. `data_root`
+is exactly `INSTANCE/g/GENERATION/data`, and control stays at `unix:INSTANCE/s`.
+An entirely empty data directory passes `check` with `initialized:false` and
+`empty:true`; it is not a validated library. A `run` must match both the complete
+active tuple and the exact v2 `starting` session. Only this explicit empty run,
+or `init` of a wholly empty candidate, initializes `data/library`. `init`
+closes the real host and runs the same read-only validation before returning
+`initialized:true`, `empty:false`, `closed:true`, `pending:0`. It never changes
+the active selection. Candidate `check`/`init` can inspect an inactive binding.
+Partial libraries and shared-only databases are rejected without repair.
+
+The generation's exact CAS binding is either internal `library/cas` or an
+explicit canonical absolute external CAS root. External bindings require the
+ordered `file-store-migration` / `file-store-writers` pair: existing
+`migration.lock` / `active-writers.lock` in one directory, with fixed device
+and inode. Internal bindings have no source gates. External libraries must not
+contain a second `library/cas`. Objects remain at the external root's original
+`objects/aa/bb/hash` paths; this adapter never clones, copies or hardlinks them.
+
+`TroveHost::initialize_with_cas(Config, PathBuf)` and
+`TroveHost::open_with_cas(Config, PathBuf)` forward through the same Trove
+launch/management/close path to FileHost's explicit CAS methods. FileHost owns
+one FileStore shared by Owner, P15 and ingest. These methods do not themselves
+claim the legacy gates: their caller must hold the generation's source authority
+through actual host close. They are not a preparation-time legacy CAS opener.
+
+`check` keeps the inherited exclusive `writer.lock` open and also acquires the
+existing library's `host.lock`, excluding an ordinary Trove host. It refuses
+any nonempty SQLite WAL or rollback journal before using an immutable view.
+The one SeaORM connection uses SQLite `mode=ro`, `read_only(true)`,
+`create_if_missing(false)`, `query_only=ON` and `immutable(true)`. Immutable is
+used only under those locks after pending WAL/journal content has been ruled
+out; it cannot hide uncheckpointed writes and report success. No normal host,
+Store or FileStore open, transaction, DDL, recovery, mkdir or fsync is used.
+The read-only pool closes before the check result is returned, and the outer
+lock remains owned through JSON serialization and stdout flush.
+
+The checks have separate, limited scopes:
+
+- SQLite's real integrity check and the platform's current schemas, SQL entity
+  references and offline state, through `Store::check_offline`.
+- Product schemas, record indices/references, receipt envelopes/digests,
+  binding references and real stored scan payload decoding, through
+  `ManagementStore::check_offline`. Its documentation describes the boundary.
+- Only Ready-referenced CAS, using `Store::offline_ready_files` with a keyset
+  page size of 128 and `weft_core::files::check_ready_read_only` against the
+  bound CAS root. Every reference size, manifest, chunk and whole-file hash is checked on a blocking worker;
+  duplicate hashes and tombstoned Item references are retained.
+
+The platform rejects unapplied/undurable state, downloading files, active job
+claims or leases (including expired leases), running jobs and relay revisions
+awaiting ACK. Unclaimed pending/paused jobs and scans without a live owner can
+remain legitimate durable work. Interrupted observation requires a new explicit
+scan; prepared work retains its original frozen inputs and publication proofs.
+A `pending:0` boundary result means no rejected active/pending state was
+found; it does not mean all durable plans or jobs have completed. No scan is
+resumed, repaired or cancelled by a check. These checks do not reconstruct
+CRDTs or audit unreferenced CAS.
+
+`recover` is an explicit finite write operation, separate from normal
+`check`/`run` and from P20's conversion-log recovery. It requires the selected
+tuple and `session_id:"offline"`. An existing session must match that tuple,
+have a valid v2 identity and be starting/running/drained/stopped; it need not
+already be stopped. An absent session is allowed. Empty or partial generations
+are rejected without initialization. The adapter never writes selection/session.
+
+The owned task keeps the inherited writer/source OFDs and one existing host
+gate through recovery admission, every maintenance transaction, real pool close,
+the final ordinary read-only check and reply flush. Admission retains the same
+schema/reference/CAS and no-pending-WAL/journal rules. Only recoverable business
+states of the database's own node are allowed; no caller supplies a node identity.
+`Store::open_existing` opens one writable pool without bootstrap or a Host,
+Owner, listener, route or plugin. P12's business method reclaims local abandoned
+claims in keyset pages of at most 128. The single
+`ManagementStore::recover_offline` wrapper uses that pool and one metadata-locked
+transaction for scan/external maintenance, retaining primary/rollback errors.
+These are separate business transactions, not an atomic transaction over all
+P12 and Management work. Failure can leave already committed P12 pages to be
+checked on a later explicit attempt; no new intent or dispatch is created.
+
+Local abandoned observation becomes Interrupted; abandoned Publishing returns
+to Prepared with the original P12 commands/proofs intact. Explicit commit must
+query those original commands. An abandoned dispatch fence becomes Unknown,
+with no new send authority. Foreign owners are rejected. After maintenance,
+the Store's consuming close is awaited even on failure. A successful close is
+followed by the complete ordinary immutable check under the same host gate.
+Success has exactly twelve identity echoes plus `ok:true`, `healthy:true`,
+`closed:true`, `pending:0`, `recovered:true`, `checked:true`, `read_only:false`.
+`checked` is set only after final validation; recovery itself is never described
+as read-only. No initialized/empty/drained fields are added to that response.
+An observer drop cannot cancel the owned operation. P20 must not signal the
+maintenance child on observation timeout or claim success without its reply.
+
+`run` owns the inherited writer and source descriptors through the original
+Trove close path: listeners, management/ingest work, Owner, CAS, Store and
+logging. The process entry calls `inherit_source_locks` before building Tokio.
+The safe `filedescriptor` 0.8.3 API takes each inherited source FD exactly once;
+`as_file` duplicates its kernel open file description and flock. Source FDs are
+O_RDONLY regular files, with no aliases to either other source FD, writer FD or
+request FD. Path probes use O_NOFOLLOW and verify the bound device/inode. An
+independent shared probe must be blocked and the inherited description must
+retain exclusive authority. A merely shared gate cannot be upgraded into proof.
+
+All source files remain owned during validation and host cleanup. Finite
+responses retain them through serialization and stdout flush. Health/drain
+requests carry no source FDs because the actual host already owns the gates.
+No gate is created, chmodded, replaced, explicitly unlocked or unlinked.
+Abandoning an async observer or killing P20's observing process does not release
+the child's locks. Stopping the target permits a separately started legacy
+program to acquire them again; these locks are not a permanent retirement mark.
+
+Two host-only typed Connect methods, `trove.host.v1.ProductRuntime/Health`
+and `/Drain`, use the existing Rust Connect Unix HTTP/2 transport and protobuf
+`Empty` messages. Request/response metadata matches the full P20 identity,
+including instance_root, generation and generation_sha256 in all twelve echoed
+identity strings. Neither FD field is echoed. Health checks the original listener/Owner failure signal and queries the actual
+platform identity. Drain awaits the owned, repeatable Trove close result;
+disconnected callers cannot cancel it. A real failure is retained and never
+becomes a successful drain ACK. JSON is only the P20 process boundary.
+
+This first slice uses the existing direct runtime and business sockets. It
+does not register provider artifacts, select accounts/routes, mount a volume,
+convert any old SQL format or publish adoption manifests/Ready records.
+Existing mount-cache or mount-dirty directories are rejected because their offline contracts are not
+implemented here. General SQLite journal recovery, old-format conversion,
+dispatch reconciliation and production/NAS handoff are separate work.
+
+The `product_runtime_contract` and frozen management `offline_contract` sources
+use fresh temporary SQLite/CAS, actual subprocesses and the existing scan
+fixture. They cover DB/WAL/SHM/CAS hashes before/after checks, rejected formats,
+identities and pending WAL, actual health/drain, abandoned observers, writer
+release, listener startup failure, corrupt scan payloads and durable plans.
+A unit contract closes the real SQLx pool to check retained health/close
+failure. The original eight adapter contracts retain their behavior assertions
+and deadlines; their metadata/request fixtures now create strict v2 generations.
+Four additional contracts cover candidate init and exact bindings, real existing
+two-level gates, inherited FD rejection, external CAS reads/reopen, observer
+process death and startup cleanup. These source changes have not been built or
+executed in this slice; historical v1 passes are not v2 acceptance.
+The ignored `p20_same_format_switch_uses_real_product_receipts` contract needs
+`P22_WORKSPACE` and each of `P22_PREVIOUS_{BUNDLE,RECEIPT,SHA256}` and
+`P22_CANDIDATE_{BUNDLE,RECEIPT,SHA256}` from two actual central product builds.
+It creates a fresh v2 generation with `init_generation`, preserves the real
+observer-death/stop/read-only assertions, and uses two actual v2 product builds.
+It never substitutes a fixture receipt or relabels the old v1 switch evidence.
+
+P17I recovery contract sources additionally cover exact finite replies, retained
+session/selection bytes, old-format and foreign-owner rejection, unchanged CAS
+and existing gates, more than one real P12 recovery page, ordinary Check/run
+refusal, and a dropped observer while a real SQLite transaction blocks writes.
+They require the centrally combined jobs2/Management2 business APIs and wiring;
+this source-only successor has not been built or executed. The earlier
+Management1 passes are not acceptance of this format or its maintenance path.
+
 ## Explicit macOS mount API
 
 After `TroveHost::open`, use `initialize_mount(mount::Config)` once for a new

@@ -55,7 +55,255 @@ macro_rules! unary {
         }
     };
 }
+// External commands enter the same authenticated service and original owner.
+macro_rules! external_unary {
+    ($method:ident, $request:ty, $response:ty, $convert:expr) => {
+        async fn $method<'a>(
+            &'a self,
+            context: RequestContext,
+            request: ServiceRequest<'_, $request>,
+        ) -> ServiceResult<impl Encodable<$response> + Send + use<'a>> {
+            (self.authorize)(&context)?;
+            let input = ($convert)(request.to_owned_message())
+                .map_err(|error| Failure::record(error, "external_input").connect_error())?;
+            self.management
+                .$method(input)
+                .with_subscriber(self.management.dispatch())
+                .await
+                .map(|result| Response::new(<$response>::from(result)))
+                .map_err(|error| error.connect_error())
+        }
+    };
+}
 impl ManagementService for Rpc {
+    external_unary!(
+        select_operation,
+        ExternalSelect,
+        ExternalReceipt,
+        |r: ExternalSelect| r.try_into()
+    );
+    external_unary!(
+        quote_operation,
+        ExternalQuote,
+        ExternalReceipt,
+        |r: ExternalQuote| r.try_into()
+    );
+    external_unary!(
+        confirm_operation,
+        ExternalConfirm,
+        ExternalReceipt,
+        |r: ExternalConfirm| r.try_into()
+    );
+    external_unary!(
+        dispatch_operation,
+        ExternalDispatch,
+        ExternalReceipt,
+        |r: ExternalDispatch| r.try_into()
+    );
+    external_unary!(
+        get_operation,
+        ExternalId,
+        ExternalReceipt,
+        |r: ExternalId| crate::external::wire::operation_id(r)
+    );
+    external_unary!(
+        list_operations,
+        ExternalPage,
+        ExternalOperations,
+        |r: ExternalPage| r.try_into()
+    );
+    external_unary!(
+        cancel_operation,
+        ExternalCancel,
+        ExternalReceipt,
+        |r: ExternalCancel| r.try_into()
+    );
+    external_unary!(
+        inspect_operation,
+        ExternalInspect,
+        ExternalReceipt,
+        |r: ExternalInspect| r.try_into()
+    );
+    external_unary!(
+        publish_operation,
+        ExternalPublish,
+        ExternalReceipt,
+        |r: ExternalPublish| r.try_into()
+    );
+    unary!(
+        get_scan,
+        ScanId,
+        ScanReceipt,
+        |m: Arc<Management>, r: ScanId| async move {
+            ScanReceipt::try_from(m.get_scan(crate::scan::wire::id(&r.command_id)?).await?)
+        }
+    );
+    unary!(
+        list_scans,
+        ScanPage,
+        Scans,
+        |m: Arc<Management>, r: ScanPage| async move {
+            let rows = m
+                .store
+                .scans(
+                    crate::scan::wire::id(&r.scope_id)?,
+                    r.after.as_deref().map(crate::scan::wire::id).transpose()?,
+                    crate::scan::wire::limit(r.limit)?,
+                )
+                .await?;
+            Ok(Scans {
+                scans: rows
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_>>()?,
+                ..Default::default()
+            })
+        }
+    );
+    unary!(
+        get_checkpoint,
+        ScanCheckpointKey,
+        ScanCheckpoint,
+        |m: Arc<Management>, r: ScanCheckpointKey| async move {
+            Ok(ScanCheckpoint::from(
+                m.store
+                    .checkpoint(crate::scan::wire::id(&r.scope_id)?)
+                    .await?,
+            ))
+        }
+    );
+    unary!(
+        read_checkpoint_entries,
+        ScanCheckpointRead,
+        ScanStateResult,
+        |m: Arc<Management>, r: ScanCheckpointRead| async move {
+            let head = r
+                .head
+                .into_option()
+                .ok_or(Error::Invalid("head"))?
+                .try_into()?;
+            let read = r
+                .read
+                .into_option()
+                .ok_or(Error::Invalid("state read"))?
+                .try_into()?;
+            ScanStateResult::try_from(m.store.checkpoint_entries(head, read).await?)
+        }
+    );
+    unary!(
+        list_source_objects,
+        ScanSourceObjectPage,
+        ScanSourceObjects,
+        |m: Arc<Management>, r: ScanSourceObjectPage| async move {
+            let rows = m
+                .store
+                .source_objects(
+                    crate::scan::wire::id(&r.source_id)?,
+                    &r.publication_scope,
+                    &r.after,
+                    crate::scan::wire::limit(r.limit)?,
+                )
+                .await?;
+            Ok(ScanSourceObjects {
+                objects: rows.into_iter().map(Into::into).collect(),
+                ..Default::default()
+            })
+        }
+    );
+    async fn prepare_scan<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ScanPrepare>,
+    ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let execution = self
+            .finish("prepare_scan", async {
+                let (request, call) = crate::scan::wire::prepare(request)?;
+                self.management.prepare_scan(request, call).await
+            })
+            .await?
+            .body;
+        let scan = execution.wait().await.map_err(|e| e.connect_error())?;
+        self.finish("prepare_scan_result", async { ScanReceipt::try_from(scan) })
+            .await
+    }
+    async fn commit_scan<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ScanCommit>,
+    ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let execution = self
+            .finish("commit_scan", async {
+                let id = crate::scan::wire::id(&request.command_id)?;
+                let call = request
+                    .call
+                    .into_option()
+                    .ok_or(Error::Invalid("scan call"))?
+                    .try_into()?;
+                self.management.commit_scan(id, call).await
+            })
+            .await?
+            .body;
+        let scan = execution.wait().await.map_err(|e| e.connect_error())?;
+        self.finish("commit_scan_result", async { ScanReceipt::try_from(scan) })
+            .await
+    }
+    async fn archive_scan<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ScanId>,
+    ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let execution = self
+            .finish("archive_scan", async {
+                self.management
+                    .archive_scan(crate::scan::wire::id(&request.command_id)?)
+                    .await
+            })
+            .await?
+            .body;
+        let scan = execution.wait().await.map_err(|e| e.connect_error())?;
+        self.finish("archive_scan_result", async { ScanReceipt::try_from(scan) })
+            .await
+    }
+    async fn wait_scan<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ScanId>,
+    ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let id = crate::scan::wire::id(&request.to_owned_message().command_id)
+            .map_err(|e| Failure::record(e, "wait_scan").connect_error())?;
+        let scan = self
+            .management
+            .wait_scan(id)
+            .with_subscriber(self.management.dispatch())
+            .await
+            .map_err(|e| e.connect_error())?;
+        self.finish("wait_scan_result", async { ScanReceipt::try_from(scan) })
+            .await
+    }
+    async fn cancel_scan<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ScanId>,
+    ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let id = crate::scan::wire::id(&request.to_owned_message().command_id)
+            .map_err(|e| Failure::record(e, "cancel_scan").connect_error())?;
+        let scan = self
+            .management
+            .cancel_scan(id)
+            .with_subscriber(self.management.dispatch())
+            .await
+            .map_err(|e| e.connect_error())?;
+        self.finish("cancel_scan_result", async { ScanReceipt::try_from(scan) })
+            .await
+    }
     unary!(
         lookup_remote,
         RemoteKey,
@@ -86,33 +334,25 @@ impl ManagementService for Rpc {
         CredentialStatus,
         |m: Arc<Management>, r: CredentialWrite| async move {
             m.store
-                .put_credential(&r.account_id, r.context_json)
-                .await?;
-            Ok(CredentialStatus {
-                present: true,
-                ..Default::default()
-            })
+                .put_credential(&r.account_id, r.expected_revision, r.context_json)
+                .await
         }
     );
     unary!(
         delete_credential,
-        AccountKey,
+        CredentialDelete,
         CredentialStatus,
-        |m: Arc<Management>, r: AccountKey| async move {
-            m.store.delete_credential(&r.account_id).await?;
-            Ok(CredentialStatus::default())
+        |m: Arc<Management>, r: CredentialDelete| async move {
+            m.store
+                .delete_credential(&r.account_id, r.expected_revision)
+                .await
         }
     );
     unary!(
         credential_state,
         AccountKey,
         CredentialStatus,
-        |m: Arc<Management>, r: AccountKey| async move {
-            Ok(CredentialStatus {
-                present: m.store.has_credential(&r.account_id).await?,
-                ..Default::default()
-            })
-        }
+        |m: Arc<Management>, r: AccountKey| async move { m.store.credential_state(&r.account_id).await }
     );
     unary!(
         submit_job,

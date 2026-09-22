@@ -41,6 +41,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
     store
         .put_credential(
             &account_id,
+            0,
             br#"{"credentials":{"token":"private-fixture-only"}}"#.to_vec(),
         )
         .await
@@ -65,22 +66,45 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
         .await
         .unwrap();
     assert_eq!(imported.record, receipt.record);
-    assert!(!replica.has_credential(&account_id).await.unwrap());
+    assert_eq!(
+        replica.credential_state(&account_id).await.unwrap(),
+        CredentialStatus::default()
+    );
     drop(replica);
     remote.close().await.unwrap();
     drop(store);
     platform.close().await.unwrap();
     let platform = Store::open(&url).await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
-    assert!(store.has_credential(&account_id).await.unwrap());
+    let state = store.credential_state(&account_id).await.unwrap();
+    assert!(state.present);
+    assert_eq!(state.revision, 1);
     let duplicate = store.mutate(command.clone()).await.unwrap();
     assert!(duplicate.duplicate);
     assert_eq!(duplicate.sequence, receipt.sequence);
     let mut changed = command.clone();
     changed.expected_revision = 1;
     assert!(matches!(store.mutate(changed).await, Err(Error::Conflict)));
-    store.delete_credential(&account_id).await.unwrap();
-    assert!(!store.has_credential(&account_id).await.unwrap());
+    let deleted = store.delete_credential(&account_id, 1).await.unwrap();
+    assert!(!deleted.present);
+    assert_eq!(deleted.revision, 2);
+    drop(store);
+    platform.close().await.unwrap();
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    assert_eq!(store.credential_state(&account_id).await.unwrap(), deleted);
+    assert!(matches!(
+        store.put_credential(&account_id, 0, b"{}".to_vec()).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        store
+            .put_credential(&account_id, 2, b"{}".to_vec())
+            .await
+            .unwrap()
+            .revision,
+        3
+    );
     drop(store);
     platform.close().await.unwrap();
 }
@@ -253,13 +277,13 @@ async fn existing_schema_is_rejected_without_repair_and_context_is_not_business_
         .unwrap();
     assert!(
         store
-            .put_credential(&account_id, br#"{"route":{"kind":"direct"}}"#.to_vec())
+            .put_credential(&account_id, 0, br#"{"route":{"kind":"direct"}}"#.to_vec())
             .await
             .is_err()
     );
     assert!(
         store
-            .put_credential(&account_id, vec![b' '; 65537])
+            .put_credential(&account_id, 0, vec![b' '; 65537])
             .await
             .is_err()
     );

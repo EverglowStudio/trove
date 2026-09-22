@@ -59,7 +59,8 @@ pub mod credential {
         pub node_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub account_id: String,
-        pub payload: Vec<u8>,
+        pub revision: i64,
+        pub payload: Option<Vec<u8>>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

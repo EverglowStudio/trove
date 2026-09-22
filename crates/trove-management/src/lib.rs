@@ -8,13 +8,19 @@ pub use proto::trove::management::v1 as api;
 #[cfg(unix)]
 mod error;
 #[cfg(unix)]
+pub mod external;
+#[cfg(unix)]
 pub mod rpc;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
+pub mod scan;
+#[cfg(unix)]
 mod store;
 #[cfg(unix)]
 pub use error::{Error, Failure, Result};
+#[cfg(unix)]
+pub use runtime::ScanExecution;
 #[cfg(unix)]
 pub use runtime::{Execution, Management};
 #[cfg(unix)]

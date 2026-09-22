@@ -1,8 +1,10 @@
+#[cfg(test)]
+mod credential_contract;
 pub(crate) mod entities;
 mod jobs;
 mod schema;
 mod validate;
-pub(crate) use jobs::{Binding, CallBinding, job_key};
+pub(crate) use jobs::{Binding, job_key};
 
 use crate::{Error, Result, api::*};
 use entities::{credential, metadata, receipt, record as rows};
@@ -17,6 +19,13 @@ pub const MAX_PAGE: u32 = 128;
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 
+/// Private execution material. Only revisions and a digest may be persisted.
+pub(crate) struct CredentialSnapshot {
+    pub(crate) account_revision: u64,
+    pub(crate) credential_revision: u64,
+    pub(crate) payload: Vec<u8>,
+}
+
 /// Borrows the platform pool. It does not close the database or start workers.
 #[derive(Clone)]
 pub struct ManagementStore {
@@ -24,6 +33,57 @@ pub struct ManagementStore {
     pub(crate) node_id: String,
 }
 impl ManagementStore {
+    /// Check the current product schema, record/intent envelopes and SQL
+    /// references on a caller-owned, already offline read-only connection.
+    /// No pool, transaction, worker, repair or initialization is started here.
+    /// Durable scans and unclaimed job intents remain valid explicit work.
+    pub async fn check_offline(connection: &impl ConnectionTrait) -> Result<()> {
+        schema::validate_connection(connection).await?;
+        schema::check_offline(connection).await?;
+        crate::scan::check_offline(connection).await?;
+        crate::external::check_offline(connection).await
+    }
+
+    /// Read-only recovery admission under caller-owned writer/source/host gates.
+    /// The persistent node comes from P12's checked metadata, never the caller.
+    pub async fn check_recoverable(connection: &impl ConnectionTrait) -> Result<()> {
+        Self::recovery_node(connection).await.map(|_| ())
+    }
+
+    async fn recovery_node(connection: &impl ConnectionTrait) -> Result<String> {
+        let checked = weft_storage::Store::check_offline_for_job_recovery(connection).await?;
+        schema::validate_connection(connection).await?;
+        // P17I schema::check_offline validates common product facts only;
+        // scan/external state admission belongs to their respective modules.
+        schema::check_offline(connection).await?;
+        crate::scan::check_recoverable(connection, &checked.node_id).await?;
+        crate::external::check_recoverable(connection, &checked.node_id).await?;
+        Ok(checked.node_id)
+    }
+
+    /// The sole scan/external maintenance transaction. Borrows the caller's
+    /// pool without schema open, initialization, plugins, network or workers.
+    /// Caller retains all offline gates through pool close and final Check.
+    pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
+        let store = Self {
+            node_id: Self::recovery_node(connection).await?,
+            connection: connection.clone(),
+        };
+        let tx = store.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let node_id = Self::recovery_node(&tx).await?;
+            if node_id != store.node_id {
+                return Err(Error::Conflict);
+            }
+            crate::scan::recover_in_transaction(&tx, &node_id).await?;
+            crate::external::recover_in_transaction(&tx, &node_id).await?;
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub async fn open(store: &weft_storage::Store) -> Result<Self> {
         let this = Self {
             connection: store.connection().clone(),
@@ -122,6 +182,15 @@ impl ManagementStore {
                     || old.source_id != identity.source_id)
             {
                 return Err(Error::Conflict);
+            }
+            if let (Some(old), Some(record::Value::Source(source))) = (&old, &value.value) {
+                let previous = from_row(old.clone())?;
+                let Some(record::Value::Source(previous)) = previous.value else {
+                    return Err(Error::Schema);
+                };
+                if previous.execution_node_id != source.execution_node_id {
+                    return Err(Error::Conflict);
+                }
             }
             if let Some(remote) = &identity.remote_key {
                 let other = rows::Entity::find()
@@ -278,75 +347,141 @@ impl ManagementStore {
             ..Default::default()
         })
     }
-    pub async fn put_credential(&self, account_id: &str, bytes: Vec<u8>) -> Result<()> {
-        uuid(account_id)?;
+    pub async fn put_credential(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+        bytes: Vec<u8>,
+    ) -> Result<CredentialStatus> {
         json_context(&bytes)?;
+        self.write_credential(account_id, expected_revision, Some(bytes))
+            .await
+    }
+    pub async fn delete_credential(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+    ) -> Result<CredentialStatus> {
+        self.write_credential(account_id, expected_revision, None)
+            .await
+    }
+    async fn write_credential(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+        payload: Option<Vec<u8>>,
+    ) -> Result<CredentialStatus> {
+        uuid(account_id)?;
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
             read(&tx, "account", account_id).await?;
+            let current = credential_state_in(&tx, &self.node_id, account_id).await?;
+            if current.revision != expected_revision {
+                return Err(Error::Conflict);
+            }
+            let revision = i64::try_from(current.revision)
+                .map_err(|_| Error::Schema)?
+                .checked_add(1)
+                .ok_or(Error::Capacity)?;
+            let present = payload.is_some();
             credential::Entity::insert(credential::ActiveModel {
                 node_id: Set(self.node_id.clone()),
                 account_id: Set(account_id.into()),
-                payload: Set(bytes),
+                revision: Set(revision),
+                payload: Set(payload),
             })
             .on_conflict(
                 OnConflict::columns([credential::Column::NodeId, credential::Column::AccountId])
-                    .update_column(credential::Column::Payload)
+                    .update_columns([credential::Column::Revision, credential::Column::Payload])
                     .to_owned(),
             )
             .exec_without_returning(&tx)
             .await?;
-            Ok(())
+            Ok(CredentialStatus {
+                present,
+                revision: revision as u64,
+                ..Default::default()
+            })
         }
         .await;
         finish(tx, result).await
     }
-    pub async fn delete_credential(&self, account_id: &str) -> Result<()> {
+    pub async fn credential_state(&self, account_id: &str) -> Result<CredentialStatus> {
         uuid(account_id)?;
-        credential::Entity::delete_by_id((self.node_id.clone(), account_id.to_owned()))
-            .exec(&self.connection)
-            .await?;
-        Ok(())
+        credential_state_in(&self.connection, &self.node_id, account_id).await
     }
-    pub async fn has_credential(&self, account_id: &str) -> Result<bool> {
+    /// The caller holds the metadata lock in this transaction through use of
+    /// the snapshot's revisions. No separate transaction or secret is persisted.
+    pub(crate) async fn credential_snapshot_in(
+        &self,
+        tx: &DatabaseTransaction,
+        account_id: &str,
+        provider: &str,
+    ) -> Result<CredentialSnapshot> {
         uuid(account_id)?;
-        // Select only the identity. Credential bytes are not loaded for status.
-        Ok(
+        let account = read(tx, "account", account_id).await?;
+        let account_revision = account.revision;
+        let Some(record::Value::Account(account)) = account.value else {
+            return Err(Error::Schema);
+        };
+        if account.provider != provider {
+            return Err(Error::Conflict);
+        }
+        if !account.enabled {
+            return Err(Error::Disabled);
+        }
+        let credential =
             credential::Entity::find_by_id((self.node_id.clone(), account_id.to_owned()))
-                .select_only()
-                .column(credential::Column::AccountId)
-                .into_tuple::<String>()
-                .one(&self.connection)
+                .one(tx)
                 .await?
-                .is_some(),
-        )
+                .ok_or(Error::NotFound)?;
+        if credential.revision < 1 {
+            return Err(Error::Schema);
+        }
+        Ok(CredentialSnapshot {
+            account_revision,
+            credential_revision: credential.revision as u64,
+            payload: credential.payload.ok_or(Error::NotFound)?,
+        })
     }
     pub(crate) async fn credentials(&self, account_id: &str, provider: &str) -> Result<Vec<u8>> {
-        uuid(account_id)?;
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            let account = read(&tx, "account", account_id).await?;
-            let Some(record::Value::Account(account)) = account.value else {
-                return Err(Error::Schema);
-            };
-            if account.provider != provider {
-                return Err(Error::Conflict);
-            }
-            if !account.enabled {
-                return Err(Error::Disabled);
-            }
-            Ok(
-                credential::Entity::find_by_id((self.node_id.clone(), account_id.to_owned()))
-                    .one(&tx)
-                    .await?
-                    .ok_or(Error::NotFound)?
-                    .payload,
-            )
+            Ok(self
+                .credential_snapshot_in(&tx, account_id, provider)
+                .await?
+                .payload)
         }
         .await;
         finish(tx, result).await
+    }
+}
+async fn credential_state_in(
+    db: &impl ConnectionTrait,
+    node_id: &str,
+    account_id: &str,
+) -> Result<CredentialStatus> {
+    // SQL computes presence; status never loads credential bytes.
+    let state = credential::Entity::find_by_id((node_id.to_owned(), account_id.to_owned()))
+        .select_only()
+        .column(credential::Column::Revision)
+        .expr_as(
+            Expr::col(credential::Column::Payload).is_not_null(),
+            "present",
+        )
+        .into_tuple::<(i64, bool)>()
+        .one(db)
+        .await?;
+    match state {
+        None => Ok(CredentialStatus::default()),
+        Some((revision, present)) if revision > 0 => Ok(CredentialStatus {
+            present,
+            revision: revision as u64,
+            ..Default::default()
+        }),
+        Some(_) => Err(Error::Schema),
     }
 }
 pub(crate) async fn read(db: &impl ConnectionTrait, kind: &str, id: &str) -> Result<Record> {

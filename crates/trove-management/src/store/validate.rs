@@ -24,6 +24,18 @@ pub(crate) fn text(value: &str, max: usize) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn node_id(value: &str) -> Result<()> {
+    // Match the platform peer component rule; Store identities are owner-UUIDs.
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(Error::Invalid("canonical node component required"));
+    }
+    Ok(())
+}
 pub(super) fn kind(value: &str) -> Result<()> {
     if !matches!(value, "account" | "source" | "subscription" | "association") {
         return Err(Error::Invalid("unknown record kind"));
@@ -66,6 +78,7 @@ pub(super) fn record(value: &mut Record) -> Result<Identity> {
         }
         record::Value::Source(v) => {
             uuid(&v.id)?;
+            node_id(&v.execution_node_id)?;
             text(&v.workspace_id, 256)?;
             text(&v.provider, 128)?;
             text(&v.remote_id, 4096)?;

@@ -6,18 +6,42 @@ The typed wire API is `trove_management::api` (package
 [`management.proto`](../../proto/trove/management/v1/management.proto).
 There is no product FFI, management UI, automatic retry or account switching.
 The native implementation is Unix-only; non-Unix targets retain the generated
-protocol types. All Weft, Connect and UniFFI dependencies use the full published
-revision `916d893403775ffab3cea4807b9956ad74de3ac4`. Their internal forks follow
-that Weft source. No development path override or second fork checkout is used.
+protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
+Weft source; central assembly owns the pin and lockfile.
 
 ## P18 composition
 
 Create the existing platform services once. Pass the **same database and node**
 to every service; the product store borrows the platform pool and does not close
 it. Open PostgreSQL using the platform's explicit provisioning/migration path.
-`ManagementStore::open` initializes only the ten `trove_management_*` tables
-and rejects an existing unsupported or incomplete product layout. It does not
-alter Weft's root, Item or body schema.
+`ManagementStore::open` initializes the final Management2 layout: five common,
+thirteen scan and five external tables. Existing incomplete or older layouts are
+rejected without migration or fallback. It does not alter Weft's root, Item, body
+or jobs2 schema.
+
+`ManagementStore::check_offline(&impl sea_orm::ConnectionTrait)` borrows the
+caller's existing read-only connection. Common validation checks records,
+receipts, credential revisions and file bindings; strict scan/external checks
+then reject live ownership. All checks page bounded rows and validate typed
+payloads and references. Original P12 job keys/digests and historical target proofs
+use the borrowed P12 point readers. A valid unsubmitted intent may have no P12 row.
+Credentials are not returned, and reads do not initialize tables or start workers.
+
+`check_recoverable(&impl ConnectionTrait)` obtains the real metadata node from
+P12's recovery precheck. `recover_offline(&DatabaseConnection)` is the sole
+Management maintenance wrapper: it takes the existing metadata lock and invokes
+scan then external recovery in the same transaction, with one commit or rollback.
+It never calls `open`, performs DDL, starts a Host or contacts a provider. The
+adapter retains its writer/source/host exclusions through close and final
+read-only Check. P22's final product format is
+`trove-p22-v2-root5-items6-body2-jobs2-management2-cas02`.
+
+Recovery changes this node's Observing scans to Interrupted, Publishing scans to
+Prepared with original intents/proofs intact, and external fences to drained
+Unknown. Foreign ownership is rejected. Observation needs a new command;
+Prepared requires explicit Commit, and Unknown never authorizes another dispatch.
+Provider policy, including timestamps and remote status interpretation, remains
+inside the provider plugin.
 
 ```rust,ignore
 let management_store = trove_management::ManagementStore::open(&platform).await?;
@@ -41,7 +65,7 @@ registration is an explicit host action after restart.
 | --- | --- |
 | `management.store.mutate(api::Mutation)` | Canonical nonnil UUID identities; create at revision zero, otherwise exact revision. Same command/input returns its original receipt; changed input conflicts. |
 | `get`, `lookup_remote`, `list`, `changes` | Fixed account/source/subscription/association records, provider remote-identity lookup and live keyset pages of 1–128 records. |
-| `put_credential`, `delete_credential`, `has_credential` | Opaque provider JSON, at most 64 KiB, stored under this node/account. No API returns credential bytes. |
+| `put_credential`, `delete_credential`, `credential_state` | Node/account credentials use expected-revision CAS; successful writes and tombstones advance revision. Missing is revision zero; status returns only present/revision. Private context is bounded to 64 KiB and no public API returns it. |
 | `submit(api::Submit)` | Atomically freezes the product source/association intent, then explicitly dispatches to real `IngestRuntime::submit`. An interrupted dispatch leaves a replayable intent, not a successful ingest result. |
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
 | `Execution::wait`, `wait`, `job`, `jobs`, `cancel` | Real P12 attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed P12 submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
@@ -55,10 +79,10 @@ business commands through `mutate`; a consumer advances its own change cursor
 only after the corresponding receipt. It is an explicit replication API,
 not automatic full-database copying. Account context, job state and scan
 evidence stay local to this execution database and do not enter that journal.
-Sources require a stable provider ID, remote ID and entry name; parent Items
+Sources require a stable provider ID, remote ID, immutable `execution_node_id` and entry name; parent Items
 must already exist when ingest publishes below them. Associations require an
 existing source/subscription in the same workspace. Their identities and
-workspace/provider/remote/linkage fields are immutable; labels and enabled
+workspace/provider/remote/node/linkage fields are immutable; labels and enabled
 state use revisioned updates. There is no author/tag/EAV or old-store migration.
 
 Use `rpc::Rpc::new(management, authorizer)` with
@@ -72,9 +96,10 @@ Connect element/message memory. `rpc::connect(path)` returns the real generated
 Unix client. There is no additional JSON-over-IPC business protocol.
 
 On shutdown, stop admission at the hosting transport, call
-`management.close().await`, and join the transport. Management pauses/drains
-its real ingest runtime and joins scans/routes it acquired and every admitted
-Then close the
+`management.close().await`, and join the transport. Management stops
+new admission, cancels its owned workers and drains scan then external work,
+including their original P12 handles and retained route permits. It then closes
+ingest and joins the ordinary file executions. Then close the
 shared plugin host, route runtime/Owner, files and database; close the one
 logging owner last. Management does not own those shared services' final close.
 Drop signals cancellation; explicit close is required to observe cleanup.
@@ -83,6 +108,40 @@ one `Failure.id`. RPC exposes the ErrorId/code; the P07 output retains actual
 typed causes within its existing bounds. Actual SeaORM driver codes are
 preserved where available. Current Weft `RouteError` and some `StoreError`
 variants discard underlying causes; this product does not invent SQLSTATEs.
+
+## Generic scans and external operations
+
+The public scan module owns typed scope/head/state sets, immutable page/record
+observations, candidate headers/entries, decisions, outcomes and original P12
+proofs. `PrepareScan` ends at Prepared. Explicit `CommitScan` queries each original
+job key/digest, waits for recursive Completed, persists every target proof, compacts
+the completed P12 detail and CAS-checks every old head pin before committing the
+selected candidates. Empty candidates preserve all old revisions, including an
+uninitialized head. Single pending evidence, folds and scope rules come from the
+shared protocol. Detailed contracts and SQL fields are in [scan/README.md](src/scan/README.md).
+
+The existing service exposes Prepare/Get/List/Wait/Cancel/CommitScan,
+GetCheckpoint, ReadCheckpointEntries and ListSourceObjects, plus explicit
+ArchiveScan. Archival retires bounded detail pages while retaining current heads,
+stable objects and original command results; it does not discard unresolved work.
+
+The same service exposes Select/Quote/Confirm/Dispatch/Get/List/Cancel/Inspect/
+PublishOperation. Selection is not payment consent. The external actor retains its
+fence and exact confirmation, uses the accepted reference for inspection, and pins
+the inspected Ready target for P12 publication. See [external/README.md](src/external/README.md).
+
+Scan and external use one common set of typed Integration messages and the same
+PublicationReference/PublicationCompleted projections. Only provider material and
+original P05 metadata remain opaque bytes; business DTOs are field-by-field typed.
+
+Ordinary file bindings use a stable source scope independent of command, placement,
+artifact and credentials. Uninspected roots have `expected_root=None`. Job queries
+preserve Full, Compacting and Compacted: Full carries the actual optional attempt
+and revision; summaries omit both and return the original bounded typed receipt
+and counts. No object revision or invented zero stands in for a removed job detail.
+`ListJobs` pages file Binding IDs and then reads their real P12 results; its cursor
+advances over unsubmitted intents without inventing a job. Scan/external jobs in
+the shared namespace remain accessible through their own typed Management methods.
 
 ## CLI
 
@@ -96,7 +155,8 @@ trove --socket SOCKET mutate                    # Mutation JSON on stdin
 trove --socket SOCKET lookup source PROVIDER REMOTE --workspace WORKSPACE
 trove --socket SOCKET list association --subscription UUID --limit 64
 trove --socket SOCKET changes --after 0 --limit 64
-trove --socket SOCKET credential put ACCOUNT_UUID  # provider context JSON
+trove --socket SOCKET credential put ACCOUNT_UUID --expected-revision 0 # context JSON
+trove --socket SOCKET credential delete ACCOUNT_UUID --expected-revision REV
 trove --socket SOCKET resolve-local             # ResolveLocal JSON
 trove --socket SOCKET job submit                # Submit JSON
 trove --socket SOCKET job start COMMAND_UUID --account ACCOUNT_UUID --direct
@@ -104,49 +164,45 @@ trove --socket SOCKET job start COMMAND_UUID --anonymous --local --context-stdin
 trove --socket SOCKET job wait COMMAND_UUID
 trove --socket SOCKET job cancel COMMAND_UUID
 trove --socket SOCKET job mappings COMMAND_UUID --limit 64
+trove --socket SOCKET scan prepare              # ScanPrepare JSON
+trove --socket SOCKET scan commit               # ScanCommit JSON
+trove --socket SOCKET scan list SCOPE_UUID --limit 128
+trove --socket SOCKET scan checkpoint SCOPE_UUID
+trove --socket SOCKET scan entries              # ScanCheckpointRead JSON
+trove --socket SOCKET scan archive SCAN_UUID
+trove --socket SOCKET operation select          # ExternalSelect JSON
+trove --socket SOCKET operation quote           # ExternalQuote JSON
+trove --socket SOCKET operation confirm         # ExternalConfirm JSON
+trove --socket SOCKET operation dispatch        # ExternalDispatch JSON
+trove --socket SOCKET operation inspect         # ExternalInspect JSON
+trove --socket SOCKET operation publish         # ExternalPublish JSON
 trove --socket SOCKET routes import             # RouteImport JSON
 trove --socket SOCKET logs filter trove=debug
 ```
 
 Use `--node ID` or `--pool ID` for a selected proxy route. Local routing is
 restricted to anonymous `weft.local-import`; its per-call context contains the
+same root used to resolve the source. `job start` and `scan prepare` translate
 Ctrl-C into the typed cancel call and await cleanup. There is no embedded daemon
 or installer in the CLI; P18 owns the host and its startup protocol.
 
 ## Prepared validation
 
-The worker ran only direct rustfmt/protobuf syntax/source/manifest checks.
-It did not build, run tests, install tools, change a lockfile, create a target,
-commit, push, deploy or arrange another review. The central queue must first
-resolve the new dependencies/lockfile against the formal Weft pin.
+This composition is source-only. Direct installed rustfmt and static patch/hash
+checks do not establish compilation or runtime behavior. Central assembly owns
+Cargo/pin/lock, generated protobufs and the serial verification queue.
 
-The prepared tests are:
+The original storage, process, route cancellation and credential contracts remain;
+the optional Job fields keep their original numerical assertions. The additional
+process contract prepares real P12/SQLite/UDS Full, Compacting and Compacted
+projections and command replay. Generic scan and external contracts live with
+those modules and include real SQLite, isolated PostgreSQL and original transport
+sources; see their READMEs for exact boundaries. No test or database was run here.
 
-- `storage_contract`: real SQLite reopen, command replay, revision races from
-  separate pools, remote uniqueness, bounded pages, rollback and schema rejection.
-- `process_contract`: real Connect and CLI processes, a real SDK subprocess,
-  ingest/CAS/Item mappings, detached observation, cancellation and one ErrorId;
-  two real blocked provider calls retain their route slots while a third queued
-  call is cancelled through Connect without releasing either unrelated slot.
-  deep pages, duplicate IDs, pinned-only refusal, watermark/tie behavior,
-  changed saved identities/filters, double 404 plus complete confirmation,
-  paid-offer exclusion, unselected back-number preservation and cancellation;
-  a prepared post cancelled before/after first submit, detached cancellation,
-  and a dropped commit observer with real pool/metadata transaction barriers.
-- The credential preparation unit contract holds the real SQLite pool while
-  cancellation must finish without waiting for that connection.
-- Under feature `postgres`, the three explicitly ignored PostgreSQL tests require
-  a provisioned isolated `TROVE_TEST_DATABASE_URL`: separate-pool revision/head
-  winners and commit/close under pool and metadata locks. Fixture entrypoint tests marked
-  ignored are child process programs, not acceptance cases; never run all
-  ignored tests without an exact test name.
-
-After central lock resolution, select `cargo test -p trove-management --lib --tests`,
-the three exact PG cases with `--features postgres -- --ignored --exact`, and the
-appropriate native Clippy/format and WASM protocol checks. They are instructions
-for the central owner, not evidence that this candidate has passed them.
-The selected R1-01/R1-02 fixes preserve public signatures, DTOs, schema and the
-formal dependency pin. Their new contracts are prepared source, not runtime
-evidence; no second review, build or test was run by this worker.
-`CANDIDATE.sha256` uses paths relative to the Trove worktree root and excludes
-the checksum file itself.
+read-only DB/WAL/SHM invariants and owned-cancellation assertions are retained for
+the central owner's separately scoped fixture adaptation; this shared composition
+does not silently delete that evidence or claim the test target can build yet.
+The approved Host `CallCleanup` successor is a required input: this layer keeps
+its primary error code, records the separate typed cleanup cause and preserves
+SDK correlation. A cancelled primary with failed cleanup remains an error. The
+artifact lists the exact Host contacts and source-freeze dependency separately.

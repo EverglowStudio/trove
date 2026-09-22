@@ -6,13 +6,45 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+nas = ["trove-management/postgres"]
+
+[[bin]]
+name = "trove-nas"
+path = "src/bin/trove-nas/main.rs"
+required-features = ["nas"]
+
+[[bin]]
+name = "trove-nas-mount"
+path = "src/bin/trove-nas-mount/main.rs"
+
+[[test]]
+name = "p19_nas_contract"
+path = "tests/p19_nas_contract.rs"
+required-features = ["nas"]
+
+[[test]]
+name = "p19_writeback_contract"
+path = "tests/p19_writeback_contract.rs"
+required-features = ["nas"]
+
+[build-dependencies]
+connectrpc-build.workspace = true
+
 [[bin]]
 name = "trove-daemon"
 path = "src/bin/trove-daemon.rs"
 
+[[bin]]
+name = "trove-product-runtime"
+path = "src/bin/trove-product-runtime.rs"
+
 [target.'cfg(unix)'.dependencies]
+buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
+uuid.workspace = true
 trove-management = { path = "../trove-management" }
 weft-file-host.workspace = true
+weft-host-logging.workspace = true
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-ingest.workspace = true
@@ -22,20 +54,28 @@ tokio-util = { version = "0.7", features = ["rt"] }
 futures.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
+connectrpc = { workspace = true, features = ["client", "server"] }
+filedescriptor = "=0.8.3"
+sha2 = "=0.10.9"
+nix = { version = "0.31", features = ["fs", "user"] }
+url = "2"
 tracing = "0.1"
 clap = { version = "4.6", features = ["derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-connectrpc.workspace = true
 weft-mount-bridge.workspace = true
 weft-mount-catalog.workspace = true
 weft-file-cache.workspace = true
 weft-writeback.workspace = true
-uuid.workspace = true
-nix = { version = "0.31", features = ["fs", "user"] }
 subtle = "2.6"
 
 [target.'cfg(unix)'.dev-dependencies]
 tempfile = "3"
 uuid.workspace = true
 blake3 = "1"
+weft-file-cache.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"

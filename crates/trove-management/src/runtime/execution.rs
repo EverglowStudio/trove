@@ -95,7 +95,7 @@ impl Management {
             done: owned(
                 async move {
                     let binding = store.binding(&command_id).await?;
-                    // A prepared post may have only a product intent. Persist its
+                    // A file binding may have only a product intent. Persist its
                     // P12 identity before withdrawal, without starting a provider.
                     ingest.submit(binding.request.clone()).await?;
                     withdraw(&ingest, &binding).await
@@ -125,14 +125,14 @@ async fn run(
     // Never select away from this owned SQL operation. A cancellation accepted
     // while it waits must withdraw the resulting durable job before completion.
     let snapshot = ingest.submit(binding.request.clone()).await?;
-    if snapshot.state == JobState::Completed {
-        return Ok(job_wire(&binding, &snapshot));
+    if snapshot.state() == JobState::Completed {
+        return job_wire(&binding, &snapshot);
     }
-    if snapshot.state == JobState::Cancelled || control.cancel.is_cancelled() {
+    if snapshot.state() == JobState::Cancelled || control.cancel.is_cancelled() {
         return withdraw(&ingest, &binding).await;
     }
     if control.shutdown.is_cancelled() {
-        return Ok(job_wire(&binding, &snapshot));
+        return job_wire(&binding, &snapshot);
     }
     let preparing = control.shutdown.child_token();
     let prepare = prepare_call(
@@ -140,7 +140,6 @@ async fn run(
         routes,
         &binding.request.plugin_id,
         request,
-        binding.call.as_ref(),
         preparing.clone(),
     );
     tokio::pin!(prepare);
@@ -167,7 +166,7 @@ async fn run(
                 };
             }
             return if control.shutdown.is_cancelled() && interrupted {
-                Ok(job_wire(&binding, &snapshot))
+                job_wire(&binding, &snapshot)
             } else {
                 Err(error)
             };
@@ -185,7 +184,6 @@ pub(crate) async fn prepare_call(
     routes: Option<Arc<RouteRuntime>>,
     plugin_id: &str,
     request: Start,
-    fixed: Option<&store::CallBinding>,
     stop: CancellationToken,
 ) -> Result<(Vec<u8>, Option<RoutePermit>)> {
     if stop.is_cancelled() {
@@ -205,23 +203,6 @@ pub(crate) async fn prepare_call(
             if context.insert(key, value).is_some() {
                 return Err(Error::Invalid("call context overrides account context"));
             }
-        }
-    }
-    if let Some(fixed) = fixed {
-        if request.anonymous || request.account_id.as_deref() != Some(&fixed.account_id) {
-            return Err(Error::Conflict);
-        }
-        for (key, expected) in [("scope", &fixed.scope), ("media", &fixed.media)] {
-            if context
-                .get(key)
-                .is_some_and(|v| v.as_str() != Some(expected))
-            {
-                return Err(Error::Conflict);
-            }
-            context.insert(key.into(), serde_json::Value::String(expected.clone()));
-        }
-        if !fixed.context_digest.is_empty() && context_digest(&context)? != fixed.context_digest {
-            return Err(Error::Conflict);
         }
     }
     if request.anonymous && context.contains_key("credentials") {
@@ -290,17 +271,6 @@ pub(crate) async fn prepare_call(
         }
     }
 }
-pub(crate) fn context_digest(
-    context: &serde_json::Map<String, serde_json::Value>,
-) -> Result<String> {
-    let mut value = context.clone();
-    value.remove("route");
-    Ok(
-        blake3::hash(&serde_json::to_vec(&value).map_err(|_| Error::Schema)?)
-            .to_hex()
-            .to_string(),
-    )
-}
 async fn execute(
     ingest: &IngestRuntime,
     binding: &Binding,
@@ -329,32 +299,32 @@ async fn execute(
         _ = control.cancel.cancelled() => ingest.cancel_and_wait(&binding.request.key).await.map_err(Error::from),
         _ = revoked.cancelled(), if permit.is_some() => {
             let cancellation = ingest.cancel_and_wait(&binding.request.key).await.map(|_| ()).map_err(Error::from);
-            let finished = handle.wait().await.map_err(Error::from);
+            let finished = handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from);
             Error::combine(finished, cancellation).and(Err(Error::Route(weft_core::routes::RouteError::Cancelled)))
         }
         _ = control.shutdown.cancelled() => {
             ingest.begin_close();
-            handle.wait().await.map_err(Error::from)
+            handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from)
         }
-        result = handle.wait() => result.map_err(Error::from),
+        result = handle.wait() => result.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from),
     };
     normalize(ingest, binding, outcome).await
 }
 async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
     let snapshot = ingest.cancel_and_wait(&binding.request.key).await?;
-    Ok(job_wire(binding, &snapshot))
+    job_wire(binding, &snapshot)
 }
 async fn normalize(
     ingest: &IngestRuntime,
     binding: &Binding,
-    outcome: Result<JobSnapshot>,
+    outcome: Result<JobRecord>,
 ) -> Result<Job> {
     let snapshot = match outcome {
         Ok(snapshot) => snapshot,
         Err(error) if interrupted(&error) => {
             let snapshot = ingest.jobs().query(&binding.request.key).await?;
             if !matches!(
-                snapshot.state,
+                snapshot.state(),
                 JobState::Cancelled | JobState::Paused | JobState::Pending
             ) {
                 return Err(error);
@@ -363,7 +333,7 @@ async fn normalize(
         }
         Err(error) => return Err(error),
     };
-    Ok(job_wire(binding, &snapshot))
+    job_wire(binding, &snapshot)
 }
 
 fn interrupted(error: &Error) -> bool {
@@ -386,6 +356,17 @@ mod tests {
     use super::*;
     use sea_orm::TransactionTrait;
 
+    #[test]
+    fn cancelled_primary_with_failed_cleanup_is_never_a_successful_interrupt() {
+        let error = Error::Ingest(weft_ingest::Error::Provider(
+            weft_plugin_host::Error::CallCleanup {
+                cause: Arc::new(weft_plugin_host::Error::Cancelled),
+                cleanup: Arc::new(weft_plugin_host::Error::Timeout),
+            },
+        ));
+        assert!(!interrupted(&error));
+    }
+
     #[tokio::test]
     async fn cancelled_preparation_does_not_wait_for_the_credential_pool() {
         let root = tempfile::tempdir().unwrap();
@@ -405,7 +386,6 @@ mod tests {
                 account_id: Some(uuid::Uuid::new_v4().to_string()),
                 ..Default::default()
             },
-            None,
             stop.clone(),
         ));
         assert!(futures::poll!(pending.as_mut()).is_pending());

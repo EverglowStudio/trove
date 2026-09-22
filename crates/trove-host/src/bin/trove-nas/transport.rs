@@ -1,0 +1,115 @@
+use super::{layout::Layout, runtime::Completion};
+use crate::p19_support::{Error, Result};
+use futures::FutureExt;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use tracing::instrument::WithSubscriber;
+
+#[derive(Clone, serde::Serialize)]
+pub struct Endpoints {
+    pub management_socket: PathBuf,
+    pub platform_socket: PathBuf,
+    pub listen: SocketAddr,
+}
+
+pub struct Transport {
+    pub endpoints: Endpoints,
+    pub done: Completion,
+}
+
+pub struct Lan {
+    pub config: weft_core::lan::LanConfig,
+    pub receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
+}
+
+impl Transport {
+    pub async fn start(
+        layout: &Layout,
+        owner: Arc<weft_core::service::Owner>,
+        management: Arc<trove_management::Management>,
+        logging: &weft_host_logging::Logging,
+        address: SocketAddr,
+        lan: Lan,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Result<Self> {
+        // Bind everything before spawning. A partial bind never leaves a live task.
+        let local = layout.bind("management.sock")?;
+        let platform = layout.bind("platform.sock")?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|e| Error::io("bind TLS listener", e))?;
+        let endpoints = Endpoints {
+            management_socket: layout.root.join("management.sock"),
+            platform_socket: layout.root.join("platform.sock"),
+            listen: listener
+                .local_addr()
+                .map_err(|e| Error::io("read TLS listen address", e))?,
+        };
+        let platform_stop = weft_core::CancellationToken::new();
+        let local_task = tokio::spawn(
+            trove_management::rpc::serve_local(management, local, stop.clone())
+                .with_subscriber(logging.dispatch()),
+        );
+        let platform_task = tokio::spawn(
+            weft_core::server::serve_unix(platform, owner.clone(), platform_stop.clone())
+                .with_subscriber(logging.dispatch()),
+        );
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+            owner,
+            allow_proxy: false,
+        });
+        let router = match lan.receiver {
+            Some(receiver) => receiver.register(router),
+            None => router,
+        };
+        let lan_task = tokio::spawn(
+            weft_core::lan::serve_lan_service(
+                listener,
+                weft_core::rpc::configured_service(router),
+                platform_stop.clone(),
+                lan.config,
+            )
+            .with_subscriber(logging.dispatch()),
+        );
+        let task = tokio::spawn(async move {
+            let local = async move {
+                local_task
+                    .await?
+                    .map_err(|e| Error::io("management UDS server", e))
+            }
+            .boxed()
+            .shared();
+            let platform = async move {
+                platform_task
+                    .await?
+                    .map_err(|e| Error::io("platform UDS server", e))
+            }
+            .boxed()
+            .shared();
+            let lan = async move { lan_task.await?.map_err(|e| Error::io("TLS server", e)) }
+                .boxed()
+                .shared();
+            let first = tokio::select! {
+                result = local.clone() => Some(result),
+                result = platform.clone() => Some(result),
+                result = lan.clone() => Some(result),
+                _ = stop.cancelled() => None,
+            };
+            let result = match first {
+                Some(Err(error)) => Err(error),
+                Some(Ok(())) if !stop.is_cancelled() => {
+                    Err(Error::Invalid("NAS listener stopped unexpectedly"))
+                }
+                _ => Ok(()),
+            };
+            stop.cancel();
+            platform_stop.cancel();
+            // Never drop a losing JoinHandle: every accepted request drains before DB/CAS.
+            let (local, platform, lan) = tokio::join!(local, platform, lan);
+            Error::combine(result, Error::combine(local, Error::combine(platform, lan)))
+        });
+        Ok(Self {
+            endpoints,
+            done: async move { task.await? }.boxed().shared(),
+        })
+    }
+}

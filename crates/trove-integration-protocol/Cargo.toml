@@ -1,0 +1,16 @@
+[package]
+name = "trove-integration-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+weft-plugin-sdk.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+uuid = { version = "1", features = ["serde"] }
+blake3 = "1"
+base64 = "0.22"

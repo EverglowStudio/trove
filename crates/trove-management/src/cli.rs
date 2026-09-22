@@ -17,8 +17,11 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
 #[derive(Subcommand)]
 enum Command {
+    #[command(subcommand)]
+    Operation(ExternalCommand),
     #[command(about = "从 stdin 读取 Mutation JSON，按命令 ID 和预期版本提交")]
     Mutate,
     Get {
@@ -44,6 +47,8 @@ enum Command {
     #[command(subcommand)]
     Job(JobCommand),
     #[command(subcommand)]
+    Scan(ScanCommand),
+    #[command(subcommand)]
     Plugin(PluginCommand),
     #[command(subcommand)]
     Routes(RouteCommand),
@@ -51,6 +56,33 @@ enum Command {
     Logs(LogCommand),
     #[command(about = "stdin 读取 ResolveLocal JSON，调用真实本地插件固定来源身份")]
     ResolveLocal,
+}
+#[derive(Subcommand)]
+enum ExternalCommand {
+    #[command(about = "Read typed ExternalSelect from stdin; selection grants no payment consent")]
+    Select,
+    #[command(about = "Read typed ExternalQuote from stdin; never dispatch automatically")]
+    Quote,
+    #[command(about = "Read typed ExternalConfirm from stdin; persist exact-request consent")]
+    Confirm,
+    #[command(about = "Read typed ExternalDispatch from stdin; one fenced dispatch")]
+    Dispatch,
+    Get {
+        operation_id: String,
+    },
+    List {
+        source_id: String,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 64)]
+        limit: u32,
+    },
+    #[command(about = "Read typed ExternalCancel from stdin and await owned drain")]
+    Cancel,
+    #[command(about = "Read typed ExternalInspect from stdin for the original reference")]
+    Inspect,
+    #[command(about = "Read typed ExternalPublish from stdin; pin the Ready version in P12")]
+    Publish,
 }
 #[derive(Args)]
 struct ListArgs {
@@ -73,9 +105,13 @@ enum CredentialCommand {
     #[command(about = "stdin 读取账号 context JSON（不含 route）；仅保存本节点")]
     Put {
         account_id: String,
+        #[arg(long, help = "当前凭据版本；首次写入为 0")]
+        expected_revision: u64,
     },
     Delete {
         account_id: String,
+        #[arg(long, help = "当前凭据版本；删除也推进版本并保留墓碑")]
+        expected_revision: u64,
     },
     Status {
         account_id: String,
@@ -160,6 +196,46 @@ enum LogCommand {
     Status,
     Filter { filter: String },
 }
+#[derive(Subcommand)]
+enum ScanCommand {
+    #[command(about = "stdin 读取 ScanPrepare；仅观察到 Prepared")]
+    Prepare,
+    #[command(about = "stdin 读取 ScanCommit；完成原 P12 发布后提交 head")]
+    Commit,
+    Get {
+        command_id: String,
+    },
+    Wait {
+        command_id: String,
+    },
+    Cancel {
+        command_id: String,
+    },
+    #[command(about = "显式归档已消费明细；保留原命令结果和当前 head")]
+    Archive {
+        command_id: String,
+    },
+    List {
+        scope_id: String,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 128)]
+        limit: u32,
+    },
+    Checkpoint {
+        scope_id: String,
+    },
+    #[command(about = "stdin 读取 ScanCheckpointRead；同事务检查固定 revision 与分页材料")]
+    Entries,
+    Objects {
+        source_id: String,
+        publication_scope: String,
+        #[arg(long, default_value = "")]
+        after: String,
+        #[arg(long, default_value_t = 128)]
+        limit: u32,
+    },
+}
 
 #[derive(Debug)]
 enum Failure {
@@ -226,6 +302,88 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         };
     }
     match cli.command {
+        Command::Scan(ScanCommand::Prepare) => {
+            let request = stdin_json::<ScanPrepare>()?;
+            let command_id = request.command_id.clone();
+            tokio::select! { result=client.prepare_scan(request)=>output(&result?.into_owned()),
+                signal=tokio::signal::ctrl_c()=>{signal.map_err(|_|Failure::Local("无法监听中断"))?;
+                    let _=client.cancel_scan(ScanId {command_id,..Default::default()}).await?;Err(Failure::Local("已取消并等待收尾")) }
+            }
+        }
+        Command::Scan(ScanCommand::Commit) => {
+            let request = stdin_json::<ScanCommit>()?;
+            let command_id = request.command_id.clone();
+            tokio::select! { result=client.commit_scan(request)=>output(&result?.into_owned()),
+                signal=tokio::signal::ctrl_c()=>{signal.map_err(|_|Failure::Local("无法监听中断"))?;
+                    let _=client.cancel_scan(ScanId {command_id,..Default::default()}).await?;Err(Failure::Local("已取消并等待收尾")) }
+            }
+        }
+        Command::Scan(ScanCommand::Get { command_id }) => call!(
+            get_scan,
+            ScanId {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::Wait { command_id }) => call!(
+            wait_scan,
+            ScanId {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::Cancel { command_id }) => call!(
+            cancel_scan,
+            ScanId {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::Archive { command_id }) => call!(
+            archive_scan,
+            ScanId {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::List {
+            scope_id,
+            after,
+            limit,
+        }) => call!(
+            list_scans,
+            ScanPage {
+                scope_id,
+                after,
+                limit,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::Checkpoint { scope_id }) => call!(
+            get_checkpoint,
+            ScanCheckpointKey {
+                scope_id,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::Entries) => {
+            call!(read_checkpoint_entries, stdin_json::<ScanCheckpointRead>()?)
+        }
+        Command::Scan(ScanCommand::Objects {
+            source_id,
+            publication_scope,
+            after,
+            limit,
+        }) => call!(
+            list_source_objects,
+            ScanSourceObjectPage {
+                source_id,
+                publication_scope,
+                after,
+                limit,
+                ..Default::default()
+            }
+        ),
         Command::Lookup {
             kind,
             provider,
@@ -238,6 +396,47 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 provider,
                 remote_id,
                 workspace_id: workspace,
+                ..Default::default()
+            }
+        ),
+        Command::Operation(ExternalCommand::Select) => {
+            call!(select_operation, stdin_json::<ExternalSelect>()?)
+        }
+        Command::Operation(ExternalCommand::Quote) => {
+            call!(quote_operation, stdin_json::<ExternalQuote>()?)
+        }
+        Command::Operation(ExternalCommand::Confirm) => {
+            call!(confirm_operation, stdin_json::<ExternalConfirm>()?)
+        }
+        Command::Operation(ExternalCommand::Dispatch) => {
+            call!(dispatch_operation, stdin_json::<ExternalDispatch>()?)
+        }
+        Command::Operation(ExternalCommand::Cancel) => {
+            call!(cancel_operation, stdin_json::<ExternalCancel>()?)
+        }
+        Command::Operation(ExternalCommand::Inspect) => {
+            call!(inspect_operation, stdin_json::<ExternalInspect>()?)
+        }
+        Command::Operation(ExternalCommand::Publish) => {
+            call!(publish_operation, stdin_json::<ExternalPublish>()?)
+        }
+        Command::Operation(ExternalCommand::Get { operation_id }) => call!(
+            get_operation,
+            ExternalId {
+                operation_id,
+                ..Default::default()
+            }
+        ),
+        Command::Operation(ExternalCommand::List {
+            source_id,
+            after,
+            limit,
+        }) => call!(
+            list_operations,
+            ExternalPage {
+                source_id,
+                after,
+                limit,
                 ..Default::default()
             }
         ),
@@ -272,18 +471,26 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             }
         ),
         Command::ResolveLocal => call!(resolve_local_source, stdin_json::<ResolveLocal>()?),
-        Command::Credential(CredentialCommand::Put { account_id }) => call!(
+        Command::Credential(CredentialCommand::Put {
+            account_id,
+            expected_revision,
+        }) => call!(
             put_credential,
             CredentialWrite {
                 account_id,
+                expected_revision,
                 context_json: stdin_bytes(64 * 1024)?,
                 ..Default::default()
             }
         ),
-        Command::Credential(CredentialCommand::Delete { account_id }) => call!(
+        Command::Credential(CredentialCommand::Delete {
+            account_id,
+            expected_revision,
+        }) => call!(
             delete_credential,
-            AccountKey {
+            CredentialDelete {
                 account_id,
+                expected_revision,
                 ..Default::default()
             }
         ),
@@ -420,5 +627,48 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 ..Default::default()
             }
         ),
+    }
+}
+
+#[cfg(test)]
+mod credential_arguments {
+    use super::*;
+
+    #[test]
+    fn writes_require_explicit_expected_revision() {
+        for command in ["put", "delete"] {
+            let args = [
+                "trove",
+                "--socket",
+                "/fixture.sock",
+                "credential",
+                command,
+                "account",
+            ];
+            assert!(Cli::try_parse_from(args).is_err());
+            let cli =
+                Cli::try_parse_from(args.into_iter().chain(["--expected-revision", "0"])).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Credential(CredentialCommand::Put {
+                    expected_revision: 0,
+                    ..
+                }) | Command::Credential(CredentialCommand::Delete {
+                    expected_revision: 0,
+                    ..
+                })
+            ));
+        }
+        assert!(
+            Cli::try_parse_from([
+                "trove",
+                "--socket",
+                "/fixture.sock",
+                "credential",
+                "status",
+                "account"
+            ])
+            .is_ok()
+        );
     }
 }

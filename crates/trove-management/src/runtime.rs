@@ -1,5 +1,8 @@
+mod scans;
+pub use scans::ScanExecution;
 mod controls;
 pub(crate) mod execution;
+mod external;
 
 use crate::{
     Error, Failure, ManagementStore, Result,
@@ -16,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use weft_core::routes::RouteRuntime;
 use weft_host_logging::Logging;
-use weft_ingest::{IngestRuntime, JobSnapshot, JobState};
+use weft_ingest::{IngestRuntime, JobRecord, JobState};
 use weft_plugin_host::{Host, PluginHandle, Registration};
 use weft_storage::Store;
 
@@ -33,7 +36,9 @@ impl Execution {
 }
 struct Admission {
     closed: bool,
+    external: external::ExternalAdmission,
     executions: BTreeMap<String, Execution>,
+    scans: scans::ScanAdmission,
 }
 type Completion<T> = Shared<BoxFuture<'static, std::result::Result<T, Failure>>>;
 
@@ -92,7 +97,7 @@ pub struct Management {
     host: Arc<Host>,
     pub(crate) routes: Option<Arc<RouteRuntime>>,
     pub(crate) logging: Arc<Logging>,
-    plugins: tokio::sync::Mutex<BTreeMap<String, PluginHandle>>,
+    plugins: Arc<tokio::sync::Mutex<BTreeMap<String, PluginHandle>>>,
     admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
     pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
@@ -116,7 +121,9 @@ impl Management {
             plugins: Default::default(),
             admission: Mutex::new(Admission {
                 closed: false,
+                external: Default::default(),
                 executions: BTreeMap::new(),
+                scans: Default::default(),
             }),
             stop: CancellationToken::new(),
             first_failure: Default::default(),
@@ -184,12 +191,12 @@ impl Management {
         }
         let binding = self.store.bind_job(input).await?;
         let snapshot = self.ingest.submit(binding.request.clone()).await?;
-        Ok(job_wire(&binding, &snapshot))
+        job_wire(&binding, &snapshot)
     }
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         let binding = self.store.binding(command_id).await?;
         let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
-        let mut value = job_wire(&binding, &snapshot);
+        let mut value = job_wire(&binding, &snapshot)?;
         if let Some(execution) = self
             .admission
             .lock()
@@ -206,22 +213,23 @@ impl Management {
         if !page.after.is_empty() {
             store::uuid(&page.after)?;
         }
-        let rows = self
-            .ingest
-            .jobs()
-            .list("trove", &page.after, page.limit)
-            .await?;
-        let next = if rows.len() == page.limit as usize {
-            rows.last()
-                .map(|r| r.request.key.command_id.clone())
-                .unwrap_or_default()
+        let ids = self.store.binding_ids(&page.after, page.limit).await?;
+        let next = if ids.len() == page.limit as usize {
+            ids.last().cloned().unwrap_or_default()
         } else {
             String::new()
         };
-        let mut jobs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let binding = self.store.binding(&row.request.key.command_id).await?;
-            jobs.push(job_wire(&binding, &row));
+        let mut jobs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let binding = self.store.binding(&id).await?;
+            let record = match self.ingest.jobs().query(&binding.request.key).await {
+                Ok(record) => record,
+                // Persisted intent may precede P12 submission. Advance the
+                // intent cursor without inventing a job or a successful result.
+                Err(weft_storage::jobs::JobError::NotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            jobs.push(job_wire(&binding, &record)?);
         }
         Ok(Jobs {
             jobs,
@@ -310,6 +318,7 @@ impl Management {
                             id: request.source_id,
                             workspace_id: request.workspace_id,
                             provider: "weft.local-import".into(),
+                            execution_node_id: self.store.node_id.clone(),
                             remote_id: target.id,
                             label: target.display_name,
                             entry_name: request.entry_name,
@@ -362,9 +371,13 @@ impl Management {
             let mut admission = self.admission.lock().expect("management admission");
             admission.closed = true;
             self.stop.cancel();
-            self.ingest.begin_close();
             admission.executions.values().cloned().collect::<Vec<_>>()
         };
+        // Accepted integration workers first drain their original Action/P12
+        // work and routes. Product ownership closes shared services afterwards.
+        self.close_scans().await;
+        self.close_external().await;
+        self.ingest.begin_close();
         let result = self.ingest.close().await;
         for execution in executions {
             if let Err(error) = execution.wait().await {
@@ -402,11 +415,16 @@ fn plugin_wire(plugin: &PluginHandle) -> Plugin {
         ..Default::default()
     }
 }
-fn job_wire(binding: &Binding, snapshot: &JobSnapshot) -> Job {
-    Job {
-        command_id: snapshot.request.key.command_id.clone(),
+fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
+    if record.key() != &binding.request.key
+        || record.request_digest() != binding.request.digest()?
+    {
+        return Err(Error::Conflict);
+    }
+    let mut value = Job {
+        command_id: record.key().command_id.clone(),
         source_id: binding.source_id.clone(),
-        state: match snapshot.state {
+        state: match record.state() {
             JobState::Pending => "pending",
             JobState::Running => "running",
             JobState::Paused => "paused",
@@ -415,12 +433,27 @@ fn job_wire(binding: &Binding, snapshot: &JobSnapshot) -> Job {
             JobState::Failed => "failed",
         }
         .into(),
-        attempt: snapshot.attempt,
-        revision: snapshot.revision,
-        targets: snapshot.targets,
-        published_files: snapshot.published_files,
-        published_bytes: snapshot.published_bytes,
-        failure_kind: snapshot.failure.as_ref().map(|f| format!("{:?}", f.kind)),
         ..Default::default()
+    };
+    match record {
+        JobRecord::Full(snapshot) => {
+            value.attempt = Some(snapshot.attempt);
+            value.revision = Some(snapshot.revision);
+            value.targets = snapshot.targets;
+            value.published_files = snapshot.published_files;
+            value.published_bytes = snapshot.published_bytes;
+            value.failure_kind = snapshot.failure.as_ref().map(|f| format!("{:?}", f.kind));
+        }
+        JobRecord::Compacting(receipt) | JobRecord::Compacted(receipt) => {
+            value.targets = receipt.targets;
+            value.published_files = receipt.published_files;
+            value.published_bytes = receipt.published_bytes;
+            let receipt = PublicationCompleted::from(receipt.clone());
+            value.compacted_result = Some(match record {
+                JobRecord::Compacting(_) => job::CompactedResult::Compacting(receipt.into()),
+                _ => job::CompactedResult::Compacted(receipt.into()),
+            });
+        }
     }
+    Ok(value)
 }

@@ -4,13 +4,17 @@
 mod error;
 #[cfg(target_os = "macos")]
 pub mod mount;
+pub mod product_runtime;
 mod transport;
 pub use error::{Error, Result};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 pub use transport::Endpoints;
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
@@ -38,17 +42,30 @@ pub struct TroveHost {
 }
 impl TroveHost {
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, true).await
+        Self::launch(config, true, None).await
     }
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, false).await
+        Self::launch(config, false, None).await
     }
-    async fn launch(config: Config, initialize: bool) -> Result<Arc<Self>> {
+    /// Use the explicitly bound CAS with the same FileHost, ingest and Owner.
+    pub async fn initialize_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
+        Self::launch(config, true, Some(cas_root)).await
+    }
+    /// Strictly reopen a library using its explicitly bound external CAS.
+    pub async fn open_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
+        Self::launch(config, false, Some(cas_root)).await
+    }
+    async fn launch(
+        config: Config,
+        initialize: bool,
+        cas_root: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         tokio::spawn(async move {
-            let files = if initialize {
-                FileHost::initialize(config.files).await?
-            } else {
-                FileHost::open(config.files).await?
+            let files = match (initialize, cas_root) {
+                (true, None) => FileHost::initialize(config.files).await?,
+                (false, None) => FileHost::open(config.files).await?,
+                (true, Some(cas)) => FileHost::initialize_with_cas(config.files, cas).await?,
+                (false, Some(cas)) => FileHost::open_with_cas(config.files, cas).await?,
             };
             let opened = async {
                 let platform = files.platform();

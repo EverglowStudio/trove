@@ -1,0 +1,366 @@
+use super::{
+    config::Config,
+    layout::Layout,
+    schema,
+    transport::{Endpoints, Transport},
+};
+use crate::p19_support::{Error, Result};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use tracing::instrument::WithSubscriber;
+use trove_management::{Management, ManagementStore};
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+use weft_host_logging::Logging;
+use weft_ingest::IngestRuntime;
+use weft_plugin_host::Host;
+use weft_storage::Store;
+
+pub type Completion = Shared<BoxFuture<'static, Result<()>>>;
+
+/// One PG Owner, platform pool and CAS feed ingest, P17 and authenticated bytes.
+pub struct NasHost {
+    services: Arc<Services>,
+    stop: CancellationToken,
+    done: Completion,
+}
+
+#[derive(Default)]
+struct Services {
+    layout: Option<Arc<Layout>>,
+    logging: Option<Arc<Logging>>,
+    platform: Option<Arc<Store>>,
+    owner: Option<Arc<Owner>>,
+    files: Option<Arc<ManagedFiles>>,
+    plugins: Option<Arc<Host>>,
+    ingest: Option<Arc<IngestRuntime>>,
+    management: Option<Arc<Management>>,
+    transport: Option<Transport>,
+    receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
+    mac_pair: Option<crate::pair::Pair>,
+}
+
+impl NasHost {
+    /// Create only a new root and empty PG schema; do not listen or load TLS secrets.
+    pub async fn initialize(config: Config) -> Result<Arc<Self>> {
+        Self::launch(config, true).await
+    }
+
+    /// Validate existing PG/P17 and root identity, then bind UDS and TLS listeners.
+    pub async fn open(config: Config) -> Result<Arc<Self>> {
+        Self::launch(config, false).await
+    }
+
+    async fn launch(config: Config, initialize: bool) -> Result<Arc<Self>> {
+        // The task owns partial startup and always drains it on failure. If the
+        // caller drops this observer, its returned host drops and requests close.
+        tokio::spawn(async move {
+            let stop = CancellationToken::new();
+            let mut services = Services::default();
+            if let Err(error) = services.open(config, initialize, stop.clone()).await {
+                stop.cancel();
+                return Error::combine(Err(error), services.close().await);
+            }
+            let services = Arc::new(services);
+            let owned = services.clone();
+            let cancelled = stop.clone();
+            let task = tokio::spawn(async move {
+                let result = tokio::select! {
+                    // A transport may cancel admission before reporting its
+                    // failure. close still joins it and preserves that result.
+                    _ = cancelled.cancelled() => Ok(()),
+                    result = owned.wait_stopped() => result,
+                };
+                cancelled.cancel();
+                Error::combine(result, owned.close().await)
+            });
+            Ok(Arc::new(Self {
+                services,
+                stop,
+                done: async move { task.await? }.boxed().shared(),
+            }))
+        })
+        .await?
+    }
+
+    pub fn owner(&self) -> Arc<Owner> {
+        self.services.owner.as_ref().expect("opened Owner").clone()
+    }
+    pub fn management(&self) -> Arc<Management> {
+        self.services
+            .management
+            .as_ref()
+            .expect("opened P17")
+            .clone()
+    }
+    pub fn logging(&self) -> Arc<Logging> {
+        self.services.logging.as_ref().expect("opened logs").clone()
+    }
+    pub fn endpoints(&self) -> Option<Endpoints> {
+        self.services
+            .transport
+            .as_ref()
+            .map(|t| t.endpoints.clone())
+    }
+    pub fn receiver(&self) -> Option<Arc<crate::p19_writeback::receiver::Receiver>> {
+        self.services.receiver.clone()
+    }
+
+    /// Resolves only after actual service/resource drainage, including failure.
+    pub async fn wait_stopped(&self) -> Result<()> {
+        self.done.clone().await
+    }
+    pub async fn close(&self) -> Result<()> {
+        self.stop.cancel();
+        self.done.clone().await
+    }
+}
+
+impl Drop for NasHost {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Services {
+    async fn open(
+        &mut self,
+        config: Config,
+        initialize: bool,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        config.validate()?;
+        let input = config.clone();
+        let (url, lan) = tokio::task::spawn_blocking(move || {
+            Ok::<_, Error>((
+                input.database_url()?,
+                if initialize { None } else { Some(input.lan()?) },
+            ))
+        })
+        .await??;
+        // Invalid TLS material cannot create directories or touch PG.
+        let root = config.data_root.clone();
+        self.layout = Some(Arc::new(
+            tokio::task::spawn_blocking(move || Layout::open(root, initialize)).await??,
+        ));
+        let layout = self.layout.as_ref().expect("opened root");
+        let logs = layout.root.join("logs");
+        let filter = config.log_filter.clone();
+        self.logging = Some(Arc::new(
+            tokio::task::spawn_blocking(move || Logging::open(logs, &filter)).await??,
+        ));
+        if initialize {
+            schema::require_empty(&url).await?;
+            Owner::migrate(&url).await?;
+        }
+        self.platform = Some(Arc::new(Store::open_existing(&url).await?));
+        let platform = self.platform.as_ref().expect("opened Store");
+        let identity = platform.identity().await?;
+        if !initialize {
+            layout.verify_identity(&identity)?;
+            schema::require_management(platform).await?;
+        }
+        self.owner = Some(Owner::open_existing(&url).await?);
+        let owner = self.owner.as_ref().expect("opened Owner");
+        if owner.identity() != identity {
+            return Err(Error::Invalid("NAS Owner and ingest identities differ"));
+        }
+        let cas = layout.root.join("cas");
+        let file_store = tokio::task::spawn_blocking(move || FileStore::open(cas)).await??;
+        owner.attach_files(file_store.clone())?;
+        self.files = Some(owner.files()?);
+        self.plugins = Some(Arc::new(Host::new()));
+        let weak = Arc::downgrade(owner);
+        let completion: weft_ingest::CompletionObserver = Arc::new(move || {
+            let owner = weak.clone();
+            Box::pin(async move {
+                owner
+                    .upgrade()
+                    .ok_or_else(|| {
+                        weft_core::ConnectError::failed_precondition("NAS Owner closed")
+                    })?
+                    .storage_write(|_| Box::pin(async { Ok(()) }))
+                    .await
+            })
+        });
+        let logging = self.logging.as_ref().expect("opened logs");
+        self.ingest = Some(Arc::new(
+            IngestRuntime::open_with_completion(
+                platform.clone(),
+                self.files.as_ref().expect("attached files").clone(),
+                layout.root.join("staging"),
+                config.ingest(),
+                completion,
+            )
+            .with_subscriber(logging.dispatch())
+            .await?,
+        ));
+        let engine = if !initialize {
+            match &config.routes {
+                Some(route) => Some(weft_core::routes::RouteEngineConfig {
+                    artifact: weft_core::routes::MihomoArtifact::verify(
+                        route.mihomo_archive.clone(),
+                    )
+                    .await?,
+                    directory: layout.root.join("routes"),
+                    controller: route.controller,
+                }),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let routes = owner.attach_routes(engine).await?;
+        let store = ManagementStore::open(platform).await?;
+        self.management = Some(Arc::new(Management::new(
+            store,
+            platform.clone(),
+            self.ingest.as_ref().expect("opened ingest").clone(),
+            self.plugins.as_ref().expect("opened plugins").clone(),
+            Some(routes),
+            logging.clone(),
+        )));
+        if initialize {
+            let layout = layout.clone();
+            tokio::task::spawn_blocking(move || layout.finish_initialize(identity)).await??;
+        } else {
+            if let Some(writeback) = &config.writeback {
+                let path = writeback.mac_pair_file.clone();
+                let workspace = writeback.workspace_id.clone();
+                self.mac_pair = Some(
+                    tokio::task::spawn_blocking(move || crate::pair::Pair::read(&path, &workspace))
+                        .await??,
+                );
+                let pair = self.mac_pair.as_ref().expect("configured Mac pair");
+                // Original Pair starts bidirectional P11 and restores on reopen.
+                // It is not a pre-sync expected-node identity gate.
+                pair.save(owner).await?;
+                self.receiver = Some(crate::p19_writeback::receiver::Receiver::start(
+                    owner.clone(),
+                    writeback.clone(),
+                    pair.pairing_id().to_owned(),
+                )?);
+            }
+            self.transport = Some(
+                Transport::start(
+                    layout,
+                    owner.clone(),
+                    self.management.as_ref().expect("opened P17").clone(),
+                    logging,
+                    config.listen,
+                    super::transport::Lan {
+                        config: lan.expect("validated TLS").with_files(file_store),
+                        receiver: self.receiver.clone(),
+                    },
+                    stop,
+                )
+                .await?,
+            );
+        }
+        Ok(())
+    }
+
+    async fn wait_stopped(&self) -> Result<()> {
+        let owner = self.owner.as_ref().expect("opened Owner");
+        let logging = self.logging.as_ref().expect("opened logs").observer();
+        let lifetime = owner.lifetime();
+        let mut changes = owner.changes();
+        tokio::select! {
+            error = owner.item_file_worker_failure() => Err(error.into()),
+            error = owner.route_worker_failure() => Err(error.into()),
+            result = logging.wait_stopped() => result.map(|_| ()).map_err(Error::from).and(Err(Error::Invalid("logging stopped unexpectedly"))),
+            _ = lifetime.cancelled() => Err(Error::Invalid("NAS Owner stopped unexpectedly")),
+            result = async {
+                loop {
+                    changes.borrow_and_update().clone()?;
+                    changes.changed().await.map_err(|_| Error::Invalid("PG change stream stopped"))?;
+                }
+            } => result,
+            result = async {
+                match &self.receiver {
+                    Some(receiver) => receiver.wait_stopped().await.and(Err(Error::Invalid("writeback receiver stopped unexpectedly"))),
+                    None => futures::future::pending().await,
+                }
+            } => result,
+            result = async {
+                match &self.transport {
+                    Some(transport) => transport.done.clone().await,
+                    None => futures::future::pending().await,
+                }
+            } => result,
+        }
+    }
+
+    async fn close(&self) -> Result<()> {
+        if let Some(receiver) = &self.receiver {
+            receiver.begin_close();
+        }
+        if let Some(ingest) = &self.ingest {
+            ingest.begin_close();
+        }
+        let (receiver, transport, management) = tokio::join!(
+            async {
+                match &self.receiver {
+                    Some(receiver) => receiver.close().await,
+                    None => Ok(()),
+                }
+            },
+            async {
+                match &self.transport {
+                    Some(t) => t.done.clone().await,
+                    None => Ok(()),
+                }
+            },
+            async {
+                match &self.management {
+                    Some(m) => m.close().await.map_err(Error::from),
+                    None => Ok(()),
+                }
+            },
+        );
+        let mut result = Error::combine(receiver, Error::combine(transport, management));
+        if let Some(pair) = &self.mac_pair {
+            pair.close().await;
+        }
+        if let Some(ingest) = &self.ingest {
+            result = Error::combine(result, ingest.close().await.map_err(Error::from));
+        }
+        if let Some(plugins) = &self.plugins {
+            result = Error::combine(result, plugins.close().await.map_err(Error::from));
+        }
+        if let Some(owner) = &self.owner {
+            result = Error::combine(result, owner.close().await.map_err(Error::from));
+        }
+        if let Some(files) = &self.files {
+            result = Error::combine(result, files.close().await.map_err(Error::from));
+        }
+        if let Some(platform) = &self.platform {
+            result = Error::combine(
+                result,
+                platform
+                    .connection()
+                    .close_by_ref()
+                    .await
+                    .map_err(Error::from),
+            );
+        }
+        if let Some(logging) = &self.logging {
+            if let Err(error) = &result {
+                tracing::dispatcher::with_default(&logging.dispatch(), || {
+                    tracing::error!(target: "trove::nas", operation = "close", error = %error, "NAS cleanup failed");
+                });
+            }
+            result = Error::combine(
+                result,
+                logging.close().await.map(|_| ()).map_err(Error::from),
+            );
+        }
+        if let Some(layout) = &self.layout {
+            layout.release();
+        }
+        result
+    }
+}

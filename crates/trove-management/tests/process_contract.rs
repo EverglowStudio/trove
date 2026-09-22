@@ -6,11 +6,12 @@ use support::*;
 use trove_management::{api::*, rpc};
 use weft_plugin_sdk::{CancellationToken, Server};
 
-fn source(remote: &str) -> Source {
+fn source(remote: &str, execution_node_id: String) -> Source {
     Source {
         id: id(),
         workspace_id: "contract".into(),
         provider: "management-fixture".into(),
+        execution_node_id,
         remote_id: remote.into(),
         label: "fixture".into(),
         entry_name: "fixture.bin".into(),
@@ -52,7 +53,7 @@ fn fixture_plugin() {
 async fn connect_and_cli_import_real_plugin_bytes_and_reopen_mapping() {
     let h = Harness::open().await;
     let client = rpc::connect(&h.socket).await.unwrap();
-    let source = source("file");
+    let source = source("file", h.platform.identity().await.unwrap());
     let command = mutation(source.clone());
     let bytes = serde_json::to_vec(&command).unwrap();
     let written = h.cli(&["mutate"], &bytes).await;
@@ -215,7 +216,7 @@ async fn connect_and_cli_import_real_plugin_bytes_and_reopen_mapping() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failures_reuse_one_error_id_and_cli_never_echoes_provider_text() {
     let h = Harness::open().await;
-    let source = source("auth-failure");
+    let source = source("auth-failure", h.platform.identity().await.unwrap());
     h.management
         .store
         .mutate(mutation(source.clone()))
@@ -261,7 +262,7 @@ async fn failures_reuse_one_error_id_and_cli_never_echoes_provider_text() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_cancel_drains_provider_and_prevents_publication() {
     let h = Harness::open().await;
-    let source = source("blocked");
+    let source = source("blocked", h.platform.identity().await.unwrap());
     h.management
         .store
         .mutate(mutation(source.clone()))
@@ -314,7 +315,7 @@ async fn explicit_cancel_drains_provider_and_prevents_publication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied() {
     let h = Harness::open().await;
-    let source = source("blocked");
+    let source = source("blocked", h.platform.identity().await.unwrap());
     h.management
         .store
         .mutate(mutation(source.clone()))
@@ -357,7 +358,7 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
     .unwrap()
     .into_owned();
     assert_eq!(cancelled.state, "cancelled");
-    assert_eq!((cancelled.attempt, cancelled.published_files), (0, 0));
+    assert_eq!((cancelled.attempt, cancelled.published_files), (Some(0), 0));
     assert_eq!(cancelled, execution.wait().await.unwrap());
     assert_eq!(
         cancelled,
@@ -389,6 +390,295 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
         assert_eq!(cancelled, execution.wait().await.unwrap());
         assert_eq!(cancelled.published_files, 0);
     }
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_connect_and_cli_require_cas_and_return_only_state() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let account_id = id();
+    client
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: account_id.clone(),
+                        provider: "management-fixture".into(),
+                        remote_id: id(),
+                        label: "credential contract".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for command in ["put", "delete"] {
+        let missing = h.cli(&["credential", command, &account_id], &[]).await;
+        assert!(!missing.status.success());
+        assert!(missing.stdout.is_empty());
+    }
+    let initial = client
+        .credential_state(AccountKey {
+            account_id: account_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!initial.present);
+    assert_eq!(initial.revision, 0);
+    let secret = br#"{"credentials":{"token":"transport-secret-fixture"}}"#;
+    let first = client
+        .put_credential(CredentialWrite {
+            account_id: account_id.clone(),
+            context_json: secret.to_vec(),
+            expected_revision: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(first.present);
+    assert_eq!(first.revision, 1);
+    let put = h
+        .cli(
+            &["credential", "put", &account_id, "--expected-revision", "1"],
+            secret,
+        )
+        .await;
+    assert!(
+        put.status.success(),
+        "{}",
+        String::from_utf8_lossy(&put.stderr)
+    );
+    let second: CredentialStatus = serde_json::from_slice(&put.stdout).unwrap();
+    assert!(second.present);
+    assert_eq!(second.revision, 2);
+    assert!(!String::from_utf8_lossy(&put.stdout).contains("transport-secret-fixture"));
+    assert!(!String::from_utf8_lossy(&put.stderr).contains("transport-secret-fixture"));
+    let stale = client
+        .delete_credential(CredentialDelete {
+            account_id: account_id.clone(),
+            expected_revision: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, connectrpc::ErrorCode::Aborted);
+    let deleted = h
+        .cli(
+            &[
+                "credential",
+                "delete",
+                &account_id,
+                "--expected-revision",
+                "2",
+            ],
+            &[],
+        )
+        .await;
+    assert!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    let state: CredentialStatus = serde_json::from_slice(&deleted.stdout).unwrap();
+    assert!(!state.present);
+    assert_eq!(state.revision, 3);
+    let repeated = client
+        .delete_credential(CredentialDelete {
+            account_id: account_id.clone(),
+            expected_revision: 3,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!repeated.present);
+    assert_eq!(repeated.revision, 4);
+    let status = h.cli(&["credential", "status", &account_id], &[]).await;
+    assert!(status.status.success());
+    let state: CredentialStatus = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state, repeated);
+    let stale_put = client
+        .put_credential(CredentialWrite {
+            account_id,
+            expected_revision: 0,
+            context_json: secret.to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale_put.code, connectrpc::ErrorCode::Aborted);
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_job_projects_full_compacting_and_compacted_from_real_p12_rows() {
+    use sea_orm::{
+        ConnectionTrait, TransactionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    use weft_ingest::{JobKey as DurableKey, JobRecord};
+
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let source = source("file", h.platform.identity().await.unwrap());
+    h.management
+        .store
+        .mutate(mutation(source.clone()))
+        .await
+        .unwrap();
+    let request = submit(&source);
+    let pending = h.management.submit(request.clone()).await.unwrap();
+    assert_eq!(pending.attempt, Some(0));
+    assert_eq!(pending.revision, Some(1));
+    assert!(pending.compacted_result.is_none());
+    let key = DurableKey {
+        namespace: "trove".into(),
+        command_id: request.command_id.clone(),
+    };
+    let frozen = h
+        .ingest
+        .jobs()
+        .query(&key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    // The namespace also holds jobs without an ordinary file Binding. They
+    // remain real P12 records but cannot poison or appear in ListJobs.
+    let mut unbound = frozen.request.clone();
+    unbound.key.command_id = id();
+    h.ingest.jobs().submit(unbound).await.unwrap();
+    let scope = blake3::hash(
+        &serde_json::to_vec(&(
+            "trove.management-file.scope.v1",
+            &source.id,
+            &source.provider,
+            &source.execution_node_id,
+            "trove",
+            &source.workspace_id,
+        ))
+        .unwrap(),
+    )
+    .to_hex()
+    .to_string();
+    assert_eq!(frozen.request.publication_scope, scope);
+    assert!(frozen.request.expected_root.is_none());
+    let owned = h
+        .management
+        .start(start(&request.command_id))
+        .await
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(15), owned.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let detailed = h
+        .ingest
+        .jobs()
+        .query(&key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.attempt, Some(detailed.attempt));
+    assert_eq!(completed.revision, Some(detailed.revision));
+    assert_eq!(completed.published_files, 1);
+    assert_eq!(completed.published_bytes, CONTENT.len() as u64);
+    assert!(completed.compacted_result.is_none());
+
+    // Persist precisely the public compactor's first durable boundary using
+    // SeaQuery. Keep P12's real completed result/targets; do not fabricate a
+    // receipt or change quota. This represents loss of owner before retirement.
+    let tx = h.platform.connection().begin().await.unwrap();
+    let changed = tx
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_job"))
+                .value(Alias::new("details"), "compacting")
+                .value(Alias::new("request"), Option::<Vec<u8>>::None)
+                .and_where(Expr::col(Alias::new("namespace")).eq(&key.namespace))
+                .and_where(Expr::col(Alias::new("command_id")).eq(&key.command_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    let JobRecord::Compacting(original) = h.ingest.jobs().query(&key).await.unwrap() else {
+        panic!("actual P12 row must remain compacting");
+    };
+    assert_eq!(original.request_digest, frozen.request.digest().unwrap());
+    for compacted in [false, true] {
+        if compacted {
+            assert_eq!(h.ingest.compact_completed(&key).await.unwrap(), original);
+        }
+        let actual = client
+            .get_job(JobKey {
+                command_id: request.command_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(actual.state, "completed");
+        assert_eq!((actual.attempt, actual.revision), (None, None));
+        assert_eq!(actual.targets, original.targets);
+        assert_eq!(actual.published_files, original.published_files);
+        assert_eq!(actual.published_bytes, original.published_bytes);
+        let projected = PublicationCompleted::from(original.clone());
+        let expected = if compacted {
+            job::CompactedResult::Compacted(projected.into())
+        } else {
+            job::CompactedResult::Compacting(projected.into())
+        };
+        assert_eq!(actual.compacted_result, Some(expected));
+        assert_eq!(h.management.submit(request.clone()).await.unwrap(), actual);
+        let listed = client
+            .list_jobs(JobPage {
+                limit: 128,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(listed.jobs, vec![actual]);
+    }
+    let second = Submit {
+        command_id: id(),
+        artifact: "v2".into(),
+        max_file_bytes: 2 * 1024 * 1024,
+        ..request
+    };
+    h.management.submit(second.clone()).await.unwrap();
+    let later = h
+        .ingest
+        .jobs()
+        .query(&DurableKey {
+            namespace: "trove".into(),
+            command_id: second.command_id,
+        })
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(
+        later.request.publication_scope,
+        frozen.request.publication_scope
+    );
+    assert_ne!(later.request_digest, frozen.request_digest);
     drop(client);
     assert!(h.finish().await.is_none());
 }

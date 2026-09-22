@@ -18,6 +18,7 @@ message Source {
   string entry_name = 6;
   optional string parent_item_id = 7;
   bool enabled = 8;
+  string execution_node_id = 9; // Required at creation and immutable.
 }
 message Subscription {
   string id = 1;
@@ -68,9 +69,10 @@ message Change { uint64 sequence = 1; Mutation mutation = 2; }
 message Changes { repeated Change changes = 1; uint64 next = 2; }
 
 // Never returned by any read/list/change method. Opaque provider JSON omits route.
-message CredentialWrite { string account_id = 1; bytes context_json = 2; }
+message CredentialWrite { string account_id = 1; bytes context_json = 2; uint64 expected_revision = 3; }
+message CredentialDelete { string account_id = 1; uint64 expected_revision = 2; }
 message AccountKey { string account_id = 1; }
-message CredentialStatus { bool present = 1; }
+message CredentialStatus { bool present = 1; uint64 revision = 2; }
 message Empty {}
 message Submit {
   string command_id = 1;
@@ -85,13 +87,17 @@ message Job {
   string command_id = 1;
   string source_id = 2;
   string state = 3;
-  uint64 attempt = 4;
-  uint64 revision = 5;
+  optional uint64 attempt = 4;
+  optional uint64 revision = 5;
   uint64 targets = 6;
   uint64 published_files = 7;
   uint64 published_bytes = 8;
   optional string failure_kind = 9;
   optional string error_id = 10;
+  oneof compacted_result {
+    PublicationCompleted compacting = 11;
+    PublicationCompleted compacted = 12;
+  }
 }
 message Jobs { repeated Job jobs = 1; string next = 2; }
 message RouteChoice {
@@ -142,14 +148,89 @@ message RouteImport { string subscription_id = 1; string url = 2; bytes content 
 message LogFilter { string filter = 1; }
 message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; }
 
+// Preparing observes and verifies a window; only CommitScan advances its heads.
+// The caller explicitly opts into back-number. Omitting it preserves that head.
+// Message fragments for trove.management.v1; assembled into the existing service.
+// Every field projects the frozen Integration DTO; no serialized business envelope.
+message IntegrationFormat { string name = 1; uint32 version = 2; }
+message IntegrationDigest { bytes value = 1; } // Exactly 32 bytes, checked on input.
+message IntegrationProvider { string provider_id = 1; string artifact = 2; }
+message IntegrationRecordRef { string id = 1; uint64 revision = 2; } // Canonical UUID.
+message IntegrationReference { IntegrationFormat format = 1; string key = 2; }
+message IntegrationRemoteAccount { IntegrationReference reference = 1; uint64 revision = 2; }
+enum IntegrationCapability { INTEGRATION_CAPABILITY_UNSPECIFIED = 0; INTEGRATION_CAPABILITY_SESSION = 1; INTEGRATION_CAPABILITY_SCAN = 2; INTEGRATION_CAPABILITY_EXTERNAL_OPERATION = 3; }
+message IntegrationBinding {
+  string workspace_id = 1; string node_id = 2; IntegrationProvider provider = 3;
+  IntegrationRecordRef source = 4; IntegrationRecordRef account = 5;
+  IntegrationRemoteAccount remote_account = 6; uint64 credential_revision = 7;
+  IntegrationRecordRef subscription = 8; IntegrationRecordRef association = 9;
+  IntegrationDigest selection_digest = 10; IntegrationFormat identity_format = 11;
+  IntegrationCapability capability = 12; uint32 capability_version = 13; IntegrationFormat state_format = 14;
+}
+message IntegrationStatePart { IntegrationFormat format = 1; IntegrationDigest scope = 2; uint32 length = 3; IntegrationDigest digest = 4; bytes value = 5; }
+message IntegrationMaterial { IntegrationFormat format = 1; IntegrationDigest scope = 2; uint32 length = 3; IntegrationDigest digest = 4; bytes value = 5; }
+message IntegrationExecution { IntegrationBinding binding = 1; IntegrationStatePart source = 2; IntegrationStatePart selection = 3; }
+
+// Invocation-local plugin context, the existing Start/Action context contract.
+// Never a ScanStep/Decision/P12 DTO, credential reference, durable result or log.
+message ScanCallOptions { RouteChoice route = 1; bytes context_json = 2; }
+message ScanHeadPin { uint32 slot = 1; string scope_id = 2; uint64 old_revision = 3; }
+message ScanPrepare {
+  string command_id = 1; string scope_id = 2; IntegrationExecution execution = 3;
+  repeated ScanHeadPin heads = 4; uint64 max_file_bytes = 5; ScanCallOptions call = 6;
+}
+message ScanCommit { string command_id = 1; ScanCallOptions call = 2; }
+message ScanId { string command_id = 1; }
+message ScanPage { string scope_id = 1; optional string after = 2; uint32 limit = 3; }
+enum ScanStatus { SCAN_STATUS_UNSPECIFIED = 0; SCAN_STATUS_OBSERVING = 1; SCAN_STATUS_PREPARED = 2; SCAN_STATUS_PUBLISHING = 3; SCAN_STATUS_COMMITTED = 4; SCAN_STATUS_INTERRUPTED = 5; SCAN_STATUS_CANCELLED = 6; }
+enum ScanDetailStatus { SCAN_DETAIL_STATUS_UNSPECIFIED = 0; SCAN_DETAIL_STATUS_FULL = 1; SCAN_DETAIL_STATUS_ARCHIVING = 2; SCAN_DETAIL_STATUS_ARCHIVED = 3; }
+message ScanCommittedHead { uint32 slot = 1; string scope_id = 2; uint64 revision = 3; }
+message ScanReceipt {
+  string command_id = 1; IntegrationDigest request_digest = 2; ScanStatus state = 3;
+  ScanDetailStatus details = 4; uint64 revision = 5; uint64 step = 6;
+  uint64 pages = 7; uint64 records = 8; uint64 outcomes = 9; bool cancel_requested = 10;
+  repeated ScanCommittedHead committed_heads = 11;
+}
+message Scans { repeated ScanReceipt scans = 1; }
+message ScanCheckpointKey { string scope_id = 1; }
+message ScanCheckpoint { string scope_id = 1; uint64 revision = 2; IntegrationStatePart header = 3; uint64 entry_count = 4; }
+message ScanStatePoint { string set = 1; string key = 2; }
+message ScanStatePage { string set = 1; optional uint64 after = 2; uint32 limit = 3; }
+message ScanStateRead { oneof read { bool header = 1; ScanStatePoint point = 2; ScanStatePage page = 3; } }
+message ScanCheckpointRead { ScanHeadPin head = 1; ScanStateRead read = 2; }
+message ScanStateEntry { uint32 head = 1; string set = 2; uint64 ordinal = 3; string key = 4; IntegrationStatePart value = 5; }
+message ScanHeadHeader { uint32 head = 1; IntegrationStatePart value = 2; }
+message ScanStateEntries { repeated ScanStateEntry entries = 1; oneof end { uint64 more_after = 2; bool exhausted = 3; } }
+message ScanStateResult { oneof result { bool missing = 1; ScanHeadHeader header = 2; ScanStateEntry entry = 3; ScanStateEntries page = 4; } }
+message ScanSourceObjectPage { string source_id = 1; string publication_scope = 2; string after = 3; uint32 limit = 4; }
+message ScanSourceObject { string target_key = 1; string publication_scope = 2; string canonical_id = 3; string source_id = 4; optional string item_id = 5; optional uint64 object_revision = 6; string source_version = 7; PublicationReference publication_ref = 8; }
+message ScanSourceObjects { repeated ScanSourceObject objects = 1; }
+
+// Additional shared message: exact original SDK Target projection.
+message IntegrationTarget {
+  string id = 1; string display_name = 2; string version = 3;
+  bool directory = 4; optional uint64 size = 5; bytes metadata = 6;
+}
+
 service ManagementService {
+// Insert only into the existing Management service.
+  rpc SelectOperation(ExternalSelect) returns (ExternalReceipt);
+  rpc QuoteOperation(ExternalQuote) returns (ExternalReceipt);
+  rpc ConfirmOperation(ExternalConfirm) returns (ExternalReceipt);
+  rpc DispatchOperation(ExternalDispatch) returns (ExternalReceipt);
+  rpc GetOperation(ExternalId) returns (ExternalReceipt);
+  rpc ListOperations(ExternalPage) returns (ExternalOperations);
+  rpc CancelOperation(ExternalCancel) returns (ExternalReceipt);
+  rpc InspectOperation(ExternalInspect) returns (ExternalReceipt);
+  rpc PublishOperation(ExternalPublish) returns (ExternalReceipt);
+
   rpc Mutate(Mutation) returns (Receipt);
   rpc Get(Key) returns (Record);
   rpc LookupRemote(RemoteKey) returns (Record);
   rpc List(Page) returns (Records);
   rpc ReadChanges(ChangesRequest) returns (Changes);
   rpc PutCredential(CredentialWrite) returns (CredentialStatus);
-  rpc DeleteCredential(AccountKey) returns (CredentialStatus);
+  rpc DeleteCredential(CredentialDelete) returns (CredentialStatus);
   rpc CredentialState(AccountKey) returns (CredentialStatus);
   rpc SubmitJob(Submit) returns (Job);
   rpc StartJob(Start) returns (Job);
@@ -168,4 +249,103 @@ service ManagementService {
   rpc ImportRoutes(RouteImport) returns (Empty);
   rpc SetLogFilter(LogFilter) returns (LogStatus);
   rpc GetLogStatus(Empty) returns (LogStatus);
+  rpc PrepareScan(ScanPrepare) returns (ScanReceipt);
+  rpc GetScan(ScanId) returns (ScanReceipt);
+  rpc ListScans(ScanPage) returns (Scans);
+  rpc WaitScan(ScanId) returns (ScanReceipt);
+  rpc CancelScan(ScanId) returns (ScanReceipt);
+  rpc CommitScan(ScanCommit) returns (ScanReceipt);
+  rpc GetCheckpoint(ScanCheckpointKey) returns (ScanCheckpoint);
+  rpc ReadCheckpointEntries(ScanCheckpointRead) returns (ScanStateResult);
+  rpc ListSourceObjects(ScanSourceObjectPage) returns (ScanSourceObjects);
+  // Explicitly acknowledge consumed terminal details. Does not cancel work.
+  rpc ArchiveScan(ScanId) returns (ScanReceipt);
+}
+
+// Fragments for the existing trove.management.v1 service. Common messages are
+// defined once by the scan/common mapping. No second service or JSON DTO bag.
+message ExternalOperationRef { string id = 1; IntegrationReference key = 2; }
+message ExternalMaterialOrigin { IntegrationProvider provider = 1; IntegrationRecordRef source = 2; IntegrationRecordRef account = 3; string selection_id = 4; }
+message ExternalSelectedMaterial { ExternalMaterialOrigin origin = 1; IntegrationReference selected = 2; IntegrationMaterial material = 3; }
+message ExternalQuoteProposal {
+  IntegrationDigest binding_digest = 1; ExternalOperationRef operation = 2; uint64 operation_revision = 3;
+  string quote_id = 4; IntegrationDigest selection_digest = 5; IntegrationMaterial request = 6;
+  IntegrationDigest request_digest = 7; IntegrationMaterial confirmation = 8; IntegrationDigest previous_confirmation = 9;
+}
+message ExternalConsent {
+  string confirmation_id = 1; uint64 operation_revision = 2; IntegrationDigest quote_digest = 3;
+  IntegrationDigest request_digest = 4; IntegrationDigest confirmation_digest = 5; IntegrationDigest previous_confirmation = 6;
+}
+message ExternalDispatchCorrelation {
+  IntegrationDigest binding_digest = 1; ExternalOperationRef operation = 2; uint64 expected_revision = 3;
+  uint64 fence_revision = 4; string fence_id = 5; string quote_id = 6; IntegrationDigest quote_digest = 7;
+  IntegrationDigest request_digest = 8; IntegrationDigest consent_digest = 9; IntegrationDigest previous_confirmation = 10;
+}
+message ExternalAcceptedReference { ExternalDispatchCorrelation dispatch = 1; IntegrationReference reference = 2; IntegrationDigest receipt_digest = 3; }
+message ExternalReadyVersion { IntegrationReference reference = 1; IntegrationTarget target = 2; IntegrationMaterial observation = 3; }
+message ExternalUnknownObservation { IntegrationMaterial observation = 1; }
+message ExternalInspection {
+  ExternalAcceptedReference accepted = 1;
+  oneof outcome { IntegrationMaterial pending = 2; ExternalReadyVersion ready = 3; IntegrationMaterial rejected = 4; ExternalUnknownObservation unknown = 5; }
+}
+enum ExternalState {
+  EXTERNAL_STATE_UNSPECIFIED = 0; EXTERNAL_STATE_SELECTED = 1; EXTERNAL_STATE_QUOTED = 2;
+  EXTERNAL_STATE_DISPATCH_FENCED = 3; EXTERNAL_STATE_ACCEPTED = 4; EXTERNAL_STATE_NEED_CONFIRM = 5;
+  EXTERNAL_STATE_REJECTED = 6; EXTERNAL_STATE_NOT_SENT = 7; EXTERNAL_STATE_UNKNOWN = 8; EXTERNAL_STATE_WITHDRAWN = 9;
+}
+// Private invocation context is the existing Start/Action context, not business.
+message ExternalCallOptions { RouteChoice route = 1; bytes context = 2; }
+message ExternalSelect { string command_id = 1; ExternalOperationRef operation = 2; IntegrationExecution execution = 3; ExternalSelectedMaterial selection = 4; }
+message ExternalQuote { string command_id = 1; string operation_id = 2; uint64 expected_revision = 3; ExternalCallOptions call = 4; }
+message ExternalConfirm { string command_id = 1; string operation_id = 2; uint64 expected_revision = 3; bool accept_exact_request = 4; ExternalConsent consent = 5; }
+message ExternalDispatch { string command_id = 1; string operation_id = 2; uint64 expected_revision = 3; string confirmation_id = 4; ExternalCallOptions call = 5; }
+message ExternalInspect { string command_id = 1; string operation_id = 2; uint64 expected_revision = 3; ExternalCallOptions call = 4; }
+message ExternalCancel { string command_id = 1; string operation_id = 2; uint64 expected_revision = 3; }
+message ExternalPublish {
+  string command_id = 1; string operation_id = 2; uint64 expected_revision = 3; IntegrationDigest ready_digest = 4;
+  string publication_scope = 5; optional string parent_item_id = 6; string name = 7; uint64 max_file_bytes = 8; ExternalCallOptions call = 9;
+}
+message ExternalId { string operation_id = 1; }
+message ExternalPage { string source_id = 1; optional string after = 2; uint32 limit = 3; }
+message ExternalReceipt {
+  string command_id = 1; ExternalOperationRef operation = 2; IntegrationBinding binding = 3;
+  ExternalSelectedMaterial selection = 4; uint64 revision = 5; ExternalState state = 6;
+  ExternalQuoteProposal quote = 7; ExternalConsent consent = 8; optional string last_dispatch = 9;
+  ExternalAcceptedReference accepted = 10; ExternalInspection observation = 11; ExternalPublication publication = 12;
+  bool cancel_requested = 13; bool locally_drained = 14;
+}
+message ExternalOperations { repeated ExternalReceipt operations = 1; optional string next = 2; }
+message ExternalPublication { PublicationSubmitJob request = 1; ExternalReadyVersion ready = 2; PublicationJobRecord job = 3; PublicationTarget proof = 4; PublicationCompleted completed = 5; }
+
+// Exact P12/Item projections for public Management results; shared by consumers.
+// These do not implement another job state machine or publish API.
+message PublicationJobKey { string namespace = 1; string command_id = 2; }
+message PublicationItemSpace { string app_id = 1; string workspace_id = 2; }
+message PublicationSourceTarget { string id = 1; string name = 2; string version = 3; optional uint64 size = 4; bool directory = 5; }
+message PublicationSubmitJob {
+  PublicationJobKey key = 1; string publication_scope = 2; string target_node = 3; string plugin_id = 4; string artifact = 5;
+  PublicationItemSpace space = 6; optional string parent_item_id = 7; string source = 8; PublicationSourceTarget expected_root = 9; string name = 10; uint64 max_file_bytes = 11;
+}
+enum PublicationJobState { PUBLICATION_JOB_STATE_UNSPECIFIED = 0; PUBLICATION_JOB_STATE_PENDING = 1; PUBLICATION_JOB_STATE_RUNNING = 2; PUBLICATION_JOB_STATE_PAUSED = 3; PUBLICATION_JOB_STATE_COMPLETED = 4; PUBLICATION_JOB_STATE_CANCELLED = 5; PUBLICATION_JOB_STATE_FAILED = 6; }
+enum PublicationFailureKind { PUBLICATION_FAILURE_KIND_UNSPECIFIED = 0; PUBLICATION_FAILURE_KIND_AUTHENTICATION = 1; PUBLICATION_FAILURE_KIND_ROUTE = 2; PUBLICATION_FAILURE_KIND_PROVIDER = 3; PUBLICATION_FAILURE_KIND_PROTOCOL = 4; PUBLICATION_FAILURE_KIND_SOURCE_CHANGED = 5; PUBLICATION_FAILURE_KIND_DISK = 6; PUBLICATION_FAILURE_KIND_DATABASE = 7; PUBLICATION_FAILURE_KIND_ITEM = 8; PUBLICATION_FAILURE_KIND_CAPACITY = 9; PUBLICATION_FAILURE_KIND_WORKER = 10; }
+message PublicationFailure { PublicationFailureKind kind = 1; string operation = 2; string detail = 3; }
+message PublicationSnapshot {
+  PublicationSubmitJob request = 1; string request_digest = 2; PublicationJobState state = 3; uint64 attempt = 4;
+  optional string worker_id = 5; optional int64 lease_until_ms = 6; uint64 revision = 7; optional string root_target = 8;
+  uint64 targets = 9; uint64 placements = 10; uint64 published_files = 11; uint64 published_bytes = 12; PublicationFailure failure = 13;
+}
+message PublicationReference { string namespace = 1; string publication_scope = 2; string target_key = 3; }
+message PublicationCompleted { PublicationJobKey key = 1; string request_digest = 2; PublicationReference root = 3; string root_item_id = 4; uint64 root_object_revision = 5; uint64 targets = 6; uint64 placements = 7; uint64 published_files = 8; uint64 published_bytes = 9; }
+message PublicationJobRecord { oneof record { PublicationSnapshot full = 1; PublicationCompleted compacting = 2; PublicationCompleted compacted = 3; } }
+enum PublicationItemKind { PUBLICATION_ITEM_KIND_UNSPECIFIED = 0; PUBLICATION_ITEM_KIND_FOLDER = 1; PUBLICATION_ITEM_KIND_DOCUMENT = 2; PUBLICATION_ITEM_KIND_MESSAGE = 3; PUBLICATION_ITEM_KIND_FILE = 4; }
+message PublicationFile { string hash = 1; uint64 size = 2; string media_type = 3; }
+message PublicationIntent { PublicationFile file = 1; string digest = 2; }
+message PublicationObject { PublicationReference reference = 1; uint64 revision = 2; string item_id = 3; string source_version = 4; PublicationItemKind kind = 5; PublicationFile file = 6; }
+enum PublicationEffect { PUBLICATION_EFFECT_UNSPECIFIED = 0; PUBLICATION_EFFECT_CREATED = 1; PUBLICATION_EFFECT_UPDATED = 2; PUBLICATION_EFFECT_UNCHANGED = 3; }
+message PublicationItemReceipt { bool durable = 1; bool applied = 2; bool duplicate = 3; string batch_id = 4; uint64 sequence = 5; }
+message PublicationReceipt { PublicationObject object = 1; PublicationEffect effect = 2; PublicationItemReceipt item_receipt = 3; }
+message PublicationTarget {
+  string key = 1; PublicationSourceTarget source = 2; optional string parent_item_id = 3; string name = 4;
+  bytes cursor = 5; bool enumerated = 6; optional string item_id = 7; optional string edge_id = 8;
+  optional string stage_name = 9; uint64 staged_bytes = 10; PublicationIntent intent = 11; bool sealed = 12; PublicationReceipt publication = 13;
 }

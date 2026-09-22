@@ -1,0 +1,119 @@
+syntax = "proto3";
+package trove.writeback.v1;
+
+message PeerInstance { string node_id = 1; string service_generation = 2; }
+message Space { string app_id = 1; string workspace_id = 2; }
+message FileVersion { string hash = 1; uint64 size = 2; string media_type = 3; }
+message FileReceipt {
+  string operation_id = 1;
+  string canonical_item_id = 2;
+  FileVersion file = 3;
+  uint64 catalog_revision = 4;
+}
+message PeerVersion { uint64 peer_id = 1; uint32 counter = 2; }
+message ReceivePublishedRequest {
+  PeerInstance source = 1;
+  PeerInstance target = 2;
+  Space space = 3;
+  string mount_id = 4;
+  string session_id = 5;
+  FileReceipt receipt = 6;
+  string source_epoch = 7;
+  // A same-source applied fence sampled AFTER the original Published rows.
+  // It is not the original publication transaction's version.
+  repeated PeerVersion required_applied = 8;
+}
+message Pending {}
+message ReceivedPublished {
+  ReceivePublishedRequest request = 1;
+  repeated PeerVersion nas_applied = 2;
+  string verified_hash = 3;
+  uint64 verified_size = 4;
+  uint64 verified_bytes = 5;
+}
+message ReceivePublishedReply {
+  oneof result {
+    Pending waiting_metadata = 1;
+    Pending receiving = 2;
+    Pending verifying = 3;
+    ReceivedPublished ready = 4;
+  }
+}
+// Control only. NAS pulls bytes through the existing authenticated FileService.
+service WritebackReceiver {
+  rpc ReceivePublished(ReceivePublishedRequest) returns (ReceivePublishedReply);
+}
+
+// Mac-local observations. Neither method receives files or acknowledges P15.
+enum WritebackPhase {
+  UNSPECIFIED = 0;
+  INITIALIZING = 1;
+  DIRTY = 2;
+  APPLYING = 3;
+  SEALING = 4;
+  PENDING_PUBLISH = 5;
+  PUBLISHED = 6;
+  RETIRING = 7;
+}
+message PublishedState {
+  FileReceipt receipt = 1;
+  // This durable bit does not retain the remote identity or Ready proof.
+  bool remote_acknowledged = 2;
+}
+message CurrentSession {
+  string session_id = 1;
+  WritebackPhase phase = 2;
+  PublishedState published = 3;
+}
+message ReadCurrentRequest {
+  PeerInstance expected_mac = 1;
+  string after = 2;
+  uint32 limit = 3;
+}
+message CurrentPage {
+  PeerInstance source = 1;
+  string mount_id = 2;
+  Space space = 3;
+  string source_node_id = 4;
+  string source_epoch = 5;
+  repeated PeerVersion required_applied = 6;
+  string through = 7;
+  bool exhausted = 8;
+  repeated CurrentSession entries = 9;
+}
+message AcknowledgedObservation {
+  uint64 sequence = 1;
+  // Appended only after verification and the original exact P15 ACK succeed.
+  ReceivedPublished received = 2;
+}
+message ObservationGap {
+  uint64 requested_after = 1;
+  uint64 unavailable_through = 2;
+}
+message AcknowledgementsPage {
+  PeerInstance source = 1;
+  Space space = 2;
+  string mount_id = 3;
+  uint64 floor = 4;
+  uint64 head = 5;
+  uint64 through = 6;
+  bool exhausted = 7;
+  ObservationGap gap = 8;
+  repeated AcknowledgedObservation entries = 9;
+}
+message ReadAcknowledgementsRequest {
+  PeerInstance expected_mac = 1;
+  uint64 after_sequence = 2;
+  uint32 limit = 3;
+}
+message GenerationChanged { PeerInstance actual_source = 1; }
+message ReadAcknowledgementsReply {
+  oneof result {
+    AcknowledgementsPage page = 1;
+    GenerationChanged generation_changed = 2;
+  }
+}
+service WritebackObservation {
+  rpc ReadCurrent(ReadCurrentRequest) returns (CurrentPage);
+  rpc ReadAcknowledgements(ReadAcknowledgementsRequest) returns (ReadAcknowledgementsReply);
+}

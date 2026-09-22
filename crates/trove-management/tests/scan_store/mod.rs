@@ -1,0 +1,863 @@
+//! Real-storage contracts. Registered as crate unit tests for private transaction seams.
+//! SQLite and isolated PostgreSQL share the same scenario, not a mock connection.
+use super::{entities::*, *};
+use crate::api;
+use uuid::Uuid;
+use weft_storage::Store;
+
+fn format() -> Format {
+    Format {
+        name: "contract.scan".into(),
+        version: 1,
+    }
+}
+fn descriptor() -> Descriptor {
+    Descriptor {
+        version: VERSION,
+        provider: ProviderIdentity {
+            provider_id: "scan-contract".into(),
+            artifact: "v1".into(),
+        },
+        identity_format: format(),
+        account_format: format(),
+        capabilities: vec![CapabilitySpec::Scan {
+            version: 1,
+            mode: ScanMode::Incremental,
+            formats: vec![format()],
+        }],
+    }
+}
+struct Db {
+    root: tempfile::TempDir,
+    platform: Store,
+    store: ManagementStore,
+    request: PrepareScan,
+    owner: String,
+    url: String,
+}
+impl Db {
+    async fn open(database: Option<String>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let url =
+            database.unwrap_or_else(|| format!("sqlite:{}", root.path().join("scan.db").display()));
+        let platform = Store::open(&url).await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let source = Uuid::new_v4();
+        let account = Uuid::new_v4();
+        for value in [
+            api::record::Value::Account(
+                api::Account {
+                    id: account.to_string(),
+                    provider: "scan-contract".into(),
+                    remote_id: account.to_string(),
+                    label: "contract".into(),
+                    enabled: true,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            api::record::Value::Source(
+                api::Source {
+                    id: source.to_string(),
+                    provider: "scan-contract".into(),
+                    workspace_id: "contract-space".into(),
+                    remote_id: "root".into(),
+                    label: "contract".into(),
+                    entry_name: "root".into(),
+                    enabled: true,
+                    execution_node_id: store.node_id.clone(),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        ] {
+            store
+                .mutate(api::Mutation {
+                    command_id: Uuid::new_v4().to_string(),
+                    record: Some(api::Record {
+                        value: Some(value),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .put_credential(&account.to_string(), 0, b"{}".to_vec())
+            .await
+            .unwrap();
+        let binding = FrozenBinding {
+            workspace_id: "contract-space".into(),
+            node_id: store.node_id.clone(),
+            provider: descriptor().provider,
+            source: RecordRef {
+                id: source,
+                revision: 1,
+            },
+            account: RecordRef {
+                id: account,
+                revision: 1,
+            },
+            remote_account: None,
+            credential_revision: 1,
+            subscription: None,
+            association: None,
+            selection_digest: digest_bytes(b"all"),
+            identity_format: format(),
+            capability: Capability::Scan,
+            capability_version: 1,
+            state_format: format(),
+        };
+        let scope = binding_digest(&binding).unwrap();
+        let request = PrepareScan {
+            command_id: Uuid::new_v4(),
+            scope_id: Uuid::new_v4(),
+            execution: protocol::Execution {
+                binding,
+                source: StatePart::new(format(), scope, b"root".to_vec()).unwrap(),
+                selection: StatePart::new(format(), scope, b"all".to_vec()).unwrap(),
+            },
+            heads: vec![
+                HeadPin {
+                    slot: 0,
+                    scope_id: Uuid::new_v4(),
+                    old_revision: 0,
+                },
+                HeadPin {
+                    slot: 1,
+                    scope_id: Uuid::new_v4(),
+                    old_revision: 0,
+                },
+            ],
+            max_file_bytes: 1024 * 1024,
+        };
+        Self {
+            root,
+            platform,
+            store,
+            request,
+            owner: Uuid::new_v4().to_string(),
+            url,
+        }
+    }
+    async fn begin(&self) {
+        self.store
+            .begin_scan(&self.request, &descriptor(), &self.owner)
+            .await
+            .unwrap();
+    }
+    async fn input(&self) -> ScanStepRequest {
+        self.store
+            .scan_step_request(self.request.command_id, &self.owner)
+            .await
+            .unwrap()
+    }
+    async fn close(self) {
+        drop(self.store);
+        self.platform.close().await.unwrap();
+        drop(self.root);
+    }
+}
+fn response(input: &ScanStepRequest) -> ScanStepResponse {
+    ScanStepResponse {
+        run_id: input.run.run_id,
+        binding_digest: input.run.binding_digest,
+        step: input.step,
+        previous_digest: input.previous_digest,
+        page_part: None,
+        seal_page: None,
+        records: vec![],
+        decisions: vec![],
+        candidate_entries: vec![],
+        candidate_headers: vec![],
+        continuation: None,
+        next: ScanNext::Continue,
+    }
+}
+fn row(input: &ScanStepRequest, ordinal: u64, bytes: usize) -> RecordRow {
+    RecordRow {
+        ordinal,
+        page: PageKey {
+            lane: "forward".into(),
+            number: 0,
+        },
+        position: ordinal as u32,
+        source_key: format!("object-{ordinal}"),
+        source_version: "observed-v1".into(),
+        metadata: StatePart::new(format(), run_scope(&input.run).unwrap(), vec![1; bytes]).unwrap(),
+    }
+}
+fn seal(rows: &[RecordRow]) -> PageSeal {
+    let key = rows.first().map(|r| r.page.clone()).unwrap_or(PageKey {
+        lane: "forward".into(),
+        number: 0,
+    });
+    let mut fold = PageDigest::new(key, 0).unwrap();
+    for row in rows {
+        fold.push_record(row).unwrap();
+    }
+    fold.seal().unwrap()
+}
+fn prepared(
+    records: &[RecordRow],
+    decisions: &[Decision],
+    candidates: Vec<CandidateSeal>,
+) -> ScanNext {
+    let mut fold = PreparedDigest::new().unwrap();
+    for (r, d) in records.iter().zip(decisions) {
+        fold.push(r, d).unwrap();
+    }
+    ScanNext::Prepared {
+        seal: PreparedSeal {
+            page_count: 1,
+            record_count: records.len() as u64,
+            records_and_decisions_digest: fold.finish().unwrap(),
+            candidates,
+        },
+    }
+}
+async fn prepare_empty(db: &Db, candidate: bool) {
+    let input = db.input().await;
+    let mut output = response(&input);
+    output.seal_page = Some(seal(&[]));
+    let candidates = if candidate {
+        vec![
+            CandidateDigest::new(0)
+                .unwrap()
+                .seal(
+                    StatePart::new(
+                        format(),
+                        head_scope(&db.request.heads[0]).unwrap(),
+                        b"head".to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+        ]
+    } else {
+        vec![]
+    };
+    output.next = prepared(&[], &[], candidates);
+    assert_eq!(
+        db.store
+            .accept_scan_step(&db.owner, &input, &output)
+            .await
+            .unwrap()
+            .state,
+        ScanState::Prepared
+    );
+}
+
+#[tokio::test]
+async fn sqlite_atomic_step_immutable_page_and_exact_replay() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    let input = db.input().await;
+    let mut output = response(&input);
+    output.records = vec![row(&input, 0, 16)];
+    output.seal_page = Some(seal(&output.records));
+    let accepted = db
+        .store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.store
+            .accept_scan_step(&db.owner, &input, &output)
+            .await
+            .unwrap(),
+        accepted
+    );
+    let mut changed = output.clone();
+    changed.records[0].source_version = "changed".into();
+    assert!(matches!(
+        db.store.accept_scan_step(&db.owner, &input, &changed).await,
+        Err(Error::Conflict)
+    ));
+    let next = db.input().await;
+    let mut bad = response(&next);
+    bad.records = vec![row(&next, 1, 16)];
+    assert!(
+        db.store
+            .accept_scan_step(&db.owner, &next, &bad)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.store.scan(db.request.command_id).await.unwrap().records,
+        1
+    );
+    let stored = record::Entity::find_by_id((db.request.command_id.to_string(), 0))
+        .one(&db.store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode::<RecordRow>(&stored.observation).unwrap(),
+        output.records[0]
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_pending_read_is_exact_next_step_and_record_digest_is_full_row() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    let input = db.input().await;
+    let mut output = response(&input);
+    output.records = vec![row(&input, 0, 16)];
+    output.seal_page = Some(seal(&output.records));
+    output.next = ScanNext::ReadEvidence {
+        request: EvidenceRequest {
+            run_id: input.run.run_id,
+            binding_digest: input.run.binding_digest,
+            pending_step: input.step,
+            read: EvidenceRead::RunRecord {
+                read: RecordRead::OnPage {
+                    page: output.records[0].page.clone(),
+                    after: None,
+                    limit: 128,
+                },
+            },
+        },
+    };
+    db.store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    let next = db.input().await;
+    assert_eq!(
+        next.evidence.as_ref().unwrap().request.pending_step + 1,
+        next.step
+    );
+    let decision = Decision {
+        record: 0,
+        outcome: PreparedOutcome::MetadataOnly {
+            evidence: EvidenceRef::Record {
+                ordinal: 0,
+                digest: protocol::digest(&output.records[0]).unwrap(),
+            },
+        },
+    };
+    let mut finish = response(&next);
+    finish.decisions = vec![decision.clone()];
+    finish.next = prepared(&output.records, &[decision], vec![]);
+    let mut unsolicited = next.clone();
+    unsolicited.evidence = None;
+    assert!(
+        db.store
+            .accept_scan_step(&db.owner, &unsolicited, &finish)
+            .await
+            .is_err()
+    );
+    let mut wrong = finish.clone();
+    let PreparedOutcome::MetadataOnly {
+        evidence: EvidenceRef::Record { digest, .. },
+    } = &mut wrong.decisions[0].outcome
+    else {
+        unreachable!()
+    };
+    *digest = output.records[0].metadata.digest;
+    assert!(
+        db.store
+            .accept_scan_step(&db.owner, &next, &wrong)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.store
+            .accept_scan_step(&db.owner, &next, &finish)
+            .await
+            .unwrap()
+            .state,
+        ScanState::Prepared
+    );
+    assert!(
+        record::Entity::find_by_id((db.request.command_id.to_string(), 0))
+            .one(&db.store.connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_request
+            .is_none()
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_observation_version_does_not_replace_later_publish_pin() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    let input = db.input().await;
+    let observed = row(&input, 0, 8);
+    let mut output = response(&input);
+    output.records = vec![observed.clone()];
+    output.seal_page = Some(seal(&output.records));
+    db.store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    let input = db.input().await;
+    let mut output = response(&input);
+    let target = weft_plugin_sdk::Target {
+        id: observed.source_key.clone(),
+        display_name: "post".into(),
+        directory: true,
+        version: String::new(),
+        ..Default::default()
+    };
+    output.decisions = vec![Decision {
+        record: 0,
+        outcome: PreparedOutcome::Publish { target },
+    }];
+    output.next = prepared(std::slice::from_ref(&observed), &output.decisions, vec![]);
+    let mut wrong = output.clone();
+    let PreparedOutcome::Publish { target } = &mut wrong.decisions[0].outcome else {
+        unreachable!()
+    };
+    target.id = "other".into();
+    assert!(
+        db.store
+            .accept_scan_step(&db.owner, &input, &wrong)
+            .await
+            .is_err()
+    );
+    db.store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    let stored = record::Entity::find_by_id((db.request.command_id.to_string(), 0))
+        .one(&db.store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    let job: weft_storage::jobs::SubmitJob =
+        decode(stored.job_request.as_deref().unwrap()).unwrap();
+    assert!(job.expected_root.unwrap().version.is_empty());
+    assert_eq!(decode::<RecordRow>(&stored.observation).unwrap(), observed);
+    assert!(matches!(
+        weft_storage::jobs::JobStore::new(&db.platform)
+            .query(&weft_storage::jobs::JobKey {
+                namespace: "trove".into(),
+                command_id: stored.job_command_id.unwrap()
+            })
+            .await,
+        Err(weft_storage::jobs::JobError::NotFound)
+    ));
+    db.close().await;
+}
+
+async fn head_subset_contract(database: Option<String>) {
+    let db = Db::open(database).await;
+    db.begin().await;
+    prepare_empty(&db, true).await;
+    let mut second = db.request.clone();
+    second.command_id = Uuid::new_v4();
+    let owner = Uuid::new_v4().to_string();
+    db.store
+        .begin_scan(&second, &descriptor(), &owner)
+        .await
+        .unwrap();
+    let input = db
+        .store
+        .scan_step_request(second.command_id, &owner)
+        .await
+        .unwrap();
+    let mut out = response(&input);
+    out.seal_page = Some(seal(&[]));
+    out.next = prepared(&[], &[], vec![]);
+    db.store
+        .accept_scan_step(&owner, &input, &out)
+        .await
+        .unwrap();
+    db.store
+        .begin_scan_publication(db.request.command_id, &db.owner)
+        .await
+        .unwrap();
+    let committed = db
+        .store
+        .commit_scan_heads(db.request.command_id, &db.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        committed
+            .committed_heads
+            .iter()
+            .map(|h| h.revision)
+            .collect::<Vec<_>>(),
+        vec![1, 0]
+    );
+    assert!(matches!(
+        db.store
+            .begin_scan_publication(second.command_id, &owner)
+            .await,
+        Err(Error::Conflict)
+    ));
+    let untouched = db
+        .store
+        .checkpoint(db.request.heads[1].scope_id)
+        .await
+        .unwrap();
+    assert_eq!(untouched.revision, 0);
+    assert!(untouched.header.is_none());
+    db.store
+        .archive_scan_details(db.request.command_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.store
+            .checkpoint(db.request.heads[0].scope_id)
+            .await
+            .unwrap()
+            .revision,
+        1
+    );
+    let replay = db
+        .store
+        .begin_scan(&db.request, &descriptor(), &db.owner)
+        .await
+        .unwrap();
+    assert_eq!(replay.details, ScanDetails::Archived);
+    assert_eq!(replay.request_digest, committed.request_digest);
+    assert_eq!(replay.committed_heads, committed.committed_heads);
+    check_offline(&db.store.connection).await.unwrap();
+    db.close().await;
+}
+#[tokio::test]
+async fn sqlite_subset_and_empty_preserve_all_old_head_cas_and_archive_idempotence() {
+    head_subset_contract(None).await;
+}
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a new isolated PostgreSQL database from the central queue"]
+async fn postgres_subset_and_empty_preserve_all_old_head_cas_and_archive_idempotence() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").expect("isolated database URL");
+    Store::migrate(&url).await.unwrap();
+    head_subset_contract(Some(url)).await;
+}
+
+#[tokio::test]
+async fn sqlite_credential_aba_and_foreign_owner_are_rejected() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    assert!(check_offline(&db.store.connection).await.is_err());
+    assert!(
+        check_recoverable(&db.store.connection, "owner-other")
+            .await
+            .is_err()
+    );
+    check_recoverable(&db.store.connection, &db.store.node_id)
+        .await
+        .unwrap();
+    let account = db.request.execution.binding.account.id.to_string();
+    db.store.delete_credential(&account, 1).await.unwrap();
+    db.store
+        .put_credential(&account, 2, b"{}".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.store
+            .scan_step_request(db.request.command_id, &db.owner)
+            .await,
+        Err(Error::Conflict)
+    ));
+    let tx = db.store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    assert_eq!(
+        recover_in_transaction(&tx, &db.store.node_id)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        db.store.scan(db.request.command_id).await.unwrap().state,
+        ScanState::Interrupted
+    );
+    check_offline(&db.store.connection).await.unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_publishing_recovery_retains_original_intent_and_requires_explicit_commit() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    let input = db.input().await;
+    let observed = row(&input, 0, 8);
+    let mut output = response(&input);
+    output.records = vec![observed.clone()];
+    output.seal_page = Some(seal(&output.records));
+    output.decisions = vec![Decision {
+        record: 0,
+        outcome: PreparedOutcome::Publish {
+            target: weft_plugin_sdk::Target {
+                id: observed.source_key.clone(),
+                display_name: "root".into(),
+                directory: true,
+                ..Default::default()
+            },
+        },
+    }];
+    output.next = prepared(&[observed], &output.decisions, vec![]);
+    db.store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    let before_intent = record::Entity::find_by_id((db.request.command_id.to_string(), 0))
+        .one(&db.store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before_intent.job_request.is_some());
+    assert!(!before_intent.job_submitted);
+    db.store
+        .begin_scan_publication(db.request.command_id, &db.owner)
+        .await
+        .unwrap();
+    let before = load_run(&db.store.connection, &db.request.command_id.to_string())
+        .await
+        .unwrap();
+    let tx = db.store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    assert_eq!(
+        recover_in_transaction(&tx, &db.store.node_id)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let after = load_run(&db.store.connection, &db.request.command_id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(after.state, "prepared");
+    assert_eq!(after.request, before.request);
+    assert_eq!(after.previous_digest, before.previous_digest);
+    assert_eq!(after.outcomes, before.outcomes);
+    assert!(after.owner.is_none());
+    assert_eq!(after.prepared_seal, before.prepared_seal);
+    assert_eq!(
+        record::Entity::find_by_id((db.request.command_id.to_string(), 0))
+            .one(&db.store.connection)
+            .await
+            .unwrap()
+            .unwrap(),
+        before_intent
+    );
+    check_offline(&db.store.connection).await.unwrap();
+    // NotFound is legitimate for an unsubmitted plan. A retained acceptance
+    // marker makes the missing original job a broken reference, not a retry.
+    let tx = db.store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    let mut accepted = before_intent.into_active_model();
+    accepted.job_submitted = Set(true);
+    accepted.update(&tx).await.unwrap();
+    assert!(matches!(
+        check_recoverable(&tx, &db.store.node_id).await,
+        Err(Error::Schema)
+    ));
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        db.store
+            .checkpoint(db.request.heads[0].scope_id)
+            .await
+            .unwrap()
+            .revision,
+        0
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_oldhead_revision_and_material_share_locked_transaction() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    prepare_empty(&db, true).await;
+    db.store
+        .begin_scan_publication(db.request.command_id, &db.owner)
+        .await
+        .unwrap();
+    db.store
+        .commit_scan_heads(db.request.command_id, &db.owner)
+        .await
+        .unwrap();
+    let second = Store::open(&db.url).await.unwrap();
+    let reader = ManagementStore::open(&second).await.unwrap();
+    let tx = db.store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    let mut read = Box::pin(reader.checkpoint_entries(
+        HeadPin {
+            old_revision: 1,
+            ..db.request.heads[0].clone()
+        },
+        StateRead::Header,
+    ));
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    head::Entity::update_many()
+        .col_expr(head::Column::Revision, Expr::val(2_i64))
+        .filter(head::Column::ScopeId.eq(db.request.heads[0].scope_id.to_string()))
+        .exec(&tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(read.await, Err(Error::Conflict)));
+    drop(reader);
+    second.close().await.unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_evidence_pages_apply_byte_and_row_bounds_without_losing_occurrences() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    let mut rows = vec![];
+    for ordinal in 0..8 {
+        let input = db.input().await;
+        let mut out = response(&input);
+        let mut r = row(&input, ordinal, MAX_STATE_BYTES);
+        r.source_key = "same-object".into();
+        rows.push(r.clone());
+        out.records = vec![r];
+        if ordinal == 7 {
+            out.seal_page = Some(seal(&rows));
+        }
+        db.store
+            .accept_scan_step(&db.owner, &input, &out)
+            .await
+            .unwrap();
+    }
+    let input = db.input().await;
+    let mut out = response(&input);
+    out.next = ScanNext::ReadEvidence {
+        request: EvidenceRequest {
+            run_id: input.run.run_id,
+            binding_digest: input.run.binding_digest,
+            pending_step: input.step,
+            read: EvidenceRead::RunRecord {
+                read: RecordRead::SourceKey {
+                    key: "same-object".into(),
+                    after: None,
+                    limit: 128,
+                },
+            },
+        },
+    };
+    db.store
+        .accept_scan_step(&db.owner, &input, &out)
+        .await
+        .unwrap();
+    let input = db.input().await;
+    assert!(protocol::encode_bounded(&Request::ScanStep(input.clone()), MAX_PAYLOAD_BYTES).is_ok());
+    let EvidenceResult::Page {
+        rows: first,
+        end: PageEnd::More { after },
+    } = input.evidence.unwrap().result
+    else {
+        panic!("must produce a byte-limited continuation")
+    };
+    assert!(!first.is_empty());
+    assert!(first.len() < 8);
+    assert_eq!(after as usize + 1, first.len());
+    assert_eq!(
+        db.store.scan(db.request.command_id).await.unwrap().records,
+        8
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_candidate_sets_page_by_key_and_rollback_duplicate_identity() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    for ordinal in 0..129 {
+        let input = db.input().await;
+        let mut out = response(&input);
+        out.candidate_entries = vec![StateEntry {
+            head: 0,
+            set: "ties".into(),
+            ordinal,
+            key: format!("id-{ordinal:04}"),
+            value: StatePart::new(
+                format(),
+                head_scope(&db.request.heads[0]).unwrap(),
+                vec![ordinal as u8],
+            )
+            .unwrap(),
+        }];
+        db.store
+            .accept_scan_step(&db.owner, &input, &out)
+            .await
+            .unwrap();
+    }
+    let input = db.input().await;
+    let mut duplicate = response(&input);
+    duplicate.candidate_entries = vec![StateEntry {
+        head: 0,
+        set: "ties".into(),
+        ordinal: 129,
+        key: "id-0000".into(),
+        value: StatePart::new(format(), head_scope(&db.request.heads[0]).unwrap(), vec![0])
+            .unwrap(),
+    }];
+    assert!(matches!(
+        db.store
+            .accept_scan_step(&db.owner, &input, &duplicate)
+            .await,
+        Err(Error::Conflict)
+    ));
+    let mut out = response(&input);
+    out.next = ScanNext::ReadEvidence {
+        request: EvidenceRequest {
+            run_id: input.run.run_id,
+            binding_digest: input.run.binding_digest,
+            pending_step: input.step,
+            read: EvidenceRead::RunRecord {
+                read: RecordRead::Candidate {
+                    head: 0,
+                    read: StateRead::KeysetPage {
+                        set: "ties".into(),
+                        after: None,
+                        limit: 128,
+                    },
+                },
+            },
+        },
+    };
+    db.store
+        .accept_scan_step(&db.owner, &input, &out)
+        .await
+        .unwrap();
+    let next = db.input().await;
+    let EvidenceResult::Page {
+        rows,
+        end: PageEnd::More { after },
+    } = next.evidence.unwrap().result
+    else {
+        panic!("explicit More required")
+    };
+    assert_eq!(rows.len(), 128);
+    assert_eq!(after, 127);
+    db.store
+        .release_scan(&db.request.command_id.to_string(), &db.owner, false)
+        .await
+        .unwrap();
+    let before = db.store.scan(db.request.command_id).await.unwrap();
+    let archived = db
+        .store
+        .archive_scan_details(db.request.command_id)
+        .await
+        .unwrap();
+    assert_eq!(archived.state, ScanState::Interrupted);
+    assert_eq!(archived.details, ScanDetails::Archived);
+    assert_eq!(archived.request_digest, before.request_digest);
+    assert!(
+        state_set::Entity::find()
+            .all(&db.store.connection)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    check_offline(&db.store.connection).await.unwrap();
+    db.close().await;
+}

@@ -4,7 +4,7 @@ use std::sync::Arc;
 pub enum Error {
     #[error("invalid management input: {0}")]
     Invalid(&'static str),
-    #[error("Scan evidence rejected: {0}")]
+    #[error("scan evidence rejected: {0}")]
     Evidence(&'static str),
     #[error("management identity or revision conflicts")]
     Conflict,
@@ -34,6 +34,10 @@ pub enum Error {
     Log(Arc<weft_host_logging::InitError>),
     #[error("management worker stopped")]
     Worker(#[source] Arc<tokio::task::JoinError>),
+    #[error("integration protocol validation failed")]
+    IntegrationProtocol(#[source] Arc<trove_integration_protocol::Error>),
+    #[error("integration call failed")]
+    IntegrationCall(#[source] Arc<trove_integration_sdk::CallError>),
     #[error("management transport I/O failed")]
     Io(#[source] Arc<std::io::Error>),
     #[error("operation and cleanup both failed")]
@@ -45,6 +49,16 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl From<trove_integration_protocol::Error> for Error {
+    fn from(value: trove_integration_protocol::Error) -> Self {
+        Self::IntegrationProtocol(Arc::new(value))
+    }
+}
+impl From<trove_integration_sdk::CallError> for Error {
+    fn from(value: trove_integration_sdk::CallError) -> Self {
+        Self::IntegrationCall(Arc::new(value))
+    }
+}
 impl From<sea_orm::DbErr> for Error {
     fn from(value: sea_orm::DbErr) -> Self {
         Self::Database(Arc::new(value))
@@ -97,9 +111,63 @@ impl Error {
             }),
         }
     }
+    /// Host's standard source chain follows the primary branch only. Expose
+    /// its separate cleanup branch to the same bounded error event.
+    fn call_cleanup(&self) -> Option<&weft_plugin_host::Error> {
+        fn ingest(error: &weft_ingest::Error) -> Option<&weft_plugin_host::Error> {
+            match error {
+                weft_ingest::Error::Provider(weft_plugin_host::Error::CallCleanup {
+                    cleanup,
+                    ..
+                }) => Some(cleanup.as_ref()),
+                weft_ingest::Error::Cleanup { cause, .. } => ingest(cause),
+                _ => None,
+            }
+        }
+        match self {
+            Self::Plugin(weft_plugin_host::Error::CallCleanup { cleanup, .. }) => {
+                Some(cleanup.as_ref())
+            }
+            Self::IntegrationCall(error) => match &error.source {
+                trove_integration_sdk::CallFailure::Transport(
+                    weft_plugin_host::Error::CallCleanup { cleanup, .. },
+                ) => Some(cleanup.as_ref()),
+                _ => None,
+            },
+            Self::Ingest(error) => ingest(error),
+            Self::Cleanup { cause, .. } => cause.call_cleanup(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn code(&self) -> connectrpc::ErrorCode {
         use connectrpc::ErrorCode as C;
         match self {
+            Self::Cleanup { cause, .. } => cause.code(),
+            Self::Plugin(weft_plugin_host::Error::CallCleanup { cause, .. })
+            | Self::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::CallCleanup {
+                cause,
+                ..
+            })) => Self::Plugin(cause.as_ref().clone()).code(),
+            Self::Ingest(weft_ingest::Error::Cleanup { cause, .. }) => {
+                Self::Ingest(cause.as_ref().clone()).code()
+            }
+            Self::IntegrationProtocol(error) => match error.as_ref() {
+                trove_integration_protocol::Error::Invalid(_)
+                | trove_integration_protocol::Error::Encoding(_) => C::InvalidArgument,
+                trove_integration_protocol::Error::Limit(_) => C::ResourceExhausted,
+                trove_integration_protocol::Error::Mismatch(_) => C::Aborted,
+                trove_integration_protocol::Error::Unsupported(_) => C::Unimplemented,
+            },
+            Self::IntegrationCall(error) => match &error.source {
+                trove_integration_sdk::CallFailure::Protocol(error) => {
+                    Self::IntegrationProtocol(Arc::new(error.clone())).code()
+                }
+                trove_integration_sdk::CallFailure::Transport(error) => {
+                    Self::Plugin(error.clone()).code()
+                }
+            },
+            Self::Ingest(weft_ingest::Error::ContextPreparation(error)) => error.code,
             Self::Invalid(_) => C::InvalidArgument,
             Self::Conflict | Self::Evidence(_) => C::Aborted,
             Self::NotFound => C::NotFound,
@@ -157,16 +225,67 @@ impl Failure {
             }
             _ => (&cause, None),
         };
-        if let Some(cleanup) = cleanup {
-            tracing::error!(target: "trove::management", error_id = %id, operation,
-                database_code = database_code.as_deref(), error = primary, cleanup_error = cleanup, "management operation failed");
-        } else {
-            tracing::error!(target: "trove::management", error_id = %id, operation,
-                database_code = database_code.as_deref(), error = primary, "management operation failed");
+        let call_cleanup = cause
+            .call_cleanup()
+            .map(|error| error as &(dyn std::error::Error + 'static));
+        match (cleanup, call_cleanup) {
+            (Some(cleanup), Some(call_cleanup)) => {
+                tracing::error!(target: "trove::management", error_id = %id, operation,
+                    database_code = database_code.as_deref(), error = primary,
+                    cleanup_error = cleanup, call_cleanup_error = call_cleanup,
+                    "management operation failed");
+            }
+            (Some(cleanup), None) | (None, Some(cleanup)) => {
+                tracing::error!(target: "trove::management", error_id = %id, operation,
+                    database_code = database_code.as_deref(), error = primary,
+                    cleanup_error = cleanup, "management operation failed");
+            }
+            (None, None) => {
+                tracing::error!(target: "trove::management", error_id = %id, operation,
+                    database_code = database_code.as_deref(), error = primary,
+                    "management operation failed");
+            }
         }
         Self { id, cause }
     }
     pub fn connect_error(&self) -> connectrpc::ConnectError {
         connectrpc::ConnectError::new(self.cause.code(), self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_call_cleanup_keeps_primary_code_and_a_separate_cleanup_branch() {
+        let primary = weft_plugin_host::Error::Rpc(Arc::new(
+            weft_plugin_sdk::ConnectError::unauthenticated("contract primary"),
+        ));
+        let cleanup = weft_plugin_host::Error::Timeout;
+        let host = weft_plugin_host::Error::CallCleanup {
+            cause: Arc::new(primary),
+            cleanup: Arc::new(cleanup),
+        };
+        let wrapped = Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: Arc::new(weft_ingest::Error::Provider(host.clone())),
+            cleanup: Arc::new(weft_ingest::Error::Closed),
+        });
+        for error in [Error::Plugin(host), wrapped] {
+            assert_eq!(error.code(), connectrpc::ErrorCode::Unauthenticated);
+            assert!(matches!(
+                error.call_cleanup(),
+                Some(weft_plugin_host::Error::Timeout)
+            ));
+            let failure = Failure::record(error, "dual_error_contract");
+            assert_eq!(
+                failure.connect_error().code,
+                connectrpc::ErrorCode::Unauthenticated
+            );
+            assert!(matches!(
+                failure.cause.call_cleanup(),
+                Some(weft_plugin_host::Error::Timeout)
+            ));
+        }
     }
 }

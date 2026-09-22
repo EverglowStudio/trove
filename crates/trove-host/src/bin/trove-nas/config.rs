@@ -1,0 +1,97 @@
+use crate::p19_support::{Error, Result, private_file};
+use serde::Deserialize;
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Only file paths carry secrets. Deliberately has no Debug implementation.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub data_root: PathBuf,
+    pub database_url_file: PathBuf,
+    pub listen: SocketAddr,
+    pub tls_cert_file: PathBuf,
+    pub tls_key_file: PathBuf,
+    pub token_file: PathBuf,
+    pub staging_bytes: u64,
+    pub log_filter: String,
+    pub routes: Option<Routes>,
+    pub writeback: Option<crate::p19_writeback::config::ReceiverConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routes {
+    pub mihomo_archive: PathBuf,
+    pub controller: SocketAddr,
+}
+
+impl Config {
+    pub fn read(path: &Path) -> Result<Self> {
+        let config: Self = private_file::json(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for path in [
+            &self.data_root,
+            &self.database_url_file,
+            &self.tls_cert_file,
+            &self.tls_key_file,
+            &self.token_file,
+        ] {
+            if !path.is_absolute() {
+                return Err(Error::Invalid("role paths must be absolute"));
+            }
+        }
+        if self.staging_bytes == 0 || self.staging_bytes > i64::MAX as u64 {
+            return Err(Error::Invalid("invalid staging budget"));
+        }
+        if let Some(routes) = &self.routes
+            && (!routes.mihomo_archive.is_absolute()
+                || !routes.controller.ip().is_loopback()
+                || routes.controller.port() == 0)
+        {
+            return Err(Error::Invalid(
+                "verified archive and loopback route controller required",
+            ));
+        }
+        if let Some(writeback) = &self.writeback {
+            writeback.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn database_url(&self) -> Result<String> {
+        let url = private_file::text(&self.database_url_file, 16 * 1024, true)?;
+        let url = url
+            .strip_suffix("\r\n")
+            .or_else(|| url.strip_suffix('\n'))
+            .unwrap_or(&url);
+        if !(url.starts_with("postgres://") || url.starts_with("postgresql://"))
+            || url.contains(['\r', '\n', '\0'])
+        {
+            return Err(Error::Invalid("a PostgreSQL URL file is required"));
+        }
+        Ok(url.to_owned())
+    }
+
+    pub fn lan(&self) -> Result<weft_core::lan::LanConfig> {
+        let cert = private_file::read(&self.tls_cert_file, 64 * 1024, false)?;
+        let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
+        let token = private_file::text(&self.token_file, 514, true)?;
+        Ok(weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?)
+    }
+
+    pub fn ingest(&self) -> weft_ingest::Config {
+        weft_ingest::Config {
+            lease_ms: 30_000,
+            call_timeout: Duration::from_secs(3600),
+            max_staging_bytes: self.staging_bytes,
+        }
+    }
+}
