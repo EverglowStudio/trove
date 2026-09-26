@@ -1,0 +1,577 @@
+#![cfg(all(unix, not(target_os = "ios")))]
+//! Source-only delivery. Real central tools/P12/TLS are mandatory when selected.
+mod remux_support;
+use futures::{FutureExt, StreamExt};
+use remux_support::*;
+use std::{
+    io::{Seek, SeekFrom, Write},
+    sync::{Arc, atomic::Ordering},
+};
+use trove_core::library::remux::*;
+use weft_core::{
+    ErrorCode,
+    items::{GetItem, ItemSpaceKey, LocalFileStatus},
+    transport::Transport,
+};
+
+fn space(source: &VideoSourceRequest) -> ItemSpaceKey {
+    ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: source.workspace_id.clone(),
+    }
+}
+
+fn request(probe: &VideoProbeReceipt) -> RemuxRequest {
+    // The test explicitly chooses the first actual video and audio streams,
+    // never the positions in the returned Vec or assumed FFmpeg indices.
+    let mut streams = [VideoStreamKind::Video, VideoStreamKind::Audio]
+        .into_iter()
+        .map(|kind| {
+            probe
+                .streams
+                .iter()
+                .find(|stream| stream.kind == kind)
+                .unwrap()
+                .index
+        })
+        .collect::<Vec<_>>();
+    streams.sort_unstable();
+    RemuxRequest {
+        source: probe.source.clone(),
+        expected_producer: probe.producer.clone(),
+        streams,
+    }
+}
+
+fn recipe(request: &RemuxRequest) -> weft_media_derive::DerivationRequest {
+    let tool = |value: &ToolFingerprint| weft_media_derive::ToolFingerprint {
+        version: value.version.clone(),
+        executable_blake3: value.executable_blake3.clone(),
+        version_output_blake3: value.version_output_blake3.clone(),
+    };
+    weft_media_derive::DerivationRequest {
+        recipe_version: RECIPE_VERSION,
+        source: weft_media_derive::CasSource {
+            hash: request.source.expected.hash.clone(),
+            version: request.source.expected.hash.clone(),
+            size: request.source.expected.size,
+        },
+        tools: weft_media_derive::ToolIdentity::Ffmpeg {
+            ffmpeg: tool(&request.expected_producer.tools.ffmpeg),
+            ffprobe: tool(&request.expected_producer.tools.ffprobe),
+        },
+        operation: weft_media_derive::Operation::Remux {
+            container: weft_media_derive::Container::Mp4,
+            streams: request.streams.clone(),
+        },
+    }
+}
+
+async fn auth(server: &Server, probe: &VideoProbeReceipt) {
+    for (token, header, code) in [
+        (
+            "incorrect-remux-contract-token-000000000001",
+            None,
+            ErrorCode::Unauthenticated,
+        ),
+        (TOKEN, Some("x-weft-remote"), ErrorCode::PermissionDenied),
+        (TOKEN, Some("x-weft-pair"), ErrorCode::PermissionDenied),
+    ] {
+        let (http, mut config) =
+            weft_core::lan::client_config(&server.url, server.cert.as_bytes(), token).unwrap();
+        if let Some(header) = header {
+            config = config.with_default_header(header, "forbidden");
+        }
+        let rpc = api::RemoteRemuxClient::new(Transport::Http(Arc::new(http)), config);
+        let error = match rpc.probe(probe.source.clone().try_into().unwrap()).await {
+            Err(error) => error,
+            Ok(mut stream) => stream
+                .message()
+                .await
+                .expect_err("unauthorized Probe succeeded"),
+        };
+        assert_eq!(error.code, code);
+        let error = match rpc.remux(request(probe).try_into().unwrap()).await {
+            Err(error) => error,
+            Ok(mut stream) => stream
+                .message()
+                .await
+                .expect_err("unauthorized Remux succeeded"),
+        };
+        assert_eq!(error.code, code);
+        let operation = RemoteRemuxOperation {
+            producer_node_id: "unauthorized-node".into(),
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            request: RemoteRemuxRequest::Probe(probe.source.clone()),
+        };
+        let error = rpc
+            .cancel_and_wait(operation.try_into().unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, code);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: fixed M02 corpus, rebuilt M10 worker, real tools, TLS and SQLite/P12"]
+async fn authenticated_probe_explicit_mp4_whole_ready_reuse_and_compaction() {
+    let h = Harness::open().await;
+    let before = cas_paths(h.host.files().cas_root());
+    let probe = h.probe().await;
+    assert_eq!(
+        before,
+        cas_paths(h.host.files().cas_root()),
+        "Probe wrote new CAS objects"
+    );
+    assert_eq!(probe.source, h.source);
+    assert_eq!(probe.producer.artifact, weft_media_derive::ARTIFACT);
+    let video = probe
+        .streams
+        .iter()
+        .find(|stream| stream.kind == VideoStreamKind::Video)
+        .unwrap();
+    assert!(video.width.unwrap() > 0 && video.height.unwrap() > 0);
+    let audio = probe
+        .streams
+        .iter()
+        .find(|stream| stream.kind == VideoStreamKind::Audio)
+        .unwrap();
+    assert!(audio.sample_rate.unwrap() > 0 && audio.channels.unwrap() > 0);
+    assert!(
+        probe
+            .streams
+            .iter()
+            .all(|stream| !stream.codec.is_empty() && stream.time_base.contains('/'))
+    );
+    let wanted = request(&probe);
+    let submitted = recipe(&wanted)
+        .submit(
+            h.host.files().owner().identity().to_owned(),
+            space(&h.source),
+            None,
+        )
+        .unwrap();
+    // Probe has no P12 submit and no output publication.
+    assert!(
+        h.host
+            .files()
+            .ingest()
+            .jobs()
+            .query(&submitted.key)
+            .await
+            .is_err()
+    );
+    let server = Server::open(&h.host).await;
+    auth(&server, &probe).await;
+    let client = server.client(TOKEN);
+    let remote = RemoteRemuxClient::new(client.clone()).unwrap();
+    let probed = finish(remote.probe(h.source.clone()).await.unwrap()).await;
+    assert_eq!(
+        probed.outcome.unwrap(),
+        RemoteRemuxResult::Probed(probe.clone())
+    );
+    let mut changed = wanted.clone();
+    changed.expected_producer.artifact = "0".repeat(64);
+    let failed = finish(remote.remux(changed).await.unwrap()).await;
+    assert_eq!(
+        failed.outcome.unwrap_err().primary,
+        PreviewFailureCode::VersionChanged
+    );
+    let mut changed = h.source.clone();
+    changed.expected.media_type = "video/matroska".into();
+    let failed = finish(remote.probe(changed).await.unwrap()).await;
+    assert_eq!(
+        failed.outcome.unwrap_err().primary,
+        PreviewFailureCode::VersionChanged
+    );
+    let absent = (0..=MAX_STREAM_INDEX)
+        .find(|index| !probe.streams.iter().any(|stream| stream.index == *index))
+        .unwrap();
+    let mut changed = wanted.clone();
+    changed.streams = vec![absent];
+    let failed = finish(remote.remux(changed).await.unwrap()).await;
+    assert_eq!(
+        failed.outcome.unwrap_err().primary,
+        PreviewFailureCode::InvalidInput
+    );
+    for streams in [
+        vec![],
+        vec![video.index, video.index],
+        vec![128],
+        vec![2, 1],
+    ] {
+        let mut invalid = wanted.clone();
+        invalid.streams = streams;
+        assert_eq!(
+            h.service.remux(invalid).await.err().unwrap().primary,
+            PreviewFailureCode::InvalidInput
+        );
+    }
+    assert!(
+        h.host
+            .files()
+            .ingest()
+            .jobs()
+            .query(&submitted.key)
+            .await
+            .is_err()
+    );
+    let finished = finish(remote.remux(wanted.clone()).await.unwrap()).await;
+    let RemoteRemuxResult::Ready(ready) = finished.outcome.clone().unwrap() else {
+        panic!("actual Ready required")
+    };
+    assert!(!ready.reused);
+    assert_eq!(ready.producer, probe.producer);
+    assert_eq!(ready.streams, wanted.streams);
+    assert_ne!(ready.output_item_id, h.source.source_item_id);
+    assert_ne!(ready.published_file.hash, h.source.expected.hash);
+    assert_eq!(ready.published_file.media_type, "application/octet-stream");
+    let job = h
+        .host
+        .files()
+        .ingest()
+        .jobs()
+        .query(&submitted.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(job.state, weft_ingest::JobState::Completed);
+    assert_eq!(job.published_files, 1);
+    assert_eq!(job.request, submitted);
+    let targets = h
+        .host
+        .files()
+        .ingest()
+        .jobs()
+        .targets(&submitted.key, "", 2)
+        .await
+        .unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].item_id.as_ref(), Some(&ready.output_item_id));
+    let owner = h.host.files().owner();
+    let local = owner
+        .item_file_state(space(&h.source), ready.output_item_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(local.status, LocalFileStatus::Ready);
+    assert_eq!(local.verified_bytes, ready.published_file.size);
+    h.host
+        .files()
+        .files()
+        .ready_path(&ready.published_file.hash)
+        .await
+        .unwrap();
+    let bytes = h
+        .host
+        .read_file(
+            h.source.workspace_id.clone(),
+            ready.output_item_id.clone(),
+            0,
+            12,
+        )
+        .await
+        .unwrap();
+    assert_eq!(&bytes.bytes[4..8], b"ftyp");
+    h.reaped();
+    assert_eq!(
+        remote
+            .cancel_and_wait(finished.operation.clone())
+            .await
+            .unwrap(),
+        finished
+    );
+    let RemoteRemuxResult::Ready(reused) = finish(remote.remux(wanted.clone()).await.unwrap())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("actual reuse required")
+    };
+    assert!(reused.reused);
+    assert_eq!(reused.output_item_id, ready.output_item_id);
+    assert_eq!(reused.published_file, ready.published_file);
+    // Corrupt a real, test-owned output while preserving its stored metadata.
+    // Reuse must perform a whole CAS check, not trust the Ready cache or header.
+    let output = h
+        .host
+        .files()
+        .files()
+        .ready_path(&ready.published_file.hash)
+        .await
+        .unwrap();
+    let original = std::fs::read(&output).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .unwrap();
+    file.seek(SeekFrom::End(-1)).unwrap();
+    file.write_all(&[original.last().unwrap() ^ 1]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let failed = finish(remote.remux(wanted.clone()).await.unwrap()).await;
+    assert_eq!(
+        failed.outcome.unwrap_err().primary,
+        PreviewFailureCode::NotReady
+    );
+    std::fs::write(output, original).unwrap();
+    h.host
+        .files()
+        .ingest()
+        .compact_completed(&submitted.key)
+        .await
+        .unwrap();
+    let failed = finish(remote.remux(wanted).await.unwrap()).await;
+    assert_eq!(
+        failed.outcome.unwrap_err().primary,
+        PreviewFailureCode::NotReady
+    );
+    assert_eq!(
+        owner
+            .item_get_file_meta(GetItem {
+                space: space(&h.source),
+                item_id: h.source.source_item_id.clone()
+            })
+            .await
+            .unwrap(),
+        h.source.expected
+    );
+    // HTTP has no remote cleanup ACK. Snapshot local closure independently,
+    // then run the owned server/Host barriers before asserting this observation.
+    let remote_ack = client.close().await;
+    let local_close = (
+        client.stats.closed.load(Ordering::Relaxed),
+        client.stats.calls.load(Ordering::Relaxed),
+        client.stats.watches.load(Ordering::Relaxed),
+    );
+    eprintln!("HTTP local close (closed, calls, watches): {local_close:?}");
+    eprintln!("HTTP remote cleanup ACK (unsupported): {remote_ack}");
+    server.close().await;
+    let first = h.service.close().await.unwrap_err();
+    assert_eq!(first.primary, PreviewFailureCode::VersionChanged);
+    assert_eq!(h.service.close().await.unwrap_err(), first);
+    assert!(h.host.close().await.is_err());
+    h.reaped();
+    assert_eq!(local_close, (true, 0, 0), "HTTP local client must drain");
+    assert!(!remote_ack, "HTTP does not acknowledge remote cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: real worker/process gates and fixed M02 source"]
+async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
+    let h = Harness::open().await;
+    let probe = h.probe().await;
+    let wanted = request(&probe);
+    h.gate();
+    let run = h.service.probe(h.source.clone()).await.unwrap();
+    let operation = run.operation().clone();
+    h.entered().await;
+    assert_eq!(
+        h.service.remux(wanted.clone()).await.err().unwrap().primary,
+        PreviewFailureCode::Busy
+    );
+    assert!(run.wait().now_or_never().is_none());
+    drop(run);
+    // Ordinary observer drop leaves the actual worker blocked and the slot busy.
+    assert_eq!(
+        h.service
+            .probe(h.source.clone())
+            .await
+            .err()
+            .unwrap()
+            .primary,
+        PreviewFailureCode::Busy
+    );
+    let config = weft_media_derive::WorkerConfig {
+        cas_root: h.host.files().cas_root().to_path_buf(),
+        scratch_root: h.root.path().join("must-not-start"),
+        tools: weft_media_derive::ToolPaths {
+            ffmpeg: Some(path("WEFT_M10_FFMPEG")),
+            ffprobe: Some(h.ffprobe.clone()),
+            vips: None,
+            vipsheader: None,
+        },
+    };
+    let recipe = recipe(&wanted);
+    assert!(matches!(
+        weft_media_derive::start_video_probe(recipe.source, recipe.tools, config, h.worker.clone()),
+        Err(weft_media_derive::Error::Capacity)
+    ));
+    let finished = tokio::time::timeout(WAIT, h.service.cancel_and_wait(operation.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        finished.outcome.as_ref().unwrap_err().primary,
+        PreviewFailureCode::Cancelled
+    );
+    assert_eq!(
+        h.service.cancel_and_wait(operation).await.unwrap(),
+        finished
+    );
+    h.reaped();
+    h.release();
+    let server = Server::open(&h.host).await;
+    let client = server.client(TOKEN);
+    let remote = RemoteRemuxClient::new(client.clone()).unwrap();
+    h.gate();
+    let mut events = remote.probe(h.source.clone()).await.unwrap();
+    let Some(Ok(RemoteRemuxEvent::Accepted(operation))) = events.next().await else {
+        panic!("Accepted required")
+    };
+    h.entered().await;
+    drop(events);
+    h.wait_reaped().await;
+    // Disconnect alone is only a signal. The separately retained completion is
+    // the acknowledgement, and all actual child/socket resources must be gone.
+    let finished = remote.cancel_and_wait(operation).await.unwrap();
+    assert_eq!(
+        finished.outcome.unwrap_err().primary,
+        PreviewFailureCode::Cancelled
+    );
+    h.reaped();
+    h.release();
+    h.gate();
+    let run = h.service.probe(h.source.clone()).await.unwrap();
+    h.entered().await;
+    // HTTP has no remote cleanup ACK. Snapshot local closure independently,
+    // then run the owned server/Host barriers before asserting this observation.
+    let remote_ack = client.close().await;
+    let local_close = (
+        client.stats.closed.load(Ordering::Relaxed),
+        client.stats.calls.load(Ordering::Relaxed),
+        client.stats.watches.load(Ordering::Relaxed),
+    );
+    eprintln!("HTTP local close (closed, calls, watches): {local_close:?}");
+    eprintln!("HTTP remote cleanup ACK (unsupported): {remote_ack}");
+    server.close().await;
+    assert!(h.host.close().now_or_never().is_none());
+    drop(run);
+    tokio::time::timeout(WAIT, h.host.close())
+        .await
+        .unwrap()
+        .unwrap();
+    h.reaped();
+    h.host.close().await.unwrap();
+    assert_eq!(
+        h.service
+            .probe(h.source.clone())
+            .await
+            .err()
+            .unwrap()
+            .primary,
+        PreviewFailureCode::Closed
+    );
+    assert_eq!(local_close, (true, 0, 0), "HTTP local client must drain");
+    assert!(!remote_ack, "HTTP does not acknowledge remote cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: trusted worker replacement and real original CAS guard"]
+async fn changed_worker_and_corrupt_original_cannot_start_publication() {
+    for changed in ["worker", "ffprobe", "source"] {
+        let h = Harness::open().await;
+        let probe = h.probe().await;
+        let wanted = request(&probe);
+        let submitted = recipe(&wanted)
+            .submit(
+                h.host.files().owner().identity().to_owned(),
+                space(&h.source),
+                None,
+            )
+            .unwrap();
+        if changed != "source" {
+            let path = if changed == "worker" {
+                &h.worker
+            } else {
+                &h.ffprobe
+            };
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(b"\n# changed private worker\n").unwrap();
+        } else {
+            let source = h
+                .host
+                .files()
+                .files()
+                .ready_path(&h.source.expected.hash)
+                .await
+                .unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(source)
+                .unwrap();
+            file.write_all(b"broken-source").unwrap();
+        }
+        let run = h.service.remux(wanted).await.unwrap();
+        let error = run.wait().await.unwrap_err();
+        assert_eq!(
+            error.primary,
+            if changed != "source" {
+                PreviewFailureCode::VersionChanged
+            } else {
+                PreviewFailureCode::NotReady
+            }
+        );
+        assert!(
+            h.host
+                .files()
+                .ingest()
+                .jobs()
+                .query(&submitted.key)
+                .await
+                .is_err()
+        );
+        h.reaped();
+        assert_eq!(h.service.close().await.unwrap_err(), error);
+        assert!(h.host.close().await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: real probe gated after the verified input copy"]
+async fn source_changed_during_probe_preserves_primary_and_postcheck_cleanup() {
+    let h = Harness::open().await;
+    let probe = h.probe().await;
+    let wanted = request(&probe);
+    let submitted = recipe(&wanted)
+        .submit(
+            h.host.files().owner().identity().to_owned(),
+            space(&h.source),
+            None,
+        )
+        .unwrap();
+    let source = h
+        .host
+        .files()
+        .files()
+        .ready_path(&h.source.expected.hash)
+        .await
+        .unwrap();
+    h.gate();
+    let run = h.service.remux(wanted).await.unwrap();
+    h.entered().await;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(source)
+        .unwrap();
+    file.write_all(b"changed-after-input-copy").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    h.release();
+    let error = run.wait().await.unwrap_err();
+    assert_eq!(error.primary, PreviewFailureCode::VersionChanged);
+    assert!(error.cleanup.contains(&PreviewFailureCode::NotReady));
+    assert!(
+        h.host
+            .files()
+            .ingest()
+            .jobs()
+            .query(&submitted.key)
+            .await
+            .is_err()
+    );
+    h.reaped();
+    assert_eq!(h.service.close().await.unwrap_err(), error);
+    assert!(h.host.close().await.is_err());
+}

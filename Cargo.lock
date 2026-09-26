@@ -4429,6 +4429,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "trove-core",
  "trove-management",
  "url",
  "uuid",
@@ -4437,6 +4438,7 @@ dependencies = [
  "weft-file-host",
  "weft-host-logging",
  "weft-ingest",
+ "weft-media-derive",
  "weft-mount-bridge",
  "weft-mount-catalog",
  "weft-plugin-host",
@@ -5008,6 +5010,27 @@ dependencies = [
  "uniffi_core",
  "weft-core",
  "weft-file-cache",
+]
+
+[[package]]
+name = "weft-media-derive"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa#77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa"
+dependencies = [
+ "async-stream",
+ "blake3",
+ "futures",
+ "nix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "weft-core",
+ "weft-ingest",
+ "weft-media",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
+ "weft-storage",
 ]
 
 [[package]]

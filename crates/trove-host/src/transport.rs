@@ -17,6 +17,16 @@ impl TroveHost {
         if admission.close.is_some() || admission.transport.is_some() {
             return Err(Error::Invalid("listeners already started or host closing"));
         }
+        if let Some(preview) = &admission.preview {
+            preview
+                .require_initialized()
+                .map_err(crate::image_preview::host_error)?;
+        }
+        if let Some(remux) = &admission.remux {
+            remux
+                .require_initialized()
+                .map_err(crate::remote_remux::host_error)?;
+        }
         let management = self.files.bind_local("management.sock")?;
         let platform = self.files.bind_local("platform.sock")?;
         let endpoints = Endpoints {
@@ -33,9 +43,25 @@ impl TroveHost {
             )
             .with_subscriber(self.files.logging().dispatch()),
         );
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+            owner: self.files.owner(),
+            allow_proxy: true,
+        });
+        let router = match &admission.preview {
+            Some(preview) => preview.register(router),
+            None => router,
+        };
+        let router = match &admission.remux {
+            Some(remux) => remux.register(router),
+            None => router,
+        };
         let core = tokio::spawn(
-            weft_core::server::serve_unix(platform, self.files.owner(), platform_stop.clone())
-                .with_subscriber(self.files.logging().dispatch()),
+            weft_core::server::serve_unix_service(
+                platform,
+                weft_core::rpc::configured_service(router),
+                platform_stop.clone(),
+            )
+            .with_subscriber(self.files.logging().dispatch()),
         );
         let task = tokio::spawn(async move {
             let local = async move { local.await?.map_err(Error::from) }

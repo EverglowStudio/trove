@@ -2,9 +2,11 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 mod error;
+pub mod image_preview;
 #[cfg(target_os = "macos")]
 pub mod mount;
 pub mod product_runtime;
+pub mod remote_remux;
 mod transport;
 pub use error::{Error, Result};
 use futures::{
@@ -30,6 +32,8 @@ type Completion = Shared<BoxFuture<'static, Result<()>>>;
 struct Admission {
     close: Option<Completion>,
     transport: Option<Completion>,
+    preview: Option<Arc<image_preview::ImagePreview>>,
+    remux: Option<Arc<remote_remux::RemoteRemux>>,
     #[cfg(target_os = "macos")]
     mount: Option<mount::Lifetime>,
 }
@@ -104,6 +108,156 @@ impl TroveHost {
         self.management.clone()
     }
 
+    /// Trusted Rust startup input only, before listeners or preview admission.
+    /// Startup inspection remains owned even when this observer is dropped.
+    pub async fn enable_image_preview(
+        &self,
+        tools: image_preview::TrustedImageTools,
+    ) -> Result<()> {
+        let preview = {
+            let mut admission = self.admission.lock().expect("Trove host admission");
+            if admission.close.is_some()
+                || admission.transport.is_some()
+                || admission.preview.is_some()
+            {
+                return Err(Error::Invalid(
+                    "image preview must be enabled once before listen",
+                ));
+            }
+            let preview = image_preview::ImagePreview::start(
+                self.files.owner(),
+                self.files.ingest(),
+                self.files.cas_root().to_path_buf(),
+                self.files.root().join("media-derive-scratch"),
+                tools,
+            )
+            .map_err(image_preview::host_error)?;
+            admission.preview = Some(preview.clone());
+            preview
+        };
+        preview
+            .initialized()
+            .await
+            .map_err(image_preview::host_error)
+    }
+
+    /// Register on an existing authenticated router, using this host's same slot.
+    pub fn register_image_preview(&self, router: connectrpc::Router) -> Result<connectrpc::Router> {
+        let admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        let preview = admission
+            .preview
+            .as_ref()
+            .ok_or(Error::Invalid("image preview is not enabled"))?;
+        preview
+            .require_initialized()
+            .map_err(image_preview::host_error)?;
+        Ok(preview.register(router))
+    }
+
+    /// Trusted startup input; completion remains owned before listeners start.
+    pub async fn enable_remote_remux(
+        &self,
+        tools: remote_remux::TrustedVideoTools,
+    ) -> Result<Arc<remote_remux::RemoteRemux>> {
+        let remux = {
+            let mut admission = self.admission.lock().expect("Trove host admission");
+            if admission.close.is_some()
+                || admission.transport.is_some()
+                || admission.remux.is_some()
+            {
+                return Err(Error::Invalid(
+                    "remote remux must be enabled once before listen",
+                ));
+            }
+            let remux = remote_remux::RemoteRemux::start(
+                self.files.owner(),
+                self.files.ingest(),
+                self.files.cas_root().to_path_buf(),
+                self.files.root().join("media-derive-scratch"),
+                tools,
+            )
+            .map_err(remote_remux::host_error)?;
+            admission.remux = Some(remux.clone());
+            remux
+        };
+        remux
+            .initialized()
+            .await
+            .map_err(remote_remux::host_error)?;
+        Ok(remux)
+    }
+
+    /// Register on the host's existing authenticated router after startup.
+    pub fn register_remote_remux(&self, router: connectrpc::Router) -> Result<connectrpc::Router> {
+        let admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        let remux = admission
+            .remux
+            .as_ref()
+            .ok_or(Error::Invalid("remote remux is not enabled"))?;
+        remux
+            .require_initialized()
+            .map_err(remote_remux::host_error)?;
+        Ok(remux.register(router))
+    }
+
+    /// Same-instance request; no serialization, second Owner or caller tool paths.
+    pub async fn image_thumbnail(
+        &self,
+        request: trove_core::library::preview::ThumbnailRequest,
+        cancel: weft_core::CancellationToken,
+    ) -> std::result::Result<
+        weft_media_derive::ReadyDerivation,
+        trove_core::library::preview::PreviewFailure,
+    > {
+        use trove_core::library::preview::{PreviewFailure, PreviewFailureCode};
+        let preview = {
+            let admission = self.admission.lock().expect("Trove host admission");
+            if admission.close.is_some() {
+                return Err(PreviewFailure {
+                    primary: PreviewFailureCode::Closed,
+                    cleanup: Vec::new(),
+                });
+            }
+            admission.preview.clone().ok_or(PreviewFailure {
+                primary: PreviewFailureCode::Unsupported,
+                cleanup: Vec::new(),
+            })?
+        };
+        preview.image_thumbnail(request, cancel).await
+    }
+
+    /// One oriented Tile on the same preview capability and owned completion barrier.
+    pub async fn image_tile(
+        &self,
+        request: trove_core::library::preview::TileRequest,
+        cancel: weft_core::CancellationToken,
+    ) -> std::result::Result<
+        weft_media_derive::ReadyDerivation,
+        trove_core::library::preview::PreviewFailure,
+    > {
+        use trove_core::library::preview::{PreviewFailure, PreviewFailureCode};
+        let preview = {
+            let admission = self.admission.lock().expect("Trove host admission");
+            if admission.close.is_some() {
+                return Err(PreviewFailure {
+                    primary: PreviewFailureCode::Closed,
+                    cleanup: Vec::new(),
+                });
+            }
+            admission.preview.clone().ok_or(PreviewFailure {
+                primary: PreviewFailureCode::Unsupported,
+                cleanup: Vec::new(),
+            })?
+        };
+        preview.image_tile(request, cancel).await
+    }
+
     /// Same-instance reads stay in Rust and enforce Trove's fixed Item namespace.
     pub async fn read_file(
         &self,
@@ -130,9 +284,16 @@ impl TroveHost {
         if let Some(done) = &admission.close {
             return done.clone();
         }
+        let preview = admission.preview.clone();
+        if let Some(preview) = &preview {
+            preview.begin_close();
+        }
+        let remux = admission.remux.clone();
+        if let Some(remux) = &remux {
+            remux.begin_close();
+        }
         self.local_stop.cancel();
         self.platform_stop.cancel();
-        self.files.ingest().begin_close();
         let transport = admission.transport.clone();
         let management = self.management.clone();
         let files = self.files.clone();
@@ -143,6 +304,17 @@ impl TroveHost {
             mount.request_close();
         }
         let task = tokio::spawn(async move {
+            // Management.close also closes ingest. M10's withdrawal, provider
+            // shutdown and process reap must settle before that boundary.
+            let preview = match preview {
+                Some(preview) => preview.close().await.map_err(image_preview::host_error),
+                None => Ok(()),
+            };
+            let remux = match remux {
+                Some(remux) => remux.close().await.map_err(remote_remux::host_error),
+                None => Ok(()),
+            };
+            let preview = Error::combine(preview, remux);
             // Native Complete/Reclaim transport outlives unmount and every
             // accepted native reply. The shared Owner is still open here.
             #[cfg(target_os = "macos")]
@@ -150,6 +322,7 @@ impl TroveHost {
                 Some(mount) => mount.close().await,
                 None => Ok(()),
             };
+            files.ingest().begin_close();
             // Stop P17 admission while existing transport requests drain.
             // Both joins complete before the shared Owner/CAS can close.
             let (transport, management) = tokio::join!(
@@ -161,7 +334,10 @@ impl TroveHost {
                 },
                 management.close(),
             );
-            let result = Error::combine(transport, management.map_err(Error::from));
+            let result = Error::combine(
+                preview,
+                Error::combine(transport, management.map_err(Error::from)),
+            );
             #[cfg(target_os = "macos")]
             let result = Error::combine(mounted, result);
             Error::combine(result, files.close().await.map_err(Error::from))
@@ -180,6 +356,12 @@ impl Drop for TroveHost {
         if tokio::runtime::Handle::try_current().is_ok() {
             drop(self.start_close());
         } else {
+            if let Some(preview) = &self.admission.lock().expect("Trove host admission").preview {
+                preview.begin_close();
+            }
+            if let Some(remux) = &self.admission.lock().expect("Trove host admission").remux {
+                remux.begin_close();
+            }
             self.local_stop.cancel();
             self.platform_stop.cancel();
             self.files.ingest().begin_close();

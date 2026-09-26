@@ -46,6 +46,82 @@ and follows that close path before returning an exit status.
 
 ## Running
 
+### Explicit image previews
+
+An embedded native host can call `enable_image_preview(TrustedImageTools).await`
+once before `listen()`. The Rust-only input contains absolute `worker_executable`,
+`vips`, and `vipsheader` paths. Startup inspects the configured tools and waits for
+inspection to finish; it does not search PATH or install programs. Config literals
+are unchanged. iOS rejects this capability before inspecting or starting tools.
+
+`image_thumbnail(ThumbnailRequest, CancellationToken)` uses the same FileHost
+Owner, ingest runtime and actual CAS root, including an external CAS binding.
+The request names the workspace, original Item and exact `(hash, size, media_type)`.
+It only executes M10's whole-image Thumbnail(1024), frame zero, recipe one. A result
+requires the real completed P12 request/target, exact persisted output ItemFile and
+local Ready bytes. Compacting/Compacted receipts remain NotReady. The original Item
+and CAS are unchanged; the persisted output MIME is not rewritten for display.
+
+The host keeps one admitted operation, with no waiting queue or retry loop. An
+observer's Drop signals cancellation; only the owned completion confirms M10
+withdrawal, provider cleanup and process reap. Close seals admission and joins this
+barrier before Management closes the borrowed ingest, then follows the existing
+transport/Owner/CAS/logging shutdown. Cleanup causes remain separate from the
+primary failure, including nested M10, ingest, job and plugin cleanup failures.
+Close records each terminal once by operation identity; independent failures with
+the same classification remain separate causes.
+A cleanup or worker failure seals preview admission and remains in close's report;
+there is no automatic retry or unbounded failure history.
+
+`register_image_preview(router)` installs the same capability on an existing
+authenticated router after successful enablement. `listen()` also registers it on
+the existing private platform UDS. The service rejects remote/pair forwarding
+headers, and has only Thumbnail (Accepted, Finished, EOF) and CancelAndWait. The
+transient operation identity includes its node, workspace, source and complete
+expected file. It is retained until completion and the last observer's release;
+unknown/released operations return NotFound, never a drainage acknowledgment.
+Metadata preflight runs before the slot is registered. Its VersionChanged/NotReady
+business result uses a typed Finished failure without starting M10; Accepted only
+confirms the slot identity. Structural, authorization and capacity rejection use
+Connect errors before Accepted. The first accepted failure remains in close's
+report after the transient slot is released.
+The caller must retain the stream through Finished and normal EOF. A control
+deadline or disconnect cannot prove remote cleanup.
+
+NAS uses the same adapter inside its existing PG/CAS Services and authenticated
+LAN router. Enable it with a separate owner-only operator JSON file:
+
+```json
+{
+  "worker_executable": "/opt/trove/bin/weft-media-derive",
+  "vips": "/opt/trove/bin/vips",
+  "vipsheader": "/opt/trove/bin/vipsheader"
+}
+```
+
+```sh
+trove-nas --config /private/path/nas.json run \
+  --image-tools-config /private/path/image-tools.json
+```
+
+The ordinary NAS Config and `NasHost::open` stay unchanged;
+`NasHost::open_with_image_preview(config, tools)` is the explicit Rust entry point.
+There is no new product role, listener, database, CAS writer or tool-path UI.
+The LAN server's existing two-second connection abort cannot discard the owned
+preview job: Services joins it before Management/ingest/files close.
+
+The `image_preview_contract` source contract requires the centrally built
+`WEFT_M12_DERIVE_EXECUTABLE`, `WEFT_M10_VIPS`, `WEFT_M10_VIPSHEADER`, and existing
+`WEFT_M12_IMAGE` input. It checks external CAS, exact MIME rejection, cancellation
+before admission, actual PNG output, durable reuse and close/reopen. Slot contracts
+check cancellation versus completion, exact operation matching and full cleanup
+classification; their controlled completion gates are not media-worker evidence.
+Compilation, real tools, NAS deployment and product display require separate
+central validation. Whole-image 1024 output does not provide original-resolution
+ROI or tiles.
+
+### Daemon
+
 Build/package creation belongs to the parent integration queue. For an
 already-built daemon and verified provider artifact:
 
@@ -400,3 +476,46 @@ Run these only through the central queue. No build, test, generation, signing
 or mount has been run in this candidate worktree. Finder/TextEdit/IINA and
 reply-loss/process-exit acceptance remain part of the existing P18 acceptance;
 the prepared contracts do not claim those results.
+
+## Remote MP4 Remux
+
+`enable_remote_remux(TrustedVideoTools).await` enables the explicit capability
+before listeners start and returns its `Arc<RemoteRemux>`. Trusted startup paths
+are `worker_executable`, `ffmpeg` and `ffprobe`; they never come from a remote
+request. `register_remote_remux(router)` adds Probe, Remux and CancelAndWait to
+the existing authenticated router. The local private UDS uses the same adapter.
+NAS `run --video-tools-config /private/path/video-tools.json` reads an owner-only
+JSON object with those three absolute paths; it can coexist with
+`--image-tools-config`. The NAS uses its existing TLS/Bearer boundary, PG Owner,
+CAS and ingest. All three methods reject forwarding headers. iOS rejects
+producer startup and can use the existing portable remote consumer.
+
+Probe calls the controlled M10 `start_video_probe`, returning the actual indices
+and complete stream facts without P12 submission. Remux requires the exact
+source ItemFile, expected producer and one to eight explicitly selected, sorted
+indices from a fresh probe. It calls the original M10 `start` with fixed MP4
+stream-copy and publishes through P12. Completed reuse is accepted only after
+the unique target, exact Item metadata, local Ready and whole CAS bytes pass;
+Compacting/Compacted are not Ready. The original source and trusted tools/worker
+are checked before and after work. Published MIME stays exactly as P12 stored it.
+There is no automatic fallback, original Item replacement or media budget change.
+
+One active operation and the latest terminal are retained, with no pending queue.
+`RemoteRemuxRun` is a cloneable observer: dropping it or a wait future detaches
+without cancellation. Dropping an RPC event stream signals cancellation; the
+owned completion still joins M10/P12 cleanup. CancelAndWait matches the entire
+operation, and unknown/evicted identities return NotFound rather than an ACK.
+Close seals admission, signals, then joins startup and actual work before the
+host closes ingest/CAS. Repeated waits and close share the retained result.
+The original 16 KiB control, 32 KiB frame, two events, 240 second deadline and
+32 wire causes remain; oversize errors are rejected, never truncated into a
+false completion. Deadline expiry signals cancellation and still drains.
+
+`remux_contract` contains centrally selected real TLS, fixed M02 video, P12,
+whole-CAS corruption/reuse, source/tool change and process drainage contracts.
+It requires `WEFT_M10_CORPUS`, `WEFT_M10_FFMPEG`, `WEFT_M10_FFPROBE`,
+`WEFT_M10_PYTHON`, and `WEFT_M12_DERIVE_EXECUTABLE` pointing to the rebuilt
+worker matching the linked M10 artifact. Its test-owned gates exec the real
+programs. Unit lifecycle gates and stream projection assertions are not media
+validation. This slice was delivered source-only; compilation and these runtime
+contracts require central verification after guarded Host/NAS wiring integration.
