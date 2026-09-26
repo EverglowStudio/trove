@@ -1,7 +1,7 @@
 import type {
   Api, BackendCapabilities, BackendEvent, BackendRequest, TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
 } from "@trove/media-ui/bindings";
-import type { PlatformSource } from "./source.ts";
+import type { SourcePresentation } from "./source.ts";
 import { VideoSurface } from "./video/surface.ts";
 
 type Format = { kind: "Image" | "Video"; mime: string };
@@ -17,7 +17,7 @@ export class HtmlSurface {
   private format: Format | null = null;
 
   constructor(private readonly api: Api, private readonly session: TroveMediaSession,
-    private readonly source: PlatformSource, private readonly mount: HTMLElement) {}
+    private readonly source: SourcePresentation, private readonly mount: HTMLElement) {}
 
   async apply(request: BackendRequest): Promise<void> {
     if (this.video) return this.video.apply(request);

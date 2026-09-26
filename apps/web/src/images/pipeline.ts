@@ -7,6 +7,12 @@ import { imageDecoder, type BrowserImageDecoder, type BrowserImageDecoderConstru
 const nowUs = () => BigInt(Math.floor(performance.now() * 1000));
 const rgbaBytes = (width: number, height: number) => BigInt(Math.ceil(width * 4 / 64) * 64 * height);
 
+/** Synchronous platform submission hooks; false leaves the candidate unsubmitted. */
+export interface ImageSubmission {
+  beforeDraw(): boolean;
+  afterDraw(): void;
+}
+
 /** Browser objects and lifecycle only; the real Rust session selects all work. */
 export class BrowserImagePipeline {
   readonly image: TroveImageSession;
@@ -28,7 +34,8 @@ export class BrowserImagePipeline {
     firstDecodeLatencyMs: null as number | null, firstSubmissionLatencyMs: null as number | null,
     decoderScratchBytes: null, gpuBytes: null };
 
-  constructor(private readonly api: Api, private readonly media: TroveMediaSession, mount: HTMLElement) {
+  constructor(private readonly api: Api, private readonly media: TroveMediaSession, mount: HTMLElement,
+    private readonly submission?: ImageSubmission) {
     this.image = api.TroveImageSession.open(media);
     this.canvas.setAttribute("aria-label", "Image preview");
     this.canvas.style.maxWidth = "100%";
@@ -190,6 +197,8 @@ export class BrowserImagePipeline {
         const bytes = rgbaBytes(metadata.width, metadata.height) + 2n * rgbaBytes(candidate.width, candidate.height);
         work.decoded(candidate.width, candidate.height, duration, bytes);
         work.ensureCurrent();
+        // A deferred external placement must exit this loop, not repeatedly decode the same pass.
+        if (this.submission && !this.submission.beforeDraw()) return;
         // No await between generation validation and actual draw/submission.
         this.canvas.width = candidate.width;
         this.canvas.height = candidate.height;
@@ -204,6 +213,7 @@ export class BrowserImagePipeline {
         this.displayed?.dispose();
         this.displayed = work;
         retained = true;
+        this.submission?.afterDraw();
       } catch (error) {
         if (drew) {
           this.canvas.width = 0; this.canvas.height = 0;

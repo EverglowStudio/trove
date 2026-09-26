@@ -1,0 +1,30 @@
+.server-library { padding: 1rem 1.5rem; border-bottom: 1px solid #d4ddd8; background: #f7faf8; color: #243d32; }
+.server-library-heading { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.server-library h2 { margin: 0 auto 0 0; font-size: 1rem; }
+.server-library summary { cursor: pointer; margin: .75rem 0; }
+.server-library-entries { list-style: none; padding: 0; margin: .75rem 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .5rem; max-height: 20rem; overflow: auto; }
+.server-library-entries .button { display: flex; flex-direction: column; align-items: flex-start; width: 100%; min-width: 0; text-align: left; }
+.server-library-entries strong { max-width: 100%; overflow-wrap: anywhere; }
+.server-library-entries span { font-size: .75rem; font-weight: normal; }
+.server-library p { font-size: .875rem; margin: .75rem 0 0; }
+.library-thumbnail-slot { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 6rem; overflow: hidden; background: #e8eeea; }
+.library-thumbnail-placeholder { color: #52675b; }
+.library-thumbnail-layer { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #e8eeea; }
+.library-thumbnail-layer canvas { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+@media (max-width: 480px) { .server-library { padding: .75rem; } .server-library-entries { grid-template-columns: 1fr; } }
+
+.library-image-stack { position: relative; overflow: hidden; }
+.library-image-layer { position: absolute; z-index: 0; }
+.library-image-layer[data-kind="Detail"] { z-index: 1; }
+.library-image-layer canvas { display: block; width: 100%; height: 100%; }
+.library-image-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; padding: .75rem 0; }
+.library-image-controls label { display: flex; align-items: center; gap: .5rem; font-size: .8rem; }
+.library-image-controls input { width: min(9rem, 24vw); }
+
+.library-video-controls { margin: .75rem 0; }
+.library-video-source { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-top: .75rem; }
+.library-video-source label { display: grid; gap: .35rem; }
+.library-video-source select { max-width: min(28rem, 75vw); padding: .4rem; font: inherit; }
+.library-video-controls fieldset { display: grid; gap: .5rem; margin: .75rem 0; border: 1px solid #c0cec5; }
+.library-video-track { display: flex; align-items: start; gap: .5rem; font-size: .875rem; }
+.library-video-controls > .button { margin: .5rem .5rem 0 0; }

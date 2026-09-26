@@ -1,7 +1,7 @@
 import { EncodedPacketSink, MseVideo, VideoInput } from "@weft-media/video";
 import type { VideoIO, VideoMetadata } from "@weft-media/video";
 import type { Api, BackendCapabilities, BackendEvent, BackendRequest, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
-import type { PlatformSource } from "../source.ts";
+import type { SourcePresentation } from "../source.ts";
 import { videoIO } from "./io.ts";
 
 export interface VideoSubtitleInput { file: File; label: string; language: string }
@@ -36,7 +36,7 @@ export class VideoSurface {
   private lastSeek: { target: number; pts: number } | null = null;
 
   constructor(private readonly api: Api, private readonly session: TroveMediaSession,
-    private readonly source: PlatformSource, private readonly mount: HTMLElement) {
+    private readonly source: SourcePresentation, private readonly mount: HTMLElement) {
     this.io = videoIO(api, session);
     this.element.playsInline = true;
     this.element.preload = "auto";
@@ -324,7 +324,7 @@ export class VideoSurface {
       container: metadata.container, videoCodec: metadata.videoCodec,
       audioCodec: metadata.audioTracks.find(track => track.id === this.actualAudio)?.codec ?? null,
       profile: metadata.videoCodec, output: this.mse ? "HTMLVideoElement/fMP4-remux" : "HTMLVideoElement/original",
-      hardwareDecode: "Pending", seamlessRenewal: this.source.callback.descriptor().channel.tag === "Renewable"
+      hardwareDecode: "Pending", seamlessRenewal: this.session.snapshot().source.channel.tag === "Renewable"
         ? this.renewedFrames > 0n ? "Supported" : "Pending" : "Unsupported",
       durationUs: us(metadata.duration), tracks: [
         ...metadata.audioTracks.map(track => ({ id: track.id, kind: "Audio" as const, label: track.label })),

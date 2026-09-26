@@ -40,7 +40,7 @@ export function ImageControls({ image, onImageView, onAnimate }: Pick<VisualProp
     {(image.metadata?.frameCount ?? 0) > 1 && <button className="button" disabled={disabled} onClick={() => onAnimate(!image.animating)}>
       {image.animating ? "Pause animation" : "Play animation"}</button>}
     {image.derivative && <p className="capability-note" role="status">This image needs a derived preview ({image.derivative.reason}).
-      No derivation service is connected in this viewer. The original has not been decoded or replaced.</p>}
+      The original has not been decoded or replaced.</p>}
     {(image.phase === "Unsupported" || image.phase === "Failed") && <p role="alert">Image preview unavailable: {image.error?.variant ?? image.phase}.</p>}
   </section>;
 }

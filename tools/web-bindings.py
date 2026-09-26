@@ -86,7 +86,7 @@ def build(args: argparse.Namespace) -> None:
     run(["cargo", "build", "--locked", "--manifest-path", origin["generator_manifest"]], evidence, "generator", env)
     run([str(target / "debug/weft-bindgen"), "artifacts", "build",
          "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
-         "--managed-layout", "--package-dir", str(PACKAGE), "--no-format",
+         "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
          "--wasm-target-dir", str(target / "binding-cache/trove-wasm")], evidence, "bindings", env)
     generated = artifacts(origin, args.offline)
     if sources(args.offline) != origin:

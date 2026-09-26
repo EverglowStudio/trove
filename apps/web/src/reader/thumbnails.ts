@@ -3,6 +3,7 @@ import type { TroveMediaSession } from "@trove/media-ui/bindings";
 import { createSource } from "../source.ts";
 import type { SourceInput } from "../source.ts";
 import { BrowserImageView } from "./image-view.ts";
+import { isImageFileName } from "../images/selection.ts";
 
 export interface ThumbnailTarget { id: string; input: SourceInput; mount: HTMLElement; }
 
@@ -45,7 +46,7 @@ export class BrowserThumbnails {
         for (const target of this.wanted) {
           if (revision !== this.revision) break;
           // Explicit image hints avoid opening movies/archives just for a list icon.
-          if (!("file" in target.input) || !/\.(png|jpe?g|gif|tiff?)$/i.test(target.input.file.name)) continue;
+          if (!("file" in target.input) || !isImageFileName(target.input.file.name)) continue;
           let media: TroveMediaSession | null = null;
           try {
             const source = createSource(api, target.input);

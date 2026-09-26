@@ -13,6 +13,30 @@ actual generated API. Missing or stale artifacts fail the build. The generator
 comes from the Weft checkout selected by Cargo, through M04's shared
 `tools/apple_sources.py`; no sibling worktree or separately cloned fork is used.
 
+## Explicit Library MP4 creation
+
+`Make an MP4` opens a source-only Original and calls the generated
+`probeVideo`. The user selects actual reported stream indices and explicitly
+starts `remoteRemux`; no track is selected by default. Rust retains the opaque
+probe, validates the original and producer, and owns the remote command and
+P12 publication. The resulting `Remux` media uses the existing pinned Range
+reader and video renderer. The original Item and bytes remain unchanged.
+
+The browser retains the pending promise and all handles through navigation,
+Cancel and Close. It signals the Original's owned close, awaits the real
+command result, closes any late output, and only then disposes the source and
+probe. A dropped JavaScript observer is not a remote completion ACK. Errors
+and cleanup errors remain observable. This UI does not perform a local remux
+or an automatic transcoding fallback.
+
+`e2e/library-remux.spec.ts` requires a provisioned production Host, actual
+probe facts, an immutable original and `TROVE_M13_REMUX_INPUT` plus
+`TROVE_LIBRARY_TOKEN`. Its contracts exercise explicit selection, output
+Range, real frame callbacks/seek and owned close; source-only inspection is
+also closed without constructing a renderer. These contracts do not use a
+mock Ready or claim NAS execution, physical screen paint or unobserved remote
+in-flight cancellation.
+
 ## Current surface and source contract
 
 - Local selection retains an immutable `File` snapshot with an opaque unique

@@ -10,14 +10,18 @@ export type { VideoChannelInput } from "./video/channel.ts";
 export const MAX_CALLBACK_BYTES = 256 * 1024;
 export const MAX_REMOTE_BYTES = 8 * 1024 * 1024;
 export interface SourceCounters { reads: number; maxRead: number; activeReads: number; closed: boolean }
-export interface PlatformSource {
-  callback: MediaByteSource;
+export interface SourcePresentation {
   file: File | null;
   name: string;
   size: number;
+  mediaType?: string;
+  counters?: SourceCounters;
+  videoSubtitles?: readonly VideoSubtitleInput[];
+}
+export interface PlatformSource extends SourcePresentation {
+  callback: MediaByteSource;
   counters: SourceCounters;
   bindSession?: (session: TroveMediaSession) => void;
-  videoSubtitles?: readonly VideoSubtitleInput[];
 }
 export type SourceInput = { file: File; videoSubtitles?: readonly VideoSubtitleInput[] }
   | { remote: RemoteDraft } | { videoChannel: VideoChannelInput; videoSubtitles?: readonly VideoSubtitleInput[] };
