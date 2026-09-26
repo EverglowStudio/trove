@@ -136,6 +136,13 @@ and installed Chrome must already be prepared by the coordinator. It limits
 Cargo to two jobs and disables incremental builds. `--offline` can precede
 `build` when every dependency is already cached.
 
+`tools/web-bindings.py build` explicitly passes `--release` to the artifact
+generator. This builds both the native library used for UniFFI metadata and the
+generated WASM host with Rust's release profile. The generator executable's own
+debug profile and Vite's development/production mode do not select the Rust
+profile. Regenerate the real bindings before optimized P21/M14 measurements;
+earlier M13 Web results retain their original debug provenance.
+
 After those central preparation steps, the selected P1 contracts and existing
 media/HTTP regression entry are:
 

@@ -84,7 +84,7 @@ def build(args: argparse.Namespace) -> None:
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
     run(["cargo", "build", "--locked", "--manifest-path", origin["generator_manifest"]], evidence, "generator", env)
-    run([str(target / "debug/weft-bindgen"), "artifacts", "build",
+    run([str(target / "debug/weft-bindgen"), "artifacts", "build", "--release",
          "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
          "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
          "--wasm-target-dir", str(target / "binding-cache/trove-wasm")], evidence, "bindings", env)

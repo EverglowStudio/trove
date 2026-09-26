@@ -74,11 +74,18 @@ python3 tools/apple.py --offline build --platform catalyst
 
 Only the coordinator runs these commands, serialized with other heavy work.
 `bindings` builds the actual Weft `tools/weft-bindgen`, then invokes `artifacts
-build --target apple --cargo-feature native-file-bindings --managed-layout` for `aarch64-apple-ios-sim` and
+build --target apple --release --cargo-feature native-file-bindings --managed-layout` for `aarch64-apple-ios-sim` and
 `aarch64-apple-ios-macabi`. Optional `bindings --device-slice` adds physical iOS.
 Offline mode uses only cached dependencies; it never installs a missing target.
 The generator is not copied or replaced by a prebuilt probe. M05 Web generation
 imports the same `tools/apple_sources.py` resolver.
+
+Apple bindings explicitly select the Rust release profile for all generated
+slices. The generator executable's own debug profile and the Xcode app/XCTest
+configuration are independent: a Debug XCTest host can use the same release
+Rust package, and choosing Xcode Release does not rebuild Rust libraries.
+Regenerate bindings before rebuilding consumers after changing the Rust profile;
+keep earlier receipts labeled with the profile they actually used.
 
 The generated package is `.artifacts/apple/bindings/artifacts/apple`, staged as a
 symlink at `apps/apple/.build/RustPackage`. Source receipts check the actual Cargo

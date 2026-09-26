@@ -132,7 +132,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
         raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
     manifest = before["generator_manifest"]
     run(["cargo", "build", "--locked", "--manifest-path", manifest], evidence, "generator", env=env)
-    command = [Path(env["CARGO_TARGET_DIR"]) / "debug/weft-bindgen", "artifacts", "build",
+    command = [Path(env["CARGO_TARGET_DIR"]) / "debug/weft-bindgen", "artifacts", "build", "--release",
                "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
                "--cargo-feature", "native-file-bindings",
                "--managed-layout", "--package-dir", OUT / "bindings", "--no-format", "--crate", "trove_ffi"]
