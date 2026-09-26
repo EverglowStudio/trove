@@ -566,7 +566,23 @@ Strict same-library reopen and actual remount must retain the original intent an
 full receipt without supersession, restore the cursor and directory identity,
 leave no temporary/pending work, and close normally twice. Central compilation,
 this mounted contract and strict Clippy passed on the published Weft pin. Loss of
-an ACK after B has already consumed Complete remains a separate window.
+an ACK after B has already consumed Complete is covered separately below.
+
+The ignored `callback_loss::complete_ack_loss::consumed_complete_before_success_response_survives_extension_exit_and_remount`
+uses a separate response gate: the original Complete must actually return `Ok`
+from B before its service response is withheld. The authenticated TCP RPC awaits
+that service result before constructing its success response. The real publisher
+cursor must already reach the original intent while the response remains held.
+After the sole Bootstrap/kernel-start-verified extension receives SIGKILL, the
+gate releases and joins that same successful result without resubmitting Complete
+or claiming delivery to the dead client. The non-detaching session's ProcessWatch
+still reports `Publisher::ReplyLost`, while publisher preparation must succeed;
+normal and repeated close retain the typed first cause and any cleanup errors.
+Strict same-library reopen, actual remount and another reopen preserve the full
+original receipt without supersession, the reached cursor and actual directory
+identity, with no temporary/pending work and normal double close. This separate
+contract passed central compilation, mounted execution and strict Clippy on the
+published Weft pin. It does not claim the dead client received a success ACK.
 
 The ignored `callback_loss::sql_failure::real_sql_failure_replies_negatively_and_preserves_database_cause_through_close`
 holds an actual native Begin before SQL in a new test library. It temporarily

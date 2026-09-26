@@ -92,6 +92,72 @@ impl CompletionGate {
     }
 }
 
+// A separate window: B consumes the original Complete before this gate holds
+// the service result. The RPC cannot pack its success response until we return.
+pub(super) struct ResponseGate {
+    pub(super) consumed: watch::Sender<Option<(Arc<CapturedComplete>, Result<()>)>>,
+    pub(super) release: CancellationToken,
+    pub(super) forwarded: AtomicUsize,
+    pub(super) response_released: AtomicBool,
+    work: OnceLock<(Arc<CapturedComplete>, CompleteWork)>,
+}
+
+impl ResponseGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            consumed: watch::channel(None).0,
+            release: CancellationToken::new(),
+            forwarded: AtomicUsize::new(0),
+            response_released: AtomicBool::new(false),
+            work: OnceLock::new(),
+        })
+    }
+
+    async fn hold_response(
+        self: &Arc<Self>,
+        inner: Arc<MountHost>,
+        value: Arc<CapturedComplete>,
+        changed: &AtomicBool,
+    ) -> Result<()> {
+        let (saved, work) = self.work.get_or_init(|| {
+            let gate = self.clone();
+            let accepted = value.clone();
+            let task = tokio::spawn(async move {
+                gate.forwarded.fetch_add(1, Ordering::SeqCst);
+                let result = inner.complete_callback(accepted.request.clone()).await;
+                gate.consumed.send_replace(Some((accepted, result.clone())));
+                if result.is_ok() {
+                    // Hold the actual success result, never synthesize an ACK
+                    // or invoke Complete again when the client process dies.
+                    gate.release.cancelled().await;
+                }
+                gate.response_released.store(true, Ordering::SeqCst);
+                result
+            });
+            let work = async move {
+                task.await.map_err(|_| {
+                    MountError::new(FailureCode::Internal, "contract response worker failed")
+                })?
+            }
+            .boxed()
+            .shared();
+            (value.clone(), work)
+        });
+        if saved != &value {
+            changed.store(true, Ordering::SeqCst);
+            return Err(MountError::invalid("contract response payload changed"));
+        }
+        work.clone().await
+    }
+
+    pub(super) async fn drain(&self) -> Option<Result<()>> {
+        match self.work.get() {
+            Some((_, work)) => Some(work.clone().await),
+            None => None,
+        }
+    }
+}
+
 pub(super) struct Observed {
     pub(super) inner: Arc<MountHost>,
     pub(super) process: OnceLock<(ExtensionProcess, MountSession)>,
@@ -103,16 +169,33 @@ pub(super) struct Observed {
     pub(super) completed: watch::Sender<Option<(CompleteCallbackRequest, bool)>>,
     pub(super) sql_gate: Option<SqlGate>,
     pub(super) completion_gate: Option<Arc<CompletionGate>>,
+    pub(super) response_gate: Option<Arc<ResponseGate>>,
     boundary: Boundary,
 }
 
 impl Observed {
     pub(super) fn new(inner: Arc<MountHost>, boundary: Boundary) -> Arc<Self> {
-        Self::with_gate(inner, boundary, None, None)
+        Self::with_gate(inner, boundary, None, None, None)
     }
 
     pub(super) fn complete_loss(inner: Arc<MountHost>) -> Arc<Self> {
-        Self::with_gate(inner, Boundary::Applied, None, Some(CompletionGate::new()))
+        Self::with_gate(
+            inner,
+            Boundary::Applied,
+            None,
+            Some(CompletionGate::new()),
+            None,
+        )
+    }
+
+    pub(super) fn complete_ack_loss(inner: Arc<MountHost>) -> Arc<Self> {
+        Self::with_gate(
+            inner,
+            Boundary::Applied,
+            None,
+            None,
+            Some(ResponseGate::new()),
+        )
     }
 
     pub(super) fn sql_failure(inner: Arc<MountHost>) -> Arc<Self> {
@@ -124,6 +207,7 @@ impl Observed {
                 release: CancellationToken::new(),
             }),
             None,
+            None,
         )
     }
 
@@ -132,11 +216,12 @@ impl Observed {
         boundary: Boundary,
         sql_gate: Option<SqlGate>,
         completion_gate: Option<Arc<CompletionGate>>,
+        response_gate: Option<Arc<ResponseGate>>,
     ) -> Arc<Self> {
         let release = CancellationToken::new();
-        if completion_gate.is_some() {
+        if completion_gate.is_some() || response_gate.is_some() {
             // This window must deliver the original Begin to the real native
-            // block. Only its later positive Complete is withheld from B.
+            // block. Only Complete consumption or its response is delayed.
             release.cancel();
         }
         Arc::new(Self {
@@ -150,6 +235,7 @@ impl Observed {
             completed: watch::channel(None).0,
             sql_gate,
             completion_gate,
+            response_gate,
             boundary,
         })
     }
@@ -280,6 +366,28 @@ impl MountService for Observed {
                 .is_some_and(|value| value.begin == request.begin);
             if captured {
                 self.completions.fetch_add(1, Ordering::SeqCst);
+            }
+            if captured
+                && let (Some(gate), Some(callback)) = (&self.response_gate, callback.as_ref())
+                && request.outcome == NativeReplyOutcome::Replied
+                && matches!(
+                    callback.delivery,
+                    CallbackDelivery::Applied {
+                        receipt: Some(_),
+                        ..
+                    }
+                )
+            {
+                return gate
+                    .hold_response(
+                        self.inner.clone(),
+                        Arc::new(CapturedComplete {
+                            callback: callback.clone(),
+                            request,
+                        }),
+                        &self.changed_payload,
+                    )
+                    .await;
             }
             if captured
                 && let (Some(gate), Some(callback)) = (&self.completion_gate, callback)
