@@ -1,5 +1,6 @@
 //! Actual extension exit after SQL Begin and before the native reply/Complete.
 //! No Disconnect RPC, synthetic callback or hand-written catalog state is used.
+mod complete_loss;
 mod mixed;
 mod recovery;
 mod service;

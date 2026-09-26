@@ -553,6 +553,21 @@ matches that receipt, the temporary name is absent, and normal double close plus
 another strict reopen retain the exact original stage. This does not prove a
 native reply was delivered before the fault.
 
+The ignored `callback_loss::complete_loss::positive_native_reply_before_complete_survives_extension_exit_and_remount`
+contract holds the actual positive `Replied` Complete after the original Applied
+Begin delivery and full SQL receipt. It uses the production authenticated loopback
+TCP service, not UDS. Swift's reply block, native cleanup and Rust retain drain
+precede this request. Only the sole Bootstrap/kernel-start-verified extension is
+sent SIGKILL; after the real exit failure, the owned test gate releases that same
+Complete to B and joins it. The late `Replied` conflicts with the exit-recorded
+failed outcome, so Complete must return `Conflict` without a success ACK, while
+normal owned close and repeated close retain the host's typed first failure.
+Strict same-library reopen and actual remount must retain the original intent and
+full receipt without supersession, restore the cursor and directory identity,
+leave no temporary/pending work, and close normally twice. Central compilation,
+this mounted contract and strict Clippy passed on the published Weft pin. Loss of
+an ACK after B has already consumed Complete remains a separate window.
+
 The ignored `callback_loss::sql_failure::real_sql_failure_replies_negatively_and_preserves_database_cause_through_close`
 holds an actual native Begin before SQL in a new test library. It temporarily
 renames the staging table through SeaQuery, lets the original callback produce

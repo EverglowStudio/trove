@@ -1,6 +1,7 @@
 //! Test-only delivery barrier around the actual authenticated MountService.
 use super::Boundary;
 use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -21,6 +22,76 @@ pub(super) struct SqlGate {
     pub(super) release: CancellationToken,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CapturedComplete {
+    pub(super) callback: Arc<Captured>,
+    pub(super) request: CompleteCallbackRequest,
+}
+
+type CompleteWork = Shared<BoxFuture<'static, Result<()>>>;
+
+pub(super) struct CompletionGate {
+    pub(super) arrived: watch::Sender<Option<Arc<CapturedComplete>>>,
+    pub(super) release: CancellationToken,
+    pub(super) forwarded: AtomicUsize,
+    pub(super) finished: watch::Sender<Option<Result<()>>>,
+    work: OnceLock<(Arc<CapturedComplete>, CompleteWork)>,
+}
+
+impl CompletionGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            arrived: watch::channel(None).0,
+            release: CancellationToken::new(),
+            forwarded: AtomicUsize::new(0),
+            finished: watch::channel(None).0,
+            work: OnceLock::new(),
+        })
+    }
+
+    async fn hold(
+        self: &Arc<Self>,
+        inner: Arc<MountHost>,
+        value: Arc<CapturedComplete>,
+        changed: &AtomicBool,
+    ) -> Result<()> {
+        let (saved, work) = self.work.get_or_init(|| {
+            let gate = self.clone();
+            let accepted = value.clone();
+            // Own only this actually received request. A dead HTTP observer
+            // cannot drop the hold, fabricate Complete or skip its drainage.
+            let task = tokio::spawn(async move {
+                gate.arrived.send_replace(Some(accepted.clone()));
+                gate.release.cancelled().await;
+                gate.forwarded.fetch_add(1, Ordering::SeqCst);
+                let result = inner.complete_callback(accepted.request.clone()).await;
+                gate.finished.send_replace(Some(result.clone()));
+                result
+            });
+            let work = async move {
+                task.await.map_err(|_| {
+                    MountError::new(FailureCode::Internal, "contract Complete worker failed")
+                })?
+            }
+            .boxed()
+            .shared();
+            (value.clone(), work)
+        });
+        if saved != &value {
+            changed.store(true, Ordering::SeqCst);
+            return Err(MountError::invalid("contract Complete payload changed"));
+        }
+        work.clone().await
+    }
+
+    pub(super) async fn drain(&self) -> Option<Result<()>> {
+        match self.work.get() {
+            Some((_, work)) => Some(work.clone().await),
+            None => None,
+        }
+    }
+}
+
 pub(super) struct Observed {
     pub(super) inner: Arc<MountHost>,
     pub(super) process: OnceLock<(ExtensionProcess, MountSession)>,
@@ -31,12 +102,17 @@ pub(super) struct Observed {
     pub(super) completions: AtomicUsize,
     pub(super) completed: watch::Sender<Option<(CompleteCallbackRequest, bool)>>,
     pub(super) sql_gate: Option<SqlGate>,
+    pub(super) completion_gate: Option<Arc<CompletionGate>>,
     boundary: Boundary,
 }
 
 impl Observed {
     pub(super) fn new(inner: Arc<MountHost>, boundary: Boundary) -> Arc<Self> {
-        Self::with_gate(inner, boundary, None)
+        Self::with_gate(inner, boundary, None, None)
+    }
+
+    pub(super) fn complete_loss(inner: Arc<MountHost>) -> Arc<Self> {
+        Self::with_gate(inner, Boundary::Applied, None, Some(CompletionGate::new()))
     }
 
     pub(super) fn sql_failure(inner: Arc<MountHost>) -> Arc<Self> {
@@ -47,6 +123,7 @@ impl Observed {
                 begin: watch::channel(None).0,
                 release: CancellationToken::new(),
             }),
+            None,
         )
     }
 
@@ -54,17 +131,25 @@ impl Observed {
         inner: Arc<MountHost>,
         boundary: Boundary,
         sql_gate: Option<SqlGate>,
+        completion_gate: Option<Arc<CompletionGate>>,
     ) -> Arc<Self> {
+        let release = CancellationToken::new();
+        if completion_gate.is_some() {
+            // This window must deliver the original Begin to the real native
+            // block. Only its later positive Complete is withheld from B.
+            release.cancel();
+        }
         Arc::new(Self {
             inner,
             process: OnceLock::new(),
             armed: AtomicBool::new(false),
             captured: watch::channel(None).0,
-            release: CancellationToken::new(),
+            release,
             changed_payload: AtomicBool::new(false),
             completions: AtomicUsize::new(0),
             completed: watch::channel(None).0,
             sql_gate,
+            completion_gate,
             boundary,
         })
     }
@@ -189,13 +274,31 @@ impl MountService for Observed {
 
     fn complete_callback(&self, request: CompleteCallbackRequest) -> MountFuture<'_, ()> {
         async move {
-            let captured = self
-                .captured
-                .borrow()
+            let callback = self.captured.borrow().clone();
+            let captured = callback
                 .as_ref()
                 .is_some_and(|value| value.begin == request.begin);
             if captured {
                 self.completions.fetch_add(1, Ordering::SeqCst);
+            }
+            if captured
+                && let (Some(gate), Some(callback)) = (&self.completion_gate, callback)
+                && request.outcome == NativeReplyOutcome::Replied
+                && matches!(
+                    callback.delivery,
+                    CallbackDelivery::Applied {
+                        receipt: Some(_),
+                        ..
+                    }
+                )
+            {
+                return gate
+                    .hold(
+                        self.inner.clone(),
+                        Arc::new(CapturedComplete { callback, request }),
+                        &self.changed_payload,
+                    )
+                    .await;
             }
             let result = self.inner.complete_callback(request.clone()).await;
             if captured {
