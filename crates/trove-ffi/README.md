@@ -134,3 +134,72 @@ feature set and exports `open_source` with the retained callback contract.
 This keeps the native metadata and generated WASM host on the same available
 API. The exported type/resource/source modules are public because the generated
 Rust host invokes their canonical module paths. The root re-exports remain.
+
+## Library image preview
+
+`TroveLibrary::preview_image(original: Arc<TroveLibraryMedia>).await` is a portable
+UniFFI method returning an existing `TroveLibraryMedia`. It requests a whole-image,
+frame-zero, recipe-one thumbnail with a maximum edge of 1024 pixels. It accepts
+only a live Original belonging to the same Library and current directory revision.
+The full expected `ItemFile` (hash, size and MIME) comes from that Original, and is
+checked against the source Item before and after derivation. There is no foreign
+Ready record, tool path, recipe parameter or alternate download API.
+
+Local native Libraries call the same `TroveHost` and its explicitly enabled image
+preview capability. Trusted Rust startup calls
+`TroveHost::enable_image_preview(TrustedImageTools)`; `open_existing` does not enable
+tools automatically. iOS returns `Unsupported` before inspecting or spawning tools,
+including through the older Rust-only `derive_image` entry point. Pair and Web
+Libraries use the portable typed preview client on their existing authenticated
+connection. The NAS or paired host must actually enable and register that service;
+an unsupported route is an error, with no fallback to local processing.
+
+The old M08 `derive_image` and the Host preview service delegate actual M10
+start/wait/cancel-and-wait to one Rust helper. The Local path retains a real
+`ReadyDerivation`; a remote receipt never constructs one. Remote Ready is usable
+only after operation identity, fixed recipe and normal stream EOF validation, then
+fresh original and output Item metadata reads. Published MIME is compared before
+the fixed thumbnail recipe presents the output as `image/png`. Item/Entry/name
+continue to identify the selected original, while the byte source is the output
+CAS hash and `Representation::Preview` retains the original CAS hash. Native Pair
+reads use the existing P14 cache. Web reads use the existing bounded RangeIO,
+strict HTTP checks, pinned-hash ticket renewal and single shared I/O close.
+
+Preview work uses the Library's existing 16-command queue and five-media budget.
+Dropping a preview observer, changing the directory revision, closing the Original
+or closing the Library signals cancellation without dropping accepted control work.
+Before Accepted, Rust retains startup until rejection or an operation identity is
+known. After Accepted it awaits `CancelAndWait` and the original stream, compares
+their terminals and joins both. A matching Finished with normal EOF can settle a
+race where the concurrent cancel finds an already released operation. NotFound
+alone never proves cleanup. Transport loss retains the failure and any unconfirmed
+cleanup; HTTP Client close still does not acknowledge remote cleanup.
+
+Before invoking `preview_image`, release the old platform renderer's pixels,
+textures and resident leases, and keep its backend close pump alive. Rust requests
+and awaits the original Media close before opening the replacement. Waiting for
+the replacement while retaining a lease needed by original close would deadlock.
+An invalidated or detached request cannot deliver a late Preview; a late media
+object is closed by the owned Library worker. Closing the Library joins preview
+control and all media before the existing cache/RangeIO/Client shutdown sequence.
+The first failure and its bounded cleanup group remain in `LibraryCloseReport`.
+
+`tests/library_preview_contract.rs` adds independent source contracts. Default
+cases use real SQLite/CAS and authenticated loopback Connect, with a failure-only
+control peer for deterministic cancellation barriers; it never emits Ready. The
+NotFound race cases hold EOF after Finished and distinguish a normal terminal
+from a failed trailer, preserving unconfirmed cleanup in the latter case.
+Ignored cases require explicit `WEFT_M13_IMAGE`, `WEFT_M13_DERIVE_EXECUTABLE`,
+`WEFT_M13_VIPS` and `WEFT_M13_VIPSHEADER` paths and execute the real M10/Host service
+for Local and portable Web backing. They check PNG bounds, fixed bytes, original
+lineage, durable reuse and lease drain. They do not establish browser rendering,
+NAS deployment, Apple display, source-resolution ROI or tile support. Central
+compilation, generated bindings and actual platform runs remain separate evidence.
+
+The explicit video path exports `probe_video(Original)`, the opaque
+`TroveLibraryVideoProbe::streams()`, and `remote_remux(probe, actual_indices)`.
+It uses the existing Library command/foreground/close and fixed-output Range paths;
+Native Local without a trusted video Host capability returns Unsupported. Remote
+receipts never become local derivation proofs. See
+[the owned video control contract](src/library/remux/README.md) for cancellation,
+actual track selection and presentation identity requirements.

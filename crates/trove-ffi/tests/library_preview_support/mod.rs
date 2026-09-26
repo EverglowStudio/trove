@@ -1,0 +1,183 @@
+mod control;
+mod http;
+mod range_io;
+
+pub use control::{Control, ControlService};
+pub use http::Server;
+pub use range_io::RangeIo;
+
+use futures::StreamExt;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use trove_core::library::{ItemFile, ItemKind, ItemMutation, Library};
+use trove_ffi::{LibraryLocation, TroveLibrary, TroveLibraryMedia, WorkPriority};
+use trove_host::{Config, TroveHost, image_preview::TrustedImageTools};
+use weft_core::{CancellationToken, client::Client};
+
+pub const WAIT: Duration = Duration::from_secs(30);
+pub const WORKSPACE: &str = "m13-library-preview";
+pub const TOKEN: &str = "m13-preview-contract-token-00000000000000000000";
+
+pub struct Harness {
+    pub temporary: tempfile::TempDir,
+    pub host: Arc<TroveHost>,
+    pub client: Client,
+    pub library: Library,
+}
+
+impl Harness {
+    pub async fn open() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let host = TroveHost::initialize(Config {
+            files: weft_file_host::Config {
+                data_root: temporary.path().join("host"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    lease_ms: 3_000,
+                    call_timeout: WAIT,
+                    max_staging_bytes: 256 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+        let client = Client::direct(host.files().owner());
+        let library = Library::new(client.clone(), WORKSPACE);
+        Self {
+            temporary,
+            host,
+            client,
+            library,
+        }
+    }
+
+    pub async fn import_path(&self, path: &std::path::Path, mime: &str) -> (String, ItemFile) {
+        let manifest = self.host.files().files().import_file(path).await.unwrap();
+        let file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: mime.into(),
+        };
+        let receipt = self
+            .library
+            .apply(
+                uuid::Uuid::new_v4().to_string(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "source".into(),
+                    kind: ItemKind::File,
+                    title: "Original image".into(),
+                    properties: Default::default(),
+                    file: Some(file.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        let item = receipt.created_items["source"].clone();
+        self.host
+            .files()
+            .owner()
+            .item_mark_local_ready(self.library.space(), item.clone())
+            .await
+            .unwrap();
+        (item, file)
+    }
+
+    pub async fn original(&self) -> (String, ItemFile) {
+        let path = self.temporary.path().join("original.bin");
+        std::fs::write(&path, b"M13 fixed original CAS bytes").unwrap();
+        self.import_path(&path, "application/octet-stream").await
+    }
+
+    pub async fn local(&self) -> Arc<TroveLibrary> {
+        TroveLibrary::from_host(self.host.clone(), WORKSPACE.into(), LibraryLocation::Local)
+            .await
+            .unwrap()
+    }
+
+    pub async fn web(&self, server: &Server, io: Arc<RangeIo>) -> Arc<TroveLibrary> {
+        TroveLibrary::open_loopback(WORKSPACE.into(), server.origin.clone(), TOKEN.into(), io)
+            .await
+            .unwrap()
+    }
+
+    pub fn router(&self) -> connectrpc::Router {
+        weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+            owner: self.host.files().owner(),
+            allow_proxy: false,
+        })
+    }
+
+    pub async fn close(self) {
+        assert!(self.client.close().await);
+        self.host.close().await.unwrap();
+    }
+}
+
+pub async fn selected(
+    product: &TroveLibrary,
+    item: &str,
+    file: &ItemFile,
+) -> Arc<TroveLibraryMedia> {
+    tokio::time::timeout(WAIT, async {
+        let mut states = product.states();
+        loop {
+            let view = states.next().await.unwrap().unwrap();
+            assert!(!view.closed);
+            if !view.loading
+                && view.entries.iter().any(|entry| {
+                    entry.item_id == item
+                        && entry.file.as_ref().is_some_and(|actual| {
+                            actual.hash == file.hash && actual.size == file.size
+                        })
+                })
+            {
+                return product
+                    .open_item(item.into(), file.hash.clone(), file.size)
+                    .await
+                    .unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+pub async fn reached(token: &CancellationToken) {
+    tokio::time::timeout(WAIT, token.cancelled()).await.unwrap();
+}
+
+pub async fn bytes(media: &TroveLibraryMedia) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let session = media.media();
+    let size = media.info().file.size;
+    for offset in (0..size).step_by(weft_media::READ_BLOCK_BYTES) {
+        let length = (size - offset).min(weft_media::READ_BLOCK_BYTES as u64) as u32;
+        let task = session
+            .read_at(
+                session.snapshot().generation,
+                offset,
+                length,
+                WorkPriority::Visible,
+            )
+            .unwrap();
+        bytes.extend_from_slice(&task.wait().await.unwrap().copy_bytes().unwrap());
+    }
+    bytes
+}
+
+pub fn env_path(name: &str) -> PathBuf {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("central preview contract requires {name}; no automatic install or skip")
+        })
+}
+
+pub fn tools() -> TrustedImageTools {
+    TrustedImageTools {
+        worker_executable: env_path("WEFT_M13_DERIVE_EXECUTABLE"),
+        vips: env_path("WEFT_M13_VIPS"),
+        vipsheader: env_path("WEFT_M13_VIPSHEADER"),
+    }
+}

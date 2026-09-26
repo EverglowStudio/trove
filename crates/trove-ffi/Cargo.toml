@@ -13,13 +13,41 @@ native-file-bindings = ["weft-archive/native-libarchive"]
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+trove-core = { path = "../trove-core" }
+weft-core.workspace = true
 weft-media.workspace = true
 weft-archive.workspace = true
 uniffi.workspace = true
 futures.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+
+[target.'cfg(unix)'.dependencies]
+trove-host = { path = "../trove-host" }
+weft-file-host.workspace = true
+weft-file-cache.workspace = true
+weft-ingest.workspace = true
+weft-media-derive.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+connectrpc = { workspace = true, features = ["client", "server"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs"] }
+png = "=0.18.1"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["signal"] }
+url = "2"
+uuid.workspace = true

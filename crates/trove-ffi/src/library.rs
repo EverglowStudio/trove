@@ -1,0 +1,238 @@
+//! Bounded product Library state and fixed-version media selection.
+
+pub mod error;
+pub mod image;
+#[cfg(unix)]
+mod native;
+mod preview;
+#[cfg(unix)]
+mod ready;
+pub mod remux;
+mod runtime;
+pub mod thumbnails;
+pub mod types;
+pub mod web;
+
+pub use error::LibraryError;
+pub use image::*;
+pub use remux::{LibraryVideoStream, LibraryVideoStreamKind, TroveLibraryVideoProbe};
+pub use thumbnails::*;
+pub use types::*;
+pub use web::{LibraryRangeIo, LibraryRangeIoError, LibraryRangeRequest, LibraryRangeResponse};
+
+use std::sync::Arc;
+use uniffi::async_runtime::BoxStream;
+
+/// One current directory page, one product Client, and owned media shutdown.
+#[derive(uniffi::Object)]
+pub struct TroveLibrary {
+    inner: Arc<runtime::Runtime>,
+}
+
+#[uniffi::export]
+impl TroveLibrary {
+    pub fn snapshot(&self) -> LibraryView {
+        self.inner.snapshot()
+    }
+
+    pub fn states(&self) -> BoxStream<'static, Result<LibraryView, LibraryError>> {
+        self.inner.states()
+    }
+
+    pub async fn show_directory(&self, parent_item_id: Option<String>) -> Result<(), LibraryError> {
+        self.inner.show_directory(parent_item_id).await
+    }
+
+    pub async fn next_page(&self) -> Result<(), LibraryError> {
+        self.inner.next_page().await
+    }
+
+    pub async fn refresh(&self) -> Result<(), LibraryError> {
+        self.inner.refresh().await
+    }
+
+    /// The expected immutable version comes from the current Rust directory page.
+    pub async fn open_item(
+        &self,
+        item_id: String,
+        expected_hash: String,
+        expected_size: u64,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner
+            .open_item(item_id, expected_hash, expected_size)
+            .await
+    }
+
+    /// Request a fixed whole-image preview from this Original's authenticated source host.
+    /// Release the old renderer's leases and keep its backend close pump running while waiting.
+    pub async fn preview_image(
+        &self,
+        original: Arc<TroveLibraryMedia>,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner.preview_image(original).await
+    }
+
+    /// Capture the live Original once; the selection survives its decoder's close.
+    pub fn select_image(
+        &self,
+        original: Arc<TroveLibraryMedia>,
+    ) -> Result<Arc<TroveLibraryImage>, LibraryError> {
+        self.inner.select_image(original)
+    }
+
+    /// Request shutdown while the platform continues draining images and backend acknowledgements.
+    pub fn begin_close(&self) {
+        self.inner.begin_close();
+    }
+
+    /// Dropping this observer never cancels the owned product shutdown.
+    pub async fn close(&self) -> LibraryCloseReport {
+        self.inner.close().await
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
+impl TroveLibrary {
+    /// Strictly reopen a provisioned native Host. Never initializes or follows a different route.
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    pub async fn open_existing(
+        root: String,
+        workspace_id: String,
+        location: LibraryLocation,
+    ) -> Result<Arc<Self>, LibraryError> {
+        native::open_existing(root, workspace_id, location).await
+    }
+}
+
+impl TroveLibrary {
+    /// Borrow an authenticated connection and own one independent product cancellation domain.
+    pub async fn from_client(
+        client: &weft_core::client::Client,
+        workspace_id: String,
+        range_io: Arc<dyn LibraryRangeIo>,
+    ) -> Result<Arc<Self>, LibraryError> {
+        if client.lifetime().is_cancelled() {
+            return Err(LibraryError::Closed);
+        }
+        web::open_owned(client.independent(), workspace_id, range_io).await
+    }
+}
+
+#[uniffi::export]
+impl TroveLibrary {
+    /// Browser bootstrap delegates authentication and TLS policy to the existing Client factory.
+    #[uniffi::constructor(callback(path = "argument[3]", retention = retained,
+        threading = may_cross_thread, reentrancy = allowed))]
+    pub async fn open_peer(
+        workspace_id: String,
+        url: String,
+        token: String,
+        range_io: Arc<dyn LibraryRangeIo>,
+    ) -> Result<Arc<Self>, LibraryError> {
+        let client = weft_core::client::Client::peer(&url, "", &token)?;
+        web::open_owned(client, workspace_id, range_io).await
+    }
+
+    /// Explicit numeric HTTP loopback bootstrap; never falls back from a failed TLS peer.
+    #[uniffi::constructor(callback(path = "argument[3]", retention = retained,
+        threading = may_cross_thread, reentrancy = allowed))]
+    pub async fn open_loopback(
+        workspace_id: String,
+        url: String,
+        token: String,
+        range_io: Arc<dyn LibraryRangeIo>,
+    ) -> Result<Arc<Self>, LibraryError> {
+        let client = weft_core::client::Client::authenticated_loopback(&url, &token)?;
+        web::open_owned(client, workspace_id, range_io).await
+    }
+}
+
+fn valid_scope(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+#[cfg(unix)]
+impl TroveLibrary {
+    /// Embedded ownership: closes product resources but leaves the supplied Host open.
+    pub async fn from_host(
+        host: Arc<trove_host::TroveHost>,
+        workspace_id: String,
+        location: LibraryLocation,
+    ) -> Result<Arc<Self>, LibraryError> {
+        native::from_host(host, workspace_id, location).await
+    }
+
+    /// Rust-only: consume the actual M10 result; foreign callers cannot manufacture Ready.
+    pub async fn open_ready(
+        &self,
+        original: Arc<TroveLibraryMedia>,
+        ready: weft_media_derive::ReadyDerivation,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        ready::open(self.inner.clone(), original, ready).await
+    }
+
+    /// Rust-only local M08/M10 composition. Tool identities come from actual executable inspection.
+    pub async fn derive_image(
+        &self,
+        original: Arc<TroveLibraryMedia>,
+        demand: weft_media::images::ImageDerivativeRequest,
+        tools: weft_media_derive::ToolPaths,
+        executable: std::path::PathBuf,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner
+            .derive_image(ready::ImageWork {
+                original,
+                demand,
+                tools,
+                executable,
+            })
+            .await
+    }
+}
+
+impl Drop for TroveLibrary {
+    fn drop(&mut self) {
+        self.inner.begin_close();
+    }
+}
+
+/// One selected source. Closing it leaves sibling media and the Library usable.
+#[derive(uniffi::Object)]
+pub struct TroveLibraryMedia {
+    inner: Arc<runtime::Media>,
+}
+
+#[uniffi::export]
+impl TroveLibraryMedia {
+    pub fn media(&self) -> Arc<crate::TroveMediaSession> {
+        self.inner.session.clone()
+    }
+    pub fn info(&self) -> LibraryMediaInfo {
+        self.inner.info.clone()
+    }
+    pub fn begin_close(&self) {
+        self.inner.begin_close();
+    }
+    pub async fn close(&self) -> Result<(), LibraryError> {
+        self.inner.close().await
+    }
+}
+
+impl Drop for TroveLibraryMedia {
+    fn drop(&mut self) {
+        self.inner.begin_close();
+    }
+}
+
+#[cfg(unix)]
+impl TroveLibraryMedia {
+    /// The actual M10 completion retained by this selection, never a foreign Ready flag.
+    pub fn derivation(&self) -> Option<weft_media_derive::ReadyDerivation> {
+        self.inner.derivation.clone()
+    }
+}

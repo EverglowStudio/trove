@@ -1,0 +1,71 @@
+use super::LibraryError;
+
+pub const LIBRARY_PAGE_SIZE: u32 = 64;
+pub const LIBRARY_MAX_MEDIA: usize = 5;
+pub const LIBRARY_COMMAND_CAPACITY: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LibraryLocation {
+    Local,
+    Pair { pairing_id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LibraryItemKind {
+    Folder,
+    Document,
+    Message,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryFile {
+    pub hash: String,
+    pub size: u64,
+    pub media_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryEntry {
+    pub item_id: String,
+    pub entry_id: Option<String>,
+    pub display_name: String,
+    pub kind: LibraryItemKind,
+    pub file: Option<LibraryFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryView {
+    pub revision: u64,
+    pub thumbnails: super::LibraryThumbnailsView,
+    pub parent_item_id: Option<String>,
+    pub entries: Vec<LibraryEntry>,
+    pub through: String,
+    pub has_more: bool,
+    pub loading: bool,
+    pub closing: bool,
+    pub closed: bool,
+    pub error: Option<LibraryError>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct LibraryMediaInfo {
+    pub item_id: String,
+    pub entry_id: Option<String>,
+    pub display_name: String,
+    pub file: LibraryFile,
+    pub representation: crate::Representation,
+}
+
+/// Completion facts, including cleanup errors, retained for every close observer.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryCloseReport {
+    pub first_error: Option<LibraryError>,
+    pub cleanup_errors: Vec<LibraryError>,
+    pub media_drained: bool,
+    pub cache_closed: bool,
+    pub client_local_drained: bool,
+    pub client_cleanup_acknowledged: bool,
+    /// None for an embedded Library whose outer Rust owner closes the shared Host.
+    pub host_closed: Option<bool>,
+}
