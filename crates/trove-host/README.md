@@ -522,6 +522,32 @@ contracts require central verification after guarded Host/NAS wiring integration
 
 ## Actual callback-loss contract
 
+The initially source-only ignored `callback_loss::obsolete::desired_content_obsolete_negative_reply_completes_and_recovers_on_same_mount`
+contract requires `TROVE_P18_OBSOLETE_CONTRACT=1` and the centrally prepared real
+FSKit extension. It holds the first actual Rename Begin of a name-only ordinary
+Single File Put before B, then uses P10 SetFile to change only desired content.
+The unchanged Reserved intent/operands must produce the actual DesiredFileChanged
+Failed DTO, native Replied and Complete Ok. The same mount must settle the exact
+successor with new bytes/path/incarnation, the original FileId, full receipt,
+cursor and no temporary/pending work, then close twice and strictly reopen the
+same library. This pre-materialization window supersedes Reserved without a
+physical reverse. Raw syscall errno is private: the observable boundary is real
+successor settlement plus normal drainage; P16 permits that rejected path only
+after EAGAIN, all replies and unchanged namespace checks. The initial freeze
+claimed no compilation or mounted result. Direct errno sampling and physical
+reversal remain outside this Reserved-window contract.
+
+Central validation on 2026-09-26 subsequently passed this exact mounted contract
+in 3.197643 seconds and Host lib/tests strict Clippy in 5.171149 seconds, with
+4,254 source inputs and the native executable/extension unchanged. The real
+Failed Conflict delivery completed Replied/Ok, then its exact successor settled
+on the same mount; normal double close and strict reopen passed. The first run's
+internal-message assertion failure is retained: wire messages are redacted, so
+the corrected test keeps the typed code, complete stage/cursor and original
+Complete result instead of comparing text. Reserved still provides no physical
+reverse or direct errno sample. This adds one distinct contract, bringing the
+callback set to ten; it does not complete the mounted failure matrix.
+
 The ignored `mount::tests::callback_loss::actual_extension_exit_drains_sql_accepted_callback_without_a_native_reply`
 contract requires `TROVE_P18_EXTENSION_EXIT_CONTRACT=1`, the production signed/enabled
 FSKit extension, and no other WeftFS mount. A test-only service decorator retains

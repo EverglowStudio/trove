@@ -211,6 +211,21 @@ impl Observed {
         )
     }
 
+    pub(super) fn obsolete(inner: Arc<MountHost>) -> Arc<Self> {
+        // Select the first real Rename, but hold it before forwarding Begin.
+        // The contract independently checks Reserved + ordinary Single File Put.
+        Self::with_gate(
+            inner,
+            Boundary::Applied,
+            Some(SqlGate {
+                begin: watch::channel(None).0,
+                release: CancellationToken::new(),
+            }),
+            None,
+            None,
+        )
+    }
+
     fn with_gate(
         inner: Arc<MountHost>,
         boundary: Boundary,
