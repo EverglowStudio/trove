@@ -4,6 +4,8 @@ use super::*;
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod callback_loss;
+
 fn library(root: &Path) -> crate::Config {
     crate::Config {
         files: weft_file_host::Config {

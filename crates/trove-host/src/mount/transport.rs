@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 use subtle::ConstantTimeEq;
-use weft_file_host::mount::MountHost;
+use weft_mount_bridge::MountService;
 
 // These types deliberately have no Debug implementation: the resource URL and
 // header are credentials, never status, diagnostics or public API results.
@@ -24,7 +24,7 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) async fn start(host: Arc<MountHost>, mount_id: &str) -> Result<Self> {
+    pub(super) async fn start(host: Arc<dyn MountService>, mount_id: &str) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address: SocketAddr = listener.local_addr()?;
         // Two OS-random v4 UUIDs provide 244 random bits and a URL-safe token.

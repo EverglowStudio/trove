@@ -519,3 +519,64 @@ worker matching the linked M10 artifact. Its test-owned gates exec the real
 programs. Unit lifecycle gates and stream projection assertions are not media
 validation. This slice was delivered source-only; compilation and these runtime
 contracts require central verification after guarded Host/NAS wiring integration.
+
+## Actual callback-loss contract
+
+The ignored `mount::tests::callback_loss::actual_extension_exit_drains_sql_accepted_callback_without_a_native_reply`
+contract requires `TROVE_P18_EXTENSION_EXIT_CONTRACT=1`, the production signed/enabled
+FSKit extension, and no other WeftFS mount. A test-only service decorator retains
+the real SQL Begin delivery before any native reply, then verifies the Bootstrap
+PID and kernel start identity before injecting SIGKILL into that sole test volume's
+extension. This abrupt process fault is not a timeout cleanup policy. The original
+owned preparation, ordinary unmount, callback drain,
+listener close, and database close must finish before assertions. It checks typed
+ReplyLost retention, no Complete/terminal receipt/cursor advance, and the exact
+durable stage after a strict library reopen. This is one mounted process-loss
+boundary, not the complete SQL/reply/crash matrix or recovery by remounting.
+
+The separate ignored `callback_loss::recovery::original_sql_accepted_operation_recovers_after_actual_extension_exit`
+contract starts with that real fault, reopens the same library/domain through
+`TroveHost::open_mount`, and follows the existing reverse/supersede protocol. The
+original operation must retain its intent, become Reverted, and have no receipt
+of its own. Its exact successor must be Applied, with the same receipt retained
+in the original operation's `superseded.settled_by`, before the cursor advances.
+The contract reads the actual installed directory, rejects both temporary names
+and remaining pending publications, then requires normal double close and both
+unchanged durable stages on reopen. Library reopen alone is not recovery.
+
+The ignored `callback_loss::terminal::terminal_sql_receipt_survives_actual_extension_exit_and_remount`
+uses the same fault/drain owner at the final Rename Begin: real SQL is already
+Applied with a full receipt, but the native response and Complete remain held.
+The original receipt must survive process loss and reopen without supersession.
+After actual remount, the original cursor advances, the real directory inode
+matches that receipt, the temporary name is absent, and normal double close plus
+another strict reopen retain the exact original stage. This does not prove a
+native reply was delivered before the fault.
+
+The ignored `callback_loss::sql_failure::real_sql_failure_replies_negatively_and_preserves_database_cause_through_close`
+holds an actual native Begin before SQL in a new test library. It temporarily
+renames the staging table through SeaQuery, lets the original callback produce
+its real Failed DTO, and restores the table before releasing that DTO. Actual
+native `Replied` Complete must be observed, while the generic database error
+still fails Complete and remains the exact first cause through owned close.
+The original Reserved stage and cursor survive strict reopen. No native process
+is signalled and no existing database or production schema is modified.
+
+The ignored `callback_loss::sql_recovery::reserved_intent_recovers_after_real_sql_negative_reply`
+reuses that complete negative-reply/close fixture, then mounts the exact same
+library through the production entry point. It requires the original Reserved
+intent and occurrence to reach Applied without superseding, the full receipt and
+actual directory identity to agree, no temporary or pending work, and the cursor
+to reach the target. Normal double close and another strict reopen preserve the
+complete stage. This recovery test sends no process signal.
+
+The ignored `callback_loss::mixed::recovery` contracts separately retain actual
+Parked and Installed SQL Rename deliveries during one SetFile+MoveEdge+SetEdgeName
+update. The sole bootstrapped extension is the explicit process-fault target.
+After complete owned drainage and ordinary unmount, production remount must
+reverse a Parked operation and settle its exact successor, or finish Installed
+retirement forward on the same intent. Both cases check actual new CAS bytes,
+canonical/native identities, complete receipts, cursor, no pending/temporary
+namespace, normal double close and strict reopen. Existing no-fault old-reader
+evidence is independent; these tests do not promise a file descriptor survives
+abrupt filesystem-process death.

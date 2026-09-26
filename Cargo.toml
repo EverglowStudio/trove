@@ -21,6 +21,7 @@ weft-host-logging = { git = "https://github.com/EverglowStudio/weft.git", rev = 
 weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }
 weft-mount-bridge = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }
 weft-mount-catalog = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }
+weft-mount-publisher = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }
 weft-file-cache = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }
 weft-writeback = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }
 connectrpc-build = { git = "https://github.com/EverglowStudio/weft.git", rev = "77504e2b2dc4692ae2ff24f92a3f7ca51f3260aa" }

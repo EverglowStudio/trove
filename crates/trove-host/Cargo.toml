@@ -81,3 +81,6 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"]
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+weft-mount-publisher.workspace = true

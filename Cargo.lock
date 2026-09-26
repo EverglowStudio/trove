@@ -4487,6 +4487,7 @@ dependencies = [
  "weft-media-derive",
  "weft-mount-bridge",
  "weft-mount-catalog",
+ "weft-mount-publisher",
  "weft-plugin-host",
  "weft-storage",
  "weft-writeback",
