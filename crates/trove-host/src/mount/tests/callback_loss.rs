@@ -6,6 +6,7 @@ mod mixed;
 mod obsolete;
 mod prepare_drop;
 mod recovery;
+mod retain_cleanup;
 mod service;
 mod sql_failure;
 mod sql_recovery;
