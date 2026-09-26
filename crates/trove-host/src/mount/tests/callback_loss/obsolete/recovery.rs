@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) struct Recovered {
-    original: StagedPublication,
-    applied: StagedPublication,
-    entry: Entry,
-    cursor: CatalogCursor,
+    pub(super) original: StagedPublication,
+    pub(super) applied: StagedPublication,
+    pub(super) entry: Entry,
+    pub(super) cursor: CatalogCursor,
 }
 
 pub(super) async fn same_mount(

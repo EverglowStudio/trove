@@ -158,6 +158,15 @@ impl ResponseGate {
     }
 }
 
+// Opt-in observations for the Materialized obsolete contract only. Reuse the
+// existing owned Complete hold after the real reverse native reply, before B
+// consumes it, so the restored namespace can be checked before a successor.
+pub(super) struct TerminalObservation {
+    destination: String,
+    pub(super) reverse: watch::Sender<Option<Arc<Captured>>>,
+    pub(super) completion: Arc<CompletionGate>,
+}
+
 pub(super) struct Observed {
     pub(super) inner: Arc<MountHost>,
     pub(super) process: OnceLock<(ExtensionProcess, MountSession)>,
@@ -170,12 +179,13 @@ pub(super) struct Observed {
     pub(super) sql_gate: Option<SqlGate>,
     pub(super) completion_gate: Option<Arc<CompletionGate>>,
     pub(super) response_gate: Option<Arc<ResponseGate>>,
+    pub(super) terminal: Option<TerminalObservation>,
     boundary: Boundary,
 }
 
 impl Observed {
     pub(super) fn new(inner: Arc<MountHost>, boundary: Boundary) -> Arc<Self> {
-        Self::with_gate(inner, boundary, None, None, None)
+        Self::with_gate(inner, boundary, None, None, None, None)
     }
 
     pub(super) fn complete_loss(inner: Arc<MountHost>) -> Arc<Self> {
@@ -184,6 +194,7 @@ impl Observed {
             Boundary::Applied,
             None,
             Some(CompletionGate::new()),
+            None,
             None,
         )
     }
@@ -195,6 +206,7 @@ impl Observed {
             None,
             None,
             Some(ResponseGate::new()),
+            None,
         )
     }
 
@@ -206,6 +218,7 @@ impl Observed {
                 begin: watch::channel(None).0,
                 release: CancellationToken::new(),
             }),
+            None,
             None,
             None,
         )
@@ -223,6 +236,25 @@ impl Observed {
             }),
             None,
             None,
+            None,
+        )
+    }
+
+    pub(super) fn obsolete_terminal(inner: Arc<MountHost>, destination: &str) -> Arc<Self> {
+        Self::with_gate(
+            inner,
+            Boundary::Applied,
+            Some(SqlGate {
+                begin: watch::channel(None).0,
+                release: CancellationToken::new(),
+            }),
+            None,
+            None,
+            Some(TerminalObservation {
+                destination: destination.into(),
+                reverse: watch::channel(None).0,
+                completion: CompletionGate::new(),
+            }),
         )
     }
 
@@ -232,6 +264,7 @@ impl Observed {
         sql_gate: Option<SqlGate>,
         completion_gate: Option<Arc<CompletionGate>>,
         response_gate: Option<Arc<ResponseGate>>,
+        terminal: Option<TerminalObservation>,
     ) -> Arc<Self> {
         let release = CancellationToken::new();
         if completion_gate.is_some() || response_gate.is_some() {
@@ -251,6 +284,7 @@ impl Observed {
             sql_gate,
             completion_gate,
             response_gate,
+            terminal,
             boundary,
         })
     }
@@ -329,7 +363,15 @@ impl MountService for Observed {
                         ActualCallback::Rename { destination_name, .. } if destination_name == super::mixed::NEW_NAME
                     ),
                     Boundary::Applied => matches!(request.actual, ActualCallback::Rename { .. }),
-                };
+                }
+                && self.terminal.as_ref().is_none_or(|terminal| {
+                    request.ticket.direction == CallbackDirection::Forward
+                        && matches!(
+                            &request.actual,
+                            ActualCallback::Rename { destination_name, .. }
+                                if destination_name == &terminal.destination
+                        )
+                });
             if hold && let Some(gate) = &self.sql_gate {
                 gate.begin.send_if_modified(|slot| match slot {
                     None => {
@@ -347,6 +389,31 @@ impl MountService for Observed {
             }
             // This is the original SQL callback, not a fabricated delivery.
             let delivery = self.inner.begin_callback(request.clone()).await?;
+            if let Some(terminal) = &self.terminal
+                && request.ticket.direction == CallbackDirection::Revert
+                && self.sql_gate.as_ref().is_some_and(|gate| {
+                    gate.begin.borrow().as_ref().is_some_and(|begin| {
+                        begin.ticket.operation_id == request.ticket.operation_id
+                    })
+                })
+            {
+                let value = Arc::new(Captured {
+                    begin: request.clone(),
+                    delivery: delivery.clone(),
+                });
+                terminal.reverse.send_if_modified(|slot| match slot {
+                    None => {
+                        *slot = Some(value);
+                        true
+                    }
+                    Some(saved) => {
+                        if saved != &value {
+                            self.changed_payload.store(true, Ordering::SeqCst);
+                        }
+                        false
+                    }
+                });
+            }
             if hold {
                 let value = Arc::new(Captured {
                     begin: request,
@@ -375,6 +442,21 @@ impl MountService for Observed {
 
     fn complete_callback(&self, request: CompleteCallbackRequest) -> MountFuture<'_, ()> {
         async move {
+            if let Some(terminal) = &self.terminal {
+                let callback = terminal.reverse.borrow().clone();
+                if let Some(callback) = callback
+                    && callback.begin == request.begin
+                {
+                    return terminal
+                        .completion
+                        .hold(
+                            self.inner.clone(),
+                            Arc::new(CapturedComplete { callback, request }),
+                            &self.changed_payload,
+                        )
+                        .await;
+                }
+            }
             let callback = self.captured.borrow().clone();
             let captured = callback
                 .as_ref()

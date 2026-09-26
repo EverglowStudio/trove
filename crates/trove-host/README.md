@@ -637,3 +637,19 @@ canonical/native identities, complete receipts, cursor, no pending/temporary
 namespace, normal double close and strict reopen. Existing no-fault old-reader
 evidence is independent; these tests do not promise a file descriptor survives
 abrupt filesystem-process death.
+
+The ignored `callback_loss::obsolete::terminal::materialized_terminal_content_rejection_reverses_and_recovers_on_same_mount`
+requires `TROVE_P18_OBSOLETE_TERMINAL_CONTRACT=1`. It lets an ordinary name-only
+Single File Put actually materialize, holds its terminal Rename before B, then
+changes only desired content through P10 SetFile. Exact Materialized operands,
+real Failed Conflict, native Replied and Complete Ok are required alongside a
+directly observed Revert Begin and Applied reply. An existing owned Complete hold
+permits checking Reverted, restored old bytes/path/native identity and no temporary
+before releasing that actual reverse Complete to B. Its real Ok and exact
+Applied successor, new bytes/path/incarnation, stable FileId, full receipt,
+cursor, no pending work, normal double close and strict same-library reopen are
+all required. Same-path content replacement uses a different production branch
+and is excluded from obsolete classification. Central validation passed this
+real mounted contract, seven affected existing contracts and strict Clippy with
+4,258 source files unchanged. This does not directly sample syscall errno or
+complete the remaining Detach and cleanup fault matrix.

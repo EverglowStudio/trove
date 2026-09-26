@@ -15,6 +15,7 @@ use weft_mount_catalog::{
 
 mod input;
 mod recovery;
+mod terminal;
 
 const OLD_NAME: &str = "obsolete-before.bin";
 const NEW_NAME: &str = "obsolete-after.bin";
