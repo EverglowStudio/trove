@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -137,6 +138,47 @@ final class MediaUIContracts: XCTestCase {
         XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)
         XCTAssertEqual(comic.state?.closed, true)
         XCTAssertTrue(comic.pages.isEmpty)
+    }
+
+    func testComicRapidStripNavigationKeepsLatestGenerationAndDrains() async throws {
+        let media = try await TroveMediaSession.openFile(path: fixture("comic/pages.cbz").path)
+        self.media = media
+        let comic = ComicPresentation(media: media, format: .zip) { error in XCTFail("Unexpected archive error: \(error)") }
+        self.comic = comic
+        try mount(Form { ComicReaderControls(presentation: comic) })
+        try await eventually { comic.pages.first?.image.state.phase == .submitted }
+
+        var previousGeneration: UInt64?
+        var generationRegressed = false
+        let observation = comic.$state.compactMap { $0?.generation }.sink { generation in
+            if let previousGeneration, generation < previousGeneration { generationRegressed = true }
+            previousGeneration = generation
+        }
+        defer { observation.cancel() }
+        comic.layout(.verticalStrip, direction: .leftToRight)
+        for rank: UInt32 in [3, 0, 1, 3, 1] { comic.goTo(rank) }
+        let latest = try XCTUnwrap(comic.state).generation
+        XCTAssertEqual(comic.state?.first, 1)
+        try await eventually {
+            generationRegressed || (comic.state?.first == 1 && comic.state?.visible == [1]
+                && comic.pages.map(\.id) == [1]
+                && comic.pages.allSatisfy { $0.image.state.phase == .submitted })
+        }
+        XCTAssertFalse(generationRegressed)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(comic.state).generation, latest)
+        XCTAssertTrue(comic.pageErrors.isEmpty)
+        let displayed = comic.pages
+        try await comic.close(); try await media.close()
+        XCTAssertEqual(comic.state?.closed, true)
+        XCTAssertTrue(comic.pages.isEmpty)
+        for page in displayed {
+            XCTAssertNil(page.image.pipeline.imageView.image)
+            XCTAssertEqual(page.media.snapshot().budget.resources, 0)
+        }
+        XCTAssertEqual(media.snapshot().budget.resources, 0)
+        XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(media.snapshot().budget.decodedBytes, 0)
+        XCTAssertEqual(media.snapshot().budget.inFlight, 0)
     }
 
     func testProductSelectionAndBackgroundDrainWithoutVideoAttachment() async throws {

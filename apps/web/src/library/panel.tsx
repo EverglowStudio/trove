@@ -151,7 +151,7 @@ export function LibraryImageControls({ library }: { library: WebLibraryHost }) {
       disabled={disabled} value={viewport?.centerY ?? .5} onChange={event => library.imageView({ centerY: Number(event.target.value) })} /></label>
     <button className="button" data-testid="library-detail" disabled={disabled || !view.originalMetadata || view.pendingEpoch === view.viewEpoch}
       onClick={() => { void library.imageDetail(); }}>Request detail</button>
-    {image.detail?.visible && image.detail.complete && <span data-testid="library-detail-quality">
+    {image.detail?.visible && image.detail.complete && <span className="library-image-quality" data-testid="library-detail-quality">
       {image.detail.placement?.resolutionLimited ? "Detail · source resolution limit" : "Detail"}
     </span>}
   </div>;

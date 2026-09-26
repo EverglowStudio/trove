@@ -72,7 +72,9 @@ final class ComicPresentation: ObservableObject {
         if !retired { report(error) }
     }
     private func accept(_ next: ComicReaderState) {
-        guard !retired, !next.closed, state?.generation != next.generation else { return }
+        guard !retired, !next.closed else { return }
+        // Commands may advance the snapshot before queued stream values arrive.
+        if let state, next.generation <= state.generation { return }
         state = next
         pending = next
         for page in pages { page.image.beginClose() }
