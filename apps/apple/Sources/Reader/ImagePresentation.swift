@@ -169,7 +169,7 @@ struct ImageReaderControls: View {
                 Button("Fit image") { presentation.zoom(1, centerX: 0.5, centerY: 0.5) }.accessibilityIdentifier("trove.image-fit")
             }
             if let derivative = presentation.state.derivative {
-                Text("Derived preview required: \(String(describing: derivative.reason)). No derivation service is connected. The original is unchanged.")
+                Text("Derived preview required: \(String(describing: derivative.reason)). The original is unchanged.")
                     .accessibilityIdentifier("trove.image-derivative")
             }
             if let error = presentation.state.error { Text(String(describing: error)).foregroundStyle(.red) }

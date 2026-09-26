@@ -18,6 +18,7 @@ let project = Project(
             deploymentTargets: .iOS("16.0"),
             infoPlist: .extendingDefault(with: [
                 "CFBundleDisplayName": "Trove",
+                "NSLocalNetworkUsageDescription": "Trove connects to your paired library on your local network to browse and play your files.",
                 "UILaunchScreen": [:],
                 "UIApplicationSceneManifest": ["UIApplicationSupportsMultipleScenes": false],
             ]),

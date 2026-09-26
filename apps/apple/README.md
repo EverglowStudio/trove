@@ -14,6 +14,10 @@ play/pause/seek/rate and track controls. Only actual backend observations advanc
 Rust playback state. See [video contracts, executed scope and central commands](VIDEO.md).
 Format support follows the actual source and backend; hardware decode is not measured.
 
+The app's `NSLocalNetworkUsageDescription` explains access to an existing paired
+Library on the local network. Pairing and operating-system permission remain
+separate; rebuilding the app does not reset or grant that permission.
+
 ## Lifetimes
 
 Rust owns session state, generation, admission, cancellation, resources and close.
@@ -181,3 +185,77 @@ runtime failures before repeating validation. Only when computer use itself
 cannot operate or continue may Catalyst runtime be recorded as blocked/skipped,
 with the concrete cause kept separately from compilation results. Simulator
 execution does not establish physical-device performance.
+
+## Library image Preview and Detail
+
+The Library image action captures the live Original with `selectImage(original:)`
+before calling `preparePreview()`. A separate Original media-state observer starts
+its renderer/lease drain on Closing or Closed, including while the Preview call is
+still pending. Waiting for that call before releasing Original would deadlock its
+owned close. The Original stream, renderer, buffers and security scope retain the
+existing cleanup order.
+
+`LibraryImagePresentation` consumes the actual `TroveLibraryImage.states()` and
+uses Rust `setView`, `detail(viewEpoch:)` and `ensureCurrent(viewEpoch:)`. It retains
+platform surfaces and live foreign-call observers, with no Swift business epoch,
+Ready cache, pending viewport queue, timer or retry. Rust keeps its Library limit
+of five media owners and one Host derivation slot. Directory thumbnails are not
+part of this path.
+
+UIKit viewport points become physical pixels at the current screen scale, capped
+at the existing 4096-pixel per-axis limit. A capped viewport is clipped at its real
+point size rather than stretched. Rust placements are divided by that same scale.
+Pan deltas are normalized against Rust's whole-image placement, not the cropped
+Detail or an assumed view aspect ratio. The existing 1–8 UI zoom range is retained.
+
+Each output PNG is decoded offscreen at its own `outputPixels` dimensions using
+the unchanged `AppleImagePipeline` and `ImageIODecoder`. The already oriented PNG
+is not cropped or EXIF-transformed a second time using Original geometry. After
+decode, `ensureCurrent` immediately precedes visible attachment on the MainActor,
+with no suspension in between. The complete Preview is the bottom layer; a real
+current Detail output is the upper layer at Rust's source-region placement. The
+Detail uses the stage background under its alpha so it replaces, rather than
+double-composites, Preview pixels within that region. The
+Preview keeps its label while Detail is pending; enlarging it does not create a
+Detail result. Source validation hides both layers until Rust permits attachment.
+Gesture completion, viewport changes and the Load detail action submit requests
+to Rust; Rust alone rejects or replaces obsolete demand.
+
+Close, selection replacement, background and cooperative Catalyst Quit start the
+real output renderer/media pumps before awaiting foreign calls. Decoder work must
+finish and UIImage references become nil before their input and pixel leases are
+released. `ownedCancelAndWait()` is async and throwing: a returned
+`LibraryImageCloseReport` is preserved with every cleanup error and both completion
+flags. A thrown call without a report remains a separate error, never a fabricated
+successful report. Platform cleanup failures are retained separately, and all
+remaining owners are still drained. HTTP cleanup acknowledgement does not stand
+in for Client local drain or owned Host close.
+
+Local derivation remains `Unsupported` on iOS, including Mac Catalyst. There is no
+Local fallback for a Pair request. Positive ROI contracts require the independent
+`TROVE_M13_ROI_PAIR_MANIFEST`, supplied by the coordinator after creating a real
+Pair and recording actual Host/M10 output. Required fields are `root`,
+`workspaceId`, `mediaFolderId`, `imageItemId`, `imageWidth`, `imageHeight`,
+`pairingId`, `storedWidth`, `storedHeight`, `exifOrientation` and
+`previewQuadrantRgba`. Dimensions/orientation come from actual image facts;
+the four RGBA8 quadrants are premultiplied CPU samples from that exact derived
+Preview PNG, not guessed from its source image. Additional provenance fields are
+ignored by the UI test. No credentials or fixture data belong in source control.
+
+`LibraryImageContracts` covers DPR/clipping, real Rust epoch and early-error
+contracts, Local Unsupported with Original drain, cancellation of a close observer
+while a real renderer still owns pixels, and a separate paired product contract.
+The paired contract checks Preview CPU pixels, typed source metadata, Detail
+dimensions/layer/placement, a stale visible commit after actual decoding, normalized
+pan and background close. It does not claim screen painting or an observed remote
+operation in flight. Its Preview may reuse the fixture's output: Apple does not
+expose the derivation report, so `report=None` and fresh/reuse facts belong to the
+coordinator's fixture and Host/M10 contract evidence. Reuse must still validate
+actual source/output headers and typed facts in Rust.
+
+The Local negative and owned-close tests use `TROVE_M12_LIBRARY_MANIFEST`; this does
+not relabel the old Local M12 positive as paired ROI evidence. Missing manifests
+fail the relevant tests rather than skipping them. New Library waits remain 20
+seconds; existing M11 waits remain 15 seconds and its renderer/decode contracts
+are unchanged. These are contract sources for centralized execution, not an
+implementation-worker build, test or UI result.

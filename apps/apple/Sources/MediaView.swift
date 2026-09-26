@@ -9,6 +9,7 @@ struct MediaView: View {
     var body: some View {
         NavigationStack {
             Form {
+                LibraryBrowser(model: model)
                 Section("Source") {
                     value("File", model.sourceName, id: "source-name")
                     Button("Choose File") { importing = true }
@@ -19,26 +20,32 @@ struct MediaView: View {
                     value("Preview", model.selectionKind.rawValue, id: "source-route")
                     HStack {
                         Button("Open") { model.setOpen(true) }.accessibilityIdentifier("trove.open")
-                            .disabled(model.isOpen || model.transitioning || model.quitting)
+                            .disabled(!model.canOpen)
                         Spacer()
                         Button("Close") { model.setOpen(false) }.accessibilityIdentifier("trove.close")
-                            .disabled(!model.isOpen || model.transitioning || model.quitting)
+                            .disabled(!model.canCloseMedia)
                     }
                     .buttonStyle(.bordered)
                 }
-                if let image = model.image { ImageReaderControls(presentation: image) }
+                if let image = model.libraryImage { LibraryImageReaderControls(presentation: image) }
+                else if let image = model.image { ImageReaderControls(presentation: image) }
                 if let comic = model.comic { ComicReaderControls(presentation: comic).id(ObjectIdentifier(comic)) }
                 VideoControls(model: model)
                 SelectedFiles(model: model)
                 Section("Session details") {
                     value("Fixture", model.fixture, id: "fixture")
-                    if let source = model.state?.source {
+                    if let info = model.libraryInfo {
+                        value("Library Item", info.itemId, id: "library-item")
+                        value("Media type", info.file.mediaType, id: "library-media-type")
+                        value("Representation", info.representation.libraryLabel, id: "library-representation")
+                    }
+                    if model.libraryImage == nil, let source = model.state?.source {
                         value("Identity", identity(source.identity), id: "source-identity")
                         value("Size", "\(source.size) bytes", id: "source-size")
                     }
 
                     value("Host", model.lifecycle, id: "lifecycle")
-                    if let state = model.state {
+                    if model.libraryImage == nil, let state = model.state {
                         value("Rust phase", String(describing: state.phase), id: "phase")
                         value("Generation", String(state.generation), id: "generation")
                         value("Compressed", "\(state.budget.compressedBytes) bytes", id: "compressed")
@@ -67,6 +74,7 @@ struct MediaView: View {
                     }
                 }
             }
+            .modifier(LibraryThumbnailViewport(presentation: model.library))
             .navigationTitle("Trove")
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data],
                 allowsMultipleSelection: true, onCompletion: model.select)
