@@ -4464,6 +4464,8 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "nix",
  "rcgen",
  "serde",

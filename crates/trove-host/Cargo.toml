@@ -81,6 +81,8 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"]
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 weft-mount-publisher.workspace = true
