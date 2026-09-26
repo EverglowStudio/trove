@@ -17,7 +17,7 @@ pub async fn run_derivation(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let run = weft_media_derive::start_image(ingest, submitted, config, executable)?;
+    let run = weft_media_derive::start_image_attempt(ingest, submitted, config, executable)?;
     tokio::select! { biased;
         _ = cancel.cancelled() => {
             // A completed publication may win withdrawal. The cancelled product

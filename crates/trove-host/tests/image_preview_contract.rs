@@ -33,6 +33,174 @@ fn config(root: &Path) -> Config {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_thumbnail_attempt_reopens_and_resumes_same_publication() {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temporary.path().join("host");
+    let counter = temporary.path().join("header-count");
+    let marker = temporary.path().join("generation-entered");
+    let gate = temporary.path().join("generation-gate");
+    let wrapper = temporary.path().join("vipsheader-wrapper");
+    fn quote(path: &Path) -> String {
+        format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+    }
+    fs::write(&counter, "0").unwrap();
+    fs::write(&gate, "hold real generation").unwrap();
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+exec {python} -c '
+import os,pathlib,sys,time
+counter,marker,gate=map(pathlib.Path,sys.argv[1:4])
+real=sys.argv[4];args=sys.argv[5:]
+if args==["-a","input"]:
+    count=int(counter.read_text())+1
+    counter.write_text(str(count))
+    if count==2:
+        marker.write_text(str(os.getpid()))
+        while gate.exists(): time.sleep(0.02)
+os.execv(real,[real]+args)
+' {counter} {marker} {gate} {real} "$@"
+"#,
+            python = quote(&path("WEFT_M10_PYTHON")),
+            counter = quote(&counter),
+            marker = quote(&marker),
+            gate = quote(&gate),
+            real = quote(&path("WEFT_M10_VIPSHEADER"))
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let tools = || TrustedImageTools {
+        worker_executable: path("WEFT_M12_DERIVE_EXECUTABLE"),
+        vips: path("WEFT_M10_VIPS"),
+        vipsheader: wrapper.clone(),
+    };
+    let host = TroveHost::initialize(config(&root)).await.unwrap();
+    host.enable_image_preview(tools()).await.unwrap();
+    let client = Client::direct(host.files().owner());
+    let library = Library::new(client.clone(), "m14-thumbnail-resume");
+    let manifest = host
+        .files()
+        .files()
+        .import_file(path("WEFT_M12_IMAGE"))
+        .await
+        .unwrap();
+    let expected = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "image/tiff".into(),
+    };
+    let created = library
+        .apply(
+            "original".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "original".into(),
+                kind: ItemKind::File,
+                title: "Original image".into(),
+                properties: Default::default(),
+                file: Some(expected.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let item = created.created_items["original"].clone();
+    host.files()
+        .owner()
+        .item_mark_local_ready(library.space(), item.clone())
+        .await
+        .unwrap();
+    let request = ThumbnailRequest {
+        workspace_id: "m14-thumbnail-resume".into(),
+        source_item_id: item,
+        expected,
+    };
+    let stop = CancellationToken::new();
+    let run = tokio::spawn({
+        let host = Arc::clone(&host);
+        let request = request.clone();
+        let stop = stop.clone();
+        async move { host.image_thumbnail(request, stop).await }
+    });
+    tokio::time::timeout(Duration::from_secs(240), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ingest = host.files().ingest();
+    let mut before = ingest
+        .jobs()
+        .list(weft_media_derive::PLUGIN_ID, "", 128)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    let before = before.pop().unwrap().into_full().unwrap();
+    assert_eq!(before.state, weft_ingest::JobState::Running);
+    stop.cancel();
+    let failure = tokio::time::timeout(Duration::from_secs(240), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.primary, Code::Cancelled);
+    assert!(failure.cleanup.is_empty());
+    let paused = ingest
+        .jobs()
+        .query(&before.request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(paused.state, weft_ingest::JobState::Paused);
+    assert_eq!(paused.request, before.request);
+    assert_eq!(paused.attempt, 1);
+    fs::remove_file(&gate).unwrap();
+    assert!(client.close().await);
+    host.close().await.unwrap();
+    drop(ingest);
+    drop(library);
+    drop(client);
+    drop(host);
+    let host = TroveHost::open(config(&root)).await.unwrap();
+    host.enable_image_preview(tools()).await.unwrap();
+    let ready = tokio::time::timeout(
+        Duration::from_secs(240),
+        host.image_thumbnail(request.clone(), CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ready.job.request, before.request);
+    assert_eq!(
+        (
+            ready.job.state,
+            ready.job.attempt,
+            ready.job.published_files
+        ),
+        (weft_ingest::JobState::Completed, 2, 1)
+    );
+    assert!(ready.image_facts.is_some());
+    let output = host
+        .read_file(request.workspace_id.clone(), ready.item_id.clone(), 0, 24)
+        .await
+        .unwrap();
+    assert_eq!(&output.bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let reused = host
+        .image_thumbnail(request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(reused.reused);
+    assert_eq!(reused.job, ready.job);
+    assert_eq!(reused.file, ready.file);
+    host.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exact_original_external_cas_real_png_and_durable_reuse_share_host_resources() {
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let root = temporary.path().join("host");
