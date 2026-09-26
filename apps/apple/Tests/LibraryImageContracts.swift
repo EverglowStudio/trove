@@ -335,8 +335,69 @@ final class LibraryImageContracts: XCTestCase {
         }
     }
 
-    private func openOriginal(_ fixture: LibraryImageFixture) async throws -> (LibraryEntry, TroveLibraryMedia) {
-        let configuration = try fixture.configuration(paired: false)
+    func testPairPreviewBeforeFirstLayoutKeepsPixelsHiddenUntilCurrentAttach() async throws {
+        let fixture = try LibraryImageFixture.read("TROVE_M13_ROI_PAIR_MANIFEST")
+        let (entry, firstOriginal) = try await openOriginal(fixture, paired: true)
+        let library = try XCTUnwrap(library)
+        let file = try XCTUnwrap(entry.file)
+        // Both real outputs are decoded without a mounted stage. The second
+        // one closes without ever receiving a viewport or becoming visible.
+        for attach in [true, false] {
+            let original: TroveLibraryMedia
+            if attach { original = firstOriginal }
+            else {
+                original = try await library.openItem(itemId: entry.itemId,
+                    expectedHash: file.hash, expectedSize: file.size)
+                self.original = original
+            }
+            let image = LibraryImagePresentation(selection: try library.selectImage(original: original))
+            self.image = image
+            XCTAssertNil(image.layout)
+            XCTAssertNil(image.selection.snapshot().viewport)
+            XCTAssertEqual(image.selection.snapshot().viewEpoch, 0)
+            try await image.preparePreview()
+            let preview = try XCTUnwrap(image.preview)
+            XCTAssertTrue(preview.prepared)
+            XCTAssertFalse(preview.retiring)
+            XCTAssertNil(image.layout)
+            XCTAssertNil(image.selection.snapshot().viewport)
+            XCTAssertEqual(image.selection.snapshot().viewEpoch, 0)
+            XCTAssertTrue(preview.image.pipeline.imageView.isHidden)
+            XCTAssertNil(preview.image.pipeline.imageView.superview)
+            XCTAssertEqual(preview.image.pipeline.imageView.image?.cgImage?.width,
+                Int(preview.info.outputPixels.width))
+            XCTAssertEqual(preview.image.pipeline.imageView.image?.cgImage?.height,
+                Int(preview.info.outputPixels.height))
+            assertDrained(original.media())
+            if attach {
+                let layout = try XCTUnwrap(LibraryImageLayout(size: CGSize(width: 320, height: 240), scale: 2))
+                let current = try image.selection.setView(viewport: ImageViewport(width: layout.width,
+                    height: layout.height, zoom: 1, centerX: 0.5, centerY: 0.5))
+                XCTAssertGreaterThan(current.viewEpoch, 0)
+                let stage = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+                let placement = try preview.attach(selection: image.selection, layout: layout, to: stage)
+                XCTAssertEqual(placement.viewEpoch, current.viewEpoch)
+                XCTAssertEqual(preview.image.pipeline.imageView.frame, layout.frame(placement))
+                XCTAssertTrue(preview.image.pipeline.imageView.superview === stage)
+                XCTAssertFalse(preview.image.pipeline.imageView.isHidden)
+            }
+            let first = try await image.close()
+            let repeated = try await image.close()
+            XCTAssertEqual(repeated, first)
+            assertImageClose(first)
+            XCTAssertTrue(image.platformCleanupErrors.isEmpty)
+            XCTAssertNil(image.ownedCloseError)
+            XCTAssertNil(preview.image.pipeline.imageView.image)
+            assertDrained(preview.media)
+            do {
+                _ = try preview.output.ensureCurrent(viewEpoch: image.selection.snapshot().viewEpoch)
+                XCTFail("A closed output must not regain a placement")
+            } catch { XCTAssertEqual(error as? LibraryError, .Closed) }
+        }
+    }
+
+    private func openOriginal(_ fixture: LibraryImageFixture, paired: Bool = false) async throws -> (LibraryEntry, TroveLibraryMedia) {
+        let configuration = try fixture.configuration(paired: paired)
         let library = try await TroveLibrary.openExisting(root: configuration.root.path,
             workspaceId: configuration.workspaceID, location: configuration.location)
         self.library = library

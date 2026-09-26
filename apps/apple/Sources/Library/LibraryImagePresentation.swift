@@ -246,11 +246,16 @@ final class LibraryImagePresentation: ObservableObject {
         do {
             try await surface.prepare()
             guard !retiring else { throw LibraryError.Cancelled }
-            // Validate after decoding even when no stage is mounted yet.
-            do { _ = try output.ensureCurrent(viewEpoch: selection.snapshot().viewEpoch) }
-            catch let error as LibraryError where error == .NotReady {
-                // Keep the decoded output hidden during source validation or
-                // before layout. A later Rust state must validate the attach.
+            // A Preview may finish before this lazy row has any viewport.
+            // Its decoded pixels stay hidden until attach validates a real
+            // Rust epoch. Do not submit the initial epoch 0 as a stale demand.
+            let view = selection.snapshot()
+            if surface.info.kind != .preview || view.viewport != nil {
+                do { _ = try output.ensureCurrent(viewEpoch: view.viewEpoch) }
+                catch let error as LibraryError where error == .NotReady {
+                    // Retain hidden pixels during source revalidation. Every
+                    // visible attachment still performs the original check.
+                }
             }
             switch surface.info.kind {
             case .preview:
