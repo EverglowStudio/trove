@@ -1,0 +1,140 @@
+// Explicit source probe and MP4 stream copy on the existing authenticated connection.
+// Generated code belongs in OUT_DIR only. No paths, argv or arbitrary jobs.
+syntax = "proto3";
+package trove.library.remux.v1;
+
+message FileVersion {
+  string hash = 1;
+  uint64 size = 2;
+  string media_type = 3;
+}
+
+message VideoSourceRequest {
+  string workspace_id = 1;
+  string source_item_id = 2;
+  FileVersion expected = 3;
+}
+
+// Same three fields as the portable projection of the actual M10 fingerprint.
+message ToolFingerprint {
+  string version = 1;
+  string executable_blake3 = 2;
+  string version_output_blake3 = 3;
+}
+
+message VideoToolIdentity {
+  ToolFingerprint ffmpeg = 1;
+  ToolFingerprint ffprobe = 2;
+}
+
+message VideoProducer {
+  string artifact = 1;
+  VideoToolIdentity tools = 2;
+}
+
+enum VideoStreamKind {
+  VIDEO_STREAM_UNSPECIFIED = 0;
+  VIDEO_STREAM_VIDEO = 1;
+  VIDEO_STREAM_AUDIO = 2;
+  VIDEO_STREAM_SUBTITLE = 3;
+  VIDEO_STREAM_OTHER = 4;
+}
+
+message VideoStreamInfo {
+  uint32 index = 1;
+  VideoStreamKind kind = 2;
+  string codec = 3;
+  string time_base = 4;
+  optional uint32 width = 5;
+  optional uint32 height = 6;
+  optional uint32 sample_rate = 7;
+  optional uint32 channels = 8;
+}
+
+message VideoProbeReceipt {
+  VideoSourceRequest source = 1;
+  VideoProducer producer = 2;
+  repeated VideoStreamInfo streams = 3;
+}
+
+message RemuxRequest {
+  VideoSourceRequest source = 1;
+  VideoProducer expected_producer = 2;
+  repeated uint32 streams = 3; // One to eight sorted distinct actual indices, <=127.
+}
+
+message RemoteRemuxOperation {
+  string producer_node_id = 1;
+  string operation_id = 2;
+  oneof request {
+    VideoSourceRequest probe = 3;
+    RemuxRequest remux = 4;
+  }
+}
+
+message ReadyRemux {
+  string output_item_id = 1;
+  // Exact persisted P12 ItemFile, before the media layer applies video/mp4.
+  FileVersion published_file = 2;
+  string recipe_key = 3;
+  uint32 recipe_version = 4; // Exactly 1.
+  VideoProducer producer = 5;
+  string publication_command_id = 6;
+  repeated uint32 streams = 7;
+  bool reused = 8;
+}
+
+// Identical finite categories and numeric values to the existing PreviewFailure.
+// The public Rust DTO and its conversions reuse preview's original classifications.
+enum PreviewFailureCode {
+  PREVIEW_FAILURE_UNSPECIFIED = 0;
+  PREVIEW_FAILURE_INVALID_INPUT = 1;
+  PREVIEW_FAILURE_VERSION_CHANGED = 2;
+  PREVIEW_FAILURE_NOT_READY = 3;
+  PREVIEW_FAILURE_BUSY = 4;
+  PREVIEW_FAILURE_CANCELLED = 5;
+  PREVIEW_FAILURE_CLOSED = 6;
+  PREVIEW_FAILURE_UNSUPPORTED = 7;
+  PREVIEW_FAILURE_STORAGE = 8;
+  PREVIEW_FAILURE_DERIVATION = 9;
+  PREVIEW_FAILURE_WORKER = 10;
+  PREVIEW_FAILURE_TIMEOUT = 11;
+  PREVIEW_FAILURE_IO = 12;
+  PREVIEW_FAILURE_CAS = 13;
+  PREVIEW_FAILURE_INGEST = 14;
+  PREVIEW_FAILURE_HOST = 15;
+  PREVIEW_FAILURE_JOB = 16;
+  PREVIEW_FAILURE_MEDIA = 17;
+  PREVIEW_FAILURE_TOOL = 18;
+  PREVIEW_FAILURE_UNAVAILABLE = 19;
+}
+
+message PreviewFailure {
+  PreviewFailureCode primary = 1;
+  repeated PreviewFailureCode cleanup = 2; // At most 31, ordered, never truncated.
+}
+
+// Only after owned host cleanup settles. Outcome must match operation.request.
+message RemoteRemuxFinished {
+  RemoteRemuxOperation operation = 1;
+  oneof outcome {
+    VideoProbeReceipt probed = 2;
+    ReadyRemux ready = 3;
+    PreviewFailure failed = 4;
+  }
+}
+
+message RemoteRemuxEvent {
+  oneof event {
+    RemoteRemuxOperation accepted = 1;
+    RemoteRemuxFinished finished = 2;
+  }
+}
+
+service RemoteRemux {
+  // Exactly Accepted -> Finished -> normal EOF, also for failure/cancellation.
+  rpc Probe(VideoSourceRequest) returns (stream RemoteRemuxEvent);
+  rpc Remux(RemuxRequest) returns (stream RemoteRemuxEvent);
+  // Does not replace reconciliation with the original stream and its normal EOF.
+  rpc CancelAndWait(RemoteRemuxOperation) returns (RemoteRemuxFinished);
+}

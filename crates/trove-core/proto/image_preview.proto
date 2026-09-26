@@ -1,0 +1,145 @@
+// Fixed Thumbnail and oriented Tile control on the existing authenticated connection.
+// Generated code belongs in OUT_DIR only.
+syntax = "proto3";
+package trove.library.preview.v1;
+
+message FileVersion {
+  string hash = 1;
+  uint64 size = 2;
+  string media_type = 3;
+}
+
+// Actual source header facts. Missing/zero/invalid facts are rejected.
+message ImageSourceMetadata {
+  uint32 stored_width = 1;
+  uint32 stored_height = 2;
+  uint32 exif_orientation = 3; // 1..8; a genuinely absent tag means 1.
+  uint32 oriented_width = 4;
+  uint32 oriented_height = 5;
+}
+
+// Actual published PNG dimensions, not estimated from a requested max_edge.
+message ImagePixelSize {
+  uint32 width = 1;
+  uint32 height = 2;
+}
+
+// Nonempty, half-open coordinates in the EXIF-oriented original.
+message ImageRegion {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+// Unchanged: whole image, frame 0, Thumbnail(1024), recipe 1.
+message ThumbnailRequest {
+  string workspace_id = 1;
+  string source_item_id = 2;
+  FileVersion expected = 3;
+}
+
+// Frame 0, recipe 1, existing M10 Tile; no arbitrary JobKey or tools.
+message TileRequest {
+  string workspace_id = 1;
+  string source_item_id = 2;
+  FileVersion expected = 3;
+  ImageRegion region = 4;
+  uint32 max_edge = 5; // 1..2048. Fit down; never enlarge source pixels.
+  uint64 view_epoch = 6; // Nonzero; delivery identity, excluded from recipe key.
+}
+
+// Transient host-issued identity. The typed enum must match the invoked RPC.
+message PreviewOperation {
+  string producer_node_id = 1;
+  string operation_id = 2;
+  oneof request {
+    ThumbnailRequest thumbnail = 3;
+    TileRequest tile = 4;
+  }
+}
+
+message ReadyPreview {
+  string output_item_id = 1;
+  // Exact persisted P12 ItemFile; its MIME may be application/octet-stream.
+  FileVersion published_file = 2;
+  string recipe_key = 3;
+  uint32 recipe_version = 4; // Exactly 1.
+  uint32 max_edge = 5; // Exactly 1024, not the actual image size.
+  string producer_artifact = 6;
+  string publication_command_id = 7;
+  bool reused = 8;
+  ImageSourceMetadata original_metadata = 9; // Required by typed validation.
+  ImagePixelSize output_pixels = 10; // Required even when reused is true.
+}
+
+message ReadyTile {
+  string output_item_id = 1;
+  FileVersion published_file = 2;
+  string recipe_key = 3;
+  uint32 recipe_version = 4; // Exactly 1.
+  uint32 max_edge = 5; // Must equal the accepted request.
+  string producer_artifact = 6;
+  string publication_command_id = 7;
+  bool reused = 8;
+  ImageRegion region = 9; // Must equal the accepted request.
+  uint64 view_epoch = 10; // Must equal the accepted request.
+  ImageSourceMetadata original_metadata = 11;
+  ImagePixelSize output_pixels = 12;
+}
+
+// Existing classifications and numeric values are unchanged.
+enum PreviewFailureCode {
+  PREVIEW_FAILURE_UNSPECIFIED = 0;
+  PREVIEW_FAILURE_INVALID_INPUT = 1;
+  PREVIEW_FAILURE_VERSION_CHANGED = 2;
+  PREVIEW_FAILURE_NOT_READY = 3;
+  PREVIEW_FAILURE_BUSY = 4;
+  PREVIEW_FAILURE_CANCELLED = 5;
+  PREVIEW_FAILURE_CLOSED = 6;
+  PREVIEW_FAILURE_UNSUPPORTED = 7;
+  PREVIEW_FAILURE_STORAGE = 8;
+  PREVIEW_FAILURE_DERIVATION = 9;
+  PREVIEW_FAILURE_WORKER = 10;
+  PREVIEW_FAILURE_TIMEOUT = 11;
+  PREVIEW_FAILURE_IO = 12;
+  PREVIEW_FAILURE_CAS = 13;
+  PREVIEW_FAILURE_INGEST = 14;
+  PREVIEW_FAILURE_HOST = 15;
+  PREVIEW_FAILURE_JOB = 16;
+  PREVIEW_FAILURE_MEDIA = 17;
+  PREVIEW_FAILURE_TOOL = 18;
+  PREVIEW_FAILURE_UNAVAILABLE = 19;
+}
+
+message PreviewFailure {
+  PreviewFailureCode primary = 1;
+  // All cleanup leaves, in encounter order. At most 31; never truncate.
+  repeated PreviewFailureCode cleanup = 2;
+}
+
+// Emitted only after owned M10/P12 cleanup and process reap have settled.
+// Outcome kind must match operation.request; failed cleanup is never Ready.
+message PreviewFinished {
+  PreviewOperation operation = 1;
+  oneof outcome {
+    ReadyPreview ready = 2;
+    PreviewFailure failed = 3;
+    ReadyTile tile_ready = 4;
+  }
+}
+
+message PreviewEvent {
+  oneof event {
+    PreviewOperation accepted = 1;
+    PreviewFinished finished = 2;
+  }
+}
+
+service ImagePreview {
+  // Exactly Accepted -> Finished -> normal EOF; same authentication and limits.
+  rpc Thumbnail(ThumbnailRequest) returns (stream PreviewEvent);
+  rpc Tile(TileRequest) returns (stream PreviewEvent);
+  // Missing identity alone is not a cleanup acknowledgement.
+  rpc CancelAndWait(PreviewOperation) returns (PreviewFinished);
+}

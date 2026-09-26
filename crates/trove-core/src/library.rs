@@ -1,16 +1,19 @@
 //! Typed Item metadata in Trove's fixed application namespace.
 
+pub mod preview;
+pub mod remux;
+
 use futures::stream::BoxStream;
 use weft_core::{
     ConnectError,
     client::Client,
-    items::{ApplyItems, GetItem, ListItems},
+    items::{ApplyItems, ChildrenWindow, GetItem, ListItems},
 };
 
 pub use weft_core::items::{
-    Item, ItemBatchReceipt, ItemEdge, ItemEntry, ItemFile, ItemKind, ItemList, ItemMutation,
-    ItemMutationResult, ItemOrderTarget, ItemProperties, ItemRef, ItemSpaceKey, ItemSpaceState,
-    ItemSummary, ItemVersion,
+    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemEdge, ItemEntry, ItemFile, ItemKind, ItemList,
+    ItemMutation, ItemMutationResult, ItemOrderTarget, ItemProperties, ItemRef, ItemSpaceKey,
+    ItemSpaceState, ItemSummary, ItemVersion,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +99,22 @@ impl Library {
                 space: self.space(),
                 item_id: parent,
                 after,
+                limit,
+            })
+            .await
+    }
+
+    /// Re-read from the exact live root or Entry identity, including the anchor.
+    /// Directory consumers use 64 rows; the shared limit is 1..=128.
+    pub async fn children_window(
+        &self,
+        anchor: ItemChildrenAnchor,
+        limit: u32,
+    ) -> Result<ItemList, ConnectError> {
+        self.client
+            .item_children_window(ChildrenWindow {
+                space: self.space(),
+                anchor,
                 limit,
             })
             .await
