@@ -4,6 +4,7 @@ mod complete_ack_loss;
 mod complete_loss;
 mod mixed;
 mod obsolete;
+mod prepare_drop;
 mod recovery;
 mod service;
 mod sql_failure;
