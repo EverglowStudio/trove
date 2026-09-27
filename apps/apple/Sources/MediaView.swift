@@ -51,8 +51,19 @@ struct MediaView: View {
                         value("Compressed", "\(state.budget.compressedBytes) bytes", id: "compressed")
                         value("Resources", "\(state.budget.resources)", id: "resources")
                         value("In flight", "\(state.budget.inFlight)", id: "in-flight")
-                        if let close = state.closeResult {
-                            value("Close result", close.error.map { String(describing: $0) } ?? "Success", id: "close-result")
+                        if let close = model.sourceCloseResult {
+                            let failure = close.firstError.map { String(describing: $0) }
+                            let status = failure ?? (close.complete ? "Success" : "Incomplete")
+                            value("Close result", "\(status) · cleanup \(close.cleanupErrors.count) · omitted \(close.omittedCleanupErrors)",
+                                  id: "close-result")
+                        } else if let close = state.closeResult {
+                            let failure = close.firstError.map { String(describing: $0) }
+                            value("Close result", failure.map {
+                                "\($0) · cleanup \(close.cleanupErrors.count) · omitted \(close.omittedCleanupErrors)"
+                            } ?? "Success", id: "close-result")
+                        }
+                        if let close = model.sourceCloseResult, !close.complete {
+                            value("Source cleanup", "Incomplete", id: "source-close-complete")
                         }
                     }
                 }

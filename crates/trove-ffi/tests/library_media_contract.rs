@@ -330,13 +330,46 @@ async fn backend_failure_is_preserved_while_the_product_finishes_other_cleanup()
             sequence: request.sequence,
             generation: request.generation,
             event: BackendEvent::Closed {
-                error: Some(MediaError::Backend),
+                result: MediaCloseResult {
+                    first_error: Some(MediaError::Backend),
+                    cleanup_errors: vec![
+                        MediaError::Integrity,
+                        MediaError::Io,
+                        MediaError::Worker,
+                        MediaError::Io,
+                    ],
+                    omitted_cleanup_errors: 0,
+                },
             },
         })
         .unwrap();
     let report = tokio::time::timeout(WAIT, product.close()).await.unwrap();
     assert_eq!(report.first_error, Some(LibraryError::Media));
+    assert_eq!(
+        report.cleanup_errors,
+        vec![
+            LibraryError::Integrity,
+            LibraryError::Media,
+            LibraryError::Worker,
+            LibraryError::Media
+        ]
+    );
     assert!(!report.media_drained);
+    let media_report = media.close().await.unwrap();
+    assert_eq!(media_report.first_error, Some(MediaError::Backend));
+    assert_eq!(
+        media_report.cleanup_errors,
+        vec![
+            MediaError::Integrity,
+            MediaError::Io,
+            MediaError::Worker,
+            MediaError::Io
+        ]
+    );
+    assert_eq!(media_report.omitted_cleanup_errors, 0);
+    assert_eq!(media.close().await.unwrap(), media_report);
+    assert_eq!(selected.close().await, Err(LibraryError::Media));
+    assert_eq!(media.snapshot().close_result, Some(media_report));
     assert!(
         report.cache_closed && report.client_local_drained && report.client_cleanup_acknowledged
     );
@@ -653,5 +686,85 @@ fn rust_demand(value: ImageDerivativeRequest) -> weft_media::images::ImageDeriva
         reason: value.reason.into(),
         max_edge: value.max_edge,
         recipe_version: value.recipe_version,
+    }
+}
+
+#[tokio::test]
+async fn repeated_media_and_library_close_merge_all_errors_once_through_pruning() {
+    // Exercise both public entry orders against real Library/CAS sessions.
+    for library_first in [false, true] {
+        let h = Harness::open().await;
+        let file = h.import(b"retained-close-report").await;
+        let item = h.add_file("close-report.bin", file.clone(), true).await;
+        let product = h.product().await;
+        let selected_media = selected(&product, &item, &file).await;
+        let media = selected_media.media();
+        let mut requests = media.attach_backend().unwrap();
+        requests.next().await.unwrap().unwrap();
+        let request = media.command(MediaCommand::Close).unwrap();
+        let expected = MediaCloseResult {
+            first_error: Some(MediaError::Integrity),
+            cleanup_errors: vec![MediaError::Io, MediaError::Io, MediaError::Worker],
+            omitted_cleanup_errors: 3,
+        };
+        media
+            .report_backend(BackendReport {
+                sequence: request.sequence,
+                generation: request.generation,
+                event: BackendEvent::Closed {
+                    result: expected.clone(),
+                },
+            })
+            .unwrap();
+        if library_first {
+            assert_eq!(
+                tokio::time::timeout(WAIT, selected_media.close())
+                    .await
+                    .unwrap(),
+                Err(LibraryError::Integrity)
+            );
+        } else {
+            assert_eq!(
+                tokio::time::timeout(WAIT, media.close())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+        }
+        for _ in 0..2 {
+            assert_eq!(media.close().await.unwrap(), expected);
+            assert_eq!(selected_media.close().await, Err(LibraryError::Integrity));
+        }
+        assert_eq!(media.snapshot().close_result, Some(expected.clone()));
+        // Another admission must prune the closed slot; later finish cannot import it again.
+        let sibling = selected(&product, &item, &file).await;
+        sibling.close().await.unwrap();
+        assert_eq!(
+            sibling.media().close().await.unwrap(),
+            MediaCloseResult::default()
+        );
+        let report = tokio::time::timeout(WAIT, product.close()).await.unwrap();
+        assert_eq!(report.first_error, Some(LibraryError::Integrity));
+        assert_eq!(
+            report.cleanup_errors,
+            vec![
+                LibraryError::Media,
+                LibraryError::Media,
+                LibraryError::Worker,
+                LibraryError::Media, // Explicit lossy projection of omitted detail.
+            ]
+        );
+        assert!(!report.media_drained);
+        assert!(
+            report.cache_closed
+                && report.client_local_drained
+                && report.client_cleanup_acknowledged
+        );
+        assert_eq!(product.close().await, report);
+        assert_eq!(selected_media.close().await, Err(LibraryError::Integrity));
+        assert_eq!(media.close().await.unwrap(), expected);
+        assert_eq!(product.close().await, report);
+        h.close().await;
     }
 }

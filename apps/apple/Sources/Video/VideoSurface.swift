@@ -1,9 +1,9 @@
-import AVFoundation
+import QuartzCore
 import SwiftUI
 import WeftMediaApple
 
 struct VideoSurface: UIViewRepresentable {
-    let backend: AppleVideoBackend
+    let backend: MPVVideoBackend
 
     func makeUIView(context: Context) -> SurfaceView {
         SurfaceView(videoLayer: backend.layer)
@@ -16,9 +16,9 @@ struct VideoSurface: UIViewRepresentable {
     static func dismantleUIView(_ view: SurfaceView, coordinator: ()) { view.setVideoLayer(nil) }
 
     final class SurfaceView: UIView {
-        private var videoLayer: AVPlayerLayer?
+        private var videoLayer: CAMetalLayer?
 
-        init(videoLayer: AVPlayerLayer) {
+        init(videoLayer: CAMetalLayer) {
             super.init(frame: .zero)
             backgroundColor = .black
             accessibilityIdentifier = "trove.video-surface"
@@ -27,7 +27,7 @@ struct VideoSurface: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-        func setVideoLayer(_ value: AVPlayerLayer?) {
+        func setVideoLayer(_ value: CAMetalLayer?) {
             if videoLayer === value { return }
             videoLayer?.removeFromSuperlayer()
             videoLayer = value
@@ -40,6 +40,10 @@ struct VideoSurface: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             videoLayer?.frame = bounds
+            let scale = window?.screen.scale ?? traitCollection.displayScale
+            videoLayer?.contentsScale = scale
+            videoLayer?.drawableSize = CGSize(width: max(1, bounds.width * scale),
+                                             height: max(1, bounds.height * scale))
             CATransaction.commit()
         }
     }

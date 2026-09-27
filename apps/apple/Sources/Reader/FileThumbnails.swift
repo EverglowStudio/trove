@@ -15,7 +15,7 @@ private final class ThumbnailEntry {
     func close() async throws {
         var failure: Error?
         do { try await image.close() } catch { failure = error }
-        do { try await media.close() } catch { failure = failure ?? error }
+        do { try await media.close().requireSuccess() } catch { failure = failure ?? error }
         if scoped { url.stopAccessingSecurityScopedResource() }
         if let failure { throw failure }
     }
@@ -62,7 +62,7 @@ final class FileThumbnails: ObservableObject {
                 do {
                     let opened = try await TroveMediaSession.openFile(path: url.path); media = opened
                     if current != revision {
-                        try await opened.close(); media = nil
+                        try await opened.close().requireSuccess(); media = nil
                         if scoped { url.stopAccessingSecurityScopedResource() }; break
                     }
                     let image = try ImagePresentation(media: opened, clock: false) { _ in }
@@ -70,7 +70,7 @@ final class FileThumbnails: ObservableObject {
                     images[url] = image
                     media = nil
                 } catch {
-                    if let media { do { try await media.close() } catch { closeError = String(describing: error) } }
+                    if let media { do { try await media.close().requireSuccess() } catch { closeError = String(describing: error) } }
                     if scoped { url.stopAccessingSecurityScopedResource() }
                 }
             }

@@ -1,8 +1,10 @@
 import type {
-  Api, BackendCapabilities, BackendEvent, BackendRequest, TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
+  Api, BackendCapabilities, BackendEvent, BackendRequest, MediaError, TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
 } from "@trove/media-ui/bindings";
 import type { SourcePresentation } from "./source.ts";
 import { VideoSurface } from "./video/surface.ts";
+import { CloseErrors } from "./close-result.ts";
+import type { BackendCloseResult, SurfaceDisposal } from "./close-result.ts";
 
 type Format = { kind: "Image" | "Video"; mime: string };
 
@@ -15,19 +17,21 @@ export class HtmlSurface {
   private listeners: AbortController | null = null;
   private request: BackendRequest | null = null;
   private format: Format | null = null;
+  private closing: Promise<SurfaceDisposal> | null = null;
+  private acknowledging: Promise<BackendCloseResult> | null = null;
+  private closeResult: BackendCloseResult | null = null;
 
   constructor(private readonly api: Api, private readonly session: TroveMediaSession,
     private readonly source: SourcePresentation, private readonly mount: HTMLElement) {}
 
   async apply(request: BackendRequest): Promise<void> {
+    if (request.target.intent === "Closed") {
+      await this.closeBackend(request);
+      return;
+    }
     if (this.video) return this.video.apply(request);
     const previous = this.request;
     this.request = request;
-    if (request.target.intent === "Closed") {
-      await this.closeSurface();
-      this.report(request, { tag: "Closed", error: null });
-      return;
-    }
     if (["Failed", "Unsupported"].includes(this.session.snapshot().phase)) {
       this.disposeSurface();
       return;
@@ -187,10 +191,48 @@ export class HtmlSurface {
     this.blobLease = null;
   }
 
-  async closeSurface(): Promise<void> {
-    this.disposeSurface();
-    await this.video?.dispose();
-    this.video = null;
+  closeSurface(): Promise<SurfaceDisposal> {
+    return this.closing ??= (async () => {
+      const errors = new CloseErrors<MediaError>();
+      let drained = true;
+      try { this.disposeSurface(); }
+      catch (error) { drained = false; errors.add(this.cleanupError(error)); }
+      if (this.video) {
+        try {
+          const video = await this.video.dispose();
+          errors.merge(video.result);
+          drained &&= video.drained;
+        } catch (error) { drained = false; errors.add(this.cleanupError(error)); }
+      }
+      if (drained) this.video = null;
+      return { result: errors.snapshot(), drained };
+    })();
+  }
+
+  closeBackend(request: BackendRequest, failure: MediaError | null = null): Promise<BackendCloseResult> {
+    return this.acknowledging ??= (async () => {
+      const disposal = await this.closeSurface();
+      const errors = new CloseErrors<MediaError>();
+      if (failure !== null) errors.add(failure);
+      errors.merge(disposal.result);
+      const receipt: BackendCloseResult = { result: errors.snapshot(), drained: disposal.drained,
+        acknowledged: false, acknowledgementError: null };
+      if (receipt.drained) {
+        try {
+          // Final ACK never uses report()'s ordinary stale-event suppression.
+          this.session.reportBackend({ sequence: request.sequence, generation: request.generation,
+            event: { tag: "Closed", result: receipt.result } });
+          receipt.acknowledged = true;
+        } catch (error) { receipt.acknowledgementError = error; }
+      }
+      this.closeResult = receipt;
+      return receipt;
+    })();
+  }
+
+  backendCloseResult(): BackendCloseResult | null { return this.closeResult; }
+  private cleanupError(error: unknown): MediaError {
+    return error instanceof this.api.MediaError ? error : new this.api.MediaError("Browser media cleanup failed", "Backend");
   }
 
   resources(): { elements: number; objectUrls: number; video?: ReturnType<VideoSurface["resources"]>["video"] } {

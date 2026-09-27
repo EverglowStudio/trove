@@ -89,7 +89,8 @@ final class MediaModel: ObservableObject {
     @Published private(set) var hostError: String?
     @Published private(set) var quitting = false
     @Published private(set) var selectionKind = MediaSelectionKind.source
-    @Published private(set) var video: AppleVideoBackend?
+    @Published private(set) var video: MPVVideoBackend?
+    @Published private(set) var sourceCloseResult: SourceCloseResult?
     @Published private(set) var image: ImagePresentation?
     @Published private(set) var comic: ComicPresentation?
     @Published private(set) var lastImageState: ImageState?
@@ -125,6 +126,7 @@ final class MediaModel: ObservableObject {
     private var videoBridge: TroveVideoBridge?
     private var backendStream: UniFfiStream<BackendRequest>?
     private var backendReader: Task<Void, Never>?
+    private var sourceCloseTask: Task<SourceCloseResult, Never>?
     private var transition: Task<Void, Never>?
     private var wantsOpen = false
     private var wantsLibraryOpen = false
@@ -382,7 +384,7 @@ final class MediaModel: ObservableObject {
             request.original = original
             self.libraryMedia = original
             let media = original.media()
-            self.session = media
+            self.holdSource(media)
             self.state = media.snapshot()
             self.libraryInfo = original.info()
             self.sourceName = original.info().displayName
@@ -424,7 +426,7 @@ final class MediaModel: ObservableObject {
                 let route = LibraryMediaRoute(info: info)
                 self.selectionKind = route.kind
                 let media = output.media()
-                self.session = media
+                self.holdSource(media)
                 self.lifecycle = "Opening remux renderer"
                 try await self.attachRenderer(media, comicFormat: route.comicFormat,
                     videoContentType: route.videoContentType)
@@ -640,7 +642,7 @@ final class MediaModel: ObservableObject {
                 if url.startAccessingSecurityScopedResource() { scopedURL = url }
                 opened = try await TroveMediaSession.openFile(path: url.path)
             }
-            session = opened
+            holdSource(opened)
             try await attachRenderer(opened, comicFormat: comicFormat, videoContentType: videoContentType)
         } catch {
             // Once a session exists, the caller drains it through closeRuntime;
@@ -703,7 +705,7 @@ final class MediaModel: ObservableObject {
             let bridge = TroveVideoBridge(session: opened) { [weak self] error in
                 self?.recordRendererError(error)
             }
-            let backend = AppleVideoBackend(bridge: bridge, contentType: videoContentType)
+            let backend = MPVVideoBackend(bridge: bridge)
             let requests = try opened.attachBackend()
             videoBridge = bridge
             video = backend
@@ -711,13 +713,13 @@ final class MediaModel: ObservableObject {
             backendReader = Task { [weak self] in
                 do {
                     for try await request in requests {
-                        backend.submit(try bridge.request(request))
+                        backend.apply(try bridge.request(request))
                     }
                 } catch {
                     self?.recordRendererError(error)
                     // The stream cannot substitute for backend cleanup.
                     if let close = try? opened.command(command: .close), let request = try? bridge.request(close) {
-                        backend.submit(request)
+                        backend.apply(request)
                     }
                 }
             }
@@ -805,17 +807,34 @@ final class MediaModel: ObservableObject {
     }
 
     private func closeSourceRuntime() async throws {
+        if sourceCloseTask == nil {
+            sourceCloseTask = Task { await self.performSourceClose() }
+        }
+        // Dropping an observer cannot cancel the accepted close or lose its report.
+        let result = await sourceCloseTask!.value
+        sourceCloseResult = result
+        try result.requireSuccess()
+    }
+
+    private func holdSource(_ value: TroveMediaSession) {
+        session = value
+        sourceCloseTask = nil
+        sourceCloseResult = nil
+    }
+
+    private func performSourceClose() async -> SourceCloseResult {
         lifecycle = "Closing source"
-        var failure: Error?
+        var host = SourceCloseErrors()
+        let hadSource = session != nil
         libraryMedia?.beginClose()
         await thumbnails.close()
         if let image {
-            do { try await image.close() } catch { failure = error }
+            do { try await image.close() } catch { host.append(error: error) }
             lastImageState = image.state
             self.image = nil
         }
         if let comic {
-            do { try await comic.close() } catch { failure = failure ?? error }
+            do { try await comic.close() } catch { host.append(error: error) }
             self.comic = nil
         }
         // Video/source close retains the existing backend acknowledgement contract.
@@ -823,24 +842,44 @@ final class MediaModel: ObservableObject {
             if let close = try session?.command(command: .close), let bridge = videoBridge {
                 // Direct delivery makes close independent of stream scheduling;
                 // duplicate delivery of the same Rust request is harmless.
-                video?.submit(try bridge.request(close))
+                video?.apply(try bridge.request(close))
             }
-        } catch { failure = failure ?? error }
+        } catch { host.append(error: error) }
         readHandle?.cancel()
         await readWork?.value
         releaseBytes()
         await backendReader?.value
-        await video?.waitUntilClosed()
-        do { try await backendStream?.close() } catch { failure = failure ?? error }
+        let backend = await video?.waitUntilClosed()
+        do { try await backendStream?.close() } catch { host.append(error: error) }
+        if let backend, !backend.acknowledged {
+            // Rust still owns an unreleased backend. Waiting for source.close here
+            // would create a cycle; keep the owner and security scope for diagnosis.
+            lifecycle = "Source close incomplete"
+            return .collected(media: nil, backend: backend, host: host, complete: false)
+        }
         backendReader = nil
         backendStream = nil
         video = nil
         videoBridge = nil
-        do { try await session?.close() } catch { failure = failure ?? error }
+        var media: MediaCloseResult?
+        do { media = try await session?.close() } catch { host.append(error: error) }
+        guard !hadSource || media != nil else {
+            lifecycle = "Source close incomplete"
+            return .collected(media: nil, backend: backend, host: host, complete: false)
+        }
         // Single-media closure never closes the Library, its cache or sibling readers.
-        do { try await libraryMedia?.close() } catch { failure = failure ?? error }
+        // The Library selection observes the same retained media report, rather
+        // than performing another source teardown. Do not merge that report twice.
+        do { try await libraryMedia?.close() }
+        catch let error as LibraryError {
+            // This public method only projects this exact session's retained
+            // report. Its scalar error is not another cleanup operation.
+            if media?.firstError == nil && (media?.omittedCleanupErrors ?? 0) == 0 {
+                host.append(error: error)
+            }
+        } catch { host.append(error: error) }
         await reader?.value
-        do { try await stream?.close() } catch { failure = failure ?? error }
+        do { try await stream?.close() } catch { host.append(error: error) }
         if let session { state = session.snapshot() }
         reader = nil
         stream = nil
@@ -850,14 +889,19 @@ final class MediaModel: ObservableObject {
         readWork = nil
         isOpen = false
         releaseSecurityScope()
-        lifecycle = failure == nil ? "Closed" : "Close failed"
-        if let failure { throw failure }
+        let result = SourceCloseResult.collected(media: media, backend: backend, host: host, complete: true)
+        lifecycle = result.firstError == nil && result.omittedCleanupErrors == 0 ? "Closed" : "Close failed"
+        return result
     }
 
     private func closeLibraryRuntime() async throws {
         library?.beginClose()
         var failure: Error?
         do { try await closeRuntime() } catch { failure = error }
+        if sourceCloseResult?.complete == false {
+            // Keep Library/cache/root ownership while a source lacks its full ACK.
+            throw failure ?? SourceCloseIssue.incomplete
+        }
         if let library {
             // Keep the owner and root scope until pixels, backend Closed, buffers and
             // LibraryMedia have completed. Rust owns cache/Client/Host ordering.

@@ -22,7 +22,8 @@ handwriting declarations; the Unix-only `open_file` is absent from WASM.
 - `report_backend(BackendReport) -> Result<(), MediaError>`
 - `read_at(generation: u64, offset: u64, length: u32, WorkPriority) -> Result<Arc<TroveMediaReadTask>, MediaError>`
 - `reserve_resource(generation: u64, ResourceKind, bytes: u64, WorkPriority) -> Result<Arc<TroveMediaLease>, MediaError>`
-- `renew_source().await`, `close().await -> Result<(), MediaError>`
+- `renew_source().await -> Result<(), MediaError>`
+- `close().await -> Result<MediaCloseResult, MediaError>`
 - `TroveMediaReadTask.cancel()`; one-shot `wait().await -> Result<Arc<TroveMediaBuffer>, MediaError>`
 - `TroveMediaBuffer.generation() -> u64`, `length() -> u32`, `copy_bytes() -> Result<Vec<u8>, MediaError>`
 - `TroveMediaLease.generation() -> Result<u64, MediaError>`, `reserved_bytes() -> Result<u64, MediaError>`,
@@ -31,9 +32,22 @@ handwriting declarations; the Unix-only `open_file` is absent from WASM.
 
 DTOs mirror M01, including source representation/channel, actual observed state,
 capabilities, work priority, budgets and typed errors. `MediaState.close_result`
-is absent while pending, otherwise `MediaCloseResult { error: Option<MediaError> }`.
-`BackendEvent::Closed { error: Option<MediaError> }` uses `None` for successful
-cleanup. This is the only reshaping of the Rust nested `Result<(), MediaError>`.
+is absent while pending, otherwise it contains the same retained
+`MediaCloseResult { first_error: Option<MediaError>, cleanup_errors: Vec<MediaError>,
+omitted_cleanup_errors: u32 }` returned by `close()`. `BackendEvent::Closed
+{ result: MediaCloseResult }` maps these three fields exactly in both domains;
+there is no legacy `error` alias. A delivered `Ok(report)` is not a success claim:
+only no first error, no cleanup errors and zero omitted errors means no errors.
+The outer `Err` is a wait/observation failure that did not deliver the report.
+
+The first error and up to 16 subsequent errors keep their capture order. Equal
+error classes from different boundaries remain distinct. Further cleanup still
+runs and increments the saturating omitted count; a nonzero count means incomplete
+detail. The backend must supply only errors not already accepted by Rust. Rust
+validates the complete report shape before acknowledging backend release; a
+missing first error requires empty cleanup and zero omitted, and cleanup cannot
+exceed 16. FFI conversion never truncates or repairs a malformed backend report.
+Repeated session close observes the same report and does not reclose the source.
 Times are unsigned microseconds. JS uses `bigint` for `u64`; lengths use `number`.
 
 ## Source callback
@@ -108,7 +122,9 @@ Exactly one backend can attach. It must retain the session, execute full desired
 requests and echo **both sequence and generation** with actual platform events.
 To close, issue `MediaCommand::Close`, stop/drain the backend, dispose retained
 buffers/leases, and report `BackendEvent::Closed` for the close request. Await
-session close, drain/close streams and dispose the session. Do not await close
+session close, inspect and retain its report, drain/close streams and dispose the
+session. Only all required owner/stream acknowledgements establish full host
+cleanup; the media report alone does not cover those additional owners. Do not await close
 while retaining an allocation it must wait for. An unattached backend requires
 no synthetic acknowledgment. No backend means no Ready/Playing report: M04's
 native source-only host honestly remains Opening until close; M06 owns playback.
@@ -203,3 +219,21 @@ Native Local without a trusted video Host capability returns Unsupported. Remote
 receipts never become local derivation proofs. See
 [the owned video control contract](src/library/remux/README.md) for cancellation,
 actual track selection and presentation identity requirements.
+
+## MPV-01 close-report source contract
+
+The direct Rust contracts in `tests/media.rs` use the generated UniFFI Record/Enum
+lower/lift path around real session/backend/source cleanup. They cover ordered
+backend and source errors (including equal Io errors), repeated ACK/close,
+malformed report rejection before release, and a full cleanup list with omitted
+detail. Existing resource-held timeouts remain unchanged. The Library contracts
+exercise both close observer orders, pruning, terminal aggregation, selection
+ownership and thumbnail reaping without importing one report twice.
+
+These MPV-01 source changes have only installed-rustfmt and source/hash guards at
+worker handoff. Native/WASM compilation, generated Apple/Web bindings, contract
+execution and platform playback/cleanup remain central validation tasks. Image
+and archive public scalar close APIs remain unchanged; their shared MediaSession
+still retains the complete media report. Source callback close and the Read ABI
+are unchanged. Scalar Library close methods are explicitly first-classification
+projections; see [Library close ownership](src/library/README.md).

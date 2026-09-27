@@ -16,7 +16,8 @@ interface RenewalSessionEvent {
   sequence: string;
   error: string | null;
   thrown: string | null;
-  report: { generation: string; sequence: string; event: string; error: string | null } | null;
+  report: { generation: string; sequence: string; event: string; error: string | null;
+    result: { firstError: string | null; cleanupErrors: (string | null)[]; omittedCleanupErrors: number } | null } | null;
 }
 
 interface RemoveLease {
@@ -129,8 +130,10 @@ export async function observeRenewalSession(page: Page) {
       evidence.events.push({ stage, phase: state.phase, generation: state.generation.toString(),
         sequence: state.sequence.toString(), error: state.error?.variant ?? null, thrown,
         report: report ? { generation: report.generation.toString(), sequence: report.sequence.toString(),
-          event: report.event.tag, error: report.event.tag === "Failed" || report.event.tag === "Closed"
-            ? report.event.error?.variant ?? null : null } : null });
+          event: report.event.tag, error: report.event.tag === "Failed" ? report.event.error.variant ?? null : null,
+          result: report.event.tag === "Closed" ? { firstError: report.event.result.firstError?.variant ?? null,
+            cleanupErrors: report.event.result.cleanupErrors.map(error => error.variant ?? null),
+            omittedCleanupErrors: report.event.result.omittedCleanupErrors } : null } : null });
     };
     const renew = session.renewSource.bind(session);
     session.renewSource = async options => {
@@ -263,7 +266,10 @@ export async function observeRemoveWindow(page: Page) {
       evidence.updatingAtRequest = this.updating;
       sampleLease("remove-return");
       if (evidence.mode === "close") {
-        void window.__troveMedia.close().then(() => { evidence.closeComplete = true; sampleLease("close-complete"); });
+        void window.__troveMedia.close().then(() => {
+          evidence.closeComplete = window.__troveMedia.inspect().closeComplete;
+          sampleLease("close-complete");
+        });
       } else {
         const request = window.__troveMedia.session()!.command({ tag: "Seek", positionUs: 750_000n });
         evidence.commandGeneration = request.generation.toString();

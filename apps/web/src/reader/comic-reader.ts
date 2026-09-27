@@ -1,4 +1,5 @@
-import type { Api, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, MediaError, TroveMediaSession } from "@trove/media-ui/bindings";
+import { CloseErrors } from "../close-result.ts";
 import type { ComicDirection, ComicFormat, ComicInfo, ComicIndexPage, ComicMode, ComicReaderState,
   ComicTurn, TroveComicPage, TroveComicSession } from "./bindings.ts";
 import { BrowserImageView } from "./image-view.ts";
@@ -21,6 +22,7 @@ export class BrowserComicReader {
   private cancelling = false;
   private closing: Promise<void> | null = null;
   private failure: unknown = null;
+  private mediaCloseErrors = new CloseErrors<MediaError>();
   private renderedGeneration: bigint | null = null;
   private stripAnchorGeneration: bigint | null = null;
   private stripSlot = 0;
@@ -87,10 +89,20 @@ export class BrowserComicReader {
     for (const page of pages) page.image.beginClose();
     for (const page of pages) {
       try { await page.image.close(); } catch (error) { this.report(error); }
-      try { await page.media.close(); } catch (error) { this.report(error); }
+      try { await this.closeMedia(page.media); } catch (error) { this.closeFailed(error); }
       page.media.dispose();
       page.page.dispose();
     }
+  }
+  private closeFailed(error: unknown): void {
+    // A retained close error is not an ordinary stale/cancelled page event.
+    this.failure ??= error;
+    if (!this.closed) this.issue(error);
+  }
+  private async closeMedia(media: TroveMediaSession): Promise<void> {
+    const result = await media.close();
+    this.mediaCloseErrors.merge(result);
+    if (result.firstError !== null) this.closeFailed(result.firstError);
   }
   private async renderLatest(): Promise<void> {
     while (this.pending && !this.closed) {
@@ -135,7 +147,7 @@ export class BrowserComicReader {
           page = await this.comic.openPage(rank);
           media = page.media();
           if (this.closed || page.generation() !== this.comic.snapshot().generation) {
-            await media.close(); media.dispose(); media = null; page.dispose(); page = null; break;
+            await this.closeMedia(media); media.dispose(); media = null; page.dispose(); page = null; break;
           }
           const image = new BrowserImageView(this.api, media, cell, value => {
             if (this.closed || this.current.reader?.generation !== state.generation) return;
@@ -149,7 +161,7 @@ export class BrowserComicReader {
           this.pages.push({ page, media, image });
           page = null; media = null;
         } catch (error) {
-          if (media) { try { await media.close(); } catch (closeError) { this.report(closeError); } media.dispose(); }
+          if (media) { try { await this.closeMedia(media); } catch (closeError) { this.closeFailed(closeError); } media.dispose(); }
           page?.dispose();
           if (this.closed) { this.report(error); break; }
           if (this.comic?.snapshot().generation !== state.generation) break;
@@ -251,5 +263,6 @@ export class BrowserComicReader {
     this.comic?.dispose(); this.comic = null;
     if (this.failure) throw this.failure;
   }
-  resources() { return { elements: this.pages.reduce((sum, page) => sum + page.image.resources().elements, 0), objectUrls: 0 }; }
+  resources() { return { elements: this.pages.reduce((sum, page) => sum + page.image.resources().elements, 0), objectUrls: 0,
+    mediaCloseResult: this.mediaCloseErrors.snapshot() }; }
 }

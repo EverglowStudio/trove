@@ -1,5 +1,5 @@
 import { ready } from "@trove/media-ui/bindings";
-import type { Api, LibraryEntry, MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, LibraryEntry, MediaCloseResult, MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession } from "@trove/media-ui/bindings";
 import { createSource } from "./source.ts";
 import type { SourcePresentation, SourceInput } from "./source.ts";
 import { HtmlSurface } from "./surface.ts";
@@ -9,6 +9,17 @@ import { BrowserImageView } from "./reader/image-view.ts";
 import { BrowserComicReader } from "./reader/comic-reader.ts";
 import type { ComicViewState } from "./reader/comic-reader.ts";
 import type { ComicFormat, ComicMode, ComicDirection, ComicTurn } from "./reader/bindings.ts";
+import { CloseErrors } from "./close-result.ts";
+import type { BackendCloseResult } from "./close-result.ts";
+
+type SourceCloseResult = ReturnType<CloseErrors<unknown>["snapshot"]> & {
+  media: MediaCloseResult | null;
+  backend: BackendCloseResult | null;
+  host: ReturnType<CloseErrors<unknown>["snapshot"]>;
+  backendStreamError: unknown;
+  libraryObservationError: unknown;
+  complete: boolean;
+};
 
 interface HostView {
   runtime: "loading" | "ready" | "unavailable";
@@ -36,7 +47,10 @@ interface Attachment {
   dispatch: Promise<void>;
   retiring: boolean;
   cancellingStreams: boolean;
-  streamFailure: unknown;
+  streamErrors: CloseErrors<unknown>;
+  backendStreamError: unknown;
+  backendStreamReported: boolean;
+  closing: Promise<SourceCloseResult> | null;
 }
 interface PreviewOperation {
   attachment: Attachment;
@@ -56,6 +70,7 @@ export class WebMediaHost {
   private listeners = new Set<() => void>();
   private lifecycle: Promise<void> = Promise.resolve();
   private lastSource: SourcePresentation | null = null;
+  private lastClose: SourceCloseResult | null = null;
   private stopped = false;
   private boot = ready.then(value => {
     this.api = value.trove_ffi;
@@ -90,6 +105,7 @@ export class WebMediaHost {
       if (!this.api || this.stopped) return;
       try { await this.closeActive(); }
       catch (error) { this.publish({ issue: `The previous media closed with an error. ${this.describe(error)}` }); }
+      if (this.active) return;
       const source = createSource(this.api, input);
       let session: TroveMediaSession;
       try { session = this.api.TroveMediaSession.openSource(source.callback); }
@@ -107,6 +123,7 @@ export class WebMediaHost {
       if (this.api && !this.stopped && mount.isConnected && isCurrent()) {
         try { await this.closeActive(); }
         catch (error) { this.publish({ issue: `The previous media closed with an error. ${this.describe(error)}` }); }
+        if (this.active) { try { await media.close(); } finally { media.dispose(); } return; }
       }
       await this.attachLibrary(media, mount, isCurrent);
     });
@@ -278,9 +295,11 @@ export class WebMediaHost {
     const attachment: Attachment = {
       session, source, libraryMedia, surface: null, image: null, comic: null, states: session.states(), requests: null,
       statePump: Promise.resolve(), backendPump: Promise.resolve(), dispatch: Promise.resolve(),
-      retiring: false, cancellingStreams: false, streamFailure: null,
+      retiring: false, cancellingStreams: false, streamErrors: new CloseErrors(), backendStreamError: null,
+      backendStreamReported: false, closing: null,
     };
     this.active = attachment;
+    this.lastClose = null;
     this.lastSource = source;
     this.publish({ state: session.snapshot(), image: null, comic: null, route: "source", selectedId: id,
       libraryInfo: libraryMedia?.info() ?? null });
@@ -319,7 +338,7 @@ export class WebMediaHost {
     } catch (error) {
       if (attachment.retiring && error instanceof this.api!.MediaError
         && ["Cancelled", "Stale", "Closed"].includes(error.variant ?? "")) return;
-      attachment.streamFailure ??= error;
+      attachment.streamErrors.add(error);
       if (this.active === attachment) this.publish({ issue: this.describe(error) });
     }
   }
@@ -330,24 +349,28 @@ export class WebMediaHost {
         if (this.active === attachment) this.publish({ state });
       }
     } catch (error) {
-      this.streamFailed(attachment, error, false);
+      await this.streamFailed(attachment, error, false);
     }
   }
 
   private async consumeBackend(attachment: Attachment): Promise<void> {
     try {
-      for await (const request of attachment.requests!) await attachment.surface!.apply(request);
+      for await (const request of attachment.requests!) {
+        await attachment.surface!.apply(request);
+        if (request.target.intent === "Closed") return;
+      }
     } catch (error) {
-      this.streamFailed(attachment, error, true);
+      await this.streamFailed(attachment, error, true);
     }
   }
 
-  private streamFailed(attachment: Attachment, error: unknown, backend: boolean): void {
+  private async streamFailed(attachment: Attachment, error: unknown, backend: boolean): Promise<void> {
     // Cancelling an in-flight next() rejects with the runtime's typed signal.
     // Suppress it only after this attachment explicitly cancels its streams.
     if (attachment.cancellingStreams && this.api && error instanceof this.api.UniffiError
       && error.errorName === "UniffiCancelled") return;
-    attachment.streamFailure ??= error;
+    if (backend) attachment.backendStreamError = error;
+    else attachment.streamErrors.add(error);
     if (this.active !== attachment) return;
     if (backend && !attachment.cancellingStreams) {
       // A failed backend pump cannot consume the Close request. Release its
@@ -356,15 +379,10 @@ export class WebMediaHost {
         if (attachment.session.snapshot().closeResult === null) {
           const request = attachment.session.command({ tag: "Close" });
           const workerError = new this.api!.MediaError("Browser backend stream failed", "Worker");
-          void attachment.surface!.closeSurface().catch(closeError => {
-            attachment.streamFailure ??= closeError;
-          }).then(() => {
-            try { attachment.session.reportBackend({ sequence: request.sequence, generation: request.generation,
-              event: { tag: "Closed", error: workerError } }); }
-            catch (closeError) { attachment.streamFailure ??= closeError; }
-          });
+          const closed = await attachment.surface!.closeBackend(request, workerError);
+          attachment.backendStreamReported = closed.result.firstError === workerError;
         }
-      } catch (closeError) { attachment.streamFailure ??= closeError; }
+      } catch (closeError) { attachment.streamErrors.add(closeError); }
     }
     if (attachment.retiring) return;
     const preview = this.preview;
@@ -397,42 +415,87 @@ export class WebMediaHost {
   }
 
   private async closeActive(attachment: Attachment | null = this.active): Promise<void> {
-    if (!attachment || this.active !== attachment) return;
+    if (attachment && this.active !== attachment && !attachment.closing) return;
+    const result = attachment ? await (attachment.closing ??= this.drainAttachment(attachment)) : this.lastClose;
+    if (result) {
+      // Retain the full receipt before the existing UI's scalar projection.
+      this.lastClose = result;
+      if (result.firstError !== null) throw result.firstError;
+      if (!result.complete) throw new Error("Media close is incomplete");
+    }
+  }
+
+  private async drainAttachment(attachment: Attachment): Promise<SourceCloseResult> {
     attachment.retiring = true;
-    let failure: unknown = null;
+    const host = new CloseErrors<unknown>();
+    let media: MediaCloseResult | null = null;
+    let backend: BackendCloseResult | null = null;
+    let libraryObservationError: unknown = null;
+    const receipt = (complete: boolean): SourceCloseResult => {
+      host.merge(attachment.streamErrors);
+      const errors = new CloseErrors<unknown>();
+      if (media) errors.merge(media);
+      else if (backend) errors.merge(backend.result);
+      // The recovery Closed carries the Worker projection of this same pump
+      // failure. Keep its raw cause separately instead of counting it twice.
+      if (!attachment.backendStreamReported && attachment.backendStreamError !== null) host.add(attachment.backendStreamError);
+      errors.merge(host);
+      return { ...errors.snapshot(), media, backend, host: host.snapshot(), backendStreamError: attachment.backendStreamError,
+        libraryObservationError, complete };
+    };
     try {
       // A classifier may be waiting on a real Range read. Cancel it before
       // awaiting dispatch; never serialize Close behind a blocked opening read.
       if (!attachment.surface && !attachment.image && !attachment.comic) {
-        try { attachment.session.command({ tag: "Close" }); } catch (error) { failure ??= error; }
+        try { attachment.session.command({ tag: "Close" }); } catch (error) { host.add(error); }
       }
       await attachment.dispatch;
       // Source-only image/page resources must drain before the parent media.
       if (attachment.image) {
-        try { await attachment.image.close(); } catch (error) { failure ??= error; }
+        try { await attachment.image.close(); } catch (error) { host.add(error); }
       }
       if (attachment.comic) {
-        try { await attachment.comic.close(); } catch (error) { failure ??= error; }
+        try { await attachment.comic.close(); } catch (error) { host.add(error); }
       }
-      // Video retains its pump until Rust receives real Closed acknowledgement.
-      await attachment.session.close();
-    } catch (error) { failure ??= error; }
-    finally {
-      if (this.active === attachment) this.publish({ state: attachment.session.snapshot() });
-      attachment.cancellingStreams = true;
-      const streams = await Promise.allSettled([attachment.states.cancel(), attachment.requests?.cancel()]);
-      await Promise.all([attachment.statePump, attachment.backendPump]);
-      try { await attachment.surface?.closeSurface(); } catch (error) { failure ??= error; }
+      if (attachment.surface) {
+        if (!attachment.surface.backendCloseResult()) attachment.session.command({ tag: "Close" });
+        await attachment.backendPump;
+        backend = attachment.surface.backendCloseResult();
+        if (!backend?.acknowledged) {
+          host.add(backend?.acknowledgementError ?? new Error("Browser backend close was not acknowledged"));
+          // Keep this owner and its streams. No Rust release is fabricated, and
+          // no waiter is started behind an ACK that can no longer arrive.
+          return receipt(false);
+        }
+      }
+      media = await attachment.session.close();
+    } catch (error) { host.add(error); return receipt(false); }
+    let complete = true;
+    try { if (this.active === attachment) this.publish({ state: attachment.session.snapshot() }); }
+    catch (error) { host.add(error); complete = false; }
+    attachment.cancellingStreams = true;
+    const streams = await Promise.allSettled([
+      Promise.resolve().then(() => attachment.states.cancel()),
+      Promise.resolve().then(() => attachment.requests?.cancel()),
+    ]);
+    for (const result of streams) if (result.status === "rejected") { host.add(result.reason); complete = false; }
+    const pumps = await Promise.allSettled([attachment.statePump, attachment.backendPump]);
+    for (const result of pumps) if (result.status === "rejected") { host.add(result.reason); complete = false; }
+    try { await attachment.libraryMedia?.close(); } catch (error) {
+      // LibraryMedia.close observes this same session and projects its first
+      // error. Retain that observation without counting the media error twice.
+      libraryObservationError = error;
+      if (!(media.firstError !== null && error instanceof this.api!.LibraryError)) host.add(error);
+    }
+    if (complete) {
       attachment.source.file = null;
       attachment.source.videoSubtitles = [];
-      try { await attachment.libraryMedia?.close(); } catch (error) { failure ??= error; }
-      attachment.session.dispose();
-      attachment.libraryMedia?.dispose();
-      if (this.active === attachment) this.active = null;
-      for (const result of streams) if (result.status === "rejected" && !failure) failure = result.reason;
-      failure ??= attachment.streamFailure;
+      for (const dispose of [() => attachment.session.dispose(), () => attachment.libraryMedia?.dispose()]) {
+        try { dispose(); } catch (error) { host.add(error); complete = false; }
+      }
+      if (complete && this.active === attachment) this.active = null;
     }
-    if (failure) throw failure;
+    return receipt(complete);
   }
 
   shutdown(): Promise<void> {
@@ -479,8 +542,12 @@ export class WebMediaHost {
       runtime: this.view.runtime, phase: this.view.state?.phase ?? null,
       generation: this.view.state?.generation.toString() ?? null,
       observedPositionUs: this.view.state?.observedPositionUs?.toString() ?? null,
-      closeError: this.view.image?.closeError?.variant ?? this.view.state?.closeResult?.error?.variant ?? null,
-      closeComplete: this.view.state?.closeResult !== null && this.view.state?.closeResult !== undefined,
+      closeError: this.lastClose?.media?.firstError?.variant ?? this.view.state?.closeResult?.firstError?.variant
+        ?? this.view.image?.closeError?.variant
+        ?? (this.api && this.lastClose?.firstError instanceof this.api.MediaError ? this.lastClose.firstError.variant : null),
+      closeResult: this.view.state?.closeResult ?? null,
+      sourceCloseResult: this.lastClose,
+      closeComplete: this.lastClose?.complete ?? false,
       budget: budget ? { compressed: budget.compressedBytes.toString(), decoded: budget.decodedBytes.toString(),
         inFlight: budget.inFlight, resources: budget.resources } : null,
       source: this.lastSource?.counters ? { ...this.lastSource.counters } : null,

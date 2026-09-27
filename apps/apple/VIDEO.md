@@ -1,48 +1,56 @@
-# M06 Apple video
+# Apple video: libmpv
 
-This adapter connects the shared `WeftMediaApple` package to the existing
-generated `TroveMediaSession`. No FFI signature or Rust media state machine is
-changed. Central validation on 2026-09-20 passed three shared range contracts and
-nine real AVFoundation contracts, plus iOS 27 Simulator and macOS 27 Catalyst
-builds and actual UI execution. The simulator exercised the five M02 video inputs;
-Catalyst exercised 4K, original MKV and a separately recorded Apple-compatible
-multi-track derivative. Original MKV returned Unsupported on both. The derivative
-copied video/audio and converted subtitles; it does not establish original MKV
-support or integration with the production M10 pipeline. The complete source,
-binary, input and evidence matrix is recorded in the workspace
-[M06 acceptance](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/M06-acceptance.md).
+Apple video uses Weft's `MPVVideoBackend` as its sole playback backend, connected
+to the generated `TroveMediaSession` through `TroveVideoBridge`. mpv owns decoding
+and A/V timing; Rust owns the pinned source, intent, sequence, generation, budgets,
+errors and source close. The public native `stream_cb` API reads opaque tokens,
+not local paths or remote URLs. OpenGL render calls use ANGLE Metal and a
+`CAMetalLayer`. There is no AVPlayer/resource-loader fallback.
 
-`MediaSelectionKind` routes images before `attachBackend`; M08's ImageSession must
-own those source-only sessions exclusively. Ordinary data uses the M04 read page.
-Only the video route attaches the AVFoundation backend. File extensions select a
-route, not support; actual byte signatures and AVFoundation metadata produce
-capabilities. `.mkv` is attempted honestly rather than renamed or declared playable.
-M08 confirmed this boundary. Image probe/load failure must never fall through to
-video. Its separately owned image route patch is integrated only after the new
-image bindings are generated; this candidate intentionally imports no image types.
+MPV-01 passed the actual Catalyst and Simulator minimum loop with Rust reads,
+H.264/High10, visible output, digital application audio, seek and complete close.
+The [MPV-01 acceptance](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/MPV-01-acceptance.md)
+records its exact source and limits, including the unexplained first Catalyst
+audio gap. MPV-02's source retirement and migrated contracts require separate
+central execution. MPV-03 covers the original video matrix and performance
+changes; no historical result is relabeled as a new-backend PASS.
 
-The product maps full Rust requests and actual platform reports. A sampled decoded
-frame is counted only when a new native output buffer exists and AVPlayerLayer is
-ready; actual on-screen output still requires observation. Pixels never cross
-UniFFI. Hardware decode, decoder scratch, GPU allocations and seamless renewal stay
-unknown. The shared byte channel reserves copies before allocation, reads at most
-256 KiB and retains native NSData/Rust leases through actual last release. The
-1/2/14/15-byte contracts cover Swift Data's inline-storage boundary.
+The archived [M06 acceptance](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/M06-acceptance.md)
+remains the record for the old AVFoundation backend, including Unsupported for
+original MKV and the separately derived Apple-compatible track sample. That
+historical restriction is not a claim about MPV. The original MP4/MKV bytes remain
+the acceptance inputs; no renamed or converted derivative substitutes for them.
 
-Background entry uses M04's finite cleanup task: the native player, loading work
-and supplied bytes are released before Rust closes. Foreground opens a new paused
-session for the same selected URL; it does not claim background playback or resume
-the prior position. FileProvider's genuine ctime changes still yield SourceChanged.
-Reopening is explicit; no existing session silently changes its version.
+`MediaSelectionKind` routes images before backend attachment, leaving their
+source-only sessions to ImageSession. Generic data uses the read page. Only the
+video route attaches MPV. Extensions select a route, not decoding capability;
+actual native container/codec observations produce capabilities. Image failures
+do not fall through to video.
+
+A frame observation requires the native rendered-frame count to advance for the
+current generation. It is not scan-out, FPS or a physical-display timing sample.
+Pixels do not cross UniFFI. Hardware decode, decoder scratch, GPU allocations and
+seamless network renewal remain unknown. `videotoolbox-copy` is a request, not
+proof of hardware use; software decode such as High10 never implies automatic
+transcoding. Each original Rust read is at most 256 KiB. VideoBytes retains the
+Rust buffer and host lease through actual last release, including 1/2/14/15-byte
+allocations, and checks the lease before and after copying into a native callback.
+
+Background entry closes the native owner and drains its read/render/byte work
+before Rust source close and security-scope release. Foreground opens a new paused
+session for the same selected URL. It does not resume the old position or provide
+background playback. FileProvider ctime changes still yield SourceChanged;
+reopening is explicit and never retargets an existing session.
 
 ## Central source and build order
 
 First publish Weft with `apple/WeftMedia`, then pin Trove's platform dependencies
-and Cargo.lock to the coordinator's full revision. Integrate the coordinator's
-`native-file-bindings` feature/public-module change in `trove-ffi` before generating.
-The Apple command explicitly passes `--cargo-feature native-file-bindings`; Web
+and Cargo.lock to the coordinator's full revision. The Apple command explicitly passes `--cargo-feature native-file-bindings`; Web
 does not. The generator and shared Swift package both come from the actual Cargo
-source. Neither M06 worktree path is embedded in production orchestration.
+source. No candidate worktree path is embedded in production orchestration. The fixed
+30-XCFramework/header closure must be staged and verified by the native build
+entry before consuming the package; AVFoundation/AudioToolbox/VideoToolbox remain
+platform links, independently of retiring the old player.
 
 Run these sequentially from the integrated Trove root, with centrally assigned
 shared caches and an already installed simulator. Do not run beside another build.
@@ -64,36 +72,71 @@ restore `-sdk macosx` or copy object files between configuration directories.
 
 ## Real executable contracts
 
-The `TroveVideoTests` target writes a small changing H.264 MP4 into an isolated
-temporary directory during its test run, then opens it through real Rust
-LocalFileSource and the official generated FFI. It does not fabricate Playing or
-Presented events. Tests cover:
+`VideoFixture.swift` still uses AVAssetWriter to write a real changing 90-frame,
+160×96 H.264 MP4 into an isolated temporary directory. AVFoundation and the
+platform audio/video frameworks remain linked. Tests open those bytes through
+Rust LocalFileSource and the official generated FFI; no Playing, seek completion,
+frame event or Rust read error is fabricated.
 
-- AVFoundation open, time/frame availability growth, pause, latest seek, 2× rate,
-  real end notification and complete release;
-- successive seeks followed by close, with no later state/frame publication;
-- native data retained across close, including short allocations, before actual
-  release returns Rust resources and bytes to zero;
-- image/source routing that excludes video attachment;
-- changed native file version refusing byte publication and retaining its error;
-- corrupt movie rejection without playback, followed by resource cleanup.
+`AppleVideoContracts` retains the six original behaviors on MPV:
 
-`AppleVideoInterleavingContracts` adds three contracts for the two M06 R1 fixes.
-It holds the existing request pump after real Rust commands, without changing the
-FFI, adapter API or production scheduling. A real completed seek is first reported
-under S after Rust accepts S+1 in the same generation; the contract requires a
-Stale rejection followed by an accepted completion for S+1 and exit from Seeking.
-Two loader contracts hold an actual native read's FFI waiter, let Rust advance the
-generation for seek or track selection, and return real Stale/Cancelled before
-delivering the new request. Both must keep the native item healthy, continue
-seek/track/play using the identical player/item/asset, and close with zero retained
-resources and no close error. The existing six contracts and 15-second predicate
-deadline are unchanged. These new contracts are prepared, not yet executed.
+- actual open/play/frame growth/pause/latest seek/2× rate/natural end/full close;
+- rapid successive seeks followed by close with no late state/frame publication;
+- real Rust bytes retained across close until actual last release, including
+  the original 1/2/14/15/1024-byte cases;
+- image/generic source routing excluding video;
+- a real native file-version change refusing byte publication and retaining
+  SourceChanged through full close;
+- corrupt movie rejection without capabilities or frames, retaining its actual
+  failure through close and releasing every budget.
 
-After the simulator project build, run the dedicated test scheme centrally:
+The migrated range suite still covers all three original behaviors. Two package
+contracts execute MPV's real stream callbacks: a one-byte first read at offset 17
+must leave the full 9,000,000-byte pinned end reachable by bounded subsequent
+reads, and finite reads clamp only at EOF while invalid seeks/zero-capacity reads
+and a UInt64.max-sized source are rejected. MPV capacities are unsigned, so no
+signed negative length or AVFoundation all-data-to-end flag exists in this API.
+
+The third range behavior moved to the real product bridge as
+`AppleVideoContracts.testContainerObservationUsesBytesNotFilename`: the unchanged
+writer's MP4 is renamed to MKV, and the existing original M02 Matroska sample
+is copied byte-for-byte under an MP4 name. The test requires native container
+capabilities, never a local signature-parser answer. Central execution
+must provide `TROVE_MPV_EBML_CONTRACT_FILE` pointing to the pinned original
+`tracks.mkv`; an absent input fails, not skips. MPV's native Matroska and libavformat
+symbolic names identify the same container; unknown, MP4 or extension-only answers
+fail. The corrupt-movie test preserves the unknown-byte rejection. This relocation
+leaves 12 migrated contracts: two range, seven product and three interleaving.
+
+`AppleVideoInterleavingContracts` holds the existing request pump after real Rust
+commands. One actual PLAYBACK_RESTART seek completion under S is reported after
+Rust accepts S+1 in the same generation. It must be rejected as Stale, then the
+same completed position must be accepted for S+1 with exit from Seeking. Two more
+contracts hold actual Rust read waiters during opening, advance generation for
+seek or track selection, and return actual Stale/Cancelled before new delivery.
+They still require healthy recovery, seek/track/play and an error-free full close.
+
+MPV generation changes intentionally retire old cookies and reload the same pinned
+source. The former identical AVPlayer/item/asset assertions are replaced by the
+same Rust session/source and MPV backend/layer identities, plus actual reads and
+frames from the new generation. Native failures must remain empty in these healthy
+interleavings; the backend independently retains any real END_FILE ERROR, so an
+unexpected error is a failure to resolve, not an allowed suppression. No deadline
+or seek precision is relaxed: predicates remain 15 seconds with 10 ms polling,
+seek error remains below 100 ms, and post-close stability remains 150 ms.
+
+Both product harnesses require actual backend drain, successful ACK, no native
+cleanup error/overflow, full typed Rust close and zero resources, in-flight work,
+compressed and decoded bytes. A missing ACK does not permit awaiting Rust source
+close behind the rejected backend release. Native close and Rust source close are
+separate owned results.
+
+After central generation and build, execute the dedicated UI-hosted test scheme
+on Simulator and Catalyst. For Simulator, retain the existing process allowance:
 
 ```sh
 export TROVE_SIMULATOR='<installed simulator UDID>'
+export TROVE_MPV_EBML_CONTRACT_FILE='<pinned original M02 tracks.mkv>'
 xcodebuild -workspace apps/apple/Trove.xcworkspace -scheme TroveVideoContracts \
   -configuration Debug -destination "platform=iOS Simulator,id=$TROVE_SIMULATOR" \
   -derivedDataPath apps/apple/.build/DerivedData-video-tests -jobs 2 \
@@ -102,91 +145,41 @@ xcodebuild -workspace apps/apple/Trove.xcworkspace -scheme TroveVideoContracts \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO test
 ```
 
-For the focused R1 run, add
-`-only-testing:TroveVideoTests/AppleVideoInterleavingContracts` to the same command.
-Keep the full original scheme run for the existing real I/O, SourceChanged and
-close-error contracts; do not replace it with the focused run or increase its
-timeouts to accept a failure.
+The coordinator must forward the fixture environment to the actual XCTest runner
+and use a path readable in that target's environment. The product target includes
+the existing native MPV suites and RangeContracts. Select RangeContracts
+explicitly when checking the byte-range boundary. Use existing MPVProductContracts H.264/High10 manifest inputs without
+changing its contract. Record actual source/dependency hashes, inputs, commands,
+versions and xcresult. Compilation, skipped fixture tests and source inspection
+do not establish passing runtime or close evidence.
 
-Record the command, tool versions, source hashes and xcresult. A test failure or
-timeout is not a passed close contract. The shared package has three separate
-RangeContracts; its README contains the central command. Tests using a native
-output/layer establish decoder observations, not physical display latency or FPS.
+## Original samples and actual UI
 
-## Original M02 samples and actual UI
-
-Use the workspace's immutable corpus
+Use the immutable workspace corpus
 `.artifacts/media-fixtures/m02-synthetic-v1/video/`: `1080p.mp4`, `4k.mp4`,
-`long-gop.mp4`, `vfr.mp4` and `tracks.mkv` (confirm actual manifest paths before
-staging). Keep original manifest SHA-256
-`13c00a851e0c8b1dbf2787051d0a31098a74d28cd797d5f571c45897e2ac11f7`
-with results. Copy selected fixtures only into the coordinator's isolated simulator
-FileProvider directory, then select them through the real system picker. No test
-helper calls MediaModel.select internally.
+`long-gop.mp4`, `vfr.mp4` and `tracks.mkv`, checking actual manifest paths before
+staging. Preserve manifest SHA-256
+`13c00a851e0c8b1dbf2787051d0a31098a74d28cd797d5f571c45897e2ac11f7`.
+MPV-03 evaluates these originals without substituting the old converted track
+fixture or assuming support from a filename.
 
-Install/launch the separately signed simulator App using [the host commands](README.md#simulator-validation).
-For video, use fresh snapshots and these stable controls; wait for scroll
-deceleration before tapping so a tap does not merely stop scrolling:
+Install and launch the separately signed App using [the host commands](README.md).
+Choose the staged input through the actual system picker. Observe native frames
+and position before and after play, pause and seek; a button tap or increasing
+counter alone is not visible playback. Controls retain `trove.video-play`,
+`trove.video-pause`, `trove.video-seek-seconds`, `trove.video-seek`,
+`trove.video-rate`, `trove.video-audio` and `trove.video-subtitle`. Compare observed
+Rust rate/track/position with the input's actual facts and requested control.
+Digital audio, visible subtitle, physical speaker output and timing measurements
+have different evidence scopes.
 
-```sh
-sim-use ui --device "$TROVE_SIMULATOR" --no-raw --json
-sim-use tap --id trove.choose --device "$TROVE_SIMULATOR" --json
-# Select the staged sample in the actual system picker, then take a fresh snapshot.
-sim-use tap --id trove.video-play --device "$TROVE_SIMULATOR" --json
-sim-use ui --device "$TROVE_SIMULATOR" --no-raw --json
-sim-use tap --id trove.video-pause --device "$TROVE_SIMULATOR" --json
-sim-use tap --id trove.video-seek-seconds --device "$TROVE_SIMULATOR" --json
-sim-use paste '1.500' --replace --device "$TROVE_SIMULATOR" --json
-sim-use tap --id trove.video-seek --device "$TROVE_SIMULATOR" --json
-sim-use screenshot --device "$TROVE_SIMULATOR" --output .artifacts/apple/video-seek.png --json
-```
+Close during active playback and rapid seeks, select a different file, reopen,
+and exercise real background/foreground and cooperative Catalyst Quit. Record
+source identity/version, generation, actual reads/observations, native close/ACK,
+Rust close and final compressed/decoded/resources/in-flight zero. Preserve any
+SourceChanged or other failed attempt separately from a successful explicit reopen.
 
-Compare observed position with the requested time and that fixture's PTS, and
-visually inspect the native surface. Observe changing frames/time in separate
-snapshots; a button tap, timer callback or growing counter alone is not visible
-playback. Rate/track controls are `trove.video-rate`, `trove.video-audio`,
-`trove.video-subtitle`. Read observed Rust track IDs/rate as well as selecting a
-desired control, and verify the audible language/visible subtitle where available.
-The replace/paste command uses the simulator's connected hardware keyboard. For
-a soft-keyboard-only session use sim-use's edit-menu paste with
-`--via-menu --target-id trove.video-seek-seconds`, selecting existing text in the
-actual UI first. Do not count an unchanged draft or receipt as a completed seek.
-
-Close during active playback and rapid seeks, switch to a different file, reopen,
-and exercise actual Safari background/foreground. Record process identity, selected
-source/version, fresh capabilities, actual reads/observations and final
-compressed/decoded/resources/in-flight zero. Preserve any SourceChanged failure
-separately from a successful explicit reopen.
-
-The original multi-track input is Matroska with H.264, two AAC tracks and SubRip.
-Record AVFoundation's actual result first. If unsupported, preserve that matrix
-entry. A **separate derived test input** can isolate Apple-compatible audio and
-subtitle controls without claiming original MKV support. For the coordinator only:
-
-```sh
-mkdir -p .artifacts/apple/m06-derived
-ffmpeg -nostdin -n -threads 2 \
-  -i "$WEFT_WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1/video/tracks.mkv" \
-  -map 0:v:0 -map 0:a -map 0:s:0 -c:v copy -c:a copy -c:s mov_text \
-  -movflags +faststart .artifacts/apple/m06-derived/tracks.mp4
-```
-
-Record original/output hashes, exact tool version and command. Video/audio are
-copied; subtitles are converted, so this is not a claim of wholly lossless remux.
-Production derived representations belong to M10. No broad-format backend is
-added without actual sample evidence.
-
-## Remaining integration boundaries
-
-Real NAS/ticket renewal/outage needs P14/M12. The loader keeps one asset/channel;
-it never changes src to conceal expiration, but that architecture alone does not
-prove seamless renewal. M08 owns image decode/display and its FFI additions.
-The M04 default source-copy/Quit P2 backlog is unchanged by this video work.
-
-Catalyst compilation and local installation/runtime are separate results. Use the
-host's Catalyst instructions and computer use on `studio.everglow.trove` for native
-surface, controls and Quit cleanup. Only a concrete inability to continue computer
-use permits recording runtime as blocked/skipped under the user's exception.
-Build, launch, Auto Layout and product failures require diagnosis, fixes and actual
-reverification. Simulator playback does not establish Catalyst runtime, real-device
-power/hardware decoding or FSKit interoperability.
+NAS/ticket renewal/outage remains outside the local replacement gate. This
+architecture alone does not prove seamless renewal, FSKit interoperability,
+physical-device power/hardware decode, complete GPU memory or driver-failure
+shutdown. Catalyst compilation and actual runtime remain separate results.

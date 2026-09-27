@@ -69,3 +69,68 @@ fn identity_order_controls_epoch_while_metadata_refresh_keeps_the_owned_rows() {
     assert_eq!(old_done.borrow().as_ref(), Some(&retained));
     assert!(window.done.borrow().is_none());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_retains_media_cleanup_once_in_the_window_and_parent() {
+    use crate::library::runtime::close_tests::{Fixture, cleanup, report};
+    use std::sync::{Arc, Mutex};
+    for imported_first in [false, true] {
+        let fixture = Fixture::open(None).await;
+        let closed = fixture.close(report()).await;
+        if imported_first {
+            fixture
+                .shared
+                .media_failure(&fixture.media, Ok(closed.clone()));
+        }
+        let entry = row("close-item", None);
+        let output = Arc::new(output::Output {
+            media: fixture.media.clone(),
+            parent: Arc::downgrade(&fixture.shared),
+            row: 1,
+            navigation: 0,
+            source: entry.clone(),
+            published_item: "published".into(),
+            published_file: weft_core::items::ItemFile {
+                hash: "b".repeat(64),
+                size: 19,
+                media_type: "image/png".into(),
+            },
+            sealed: Mutex::new(None),
+        });
+        {
+            let mut state = fixture.shared.lock();
+            state.thumbnails.install(1, vec![entry]).unwrap();
+            state.thumbnails.rows[0].phase = LibraryThumbnailPhase::Ready;
+            state.thumbnails.rows[0].output =
+                Some(Arc::new(TroveLibraryThumbnail { inner: output }));
+            state.thumbnails.withdraw();
+        }
+        control::reap(&fixture.shared);
+        let retained = fixture
+            .shared
+            .lock()
+            .thumbnails
+            .done
+            .borrow()
+            .clone()
+            .unwrap();
+        assert_eq!(retained.first_error, Some(LibraryError::Integrity));
+        assert_eq!(retained.cleanup_errors, cleanup());
+        assert!(retained.operation_settled);
+        assert!(!retained.media_drained);
+        control::reap(&fixture.shared);
+        fixture
+            .shared
+            .media_failure(&fixture.media, fixture.media.close().await);
+        fixture.assert_parent_errors(LibraryError::Integrity, &cleanup(), true);
+        assert_eq!(
+            fixture.shared.lock().thumbnails.done.borrow().as_ref(),
+            Some(&retained)
+        );
+        assert_eq!(
+            fixture.media.session.inner.snapshot().close_result,
+            Some(closed)
+        );
+    }
+}

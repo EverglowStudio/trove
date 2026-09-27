@@ -4,7 +4,7 @@ import type { ready } from "../../../target/bindings/wasm/src/ffi/browser/index.
 export type {
   ImageState, ImageViewport, ComicError, ComicInfo, ComicIndexPage, ComicReaderState, ComicMode, ComicDirection, ComicTurn,
   BackendCapabilities, BackendEvent, BackendReport, BackendRequest, MediaByteSource,
-  MediaCommand, MediaReadCancellation, MediaState, SourceDescriptor, SourceRead,
+  MediaCloseResult, MediaCommand, MediaError, MediaReadCancellation, MediaState, SourceDescriptor, SourceRead,
   TroveMediaBuffer, TroveMediaLease, TroveMediaReadTask, TroveMediaSession,
   TroveLibrary, TroveLibraryMedia, LibraryCloseReport, LibraryEntry, LibraryView,
   TroveLibraryVideoProbe, LibraryVideoStream,

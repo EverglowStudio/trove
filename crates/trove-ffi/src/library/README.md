@@ -169,8 +169,10 @@ return false after successfully draining local work. `host_closed=None` means
 the Host was borrowed or absent, not that a remote Host was closed. Web has no
 cache and leaves `cache_closed=false`; successful Web close uses the media/client
 drain facts and absence of errors, together with actual callback drain evidence.
-`media_drained` is false
-if any recorded media close returned an error. Panic/forced process termination
+For ordinary media slots, `media_drained` is false if any retained media report
+contains errors (including omitted detail), or if waiting for it fails. The
+image selection's existing `media_drained` remains a completion fact independent
+of its error group; every caller must also inspect first/cleanup errors. Panic/forced process termination
 cannot promise successful cleanup.
 
 ## Source-only handoff and contracts
@@ -212,3 +214,35 @@ browser pause over 300 seconds. Those remain central product runs.
 No build, test, typecheck, fixture or database run was performed by the source
 worker. Direct installed rustfmt and static patch/file guards are the only local
 verification; all runtime evidence remains the central queue's responsibility.
+
+## Media close reports and scalar projections
+
+The private media close path returns the retained Weft `MediaCloseResult`, while
+`TroveLibraryMedia`, image output and thumbnail public close methods keep their
+existing `Result<(), LibraryError>` signatures. Those methods project the first
+classification only. The underlying `media().close()` and
+`media().snapshot().close_result` expose the full media report; a scalar Library
+result cannot replace it.
+
+Ordinary MediaSlots, image selections and thumbnail lifetimes consume each
+media first error followed by every known cleanup error in order. They preserve
+equal classifications from distinct errors. A nonzero omitted count appends one
+`LibraryError::Media` marker for incomplete detail, not one invented error per
+omission. The exact count, including saturation, remains in the media report.
+Existing selection IDs and reported/original-reported markers ensure that prune,
+explicit cleanup and final Library close do not import the same report again.
+An observer failure does not mark an undelivered terminal media report reported.
+
+The parent Library retains the complete mapped groups. The thumbnail window's
+existing separate summary still has a 32-cleanup cap and no omitted field; it is
+not a lossless media report. Neither this summary nor scalar projections add
+image/thumbnail functionality or alter their public DTOs. MPV-01 code and new
+contracts are source-only at handoff; central compilation and execution are
+still required.
+
+The Web backing no longer reimports its shared source-cleanup slot after Runtime
+has merged each media report. That slot only retains the existing scalar I/O
+callback replay check; a distinct I/O close classification still enters Library
+cleanup. The unchanged `LibraryRangeIo.close` scalar cannot distinguish an
+independent error with the same classification from its retained replay; MPV-01
+does not claim new lossless detail at that leaf boundary.

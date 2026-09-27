@@ -445,7 +445,9 @@ final class LibraryImageContracts: XCTestCase {
     private func assertDrained(_ media: TroveMediaSession, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(media.snapshot().phase, .closed, file: file, line: line)
         XCTAssertNotNil(media.snapshot().closeResult, file: file, line: line)
-        XCTAssertNil(media.snapshot().closeResult?.error, file: file, line: line)
+        XCTAssertNil(media.snapshot().closeResult?.firstError, file: file, line: line)
+        XCTAssertEqual(media.snapshot().closeResult?.cleanupErrors.count, 0, file: file, line: line)
+        XCTAssertEqual(media.snapshot().closeResult?.omittedCleanupErrors, 0, file: file, line: line)
         assertBudgetDrained(media.snapshot().budget, file: file, line: line)
     }
 

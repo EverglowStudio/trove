@@ -210,9 +210,9 @@ impl Web {
             .cleanup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(error) = cleanup {
-            record(&mut report, source::io_error(error).into());
-        }
+        // Each source cleanup already belongs to its retained media report and
+        // was imported by Runtime/Selection. This slot only recognizes the
+        // shared I/O callback's existing scalar replay; never import it again.
         if let Err(error) = closed
             && Some(error) != cleanup
         {

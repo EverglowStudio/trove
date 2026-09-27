@@ -88,18 +88,22 @@ M08 can still call `isImageSource` at this point, before constructing HtmlSurfac
 or calling attachBackend. ImageSession owns a separate close/drain branch and
 must not enter video's Closed fallback. This seam was coordinated with M08.
 
-`HtmlSurface.closeSurface(): Promise<void>` awaits actual video drain;
+`HtmlSurface.closeSurface(): Promise<SurfaceDisposal>` retains the local
+`{ result: MediaCloseResult, drained: boolean }` receipt after video drain;
 `disposeSurface(): void` only immediately disconnects/stops the platform surface.
-The backend pump remains alive during normal `session.close()`. If it fails, the
-captured attachment first awaits closeSurface, then reports the original Worker
-failure. Retiring attachments, explicit stream cancellation and prior close error
-priority keep the M05 behavior. Returned async cleanup failures are retained.
-When Rust enters Failed, the video surface drains its resources
-without rejecting the backend pump for an ordinary typed MediaError. The cached
-close promise retains that error for the user's later Close request and actual
-Closed report. The media error remains visible until then. Unexpected JS/runtime
-exceptions still reach the unchanged host pump-failure cleanup; they are not
-reclassified as media cancellation or successful close.
+`closeBackend` sends `{ tag: "Closed", result }` only after that drain and retains
+the separate ACK error. The final ACK bypasses ordinary stale-event filtering.
+The host keeps its owner when drain or ACK is incomplete and does not wait on a
+Rust close whose backend has not acknowledged. A failed backend pump still
+reports Worker through this same boundary, retaining the raw stream error.
+The disposal promise keeps the first error, at most 16 subsequent cleanup
+errors, and a saturating omitted count. It continues each local cleanup step.
+An error already accepted through Failed is not copied from a Rust snapshot;
+MSE's re-observation of that exact retained failure is not a new cleanup error.
+The media error stays in Rust's final report. These local receipts do not recover
+errors already collapsed inside the existing Weft MSE/input scalar close APIs,
+and do not establish total browser/GPU drain or a new Web playback backend.
+MPV-01 changes here are source-only until the central regenerated-WASM checks.
 
 `VideoSurface` delegates to the Weft platform adapter and executes full requests
 from Rust. No business state, command queue, codec decoder or playback clock is

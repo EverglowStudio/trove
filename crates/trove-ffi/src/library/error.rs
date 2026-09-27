@@ -68,3 +68,26 @@ impl From<weft_media::MediaError> for LibraryError {
         }
     }
 }
+
+/// Preserve each known error in order. The existing Library domain has no omitted
+/// count, so one additional Media classification marks incomplete media detail.
+/// The exact report remains retained by the underlying MediaSession.
+pub(super) fn media_close_errors(
+    report: &weft_media::MediaCloseResult,
+) -> impl Iterator<Item = LibraryError> + '_ {
+    report
+        .first_error
+        .iter()
+        .chain(report.cleanup_errors.iter())
+        .cloned()
+        .map(LibraryError::from)
+        .chain((report.omitted_cleanup_errors != 0).then_some(LibraryError::Media))
+}
+
+/// Scalar public Library APIs expose only the first classification, not the report.
+pub(super) fn project_media_close(
+    result: Result<weft_media::MediaCloseResult, LibraryError>,
+) -> Result<(), LibraryError> {
+    let report = result?;
+    media_close_errors(&report).next().map_or(Ok(()), Err)
+}

@@ -1,3 +1,6 @@
+#[cfg(all(test, unix))]
+pub(super) mod close_tests;
+
 use super::thumbnails::window::{Thumbnails, Window};
 use super::thumbnails::{control as thumbnail_control, reconcile};
 use super::{
@@ -33,7 +36,7 @@ impl Media {
     pub fn begin_close(&self) {
         let _ = self.session.inner.command(weft_media::MediaCommand::Close);
     }
-    pub async fn close(&self) -> Result<()> {
+    pub async fn close(&self) -> Result<weft_media::MediaCloseResult> {
         let result = self.session.inner.close().await.map_err(Into::into);
         if let Some(owner) = self.owner.upgrade() {
             owner.wake.notify_one();
@@ -670,6 +673,12 @@ impl Shared {
     pub(super) fn original(&self, revision: u64, original: &TroveLibraryMedia) -> Result<()> {
         let state = self.lock();
         state.ensure_open()?;
+        if matches!(
+            original.inner.session.inner.snapshot().phase,
+            weft_media::MediaPhase::Closing | weft_media::MediaPhase::Closed
+        ) {
+            return Err(LibraryError::Closed);
+        }
         if state.view.revision != revision
             || original.inner.revision != revision
             || !state
@@ -678,12 +687,6 @@ impl Shared {
                 .any(|slot| Arc::ptr_eq(&slot.media, &original.inner))
         {
             return Err(LibraryError::Cancelled);
-        }
-        if matches!(
-            original.inner.session.inner.snapshot().phase,
-            weft_media::MediaPhase::Closing | weft_media::MediaPhase::Closed
-        ) {
-            return Err(LibraryError::Closed);
         }
         Ok(())
     }
@@ -699,7 +702,11 @@ impl Shared {
             }
         }
     }
-    pub(super) fn media_failure(&self, media: &Arc<Media>, error: LibraryError) {
+    pub(super) fn media_failure(
+        &self,
+        media: &Arc<Media>,
+        result: Result<weft_media::MediaCloseResult>,
+    ) {
         let mut state = self.lock();
         if let Some(slot) = state
             .media
@@ -708,9 +715,17 @@ impl Shared {
             && slot.selection_id.is_none()
             && !slot.reported
         {
-            slot.reported = true;
-            state.record(error);
-            state.media_close_failed = true;
+            // A failed observer did not deliver the retained report. Leave that
+            // report eligible for the later prune/finish path.
+            slot.reported = result.is_ok();
+            let errors = match result {
+                Ok(report) => super::error::media_close_errors(&report).collect::<Vec<_>>(),
+                Err(error) => vec![error],
+            };
+            for error in errors {
+                state.record(error);
+                state.media_close_failed = true;
+            }
         }
     }
     fn fail(&self, error: LibraryError) {
@@ -791,11 +806,8 @@ impl State {
         self.media.retain(
             |slot| match slot.media.session.inner.snapshot().close_result {
                 Some(result) => {
-                    if slot.selection_id.is_none()
-                        && !slot.reported
-                        && let Err(error) = result
-                    {
-                        errors.push(error.into());
+                    if slot.selection_id.is_none() && !slot.reported {
+                        errors.extend(super::error::media_close_errors(&result));
                     }
                     false
                 }
@@ -960,12 +972,15 @@ async fn run(
         .iter()
         .zip(join_all(media.iter().map(|slot| slot.media.close())).await)
     {
-        if let Err(error) = result
-            && slot.selection_id.is_none()
-            && !slot.reported
-        {
-            report.media_drained = false;
-            record(&mut report, error);
+        if slot.selection_id.is_none() && !slot.reported {
+            let errors = match result {
+                Ok(result) => super::error::media_close_errors(&result).collect::<Vec<_>>(),
+                Err(error) => vec![error],
+            };
+            for error in errors {
+                report.media_drained = false;
+                record(&mut report, error);
+            }
         }
     }
     drop(media);
@@ -1237,17 +1252,15 @@ async fn deliver(
         }
     };
     if let Err(error) = admission {
-        if let Err(close_error) = media.close().await {
-            shared.media_failure(&media, close_error);
-        }
+        let closed = media.close().await;
+        shared.media_failure(&media, closed);
         let _ = reply.send(Err(error));
         return;
     }
     if let Err(Ok(value)) = reply.send(Ok(Arc::new(TroveLibraryMedia { inner: media }))) {
         // Receiver disappeared after admission: the product retains and drains this source.
-        if let Err(error) = value.close().await {
-            shared.media_failure(&value.inner, error);
-        }
+        let closed = value.inner.close().await;
+        shared.media_failure(&value.inner, closed);
     }
 }
 

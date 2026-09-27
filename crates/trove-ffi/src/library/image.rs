@@ -423,17 +423,13 @@ impl Selection {
             && let Some(result) = self.original.session.inner.snapshot().close_result
         {
             state.original_reported = true;
-            if let Err(error) = result {
-                errors.push(error.into());
-            }
+            errors.extend(super::error::media_close_errors(&result));
         }
         state.outputs.retain(
             |output| match output.media.session.inner.snapshot().close_result {
                 None => true,
                 Some(result) => {
-                    if let Err(error) = result {
-                        errors.push(error.into());
-                    }
+                    errors.extend(super::error::media_close_errors(&result));
                     false
                 }
             },
@@ -454,11 +450,20 @@ impl Selection {
             .iter()
             .map(|output| output.media.clone())
             .collect::<Vec<_>>();
-        let _ = self.original.close().await;
-        let _ = futures::future::join_all(children.iter().map(|media| media.close())).await;
+        let original = self.original.close().await;
+        let results = futures::future::join_all(children.iter().map(|media| media.close())).await;
         // Record actual close_result once, independent of foreign close observers.
         self.prune();
         let mut state = self.lock();
+        for (media, result) in
+            std::iter::once((&self.original, original)).chain(children.iter().zip(results))
+        {
+            if let Err(error) = result
+                && media.session.inner.snapshot().close_result.is_none()
+            {
+                state.report.record(error);
+            }
+        }
         state.report.media_drained = self
             .original
             .session

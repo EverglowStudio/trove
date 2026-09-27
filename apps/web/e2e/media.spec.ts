@@ -61,11 +61,16 @@ test("video reports actual playback/seek events and rejects old generations and 
   });
   expect(sequence).toBe("Stale");
   await page.screenshot({ path: info.outputPath("video-desktop.png"), fullPage: true });
-  await page.evaluate(async () => {
+  const closeResults = await page.evaluate(async () => {
     const session = window.__troveMedia.session()!;
-    await Promise.all([session.close(), session.close()]);
-    await session.close();
+    const reports = await Promise.all([session.close(), session.close()]);
+    reports.push(await session.close());
+    reports.push(session.snapshot().closeResult!);
+    // The Rust report above does not by itself close the host's observer handles.
+    await window.__troveMedia.close();
+    return reports;
   });
+  expect(closeResults).toEqual(Array.from({ length: 4 }, () => ({ firstError: null, cleanupErrors: [], omittedCleanupErrors: 0 })));
   await closed(page);
 });
 

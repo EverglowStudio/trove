@@ -67,7 +67,10 @@ async fn real_cbz_typed_navigation_page_image_and_drain() {
         "the image path never attaches a video backend"
     );
     image.close().await.unwrap();
-    page_media.close().await.unwrap();
+    assert_eq!(
+        page_media.close().await.unwrap(),
+        trove_ffi::MediaCloseResult::default()
+    );
     drop(image);
     drop(page_media);
     drop(page);
@@ -96,7 +99,10 @@ async fn close_waits_for_real_page_source_release_through_ffi() {
             .is_err()
     );
     assert!(media.snapshot().budget.resources > 0);
-    page_media.close().await.unwrap();
+    assert_eq!(
+        page_media.close().await.unwrap(),
+        trove_ffi::MediaCloseResult::default()
+    );
     drop(page_media);
     drop(page);
     tokio::time::timeout(Duration::from_secs(5), comic.close())

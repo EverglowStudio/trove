@@ -198,9 +198,8 @@ impl Shared {
             };
             // This future is polled alongside the directory owner. Publishing
             // Yielded precedes waiting for the renderer's actual pixel leases.
-            if let Err(error) = victim.media.close().await {
-                self.media_failure(&victim.media, error);
-            }
+            let closed = victim.media.close().await;
+            self.media_failure(&victim.media, closed);
             reap(self);
         }
     }
@@ -468,12 +467,18 @@ async fn prepare(
                         .get_or_insert(error);
                 }
                 output.seal(error);
-                let close = output.media.close().await;
-                if let Err(close_error) = close {
-                    shared.media_failure(&output.media, close_error);
-                    let mut state = shared.lock();
+                let closed = output.media.close().await;
+                let errors = match &closed {
+                    Ok(report) => {
+                        crate::library::error::media_close_errors(report).collect::<Vec<_>>()
+                    }
+                    Err(error) => vec![*error],
+                };
+                shared.media_failure(&output.media, closed);
+                let mut state = shared.lock();
+                for error in errors {
                     state.thumbnails.media_failed = true;
-                    state.thumbnails.report.record(close_error);
+                    state.thumbnails.report.record(error);
                 }
                 return Err(Failure::new(error));
             }
@@ -569,9 +574,9 @@ pub(in crate::library) fn reap(shared: &Shared) {
     });
     let closing = state.thumbnails.closing;
     for (_, result) in &completed {
-        if let Err(error) = result {
+        for error in crate::library::error::media_close_errors(result) {
             state.thumbnails.media_failed = true;
-            state.thumbnails.report.record(error.clone().into());
+            state.thumbnails.report.record(error);
         }
     }
     state.thumbnails.finish_close();
@@ -580,9 +585,7 @@ pub(in crate::library) fn reap(shared: &Shared) {
     }
     drop(state);
     for (media, result) in completed {
-        if let Err(error) = result {
-            shared.media_failure(&media, error.into());
-        }
+        shared.media_failure(&media, Ok(result));
     }
     shared.lock().prune();
 }

@@ -37,7 +37,8 @@ final class AppleVideoContracts: XCTestCase {
 
     func testRealOpenPlayPauseSeekRateEndedAndClose() async throws {
         let host = try await open()
-        XCTAssertEqual(host.session.snapshot().capabilities?.backend, "AVFoundation")
+        XCTAssertEqual(host.session.snapshot().capabilities?.backend, "libmpv")
+        XCTAssertEqual(host.session.snapshot().capabilities?.output, "CAMetalLayer (ANGLE Metal)")
         XCTAssertNil(host.session.snapshot().budget.decoderScratchBytes)
         XCTAssertNil(host.session.snapshot().budget.gpuBytes)
         _ = try host.session.command(command: .play)
@@ -61,7 +62,9 @@ final class AppleVideoContracts: XCTestCase {
         try await eventually { host.session.snapshot().phase == .ended }
         try await host.close()
         XCTAssertEqual(host.session.snapshot().phase, .closed)
-        XCTAssertNil(host.session.snapshot().closeResult?.error)
+        XCTAssertNil(host.session.snapshot().closeResult?.firstError)
+        XCTAssertEqual(host.session.snapshot().closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(host.session.snapshot().closeResult?.omittedCleanupErrors, 0)
         XCTAssertEqual(host.session.snapshot().budget.resources, 0)
         XCTAssertEqual(host.session.snapshot().budget.inFlight, 0)
         XCTAssertEqual(host.session.snapshot().budget.compressedBytes, 0)
@@ -81,10 +84,15 @@ final class AppleVideoContracts: XCTestCase {
         XCTAssertEqual(host.session.snapshot(), state)
         XCTAssertEqual(state.phase, .closed)
         XCTAssertEqual(state.budget.resources, 0)
-        XCTAssertNil(state.closeResult?.error)
+        XCTAssertEqual(state.budget.inFlight, 0)
+        XCTAssertEqual(state.budget.compressedBytes, 0)
+        XCTAssertEqual(state.budget.decodedBytes, 0)
+        XCTAssertNil(state.closeResult?.firstError)
+        XCTAssertEqual(state.closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(state.closeResult?.omittedCleanupErrors, 0)
     }
 
-    func testAVFoundationDataRetainsRustBudgetThroughActualLastRelease() async throws {
+    func testMPVBytesRetainRustBudgetThroughActualLastRelease() async throws {
         let url = try await fixture()
         let lengths: [UInt32] = [1, 2, 14, 15, 1024]
         for length in lengths {
@@ -100,15 +108,63 @@ final class AppleVideoContracts: XCTestCase {
         XCTAssertEqual(data?.count, Int(length))
         XCTAssertEqual(session.snapshot().budget.resources, 2)
         XCTAssertEqual(session.snapshot().budget.inFlight, 0)
-        let close = Task { try await session.close() }
+        let close = Task { try await session.close().requireSuccess() }
         try await eventually { session.snapshot().phase == .closing }
         XCTAssertNil(session.snapshot().closeResult)
         XCTAssertGreaterThan(session.snapshot().budget.compressedBytes, 0)
         data = nil
         try await eventually { session.snapshot().closeResult != nil }
         try await close.value
+        XCTAssertEqual(session.snapshot().phase, .closed)
+        XCTAssertNil(session.snapshot().closeResult?.firstError)
+        XCTAssertEqual(session.snapshot().closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(session.snapshot().closeResult?.omittedCleanupErrors, 0)
         XCTAssertEqual(session.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(session.snapshot().budget.decodedBytes, 0)
+        XCTAssertEqual(session.snapshot().budget.inFlight, 0)
         XCTAssertEqual(session.snapshot().budget.resources, 0)
+    }
+
+    // Migrated from Weft's RangeContracts: real demux observations replace the
+    // retired signature parser. The unchanged writer's MP4 is renamed to MKV;
+    // the original Matroska input is copied, not converted.
+    func testContainerObservationUsesBytesNotFilename() async throws {
+        let written = try await fixture()
+        let mp4 = written.deletingLastPathComponent().appendingPathComponent("actual-mp4.mkv")
+        try FileManager.default.moveItem(at: written, to: mp4)
+        try await assertContainer(url: mp4, expected: ["mov,mp4,m4a,3gp,3g2,mj2"])
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_EBML_CONTRACT_FILE"],
+            "Central execution must supply the original pinned M02 tracks.mkv; missing input is not a PASS.")
+        let ebml = mp4.deletingLastPathComponent().appendingPathComponent("actual-matroska.mp4")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: ebml)
+        // mpv's native Matroska demuxer and its libavformat demuxer use different
+        // symbolic names for this same container. Unknown/extension-derived
+        // answers, including the deliberately wrong MP4 name, must fail.
+        try await assertContainer(url: ebml, expected: ["mkv", "matroska", "matroska,webm"])
+    }
+
+    private func assertContainer(url: URL, expected: Set<String>) async throws {
+        let host = try await Harness.open(url: url)
+        harness = host
+        try await eventually { host.session.snapshot().capabilities != nil }
+        let state = host.session.snapshot()
+        let capabilities = try XCTUnwrap(state.capabilities)
+        XCTAssertEqual(capabilities.backend, "libmpv")
+        XCTAssertEqual(capabilities.output, "CAMetalLayer (ANGLE Metal)")
+        XCTAssertTrue(expected.contains(capabilities.container), "Unexpected observed container: \(capabilities.container)")
+        XCTAssertNil(state.error)
+        try await host.close()
+        harness = nil
+        let closed = host.session.snapshot()
+        XCTAssertEqual(closed.source, state.source)
+        XCTAssertEqual(closed.phase, .closed)
+        XCTAssertNil(closed.closeResult?.firstError)
+        XCTAssertEqual(closed.closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(closed.closeResult?.omittedCleanupErrors, 0)
+        XCTAssertEqual(closed.budget.resources, 0)
+        XCTAssertEqual(closed.budget.inFlight, 0)
+        XCTAssertEqual(closed.budget.compressedBytes, 0)
+        XCTAssertEqual(closed.budget.decodedBytes, 0)
     }
 
     func testImageAndGenericSourcesDoNotRouteToVideo() {
@@ -130,9 +186,16 @@ final class AppleVideoContracts: XCTestCase {
             _ = try await bridge.read(generation: session.snapshot().generation, offset: 0, length: 16).value()
             XCTFail("Changed source produced bytes")
         } catch { XCTAssertEqual(error as? MediaError, .SourceChanged) }
-        do { try await session.close(); XCTFail("Close lost the source error") }
+        do { try await session.close().requireSuccess(); XCTFail("Close lost the source error") }
         catch { XCTAssertEqual(error as? MediaError, .SourceChanged) }
+        XCTAssertEqual(session.snapshot().phase, .closed)
+        XCTAssertEqual(session.snapshot().closeResult?.firstError, .SourceChanged)
+        XCTAssertEqual(session.snapshot().closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(session.snapshot().closeResult?.omittedCleanupErrors, 0)
         XCTAssertEqual(session.snapshot().budget.resources, 0)
+        XCTAssertEqual(session.snapshot().budget.inFlight, 0)
+        XCTAssertEqual(session.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(session.snapshot().budget.decodedBytes, 0)
     }
 
     func testCorruptMovieCannotBecomePlayingAndStillCloses() async throws {
@@ -144,11 +207,22 @@ final class AppleVideoContracts: XCTestCase {
         let host = try await Harness.open(url: url)
         harness = host
         try await eventually { [.unsupported, .failed].contains(host.session.snapshot().phase) }
+        let failure = host.session.snapshot().error
         XCTAssertNil(host.session.snapshot().capabilities)
         XCTAssertEqual(host.session.snapshot().presentedReports, 0)
-        try? await host.close()
+        do { try await host.close(); XCTAssertNil(failure, "Close lost the actual movie failure") }
+        catch {
+            XCTAssertNotNil(failure)
+            XCTAssertEqual(error as? MediaError, failure)
+        }
         XCTAssertEqual(host.session.snapshot().phase, .closed)
+        XCTAssertEqual(host.session.snapshot().closeResult?.firstError, failure)
+        XCTAssertEqual(host.session.snapshot().closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(host.session.snapshot().closeResult?.omittedCleanupErrors, 0)
         XCTAssertEqual(host.session.snapshot().budget.resources, 0)
+        XCTAssertEqual(host.session.snapshot().budget.inFlight, 0)
+        XCTAssertEqual(host.session.snapshot().budget.compressedBytes, 0)
+        XCTAssertEqual(host.session.snapshot().budget.decodedBytes, 0)
     }
 
     private func eventually(_ predicate: @MainActor () -> Bool) async throws {
@@ -167,7 +241,7 @@ final class AppleVideoContracts: XCTestCase {
 private final class Harness {
     let session: TroveMediaSession
     let bridge: TroveVideoBridge
-    let backend: AppleVideoBackend
+    let backend: MPVVideoBackend
     let requests: UniFfiStream<BackendRequest>
     let window: UIWindow
     var reader: Task<Void, Never>?
@@ -175,9 +249,9 @@ private final class Harness {
     static func open(url: URL) async throws -> Harness {
         let session = try await TroveMediaSession.openFile(path: url.path)
         let bridge = TroveVideoBridge(session: session, onError: { error in XCTFail("Unexpected report failure: \(error)") })
-        let backend = AppleVideoBackend(bridge: bridge, contentType: "public.mpeg-4")
+        let backend = MPVVideoBackend(bridge: bridge)
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
-            try await session.close()
+            try await session.close().requireSuccess()
             throw VideoFixture.FixtureError.missingWindow
         }
         let window = UIWindow(windowScene: scene)
@@ -190,13 +264,13 @@ private final class Harness {
         let harness = Harness(session: session, bridge: bridge, backend: backend, requests: requests, window: window)
         harness.reader = Task {
             do {
-                for try await request in requests { backend.submit(try bridge.request(request)) }
+                for try await request in requests { backend.apply(try bridge.request(request)) }
             } catch { XCTFail("Backend stream failed: \(error)") }
         }
         return harness
     }
 
-    private init(session: TroveMediaSession, bridge: TroveVideoBridge, backend: AppleVideoBackend,
+    private init(session: TroveMediaSession, bridge: TroveVideoBridge, backend: MPVVideoBackend,
                  requests: UniFfiStream<BackendRequest>, window: UIWindow) {
         self.session = session; self.bridge = bridge; self.backend = backend
         self.requests = requests; self.window = window
@@ -204,11 +278,18 @@ private final class Harness {
 
     func close() async throws {
         let request = try session.command(command: .close)
-        backend.submit(try bridge.request(request))
+        backend.apply(try bridge.request(request))
         await reader?.value
-        await backend.waitUntilClosed()
+        let backendClose = await backend.waitUntilClosed()
+        XCTAssertTrue(backendClose.result.drained)
+        XCTAssertNil(backendClose.acknowledgementError)
+        XCTAssertTrue(backendClose.acknowledged)
+        guard backendClose.acknowledged else { throw SourceCloseIssue.incomplete }
+        XCTAssertNil(backendClose.result.firstError)
+        XCTAssertTrue(backendClose.result.cleanupErrors.isEmpty)
+        XCTAssertEqual(backendClose.result.omittedCleanupErrors, 0)
         var failure: Error?
-        do { try await session.close() } catch { failure = error }
+        do { try await session.close().requireSuccess() } catch { failure = error }
         do { try await requests.close() } catch { failure = failure ?? error }
         window.isHidden = true
         backend.layer.removeFromSuperlayer()

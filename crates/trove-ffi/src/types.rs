@@ -178,9 +178,9 @@ pub enum BackendEvent {
     Failed {
         error: MediaError,
     },
-    /// None means successful cleanup, not missing evidence.
+    /// Only errors not already accepted by Rust belong in this final report.
     Closed {
-        error: Option<MediaError>,
+        result: MediaCloseResult,
     },
 }
 
@@ -191,10 +191,14 @@ pub struct BackendReport {
     pub event: BackendEvent,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+/// Retained media outcome. An absent MediaState.close_result is still pending.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MediaCloseResult {
-    /// None means successful cleanup. An absent MediaState.close_result is pending.
-    pub error: Option<MediaError>,
+    pub first_error: Option<MediaError>,
+    /// Ordered subsequent errors, at most 16. Equal error classes stay distinct.
+    pub cleanup_errors: Vec<MediaError>,
+    /// Saturating count of further errors; nonzero means incomplete detail, not success.
+    pub omitted_cleanup_errors: u32,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]

@@ -12,7 +12,7 @@ struct VideoControls: View {
                 if let state = model.state {
                     Text("Position \(Double(state.observedPositionUs ?? 0) / 1_000_000, specifier: "%.3f") s")
                         .monospacedDigit().accessibilityIdentifier("trove.video-position")
-                    Text("Decoded frame samples \(state.presentedReports)")
+                    Text("Rendered frame reports \(state.presentedReports)")
                         .accessibilityIdentifier("trove.video-frames")
                     Text("Observed rate \(state.observedRate ?? 0, specifier: "%.2f")×")
                         .accessibilityIdentifier("trove.video-observed-rate")
@@ -45,7 +45,7 @@ struct VideoControls: View {
                 }.accessibilityIdentifier("trove.video-rate").disabled(!model.canControlVideo)
                 trackPicker(.audio, label: "Audio", defaultLabel: "Default")
                 trackPicker(.subtitle, label: "Subtitles", defaultLabel: "Off")
-                Text("Decoder scratch and GPU bytes: unknown. Frame samples are decoded availability with a ready layer, not measured FPS.")
+                Text("Decoder scratch and GPU bytes: unknown. Frame reports record rendering submissions, not measured display FPS.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

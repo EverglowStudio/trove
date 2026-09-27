@@ -1,3 +1,4 @@
+import type { MediaCloseResult } from "@trove/media-ui/bindings";
 import { boot, expect, test } from "./fixtures.ts";
 
 const cases = [
@@ -42,15 +43,19 @@ for (const scenario of cases) {
         if (!(error instanceof api.MediaError)) throw error;
         return error.variant;
       };
+      const describe = (report: MediaCloseResult) => ({
+        firstError: report.firstError === null ? null : variant(report.firstError),
+        cleanupErrors: report.cleanupErrors.map(variant), omittedCleanupErrors: report.omittedCleanupErrors,
+      });
       const read = task.wait().then(buffer => { buffer.dispose(); return null; }, variant);
-      let close: Promise<string | null> | null = null;
+      let close: Promise<ReturnType<typeof describe>> | null = null;
       let closeSettled = false;
       let waiting = { phase: "", resources: 0, activeReads: 0, closeSettled: false };
       try {
         await entered;
         if (scenario.cancel) {
           session.command({ tag: "Close" });
-          close = session.close().then(() => null, variant).then(value => { closeSettled = true; return value; });
+          close = session.close().then(describe).then(value => { closeSettled = true; return value; });
           await new Promise<void>(resolve => setTimeout(resolve, 0));
           const state = session.snapshot();
           waiting = { phase: state.phase, resources: state.budget.resources,
@@ -58,17 +63,18 @@ for (const scenario of cases) {
         }
         releaseRead();
         const readError = await read;
-        close ??= session.close().then(() => null, variant);
-        const closeError = await close;
-        const repeatedCloseError = await session.close().then(() => null, variant);
+        close ??= session.close().then(describe);
+        const closeResult = await close;
+        const repeatedCloseResult = await session.close().then(describe);
         const state = session.snapshot();
-        return { waiting, readError, closeError, repeatedCloseError, phase: state.phase,
+        if (!state.closeResult) throw new Error("Rust omitted its retained close report");
+        return { waiting, readError, closeResult, repeatedCloseResult, snapshotCloseResult: describe(state.closeResult), phase: state.phase,
           compressed: state.budget.compressedBytes.toString(), resources: state.budget.resources,
           inFlight: state.budget.inFlight, sourceClosed: source.counters.closed,
           activeReads: source.counters.activeReads };
       } finally {
         releaseRead();
-        try { await read; await session.close().then(() => null, variant); }
+        try { await read; describe(await session.close()); }
         finally { task.dispose(); session.dispose(); }
       }
     }, scenario);
@@ -77,8 +83,10 @@ for (const scenario of cases) {
       expect(result.waiting.resources).toBeGreaterThan(0);
     }
     expect(result.readError).toBe(scenario.error ?? "Cancelled");
-    expect(result.closeError).toBe(scenario.error);
-    expect(result.repeatedCloseError).toBe(scenario.error);
+    const report = { firstError: scenario.error, cleanupErrors: [], omittedCleanupErrors: 0 };
+    expect(result.closeResult).toEqual(report);
+    expect(result.repeatedCloseResult).toEqual(report);
+    expect(result.snapshotCloseResult).toEqual(report);
     expect(result).toMatchObject({ phase: "Closed", compressed: "0", resources: 0, inFlight: 0,
       sourceClosed: true, activeReads: 0 });
   });

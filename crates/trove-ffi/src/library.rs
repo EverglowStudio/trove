@@ -218,8 +218,9 @@ impl TroveLibraryMedia {
     pub fn begin_close(&self) {
         self.inner.begin_close();
     }
+    /// First-error projection; inspect media().close() for the retained media report.
     pub async fn close(&self) -> Result<(), LibraryError> {
-        self.inner.close().await
+        error::project_media_close(self.inner.close().await)
     }
 }
 

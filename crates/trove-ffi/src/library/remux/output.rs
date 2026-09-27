@@ -193,9 +193,8 @@ pub(in crate::library) async fn prepare_remux(
     }
     .await;
     if let Err(error) = verified {
-        if let Err(cleanup) = media.close().await {
-            shared.media_failure(&media, cleanup);
-        }
+        let closed = media.close().await;
+        shared.media_failure(&media, closed);
         return Err(error);
     }
     Ok(media)

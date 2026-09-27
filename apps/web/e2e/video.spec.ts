@@ -214,7 +214,11 @@ test("M07 Rust budget refusal keeps a live lease charged until actual disposal",
   expect(await page.evaluate(() => window.__troveMedia.session()!.snapshot().error?.variant)).toBe("Busy");
   await page.evaluate(() => {
     window.__m07Closed = false;
-    void window.__troveMedia.session()!.close().then(() => { window.__m07Closed = true; }, () => { window.__m07Closed = true; });
+    window.__m07CloseResult = null;
+    window.__m07CloseWaitError = null;
+    void window.__troveMedia.session()!.close().then(result => {
+      window.__m07CloseResult = result; window.__m07Closed = true;
+    }, error => { window.__m07CloseWaitError = String(error); window.__m07Closed = true; });
   });
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Closing");
   await expect.poll(() => page.evaluate(() => ({ closed: window.__m07Closed, compressed: Number(window.__troveMedia.inspect().budget!.compressed) })))
@@ -222,4 +226,8 @@ test("M07 Rust budget refusal keeps a live lease charged until actual disposal",
   await page.evaluate(() => { window.__m07Lease!.dispose(); window.__m07Lease = null; });
   await closeVideo(page);
   expect(await page.evaluate(() => window.__troveMedia.inspect().closeError)).toBe("Busy");
+  expect(await page.evaluate(() => ({ waitError: window.__m07CloseWaitError,
+    firstError: window.__m07CloseResult?.firstError?.variant, cleanupErrors: window.__m07CloseResult?.cleanupErrors,
+    omittedCleanupErrors: window.__m07CloseResult?.omittedCleanupErrors })))
+    .toEqual({ waitError: null, firstError: "Busy", cleanupErrors: [], omittedCleanupErrors: 0 });
 });

@@ -111,3 +111,16 @@ performed by this source worker. Installed rustfmt and static source/hash/patch
 checks are the only verification. The original pagination contract requiring a
 watch to restart at the first page remains unchanged; it conflicts with the new
 accepted anchored-window behavior and is explicitly identified in the handoff.
+
+MPV-01 media close consumption maps the retained media first error and ordered
+cleanup errors into the existing window summary and parent MediaSlot accounting.
+A nonzero media omitted count marks failure with `LibraryError::Media`; its exact
+value remains available from the output's MediaSession. Public thumbnail
+`close()` is a first-classification scalar projection. Reaping and repeated
+observation cannot import the same media report into the parent twice.
+
+The window summary retains its pre-existing 32-cleanup cap without an omitted
+field. It cannot claim a lossless multi-media error list; the parent Library
+retains the full mapped groups and each MediaSession retains its exact bounded
+report. The MPV-01 reaping contracts are prepared source only, pending the central
+native test queue.

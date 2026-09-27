@@ -260,7 +260,7 @@ async fn prepare(
     if kind == DemandKind::Preview {
         let closed = selection.original.close().await;
         selection.prune();
-        closed.map_err(Failure::new)?;
+        super::super::error::project_media_close(closed).map_err(Failure::new)?;
     }
     let generation = verified_generation(
         selection,

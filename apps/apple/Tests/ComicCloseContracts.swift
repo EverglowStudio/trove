@@ -166,15 +166,17 @@ final class ComicCloseContracts: XCTestCase {
         XCTAssertNil(firstPage.image.pipeline.imageView.image)
         if failRead {
             XCTAssertEqual(failure as? ComicError, .Io)
-            XCTAssertEqual(media.snapshot().closeResult?.error, .Io)
+            XCTAssertEqual(media.snapshot().closeResult?.firstError, .Io)
             do { try await comic.close(); XCTFail("Repeated archive close lost its failure") }
             catch { XCTAssertEqual(error as? ComicError, .Io) }
-            do { try await media.close(); XCTFail("Repeated source close lost its failure") }
+            do { try await media.close().requireSuccess(); XCTFail("Repeated source close lost its failure") }
             catch { XCTAssertEqual(error as? MediaError, .Io) }
         } else {
             XCTAssertNil(failure)
-            XCTAssertNil(media.snapshot().closeResult?.error)
-            try await media.close()
+            XCTAssertNil(media.snapshot().closeResult?.firstError)
+            XCTAssertEqual(media.snapshot().closeResult?.cleanupErrors.count, 0)
+            XCTAssertEqual(media.snapshot().closeResult?.omittedCleanupErrors, 0)
+            try await media.close().requireSuccess()
         }
     }
 

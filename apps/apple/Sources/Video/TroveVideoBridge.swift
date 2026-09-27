@@ -40,22 +40,27 @@ final class TroveVideoBridge: VideoBridge {
             kind: .decoded, bytes: bytes, priority: .visible))
     }
 
-    func drain(includeResident: Bool) async throws {
+    func drain(includeResident: Bool) async -> VideoCloseResult {
         let updates = session.states()
+        var drained = false
+        var first: VideoFailure?
+        var cleanup: [VideoFailure] = []
         do {
-            var drained = false
             for try await state in updates {
                 if state.budget.inFlight == 0 && (!includeResident || state.budget.resources == 0) {
                     drained = true
                     break
                 }
             }
-            try await updates.close()
-            guard drained else { throw MediaError.Backend }
-        } catch {
-            try? await updates.close()
-            throw error
+        } catch { first = classify(error) }
+        if !drained, first == nil { first = .backend }
+        do { try await updates.close() }
+        catch {
+            let failure = classify(error)
+            if first == nil { first = failure }
+            else { cleanup.append(failure) }
         }
+        return VideoCloseResult(firstError: first, cleanupErrors: cleanup, drained: drained)
     }
 
     func report(_ event: VideoEvent, for request: VideoRequest) throws {
@@ -67,9 +72,9 @@ final class TroveVideoBridge: VideoBridge {
             #else
             let platform = "iOS"
             #endif
-            mapped = .opened(capabilities: BackendCapabilities(backend: "AVFoundation", platform: platform,
+            mapped = .opened(capabilities: BackendCapabilities(backend: caps.backend, platform: platform,
                 kind: .video, container: caps.container, videoCodec: caps.videoCodec, audioCodec: caps.audioCodec,
-                profile: nil, output: "AVPlayerLayer; sampled decoded frame availability",
+                profile: nil, output: caps.output,
                 hardwareDecode: .pending, seamlessRenewal: .pending, durationUs: caps.durationMicroseconds,
                 tracks: caps.tracks.map { TrackInfo(id: $0.id, kind: $0.kind == .audio ? .audio : .subtitle, label: $0.label) }))
         case let .playback(phase, position, rate):
@@ -87,7 +92,11 @@ final class TroveVideoBridge: VideoBridge {
         case .resourcesUnknown: mapped = .resources(decoderScratchBytes: nil, gpuBytes: nil)
         case .unsupported: mapped = .unsupported
         case let .failed(failure): mapped = .failed(error: mediaError(failure))
-        case let .closed(failure): mapped = .closed(error: failure.map(mediaError))
+        case let .closed(result):
+            guard result.drained else { throw MediaError.Backend }
+            mapped = .closed(result: MediaCloseResult(firstError: result.firstError.map(mediaError),
+                cleanupErrors: result.cleanupErrors.map(mediaError),
+                omittedCleanupErrors: result.omittedCleanupErrors))
         }
         do {
             try session.reportBackend(report: BackendReport(sequence: request.sequence,
@@ -108,10 +117,12 @@ final class TroveVideoBridge: VideoBridge {
         case .Closed: return .closed
         case .Busy: return .busy
         case .SourceChanged: return .sourceChanged
-        case .Io, .Integrity: return .io
+        case .Io: return .io
+        case .Integrity: return .integrity
         case .Unsupported: return .unsupported
         case .InvalidInput: return .invalidInput
-        case .Backend, .Worker: return .backend
+        case .Backend: return .backend
+        case .Worker: return .worker
         }
     }
 
@@ -123,6 +134,8 @@ final class TroveVideoBridge: VideoBridge {
         case .busy: .Busy
         case .sourceChanged: .SourceChanged
         case .io: .Io
+        case .integrity: .Integrity
+        case .worker: .Worker
         case .unsupported: .Unsupported
         case .invalidInput: .InvalidInput
         case .backend: .Backend
@@ -158,7 +171,7 @@ private final class TroveVideoRead: VideoRead {
         guard !cancelled else { throw MediaError.Cancelled }
         let length = Int(buffer.length())
         // Reserve before copyBytes: generated RustBuffer, [UInt8], Data and the
-        // final AVFoundation allocation can overlap. The original read buffer
+        // final immutable allocation can overlap. The original read buffer
         // remains separately charged by Rust. This is conservative, not RSS.
         let lease = try session.reserveResource(generation: buffer.generation(), kind: .compressed,
             bytes: UInt64(length) * 4, priority: .visible)
@@ -168,10 +181,12 @@ private final class TroveVideoRead: VideoRead {
         data.withUnsafeBytes { bytes in
             if let address = bytes.baseAddress { pointer.copyMemory(from: address, byteCount: length) }
         }
-        let result = VideoBytes(bytesNoCopy: pointer, count: length) { [buffer, lease] pointer, _ in
+        let result = VideoBytes(bytesNoCopy: pointer, count: length, ensureCurrent: { [lease] in
+            try lease.ensureCurrent()
+        }) { [buffer, lease] pointer, _ in
             pointer.deallocate()
             // Generated opaque objects are Sendable. Last release may happen on
-            // an AVFoundation queue; no host actor state is touched here.
+            // a native read queue; no host actor state is touched here.
             withExtendedLifetime((buffer, lease)) {}
         }
         try lease.finish()

@@ -31,13 +31,14 @@ impl TroveLibraryImageOutput {
     pub fn begin_close(&self) {
         self.inner.media.begin_close();
     }
+    /// First-error projection; media().close() retains the complete media report.
     pub async fn close(&self) -> Result<()> {
         self.begin_close();
         let result = self.inner.media.close().await;
         if let Some(selection) = self.inner.selection.upgrade() {
             selection.publish(&selection.lock());
         }
-        result
+        super::super::error::project_media_close(result)
     }
 }
 

@@ -17,6 +17,11 @@ macro_rules! bidirectional {
     };
 }
 
+bidirectional!(MediaCloseResult, |v| Self {
+    first_error: v.first_error.map(Into::into),
+    cleanup_errors: v.cleanup_errors.into_iter().map(Into::into).collect(),
+    omitted_cleanup_errors: v.omitted_cleanup_errors,
+});
 bidirectional!(SourceDescriptor, |v| Self {
     identity: v.identity.into(),
     size: v.size,
@@ -171,8 +176,8 @@ impl From<BackendEvent> for media::BackendEvent {
             BackendEvent::Failed { error } => Self::Failed {
                 error: error.into(),
             },
-            BackendEvent::Closed { error } => Self::Closed {
-                result: error.map_or(Ok(()), |e| Err(e.into())),
+            BackendEvent::Closed { result } => Self::Closed {
+                result: result.into(),
             },
         }
     }
@@ -195,9 +200,7 @@ impl From<media::MediaState> for MediaState {
             source_renewals: v.source_renewals,
             budget: v.budget.into(),
             error: v.error.map(Into::into),
-            close_result: v.close_result.map(|result| MediaCloseResult {
-                error: result.err().map(Into::into),
-            }),
+            close_result: v.close_result.map(Into::into),
         }
     }
 }

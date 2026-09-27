@@ -20,7 +20,7 @@ final class MediaUIContracts: XCTestCase {
         var failure: Error?
         if let image { do { try await image.close() } catch { failure = error } }
         if let comic { do { try await comic.close() } catch { failure = failure ?? error } }
-        if let media { do { try await media.close() } catch { failure = failure ?? error } }
+        if let media { do { try await media.close().requireSuccess() } catch { failure = failure ?? error } }
         window?.isHidden = true; window?.rootViewController = nil; window = nil
         image = nil; comic = nil; media = nil
         if let failure { throw failure }
@@ -64,7 +64,7 @@ final class MediaUIContracts: XCTestCase {
         return try XCTUnwrap(object["quadrantRgba"] as? [[Int]])
     }
     private func closeImage() async throws {
-        try await image?.close(); try await media?.close()
+        try await image?.close(); try await media?.close().requireSuccess()
         XCTAssertEqual(media?.snapshot().budget.resources, 0)
         XCTAssertEqual(media?.snapshot().budget.compressedBytes, 0)
         XCTAssertEqual(media?.snapshot().budget.decodedBytes, 0)
@@ -133,7 +133,7 @@ final class MediaUIContracts: XCTestCase {
         comic.layout(.verticalStrip, direction: .leftToRight)
         comic.strip(first: 0, count: 2)
         try await eventually { comic.state?.visible == [0, 1] && comic.pages.count == 2 }
-        try await comic.close(); try await media.close()
+        try await comic.close(); try await media.close().requireSuccess()
         XCTAssertEqual(media.snapshot().budget.resources, 0)
         XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)
         XCTAssertEqual(comic.state?.closed, true)
@@ -168,7 +168,7 @@ final class MediaUIContracts: XCTestCase {
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(comic.state).generation, latest)
         XCTAssertTrue(comic.pageErrors.isEmpty)
         let displayed = comic.pages
-        try await comic.close(); try await media.close()
+        try await comic.close(); try await media.close().requireSuccess()
         XCTAssertEqual(comic.state?.closed, true)
         XCTAssertTrue(comic.pages.isEmpty)
         for page in displayed {
@@ -213,7 +213,7 @@ final class MediaUIContracts: XCTestCase {
             let displayed = reader.pages
             XCTAssertEqual(displayed.first?.page.cost().access, .sequentialReplay)
             XCTAssertNotNil(displayed.first?.image.pipeline.imageView.image?.cgImage)
-            try await reader.close(); try await source.close()
+            try await reader.close(); try await source.close().requireSuccess()
             for page in displayed {
                 XCTAssertNil(page.image.pipeline.imageView.image)
                 XCTAssertEqual(page.media.snapshot().budget.resources, 0)

@@ -717,3 +717,56 @@ async fn actual_thumbnail_two_regions_reuse_source_watch_and_owned_close() {
     assert!(report.cleanup_errors.is_empty() && report.operation_settled && report.media_drained);
     assert_eq!(fixture.close().await.first_error, None);
 }
+
+#[tokio::test]
+async fn selection_prune_consumes_the_original_report_once_and_parent_slot_skips_it() {
+    use crate::library::runtime::close_tests::{Fixture as CloseFixture, cleanup, report};
+    let fixture = CloseFixture::open(Some(1)).await;
+    let info = &fixture.media.info;
+    let selection = Selection::new(
+        ImageSelectionKey {
+            selection_id: 1,
+            selected_page_revision: 1,
+            navigation_epoch: 0,
+            space: ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "close".into(),
+            },
+            item_id: info.item_id.clone(),
+            entry_id: None,
+            display_name: info.display_name.clone(),
+            expected: ItemFile {
+                hash: info.file.hash.clone(),
+                size: info.file.size,
+                media_type: info.file.media_type.clone(),
+            },
+        },
+        Arc::downgrade(&fixture.shared),
+        fixture.media.clone(),
+    );
+    let closed = fixture.close(report()).await;
+    selection.prune();
+    selection.prune();
+    selection.drain().await;
+    let report = selection.lock().report.clone();
+    assert_eq!(report.first_error, Some(LibraryError::Integrity));
+    assert_eq!(report.cleanup_errors, cleanup());
+    assert!(report.media_drained && report.operation_settled);
+    // Only Selection's owned completion delivers this report to the parent.
+    fixture.shared.image_finished(&report);
+    fixture
+        .shared
+        .media_failure(&fixture.media, Ok(closed.clone()));
+    fixture.shared.lock().prune();
+    selection.prune();
+    assert_eq!(selection.lock().report, report);
+    // Image media_drained is a completion fact, independent of its error group.
+    fixture.assert_parent_errors(LibraryError::Integrity, &cleanup(), false);
+    let parent = fixture.shared.lock();
+    assert!(parent.media.is_empty());
+    drop(parent);
+    assert_eq!(
+        fixture.media.session.inner.snapshot().close_result,
+        Some(closed)
+    );
+}

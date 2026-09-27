@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -72,12 +72,13 @@ async fn real_file_buffers_and_host_copies_keep_close_pending_until_disposed() {
             .is_err()
     );
     drop(buffer);
-    session.close().await.unwrap();
-    session.close().await.unwrap();
+    let closed = session.close().await.unwrap();
+    assert_eq!(closed, MediaCloseResult::default());
+    assert_eq!(session.close().await.unwrap(), closed);
     assert_eq!(session.snapshot().phase, MediaPhase::Closed);
     assert_eq!(session.snapshot().budget.compressed_bytes, 0);
     assert_eq!(session.snapshot().budget.resources, 0);
-    assert!(session.snapshot().close_result.unwrap().error.is_none());
+    assert_eq!(session.snapshot().close_result, Some(closed));
     assert_eq!(
         states.next().await.unwrap().unwrap().phase,
         MediaPhase::Closed
@@ -91,7 +92,7 @@ async fn real_file_buffers_and_host_copies_keep_close_pending_until_disposed() {
         .await
         .unwrap();
     assert_eq!(reopened.snapshot().source, source);
-    reopened.close().await.unwrap();
+    assert_eq!(reopened.close().await.unwrap(), MediaCloseResult::default());
 }
 
 struct GatedSource {
@@ -188,12 +189,197 @@ async fn cancelled_ffi_waiter_detaches_but_foreign_io_and_close_errors_are_prese
     );
     assert!(!source.closed.load(Ordering::SeqCst));
     source.gate.add_permits(1);
-    assert_eq!(session.close().await, Err(MediaError::Io));
-    assert_eq!(session.close().await, Err(MediaError::Io));
+    let closed = session.close().await.unwrap();
+    assert_eq!(closed.first_error, Some(MediaError::Io));
+    assert!(closed.cleanup_errors.is_empty());
+    assert_eq!(closed.omitted_cleanup_errors, 0);
+    assert_eq!(session.close().await.unwrap(), closed);
     assert!(source.closed.load(Ordering::SeqCst));
     assert_eq!(session.snapshot().budget.compressed_bytes, 0);
-    assert_eq!(
-        session.snapshot().close_result.unwrap().error,
-        Some(MediaError::Io)
+    assert_eq!(session.snapshot().close_result, Some(closed));
+}
+
+// Exercise the generated Record/Enum serialization, not a hand-written DTO copy.
+fn ffi_roundtrip<T: uniffi::FfiConverter<trove_ffi::UniFfiTag>>(value: T) -> T {
+    T::try_lift(T::lower(value)).unwrap()
+}
+
+struct FailingCloseSource {
+    closes: AtomicUsize,
+}
+
+impl MediaByteSource for FailingCloseSource {
+    fn descriptor(&self) -> SourceDescriptor {
+        SourceDescriptor {
+            identity: SourceIdentity::Versioned {
+                source_id: "ffi-close-report".into(),
+                version: "1".into(),
+            },
+            size: 8,
+            representation: Representation::Original,
+            channel: ReadChannel::Pinned,
+        }
+    }
+
+    fn read_at(
+        &self,
+        _: u64,
+        length: u32,
+        _: Arc<MediaReadCancellation>,
+    ) -> BoxFuture<'_, Result<SourceRead, MediaError>> {
+        Box::pin(async move {
+            Ok(SourceRead {
+                source: self.descriptor(),
+                bytes: vec![0; length as usize],
+            })
+        })
+    }
+
+    fn renew(
+        &self,
+        _: Arc<MediaReadCancellation>,
+    ) -> BoxFuture<'_, Result<SourceDescriptor, MediaError>> {
+        Box::pin(async { Err(MediaError::Unsupported) })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<(), MediaError>> {
+        Box::pin(async move {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Err(MediaError::Io)
+        })
+    }
+}
+
+#[tokio::test]
+async fn ffi_backend_and_source_errors_survive_report_roundtrip_and_repeated_close() {
+    let source = Arc::new(FailingCloseSource {
+        closes: AtomicUsize::new(0),
+    });
+    let session = TroveMediaSession::open_source(source.clone()).unwrap();
+    let mut backend = session.attach_backend().unwrap();
+    backend.next().await.unwrap().unwrap();
+    let lease = session
+        .reserve_resource(
+            session.snapshot().generation,
+            ResourceKind::Compressed,
+            8,
+            WorkPriority::Visible,
+        )
+        .unwrap();
+    let request = session.command(MediaCommand::Close).unwrap();
+    let backend_result = MediaCloseResult {
+        first_error: Some(MediaError::Backend),
+        cleanup_errors: vec![MediaError::Integrity, MediaError::Io],
+        omitted_cleanup_errors: 0,
+    };
+    let ack = BackendReport {
+        sequence: request.sequence,
+        generation: request.generation,
+        event: BackendEvent::Closed {
+            result: ffi_roundtrip(backend_result.clone()),
+        },
+    };
+    session.report_backend(ffi_roundtrip(ack.clone())).unwrap();
+    // Keep a real resource alive so the duplicate ACK is observed before Closed.
+    session.report_backend(ffi_roundtrip(ack)).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), session.close())
+            .await
+            .is_err()
     );
+    assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+    drop(lease);
+    let report = tokio::time::timeout(Duration::from_secs(5), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = MediaCloseResult {
+        first_error: Some(MediaError::Backend),
+        cleanup_errors: vec![MediaError::Integrity, MediaError::Io, MediaError::Io],
+        omitted_cleanup_errors: 0,
+    };
+    assert_eq!(
+        report, expected,
+        "equal backend/source Io errors are distinct"
+    );
+    assert_eq!(ffi_roundtrip(report.clone()), expected);
+    assert_eq!(
+        ffi_roundtrip(session.snapshot()).close_result,
+        Some(expected.clone())
+    );
+    assert_eq!(session.close().await.unwrap(), expected);
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ffi_closed_validates_shape_before_ack_and_preserves_bounded_omitted_detail() {
+    let source = Arc::new(FailingCloseSource {
+        closes: AtomicUsize::new(0),
+    });
+    let session = TroveMediaSession::open_source(source.clone()).unwrap();
+    let mut backend = session.attach_backend().unwrap();
+    backend.next().await.unwrap().unwrap();
+    let request = session.command(MediaCommand::Close).unwrap();
+    let ack = |result| {
+        ffi_roundtrip(BackendReport {
+            sequence: request.sequence,
+            generation: request.generation,
+            event: BackendEvent::Closed { result },
+        })
+    };
+    for invalid in [
+        MediaCloseResult {
+            first_error: None,
+            cleanup_errors: vec![MediaError::Io],
+            omitted_cleanup_errors: 0,
+        },
+        MediaCloseResult {
+            first_error: None,
+            cleanup_errors: vec![],
+            omitted_cleanup_errors: 1,
+        },
+        MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            cleanup_errors: vec![MediaError::Io; 17],
+            omitted_cleanup_errors: 0,
+        },
+    ] {
+        assert_eq!(
+            session.report_backend(ack(invalid)),
+            Err(MediaError::InvalidInput)
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), session.close())
+            .await
+            .is_err()
+    );
+    assert!(session.snapshot().close_result.is_none());
+    assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+    let report = MediaCloseResult {
+        first_error: Some(MediaError::Backend),
+        cleanup_errors: vec![MediaError::Io; 16],
+        omitted_cleanup_errors: 7,
+    };
+    assert_eq!(ffi_roundtrip(report.clone()), report);
+    let rust: weft_media::MediaCloseResult = report.clone().into();
+    assert_eq!(MediaCloseResult::from(rust), report);
+    session.report_backend(ack(report)).unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.first_error, Some(MediaError::Backend));
+    assert_eq!(closed.cleanup_errors, vec![MediaError::Io; 16]);
+    assert_eq!(
+        closed.omitted_cleanup_errors, 8,
+        "source cleanup continues after capacity"
+    );
+    assert_eq!(
+        ffi_roundtrip(session.snapshot()).close_result,
+        Some(closed.clone())
+    );
+    assert_eq!(ffi_roundtrip(closed.clone()), closed);
+    assert_eq!(session.close().await.unwrap(), closed);
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 }

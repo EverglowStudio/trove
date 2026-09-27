@@ -1,5 +1,5 @@
-import AVFoundation
 import Foundation
+import QuartzCore
 import TroveFfiApple
 import UIKit
 import WeftMediaApple
@@ -7,7 +7,7 @@ import XCTest
 @testable import Trove
 
 /// Hold delivery, not Rust commands: the real session advances while the real
-/// AVFoundation adapter still owns the previous request. No backend event or
+/// MPV adapter still owns the previous request. No backend event or
 /// read error is fabricated, and no production scheduling hook is required.
 @MainActor
 final class AppleVideoInterleavingContracts: XCTestCase {
@@ -35,15 +35,16 @@ final class AppleVideoInterleavingContracts: XCTestCase {
     func testCompletedSeekIsAcknowledgedAfterStaleSequenceDelivery() async throws {
         let host = try await open()
         try await eventually { host.session.snapshot().capabilities != nil }
-        let player = try XCTUnwrap(host.backend.layer.player)
-        let item = try XCTUnwrap(player.currentItem)
-        let asset = item.asset
+        let session = host.session
+        let source = session.snapshot().source
+        let backend = host.backend
+        let layer = backend.layer
         host.holdDelivery = true
         let seek = try host.session.command(command: .seek(positionUs: 900_000))
         var next: BackendRequest?
         host.bridge.beforeSeeked = { request in
             XCTAssertEqual(request.sequence, seek.sequence)
-            // This hook runs only after AVPlayer's actual successful seek. Advance
+            // This hook runs only after MPV's actual PLAYBACK_RESTART and position. Advance
             // Rust synchronously before forwarding that completion, while the
             // request stream's S+1 delivery remains held.
             next = try host.session.command(command: .setRate(rate: 2))
@@ -68,14 +69,14 @@ final class AppleVideoInterleavingContracts: XCTestCase {
         let rejected = try XCTUnwrap(host.bridge.rejectedSeeks.last)
         XCTAssertEqual(accepted.position, rejected.position)
         XCTAssertLessThan(abs(Int64(accepted.position) - 900_000), 100_000)
-        try await continueAndClose(host, player: player, item: item, asset: asset)
+        try await continueAndClose(host, session: session, source: source, backend: backend, layer: layer)
     }
 
-    func testStaleReadBeforeSeekDeliveryKeepsTheSameAssetUsable() async throws {
+    func testStaleReadBeforeSeekDeliveryKeepsThePinnedSourceUsable() async throws {
         try await invalidatedLoadingRead(command: .seek(positionUs: 800_000), cancelWaiter: false)
     }
 
-    func testCancelledReadBeforeTrackDeliveryKeepsTheSameAssetUsable() async throws {
+    func testCancelledReadBeforeTrackDeliveryKeepsThePinnedSourceUsable() async throws {
         try await invalidatedLoadingRead(command: .selectTrack(kind: .subtitle, id: nil), cancelWaiter: true)
     }
 
@@ -84,9 +85,10 @@ final class AppleVideoInterleavingContracts: XCTestCase {
         try await eventually { host.bridge.heldRead?.entered == true }
         let held = try XCTUnwrap(host.bridge.heldRead)
         let previous = try XCTUnwrap(host.delivered)
-        let player = try XCTUnwrap(host.backend.layer.player)
-        let item = try XCTUnwrap(player.currentItem)
-        let asset = item.asset
+        let session = host.session
+        let source = session.snapshot().source
+        let backend = host.backend
+        let layer = backend.layer
         XCTAssertNil(host.session.snapshot().capabilities)
         // Let the admitted native I/O finish while its FFI waiter remains held.
         // This makes the uncancelled wait deterministically fail with Stale,
@@ -106,21 +108,23 @@ final class AppleVideoInterleavingContracts: XCTestCase {
         try await eventually { held.failure != nil }
         XCTAssertEqual(held.failure, cancelWaiter ? .cancelled : .stale)
         XCTAssertEqual(host.delivered?.sequence, previous.sequence)
-        XCTAssertNotEqual(item.status, .failed)
-        XCTAssertNil(item.error)
+        XCTAssertNotEqual(host.session.snapshot().phase, .failed)
+        XCTAssertNil(host.session.snapshot().error)
         XCTAssertTrue(host.bridge.nativeFailures.isEmpty)
         try host.resumeDelivery()
         try await eventually {
             host.session.snapshot().capabilities != nil && host.session.snapshot().phase != .seeking
         }
-        XCTAssertEqual(item.status, .readyToPlay)
-        XCTAssertNil(item.error)
+        XCTAssertEqual(host.session.snapshot().generation, newer.generation)
+        XCTAssertEqual(host.session.snapshot().capabilities?.backend, "libmpv")
+        XCTAssertTrue(host.bridge.readGenerations.contains(newer.generation))
+        XCTAssertNil(host.session.snapshot().error)
         XCTAssertTrue(host.bridge.nativeFailures.isEmpty)
-        try await continueAndClose(host, player: player, item: item, asset: asset)
+        try await continueAndClose(host, session: session, source: source, backend: backend, layer: layer)
     }
 
-    private func continueAndClose(_ host: InterleavingHost, player: AVPlayer,
-                                  item: AVPlayerItem, asset: AVAsset) async throws {
+    private func continueAndClose(_ host: InterleavingHost, session: TroveMediaSession,
+                                  source: SourceDescriptor, backend: MPVVideoBackend, layer: CAMetalLayer) async throws {
         let track = try host.session.command(command: .selectTrack(kind: .subtitle, id: nil))
         try await eventually { host.bridge.acceptedTracks.contains(track.sequence) }
         XCTAssertNil(host.session.snapshot().observedSubtitleTrack)
@@ -134,17 +138,26 @@ final class AppleVideoInterleavingContracts: XCTestCase {
         try await eventually {
             let state = host.session.snapshot()
             return state.phase == .playing && (state.observedPositionUs ?? 0) > 400_000 && state.presentedReports > 0
+                && host.bridge.frameGenerations.contains(seek.generation)
         }
-        XCTAssertTrue(host.backend.layer.player === player)
-        XCTAssertTrue(player.currentItem === item)
-        XCTAssertTrue(item.asset === asset)
-        XCTAssertEqual(item.status, .readyToPlay)
-        XCTAssertNil(item.error)
+        // MPV retires the old stream cookie and reloads on generation changes.
+        // The supported identity is the same backend/layer and pinned Rust
+        // session/source, with real reads and frames from the new generation.
+        XCTAssertTrue(host.session === session)
+        XCTAssertEqual(host.session.snapshot().source, source)
+        XCTAssertTrue(host.backend === backend)
+        XCTAssertTrue(host.backend.layer === layer)
+        XCTAssertEqual(host.session.snapshot().capabilities?.backend, "libmpv")
+        XCTAssertEqual(host.session.snapshot().capabilities?.output, "CAMetalLayer (ANGLE Metal)")
+        XCTAssertTrue(host.bridge.readGenerations.contains(seek.generation))
+        XCTAssertNil(host.session.snapshot().error)
         XCTAssertTrue(host.bridge.nativeFailures.isEmpty)
         try await host.close()
         let state = host.session.snapshot()
         XCTAssertEqual(state.phase, .closed)
-        XCTAssertNil(state.closeResult?.error)
+        XCTAssertNil(state.closeResult?.firstError)
+        XCTAssertEqual(state.closeResult?.cleanupErrors.count, 0)
+        XCTAssertEqual(state.closeResult?.omittedCleanupErrors, 0)
         XCTAssertEqual(state.budget.resources, 0)
         XCTAssertEqual(state.budget.inFlight, 0)
         XCTAssertEqual(state.budget.compressedBytes, 0)
@@ -167,7 +180,7 @@ final class AppleVideoInterleavingContracts: XCTestCase {
 private final class InterleavingHost {
     let session: TroveMediaSession
     let bridge: InterleavingBridge
-    let backend: AppleVideoBackend
+    let backend: MPVVideoBackend
     let requests: UniFfiStream<BackendRequest>
     let window: UIWindow
     var holdDelivery = false
@@ -179,10 +192,9 @@ private final class InterleavingHost {
         let session = try await TroveMediaSession.openFile(path: url.path)
         let base = TroveVideoBridge(session: session, onError: { error in XCTFail("Unexpected report failure: \(error)") })
         let bridge = InterleavingBridge(base: base, holdLoadingRead: holdLoadingRead)
-        let backend = AppleVideoBackend(bridge: bridge, contentType: "public.mpeg-4")
-        bridge.isLoadingRead = { [weak backend] in backend?.layer.player != nil }
+        let backend = MPVVideoBackend(bridge: bridge)
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
-            try await session.close()
+            try await session.close().requireSuccess()
             throw VideoFixture.FixtureError.missingWindow
         }
         let window = UIWindow(windowScene: scene)
@@ -205,7 +217,7 @@ private final class InterleavingHost {
         return host
     }
 
-    private init(session: TroveMediaSession, bridge: InterleavingBridge, backend: AppleVideoBackend,
+    private init(session: TroveMediaSession, bridge: InterleavingBridge, backend: MPVVideoBackend,
                  requests: UniFfiStream<BackendRequest>, window: UIWindow) {
         self.session = session; self.bridge = bridge; self.backend = backend
         self.requests = requests; self.window = window
@@ -213,7 +225,7 @@ private final class InterleavingHost {
 
     private func deliver(_ request: BackendRequest) throws {
         delivered = request
-        backend.submit(try bridge.base.request(request))
+        backend.apply(try bridge.base.request(request))
     }
 
     func deliverPending() throws {
@@ -234,9 +246,16 @@ private final class InterleavingHost {
         pending = nil
         try deliver(request)
         await reader?.value
-        await backend.waitUntilClosed()
+        let backendClose = await backend.waitUntilClosed()
+        XCTAssertTrue(backendClose.result.drained)
+        XCTAssertNil(backendClose.result.firstError)
+        XCTAssertTrue(backendClose.result.cleanupErrors.isEmpty)
+        XCTAssertEqual(backendClose.result.omittedCleanupErrors, 0)
+        XCTAssertNil(backendClose.acknowledgementError)
+        XCTAssertTrue(backendClose.acknowledged)
+        guard backendClose.acknowledged else { throw SourceCloseIssue.incomplete }
         var failure: Error?
-        do { try await session.close() } catch { failure = error }
+        do { try await session.close().requireSuccess() } catch { failure = error }
         do { try await requests.close() } catch { failure = failure ?? error }
         window.isHidden = true
         backend.layer.removeFromSuperlayer()
@@ -255,7 +274,6 @@ private final class InterleavingBridge: VideoBridge {
     let base: TroveVideoBridge
     var size: UInt64 { base.size }
     var beforeSeeked: ((VideoRequest) throws -> Void)?
-    var isLoadingRead: () -> Bool = { false }
     private var holdLoadingRead: Bool
     private var heldReads: [HeldVideoRead] = []
     var heldRead: HeldVideoRead? { heldReads.first }
@@ -263,6 +281,8 @@ private final class InterleavingBridge: VideoBridge {
     private(set) var acceptedSeeks: [SeekObservation] = []
     private(set) var acceptedTracks: [UInt64] = []
     private(set) var nativeFailures: [VideoFailure] = []
+    private(set) var readGenerations: [UInt64] = []
+    private(set) var frameGenerations: [UInt64] = []
 
     init(base: TroveVideoBridge, holdLoadingRead: Bool) {
         self.base = base; self.holdLoadingRead = holdLoadingRead
@@ -270,10 +290,11 @@ private final class InterleavingBridge: VideoBridge {
 
     func read(generation: UInt64, offset: UInt64, length: UInt32) throws -> any VideoRead {
         let read = try base.read(generation: generation, offset: offset, length: length)
-        guard holdLoadingRead, isLoadingRead() else { return read }
+        readGenerations.append(generation)
+        guard holdLoadingRead else { return read }
         let held = HeldVideoRead(read: read, bridge: base)
         // Withhold every initial data response, so readiness cannot bypass the
-        // selected request via a parallel AVFoundation range load.
+        // selected request via another MPV stream callback.
         heldReads.append(held)
         return held
     }
@@ -289,7 +310,7 @@ private final class InterleavingBridge: VideoBridge {
         try base.reserveFrame(generation: generation, bytes: bytes)
     }
 
-    func drain(includeResident: Bool) async throws { try await base.drain(includeResident: includeResident) }
+    func drain(includeResident: Bool) async -> VideoCloseResult { await base.drain(includeResident: includeResident) }
     func classify(_ error: Error) -> VideoFailure { base.classify(error) }
 
     func report(_ event: VideoEvent, for request: VideoRequest) throws {
@@ -310,6 +331,7 @@ private final class InterleavingBridge: VideoBridge {
             acceptedSeeks.append(SeekObservation(sequence: request.sequence, position: position, failure: nil))
         }
         if case .tracksSelected = event { acceptedTracks.append(request.sequence) }
+        if case .frameAvailable = event { frameGenerations.append(request.generation) }
     }
 }
 

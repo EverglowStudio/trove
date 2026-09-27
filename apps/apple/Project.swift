@@ -36,7 +36,14 @@ let project = Project(
             bundleId: "studio.everglow.trove.video-tests",
             deploymentTargets: .iOS("16.0"),
             infoPlist: .default,
-            sources: ["Tests/**"],
+            sources: [
+                "Tests/**",
+                ".build/WeftMedia/Tests/WeftMediaAppleTests/MPVNativePlaybackContracts.swift",
+                ".build/WeftMedia/Tests/WeftMediaAppleTests/MPVNativeFailureContracts.swift",
+                ".build/WeftMedia/Tests/WeftMediaAppleTests/MPVStreamContracts.swift",
+                ".build/WeftMedia/Tests/WeftMediaAppleTests/MPVCallbackContracts.swift",
+                ".build/WeftMedia/Tests/WeftMediaAppleTests/RangeContracts.swift",
+            ],
             dependencies: [.target(name: "Trove"), .package(product: "TroveFfiApple"), .package(product: "WeftMediaApple")]
         ),
     ],

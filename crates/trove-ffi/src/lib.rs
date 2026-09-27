@@ -102,8 +102,9 @@ impl TroveMediaSession {
         self.inner.renew_source().await.map_err(Into::into)
     }
 
-    pub async fn close(&self) -> Result<(), MediaError> {
-        self.inner.close().await.map_err(Into::into)
+    /// Returns the retained outcome; Ok only means the report was delivered.
+    pub async fn close(&self) -> Result<MediaCloseResult, MediaError> {
+        self.inner.close().await.map(Into::into).map_err(Into::into)
     }
 }
 

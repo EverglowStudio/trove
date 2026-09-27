@@ -1,7 +1,9 @@
 import { EncodedPacketSink, MseVideo, VideoInput } from "@weft-media/video";
 import type { VideoIO, VideoMetadata } from "@weft-media/video";
-import type { Api, BackendCapabilities, BackendEvent, BackendRequest, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, BackendCapabilities, BackendEvent, BackendRequest, MediaError, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
 import type { SourcePresentation } from "../source.ts";
+import { CloseErrors } from "../close-result.ts";
+import type { SurfaceDisposal } from "../close-result.ts";
 import { videoIO } from "./io.ts";
 
 export interface VideoSubtitleInput { file: File; label: string; language: string }
@@ -25,8 +27,10 @@ export class VideoSurface {
   private configuring = false;
   private opened = false;
   private stopped = false;
-  private closing: Promise<void> | null = null;
-  private drainFailure: unknown = null;
+  private closing: Promise<SurfaceDisposal> | null = null;
+  private cleanupErrors = new CloseErrors<MediaError>();
+  private cleanupDrained = true;
+  private reportedFailure: unknown = null;
   private sidecars: Sidecar[] = [];
   private actualAudio: string | null = null;
   private lastPresented: number | null = null;
@@ -46,19 +50,10 @@ export class VideoSurface {
   apply(request: BackendRequest): Promise<void> {
     const old = this.request;
     this.request = request;
-    if (request.target.intent === "Closed") {
-      return this.dispose().then(() => this.report(request, { tag: "Closed", error: null }), error => {
-        this.report(request, { tag: "Closed", error: this.error(error) });
-      });
-    }
+    // HtmlSurface owns the final Closed report and its separate acknowledgement.
     const phase = this.session.snapshot().phase;
     if (["Failed", "Unsupported"].includes(phase)) {
-      return this.dispose().catch(error => {
-        // Rust already owns this media terminal state. Its typed drain error
-        // remains in the cached closing promise for the user's Close request;
-        // rejecting apply would incorrectly classify it as a failed JS pump.
-        if (phase !== "Failed" || !(error instanceof this.api.MediaError)) throw error;
-      });
+      return this.dispose().then(() => {});
     }
     if (this.stopped) return Promise.resolve();
     this.bind(request);
@@ -76,7 +71,7 @@ export class VideoSurface {
         if (signal.aborted) return;
         await this.configure(request.generation, signal);
       }).catch(error => {
-        if (this.stopped && signal.aborted && error !== signal.reason && !this.cancelled(error)) this.drainFailure ??= error;
+        if (this.stopped && signal.aborted && error !== signal.reason && !this.cancelled(error)) this.cleanupErrors.add(this.error(error));
         else if (!signal.aborted && !this.cancelled(error)) this.fail(error);
       }).then(() => {
         if (!signal.aborted) {
@@ -343,50 +338,66 @@ export class VideoSurface {
     return error instanceof this.api.MediaError && ["Stale", "Closed", "Cancelled"].includes(error.variant ?? "");
   }
   private error(error: unknown) { return error instanceof this.api.MediaError ? error : new this.api.MediaError("Video backend failed", "Backend"); }
-  private report(request: BackendRequest, event: BackendEvent): void {
-    try { this.session.reportBackend({ generation: request.generation, sequence: request.sequence, event }); }
-    catch (error) { if (!this.cancelled(error)) throw error; }
+  private report(request: BackendRequest, event: BackendEvent): boolean {
+    try { this.session.reportBackend({ generation: request.generation, sequence: request.sequence, event }); return true; }
+    catch (error) { if (!this.cancelled(error)) throw error; return false; }
   }
   private fail(error: unknown): void {
     if (!this.request || this.stopped) return;
-    this.report(this.request, error instanceof this.api.MediaError && error.variant === "Unsupported"
-      ? { tag: "Unsupported" } : { tag: "Failed", error: this.error(error) });
-    void this.dispose().catch(() => {});
+    const unsupported = error instanceof this.api.MediaError && error.variant === "Unsupported";
+    if (this.report(this.request, unsupported ? { tag: "Unsupported" } : { tag: "Failed", error: this.error(error) }) && !unsupported) {
+      this.reportedFailure = error;
+    }
+    void this.dispose();
+  }
+
+  private cleanup(action: () => void): void {
+    try { action(); }
+    catch (error) { this.cleanupDrained = false; this.cleanupErrors.add(this.error(error)); }
   }
 
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
-    this.events.abort();
-    if (this.frame !== null) this.element.cancelVideoFrameCallback(this.frame);
-    this.frame = null;
-    this.element.pause();
-    this.element.removeAttribute("src");
-    this.element.load();
-    this.element.remove();
-    this.epoch.abort();
+    this.cleanup(() => this.events.abort());
+    this.cleanup(() => {
+      if (this.frame !== null) this.element.cancelVideoFrameCallback(this.frame);
+      this.frame = null;
+    });
+    this.cleanup(() => this.element.pause());
+    this.cleanup(() => this.element.removeAttribute("src"));
+    this.cleanup(() => this.element.load());
+    this.cleanup(() => this.element.remove());
+    this.cleanup(() => this.epoch.abort());
   }
 
-  dispose(): Promise<void> {
+  dispose(): Promise<SurfaceDisposal> {
     if (this.closing) return this.closing;
     this.stop();
     return this.closing = (async () => {
-      let failure: unknown = this.drainFailure;
-      try { await this.work; } catch (error) { failure = error; }
-      failure ??= this.drainFailure;
-      try { await this.mse?.close(); } catch (error) { failure ??= error; }
-      if (this.nativeUrl) URL.revokeObjectURL(this.nativeUrl);
-      this.nativeUrl = null;
-      for (const sidecar of this.sidecars) {
-        sidecar.element.track.mode = "disabled";
-        sidecar.element.removeAttribute("src");
-        sidecar.element.remove();
-        URL.revokeObjectURL(sidecar.url);
-        sidecar.lease.dispose();
+      try { await this.work; } catch (error) { this.cleanupErrors.add(this.error(error)); }
+      try { await this.mse?.close(); } catch (error) {
+        // MSE can rethrow its retained operation failure. Only that same accepted
+        // Failed observation is omitted; distinct cleanup errors keep their order.
+        if (error !== this.reportedFailure) this.cleanupErrors.add(this.error(error));
       }
-      this.sidecars = [];
+      this.cleanup(() => {
+        if (this.nativeUrl) URL.revokeObjectURL(this.nativeUrl);
+        this.nativeUrl = null;
+      });
+      for (const sidecar of this.sidecars) {
+        this.cleanup(() => { sidecar.element.track.mode = "disabled"; });
+        this.cleanup(() => sidecar.element.removeAttribute("src"));
+        this.cleanup(() => sidecar.element.remove());
+        this.cleanup(() => URL.revokeObjectURL(sidecar.url));
+        this.cleanup(() => sidecar.lease.dispose());
+      }
+      if (this.cleanupDrained) this.sidecars = [];
       this.seek = null;
-      if (failure) throw failure;
+      const mse = this.mse?.inspect();
+      const drained = this.cleanupDrained && (!mse || (mse.sourceBuffers === 0 && mse.inputs === 0
+        && mse.objectUrls === 0 && mse.retainedBytes === 0 && mse.activeAppends === 0 && mse.bufferOperation === null));
+      return { result: this.cleanupErrors.snapshot(), drained };
     })();
   }
 

@@ -16,7 +16,7 @@ final class ComicPagePresentation: Identifiable {
     func close() async throws {
         var failure: Error?
         do { try await image.close() } catch { failure = error }
-        do { try await media.close() } catch { failure = failure ?? error }
+        do { try await media.close().requireSuccess() } catch { failure = failure ?? error }
         if let failure { throw failure }
     }
 }
@@ -109,7 +109,7 @@ final class ComicPresentation: ObservableObject {
                     let pageMedia = page.media(); candidateMedia = pageMedia
                     // Archive, page-media and image generations are distinct domains.
                     guard !retired, page.generation() == comic.snapshot().generation else {
-                        try await pageMedia.close(); candidateMedia = nil; break
+                        try await pageMedia.close().requireSuccess(); candidateMedia = nil; break
                     }
                     let image = try ImagePresentation(media: pageMedia) { [weak self] error in
                         guard let self, self.state?.generation == next.generation, !self.retired else { return }
@@ -119,7 +119,7 @@ final class ComicPresentation: ObservableObject {
                     candidateMedia = nil
                 } catch {
                     if let candidateMedia {
-                        do { try await candidateMedia.close() } catch { record(error) }
+                        do { try await candidateMedia.close().requireSuccess() } catch { record(error) }
                     }
                     if retired { record(error); break }
                     if comic.snapshot().generation != next.generation { break }

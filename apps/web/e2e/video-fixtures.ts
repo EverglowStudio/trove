@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Page } from "playwright/test";
 import { boot, closed, expect, sample, test as base } from "./fixtures.ts";
 import type { VideoChannelInput } from "../src/video/channel.ts";
-import type { TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { MediaCloseResult, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
 
 const corpus = process.env.TROVE_MEDIA_CORPUS!;
 const manifest = JSON.parse(readFileSync(join(corpus, "manifest.json"), "utf8")) as {
@@ -152,16 +152,20 @@ export const test = base.extend<{}, { videoServer: VideoServer }>({
 });
 export { boot, closed, expect };
 
+interface ErrorEvidence { variant: string | null; name: string; message: string; stack: string | null }
+interface CloseEvidence { firstError: ErrorEvidence | null; cleanupErrors: (ErrorEvidence | null)[]; omittedCleanupErrors: number }
 declare global {
   interface Window {
     __m07Element: HTMLVideoElement;
     __m07Url: string;
     __m07Lease: TroveMediaLease | null;
     __m07Closed: boolean;
+    __m07CloseResult: MediaCloseResult | null;
+    __m07CloseWaitError: string | null;
     __m07Objects: { urls: Set<string>; media: MediaSource[] };
     __m07Failures: {
       reports: { generation: string; sequence: string; event: string; phaseBefore: string;
-        error: { variant: string | null; name: string; message: string; stack: string | null } | null }[];
+        error: ErrorEvidence | null; result: CloseEvidence | null }[];
       native: { trusted: boolean; code: number | null; message: string | null }[];
       dropped: number;
     };
@@ -174,15 +178,17 @@ export async function observeVideoFailures(page: Page) {
   await page.evaluate(async () => {
     const api = (await window.__troveMedia.ready).trove_ffi;
     const evidence: Window["__m07Failures"] = window.__m07Failures = { reports: [], native: [], dropped: 0 };
+    const describe = (error: InstanceType<typeof api.MediaError> | null): ErrorEvidence | null => error
+      ? { variant: error.variant ?? null, name: error.name, message: error.message.slice(0, 512), stack: error.stack?.slice(0, 4096) ?? null } : null;
     const reportBackend = api.TroveMediaSession.prototype.reportBackend;
     api.TroveMediaSession.prototype.reportBackend = function(this: TroveMediaSession, report) {
       const event = report.event;
       if (["Failed", "Unsupported", "Closed"].includes(event.tag)) {
-        const error = event.tag === "Failed" || event.tag === "Closed" ? event.error : null;
         if (evidence.reports.length < 32) evidence.reports.push({ generation: report.generation.toString(),
           sequence: report.sequence.toString(), event: event.tag, phaseBefore: this.snapshot().phase,
-          error: error ? { variant: error.variant ?? null, name: error.name,
-            message: error.message.slice(0, 512), stack: error.stack?.slice(0, 4096) ?? null } : null });
+          error: event.tag === "Failed" ? describe(event.error) : null,
+          result: event.tag === "Closed" ? { firstError: describe(event.result.firstError),
+            cleanupErrors: event.result.cleanupErrors.map(describe), omittedCleanupErrors: event.result.omittedCleanupErrors } : null });
         else evidence.dropped++;
       }
       return reportBackend.call(this, report);

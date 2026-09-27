@@ -59,13 +59,25 @@ def orchestration_inputs() -> dict:
     return {name: digest(ROOT / "tools" / name) for name in ("apple.py", "apple_sources.py")}
 
 
+def native_dependencies(facts: dict, action: str = "verify", bundle: Path | None = None) -> dict:
+    shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
+    tool = shared / "tools/dependencies.py"
+    if not tool.is_file():
+        raise RuntimeError("实际 Cargo Weft 来源缺少固定 MPV 依赖入口；请先发布并固定 MPV-02 来源")
+    command = [sys.executable, "-B", str(tool), action]
+    if bundle is not None:
+        command += ["--bundle", str(bundle.absolute())]
+    return json.loads(output(command))
+
+
 def apple_inputs(facts: dict, artifacts: dict) -> dict:
     shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
     if not (shared / "Package.swift").is_file():
         raise RuntimeError("实际 Cargo Weft 来源缺少 apple/WeftMedia；请先发布并固定 M06 来源")
     return {"rust": rust_inputs(facts), "package": artifacts["sha256"],
             "platform_apple": {"root": str(shared), "manifest": digest(shared / "Package.swift"),
-                               "sources": hashes(shared / "Sources")},
+                               "sources": hashes(shared / "Sources"),
+                               "native_dependencies": native_dependencies(facts)},
             "consumer": hashes(APP / "Sources"),
             "consumer_tests": hashes(APP / "Tests"),
             "manifests": {name: digest(APP / name) for name in ("Project.swift", "Tuist.swift")},
@@ -214,6 +226,9 @@ def main() -> None:
     parser.add_argument("--offline", action="store_true", help="仅使用已缓存依赖")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sources", help="核验并输出实际 Cargo/UniFFI/生成器来源")
+    dependency = sub.add_parser("dependencies", help="调用实际 Cargo Weft 来源的固定原生依赖入口")
+    dependency.add_argument("action", choices=("prepare", "verify"))
+    dependency.add_argument("--bundle", type=Path, help="prepare 必填：完整封存依赖目录；不下载或构建")
     binding = sub.add_parser("bindings", help="生成 simulator 和 macabi Swift package")
     binding.add_argument("--device-slice", action="store_true", help="同时生成 iOS 真机 slice")
     app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
@@ -221,6 +236,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "sources":
         print(json.dumps(sources(args.offline), indent=2, ensure_ascii=False))
+        return
+    if args.command == "dependencies":
+        if (args.action == "prepare") != (args.bundle is not None):
+            parser.error("仅 dependencies prepare 必须提供 --bundle；verify 核验实际 Weft 安装目录")
+        facts = sources(args.offline)
+        print(json.dumps(native_dependencies(facts, args.action, args.bundle), indent=2, ensure_ascii=False))
         return
     evidence = OUT / "evidence" / f"{time.time_ns()}-{args.command}"
     evidence.mkdir(parents=True)

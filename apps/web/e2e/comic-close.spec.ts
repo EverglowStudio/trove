@@ -51,6 +51,7 @@ const test = base.extend<{ comicServer: ComicServer }>({
 
 interface ClosedReceipt {
   phase: string; error: string | null; declared: boolean; compressed: string; decoded: string; resources: number; inFlight: number;
+  cleanupErrors: (string | null)[]; omittedCleanupErrors: number; returnedMatchesSnapshot: boolean;
 }
 interface BodyError {
   name: string | null; message: string | null; domException: boolean; signalAborted: boolean; sameReason: boolean; reasonName: string | null;
@@ -254,11 +255,21 @@ async function observeRootClose(page: Page) {
     const close = session.close.bind(session);
     session.close = async options => {
       let failure: unknown = null;
-      try { await close(options); } catch (error) { failure = error; throw error; }
+      let result: Awaited<ReturnType<typeof close>> | null = null;
+      try { result = await close(options); return result; } catch (error) { failure = error; throw error; }
       finally {
         const state = session.snapshot();
-        evidence.receipt = { phase: state.phase, error: state.closeResult?.error?.variant ?? null,
-          declared: failure === null || failure instanceof api.MediaError,
+        const report = state.closeResult;
+        evidence.receipt = { phase: state.phase, error: report?.firstError?.variant ?? null,
+          cleanupErrors: report?.cleanupErrors.map(error => error.variant ?? null) ?? [],
+          omittedCleanupErrors: report?.omittedCleanupErrors ?? 0,
+          returnedMatchesSnapshot: result !== null && report !== null
+            && result.firstError?.variant === report.firstError?.variant
+            && JSON.stringify(result.cleanupErrors.map(error => error.variant)) === JSON.stringify(report.cleanupErrors.map(error => error.variant))
+            && result.omittedCleanupErrors === report.omittedCleanupErrors,
+          declared: (failure === null || failure instanceof api.MediaError) && report !== null
+            && (report.firstError === null || report.firstError instanceof api.MediaError)
+            && report.cleanupErrors.every(error => error instanceof api.MediaError),
           compressed: String(state.budget.compressedBytes), decoded: String(state.budget.decodedBytes),
           resources: state.budget.resources, inFlight: state.budget.inFlight };
       }
@@ -346,6 +357,7 @@ async function retired(page: Page, action: "Close" | "replace", error: string | 
   }
   await expect.poll(() => page.evaluate(() => window.__m11ComicClose)).toEqual({ disposed: true, receipt: {
     phase: "Closed", error, declared: true, compressed: "0", decoded: "0", resources: 0, inFlight: 0,
+    cleanupErrors: [], omittedCleanupErrors: 0, returnedMatchesSnapshot: true,
   } });
   await expect(page.locator(".comic-page canvas")).toHaveCount(0);
   if (action === "replace") { await page.getByRole("button", { name: "Close", exact: true }).click(); await closed(page); }

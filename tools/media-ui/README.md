@@ -91,6 +91,11 @@ passed M11 runtime results**.
 | Selected files | Four rows and real image thumbnails per UI page | Same | Video/archive thumbnails remain file icons; no directory source |
 | Video | Existing M07 backend and track/rate/seek/close UI; selected WebVTT sidecars | Existing M06 AVFoundation controls | Codec/container support remains the actual backend matrix; original MKV is not claimed supported by Apple |
 
+The table above preserves the original M11 preparation scope. Apple now uses
+the libmpv/ANGLE path; the minimum Catalyst/Simulator loop and remaining video
+matrix are recorded in the [current Apple video notes](../../apps/apple/VIDEO.md).
+Historical AVFoundation results are not reused as libmpv playback evidence.
+
 M08 admits whole images only within 8 MiB encoded input and 4,194,304 stored
 pixels. Per-session accounting is not a browser/app process memory bound;
 thumbnail and page sessions have separate budgets. Decoder scratch, GPU memory,

@@ -170,7 +170,8 @@ export async function assertThumbnailDrain(page: Page): Promise<void> {
   for (const layer of closed) {
     expect(layer).toMatchObject({ attached: false, visible: false,
       renderer: { closed: true, canvas: { attached: false, width: 0, height: 0 }, counters: { activeDecodes: 0 } },
-      media: { phase: "Closed", closeResult: { error: null }, budget: { compressedBytes: 0n, decodedBytes: 0n, inFlight: 0, resources: 0 } },
+      media: { phase: "Closed", closeResult: { firstError: null, cleanupErrors: [], omittedCleanupErrors: 0 },
+        budget: { compressedBytes: 0n, decodedBytes: 0n, inFlight: 0, resources: 0 } },
     });
   }
 }

@@ -8,8 +8,8 @@ sample is 384 KiB and contains Unicode text; Choose File opens an actual selecte
 file under a retained security scope. A filesystem path is never a CAS hash.
 
 Generic sources remain source-only and show Rust `Opening`. Images are routed
-before backend attachment for M08's exclusive ImageSession ownership. The M06
-video adapter attaches Weft's AVFoundation backend and shows a native layer,
+before backend attachment for M08's exclusive ImageSession ownership. Video
+attaches Weft's sole `MPVVideoBackend` and its ANGLE Metal `CAMetalLayer`, with
 play/pause/seek/rate and track controls. Only actual backend observations advance
 Rust playback state. See [video contracts, executed scope and central commands](VIDEO.md).
 Format support follows the actual source and backend; hardware decode is not measured.
@@ -57,9 +57,9 @@ an existing read. This is a stat observation, not a cryptographic content versio
 ## Central build
 
 Run from the integrated Trove root after the coordinator publishes and pins the
-M06-containing Weft revision and updates the lockfile. All platform dependencies
-must use that one full revision. No build/install/test was executed by the M06
-implementation worker.
+MPV-containing Weft revision and updates the lockfile. All platform dependencies
+must use that one full revision and the fixed native binary/header closure.
+Source-only retirement changes require central build and runtime validation.
 
 ```sh
 export CARGO_TARGET_DIR='<coordinator-assigned shared Cargo target>'
@@ -266,3 +266,37 @@ fail the relevant tests rather than skipping them. New Library waits remain 20
 seconds; existing M11 waits remain 15 seconds and its renderer/decode contracts
 are unchanged. These are contract sources for centralized execution, not an
 implementation-worker build, test or UI result.
+
+
+## Native libmpv video
+
+The sole video backend is `MPVVideoBackend` with the existing typed Rust source and
+read budgets. The native surface is an ANGLE-backed `CAMetalLayer`. The fixed
+mpv/FFmpeg/ANGLE closure and its target slices are assembled by the coordinator;
+the build does not resolve floating binary versions. MPV-01 passed its Catalyst
+and Simulator minimum loops; the AVPlayer implementation is retired and its
+effective contracts migrate to MPV. AVAssetWriter still creates the real H.264
+test input, and platform AVFoundation/AudioToolbox/VideoToolbox linkage remains.
+
+`SourceCloseResult` retains the raw media and native backend reports before UI
+projection. Media owns errors already accepted through `Closed`; native drain
+and delivery of that ACK are separate facts. A rejected ACK or unavailable Rust
+report leaves the source owner and security scope retained as incomplete.
+Cleanup errors remain typed and ordered, with a sixteen-entry limit and a
+saturating omitted count. Repeated observers receive the same owned completion.
+
+`MPVProductContracts` reads `TROVE_MPV_PRODUCT_MANIFEST`, whose `h264` and `high10`
+entries each contain a local `path` and an exact `sha256`. Each test opens a real
+window with the product model and controls, reads through Rust, changes playback
+and seek state, and checks actual typed close reports and released budgets.
+Audible sound and visible screen output require separate observations; track
+metadata, render submissions, and passing test assertions do not prove them.
+`SourceCloseContracts` also checks typed errors, bounded accumulation, and real
+Rust backend ACK acceptance. MPV-01 evidence remains tied to its tested source;
+it does not mark the MPV-02 replacement and migrated contracts as already run.
+The original nine Apple contracts retain real Rust reads, sequence/generation
+checks and complete close, with the same 15-second predicates. Weft's former
+container-signature contract now uses the real product bridge with deliberately
+misleading extensions; central execution must supply the original Matroska input
+as `TROVE_MPV_EBML_CONTRACT_FILE`. Missing input fails rather than skips. See
+[the exact migration and remaining video scope](VIDEO.md).

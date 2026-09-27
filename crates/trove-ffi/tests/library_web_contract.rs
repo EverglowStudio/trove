@@ -395,9 +395,13 @@ async fn http_first_failure_survives_body_abort_and_independent_cleanup_error() 
     let h = Harness::open().await;
     let file = h.import(1024, 4).await;
     let item = h.add(file.clone()).await;
-    for (fault, expected) in [
-        (Fault::Status(412), LibraryError::VersionChanged),
-        (Fault::Etag, LibraryError::Integrity),
+    for (fault, expected, media_error) in [
+        (
+            Fault::Status(412),
+            LibraryError::VersionChanged,
+            MediaError::SourceChanged,
+        ),
+        (Fault::Etag, LibraryError::Integrity, MediaError::Integrity),
     ] {
         let io = Arc::new(RangeIo::new());
         let product = TroveLibrary::from_client(&h.client, WORKSPACE.into(), io.clone())
@@ -419,7 +423,14 @@ async fn http_first_failure_survives_body_abort_and_independent_cleanup_error() 
         drop(task);
         let report = tokio::time::timeout(WAIT, product.close()).await.unwrap();
         assert_eq!(report.first_error, Some(expected));
-        assert!(report.cleanup_errors.contains(&LibraryError::Media));
+        assert_eq!(report.cleanup_errors, vec![LibraryError::Media]);
+        let media_report = session.close().await.unwrap();
+        assert_eq!(media_report.first_error, Some(media_error));
+        assert_eq!(media_report.cleanup_errors, vec![MediaError::Io]);
+        assert_eq!(media_report.omitted_cleanup_errors, 0);
+        assert_eq!(session.close().await.unwrap(), media_report);
+        assert_eq!(media.close().await, Err(expected));
+        assert_eq!(session.snapshot().close_result, Some(media_report));
         assert!(report.client_local_drained);
         assert_eq!(report, product.close().await);
         assert_eq!(io.close_calls.load(Ordering::Acquire), 1);

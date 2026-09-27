@@ -90,8 +90,9 @@ impl TroveLibraryThumbnail {
     pub fn begin_close(&self) {
         self.inner.begin_close();
     }
+    /// First-error projection; media().close() retains the complete media report.
     pub async fn close(&self) -> std::result::Result<(), LibraryError> {
         self.begin_close();
-        self.inner.media.close().await
+        super::error::project_media_close(self.inner.media.close().await)
     }
 }

@@ -90,8 +90,13 @@ in-flight cancellation.
   stale reports. UI controls never write observed playback state.
 - Close keeps the backend stream alive while Rust cancels reads. The backend
   clears the native surface and object URLs before acknowledging `Closed`;
-  `session.close()` waits for actual source drain. Only then are streams and
-  the generated session disposed. Cleanup failures stay visible. Page exit
+  `session.close()` waits for actual source drain and returns the retained
+  `MediaCloseResult`. A fulfilled promise may contain a `firstError`, up to 16
+  ordered `cleanupErrors`, and a saturating `omittedCleanupErrors` count. The
+  host saves that report and its own cleanup before projecting an error to the
+  UI. Final ACK rejection is retained separately and leaves close incomplete;
+  it never uses ordinary stale-event suppression. Only an acknowledged backend,
+  Rust terminal report and completed host cleanup allow disposal. Page exit
   starts the same cleanup but cannot promise async completion after the browser
   destroys the page. No worker/OPFS state machine has been added.
 
@@ -153,8 +158,13 @@ bun run --cwd apps/web test:browser e2e/error-fields.spec.ts e2e/source-errors.s
 `error-fields.spec.ts` sends generated `MediaError` instances in ordinary
 `BackendEvent.Failed` and `BackendEvent.Closed` fields through real WASM, then
 checks generated classes in snapshots, state streams and retained close
-results, including null and repeated close. The host keeps the generated class
-contract; no cast, string substitute or alternative business DTO is used.
+results, including empty and repeated close, ordered errors across backend and
+source cleanup, equal error variants at independent boundaries and overflow.
+`host-close.spec.ts` checks the real host's fulfilled-error projection and a
+rejected final ACK with a retained incomplete owner. These MPV-01 sources require
+centrally regenerated bindings; they have not been run by the source worker.
+The host keeps the generated class contract; no cast, string substitute or
+alternative business DTO is used.
 
 For the ordinary application, use `bun run web:dev` (127.0.0.1:5186), or
 `bun run web:build` followed by `bun run --cwd apps/web preview`
