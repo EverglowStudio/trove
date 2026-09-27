@@ -2,6 +2,7 @@
 //! No Disconnect RPC, synthetic callback or hand-written catalog state is used.
 mod complete_ack_loss;
 mod complete_loss;
+mod detach_response;
 mod mixed;
 mod obsolete;
 mod prepare_drop;
