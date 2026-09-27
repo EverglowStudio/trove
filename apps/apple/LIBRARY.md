@@ -72,7 +72,7 @@ replacement binding:
   `snapshot()`, `states() -> UniFfiStream<LibraryView>`,
   `showDirectory(parentItemId:)`, `nextPage()`, `refresh()`,
   `openItem(itemId:expectedHash:expectedSize:) async throws`, `beginClose()`,
-  `close() async -> LibraryCloseReport`.
+  `close() async throws -> LibraryCloseReport`.
 - `TroveLibraryMedia.media()`, `info()`, `beginClose()`, `close() async throws`.
 - `LibraryLocation.local`, `.pair(pairingId:)`; `LibraryItemKind.folder` and `.file`.
 - `LibraryView.revision`, `parentItemId`, `entries`, `through`, `hasMore`, `loading`,
