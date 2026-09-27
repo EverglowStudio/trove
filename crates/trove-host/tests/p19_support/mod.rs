@@ -48,6 +48,7 @@ pub fn input(root: &Path) -> Input {
     write(
         &path,
         &serde_json::to_vec(&serde_json::json!({
+            "workspace_id": space().workspace_id,
             "data_root": root.join("nas"), "database_url_file": database_url_file,
             "listen": "127.0.0.1:0", "tls_cert_file": tls_cert_file,
             "tls_key_file": tls_key_file, "token_file": token_file,

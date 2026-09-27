@@ -20,7 +20,7 @@ mod support;
 #[path = "../src/bin/trove-nas/transport.rs"]
 mod transport;
 
-use runtime::NasHost;
+pub use runtime::NasHost;
 use support::{WAIT, id, space};
 use trove_management::{api::*, rpc};
 use weft_core::{
@@ -97,6 +97,30 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
         .unwrap();
     let peer_path = support::pair_file(temporary.path(), &url);
     let peer = pair::Pair::read(&peer_path, &space().workspace_id).unwrap();
+    let scope = weft_core::peer::PeerScope {
+        app_id: "trove".into(),
+        workspace_id: space().workspace_id,
+    };
+    let identity = peer.client().peer_identity(scope.clone()).await.unwrap();
+    assert_eq!(identity.node_id, nas_id);
+    assert_eq!(identity.app_id, scope.app_id);
+    assert_eq!(identity.workspace_id, scope.workspace_id);
+    assert!(!identity.service_generation.is_empty());
+    assert_eq!(
+        peer.client().peer_identity(scope.clone()).await.unwrap(),
+        identity
+    );
+    assert_eq!(
+        peer.client()
+            .peer_identity(weft_core::peer::PeerScope {
+                app_id: "trove".into(),
+                workspace_id: id(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        weft_core::ErrorCode::PermissionDenied
+    );
     peer.save(&mac.files().owner()).await.unwrap();
     let client = peer.client();
     let wrong = Client::peer(
@@ -239,6 +263,14 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
     reopened.listen = endpoints.listen;
     let nas = NasHost::open(reopened).await.unwrap();
     assert_eq!(nas.owner().identity(), nas_id);
+    let reopened_peer = pair::Pair::read(&peer_path, &space().workspace_id).unwrap();
+    let reopened_identity = reopened_peer.client().peer_identity(scope).await.unwrap();
+    assert_eq!(reopened_identity.node_id, identity.node_id);
+    assert_ne!(
+        reopened_identity.service_generation,
+        identity.service_generation
+    );
+    reopened_peer.close().await;
     assert_eq!(
         nas.management().job(&command).await.unwrap().state,
         "completed"

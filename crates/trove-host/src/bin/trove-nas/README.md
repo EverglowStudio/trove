@@ -16,6 +16,7 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
 
 ```json
 {
+  "workspace_id": "media",
   "data_root": "/srv/trove-p19/nas",
   "database_url_file": "/srv/trove-p19/private/database-url",
   "listen": "0.0.0.0:8787",
@@ -39,6 +40,12 @@ P17 through `ManagementStore`, then records the PG node identity in `nas.json`.
 It does not listen, read TLS/token files or create Mac catalog/writeback schemas.
 The database URL must use `postgres://` or `postgresql://`; it is read from the
 private file, never from argv or a fallback environment variable.
+
+`workspace_id` fixes the authenticated `PeerService/Identify` scope to this
+workspace in the `trove` application. The service shares the actual Owner node
+and keeps one generation for the listener lifetime, including when writeback is
+disabled. When writeback is enabled its workspace must match; its existing peer
+service supplies the same endpoint without registering a second generation.
 
 ```sh
 trove-nas --config /srv/trove-p19/private/nas.json init

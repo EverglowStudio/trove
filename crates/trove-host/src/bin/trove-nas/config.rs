@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub workspace_id: String,
     pub data_root: PathBuf,
     pub database_url_file: PathBuf,
     pub listen: SocketAddr,
@@ -37,6 +38,12 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        weft_core::peer::PeerScope {
+            app_id: "trove".into(),
+            workspace_id: self.workspace_id.clone(),
+        }
+        .validate()
+        .map_err(|_| Error::Invalid("invalid NAS peer scope"))?;
         for path in [
             &self.data_root,
             &self.database_url_file,
@@ -62,6 +69,9 @@ impl Config {
         }
         if let Some(writeback) = &self.writeback {
             writeback.validate()?;
+            if writeback.workspace_id != self.workspace_id {
+                return Err(Error::Invalid("writeback and NAS peer scopes differ"));
+            }
         }
         Ok(())
     }

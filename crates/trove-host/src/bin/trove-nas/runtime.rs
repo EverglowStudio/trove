@@ -12,6 +12,8 @@ use futures::{
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
+use trove_host::image_preview::{ImagePreview, TrustedImageTools, host_error};
+use trove_host::remote_remux::{RemoteRemux, TrustedVideoTools};
 use trove_management::{Management, ManagementStore};
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
@@ -38,6 +40,8 @@ struct Services {
     plugins: Option<Arc<Host>>,
     ingest: Option<Arc<IngestRuntime>>,
     management: Option<Arc<Management>>,
+    preview: Option<Arc<ImagePreview>>,
+    remux: Option<Arc<RemoteRemux>>,
     transport: Option<Transport>,
     receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
     mac_pair: Option<crate::pair::Pair>,
@@ -46,21 +50,46 @@ struct Services {
 impl NasHost {
     /// Create only a new root and empty PG schema; do not listen or load TLS secrets.
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, true).await
+        Self::launch(config, true, None, None).await
     }
 
     /// Validate existing PG/P17 and root identity, then bind UDS and TLS listeners.
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, false).await
+        Self::launch(config, false, None, None).await
     }
 
-    async fn launch(config: Config, initialize: bool) -> Result<Arc<Self>> {
+    /// Explicit trusted startup input, sharing this NAS's PG Owner, CAS and ingest.
+    pub async fn open_with_image_preview(
+        config: Config,
+        tools: TrustedImageTools,
+    ) -> Result<Arc<Self>> {
+        Self::launch(config, false, Some(tools), None).await
+    }
+
+    /// Both optional media capabilities borrow the same PG Owner, CAS and ingest.
+    pub async fn open_with_remote_remux(
+        config: Config,
+        image_tools: Option<TrustedImageTools>,
+        video_tools: TrustedVideoTools,
+    ) -> Result<Arc<Self>> {
+        Self::launch(config, false, image_tools, Some(video_tools)).await
+    }
+
+    async fn launch(
+        config: Config,
+        initialize: bool,
+        tools: Option<TrustedImageTools>,
+        video_tools: Option<TrustedVideoTools>,
+    ) -> Result<Arc<Self>> {
         // The task owns partial startup and always drains it on failure. If the
         // caller drops this observer, its returned host drops and requests close.
         tokio::spawn(async move {
             let stop = CancellationToken::new();
             let mut services = Services::default();
-            if let Err(error) = services.open(config, initialize, stop.clone()).await {
+            if let Err(error) = services
+                .open(config, initialize, tools, video_tools, stop.clone())
+                .await
+            {
                 stop.cancel();
                 return Error::combine(Err(error), services.close().await);
             }
@@ -109,6 +138,14 @@ impl NasHost {
         self.services.receiver.clone()
     }
 
+    pub fn image_preview_enabled(&self) -> bool {
+        self.services.preview.is_some()
+    }
+
+    pub fn remote_remux_enabled(&self) -> bool {
+        self.services.remux.is_some()
+    }
+
     /// Resolves only after actual service/resource drainage, including failure.
     pub async fn wait_stopped(&self) -> Result<()> {
         self.done.clone().await
@@ -130,6 +167,8 @@ impl Services {
         &mut self,
         config: Config,
         initialize: bool,
+        tools: Option<TrustedImageTools>,
+        video_tools: Option<TrustedVideoTools>,
         stop: CancellationToken,
     ) -> Result<()> {
         config.validate()?;
@@ -227,6 +266,44 @@ impl Services {
             let layout = layout.clone();
             tokio::task::spawn_blocking(move || layout.finish_initialize(identity)).await??;
         } else {
+            if let Some(tools) = tools {
+                // The adapter borrows the existing attached CAS. No SQLite host,
+                // new database, CAS writer or independent ingest is opened.
+                self.preview = Some(
+                    ImagePreview::start(
+                        owner.clone(),
+                        self.ingest.as_ref().expect("opened ingest").clone(),
+                        layout.root.join("cas"),
+                        layout.root.join("media-derive-scratch"),
+                        tools,
+                    )
+                    .map_err(host_error)?,
+                );
+                self.preview
+                    .as_ref()
+                    .expect("preview startup")
+                    .initialized()
+                    .await
+                    .map_err(host_error)?;
+            }
+            if let Some(tools) = video_tools {
+                self.remux = Some(
+                    RemoteRemux::start(
+                        owner.clone(),
+                        self.ingest.as_ref().expect("opened ingest").clone(),
+                        layout.root.join("cas"),
+                        layout.root.join("media-derive-scratch"),
+                        tools,
+                    )
+                    .map_err(trove_host::remote_remux::host_error)?,
+                );
+                self.remux
+                    .as_ref()
+                    .expect("remux startup")
+                    .initialized()
+                    .await
+                    .map_err(trove_host::remote_remux::host_error)?;
+            }
             if let Some(writeback) = &config.writeback {
                 let path = writeback.mac_pair_file.clone();
                 let workspace = writeback.workspace_id.clone();
@@ -252,8 +329,11 @@ impl Services {
                     logging,
                     config.listen,
                     super::transport::Lan {
+                        workspace_id: config.workspace_id.clone(),
                         config: lan.expect("validated TLS").with_files(file_store),
                         receiver: self.receiver.clone(),
+                        preview: self.preview.clone(),
+                        remux: self.remux.clone(),
                     },
                     stop,
                 )
@@ -295,9 +375,35 @@ impl Services {
     }
 
     async fn close(&self) -> Result<()> {
+        if let Some(preview) = &self.preview {
+            preview.begin_close();
+        }
+        if let Some(remux) = &self.remux {
+            remux.begin_close();
+        }
         if let Some(receiver) = &self.receiver {
             receiver.begin_close();
         }
+        // Transport may already have aborted a LAN handler after its two-second
+        // grace period. The adapter owns M10 independently and must still join
+        // its withdrawal/reap before Management.close or ingest.begin_close.
+        let preview = match &self.preview {
+            Some(preview) => preview
+                .close()
+                .await
+                .map_err(host_error)
+                .map_err(Error::from),
+            None => Ok(()),
+        };
+        let remux = match &self.remux {
+            Some(remux) => remux
+                .close()
+                .await
+                .map_err(trove_host::remote_remux::host_error)
+                .map_err(Error::from),
+            None => Ok(()),
+        };
+        let preview = Error::combine(preview, remux);
         if let Some(ingest) = &self.ingest {
             ingest.begin_close();
         }
@@ -321,7 +427,10 @@ impl Services {
                 }
             },
         );
-        let mut result = Error::combine(receiver, Error::combine(transport, management));
+        let mut result = Error::combine(
+            preview,
+            Error::combine(receiver, Error::combine(transport, management)),
+        );
         if let Some(pair) = &self.mac_pair {
             pair.close().await;
         }

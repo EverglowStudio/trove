@@ -17,8 +17,11 @@ pub struct Transport {
 }
 
 pub struct Lan {
+    pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
     pub receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
+    pub preview: Option<Arc<trove_host::image_preview::ImagePreview>>,
+    pub remux: Option<Arc<trove_host::remote_remux::RemoteRemux>>,
 }
 
 impl Transport {
@@ -31,6 +34,30 @@ impl Transport {
         lan: Lan,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Self> {
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+            owner: owner.clone(),
+            allow_proxy: false,
+        });
+        let router = match lan.receiver {
+            Some(receiver) => receiver.register(router),
+            None => weft_core::peer::PeerService::new(
+                owner.clone(),
+                weft_core::peer::PeerScope {
+                    app_id: "trove".into(),
+                    workspace_id: lan.workspace_id,
+                },
+            )
+            .map_err(|_| Error::Invalid("invalid NAS peer scope"))?
+            .register(router),
+        };
+        let router = match lan.preview {
+            Some(preview) => preview.register(router),
+            None => router,
+        };
+        let router = match lan.remux {
+            Some(remux) => remux.register(router),
+            None => router,
+        };
         // Bind everything before spawning. A partial bind never leaves a live task.
         let local = layout.bind("management.sock")?;
         let platform = layout.bind("platform.sock")?;
@@ -53,14 +80,6 @@ impl Transport {
             weft_core::server::serve_unix(platform, owner.clone(), platform_stop.clone())
                 .with_subscriber(logging.dispatch()),
         );
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner,
-            allow_proxy: false,
-        });
-        let router = match lan.receiver {
-            Some(receiver) => receiver.register(router),
-            None => router,
-        };
         let lan_task = tokio::spawn(
             weft_core::lan::serve_lan_service(
                 listener,
