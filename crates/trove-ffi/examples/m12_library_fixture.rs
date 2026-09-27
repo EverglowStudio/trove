@@ -13,7 +13,9 @@ mod native {
         process::ExitCode,
         time::Duration,
     };
-    use trove_core::library::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef, Library};
+    use trove_core::library::{
+        ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef, Library,
+    };
     use trove_host::{Config, TroveHost};
     use weft_core::{client::Client, items::LocalFileStatus};
     use weft_media::images::{MAX_IMAGE_INPUT_BYTES, MAX_IMAGE_PIXELS};
@@ -159,7 +161,8 @@ mod native {
             .map(|entry| &entry.item.id)
             .collect();
         let expected: BTreeSet<_> = added.created_items.values().collect();
-        if second.entries.len() != 1 || second.has_more || actual.len() != 65 || actual != expected {
+        if second.entries.len() != 1 || second.has_more || actual.len() != 65 || actual != expected
+        {
             return Err("page_second_shape");
         }
         Ok(())
@@ -380,7 +383,10 @@ mod native {
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| "manifest_temp")?;
         serde_json::to_writer_pretty(&mut temporary, manifest).map_err(|_| "manifest_write")?;
         temporary.write_all(b"\n").map_err(|_| "manifest_write")?;
-        temporary.as_file().sync_all().map_err(|_| "manifest_sync")?;
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|_| "manifest_sync")?;
         // Publish only after both explicit closes; never replace an existing manifest.
         temporary
             .persist_noclobber(path)
