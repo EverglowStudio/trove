@@ -13,6 +13,10 @@ postgres = ["weft-storage/postgres", "weft-ingest/postgres", "weft-core/postgres
 name = "trove"
 path = "src/bin/trove.rs"
 
+[[bin]]
+name = "trove-browser-consume"
+path = "src/bin/trove-browser-consume.rs"
+
 [dependencies]
 buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
 connectrpc.workspace = true
@@ -20,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+trove-browser-contract = { path = "../trove-browser-contract", features = ["route-context"] }
+reqwest = { version = "=0.13.4", default-features = false }
 trove-integration-protocol.workspace = true
 trove-integration-sdk = { workspace = true, features = ["client"] }
 weft-core.workspace = true
@@ -46,8 +52,8 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 connectrpc-build.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+trove-browser-helper = { path = "../../browser-helper/receiver" }
 tempfile = "3"
 async-stream = "0.3"
 sha2 = "=0.10.9"
-trove-browser-contract = { path = "../trove-browser-contract" }
 base64 = "0.22"

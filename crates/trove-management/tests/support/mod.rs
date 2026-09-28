@@ -165,7 +165,6 @@ pub fn start(command_id: &str) -> api::Start {
 
 pub struct Harness {
     pub root: tempfile::TempDir,
-    pub url: String,
     pub platform: Arc<Store>,
     pub files: Arc<ManagedFiles>,
     pub host: Arc<Host>,
@@ -198,12 +197,22 @@ impl Harness {
             .close()
             .await
             .unwrap();
+        // Close the fixture listener before removing its owning directory;
+        // report temporary-resource cleanup errors instead of hiding them in Drop.
+        drop(self.events);
+        self.root.close().unwrap();
         error
     }
     pub async fn open() -> Self {
         Self::database(None).await
     }
     pub async fn database(database: Option<String>) -> Self {
+        Self::database_with_completion(database, None).await
+    }
+    pub async fn database_with_completion(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+    ) -> Self {
         // Keep UDS paths below macOS sockaddr_un's limit.
         let root = tempfile::Builder::new()
             .prefix("p17-")
@@ -218,20 +227,30 @@ impl Harness {
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));
-        let ingest = Arc::new(
-            IngestRuntime::open(
+        let config = Config {
+            lease_ms: 3000,
+            call_timeout: Duration::from_secs(15),
+            max_staging_bytes: 4 * 1024 * 1024,
+        };
+        let ingest = Arc::new(match completion {
+            Some(completion) => IngestRuntime::open_with_completion(
                 platform.clone(),
                 files.clone(),
                 root.path().join("staging"),
-                Config {
-                    lease_ms: 3000,
-                    call_timeout: Duration::from_secs(15),
-                    max_staging_bytes: 4 * 1024 * 1024,
-                },
+                config,
+                completion,
             )
             .await
             .unwrap(),
-        );
+            None => IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.path().join("staging"),
+                config,
+            )
+            .await
+            .unwrap(),
+        });
         let host = Arc::new(Host::new());
         let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
         let events_path = root.path().join("events.sock");
@@ -275,7 +294,6 @@ impl Harness {
         ));
         Self {
             root,
-            url,
             platform,
             files,
             host,

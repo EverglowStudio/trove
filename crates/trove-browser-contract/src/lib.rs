@@ -1,9 +1,13 @@
 //! Ephemeral browser handoff. No product database, credentials store or jobs.
 
 mod identity;
+#[cfg(feature = "route-context")]
+mod ingest_context;
 mod validation;
 
 pub use identity::{media_id, page_id};
+#[cfg(feature = "route-context")]
+pub use ingest_context::encode_ingest_context;
 use serde::{Deserialize, Serialize};
 pub use validation::{http_url, text, unix_ms};
 

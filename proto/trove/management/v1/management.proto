@@ -108,12 +108,18 @@ message RouteChoice {
     string pool = 4;
   }
 }
+// Ephemeral Capture v1, parsed immediately; never a credential-store record.
+message CapturedFileInput {
+  bytes capture_v1_json = 1;
+  string media_id = 2;
+}
 message Start {
   string command_id = 1;
   optional string account_id = 2;
   bool anonymous = 3;
   RouteChoice route = 4;
   bytes context_json = 5; // Per-call non-account context, read from stdin by CLI.
+  CapturedFileInput captured_file = 6; // Generic browser, one media, explicit route.
 }
 message MappingPage { string command_id = 1; string after = 2; uint32 limit = 3; }
 message Mapping {

@@ -9,6 +9,92 @@ The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
 Weft source; central assembly owns the pin and lockfile.
 
+## Single browser Capture
+
+`Start` adds field 6, `captured_file: CapturedFileInput`, alongside the unchanged
+fields 1–5. `CapturedFileInput` contains `capture_v1_json: bytes` and
+`media_id: string`. Management immediately decodes the bytes as Capture v1.
+It accepts only `provider="browser"`, exactly one media, null generic source
+keys, and the canonical `media_id` of that media. This input requires
+`anonymous=true`, absent `account_id`, empty `context_json`, and an explicit
+Direct, Node or Pool route. Local, mixed inputs, expired captures and identity
+mismatches are rejected. Here `anonymous` means no node Account lookup; the
+Capture may still contain authorized upstream headers.
+
+Submit the normal immutable single-file Source/command first. Admission checks
+the frozen binding and current Source revision, enabled state, execution node,
+provider, remote ID, workspace, parent and entry name, plus the registered
+artifact. This path preserves `expected_root=None`: original P12 Resolve fixes
+the file version. The complete Capture stays in execution memory and is never
+written to a credential record, job binding, Target or log.
+
+Only a fresh Pending/attempt-0 command can begin this path. The actual Ingest
+`ContextPreparation` receives its first durable Attempt, acquires the original
+RoutePermit with that invocation, and retains the permit before checking Source
+again and encoding the concrete browser context. Input JSON and the **complete
+encoded context**, including RouteLease, must each fit the existing **65536-byte**
+management budget. Capture's 512 KiB envelope and five-minute lifetime, and the
+provider's own limits, are unchanged. There is no truncation or fallback.
+
+The existing execution registry owns preparation, provider work, disk/SQL and
+completion drain. Cancellation, route revocation and Management close all join
+the original RunHandle; explicit route release follows that join. Typed
+preparation errors and subsequent cleanup errors remain separate causes.
+Dropping a StartJob/Execution observer does not cancel accepted work. Completed
+and Cancelled commands retain their original result; failed/paused attempts and
+previous unsuccessful local executions cannot accept a replacement Capture.
+Across process loss there is no new durable Capture-admission ledger: a caller
+with an unknown Start outcome must query/wait for the same command, never replay
+Start or replace its Capture. Ordinary Start keeps its existing behavior.
+
+The NAS CLI input is:
+
+```text
+trove --socket <actual-private-management.sock> job start <new-submitted-command>
+  --anonymous --node <selected-node> --capture-stdin --media-id <canonical-media-id>
+```
+
+`--direct` or `--pool` can select the corresponding existing route instead.
+`--capture-stdin` requires `--media-id` and conflicts with `--context-stdin`,
+`--account` and `--local`. Its stdin is the full Capture, at most 64 KiB. StartJob
+waits for the owned execution. On Ctrl-C this CLI sends CancelJob and observes
+both the cancellation and original Start result; a connection failure leaves
+the remote disposition to GetJob/WaitJob, without an automatic retry.
+
+`trove-browser-consume --capture-id <capture-id> --media-id <canonical-media-id>`
+performs exactly one authenticated POST to the existing
+`http://127.0.0.1:19281/v1/browser/captures/<capture-id>/claim` endpoint. Its separate
+32–256 ASCII-byte consumer token arrives on private stdin (one optional line
+ending); it is never an argument or environment setting. Establish the private
+stdout pipe before starting it: terminal, regular-file and socket output are
+rejected before claim. The parent owns and protects both pipe endpoints. The
+consumer disables system proxies, redirects and retries, uses the existing
+30-second receiver request bound, retains at most 64 KiB+1 response bytes, and
+rejects oversized, expired, multi-media or mismatched Captures. Only the validated
+Capture is written to that pipe; stderr contains fixed failure categories.
+No JSON/header/URL/token is logged or written to a payload file. A broken pipe
+or lost claim response is an unknown handoff, not permission to claim again.
+
+The coordinator connects this pipe through its existing authenticated Remote
+SSH pipe to the exact NAS CLI, retaining every real process wait and EOF. No
+Management network router, capture service or second job owner is introduced.
+Do not tee or persist the Capture pipe. Only a new actual NAS Ready can admit a
+run with this candidate. A Job/mapping must prove one completed file; same-NAS
+Item/Ready and authenticated bounded readback are separate evidence, followed
+by the original provider/helper/CLI/NAS/PG shutdown. A consumer exit or helper
+receipt proves none of those later steps.
+
+`browser_capture_product_contract` contains the directly affected contracts:
+actual browser ELF through original Host/P12, retained-permit completion barriers,
+encoder/cleanup dual failure, cancellation/revocation/close/body EOF, queued
+cancellation, Source revision fencing, ordinary Start, typed CLI refusal and the
+real helper receiver/consumer pipe. The actual-provider cases are opt-in and
+require `TROVE_BROWSER_BIN`, `TROVE_BROWSER_SHA256` and the compiled
+`TROVE_BROWSER_ARTIFACT`; tests never build a provider. The receiver case owns
+loopback port 19281 only if it is already free. These new contracts were added
+as source only; central lock resolution, generation, compilation and execution
+remain required. They do not establish actual MV3 permission or NAS acceptance.
+
 ## P18 composition
 
 Create the existing platform services once. Pass the **same database and node**

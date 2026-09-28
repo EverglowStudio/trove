@@ -1,5 +1,6 @@
 mod scans;
 pub use scans::ScanExecution;
+mod capture;
 mod controls;
 pub(crate) mod execution;
 mod external;

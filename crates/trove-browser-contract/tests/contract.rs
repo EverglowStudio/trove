@@ -25,6 +25,45 @@ fn capture() -> Capture {
     }
 }
 
+#[cfg(feature = "route-context")]
+#[test]
+fn ingest_encoder_keeps_the_exact_typed_lease_and_rechecks_lifetime() {
+    use weft_route_client::{RouteEndpoint, RouteLease};
+    let capture = capture();
+    let route = RouteLease {
+        plugin_id: "trove.browser".into(),
+        request_id: "actual-claim-request".into(),
+        attempt: 7,
+        lease_id: "encoder-contract-lease".into(),
+        node_id: "direct".into(),
+        node_revision: "direct-v1".into(),
+        engine_generation: 3,
+        endpoint: RouteEndpoint::Direct,
+    };
+    let bytes = encode_ingest_context(&capture, &route, 2_000).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 3);
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["capture"], serde_json::to_value(&capture).unwrap());
+    assert_eq!(value["route"], serde_json::to_value(&route).unwrap());
+    assert_eq!(
+        encode_ingest_context(&capture, &route, 100_000),
+        Err(Error::Expired)
+    );
+    let mut wrong = route.clone();
+    wrong.plugin_id = "trove.other".into();
+    assert_eq!(
+        encode_ingest_context(&capture, &wrong, 2_000),
+        Err(Error::Invalid)
+    );
+    wrong = route;
+    wrong.attempt = 0;
+    assert_eq!(
+        encode_ingest_context(&capture, &wrong, 2_000),
+        Err(Error::Invalid)
+    );
+}
+
 #[test]
 fn meaningful_queries_and_source_keys_have_distinct_identity_rules() {
     let first = capture();

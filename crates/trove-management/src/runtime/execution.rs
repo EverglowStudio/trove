@@ -1,15 +1,20 @@
 use super::*;
 use weft_core::routes::{AcquireRoute, RouteEndpoint, RoutePermit, RouteSelection};
 
-struct Control {
-    shutdown: CancellationToken,
-    cancel: CancellationToken,
+pub(super) struct Control {
+    pub(super) shutdown: CancellationToken,
+    pub(super) cancel: CancellationToken,
+}
+
+struct Input {
+    start: Start,
+    captured: Option<super::capture::Input>,
 }
 
 impl Management {
     /// Admission owns the complete future, including route acquisition/release.
     /// Credentials are read afresh inside each explicitly requested attempt.
-    pub async fn start(&self, request: Start) -> Result<Execution> {
+    pub async fn start(&self, mut request: Start) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
             return Err(Error::Invalid("select one account or anonymous"));
@@ -29,11 +34,21 @@ impl Management {
             }
             _ => return Err(Error::Invalid("invalid route choice")),
         }
+        let captured = super::capture::Input::take(&mut request)?;
         if !request.context_json.is_empty() {
             store::json_context(&request.context_json)?;
         }
         let binding = self.store.binding(&request.command_id).await?;
+        if let Some(input) = &captured {
+            input.check_binding(&self.store, &binding).await?;
+        }
         let plugin = self.plugin(&binding.request.plugin_id).await?;
+        if captured.is_some()
+            && (plugin.manifest().plugin_id != binding.request.plugin_id
+                || plugin.manifest().artifact != binding.request.artifact)
+        {
+            return Err(Error::Conflict);
+        }
         let store = self.store.clone();
         let ingest = self.ingest.clone();
         let routes = self.routes.clone();
@@ -53,11 +68,32 @@ impl Management {
         {
             return Err(Error::Conflict);
         }
+        if captured.is_some()
+            && let Some(previous) = admission.executions.get(&request.command_id)
+        {
+            match previous.done.clone().now_or_never() {
+                Some(Ok(job)) if matches!(job.state.as_str(), "completed" | "cancelled") => {
+                    return Ok(previous.clone());
+                }
+                _ => return Err(Error::Conflict),
+            }
+        }
         admission.execution_capacity(&request.command_id)?;
         let id = request.command_id.clone();
         let execution = Execution {
             done: owned(
-                run(store, ingest, routes, plugin, binding, request, control),
+                run(
+                    store,
+                    ingest,
+                    routes,
+                    plugin,
+                    binding,
+                    Input {
+                        start: request,
+                        captured,
+                    },
+                    control,
+                ),
                 "run_job",
                 &self.logging,
                 self.first_failure.clone(),
@@ -116,7 +152,7 @@ async fn run(
     routes: Option<Arc<RouteRuntime>>,
     plugin: PluginHandle,
     binding: Binding,
-    request: Start,
+    input: Input,
     control: Control,
 ) -> Result<Job> {
     if control.shutdown.is_cancelled() {
@@ -134,12 +170,23 @@ async fn run(
     if control.shutdown.is_cancelled() {
         return job_wire(&binding, &snapshot);
     }
+    if let Some(captured) = input.captured {
+        if !matches!(&snapshot, JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0)
+            || snapshot.request_digest() != binding.request.digest()?
+        {
+            return Err(Error::Conflict);
+        }
+        return super::capture::execute(
+            store, &ingest, routes, plugin, &binding, captured, &control,
+        )
+        .await;
+    }
     let preparing = control.shutdown.child_token();
     let prepare = prepare_call(
         &store,
         routes,
         &binding.request.plugin_id,
-        request,
+        input.start,
         preparing.clone(),
     );
     tokio::pin!(prepare);
@@ -310,11 +357,11 @@ async fn execute(
     };
     normalize(ingest, binding, outcome).await
 }
-async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
+pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
     let snapshot = ingest.cancel_and_wait(&binding.request.key).await?;
     job_wire(binding, &snapshot)
 }
-async fn normalize(
+pub(super) async fn normalize(
     ingest: &IngestRuntime,
     binding: &Binding,
     outcome: Result<JobRecord>,
@@ -336,7 +383,7 @@ async fn normalize(
     job_wire(binding, &snapshot)
 }
 
-fn interrupted(error: &Error) -> bool {
+pub(super) fn interrupted(error: &Error) -> bool {
     matches!(
         error,
         Error::Ingest(

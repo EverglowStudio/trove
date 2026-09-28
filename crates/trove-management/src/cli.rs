@@ -164,6 +164,15 @@ struct StartArgs {
     pool: Option<String>,
     #[arg(long, help = "从 stdin 读取本次 context JSON；本地导入必须提供 root")]
     context_stdin: bool,
+    #[arg(long, requires_all = ["anonymous", "media_id"], conflicts_with_all = ["context_stdin", "account", "local"],
+        help = "Read one ephemeral Capture v1 from private stdin; never retry an unknown Start")]
+    capture_stdin: bool,
+    #[arg(
+        long,
+        requires = "capture_stdin",
+        help = "Canonical identity of the Capture's only media"
+    )]
+    media_id: Option<String>,
 }
 #[derive(Subcommand)]
 enum PluginCommand {
@@ -241,6 +250,10 @@ enum ScanCommand {
 enum Failure {
     Local(&'static str),
     Remote(connectrpc::ConnectError),
+    Cleanup {
+        cause: Box<Failure>,
+        cleanup: Box<Failure>,
+    },
 }
 impl From<connectrpc::ConnectError> for Failure {
     fn from(e: connectrpc::ConnectError) -> Self {
@@ -272,11 +285,24 @@ pub async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Failure::Local(message)) => {
-            eprintln!("{message}");
+        Err(error) => {
+            report_failure(&error);
             ExitCode::FAILURE
         }
-        Err(Failure::Remote(error)) => {
+    }
+}
+fn report_failure(error: &Failure) {
+    match error {
+        Failure::Cleanup { cause, cleanup } => {
+            eprintln!("primary:");
+            report_failure(cause);
+            eprintln!("cleanup:");
+            report_failure(cleanup);
+        }
+        Failure::Local(message) => {
+            eprintln!("{message}");
+        }
+        Failure::Remote(error) => {
             // Trust only a canonical ErrorId in the server's failure envelope.
             // Network text and provider errors are never echoed to the terminal.
             let id = error
@@ -290,7 +316,6 @@ pub async fn main() -> ExitCode {
                 Some(id) => eprintln!("操作失败；error_id={id}"),
                 None => eprintln!("连接或协议失败；code={:?}", error.code),
             }
-            ExitCode::FAILURE
         }
     }
 }
@@ -568,8 +593,23 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 } else {
                     Vec::new()
                 },
+                captured_file: if r.capture_stdin {
+                    Some(CapturedFileInput {
+                        capture_v1_json: stdin_bytes(64 * 1024)?,
+                        media_id: r
+                            .media_id
+                            .ok_or(Failure::Local("Capture requires --media-id"))?,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                }
+                .into(),
                 ..Default::default()
             };
+            if r.capture_stdin {
+                return start_capture(&client, request).await;
+            }
             tokio::select! {
                 result = client.start_job(request) => output(&result?.into_owned()),
                 signal = tokio::signal::ctrl_c() => {
@@ -630,9 +670,91 @@ async fn run(cli: Cli) -> Result<(), Failure> {
     }
 }
 
+async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), Failure> {
+    let command_id = request.command_id.clone();
+    let running = client.start_job(request);
+    tokio::pin!(running);
+    tokio::select! {
+        result = &mut running => output(&result?.into_owned()),
+        signal = tokio::signal::ctrl_c() => {
+            // Keep the original Start observer until completion even when the
+            // explicit cancellation RPC fails. Neither response is replayed.
+            let cancelled = client.cancel_job(JobKey { command_id, ..Default::default() }).await;
+            let finished = running.await;
+            let primary = finished.map(|_| ()).map_err(Failure::from);
+            let cleanup = cancelled.map(|_| ()).map_err(Failure::from);
+            match (primary, cleanup) {
+                (Err(cause), Err(cleanup)) => Err(Failure::Cleanup { cause: Box::new(cause), cleanup: Box::new(cleanup) }),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Ok(()), Ok(())) => {
+                    signal.map_err(|_| Failure::Local("Cannot observe interruption"))?;
+                    Err(Failure::Local("Cancelled and joined the original capture execution"))
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn capture_stdin_has_one_identity_and_no_context_or_local_fallback() {
+        let base = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "job",
+            "start",
+            "command",
+        ];
+        let good = [
+            "--anonymous",
+            "--direct",
+            "--capture-stdin",
+            "--media-id",
+            "media-id",
+        ];
+        assert!(Cli::try_parse_from(base.into_iter().chain(good)).is_ok());
+        for bad in [
+            vec![
+                "--anonymous",
+                "--local",
+                "--capture-stdin",
+                "--media-id",
+                "id",
+            ],
+            vec!["--anonymous", "--direct", "--capture-stdin"],
+            vec!["--anonymous", "--direct", "--media-id", "id"],
+            vec![
+                "--account",
+                "account",
+                "--direct",
+                "--capture-stdin",
+                "--media-id",
+                "id",
+            ],
+            vec![
+                "--anonymous",
+                "--direct",
+                "--capture-stdin",
+                "--media-id",
+                "id",
+                "--context-stdin",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(bad)).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--anonymous",
+                "--local",
+                "--context-stdin"
+            ]))
+            .is_ok()
+        );
+    }
 
     #[test]
     fn writes_require_explicit_expected_revision() {

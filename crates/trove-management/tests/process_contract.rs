@@ -171,7 +171,15 @@ async fn connect_and_cli_import_real_plugin_bytes_and_reopen_mapping() {
     h.route_owner.close().await.unwrap();
     h.files.close().await.unwrap();
     h.logging.close().await.unwrap();
-    let url = h.url.clone();
+    let url = format!(
+        "sqlite:{}",
+        h.platform
+            .connection()
+            .get_sqlite_connection_pool()
+            .connect_options()
+            .get_filename()
+            .display()
+    );
     let root = h.root;
     drop(h.management);
     drop(h.ingest);

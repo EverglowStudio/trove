@@ -1,7 +1,7 @@
 # Browser handoff v1
 
 This is the early frozen V11 interface for V12–V16 and P17. The Rust crate has no
-product storage, SDK transport, browser runtime or route dependency. Secret-bearing
+product storage, SDK transport or browser runtime. Its default features have no route dependency. Secret-bearing
 values intentionally have no `Debug`; `Serialize` is for authenticated transport,
 never durable settings, logs or stable Target metadata.
 
@@ -52,3 +52,16 @@ the invocation on Acquire revoked/EOF/error, then explicitly Releases and waits
 for ACK (Engine reap). The plugin fixes the same full route for every hop, disables
 environment proxy/retry/redirect defaults, and never retries via direct. Its SDK
 call cancellation drops the lazy body; no provider producer task is detached.
+
+## Ingest context encoder
+
+The optional `route-context` feature exposes
+`encode_ingest_context(&Capture, &weft_route_client::RouteLease, now_ms)`.
+It uses the exact ea4fd0bf333e62de5a5facf2d5cef42c34f5a93f route-client revision,
+validates the Capture envelope/lifetime and complete lease, checks the provider
+namespace, and serializes only `{version: 1, capture, route}`. It never acquires
+a permit or constructs an invocation. The owner supplies the lease from its
+actual claim and retains its permit until the entire ingest execution joins.
+Management additionally rejects inputs and complete contexts above 64 KiB.
+The standalone receiver and browser provider retain their existing default
+features, protocol budgets, provider pins and read/version behavior.
