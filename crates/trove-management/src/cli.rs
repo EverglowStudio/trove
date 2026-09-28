@@ -21,6 +21,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(subcommand)]
+    Session(SessionCommand),
+    #[command(subcommand)]
     Operation(ExternalCommand),
     #[command(about = "从 stdin 读取 Mutation JSON，按命令 ID 和预期版本提交")]
     Mutate,
@@ -56,6 +58,13 @@ enum Command {
     Logs(LogCommand),
     #[command(about = "stdin 读取 ResolveLocal JSON，调用真实本地插件固定来源身份")]
     ResolveLocal,
+}
+#[derive(Subcommand)]
+enum SessionCommand {
+    #[command(about = "stdin 读取类型化 SessionInspect；只观察已配置账号，不刷新或报价")]
+    Inspect,
+    #[command(about = "取消原 Session 命令并等待调用和线路收尾")]
+    Cancel { command_id: String },
 }
 #[derive(Subcommand)]
 enum ExternalCommand {
@@ -327,6 +336,16 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         };
     }
     match cli.command {
+        Command::Session(SessionCommand::Inspect) => {
+            call!(inspect_session, stdin_json::<SessionInspect>()?)
+        }
+        Command::Session(SessionCommand::Cancel { command_id }) => call!(
+            cancel_session,
+            SessionId {
+                command_id,
+                ..Default::default()
+            }
+        ),
         Command::Scan(ScanCommand::Prepare) => {
             let request = stdin_json::<ScanPrepare>()?;
             let command_id = request.command_id.clone();

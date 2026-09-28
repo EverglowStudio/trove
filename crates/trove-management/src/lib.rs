@@ -16,6 +16,8 @@ mod runtime;
 #[cfg(unix)]
 pub mod scan;
 #[cfg(unix)]
+pub mod session;
+#[cfg(unix)]
 mod store;
 #[cfg(unix)]
 pub use error::{Error, Failure, Result};

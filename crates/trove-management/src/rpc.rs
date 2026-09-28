@@ -77,6 +77,15 @@ macro_rules! external_unary {
 }
 impl ManagementService for Rpc {
     external_unary!(
+        inspect_session,
+        SessionInspect,
+        SessionReceipt,
+        |r: SessionInspect| r.try_into()
+    );
+    external_unary!(cancel_session, SessionId, SessionReceipt, |r: SessionId| {
+        crate::session::wire::command_id(r)
+    });
+    external_unary!(
         select_operation,
         ExternalSelect,
         ExternalReceipt,

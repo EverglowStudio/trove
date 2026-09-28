@@ -292,3 +292,62 @@ The approved Host `CallCleanup` successor is a required input: this layer keeps
 its primary error code, records the separate typed cleanup cause and preserves
 SDK correlation. A cancelled primary with failed cleanup remains an error. The
 artifact lists the exact Host contacts and source-freeze dependency separately.
+
+## Controlled Inspect Session
+
+`session::InspectSession { command_id, request, route, context }` enters the
+original Management external admission and owned-completion path through
+`Management::inspect_session`. `request` is the shared Integration SessionRequest:
+Inspect only, an actual enabled Account and Source, exact local a/s/c, the current
+node and provider/artifact, no prior remote_account, and no subscription or
+association in this minimal explicit flow. Source state bytes must equal the
+configured Source.remote_id. No synthetic operation, second owner, session table,
+credential service, migration or automatic retry is introduced.
+
+The original metadata lock protects the Account, Source and credential snapshot
+before the call and again after it. The full authentication fragment belongs in
+the existing credential payload. Additional context must be empty or `{}`.
+Inspect acquires the original RoutePermit and invokes `Client::session` with a
+real Attempt; provider completion, response validation and SQL recheck precede
+explicit permit release. The Session path does not use or mutate external
+account gates. HTTP GET is an upstream observation; configuring records and
+credentials still uses the existing local writes.
+
+`session::SessionReceipt { response, remote_account }` contains the original
+validated response and an optional account bound to the exact actual local
+credential revision. Authentication also requires byte-equal Account.remote_id.
+Unauthenticated responses contain no derived account. The receipt contains the
+account key; use the authorized private management path and do not log it as
+anonymous data. Email is a current observed key, not proof of permanent upstream
+identity, continuity across rename/reassignment, or unobserved remote ABA.
+
+`receipt.external_execution(&request)` checks the receipt/request association,
+sets ExternalOperation plus the derived account, and reconstructs both state
+scopes from the changed binding digest. Select still verifies current persisted
+facts; no durable Session certificate requirement is added. New credential
+writes, including identical bytes or a delete/recreate, advance c and invalidate
+old inputs. Refresh and automatic credential migration are unsupported.
+
+`cancel_session(command_id)` cancels and awaits that original admitted completion.
+Dropping an observer only detaches it; Management close cancels and drains the
+same work, retaining its original failure and any separate cleanup cause. Session
+commands use the existing bounded in-memory admission map. Duplicate observation
+is shared while retained, not a durable idempotency/retry guarantee across eviction
+or restart. A new invocation must be explicit.
+
+The existing authenticated service adds typed `InspectSession(SessionInspect)`
+and `CancelSession(SessionId)`, returning `SessionReceipt`. Execution, reference,
+state and digest fields use the existing Integration projections; there is no
+business JSON bag. Inspect has no caller-controlled remote revision output.
+The existing CLI exposes:
+
+```sh
+trove --socket SOCKET session inspect # typed SessionInspect JSON on stdin
+trove --socket SOCKET session cancel COMMAND_UUID
+```
+
+The explicit cancel command waits for the already admitted Session's drain.
+Disconnecting the Inspect CLI detaches its observer; use the original command ID
+to cancel, or let Management close drain it. This increment is source-only: the new loopback/SQLite/UDS/lifecycle contracts and actual provider
+build must be run centrally before reporting product validation. No real email,
+credentials, browser capture or user-info response accompanies the source handoff.

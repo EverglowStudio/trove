@@ -219,6 +219,8 @@ message IntegrationTarget {
 }
 
 service ManagementService {
+  rpc InspectSession(SessionInspect) returns (SessionReceipt);
+  rpc CancelSession(SessionId) returns (SessionReceipt);
 // Insert only into the existing Management service.
   rpc SelectOperation(ExternalSelect) returns (ExternalReceipt);
   rpc QuoteOperation(ExternalQuote) returns (ExternalReceipt);
@@ -266,6 +268,38 @@ service ManagementService {
   rpc ListSourceObjects(ScanSourceObjectPage) returns (ScanSourceObjects);
   // Explicitly acknowledge consumed terminal details. Does not cancel work.
   rpc ArchiveScan(ScanId) returns (ScanReceipt);
+}
+
+// Inspect-only projections of the shared Integration Session DTOs.
+// Authentication material stays in the original credential payload.
+message SessionInspect {
+  string command_id = 1;
+  IntegrationExecution execution = 2;
+  RouteChoice route = 3;
+  bytes context = 4;
+}
+message SessionId { string command_id = 1; }
+enum SessionRejection {
+  SESSION_REJECTION_UNSPECIFIED = 0;
+  SESSION_REJECTION_MISSING_CREDENTIALS = 1;
+  SESSION_REJECTION_EXPIRED = 2;
+  SESSION_REJECTION_REJECTED = 3;
+}
+message SessionAuthenticated {
+  IntegrationReference remote_account = 1;
+  IntegrationStatePart facts = 2;
+}
+message SessionInspection {
+  IntegrationDigest binding_digest = 1;
+  oneof observation {
+    SessionAuthenticated authenticated = 2;
+    SessionRejection unauthenticated = 3;
+  }
+}
+message SessionReceipt {
+  SessionInspection response = 1;
+  // Actual local credential generation, never an upstream account version.
+  IntegrationRemoteAccount remote_account = 2;
 }
 
 // Fragments for the existing trove.management.v1 service. Common messages are

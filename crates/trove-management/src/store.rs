@@ -3,6 +3,7 @@ mod credential_contract;
 pub(crate) mod entities;
 mod jobs;
 mod schema;
+mod session;
 mod validate;
 pub(crate) use jobs::{Binding, job_key};
 

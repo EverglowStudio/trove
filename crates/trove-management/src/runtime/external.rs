@@ -1,5 +1,6 @@
 //! Capability-neutral work inside the original Management admission and owner.
 mod publication;
+mod session;
 #[cfg(test)]
 mod tests;
 
@@ -13,12 +14,14 @@ use weft_plugin_host::Attempt;
 
 #[derive(Clone)]
 enum Reply {
+    Session(Box<crate::session::SessionReceipt>),
     Operation(Box<OperationReceipt>),
     Operations(Operations),
 }
 
 #[derive(Clone)]
 struct Active {
+    session: bool,
     operation: Option<Uuid>,
     digest: wire::Digest,
     cancel: CancellationToken,
@@ -40,6 +43,7 @@ struct Worker {
 }
 
 enum Command {
+    Session(Box<crate::session::InspectSession>),
     Select(Box<SelectOperation>),
     Quote(QuoteOperation),
     Confirm(ConfirmOperation),
@@ -71,8 +75,12 @@ impl Management {
             return Err(Error::Closed);
         }
         let active = &mut admission.external.active;
+        let session = matches!(&command, Command::Session(_));
         if let Some(previous) = active.get(&id) {
-            if previous.digest != digest || previous.operation != operation {
+            if previous.digest != digest
+                || previous.operation != operation
+                || previous.session != session
+            {
                 return Err(Error::Conflict);
             }
             if !matches!(&command, Command::Publish(_))
@@ -112,6 +120,7 @@ impl Management {
         active.insert(
             id,
             Active {
+                session,
                 operation,
                 digest,
                 cancel,
@@ -339,6 +348,13 @@ fn control_digest(
 impl Worker {
     async fn run(self, command: Command, id: Uuid, input_digest: wire::Digest) -> Result<Reply> {
         let result = match command {
+            Command::Session(input) => {
+                return self
+                    .inspect_session(*input)
+                    .await
+                    .map(Box::new)
+                    .map(Reply::Session);
+            }
             Command::Get(id) => {
                 return self
                     .store
@@ -533,6 +549,18 @@ impl Worker {
                 }
             }
         }
+        self.route_context(&row.provider, context, choice, invocation, stop)
+            .await
+    }
+
+    async fn route_context(
+        &self,
+        provider: &str,
+        mut context: serde_json::Map<String, serde_json::Value>,
+        choice: &RouteChoice,
+        invocation: weft_plugin_sdk::Invocation,
+        stop: CancellationToken,
+    ) -> Result<(Vec<u8>, RoutePermit)> {
         if context.contains_key("route") {
             return Err(Error::Invalid("route is host owned"));
         }
@@ -549,7 +577,7 @@ impl Worker {
         let permit = routes
             .acquire(
                 AcquireRoute {
-                    plugin_id: row.provider.clone(),
+                    plugin_id: provider.into(),
                     request_id: invocation.request_id,
                     attempt: invocation.attempt,
                     selection,
