@@ -156,6 +156,7 @@ async fn wire_result_kind_producer_and_tracks_cannot_be_substituted() {
             0 => receipt.producer.artifact = "f".repeat(64),
             1 => receipt.streams = vec![7],
             2 => receipt.output_item_id = source().source_item_id,
+            // Same hash with the unchanged 2048-byte output contradicts the 4096-byte source.
             _ => receipt.published_file.hash = source().expected.hash,
         }
         let mut terminal = api::RemoteRemuxFinished::try_from(remux_finished()).unwrap();
@@ -253,5 +254,50 @@ async fn real_connect_enforces_all_control_routes_and_oversized_event_frames() {
         ErrorCode::ResourceExhausted
     );
     drop(events);
+    pair.close().await;
+}
+
+#[tokio::test]
+async fn equal_content_remux_keeps_original_finished_eof_and_control_identity() {
+    let mut finished = remux_finished();
+    let Ok(RemoteRemuxResult::Ready(receipt)) = &mut finished.outcome else {
+        unreachable!()
+    };
+    let original = source();
+    receipt.published_file.hash = original.expected.hash;
+    receipt.published_file.size = original.expected.size;
+    assert_ne!(receipt.output_item_id, original.source_item_id);
+    let mut script = Script::remux_success();
+    script.completion = finished.clone();
+    script.frames = vec![
+        event(RemoteRemuxEvent::Accepted(finished.operation.clone())),
+        event(RemoteRemuxEvent::Finished(Box::new(finished.clone()))),
+    ];
+    let pair = Connected::new(script);
+    let mut events = pair.remote.remux(request()).await.unwrap();
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        RemoteRemuxEvent::Accepted(finished.operation.clone())
+    );
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        RemoteRemuxEvent::Finished(Box::new(finished.clone()))
+    );
+    assert!(events.next().await.is_none());
+    assert_eq!(
+        pair.remote
+            .cancel_and_wait(finished.operation.clone())
+            .await
+            .unwrap(),
+        finished
+    );
+    assert_eq!(
+        *pair.script.requests.lock().unwrap(),
+        vec![RemoteRemuxRequest::Remux(request())]
+    );
+    assert_eq!(pair.script.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pair.script.cancels.load(Ordering::SeqCst), 1);
+    drop(events);
+    assert!(!pair.client.lifetime().is_cancelled());
     pair.close().await;
 }

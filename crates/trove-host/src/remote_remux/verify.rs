@@ -82,7 +82,6 @@ pub(super) async fn publication(
         || ready.job.state != JobState::Completed
         || ready.job.published_files != 1
         || ready.item_id == request.source.source_item_id
-        || ready.file.hash == request.source.expected.hash
         || ready.file.size == 0
         || ready.file.size > MAX_OUTPUT_BYTES
     {

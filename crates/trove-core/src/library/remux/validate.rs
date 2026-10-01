@@ -213,7 +213,8 @@ impl RemoteRemuxFinished {
                         if value.producer == request.expected_producer
                             && value.streams == request.streams
                             && value.output_item_id != request.source.source_item_id
-                            && value.published_file.hash != request.source.expected.hash => {}
+                            && (value.published_file.hash != request.source.expected.hash
+                                || value.published_file.size == request.source.expected.size) => {}
                     _ => return Err(invalid()),
                 }
             }

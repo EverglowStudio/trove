@@ -575,3 +575,223 @@ async fn source_changed_during_probe_preserves_primary_and_postcheck_cleanup() {
     assert_eq!(h.service.close().await.unwrap_err(), error);
     assert!(h.host.close().await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: fixed M02 source, real worker/P12/TLS, two original remux publications"]
+async fn authenticated_equal_content_remux_publishes_distinct_item_and_job() {
+    use std::panic::AssertUnwindSafe;
+
+    async fn full_read(h: &Harness, source: &VideoSourceRequest) -> Vec<u8> {
+        h.host
+            .files()
+            .files()
+            .ready_path(&source.expected.hash)
+            .await
+            .unwrap();
+        let mut bytes = Vec::with_capacity(usize::try_from(source.expected.size).unwrap());
+        while (bytes.len() as u64) < source.expected.size {
+            let offset = bytes.len() as u64;
+            let length = (source.expected.size - offset).min(64 * 1024) as u32;
+            let chunk = h
+                .host
+                .read_file(
+                    source.workspace_id.clone(),
+                    source.source_item_id.clone(),
+                    offset,
+                    length,
+                )
+                .await
+                .unwrap();
+            assert_eq!(chunk.item_id, source.source_item_id);
+            assert_eq!(chunk.hash, source.expected.hash);
+            assert_eq!(chunk.offset, offset);
+            assert_eq!(chunk.bytes.len(), length as usize);
+            assert_eq!(
+                chunk.eof,
+                offset + u64::from(length) == source.expected.size
+            );
+            bytes.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(bytes.len() as u64, source.expected.size);
+        assert_eq!(
+            blake3::hash(&bytes).to_hex().to_string(),
+            source.expected.hash
+        );
+        bytes
+    }
+
+    let h = Harness::open().await;
+    let server = Server::open(&h.host).await;
+    let client = server.client(TOKEN);
+    let remote = RemoteRemuxClient::new(client.clone()).unwrap();
+    let body = AssertUnwindSafe(async {
+        let owner = h.host.files().owner();
+        let ingest = h.host.files().ingest();
+        let jobs = ingest.jobs();
+        let mut source = h.source.clone();
+        let mut previous_key = None;
+        let mut previous_bytes: Option<Vec<u8>> = None;
+        for equal_content in [false, true] {
+            let probed = finish(remote.probe(source.clone()).await.unwrap()).await;
+            let RemoteRemuxResult::Probed(probe) = probed.outcome.unwrap() else {
+                panic!("actual Probe required")
+            };
+            assert_eq!(probe.source, source);
+            assert_eq!(probe.producer.artifact, weft_media_derive::ARTIFACT);
+            let wanted = request(&probe);
+            wanted.validate_for(&probe).unwrap();
+            let derivation = recipe(&wanted);
+            let submitted = derivation
+                .submit(owner.identity().to_owned(), space(&source), None)
+                .unwrap();
+            if let Some(previous) = &previous_key {
+                assert_ne!(&submitted.key, previous);
+            }
+            assert!(matches!(
+                jobs.query(&submitted.key).await,
+                Err(weft_storage::jobs::JobError::NotFound)
+            ));
+            let finished = finish(remote.remux(wanted.clone()).await.unwrap()).await;
+            assert_eq!(
+                finished.operation.request,
+                RemoteRemuxRequest::Remux(wanted.clone())
+            );
+            let RemoteRemuxResult::Ready(ready) = finished.outcome.as_ref().unwrap() else {
+                panic!("actual Ready required")
+            };
+            assert!(!ready.reused);
+            assert_eq!(ready.producer, probe.producer);
+            assert_eq!(ready.streams, wanted.streams);
+            assert_eq!(ready.recipe_key, derivation.key().unwrap());
+            assert_eq!(ready.recipe_version, RECIPE_VERSION);
+            assert_eq!(ready.publication_command_id, submitted.key.command_id);
+            assert_ne!(ready.output_item_id, source.source_item_id);
+            assert_ne!(ready.output_item_id, h.source.source_item_id);
+            assert_eq!(ready.published_file.media_type, "application/octet-stream");
+            let job = jobs
+                .query(&submitted.key)
+                .await
+                .unwrap()
+                .into_full()
+                .unwrap();
+            assert_eq!(job.state, weft_ingest::JobState::Completed);
+            assert_eq!(job.request, submitted);
+            assert_eq!(job.request_digest, submitted.digest().unwrap());
+            assert_eq!(job.published_files, 1);
+            assert_eq!(job.published_bytes, ready.published_file.size);
+            let targets = jobs.targets(&submitted.key, "", 2).await.unwrap();
+            assert_eq!(targets.len(), 1);
+            let target = &targets[0];
+            assert_eq!(target.item_id.as_ref(), Some(&ready.output_item_id));
+            assert_eq!(
+                target
+                    .intent
+                    .as_ref()
+                    .and_then(|intent| intent.file.as_ref()),
+                Some(&ready.published_file)
+            );
+            let receipt = target.publication.as_ref().unwrap();
+            assert_eq!(
+                receipt.effect,
+                weft_storage::jobs::PublicationEffect::Created
+            );
+            let durable = receipt.item_receipt.as_ref().unwrap();
+            assert!(durable.durable && durable.applied);
+            assert_eq!(receipt.object.item_id, ready.output_item_id);
+            assert_eq!(receipt.object.file.as_ref(), Some(&ready.published_file));
+            let published = VideoSourceRequest {
+                workspace_id: source.workspace_id.clone(),
+                source_item_id: ready.output_item_id.clone(),
+                expected: ready.published_file.clone(),
+            };
+            assert_eq!(
+                owner
+                    .item_get_file_meta(GetItem {
+                        space: space(&published),
+                        item_id: published.source_item_id.clone(),
+                    })
+                    .await
+                    .unwrap(),
+                published.expected
+            );
+            let local = owner
+                .item_file_state(space(&published), published.source_item_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(local.hash, published.expected.hash);
+            assert_eq!(local.status, LocalFileStatus::Ready);
+            assert_eq!(local.verified_bytes, published.expected.size);
+            let bytes = full_read(&h, &published).await;
+            if equal_content {
+                assert_eq!(published.expected.hash, source.expected.hash);
+                assert_eq!(published.expected.size, source.expected.size);
+                assert!(
+                    bytes == *previous_bytes.as_ref().unwrap(),
+                    "remux changed actual bytes"
+                );
+            } else {
+                // Preserve the fixed M02 distinct-content premise for the first publication.
+                assert_ne!(published.expected.hash, source.expected.hash);
+            }
+            for original in [&source, &h.source] {
+                assert_eq!(
+                    owner
+                        .item_get_file_meta(GetItem {
+                            space: space(original),
+                            item_id: original.source_item_id.clone(),
+                        })
+                        .await
+                        .unwrap(),
+                    original.expected
+                );
+            }
+            assert_eq!(
+                remote
+                    .cancel_and_wait(finished.operation.clone())
+                    .await
+                    .unwrap(),
+                finished
+            );
+            h.reaped();
+            previous_key = Some(submitted.key.clone());
+            previous_bytes = Some(bytes);
+            // The next source is exactly the first actual P12 publication; never re-import it.
+            source = published;
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    // Complete every existing owner barrier even if a contract assertion failed.
+    let client_close = AssertUnwindSafe(client.close()).catch_unwind().await;
+    let local_close = (
+        client.stats.closed.load(Ordering::Relaxed),
+        client.stats.calls.load(Ordering::Relaxed),
+        client.stats.watches.load(Ordering::Relaxed),
+    );
+    let server_close = AssertUnwindSafe(server.close()).catch_unwind().await;
+    let host_close = AssertUnwindSafe(h.host.close()).catch_unwind().await;
+    let reaped = std::panic::catch_unwind(AssertUnwindSafe(|| h.reaped()));
+    eprintln!(
+        "equal-content close: body_ok={}, local={local_close:?}, http_no_ack={}, server_joined={}, host_close_ok={}, children_reaped={}",
+        body.is_ok(),
+        matches!(client_close, Ok(false)),
+        server_close.is_ok(),
+        matches!(host_close, Ok(Ok(()))),
+        reaped.is_ok(),
+    );
+    if let Err(error) = body {
+        std::panic::resume_unwind(error);
+    }
+    assert!(
+        matches!(client_close, Ok(false)),
+        "HTTP has no remote cleanup ACK"
+    );
+    assert_eq!(local_close, (true, 0, 0));
+    assert!(server_close.is_ok(), "TLS server must join");
+    assert!(
+        matches!(host_close, Ok(Ok(()))),
+        "Host close must return success"
+    );
+    assert!(reaped.is_ok(), "actual children and sockets must be reaped");
+}

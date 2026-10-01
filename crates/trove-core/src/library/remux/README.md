@@ -38,7 +38,8 @@ request and entire finished operation and withholds **every** Finished until the
 stream has normal EOF. Missing/extra frames, mismatches, invalid fields, oversize
 messages and failed trailers cannot deliver a successful receipt. `Probed` only
 answers its exact Probe source. `Ready` only answers Remux with the exact producer
-and selection. Its output Item ID and CAS hash must both differ from the original.
+and selection. Its output Item ID must differ from the original; equal CAS hashes
+require equal sizes, and actual publication verification remains the host's responsibility.
 `published_file` retains the exact P12 MIME, including `application/octet-stream`;
 the consuming media layer may apply `video/mp4` only after comparing metadata.
 

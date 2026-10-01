@@ -304,7 +304,6 @@ pub(super) async fn check_page(
         )
     };
     let library = Library::new(client.clone(), workspace);
-    let before = library.state().await?;
     let anchor = match parent {
         Some(parent_id) => ItemChildrenAnchor::Entry {
             parent_id,
@@ -314,6 +313,8 @@ pub(super) async fn check_page(
             item_id: anchor.item_id,
         },
     };
+    // The live anchor, its directory and the bounded window share one SQL read.
+    // Recheck the exact source entry below; unrelated publications may change the space.
     let page = library
         .children_window(anchor, crate::library::LIBRARY_PAGE_SIZE)
         .await
@@ -336,13 +337,6 @@ pub(super) async fn check_page(
         })
     {
         return Err(LibraryError::VersionChanged);
-    }
-    let after = library.state().await?;
-    if before.epoch != after.epoch
-        || before.change_head != after.change_head
-        || before.applied_version != after.applied_version
-    {
-        return Err(LibraryError::NotReady);
     }
     shared.current(revision)
 }

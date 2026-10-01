@@ -130,6 +130,7 @@ fn finished_kind_source_producer_selection_and_distinct_output_are_required() {
             0..7 => mutate_producer(&mut receipt.producer, field),
             7 => receipt.streams = vec![2],
             8 => receipt.output_item_id = source().source_item_id,
+            // Same hash with the unchanged 2048-byte output contradicts the 4096-byte source.
             _ => receipt.published_file.hash = source().expected.hash,
         }
         receipt.validate().unwrap();
@@ -356,4 +357,22 @@ fn failures_reuse_finite_preview_codes_and_preserve_every_cleanup_in_order() {
         ..Default::default()
     };
     assert!(PreviewFailure::try_from(too_many).is_err());
+}
+
+#[test]
+fn equal_content_remux_keeps_distinct_item_and_exact_wire_completion() {
+    let mut finished = remux_finished();
+    let Ok(RemoteRemuxResult::Ready(receipt)) = &mut finished.outcome else {
+        unreachable!()
+    };
+    let original = source();
+    receipt.published_file.hash = original.expected.hash;
+    receipt.published_file.size = original.expected.size;
+    assert_ne!(receipt.output_item_id, original.source_item_id);
+    finished.validate().unwrap();
+    let bytes = api::RemoteRemuxFinished::try_from(finished.clone())
+        .unwrap()
+        .encode_to_vec();
+    let decoded = api::RemoteRemuxFinished::decode_from_slice(&bytes).unwrap();
+    assert_eq!(RemoteRemuxFinished::try_from(decoded).unwrap(), finished);
 }
