@@ -144,7 +144,7 @@ async fn check_run(
         return Err(Error::Schema);
     }
     let descriptor: Descriptor = decode(&row.descriptor)?;
-    protocol::validate_execution(&request.execution, Capability::Scan, &descriptor)?;
+    persistence::validate_request(&request, &descriptor)?;
     if digest(&request)? != row.request_digest
         || encode(&request.execution)? != row.binding
         || request.command_id.to_string() != row.command_id

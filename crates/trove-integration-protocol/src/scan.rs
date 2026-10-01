@@ -363,6 +363,14 @@ pub struct ScanStepRequest {
     pub previous_digest: Digest,
     pub continuation: Option<StatePart>,
     pub evidence: Option<EvidenceReply>,
+    #[serde(deserialize_with = "required_run_input")]
+    pub run_input: Option<StatePart>,
+}
+
+fn required_run_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<StatePart>, D::Error> {
+    Option::<StatePart>::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

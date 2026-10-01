@@ -11,6 +11,14 @@ pub struct PrepareScan {
     pub execution: protocol::Execution,
     pub heads: Vec<HeadPin>,
     pub max_file_bytes: u64,
+    #[serde(deserialize_with = "required_run_input")]
+    pub run_input: Option<StatePart>,
+}
+
+fn required_run_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<StatePart>, D::Error> {
+    Option::<StatePart>::deserialize(deserializer)
 }
 
 /// Ephemeral call options shared by observation and explicit publication.

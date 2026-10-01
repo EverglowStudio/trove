@@ -91,6 +91,7 @@ fn scan() -> ScanStepRequest {
         previous_digest: Digest::default(),
         continuation: None,
         evidence: None,
+        run_input: None,
     }
 }
 fn response(input: &ScanStepRequest) -> ScanStepResponse {
@@ -560,4 +561,81 @@ fn consent_quote_and_later_fence_revisions_bind_exact_material_without_host_body
     let mut wrong = request;
     wrong.quote.request.bytes.push(b'!');
     assert!(validate_request(&Request::Dispatch(wrong), &descriptor()).is_err());
+}
+
+#[test]
+fn scan_run_input_is_required_nullable_and_part_of_the_exact_envelope() {
+    let mut input = scan();
+    for present in [false, true] {
+        input.run_input = present.then(|| {
+            StatePart::new(
+                format("state"),
+                run_scope(&input.run).unwrap(),
+                b"upper-100".to_vec(),
+            )
+            .unwrap()
+        });
+        let envelope = RequestEnvelope {
+            version: VERSION,
+            context_digest: digest_bytes(b"context"),
+            request: Request::ScanStep(input.clone()),
+        };
+        validate_request(&envelope.request, &descriptor()).unwrap();
+        let bytes = encode_request(&envelope).unwrap();
+        assert_eq!(decode_request(&bytes).unwrap(), envelope);
+        assert_eq!(digest(&envelope).unwrap(), digest_bytes(&bytes));
+        let json = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(json["request"]["value"]["run_input"].is_null(), !present);
+        for missing in [true, false] {
+            let mut bad = json.clone();
+            let object = bad["request"]["value"].as_object_mut().unwrap();
+            if missing {
+                object.remove("run_input");
+            } else {
+                object.insert("unknown".into(), serde_json::json!(true));
+            }
+            assert!(decode_request(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+    }
+    let before = digest(&input).unwrap();
+    input.run_input = Some(
+        StatePart::new(
+            format("state"),
+            run_scope(&input.run).unwrap(),
+            b"upper-101".to_vec(),
+        )
+        .unwrap(),
+    );
+    assert_ne!(digest(&input).unwrap(), before);
+}
+
+#[test]
+fn scan_run_input_uses_declared_format_run_scope_and_original_state_budget() {
+    let mut input = scan();
+    input.run_input = Some(
+        StatePart::new(
+            format("state"),
+            run_scope(&input.run).unwrap(),
+            vec![0; MAX_STATE_BYTES],
+        )
+        .unwrap(),
+    );
+    validate_request(&Request::ScanStep(input.clone()), &descriptor()).unwrap();
+    for variant in 0..6 {
+        let mut bad = input.clone();
+        let part = bad.run_input.as_mut().unwrap();
+        match variant {
+            0 => part.format = format("undeclared"),
+            1 => part.scope = binding_digest(&bad.execution.binding).unwrap(),
+            2 => part.length -= 1,
+            3 => part.digest = Digest::default(),
+            4 => {
+                part.bytes.push(0);
+                part.length = part.bytes.len() as u32;
+                part.digest = digest_bytes(&part.bytes);
+            }
+            _ => bad.run.run_id = Uuid::new_v4(),
+        }
+        assert!(validate_request(&Request::ScanStep(bad), &descriptor()).is_err());
+    }
 }

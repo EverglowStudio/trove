@@ -10,23 +10,7 @@ impl ManagementStore {
         descriptor: &Descriptor,
         owner: &str,
     ) -> Result<Scan> {
-        validate_request(request)?;
-        protocol::validate_execution(&request.execution, Capability::Scan, descriptor)?;
-        protocol::validate_request(
-            &Request::ScanStep(ScanStepRequest {
-                execution: request.execution.clone(),
-                run: RunPin {
-                    run_id: request.command_id,
-                    binding_digest: binding_digest(&request.execution.binding)?,
-                    heads: request.heads.clone(),
-                },
-                step: 0,
-                previous_digest: Digest::default(),
-                continuation: None,
-                evidence: None,
-            }),
-            descriptor,
-        )?;
+        validate_request(request, descriptor)?;
         let command_id = request.command_id.to_string();
         let request_digest = digest(request)?;
         let tx = self.begin().await?;
@@ -428,7 +412,7 @@ pub(crate) fn snapshot(row: &run::Model) -> Result<Scan> {
             .unwrap_or_default(),
     })
 }
-fn validate_request(request: &PrepareScan) -> Result<()> {
+pub(super) fn validate_request(request: &PrepareScan, descriptor: &Descriptor) -> Result<()> {
     if request.scope_id.is_nil()
         || request.command_id.is_nil()
         || request.heads.len() > MAX_PAGE_ROWS
@@ -454,6 +438,23 @@ fn validate_request(request: &PrepareScan) -> Result<()> {
     if request.execution.selection.digest != request.execution.binding.selection_digest {
         return Err(Error::Conflict);
     }
+    protocol::validate_execution(&request.execution, Capability::Scan, descriptor)?;
+    protocol::validate_request(
+        &Request::ScanStep(ScanStepRequest {
+            execution: request.execution.clone(),
+            run: RunPin {
+                run_id: request.command_id,
+                binding_digest: binding_digest(&request.execution.binding)?,
+                heads: request.heads.clone(),
+            },
+            step: 0,
+            previous_digest: Digest::default(),
+            continuation: None,
+            evidence: None,
+            run_input: request.run_input.clone(),
+        }),
+        descriptor,
+    )?;
     encode(request)?;
     Ok(())
 }

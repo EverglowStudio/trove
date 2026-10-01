@@ -56,7 +56,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .one(connection)
         .await?
         .ok_or(Error::Schema)?;
-    if state.schema_version != 2 || state.sequence < 0 {
+    if state.schema_version != 3 || state.sequence < 0 {
         return Err(Error::Schema);
     }
     // Opening an existing layout never repairs missing columns/tables.
@@ -307,7 +307,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         }
         metadata::Entity::insert(metadata::ActiveModel {
             id: Set(1),
-            schema_version: Set(2),
+            schema_version: Set(3),
             sequence: Set(0),
         })
         .exec_without_returning(&tx)

@@ -45,6 +45,7 @@ impl ManagementStore {
                 &descriptor,
             )?;
             if input.execution != request.execution
+                || input.run_input != request.run_input
                 || input.run.heads != request.heads
                 || input.run.binding_digest != binding_digest(&request.execution.binding)?
                 || input.continuation != run.continuation.as_deref().map(decode).transpose()?

@@ -500,6 +500,7 @@ impl Harness {
                 old_revision: 0,
             }],
             max_file_bytes: 1024 * 1024,
+            run_input: None,
         }
     }
     pub async fn event(&self, expected: u8) -> tokio::net::UnixStream {
@@ -540,6 +541,7 @@ pub fn wire_request(request: scan::PrepareScan, mode: &str) -> api::ScanPrepare 
             })
             .collect(),
         max_file_bytes: request.max_file_bytes,
+        run_input: request.run_input.map(Into::into).into(),
         call: Some(api::ScanCallOptions {
             route: Some(call.route).into(),
             context_json: call.context_json,

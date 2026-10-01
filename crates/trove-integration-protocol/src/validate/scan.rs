@@ -376,6 +376,9 @@ pub(super) fn request(value: &ScanStepRequest, descriptor: &Descriptor) -> Resul
     if let Some(part) = &value.continuation {
         state(part, run_scope(&value.run)?, spec)?;
     }
+    if let Some(part) = &value.run_input {
+        state(part, run_scope(&value.run)?, spec)?;
+    }
     if let Some(evidence) = &value.evidence {
         let pending = value
             .step

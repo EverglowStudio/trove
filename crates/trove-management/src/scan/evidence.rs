@@ -48,6 +48,7 @@ impl ManagementStore {
                 previous_digest: unhex(&row.previous_digest)?,
                 continuation: row.continuation.as_deref().map(decode).transpose()?,
                 evidence,
+                run_input: request.run_input,
             };
             encode(&request)?;
             Ok(request)
@@ -141,6 +142,7 @@ pub(super) async fn read_evidence(
                 request: pending.clone(),
                 result: result.clone(),
             }),
+            run_input: request.run_input.clone(),
         };
         // Include the actual Action request envelope in the protocol byte budget.
         encode(&Request::ScanStep(input)).map(|_| ())

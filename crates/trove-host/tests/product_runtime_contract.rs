@@ -832,3 +832,11 @@ with tempfile.TemporaryDirectory(prefix='p22-',dir='/tmp') as temporary:
         if observer.poll() is None: observer.terminate(); observer.communicate(timeout=30)
         runtime.stop('dev')
 "#;
+
+#[test]
+fn bounded_scan_product_format_is_management3() {
+    assert_eq!(
+        FORMAT,
+        "trove-p22-v2-root5-items6-body2-jobs2-management3-cas02"
+    );
+}

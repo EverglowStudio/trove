@@ -184,6 +184,7 @@ message ScanHeadPin { uint32 slot = 1; string scope_id = 2; uint64 old_revision 
 message ScanPrepare {
   string command_id = 1; string scope_id = 2; IntegrationExecution execution = 3;
   repeated ScanHeadPin heads = 4; uint64 max_file_bytes = 5; ScanCallOptions call = 6;
+  IntegrationStatePart run_input = 7;
 }
 message ScanCommit { string command_id = 1; ScanCallOptions call = 2; }
 message ScanId { string command_id = 1; }

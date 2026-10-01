@@ -57,6 +57,11 @@ pub(crate) fn prepare(v: a::ScanPrepare) -> Result<(PrepareScan, ScanCall)> {
             .map(TryInto::try_into)
             .collect::<Result<_>>()?,
         max_file_bytes: v.max_file_bytes,
+        run_input: v
+            .run_input
+            .into_option()
+            .map(TryInto::try_into)
+            .transpose()?,
     };
     Ok((request, call))
 }

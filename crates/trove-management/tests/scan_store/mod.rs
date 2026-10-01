@@ -132,6 +132,7 @@ impl Db {
                 },
             ],
             max_file_bytes: 1024 * 1024,
+            run_input: None,
         };
         Self {
             root,
@@ -582,7 +583,8 @@ async fn sqlite_credential_aba_and_foreign_owner_are_rejected() {
 
 #[tokio::test]
 async fn sqlite_publishing_recovery_retains_original_intent_and_requires_explicit_commit() {
-    let db = Db::open(None).await;
+    let mut db = Db::open(None).await;
+    set_run_input(&mut db.request, b"upper-100".to_vec());
     db.begin().await;
     let input = db.input().await;
     let observed = row(&input, 0, 8);
@@ -709,7 +711,8 @@ async fn sqlite_oldhead_revision_and_material_share_locked_transaction() {
 
 #[tokio::test]
 async fn sqlite_evidence_pages_apply_byte_and_row_bounds_without_losing_occurrences() {
-    let db = Db::open(None).await;
+    let mut db = Db::open(None).await;
+    set_run_input(&mut db.request, vec![1; MAX_STATE_BYTES]);
     db.begin().await;
     let mut rows = vec![];
     for ordinal in 0..8 {
@@ -748,6 +751,7 @@ async fn sqlite_evidence_pages_apply_byte_and_row_bounds_without_losing_occurren
         .await
         .unwrap();
     let input = db.input().await;
+    assert_eq!(input.run_input, db.request.run_input);
     assert!(protocol::encode_bounded(&Request::ScanStep(input.clone()), MAX_PAYLOAD_BYTES).is_ok());
     let EvidenceResult::Page {
         rows: first,
@@ -859,5 +863,291 @@ async fn sqlite_candidate_sets_page_by_key_and_rollback_duplicate_identity() {
             .is_empty()
     );
     check_offline(&db.store.connection).await.unwrap();
+    db.close().await;
+}
+
+fn set_run_input(request: &mut PrepareScan, bytes: Vec<u8>) {
+    let pin = RunPin {
+        run_id: request.command_id,
+        binding_digest: binding_digest(&request.execution.binding).unwrap(),
+        heads: request.heads.clone(),
+    };
+    request.run_input = Some(StatePart::new(format(), run_scope(&pin).unwrap(), bytes).unwrap());
+}
+
+async fn frozen_run_input_contract(database: Option<String>) {
+    let mut db = Db::open(database).await;
+    set_run_input(&mut db.request, b"upper-100".to_vec());
+    db.begin().await;
+    let before = db.store.scan(db.request.command_id).await.unwrap();
+    assert_eq!(before.request_digest, digest(&db.request).unwrap());
+    let mut changed = db.request.clone();
+    set_run_input(&mut changed, b"upper-101".to_vec());
+    assert_eq!(
+        ScopeIdentity::from_execution(&changed.execution),
+        ScopeIdentity::from_execution(&db.request.execution)
+    );
+    assert_eq!(
+        publication_scope(&changed.execution).unwrap(),
+        publication_scope(&db.request.execution).unwrap()
+    );
+    assert!(matches!(
+        db.store
+            .begin_scan(&changed, &descriptor(), &db.owner)
+            .await,
+        Err(Error::Conflict)
+    ));
+    let mut another_run = db.request.clone();
+    another_run.command_id = Uuid::new_v4();
+    assert!(
+        db.store
+            .begin_scan(&another_run, &descriptor(), &db.owner)
+            .await
+            .is_err()
+    );
+    let input = db.input().await;
+    assert_eq!(input.run_input, db.request.run_input);
+    let mut output = response(&input);
+    output.next = ScanNext::ReadEvidence {
+        request: EvidenceRequest {
+            run_id: input.run.run_id,
+            binding_digest: input.run.binding_digest,
+            pending_step: input.step,
+            read: EvidenceRead::OldCheckpoint {
+                head: input.run.heads[0].clone(),
+                read: StateRead::Header,
+            },
+        },
+    };
+    let accepted = db
+        .store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.store
+            .accept_scan_step(&db.owner, &input, &output)
+            .await
+            .unwrap(),
+        accepted
+    );
+    let mut replay = input.clone();
+    replay.run_input = changed.run_input.clone();
+    assert!(matches!(
+        db.store.accept_scan_step(&db.owner, &replay, &output).await,
+        Err(Error::Conflict)
+    ));
+    let next = db.input().await;
+    assert_eq!(next.run_input, db.request.run_input);
+    assert!(matches!(
+        next.evidence.as_ref().unwrap().result,
+        EvidenceResult::Missing
+    ));
+    for replacement in [None, changed.run_input.clone()] {
+        let mut swapped = next.clone();
+        swapped.run_input = replacement;
+        assert!(matches!(
+            db.store
+                .accept_scan_step(&db.owner, &swapped, &response(&swapped))
+                .await,
+            Err(Error::Evidence(_))
+        ));
+    }
+    assert_eq!(
+        db.store.scan(db.request.command_id).await.unwrap(),
+        accepted
+    );
+    let frozen = load_run(&db.store.connection, &db.request.command_id.to_string())
+        .await
+        .unwrap();
+    let tx = db.store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    assert_eq!(
+        recover_in_transaction(&tx, &db.store.node_id)
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let recovered = load_run(&db.store.connection, &db.request.command_id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(recovered.state, "interrupted");
+    assert_eq!(recovered.request, frozen.request);
+    assert_eq!(recovered.request_digest, frozen.request_digest);
+    assert!(recovered.owner.is_none());
+    check_offline(&db.store.connection).await.unwrap();
+    let cancelled = db
+        .store
+        .cancel_idle_scan(db.request.command_id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, ScanState::Cancelled);
+    assert_eq!(cancelled.request_digest, before.request_digest);
+    for pin in &db.request.heads {
+        let checkpoint = db.store.checkpoint(pin.scope_id).await.unwrap();
+        assert_eq!(checkpoint.revision, 0);
+        assert!(checkpoint.header.is_none());
+    }
+    check_offline(&db.store.connection).await.unwrap();
+    let reopened = ManagementStore::open(&db.platform).await.unwrap();
+    assert_eq!(
+        reopened.scan(db.request.command_id).await.unwrap(),
+        cancelled
+    );
+    assert_eq!(
+        reopened
+            .begin_scan(&db.request, &descriptor(), &db.owner)
+            .await
+            .unwrap(),
+        cancelled
+    );
+    drop(reopened);
+
+    // Old JSON and a structurally invalid part must fail offline even when the
+    // row's command digest is recomputed. Never repair or backfill the blob.
+    for variant in 0..4 {
+        let mut bad = db.request.clone();
+        match variant {
+            1 => bad.run_input.as_mut().unwrap().scope = Digest::default(),
+            2 => bad.run_input.as_mut().unwrap().format.name = "undeclared".into(),
+            3 => bad.run_input.as_mut().unwrap().bytes.push(1),
+            _ => (),
+        }
+        let mut json = serde_json::to_value(&bad).unwrap();
+        if variant == 0 {
+            json.as_object_mut().unwrap().remove("run_input");
+        }
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let tx = db.store.begin().await.unwrap();
+        ManagementStore::lock(&tx).await.unwrap();
+        let mut active = load_run(&tx, &db.request.command_id.to_string())
+            .await
+            .unwrap()
+            .into_active_model();
+        active.request = Set(bytes.clone());
+        active.request_digest = Set(digest(&bad).unwrap());
+        active.update(&tx).await.unwrap();
+        assert!(check_offline(&tx).await.is_err());
+        assert_eq!(
+            load_run(&tx, &db.request.command_id.to_string())
+                .await
+                .unwrap()
+                .request,
+            bytes
+        );
+        tx.rollback().await.unwrap();
+    }
+    check_offline(&db.store.connection).await.unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_run_input_freeze_recovery_cancel_and_strict_offline_contract() {
+    frozen_run_input_contract(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a new isolated PostgreSQL database from the central queue"]
+async fn postgres_run_input_freeze_recovery_cancel_and_strict_offline_contract() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").expect("isolated database URL");
+    Store::migrate(&url).await.unwrap();
+    frozen_run_input_contract(Some(url)).await;
+}
+
+#[tokio::test]
+async fn prepare_run_input_required_nullable_and_connect_binary_json_projection() {
+    use buffa::Message;
+    let mut db = Db::open(None).await;
+    for present in [false, true] {
+        if present {
+            set_run_input(&mut db.request, b"upper-100".to_vec());
+        }
+        let json = serde_json::to_value(&db.request).unwrap();
+        assert_eq!(json["run_input"].is_null(), !present);
+        assert_eq!(
+            serde_json::from_value::<PrepareScan>(json.clone()).unwrap(),
+            db.request
+        );
+        for missing in [true, false] {
+            let mut bad = json.clone();
+            if missing {
+                bad.as_object_mut().unwrap().remove("run_input");
+            } else {
+                bad["unknown"] = serde_json::json!(true);
+            }
+            assert!(serde_json::from_value::<PrepareScan>(bad).is_err());
+        }
+        let wire = api::ScanPrepare {
+            command_id: db.request.command_id.to_string(),
+            scope_id: db.request.scope_id.to_string(),
+            execution: Some(db.request.execution.clone().into()).into(),
+            heads: db
+                .request
+                .heads
+                .iter()
+                .map(|h| api::ScanHeadPin {
+                    slot: u32::from(h.slot),
+                    scope_id: h.scope_id.to_string(),
+                    old_revision: h.old_revision,
+                    ..Default::default()
+                })
+                .collect(),
+            max_file_bytes: db.request.max_file_bytes,
+            call: Some(api::ScanCallOptions {
+                route: Some(api::RouteChoice {
+                    selection: Some(api::route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .into(),
+            run_input: db.request.run_input.clone().map(Into::into).into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_vec(&wire).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        if present {
+            assert!(value["runInput"]["value"].is_string());
+            assert!(value["runInput"].get("bytes").is_none());
+        }
+        let decoded: api::ScanPrepare = serde_json::from_slice(&json).unwrap();
+        assert_eq!(wire::prepare(decoded).unwrap().0, db.request);
+        let decoded = api::ScanPrepare::decode_from_slice(&wire.encode_to_vec()).unwrap();
+        assert_eq!(wire::prepare(decoded).unwrap().0, db.request);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn management3_is_explicit_and_previous_schema_is_not_repaired() {
+    use crate::store::entities::metadata;
+    let db = Db::open(None).await;
+    let current = metadata::Entity::find_by_id(1)
+        .one(&db.store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.schema_version, 3);
+    for previous in [1, 2] {
+        let mut old = current.clone().into_active_model();
+        old.schema_version = Set(previous);
+        old.update(&db.store.connection).await.unwrap();
+        assert!(matches!(
+            ManagementStore::open(&db.platform).await,
+            Err(Error::Schema)
+        ));
+        assert_eq!(
+            metadata::Entity::find_by_id(1)
+                .one(&db.store.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .schema_version,
+            previous
+        );
+    }
     db.close().await;
 }
