@@ -74,6 +74,17 @@ private final class LibraryRemuxRequest {
     }
 }
 
+/// A renderer choice for one selected source, never persisted file metadata.
+private enum VideoSelection: Equatable {
+    case library(owner: ObjectIdentifier, itemId: String, hash: String, size: UInt64)
+    case file(URL)
+}
+
+private struct ExplicitVideoIntent {
+    let selection: VideoSelection
+    let source: SourceDescriptor
+}
+
 /// Swift owns selection, display-only read receipts and host lifetimes. Rust owns media state.
 @MainActor
 final class MediaModel: ObservableObject {
@@ -104,6 +115,7 @@ final class MediaModel: ObservableObject {
     @Published private(set) var libraryImagePlatformErrors: [Error] = []
     @Published private var previewRequest: LibraryPreviewRequest?
     @Published private var remuxRequest: LibraryRemuxRequest?
+    @Published private var explicitVideoIntent: ExplicitVideoIntent?
     @Published private(set) var remuxStreams: [LibraryVideoStream] = []
     @Published private(set) var remuxSelection: [UInt32] = []
     @Published private(set) var remuxPending = false
@@ -143,9 +155,28 @@ final class MediaModel: ObservableObject {
         isOpen && !transitioning && !quitting && video != nil && state?.capabilities != nil
             && state?.error == nil && state?.phase != .unsupported
     }
+    private var selectedVideoSelection: VideoSelection? {
+        if let library, let entry = selectedLibraryEntry, let file = entry.file {
+            return .library(owner: ObjectIdentifier(library), itemId: entry.itemId,
+                hash: file.hash, size: file.size)
+        }
+        guard library == nil, libraryConfiguration == nil, let selectedURL else { return nil }
+        return .file(selectedURL)
+    }
+    var canPlayAsVideo: Bool {
+        isOpen && !transitioning && !quitting && selectionKind == .source
+            && session != nil && sourceCloseTask == nil && shouldAttachMedia
+            && selectedVideoSelection != nil && explicitVideoIntent == nil
+            && previewRequest == nil && remuxRequest == nil && libraryImage == nil
+            && image == nil && comic == nil && video == nil
+            && (library == nil || (library?.canBrowse == true && libraryInfo?.representation == .original))
+            && state?.error == nil && state?.phase != .closing && state?.phase != .closed
+    }
+    var explicitVideoError: MediaError? { explicitVideoIntent == nil ? nil : state?.error }
     var previewPending: Bool { previewRequest != nil }
     var canCloseMedia: Bool {
-        (isOpen || previewPending || remuxPending) && (!transitioning || previewPending || remuxPending) && !quitting
+        (isOpen || previewPending || remuxPending || explicitVideoIntent != nil)
+            && (!transitioning || previewPending || remuxPending || explicitVideoIntent != nil) && !quitting
     }
     var canRequestLibraryPreview: Bool {
         isOpen && !transitioning && !quitting && library?.canBrowse == true
@@ -163,6 +194,13 @@ final class MediaModel: ObservableObject {
                 && library?.state.closing == false && library?.state.closed == false))
     }
 
+    /// Reopen this exact source only after the existing owner has really drained.
+    func playAsVideo() {
+        guard canPlayAsVideo, let selection = selectedVideoSelection, let session else { return }
+        explicitVideoIntent = ExplicitVideoIntent(selection: selection, source: session.snapshot().source)
+        startTransition { try await self.closeRuntime() }
+    }
+
     func videoCommand(_ command: MediaCommand) {
         guard canControlVideo else { return }
         do { _ = try session?.command(command: command) }
@@ -175,6 +213,7 @@ final class MediaModel: ObservableObject {
         wantsLibraryOpen = active && libraryConfiguration != nil
         wantsOpen = active && (libraryConfiguration == nil || selectedLibraryEntry != nil)
         if !active {
+            explicitVideoIntent = nil
             previewRequest?.cancel()
             remuxRequest?.cancel()
             if remuxRequest != nil { libraryMedia?.beginClose() }
@@ -188,7 +227,10 @@ final class MediaModel: ObservableObject {
         guard !quitting else { return }
         if open, libraryConfiguration != nil, selectedLibraryEntry == nil { return }
         wantsOpen = open
-        if !open { libraryImage?.beginClose() }
+        if !open {
+            explicitVideoIntent = nil
+            libraryImage?.beginClose()
+        }
         if !open, let remuxRequest {
             remuxRequest.cancel()
             libraryMedia?.beginClose()
@@ -222,6 +264,7 @@ final class MediaModel: ObservableObject {
                 try await prepare()
                 try await reconcileRuntime()
             } catch {
+                explicitVideoIntent = nil
                 let failedRemux = remuxOperation || remuxRequest != nil
                 if failedRemux { recordRemuxError(error) }
                 else if previewRequest != nil, let first = hostError {
@@ -283,6 +326,7 @@ final class MediaModel: ObservableObject {
 
     func choose(_ url: URL) {
         guard !transitioning, !quitting else { return }
+        explicitVideoIntent = nil
         wantsOpen = true
         wantsLibraryOpen = false
         libraryConfiguration = nil
@@ -295,6 +339,7 @@ final class MediaModel: ObservableObject {
 
     func openLibrary(_ configuration: LibraryConfiguration) {
         guard !transitioning, !quitting else { return }
+        explicitVideoIntent = nil
         libraryConfiguration = configuration
         wantsLibraryOpen = true
         wantsOpen = false
@@ -316,6 +361,7 @@ final class MediaModel: ObservableObject {
         }
         guard entry.kind == .file, entry.file != nil else { return }
         // Capture the actual rendered row before any await; never refresh its version here.
+        explicitVideoIntent = nil
         selectedLibraryEntry = entry
         wantsOpen = true
         startTransition { try await self.closeRuntime() }
@@ -361,6 +407,7 @@ final class MediaModel: ObservableObject {
     func probeLibraryVideo(_ entry: LibraryEntry) {
         guard !transitioning, !quitting, let library, library.canBrowse,
               canProbeLibraryEntry(entry) else { return }
+        explicitVideoIntent = nil
         let request = LibraryRemuxRequest(library: library, entry: entry)
         remuxRequest?.cancel()
         remuxRequest = request
@@ -486,6 +533,7 @@ final class MediaModel: ObservableObject {
 
     func closeLibrary() {
         guard !quitting else { return }
+        explicitVideoIntent = nil
         wantsOpen = false
         wantsLibraryOpen = false
         previewRequest?.cancel()
@@ -670,6 +718,12 @@ final class MediaModel: ObservableObject {
             isOpen = true
             return
         }
+        let explicitVideo = explicitVideoIntent != nil
+        if let intent = explicitVideoIntent {
+            guard selectedVideoSelection == intent.selection else { throw MediaError.Stale }
+            guard opened.snapshot().source == intent.source else { throw MediaError.SourceChanged }
+            selectionKind = .video
+        }
         observation = UUID()
         let identity = observation
         let updates = opened.states()
@@ -684,9 +738,9 @@ final class MediaModel: ObservableObject {
                 if let self, self.observation == identity { self.recordRendererError(error) }
             }
         }
-        // Classification precedes video attachment. Failure stays on this source.
+        // Automatic classification is unchanged; an explicit video choice has no image fallback.
         var classifiedImage = false
-        if selectionKind != .comic { classifiedImage = try await isImageSource(media: opened) }
+        if !explicitVideo && selectionKind != .comic { classifiedImage = try await isImageSource(media: opened) }
         if !shouldAttachMedia {
             isOpen = true
             return
@@ -895,6 +949,7 @@ final class MediaModel: ObservableObject {
     }
 
     private func closeLibraryRuntime() async throws {
+        explicitVideoIntent = nil
         library?.beginClose()
         var failure: Error?
         do { try await closeRuntime() } catch { failure = error }
@@ -939,6 +994,7 @@ final class MediaModel: ObservableObject {
     /// termination cannot provide this guarantee and is not used for acceptance.
     func quit() {
         guard !quitting else { return }
+        explicitVideoIntent = nil
         quitting = true
         wantsOpen = false
         wantsLibraryOpen = false

@@ -18,6 +18,11 @@ struct MediaView: View {
                     Text("Open images, comic archives and videos. Source availability and format support are checked when opened.")
                         .font(.footnote).foregroundStyle(.secondary)
                     value("Preview", model.selectionKind.rawValue, id: "source-route")
+                    if model.selectionKind == .source {
+                        Button("Play as Video") { model.playAsVideo() }
+                            .accessibilityIdentifier("trove.play-as-video")
+                            .disabled(!model.canPlayAsVideo)
+                    }
                     HStack {
                         Button("Open") { model.setOpen(true) }.accessibilityIdentifier("trove.open")
                             .disabled(!model.canOpen)
@@ -79,7 +84,7 @@ struct MediaView: View {
                             .accessibilityIdentifier("trove.read-receipt")
                     }
                 }
-                if let error = model.hostError {
+                if let error = model.hostError ?? model.explicitVideoError.map({ String(describing: $0) }) {
                     Section("Host error") {
                         Text(error).foregroundStyle(.red).accessibilityIdentifier("trove.error")
                     }
