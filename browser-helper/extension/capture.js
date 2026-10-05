@@ -21,7 +21,8 @@ export function capturePage() {
     byteBudget += new TextEncoder().encode(url.href).length;
     if (byteBudget > 200 * 1024) break;
     seen.add(url.href);
-    media.push({ url: url.href, display_name: clean(node.getAttribute("alt") || node.getAttribute("title") || `${tag.toLowerCase()}-${media.length + 1}`, 120) });
+    const fallback = `${tag.toLowerCase()}-${media.length + 1}`;
+    media.push({ url: url.href, display_name: clean(node.getAttribute("alt") || node.getAttribute("title") || fallback, 120) || fallback });
   }
   return { url: location.href, title: clean(document.title, 240) || "Captured page", user_agent: navigator.userAgent, media };
 }
