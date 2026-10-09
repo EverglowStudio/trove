@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+mod diagnostic;
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid management input: {0}")]
@@ -113,6 +115,7 @@ impl Error {
     }
     /// Host's standard source chain follows the primary branch only. Expose
     /// its separate cleanup branch to the same bounded error event.
+    #[cfg(test)]
     fn call_cleanup(&self) -> Option<&weft_plugin_host::Error> {
         fn ingest(error: &weft_ingest::Error) -> Option<&weft_plugin_host::Error> {
             match error {
@@ -212,40 +215,10 @@ pub struct Failure {
 impl Failure {
     pub(crate) fn record(cause: Error, operation: &'static str) -> Self {
         let id = weft_host_logging::ErrorId::new().to_string();
-        let database_code = cause.database_code();
-        // P12's Cleanup holds two typed causes but has no Error::source. Give
-        // both to P07's bounded error visitor in the same final event.
-        let (primary, cleanup): (
-            &(dyn std::error::Error + 'static),
-            Option<&(dyn std::error::Error + 'static)>,
-        ) = match &cause {
-            Error::Cleanup { cause, cleanup } => (cause.as_ref(), Some(cleanup.as_ref())),
-            Error::Ingest(weft_ingest::Error::Cleanup { cause, cleanup }) => {
-                (cause.as_ref(), Some(cleanup.as_ref()))
-            }
-            _ => (&cause, None),
-        };
-        let call_cleanup = cause
-            .call_cleanup()
-            .map(|error| error as &(dyn std::error::Error + 'static));
-        match (cleanup, call_cleanup) {
-            (Some(cleanup), Some(call_cleanup)) => {
-                tracing::error!(target: "trove::management", error_id = %id, operation,
-                    database_code = database_code.as_deref(), error = primary,
-                    cleanup_error = cleanup, call_cleanup_error = call_cleanup,
-                    "management operation failed");
-            }
-            (Some(cleanup), None) | (None, Some(cleanup)) => {
-                tracing::error!(target: "trove::management", error_id = %id, operation,
-                    database_code = database_code.as_deref(), error = primary,
-                    cleanup_error = cleanup, "management operation failed");
-            }
-            (None, None) => {
-                tracing::error!(target: "trove::management", error_id = %id, operation,
-                    database_code = database_code.as_deref(), error = primary,
-                    "management operation failed");
-            }
-        }
+        let diagnostic = diagnostic::project(&cause);
+        tracing::error!(target: "trove::management", error_id = %id, operation,
+            error = diagnostic.primary.as_str(), cleanup_error = diagnostic.cleanup.as_str(),
+            diagnostic_truncated = diagnostic.truncated, "management operation failed");
         Self { id, cause }
     }
     pub fn connect_error(&self) -> connectrpc::ConnectError {

@@ -1,0 +1,644 @@
+//! Private, bounded classifications. Never format an original error or its payload.
+use super::Error;
+use std::{fmt, fmt::Write, io};
+use weft_host_logging::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
+
+pub(super) struct Diagnostic {
+    pub primary: String,
+    pub cleanup: String,
+    pub truncated: bool,
+}
+
+struct Field(String);
+
+impl Field {
+    fn new() -> Self {
+        Self(String::with_capacity(MAX_FIELD_BYTES))
+    }
+}
+
+impl fmt::Write for Field {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        if value.len() > MAX_FIELD_BYTES.saturating_sub(self.0.len()) {
+            return Err(fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
+
+struct Cause {
+    kind: &'static str,
+    code: Option<&'static str>,
+    io: Option<(io::ErrorKind, Option<i32>)>,
+}
+
+impl Cause {
+    fn plain(kind: &'static str) -> Self {
+        Self {
+            kind,
+            code: None,
+            io: None,
+        }
+    }
+
+    fn connect(kind: &'static str, code: connectrpc::ErrorCode) -> Self {
+        Self {
+            kind,
+            code: Some(code.as_str()),
+            io: None,
+        }
+    }
+
+    fn io(kind: &'static str, error: &io::Error) -> Self {
+        Self {
+            kind,
+            code: None,
+            io: Some((error.kind(), error.raw_os_error())),
+        }
+    }
+
+    fn worker(kind: &'static str, error: &tokio::task::JoinError) -> Self {
+        let code = if error.is_cancelled() {
+            "cancelled"
+        } else if error.is_panic() {
+            "panic"
+        } else {
+            "unknown"
+        };
+        Self {
+            kind,
+            code: Some(code),
+            io: None,
+        }
+    }
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.kind)?;
+        if let Some(code) = self.code {
+            write!(f, "/{code}")?;
+        }
+        if let Some((kind, errno)) = self.io {
+            write!(f, "/{kind:?}")?;
+            if let Some(errno) = errno {
+                write!(f, "/errno={errno}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Node<'a> {
+    Management(&'a Error),
+    Ingest(&'a weft_ingest::Error),
+    Plugin(&'a weft_plugin_host::Error),
+    Job(&'a weft_storage::jobs::JobError),
+    Store(&'a weft_storage::StoreError),
+    Item(&'a weft_storage::items::ItemError),
+    ManagedFile(&'a weft_core::managed_files::ManagedFileError),
+    File(&'a weft_core::files::FileError),
+    Route(&'a weft_core::routes::RouteError),
+    Protocol(&'a trove_integration_protocol::Error),
+    Log(&'a weft_host_logging::InitError),
+    Leaf(Cause),
+}
+
+enum Step<'a> {
+    Leaf(Cause),
+    Next(Node<'a>),
+    Pair(Node<'a>, &'static str, Node<'a>),
+}
+
+impl<'a> Node<'a> {
+    fn step(self) -> Step<'a> {
+        use Step::{Leaf, Next, Pair};
+        match self {
+            Self::Leaf(cause) => Leaf(cause),
+            Self::Management(error) => match error {
+                Error::Invalid(_) => Leaf(Cause::plain("management.invalid")),
+                Error::Evidence(_) => Leaf(Cause::plain("management.evidence")),
+                Error::Conflict => Leaf(Cause::plain("management.conflict")),
+                Error::NotFound => Leaf(Cause::plain("management.not_found")),
+                Error::Disabled => Leaf(Cause::plain("management.disabled")),
+                Error::Schema => Leaf(Cause::plain("management.schema")),
+                Error::Capacity => Leaf(Cause::plain("management.capacity")),
+                Error::Closed => Leaf(Cause::plain("management.closed")),
+                Error::Database(_) => Leaf(Cause::plain("management.database")),
+                Error::Job(error) => Next(Self::Job(error)),
+                Error::Ingest(error) => Next(Self::Ingest(error)),
+                Error::Plugin(error) => Next(Self::Plugin(error)),
+                Error::Route(error) => Next(Self::Route(error)),
+                Error::Store(error) => Next(Self::Store(error)),
+                Error::Log(error) => Next(Self::Log(error)),
+                Error::Worker(error) => Leaf(Cause::worker("management.worker", error)),
+                Error::IntegrationProtocol(error) => Next(Self::Protocol(error)),
+                Error::IntegrationCall(error) => match &error.source {
+                    trove_integration_sdk::CallFailure::Protocol(error) => {
+                        Next(Self::Protocol(error))
+                    }
+                    trove_integration_sdk::CallFailure::Transport(error) => {
+                        Next(Self::Plugin(error))
+                    }
+                },
+                Error::Io(error) => Leaf(Cause::io("management.io", error)),
+                Error::Cleanup { cause, cleanup } => Pair(
+                    Self::Management(cause),
+                    "management.cleanup",
+                    Self::Management(cleanup),
+                ),
+            },
+            Self::Ingest(error) => {
+                use weft_ingest::Error as E;
+                match error {
+                    E::Closed => Leaf(Cause::plain("ingest.closed")),
+                    E::Cancelled => Leaf(Cause::plain("ingest.cancelled")),
+                    E::Capacity => Leaf(Cause::plain("ingest.capacity")),
+                    E::Invalid(_) => Leaf(Cause::plain("ingest.invalid")),
+                    E::SourceChanged => Leaf(Cause::plain("ingest.source_changed")),
+                    E::Job(error) => Next(Self::Job(error)),
+                    E::Item(error) => Next(Self::Item(error)),
+                    E::Provider(error) => Next(Self::Plugin(error)),
+                    E::Io(error) => Leaf(Cause::io("ingest.io", error)),
+                    E::Cas(error) => Next(Self::ManagedFile(error)),
+                    E::Worker(error) => Leaf(Cause::worker("ingest.worker", error)),
+                    E::Storage(error) => Next(Self::Store(error)),
+                    E::ContextPreparation(error) => {
+                        Leaf(Cause::connect("ingest.context_preparation", error.code))
+                    }
+                    E::Completion(error) => Leaf(Cause::connect("ingest.completion", error.code)),
+                    E::Cleanup { cause, cleanup } => {
+                        Pair(Self::Ingest(cause), "ingest.cleanup", Self::Ingest(cleanup))
+                    }
+                }
+            }
+            Self::Plugin(error) => {
+                use weft_plugin_host::Error as E;
+                match error {
+                    E::Cancelled => Leaf(Cause::plain("plugin.cancelled")),
+                    E::Timeout => Leaf(Cause::plain("plugin.timeout")),
+                    E::StaleAttempt => Leaf(Cause::plain("plugin.stale_attempt")),
+                    E::Closed => Leaf(Cause::plain("plugin.closed")),
+                    E::Capacity => Leaf(Cause::plain("plugin.capacity")),
+                    E::Invalid(_) => Leaf(Cause::plain("plugin.invalid")),
+                    E::Identity => Leaf(Cause::plain("plugin.identity")),
+                    E::Crashed(_) => Leaf(Cause::plain("plugin.crashed")),
+                    E::Protocol(error) => Leaf(Cause::connect("plugin.protocol", error.code)),
+                    E::Rpc(error) => Leaf(Cause::connect("plugin.rpc", error.code)),
+                    E::Cleanup(error) => Pair(
+                        Self::Leaf(Cause::plain("plugin.cleanup")),
+                        "plugin.cleanup",
+                        Self::Plugin(error),
+                    ),
+                    E::CallCleanup { cause, cleanup } => Pair(
+                        Self::Plugin(cause),
+                        "plugin.call_cleanup",
+                        Self::Plugin(cleanup),
+                    ),
+                    E::Io(error) => Leaf(Cause::io("plugin.io", error)),
+                    E::WorkerStopped => Leaf(Cause::plain("plugin.worker_stopped")),
+                }
+            }
+            Self::Job(error) => {
+                use weft_storage::jobs::JobError as E;
+                match error {
+                    E::Invalid(_) => Leaf(Cause::plain("job.invalid")),
+                    E::Conflict => Leaf(Cause::plain("job.conflict")),
+                    E::Capacity => Leaf(Cause::plain("job.capacity")),
+                    E::NotFound => Leaf(Cause::plain("job.not_found")),
+                    E::LeaseLost => Leaf(Cause::plain("job.lease_lost")),
+                    E::Schema => Leaf(Cause::plain("job.schema")),
+                    E::SourceChanged => Leaf(Cause::plain("job.source_changed")),
+                    E::Item(error) => Next(Self::Item(error)),
+                    E::Cleanup { primary, cleanup } => {
+                        Pair(Self::Job(primary), "job.cleanup", Self::Job(cleanup))
+                    }
+                    E::Database(_) => Leaf(Cause::plain("job.database")),
+                }
+            }
+            Self::Store(error) => {
+                use weft_storage::StoreError as E;
+                match error {
+                    E::InvalidDatabase => Leaf(Cause::plain("store.invalid_database")),
+                    E::Schema => Leaf(Cause::plain("store.schema")),
+                    E::Database => Leaf(Cause::plain("store.database")),
+                    E::BrowserStorage => Leaf(Cause::plain("store.browser_storage")),
+                    E::Cleanup { primary, cleanup } => {
+                        Pair(Self::Store(primary), "store.cleanup", Self::Store(cleanup))
+                    }
+                }
+            }
+            Self::Item(error) => {
+                use weft_storage::items::ItemError as E;
+                Leaf(Cause::plain(match error {
+                    E::InvalidKey => "item.invalid_key",
+                    E::InvalidMutation => "item.invalid_mutation",
+                    E::InvalidVersion => "item.invalid_version",
+                    E::InvalidBatch => "item.invalid_batch",
+                    E::InvalidPage => "item.invalid_page",
+                    E::NotFound => "item.not_found",
+                    E::Conflict => "item.conflict",
+                    E::BodyNotReady => "item.body_not_ready",
+                    E::StaleVersion => "item.stale_version",
+                    E::Capacity => "item.capacity",
+                    E::Schema => "item.schema",
+                    E::Crdt => "item.crdt",
+                    E::Database => "item.database",
+                }))
+            }
+            Self::ManagedFile(error) => {
+                use weft_core::managed_files::ManagedFileError as E;
+                match error {
+                    E::Closed => Leaf(Cause::plain("cas.closed")),
+                    E::Capacity => Leaf(Cause::plain("cas.capacity")),
+                    E::File(error) => Next(Self::File(error)),
+                    E::Worker(_) => Leaf(Cause::plain("cas.worker")),
+                }
+            }
+            Self::File(error) => {
+                use weft_core::files::FileError as E;
+                match error {
+                    E::Io(error) => Leaf(Cause::io("file.io", error)),
+                    E::Invalid(_) => Leaf(Cause::plain("file.invalid")),
+                    E::Integrity(_) => Leaf(Cause::plain("file.integrity")),
+                    E::Busy => Leaf(Cause::plain("file.busy")),
+                    E::Cancelled => Leaf(Cause::plain("file.cancelled")),
+                    E::Remote(error) => Leaf(Cause::connect("file.remote", error.code)),
+                    E::Task(_) => Leaf(Cause::plain("file.task")),
+                    E::Worker(error) => Leaf(Cause::worker("file.worker", error)),
+                }
+            }
+            Self::Route(error) => {
+                use weft_core::routes::RouteError as E;
+                Leaf(Cause::plain(match error {
+                    E::Invalid => "route.invalid",
+                    E::Unavailable => "route.unavailable",
+                    E::Cancelled => "route.cancelled",
+                    E::Capacity => "route.capacity",
+                    E::StaleAttempt => "route.stale_attempt",
+                    E::Storage => "route.storage",
+                    E::Controller => "route.controller",
+                    E::Artifact => "route.artifact",
+                    E::Engine => "route.engine",
+                    E::Shutdown => "route.shutdown",
+                    E::Subscription => "route.subscription",
+                }))
+            }
+            Self::Protocol(error) => {
+                use trove_integration_protocol::Error as E;
+                Leaf(Cause::plain(match error {
+                    E::Invalid(_) => "integration.invalid",
+                    E::Unsupported(_) => "integration.unsupported",
+                    E::Limit(_) => "integration.limit",
+                    E::Mismatch(_) => "integration.mismatch",
+                    E::Encoding(_) => "integration.encoding",
+                }))
+            }
+            Self::Log(error) => {
+                use weft_host_logging::InitError as E;
+                match error {
+                    E::Output(error) => {
+                        let cause = Cause::io("logging.output", &error.source);
+                        match &error.rollback {
+                            Some(rollback) => Pair(
+                                Self::Leaf(cause),
+                                "logging.rollback",
+                                Self::Leaf(Cause::io("logging.io", rollback)),
+                            ),
+                            None => Leaf(cause),
+                        }
+                    }
+                    E::AlreadyOwned => Leaf(Cause::plain("logging.already_owned")),
+                    E::RuntimeRequired => Leaf(Cause::plain("logging.runtime_required")),
+                    E::InvalidFilter => Leaf(Cause::plain("logging.invalid_filter")),
+                    E::SubscriberGone => Leaf(Cause::plain("logging.subscriber_gone")),
+                    E::GlobalSubscriberInstalled => {
+                        Leaf(Cause::plain("logging.global_subscriber_installed"))
+                    }
+                    E::Closed => Leaf(Cause::plain("logging.closed")),
+                }
+            }
+        }
+    }
+}
+
+struct Walk {
+    result: Diagnostic,
+    remaining: usize,
+}
+
+impl Walk {
+    fn visit(&mut self, node: Node<'_>, branch: Option<&'static str>) {
+        if self.remaining == 0 {
+            self.result.truncated = true;
+            return;
+        }
+        // Both branches share the existing depth budget; fan-out cannot multiply work.
+        self.remaining -= 1;
+        match node.step() {
+            Step::Next(node) => self.visit(node, branch),
+            Step::Pair(cause, layer, cleanup) => {
+                self.visit(cause, branch);
+                self.visit(cleanup, Some(layer));
+            }
+            Step::Leaf(cause) => {
+                let mut field = Field::new();
+                let formatted = match branch {
+                    None => write!(field, "{cause}"),
+                    Some(layer) => write!(field, "{layer}={cause}"),
+                };
+                if formatted.is_err() {
+                    self.result.truncated = true;
+                    return;
+                }
+                match branch {
+                    None => self.result.primary = field.0,
+                    Some(_) => {
+                        let separator = if self.result.cleanup.is_empty() {
+                            ""
+                        } else {
+                            ";"
+                        };
+                        if field.0.len() + separator.len()
+                            > MAX_FIELD_BYTES.saturating_sub(self.result.cleanup.len())
+                        {
+                            self.result.truncated = true;
+                            return;
+                        }
+                        self.result.cleanup.push_str(separator);
+                        self.result.cleanup.push_str(&field.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn project(error: &Error) -> Diagnostic {
+    let mut walk = Walk {
+        result: Diagnostic {
+            primary: "diagnostic.truncated".into(),
+            cleanup: String::with_capacity(MAX_FIELD_BYTES),
+            truncated: false,
+        },
+        remaining: MAX_ERROR_DEPTH,
+    };
+    walk.visit(Node::Management(error), None);
+    walk.result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Failure;
+    use serde_json::Value;
+    use std::{fs, sync::Arc, time::Duration};
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging, MAX_FIELDS, MAX_RECORD_BYTES};
+
+    const SECRET: &str = "DIAGNOSTIC_SECRET_Bearer_password=https://credential.invalid/private";
+    // Same close deadline as the existing public host-logging contracts.
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct MustNotFormat;
+
+    impl fmt::Debug for MustNotFormat {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("original I/O payload Debug must not run");
+        }
+    }
+
+    impl fmt::Display for MustNotFormat {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            panic!("original I/O payload Display must not run");
+        }
+    }
+
+    impl std::error::Error for MustNotFormat {}
+
+    async fn emit(cause: Error) -> (Failure, Value) {
+        let expected_code = cause.code();
+        let directory = tempfile::tempdir().expect("private log fixture");
+        let logging = Logging::open(directory.path(), "info").expect("original logging owner");
+        let failure = tracing::dispatcher::with_default(&logging.dispatch(), || {
+            Failure::record(cause, "typed_diagnostic_contract")
+        });
+        let counts = tokio::time::timeout(CLOSE_TIMEOUT, logging.close())
+            .await
+            .expect("original close deadline")
+            .expect("actual writer drain and sync");
+        assert_eq!(counts, Counts::default(), "no hidden rejected event");
+        let bytes = fs::read(directory.path().join(ACTIVE_FILE)).expect("actual JSONL readback");
+        assert!(bytes.ends_with(b"\n"));
+        assert_eq!(bytes.split_inclusive(|byte| *byte == b'\n').count(), 1);
+        assert!(bytes.len() <= MAX_RECORD_BYTES);
+        let text = std::str::from_utf8(&bytes).expect("UTF-8 record");
+        assert!(!text.contains(SECRET));
+        assert!(!text.contains("credential.invalid"));
+        let record: Value = serde_json::from_slice(&bytes).expect("complete JSON record");
+        assert_eq!(record["target"], "trove::management");
+        let fields = &record["fields"];
+        assert!(fields.as_object().unwrap().len() <= MAX_FIELDS);
+        assert_eq!(fields["error_id"], failure.id);
+        assert_eq!(fields["operation"], "typed_diagnostic_contract");
+        for name in ["error", "cleanup_error"] {
+            let value = fields[name].as_str().expect("fixed diagnostic tokens");
+            assert!(value.is_ascii());
+            assert!(value.len() <= MAX_FIELD_BYTES);
+        }
+        assert_eq!(failure.connect_error().code, expected_code);
+        assert_eq!(
+            failure.connect_error().message,
+            Some(format!("operation failed; error_id={}", failure.id))
+        );
+        (failure, record)
+    }
+
+    #[tokio::test]
+    async fn nested_primary_and_all_cleanup_layers_are_logged_without_provider_text() {
+        let rpc = Arc::new(weft_plugin_sdk::ConnectError::unauthenticated(format!(
+            "{SECRET}{}",
+            "x".repeat(MAX_FIELD_BYTES * 2)
+        )));
+        let cause = Arc::new(Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: Arc::new(weft_ingest::Error::Provider(
+                weft_plugin_host::Error::CallCleanup {
+                    cause: Arc::new(weft_plugin_host::Error::Rpc(rpc.clone())),
+                    cleanup: Arc::new(weft_plugin_host::Error::Io(Arc::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        MustNotFormat,
+                    )))),
+                },
+            )),
+            cleanup: Arc::new(weft_ingest::Error::Completion(Arc::new(
+                weft_core::ConnectError::unavailable(SECRET),
+            ))),
+        }));
+        let cleanup = Arc::new(Error::Route(weft_core::routes::RouteError::Cancelled));
+        let (failure, record) = emit(Error::Cleanup {
+            cause: cause.clone(),
+            cleanup: cleanup.clone(),
+        })
+        .await;
+        let fields = &record["fields"];
+        assert_eq!(fields["error"], "plugin.rpc/unauthenticated");
+        assert_eq!(
+            fields["cleanup_error"],
+            concat!(
+                "plugin.call_cleanup=plugin.io/PermissionDenied;",
+                "ingest.cleanup=ingest.completion/unavailable;",
+                "management.cleanup=route.cancelled"
+            )
+        );
+        assert_eq!(fields["diagnostic_truncated"], false);
+        assert_eq!(
+            failure.connect_error().code,
+            connectrpc::ErrorCode::Unauthenticated
+        );
+        let Error::Cleanup {
+            cause: retained,
+            cleanup: retained_cleanup,
+        } = &failure.cause
+        else {
+            panic!("original typed combination retained");
+        };
+        assert!(Arc::ptr_eq(retained, &cause));
+        assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
+        assert!(
+            rpc.message.as_deref().unwrap().contains(SECRET),
+            "projection never edits the typed payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_ingest_branches_keep_connect_code_and_real_errno() {
+        let cause = Arc::new(weft_ingest::Error::ContextPreparation(Arc::new(
+            weft_core::ConnectError::permission_denied(SECRET),
+        )));
+        let cleanup = Arc::new(weft_ingest::Error::Io(Arc::new(
+            io::Error::from_raw_os_error(2),
+        )));
+        let (failure, record) = emit(Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: cause.clone(),
+            cleanup: cleanup.clone(),
+        }))
+        .await;
+        assert_eq!(
+            record["fields"]["error"],
+            "ingest.context_preparation/permission_denied"
+        );
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "ingest.cleanup=ingest.io/NotFound/errno=2"
+        );
+        assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        let Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: retained,
+            cleanup: retained_cleanup,
+        }) = &failure.cause
+        else {
+            panic!("both original ingest branches retained");
+        };
+        assert!(Arc::ptr_eq(retained, &cause));
+        assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
+    }
+
+    #[tokio::test]
+    async fn job_and_store_cleanup_values_remain_separate_typed_branches() {
+        use weft_storage::{StoreError, items::ItemError, jobs::JobError};
+        let (_, record) = emit(Error::Cleanup {
+            cause: Arc::new(Error::Job(JobError::Cleanup {
+                primary: Arc::new(JobError::LeaseLost),
+                cleanup: Arc::new(JobError::Item(ItemError::Database)),
+            })),
+            cleanup: Arc::new(Error::Store(StoreError::Cleanup {
+                primary: Box::new(StoreError::Schema),
+                cleanup: Box::new(StoreError::Database),
+            })),
+        })
+        .await;
+        assert_eq!(record["fields"]["error"], "job.lease_lost");
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "job.cleanup=item.database;management.cleanup=store.schema;store.cleanup=store.database"
+        );
+        assert_eq!(record["fields"]["diagnostic_truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn deep_and_branched_inputs_share_the_original_budget_and_keep_an_event() {
+        let mut deep = Error::Conflict;
+        for _ in 0..MAX_ERROR_DEPTH + 1 {
+            deep = Error::Cleanup {
+                cause: Arc::new(deep),
+                cleanup: Arc::new(Error::NotFound),
+            };
+        }
+        let (_, record) = emit(deep).await;
+        assert_eq!(record["fields"]["error"], "diagnostic.truncated");
+        assert_eq!(record["fields"]["diagnostic_truncated"], true);
+
+        let mut shared = Arc::new(Error::Conflict);
+        for _ in 0..4 {
+            shared = Arc::new(Error::Cleanup {
+                cause: shared.clone(),
+                cleanup: shared.clone(),
+            });
+        }
+        let (_, record) = emit((*shared).clone()).await;
+        assert_eq!(record["fields"]["error"], "management.conflict");
+        assert_eq!(record["fields"]["diagnostic_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn opaque_payloads_and_log_paths_never_reach_the_event() {
+        let cases = [
+            (Error::Invalid(SECRET), "management.invalid"),
+            (
+                Error::Database(Arc::new(sea_orm::DbErr::Custom(SECRET.into()))),
+                "management.database",
+            ),
+            (
+                Error::IntegrationProtocol(Arc::new(trove_integration_protocol::Error::Invalid(
+                    SECRET,
+                ))),
+                "integration.invalid",
+            ),
+            (
+                Error::Plugin(weft_plugin_host::Error::Protocol(Arc::new(
+                    weft_plugin_sdk::ConnectError::invalid_argument(SECRET),
+                ))),
+                "plugin.protocol/invalid_argument",
+            ),
+            (
+                Error::Ingest(weft_ingest::Error::Cas(Arc::new(
+                    weft_core::managed_files::ManagedFileError::File(
+                        weft_core::files::FileError::Remote(weft_core::ConnectError::unavailable(
+                            SECRET,
+                        )),
+                    ),
+                ))),
+                "file.remote/unavailable",
+            ),
+            (
+                Error::Log(Arc::new(weft_host_logging::InitError::Output(
+                    weft_host_logging::OutputError {
+                        operation: SECRET,
+                        path: SECRET.into(),
+                        source: Arc::new(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            MustNotFormat,
+                        )),
+                        rollback: Some(Arc::new(io::Error::from_raw_os_error(2))),
+                    },
+                ))),
+                "logging.output/PermissionDenied",
+            ),
+        ];
+        for (error, expected) in cases {
+            let (_, record) = emit(error).await;
+            assert_eq!(record["fields"]["error"], expected);
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        }
+    }
+}
