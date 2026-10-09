@@ -1,7 +1,10 @@
 # Browser file provider
 
-V11 source candidate. No browser, NAS or central test run has been performed by
-this worker. The protocol/HTTP/proxy/UDS tests are prepared for the coordinator.
+The standalone SDK, host and route dependencies are fixed to Weft
+`1509fae2c9aaaaea6d335ad0123052a4b4eea78c` in the manifest and lockfile. The
+current pin passed 1 unit, 2 real UDS and 10 HTTP contracts plus strict all-target
+Clippy on 2026-10-09. Existing Capture product evidence retains its original
+binary and runtime scope; this dependency update does not repeat that run.
 
 `trove-plugin-browser` is a real standalone P05 Unix Connect process implementing
 discover, resolve and read. It depends on the public SDK and route DTO, never a
@@ -98,7 +101,8 @@ The first also proves a normal redirected read before inducing drift. The UDS
 contract retains its byte, completion and restart assertions with every request
 redirecting to the same final resource. Existing timeouts are unchanged. These
 corrections and the [popup interaction contract](../../browser-helper/extension/README.md)
-are prepared but have not been run by this worker.
+retain their original evidence; the native corrections were revalidated with
+the current fixed pin as described above.
 
 Still required centrally: compilation and the prepared tests, authorized real
 extension execution, TLS profile/proxy behavior under the selected engine, real
