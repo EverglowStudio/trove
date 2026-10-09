@@ -10,6 +10,21 @@ let receipt;
 let controller;
 let pairing;
 
+function validatedReceipt(value) {
+  const fields = ["version", "capture_id", "page_id", "media_ids", "expires_at_ms", "state"];
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).length !== fields.length || !fields.every((field) => Object.hasOwn(value, field))
+      || value.version !== 1 || typeof value.capture_id !== "string" || !value.capture_id
+      || typeof value.page_id !== "string" || !/^page:[0-9a-f]{64}$/.test(value.page_id)
+      || !Array.isArray(value.media_ids) || !value.media_ids.length
+      || !value.media_ids.every((id) => typeof id === "string" && /^media:[0-9a-f]{64}$/.test(id))
+      || !Number.isSafeInteger(value.expires_at_ms) || value.expires_at_ms <= 0
+      || !["accepted", "claimed", "revoked"].includes(value.state)) {
+    throw new Error("Invalid helper receipt. The handoff result is unconfirmed.");
+  }
+  return value;
+}
+
 function renderControls() {
   const busy = Boolean(controller);
   const locked = busy || Boolean(pending);
@@ -22,6 +37,9 @@ function renderControls() {
   element("send").textContent = pending ? "Retry original handoff" : "Send selected files";
   element("cancel").disabled = !busy;
   element("revoke").disabled = locked || receipt?.state !== "accepted";
+  element("receipt").hidden = !receipt;
+  element("receipt-details").value = receipt ? JSON.stringify(receipt, null, 2) : "";
+  element("copy-receipt").disabled = locked || !receipt;
   element("pending").hidden = !pending;
   if (pending) {
     element("session").checked = pending.includeSession;
@@ -70,7 +88,21 @@ element("forget").addEventListener("click", async () => {
   receipt = undefined;
   element("revoke").disabled = true;
   await chrome.storage.session.remove("pairing");
+  renderControls();
   status("Disconnected. Existing host tasks must be checked in Trove.");
+});
+
+element("copy-receipt").addEventListener("click", async () => {
+  if (controller || pending || !receipt) return;
+  const current = receipt;
+  const text = element("receipt-details").value;
+  if (text !== JSON.stringify(current, null, 2)) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (receipt === current) status("Receipt copied.");
+  } catch {
+    if (receipt === current) status("Could not copy. Select the receipt text and copy it.");
+  }
 });
 
 element("scan").addEventListener("click", async () => {
@@ -148,6 +180,7 @@ async function headersFor(media, includeSession) {
 element("send").addEventListener("click", async () => {
   if (controller) return;
   controller = new AbortController();
+  receipt = undefined;
   renderControls();
   try {
     if (!pairing || pairing.expires_at_ms <= Date.now()) throw new Error("Reconnect to the helper first.");
@@ -166,7 +199,7 @@ element("send").addEventListener("click", async () => {
     }
     controller.signal.throwIfAborted();
     status("Sending the displayed original selection and sign-in authorization…");
-    receipt = await submitCapture(pending.capture, pairing.token, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]));
+    receipt = validatedReceipt(await submitCapture(pending.capture, pairing.token, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])));
     status(receipt.state === "accepted" ? "Handoff received. It expires in five minutes; this does not mean a download is complete."
       : receipt.state === "claimed" ? "The host already claimed this handoff. Check its task status in Trove."
       : "This handoff was removed.");
@@ -185,14 +218,19 @@ element("cancel").addEventListener("click", () => controller?.abort());
 element("revoke").addEventListener("click", async () => {
   if (blockPendingEdit()) return;
   if (!receipt || !pairing) return;
+  const current = receipt;
   try {
-    const response = await fetch(`${ENDPOINT}/${receipt.capture_id}`, {
+    const response = await fetch(`${ENDPOINT}/${current.capture_id}`, {
       method: "DELETE", redirect: "error", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15_000),
       headers: { authorization: `Bearer ${pairing.token}` }
     });
     await response.body?.cancel();
     if (response.status !== 204) throw new Error();
-    element("revoke").disabled = true;
+    if (receipt !== current) return;
+    receipt = { ...current, state: "revoked" };
+    renderControls();
     status("Pending handoff removed. This does not cancel an already claimed host task.");
-  } catch { status("The handoff may already be claimed or expired. Check Trove before retrying."); }
+  } catch {
+    if (receipt === current) status("The handoff may already be claimed or expired. Check Trove before retrying.");
+  }
 });

@@ -34,7 +34,16 @@ cookie persistence, local/session storage scraping or remote account automation 
 implemented. These code paths have not been invoked against user credentials.
 
 A receipt reports only that the local inbox accepted a five-minute handoff. The
-host must claim it and execute the transfer. Stop sending aborts the HTTP request
+latest validated receipt is shown in a read-only field so a user can pass its
+capture and media identifiers to the Trove host with **Copy receipt**. The popup
+checks all six typed fields: `version`, `capture_id`, `page_id`, `media_ids`,
+`expires_at_ms` and `state`. It contains neither captured URLs, headers nor tokens.
+If clipboard access is denied, the receipt remains selectable in the read-only
+field for manual copying. It stays only in popup memory; closing the popup or
+Disconnect discards it. Starting another Send clears the previous receipt, so an
+unconfirmed result cannot display the old acceptance. A confirmed removal updates
+its state to `revoked`.
+The host must claim it and execute the transfer. Stop sending aborts the HTTP request
 but cannot assert that acceptance did not occur. A retry reuses the exact pending
 capture ID and payload. An unconfirmed handoff displays its original selected
 files and sign-in authorization and changes the action to **Retry original

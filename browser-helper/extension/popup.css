@@ -12,3 +12,4 @@ button:disabled { cursor: default; }
 #media { max-height: 260px; overflow: auto; border-block: 1px solid #8886; }
 #media label { padding: 7px 0; overflow-wrap: anywhere; }
 #status { font-size: 13px; }
+#receipt-details { box-sizing: border-box; width: 100%; margin-top: 6px; font: 12px/1.4 monospace; }
