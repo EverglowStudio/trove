@@ -1,11 +1,37 @@
 # Trove Browser Helper extension
 
-This directory is a directly loadable Manifest V3 extension. No npm installation,
-build, service worker, persistent content script, site-wide network listener or
-management console is needed. It uses the platform's
-[activeTab user gesture](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab)
-for an explicit Scan, followed by selected-file Send. Business identities, route
-selection, tasks, validation and byte reads live in Rust.
+This directly loadable Manifest V3 extension connects to Trove automatically using
+[Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).
+Install the user-level `com.everglow.trove.browser` host for this extension ID once.
+After Chrome has granted a site's access, Trove requests the exact open page without
+copying a connection code or clicking Scan and Send. The popup shows connection
+status and supplies Chrome's one-time **Allow this site** gesture. New extension
+permissions still require Chrome approval. No npm build is required.
+
+The module service worker keeps one native port and reconnects the transport after
+disconnection. It never replays an operation. A persistent random profile UUID
+selects this browser profile; it is not a provider account identity. Probe reports
+only matching tab/window IDs for an explicit URL. Capture then checks the exact
+profile/tab/URL before and after collection. Multiple matches are not guessed.
+Missing site permission, a changed tab, expiry or disconnection fails explicitly.
+No persistent content script or site-wide network listener is installed.
+
+Each profile admits one operation. Cancellation prevents further Chrome API calls
+and awaits any call already in progress before completing. A port loss drains the
+same chain before reconnecting. IDs/deadlines, request history, frames and tab lists
+are bounded; captured content stays in memory. Only the profile UUID is stored in
+local storage. The native host validates the original Rust Capture type and writes
+CLI captures only to create-new, owner-only outputs. Business identities, routes,
+tasks, validation and byte reads remain in Rust. See [the native wire](../native-protocol.md).
+
+Sign-in cookies are off by default. An explicit Trove request can include them only
+when the cookies API and that site's permission have already been granted. They are
+read from the actual tab's cookie store and only for same-origin URLs. There is no
+automatic credential update, download or publication. Existing explicit account
+updates and manual file selections remain under **Account sign-in updates and
+manual selections**; automatic capture does not fall back to those operations.
+
+## Explicit manual selection
 
 The helper receiver listens at `http://127.0.0.1:19281`. Supply its capture token
 as the connection code. The extension keeps it only in
@@ -30,9 +56,8 @@ URL on the scanned page's exact origin, using that tab's cookie store. Page-sess
 headers have their own scope for site adapters. Cross-origin media gets
 no page cookies. Only unpartitioned cookies are supported; any returned partitioned
 cookie is rejected, and a session relying on omitted partitioned state may fail
-upstream authentication. No background collection,
-cookie persistence, local/session storage scraping or remote account automation is
-implemented. These code paths have not been invoked against user credentials.
+upstream authentication. No unsolicited collection, cookie persistence,
+local/session storage scraping or remote account automation is implemented.
 
 A receipt reports only that the local inbox accepted a five-minute handoff. The
 latest validated receipt is shown in a read-only field so a user can pass its
@@ -146,3 +171,13 @@ without visiting a private account. The source worker did not start this fixture
 Actual extension loading, optional permission prompts, current Chrome behavior,
 authorized account capture, Mac-to-NAS forwarding and real NAS downloads remain
 central verification. This worker did not run a browser or any tests.
+
+## Native transport contracts
+
+`node --test browser-helper/extension/tests/native-session.test.mjs browser-helper/extension/tests/native-background.test.mjs`
+executes the actual native session and worker modules with synthetic Chrome API
+adapters. It covers exact-page selection, default cookie exclusion, same-store
+cookie scope, permission revocation, deadlines, duplicates, bounds, cancellation
+and disconnect drain, and reconnect without replay. These contracts do not prove
+Chrome permission UI or the installed native host. Run the separate real Chrome
+and native process contracts before claiming the installed flow works.

@@ -1,6 +1,6 @@
-import { capturePage } from "./capture.js";
-import { ENDPOINT, networkUrl, prepareCapture, submitCapture } from "./protocol.js";
+import { ENDPOINT, networkUrl, submitCapture } from "./protocol.js";
 import { CredentialFlow } from "./credentials.js";
+import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.js";
 
 const element = (id) => document.getElementById(id);
 const status = (message) => { element("status").textContent = message; };
@@ -169,8 +169,7 @@ element("scan").addEventListener("click", async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (blockPendingEdit() || mode !== "media") return;
     if (!tab?.id || !tab.url) throw new Error("Open a regular web page first.");
-    const host = networkUrl(tab.url).hostname;
-    const scanner = capturePage;
+    const scanner = scannerFor(tab.url);
     const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: scanner });
     if (blockPendingEdit() || mode !== "media") return;
     snapshot = result.result;
@@ -208,32 +207,6 @@ element("session").addEventListener("change", async () => {
 
 element("media").addEventListener("change", () => { blockPendingEdit(); });
 
-async function headersFor(media, includeSession) {
-  const origin = networkUrl(snapshot.url).origin;
-  let storeId;
-  if (includeSession) {
-    const permitted = await chrome.permissions.contains({ permissions: ["cookies"], origins: [`${origin}/*`] });
-    if (!permitted) throw new Error("Enable the sign-in option again to grant this site's permission.");
-    const stores = await chrome.cookies.getAllCookieStores();
-    storeId = stores.find((store) => store.tabIds.includes(tabId))?.id;
-    if (!storeId) throw new Error("The tab's cookie store is unavailable.");
-  }
-  const headers = [];
-  // Page-session material lets site adapters resolve authenticated page/API facts
-  // without incorrectly applying page cookies to a different media origin.
-  for (const item of [{ url: snapshot.url }, ...media]) {
-    const values = [{ name: "user-agent", value: snapshot.user_agent }];
-    if (includeSession && networkUrl(item.url).origin === origin) {
-      const cookies = await chrome.cookies.getAll({ url: item.url, storeId });
-      if (cookies.some((cookie) => cookie.partitionKey)) throw new Error("Partitioned sign-in cookies require a site provider.");
-      const value = cookies.sort((a, b) => b.path.length - a.path.length).map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
-      if (new TextEncoder().encode(value).length > 28 * 1024) throw new Error("The site's cookies exceed the handoff budget.");
-      if (value) values.push({ name: "cookie", value });
-    }
-    headers.push(values);
-  }
-  return { page: headers[0], media: headers.slice(1) };
-}
 
 element("send").addEventListener("click", async () => {
   if (controller || credentials.locked || mode !== "media") return;
@@ -249,9 +222,8 @@ element("send").addEventListener("click", async () => {
       const chosen = selection.map((index) => snapshot.media[index]);
       const includeSession = element("session").checked;
       if (!chosen.length) throw new Error("Choose at least one file.");
-      const headers = await headersFor(chosen, includeSession);
-      const prepare = prepareCapture;
-      pending = { capture: prepare(snapshot, chosen, headers.media, crypto.randomUUID(), Date.now(), headers.page),
+      const headers = await captureHeaders(chrome, snapshot, chosen, tabId, includeSession);
+      pending = { capture: preparePageCapture(snapshot, chosen, headers, crypto.randomUUID(), Date.now()),
         selection, includeSession };
       renderControls();
     }

@@ -1,4 +1,4 @@
-// Executed only in the active tab after the user clicks Scan. No persistent script.
+// Executed for an explicit popup or native capture request. No persistent script.
 export function capturePage() {
   const clean = (value, limit) => Array.from(String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim()).slice(0, limit).join("");
   const media = [];

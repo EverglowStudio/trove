@@ -1,8 +1,15 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Send to Trove</title><link rel="stylesheet" href="popup.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Trove browser connection</title><link rel="stylesheet" href="popup.css"></head>
 <body>
-  <h1>Send to Trove</h1>
+  <h1>Trove browser connection</h1>
+  <p id="native-status" role="status">Checking the Trove connection…</p>
+  <p class="detail">Allow a site once, then start capture in Trove. Trove uses the exact page you request.</p>
+  <p id="native-site"></p>
+  <label class="consent"><input id="native-session" type="checkbox"> Allow sign-in cookies when Trove explicitly requests them</label>
+  <button id="native-permission" type="button" disabled>Allow this site</button>
+  <details id="manual-tools">
+  <summary>Account sign-in updates and manual selections</summary>
   <p>Choose media capture or explicitly update a Trove account's site sign-in.</p>
   <form id="connect-form">
     <label for="token">Helper connection code</label>
@@ -51,6 +58,8 @@
   </section>
   </section>
   <p id="status" role="status" aria-live="polite">Connect to your local Trove helper to begin.</p>
+  </details>
   <script type="module" src="popup.js"></script>
+  <script type="module" src="native-status.js"></script>
 </body>
 </html>

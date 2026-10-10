@@ -1,0 +1,67 @@
+import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
+
+const RECONNECT = "trove-native-reconnect";
+let opening;
+let connection;
+
+async function reconnectLater() {
+  await chrome.alarms.create(RECONNECT, { delayInMinutes: 0.5 });
+}
+
+function teardown(current, disconnect) {
+  if (current.closing) return current.closing;
+  current.closing = (async () => {
+    await current.session.close();
+    if (connection === current) connection = undefined;
+    await reconnectLater();
+  })();
+  // Calling disconnect does not fire onDisconnect at this end of a Chrome Port.
+  if (disconnect) {
+    try { current.port.disconnect(); } catch { /* The peer may already be gone. */ }
+  }
+  return current.closing;
+}
+
+async function open() {
+  if (opening) return opening;
+  if (connection) return;
+  opening = (async () => {
+    await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+    const stored = await chrome.storage.local.get("nativeBrowserId");
+    let browserId = stored.nativeBrowserId;
+    if (browserId === undefined) {
+      browserId = crypto.randomUUID();
+      await chrome.storage.local.set({ nativeBrowserId: browserId });
+    }
+    if (!validBrowserId(browserId)) throw new Error("Invalid browser identity");
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    const current = { port, session: undefined, closing: undefined };
+    current.session = new NativeSession(chrome, (frame) => port.postMessage(frame), {
+      protocolFailure: () => { void teardown(current, true); }
+    });
+    connection = current;
+    port.onMessage.addListener((frame) => { void current.session.receive(frame); });
+    port.onDisconnect.addListener(() => {
+      // Consume Chrome's diagnostic without forwarding arbitrary native error text.
+      void chrome.runtime.lastError;
+      void teardown(current, false);
+    });
+    port.postMessage({ version: 1, type: "hello", browser_id: browserId });
+  })().catch(async () => {
+    if (connection) {
+      await teardown(connection, true);
+    } else await reconnectLater();
+  }).finally(() => { opening = undefined; });
+  return opening;
+}
+
+chrome.runtime.onInstalled.addListener(() => { void open(); });
+chrome.runtime.onStartup.addListener(() => { void open(); });
+chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === RECONNECT) void open(); });
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id || message?.type !== "native_status"
+      || Object.keys(message).length !== 1) return false;
+  respond({ connected: Boolean(connection && !connection.session.closed), busy: Boolean(connection?.session.active) });
+  return false;
+});
+void open();
