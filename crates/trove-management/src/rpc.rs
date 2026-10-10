@@ -348,6 +348,22 @@ impl ManagementService for Rpc {
         }
     );
     unary!(
+        refresh_browser_credential,
+        RefreshBrowserCredentialRequest,
+        CredentialStatus,
+        |m: Arc<Management>, r: RefreshBrowserCredentialRequest| async move {
+            m.store.refresh_browser_credential(r).await
+        }
+    );
+    unary!(
+        prepare_browser_credential,
+        AccountKey,
+        BrowserCredentialBinding,
+        |m: Arc<Management>, r: AccountKey| async move {
+            m.store.prepare_browser_credential(&r.account_id).await
+        }
+    );
+    unary!(
         delete_credential,
         CredentialDelete,
         CredentialStatus,

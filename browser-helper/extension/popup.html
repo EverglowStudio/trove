@@ -3,13 +3,35 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Send to Trove</title><link rel="stylesheet" href="popup.css"></head>
 <body>
   <h1>Send to Trove</h1>
-  <p>Select files on this page. Your helper receives a temporary handoff for the Trove host.</p>
+  <p>Choose media capture or explicitly update a Trove account's site sign-in.</p>
   <form id="connect-form">
     <label for="token">Helper connection code</label>
     <input id="token" type="password" minlength="32" maxlength="256" autocomplete="off" required>
     <button id="connect" type="submit">Connect for this session</button>
   </form>
-  <div class="row"><button id="scan" type="button">Scan current page</button><button id="forget" type="button">Disconnect</button></div>
+  <div class="row">
+    <label for="mode">Helper mode
+      <select id="mode"><option value="media">Media capture</option><option value="credentials">Update site sign-in</option></select>
+    </label>
+    <button id="forget" type="button">Disconnect</button>
+  </div>
+  <section id="credential-panel" hidden aria-label="Update site sign-in">
+    <h2>Update site sign-in</h2>
+    <dl id="credential-target" hidden>
+      <dt>Trove account</dt><dd id="credential-account"></dd>
+      <dt>Remote ID</dt><dd id="credential-remote"></dd>
+      <dt>Provider</dt><dd id="credential-provider"></dd>
+      <dt>Node</dt><dd id="credential-node"></dd>
+      <dt>Current site</dt><dd id="credential-origin"></dd>
+      <dt>Authorization expires</dt><dd id="credential-expiry"></dd>
+    </dl>
+    <p class="detail">Review this target before granting site access. Only approved session fields are sent. Saving does not verify a valid site login.</p>
+    <div class="row"><button id="update-credentials" type="button" disabled>Update site sign-in</button><button id="check-credentials" type="button" disabled>Check update result</button></div>
+    <p id="credential-status" role="status" aria-live="polite"></p>
+    <p class="detail">Closing this popup only stops observation. Trove finishes accepted writes. Reopen to check the original result; cookies and update payloads are never saved by this flow.</p>
+  </section>
+  <section id="media-panel" aria-label="Media capture">
+  <button id="scan" type="button">Scan current page</button>
   <label class="consent"><input id="session" type="checkbox"> Include this site's sign-in cookies when sending</label>
   <p class="detail">Optional. Matching cookies for this page and selected files on its origin are read only after permission and Send. Other sites are excluded.</p>
   <div id="media" aria-label="Available files"></div>
@@ -21,13 +43,14 @@
   </section>
   <div class="row"><button id="send" type="button" disabled>Send selected files</button><button id="cancel" type="button" disabled>Stop sending</button></div>
   <button id="revoke" type="button" disabled>Remove pending handoff</button>
-  <p id="status" role="status" aria-live="polite">Connect to your local Trove helper to begin.</p>
   <section id="receipt" hidden aria-label="Latest handoff receipt">
     <label for="receipt-details">Latest handoff receipt</label>
     <textarea id="receipt-details" readonly rows="8" spellcheck="false"></textarea>
     <button id="copy-receipt" type="button" disabled>Copy receipt</button>
     <p class="detail">Copy this receipt to the Trove host when it asks for the handoff. It contains identifiers, not sign-in cookies or your connection code. Acceptance does not mean a download is complete.</p>
   </section>
+  </section>
+  <p id="status" role="status" aria-live="polite">Connect to your local Trove helper to begin.</p>
   <script type="module" src="popup.js"></script>
 </body>
 </html>

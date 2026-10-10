@@ -12,8 +12,9 @@ as the connection code. The extension keeps it only in
 [storage.session](https://developer.chrome.com/docs/extensions/reference/api/storage),
 restricted to trusted extension contexts, for up to an hour or browser shutdown.
 It never receives the consumer token or P06 route endpoint. Captured URLs/cookies
-stay in popup memory only. Closing the popup discards unsent or uncertain payloads;
-check host status before capturing again after an unknown submission outcome.
+stay in popup memory only. Closing the popup discards unsent or uncertain media
+payloads; check host status before capturing again after an unknown media outcome.
+The independent sign-in flow below saves only a request reference for receipt lookup.
 
 Scan reads at most 4,096 DOM elements, selecting up to 128 unique direct image,
 audio or video URLs and a 200 KiB locator budget. Blob/MSE and playlists are not
@@ -52,6 +53,56 @@ after network failure or Stop sending. Retry neither reads cookies again nor
 creates a new ID. A validated receipt releases the controls for an explicit new
 selection. Remove pending handoff revokes only an unclaimed capture. It never
 claims to cancel a task already running on NAS.
+
+## Update site sign-in (X)
+
+`credentials.js` owns the fixed target, payload and receipt validation; `popup.js`
+only connects it to controls. Requests use only `http://127.0.0.1:19281`, the
+existing Bearer token, no-store caching, redirect rejection and 15-second HTTP
+timeouts. `POST /v1/browser/credentials` sends exactly version, request/session
+UUIDs, provider, exact HTTPS origin, capture/expiry times and `{cookie,user_agent}`.
+The encoded envelope is at most 32,768 bytes; its fresh window is at most five
+minutes and ends no later than the target authorization. It contains no route,
+arbitrary endpoint, source bag or expected-revision override.
+
+Before the single POST, trusted `chrome.storage.session` saves only
+`credentialPending = {request_id, session_id, expires_at_ms, token}`. Here expiry
+is the target authorization deadline, so a receipt remains queryable after the
+shorter capture window. Cookies, payloads, target labels and receipts are never
+persisted by this flow. The reference remains after terminal results or Disconnect
+to prevent the same authorization from silently becoming a new update. The next
+explicit update to a new authorization session replaces this one bounded record;
+browser shutdown discards session storage.
+
+**Check update result** uses only `GET /v1/browser/credentials/<original-id>` and
+the original token. Closing/reopening the popup restores that reference without
+reading or resending cookies. An earlier session's receipt cannot be queried and
+displayed under a newly authorized target's account label. Lost replies, `unconfirmed` writes, missing receipts
+and revision changes never trigger another POST, a new ID or an automatic retry.
+An unavailable/expired receipt is an unknown result, not evidence that no write
+happened. Check Trove and explicitly authorize a new session before another update.
+`accepted` and `writing` remain pending; `updated` displays the actual credential
+revision and explicitly says that saving does not verify a valid remote login.
+`rejected` and `cancelled` require a new authorization as well. No credential copy,
+debug, media download or background collection action is added.
+
+Credential operations and pending results share the connection/mode/media locks.
+An uncertain media handoff still locks its original selection and sign-in consent,
+retries its identical original payload, and cannot be replaced by credential mode.
+Closing the popup only detaches observation; Rust owns admission, accepted writes
+and shutdown. Chrome permissions, real account capture, Management CAS and remote
+authentication still require separate authorized runtime verification.
+
+Pure Node contracts (synthetic Chrome API/DOM adapters, no browser or network):
+
+```sh
+node --test browser-helper/extension/tests/credentials.test.mjs browser-helper/extension/tests/popup-credentials.test.mjs
+```
+
+These exercise the actual credential module and popup control handlers. The
+original media browser contract also serves `credentials.js`; its assertions and
+timeouts are unchanged. The source worker prepared these contracts and performed
+syntax/static checks only, without executing tests or loading an extension.
 
 Central validation after authorized compilation of the receiver:
 

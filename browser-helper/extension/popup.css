@@ -13,3 +13,8 @@ button:disabled { cursor: default; }
 #media label { padding: 7px 0; overflow-wrap: anywhere; }
 #status { font-size: 13px; }
 #receipt-details { box-sizing: border-box; width: 100%; margin-top: 6px; font: 12px/1.4 monospace; }
+h2 { font-size: 17px; margin: 12px 0; }
+select { display: block; padding: 6px; }
+dt { font-size: 12px; opacity: .75; }
+dd { margin: 0 0 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
+#credential-status { overflow-wrap: anywhere; }

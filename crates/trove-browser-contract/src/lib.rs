@@ -1,10 +1,17 @@
 //! Ephemeral browser handoff. No product database, credentials store or jobs.
 
+pub mod credential;
 mod identity;
 #[cfg(feature = "route-context")]
 mod ingest_context;
+pub mod metadata;
+pub mod rules;
 mod validation;
 
+pub use credential::{
+    CredentialRefresh, CredentialRefreshCode, CredentialRefreshOutcome, CredentialRefreshReceipt,
+    CredentialTarget,
+};
 pub use identity::{media_id, page_id};
 #[cfg(feature = "route-context")]
 pub use ingest_context::encode_ingest_context;

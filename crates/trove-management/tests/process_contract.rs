@@ -403,6 +403,100 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_credential_prepare_refresh_connect_cli_and_close_contract() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let account_id = id();
+    let selected = Account {
+        id: account_id.clone(),
+        provider: "trove.alpha".into(),
+        remote_id: "user-selected-not-verified".into(),
+        label: "browser credential fixture".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    client
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(selected.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let before = client
+        .prepare_browser_credential(AccountKey {
+            account_id: account_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(before.account.clone().into_option().unwrap(), selected);
+    assert_eq!(before.node_id, h.platform.identity().await.unwrap());
+    assert_eq!(before.account_revision, 1);
+    assert!(!before.credential.present);
+    assert_eq!(before.credential.revision, 0);
+    let request = RefreshBrowserCredentialRequest {
+        account_id: account_id.clone(),
+        expected_node_id: before.node_id,
+        expected_account_revision: before.account_revision,
+        expected_credential_revision: before.credential.revision,
+        refresh_json: br#"{"cookie":"synthetic-transport-secret"}"#.to_vec(),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&request).unwrap();
+    let output = h.cli(&["credential", "refresh-browser"], &bytes).await;
+    assert!(output.status.success());
+    let saved: CredentialStatus = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(saved.present);
+    assert_eq!(saved.revision, 1);
+    assert!(output.stderr.is_empty());
+    let stale = client
+        .refresh_browser_credential(request)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, connectrpc::ErrorCode::Aborted);
+    assert!(!format!("{stale:?}").contains("synthetic-transport"));
+    let prepared = h
+        .cli(&["credential", "prepare-browser", &account_id], &[])
+        .await;
+    assert!(prepared.status.success());
+    let bound: BrowserCredentialBinding = serde_json::from_slice(&prepared.stdout).unwrap();
+    assert_eq!(bound.account.into_option().unwrap(), selected);
+    assert_eq!(bound.credential.into_option().unwrap(), saved);
+    for bytes in [&output.stdout, &prepared.stdout, &prepared.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("synthetic-transport"));
+        assert!(!text.contains("synthetic-csrf"));
+        assert!(!text.contains("authenticated"));
+    }
+    let malformed = h
+        .cli(
+            &["credential", "refresh-browser"],
+            br#"{"refreshJson":{"synthetic-transport-secret":true}}"#,
+        )
+        .await;
+    assert!(!malformed.status.success());
+    assert!(malformed.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&malformed.stderr).contains("synthetic-transport-secret"));
+    let status = client
+        .credential_state(AccountKey {
+            account_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(status, saved);
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     let h = Harness::open().await;
     let client = rpc::connect(&h.socket).await.unwrap();

@@ -10,6 +10,8 @@ mod error;
 #[cfg(unix)]
 pub mod external;
 #[cfg(unix)]
+pub mod browser_credentials;
+#[cfg(unix)]
 pub mod rpc;
 #[cfg(unix)]
 mod runtime;

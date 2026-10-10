@@ -5,6 +5,8 @@ use std::{
     process::ExitCode,
 };
 use trove_management::{api::*, rpc};
+#[path = "cli/browser_credentials.rs"]
+mod browser_credentials;
 
 #[derive(Parser)]
 #[command(
@@ -111,6 +113,18 @@ struct ListArgs {
 }
 #[derive(Subcommand)]
 enum CredentialCommand {
+    #[command(about = "连接浏览器并更新所选 X 账号登录；Ctrl-C 正常排空关闭")]
+    Browser {
+        account_id: String,
+        #[arg(long, help = "已加载 Trove 扩展的精确 chrome-extension://ID 来源")]
+        extension_origin: String,
+    },
+    #[command(about = "只读返回所选 X 账号、本管理节点和精确账号/凭据版本；不创建授权")]
+    PrepareBrowser {
+        account_id: String,
+    },
+    #[command(about = "stdin 读取类型化浏览器凭据更新 JSON；保存材料，不验证登录身份")]
+    RefreshBrowser,
     #[command(about = "stdin 读取账号 context JSON（不含 route）；仅保存本节点")]
     Put {
         account_id: String,
@@ -257,6 +271,7 @@ enum ScanCommand {
 
 #[derive(Debug)]
 enum Failure {
+    Browser(trove_management::browser_credentials::Error),
     Local(&'static str),
     Remote(connectrpc::ConnectError),
     Cleanup {
@@ -302,6 +317,7 @@ pub async fn main() -> ExitCode {
 }
 fn report_failure(error: &Failure) {
     match error {
+        Failure::Browser(error) => browser_credentials::report(error),
         Failure::Cleanup { cause, cleanup } => {
             eprintln!("primary:");
             report_failure(cause);
@@ -515,6 +531,21 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             }
         ),
         Command::ResolveLocal => call!(resolve_local_source, stdin_json::<ResolveLocal>()?),
+        Command::Credential(CredentialCommand::Browser {
+            account_id,
+            extension_origin,
+        }) => browser_credentials::run(client, account_id, extension_origin).await,
+        Command::Credential(CredentialCommand::PrepareBrowser { account_id }) => call!(
+            prepare_browser_credential,
+            AccountKey {
+                account_id,
+                ..Default::default()
+            }
+        ),
+        Command::Credential(CredentialCommand::RefreshBrowser) => call!(
+            refresh_browser_credential,
+            stdin_json::<RefreshBrowserCredentialRequest>()?
+        ),
         Command::Credential(CredentialCommand::Put {
             account_id,
             expected_revision,
@@ -717,6 +748,36 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn browser_refresh_takes_only_typed_stdin_and_no_secret_arguments() {
+        let prepare = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "credential",
+            "prepare-browser",
+        ];
+        assert!(Cli::try_parse_from(prepare).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(prepare.into_iter().chain(["account"])).unwrap().command,
+            Command::Credential(CredentialCommand::PrepareBrowser { account_id }) if account_id == "account"
+        ));
+        let args = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "credential",
+            "refresh-browser",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Credential(CredentialCommand::RefreshBrowser)
+        ));
+        for extra in ["account", "--cookie", "--user-agent", "--expected-revision"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([extra, "synthetic"])).is_err());
+        }
+    }
 
     #[test]
     fn capture_stdin_has_one_identity_and_no_context_or_local_fallback() {

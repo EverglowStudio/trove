@@ -9,6 +9,42 @@ The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
 Weft source; central assembly owns the pin and lockfile.
 
+## Explicit browser credential refresh
+
+`PrepareBrowserCredential(AccountKey) -> BrowserCredentialBinding` observes one
+enabled provider Account, its exact revision, credential presence/revision, and the
+actual management node under the same metadata transaction lock. It never
+loads credential payload bytes, writes a business record or creates a durable
+grant. `trove --socket PATH credential prepare-browser ACCOUNT` exposes this
+read-only snapshot. Build a browser target from this response, not a caller's
+guess or a download Route's node. Refresh still rechecks the complete binding.
+
+The original metadata transaction lock covers the real node check, Account
+existence/provider/enabled/exact revision, credential revision, payload read,
+and same-table revision increment. Only `credentials` is replaced with
+`{kind:"session",cookie,user_agent}`; all non-authentication JSON fields remain
+unchanged. Absent payloads, including deletion tombstones, initialize version 1;
+tombstone revisions are not reset. Existing payloads must be JSON objects with
+integer version 1, no top-level `route`, and a session credentials object with
+string `cookie` and absent/null/string `user_agent`. Unsupported authentication
+kinds or fields are rejected. Old cookie contents are replaced, not used to
+make a network request. The complete stored JSON must fit 65536 bytes.
+
+```text
+trove --socket <private-management.sock> credential refresh-browser
+```
+
+A node/provider/revision mismatch is Conflict/Aborted; unknown Account is
+NotFound; disabled Account is FailedPrecondition; malformed material or stored
+context is InvalidArgument. A failed response after dispatch can leave the
+write outcome unknown. Querying credential state cannot identify which writer
+advanced its revision; do not automatically fetch a new revision and retry.
+Original PutCredential/DeleteCredential behavior, schema and Account mutation
+rules are unchanged. No secret read RPC or durable refresh ledger is added.
+
+The direct SQLite, Connect/CLI and boundary contracts are source-only in this
+change; central generation, compilation and execution remain required.
+
 ## Single browser Capture
 
 `Start` adds field 6, `captured_file: CapturedFileInput`, alongside the unchanged
@@ -351,3 +387,13 @@ Disconnecting the Inspect CLI detaches its observer; use the original command ID
 to cancel, or let Management close drain it. This increment is source-only: the new loopback/SQLite/UDS/lifecycle contracts and actual provider
 build must be run centrally before reporting product validation. No real email,
 credentials, browser capture or user-info response accompanies the source handoff.
+
+## Browser sign-in update
+
+A session accepts one request. Lost write acknowledgements are **unconfirmed**;
+querying that original receipt never dispatches another write. The CLI retains
+the receipt until Ctrl-C/SIGTERM or authorization expiry. Close seals admission,
+cancels unclaimed input, awaits an already claimed RPC to its Connect deadline,
+and joins the loopback server before returning. Closing an observer does not
+cancel the claimed write. No additional Store, Owner, database, migration or
+background refresh is created. The first release supports X only.

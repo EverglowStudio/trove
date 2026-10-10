@@ -1,5 +1,6 @@
 import { capturePage } from "./capture.js";
 import { ENDPOINT, networkUrl, prepareCapture, submitCapture } from "./protocol.js";
+import { CredentialFlow } from "./credentials.js";
 
 const element = (id) => document.getElementById(id);
 const status = (message) => { element("status").textContent = message; };
@@ -9,6 +10,8 @@ let pending;
 let receipt;
 let controller;
 let pairing;
+let mode = "media";
+const credentials = new CredentialFlow();
 
 function validatedReceipt(value) {
   const fields = ["version", "capture_id", "page_id", "media_ids", "expires_at_ms", "state"];
@@ -26,20 +29,37 @@ function validatedReceipt(value) {
 }
 
 function renderControls() {
-  const busy = Boolean(controller);
-  const locked = busy || Boolean(pending);
-  for (const id of ["scan", "session", "forget", "token", "connect"]) element(id).disabled = locked;
+  const busy = Boolean(controller) || credentials.busy;
+  const locked = busy || Boolean(pending) || credentials.locked;
+  for (const id of ["forget", "token", "connect", "mode"]) element(id).disabled = locked;
+  for (const id of ["scan", "session"]) element(id).disabled = locked || mode !== "media";
   for (const checkbox of element("media").querySelectorAll("input")) {
-    checkbox.disabled = locked;
+    checkbox.disabled = locked || mode !== "media";
     if (pending) checkbox.checked = pending.selection.includes(Number(checkbox.value));
   }
-  element("send").disabled = busy || (!pending && !snapshot?.media.length);
+  element("send").disabled = busy || credentials.locked || mode !== "media" || (!pending && !snapshot?.media.length);
   element("send").textContent = pending ? "Retry original handoff" : "Send selected files";
-  element("cancel").disabled = !busy;
-  element("revoke").disabled = locked || receipt?.state !== "accepted";
+  element("cancel").disabled = !controller;
+  element("revoke").disabled = locked || mode !== "media" || receipt?.state !== "accepted";
   element("receipt").hidden = !receipt;
   element("receipt-details").value = receipt ? JSON.stringify(receipt, null, 2) : "";
-  element("copy-receipt").disabled = locked || !receipt;
+  element("copy-receipt").disabled = locked || mode !== "media" || !receipt;
+  element("mode").value = mode;
+  element("media-panel").hidden = mode !== "media";
+  element("credential-panel").hidden = mode !== "credentials";
+  element("credential-target").hidden = !credentials.target;
+  const target = credentials.target;
+  for (const [id, value] of Object.entries({
+    "credential-account": target ? `${target.account_label} (${target.account_id})` : "",
+    "credential-remote": target?.remote_id, "credential-provider": target?.provider,
+    "credential-node": target?.node_id, "credential-origin": credentials.tab?.origin
+      ?? (credentials.pending?.session_id === target?.session_id ? "No new capture; query the original request." : "Open an authorized HTTPS tab."),
+    "credential-expiry": target ? new Date(target.expires_at_ms).toLocaleString() : ""
+  })) element(id).textContent = value ?? "";
+  element("update-credentials").disabled = busy || Boolean(pending) || mode !== "credentials" || !credentials.canUpdate;
+  element("check-credentials").disabled = busy || Boolean(pending) || mode !== "credentials" || !credentials.pending
+    || Boolean(target && target.session_id !== credentials.pending?.session_id);
+  element("credential-status").textContent = credentials.message;
   element("pending").hidden = !pending;
   if (pending) {
     element("session").checked = pending.includeSession;
@@ -55,10 +75,19 @@ function renderControls() {
 }
 
 function blockPendingEdit() {
-  if (!pending && !controller) return false;
+  if (!pending && !controller && !credentials.locked) return false;
   renderControls();
-  status("Confirm the original handoff's result before changing its selection, sign-in authorization or connection.");
+  status(pending || controller ? "Confirm the original handoff's result before changing its selection, sign-in authorization or connection."
+    : "Check the original sign-in update result before changing the mode or connection.");
   return true;
+}
+
+async function credentialAction(action) {
+  if (pending || controller || credentials.busy) return;
+  const operation = action();
+  renderControls();
+  await operation;
+  renderControls();
 }
 
 await chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
@@ -68,7 +97,31 @@ if (pairing?.expires_at_ms <= Date.now()) {
   pairing = undefined;
 }
 if (pairing) status("Connected for this browser session. Scan the current page.");
+await credentials.restore();
+if (credentials.pending) {
+  mode = "credentials";
+  await credentials.inspect(credentials.pending.token);
+  status("Check the original sign-in update result. Reopening does not submit another update.");
+}
 renderControls();
+
+element("mode").addEventListener("change", async () => {
+  if (blockPendingEdit()) return;
+  mode = element("mode").value === "credentials" ? "credentials" : "media";
+  renderControls();
+  status(mode === "credentials" ? "Site sign-in mode. Review the displayed Trove target before updating."
+    : "Media capture mode. Scan or continue your file selection.");
+  if (mode === "credentials") await credentialAction(() => credentials.inspect(pairing?.token));
+});
+
+element("update-credentials").addEventListener("click", async () => {
+  if (mode !== "credentials") return;
+  await credentialAction(() => credentials.update());
+});
+element("check-credentials").addEventListener("click", async () => {
+  if (mode !== "credentials") return;
+  await credentialAction(() => credentials.check());
+});
 
 element("connect-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -76,9 +129,12 @@ element("connect-form").addEventListener("submit", async (event) => {
   const token = element("token").value.trim();
   if (token.length < 32 || token.length > 256 || /\s/.test(token)) { status("Enter a valid connection code."); return; }
   pairing = { token, expires_at_ms: Date.now() + 3_600_000 };
+  credentials.disconnect();
+  renderControls();
   await chrome.storage.session.set({ pairing });
   element("token").value = "";
   status("Connection code saved in memory for one hour or until this browser closes.");
+  if (mode === "credentials") await credentialAction(() => credentials.inspect(token));
 });
 
 element("forget").addEventListener("click", async () => {
@@ -86,14 +142,16 @@ element("forget").addEventListener("click", async () => {
   pairing = undefined;
   pending = undefined;
   receipt = undefined;
+  credentials.disconnect();
   element("revoke").disabled = true;
+  renderControls();
   await chrome.storage.session.remove("pairing");
   renderControls();
   status("Disconnected. Existing host tasks must be checked in Trove.");
 });
 
 element("copy-receipt").addEventListener("click", async () => {
-  if (controller || pending || !receipt) return;
+  if (controller || pending || credentials.locked || mode !== "media" || !receipt) return;
   const current = receipt;
   const text = element("receipt-details").value;
   if (text !== JSON.stringify(current, null, 2)) return;
@@ -106,15 +164,15 @@ element("copy-receipt").addEventListener("click", async () => {
 });
 
 element("scan").addEventListener("click", async () => {
-  if (blockPendingEdit()) return;
+  if (blockPendingEdit() || mode !== "media") return;
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (blockPendingEdit()) return;
+    if (blockPendingEdit() || mode !== "media") return;
     if (!tab?.id || !tab.url) throw new Error("Open a regular web page first.");
     const host = networkUrl(tab.url).hostname;
     const scanner = capturePage;
     const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: scanner });
-    if (blockPendingEdit()) return;
+    if (blockPendingEdit() || mode !== "media") return;
     snapshot = result.result;
     tabId = tab.id;
     pending = undefined;
@@ -133,16 +191,16 @@ element("scan").addEventListener("click", async () => {
 });
 
 element("session").addEventListener("change", async () => {
-  if (blockPendingEdit()) return;
+  if (blockPendingEdit() || mode !== "media") return;
   if (!element("session").checked) return;
   if (!snapshot) { element("session").checked = false; status("Scan the page first."); return; }
   const origin = networkUrl(snapshot.url).origin;
   try {
     const granted = await chrome.permissions.request({ permissions: ["cookies"], origins: [`${origin}/*`] });
-    if (blockPendingEdit()) return;
+    if (blockPendingEdit() || mode !== "media") return;
     if (!granted) { element("session").checked = false; status("Cookie permission was not granted."); }
   } catch {
-    if (blockPendingEdit()) return;
+    if (blockPendingEdit() || mode !== "media") return;
     element("session").checked = false;
     status("Cookie permission is unavailable for this page.");
   }
@@ -178,7 +236,7 @@ async function headersFor(media, includeSession) {
 }
 
 element("send").addEventListener("click", async () => {
-  if (controller) return;
+  if (controller || credentials.locked || mode !== "media") return;
   controller = new AbortController();
   receipt = undefined;
   renderControls();
@@ -216,7 +274,7 @@ element("send").addEventListener("click", async () => {
 
 element("cancel").addEventListener("click", () => controller?.abort());
 element("revoke").addEventListener("click", async () => {
-  if (blockPendingEdit()) return;
+  if (blockPendingEdit() || mode !== "media") return;
   if (!receipt || !pairing) return;
   const current = receipt;
   try {

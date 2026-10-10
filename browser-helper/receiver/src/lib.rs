@@ -1,5 +1,7 @@
 //! Bounded, authenticated, volatile capture inbox. No task or durable success claims.
 
+mod credentials;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -16,9 +18,17 @@ use axum::{
 };
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, Semaphore},
+    task::JoinSet,
+};
 pub use tokio_util::sync::CancellationToken;
-use trove_browser_contract::{Capture, CaptureReceipt, MAX_CAPTURE_BYTES, ReceiptState, unix_ms};
+use trove_browser_contract::{
+    Capture, CaptureReceipt, CredentialTarget, MAX_CAPTURE_BYTES, ReceiptState, unix_ms,
+};
+
+pub use credentials::{CREDENTIAL_PATH, CREDENTIAL_TARGET_PATH};
 
 pub const MAX_CAPTURES: usize = 32;
 pub const MAX_CONNECTIONS: usize = 8;
@@ -36,10 +46,20 @@ pub struct Receiver {
     consumer_token: [u8; 32],
     origin: String,
     authorized_until_ms: u64,
-    entries: Mutex<HashMap<String, Entry>>,
+    credential_target: Option<CredentialTarget>,
+    entries: Mutex<Entries>,
+    pending: Notify,
+}
+
+#[derive(Default)]
+struct Entries {
+    by_id: HashMap<String, Entry>,
+    sealed: bool,
+    credentials: Option<credentials::Entry>,
 }
 
 struct Entry {
+    accepted_at_ms: u64,
     digest: blake3::Hash,
     receipt: CaptureReceipt,
     capture: Option<Capture>,
@@ -57,6 +77,8 @@ pub enum Error {
     Conflict,
     #[error("browser capture inbox is full")]
     Capacity,
+    #[error("browser capture inbox is closed")]
+    Closed,
     #[error("invalid browser helper request")]
     Invalid,
     #[error("browser capture request exceeds its byte budget")]
@@ -69,6 +91,16 @@ pub enum Error {
 
 impl Receiver {
     pub fn new(config: Config) -> Result<Arc<Self>, Error> {
+        Self::configured(config, None)
+    }
+
+    fn configured(config: Config, target: Option<CredentialTarget>) -> Result<Arc<Self>, Error> {
+        if let Some(target) = &target {
+            target.validate(unix_ms()?)?;
+            if target.expires_at_ms > config.authorized_until_ms {
+                return Err(Error::Invalid);
+            }
+        }
         for token in [&config.capture_token, &config.consumer_token] {
             if token.len() < 32 || token.len() > 256 || !token.bytes().all(|b| b.is_ascii_graphic())
             {
@@ -91,45 +123,113 @@ impl Receiver {
             consumer_token: *blake3::hash(config.consumer_token.as_bytes()).as_bytes(),
             origin: config.extension_origin,
             authorized_until_ms: config.authorized_until_ms,
-            entries: Mutex::new(HashMap::new()),
+            credential_target: target,
+            entries: Mutex::new(Entries::default()),
+            pending: Notify::new(),
         }))
     }
 
     pub fn accept(&self, capture: Capture, now_ms: u64) -> Result<CaptureReceipt, Error> {
+        self.media_mode()?;
         self.active(now_ms)?;
         let bytes = capture.encode(now_ms)?;
         let digest = blake3::hash(&bytes);
         let mut entries = self.entries.lock().map_err(|_| Error::Internal)?;
-        entries.retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
-        if let Some(entry) = entries.get(&capture.capture_id) {
+        if entries.sealed {
+            return Err(Error::Closed);
+        }
+        entries
+            .by_id
+            .retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
+        if let Some(entry) = entries.by_id.get(&capture.capture_id) {
             return if entry.digest == digest {
                 Ok(entry.receipt.clone())
             } else {
                 Err(Error::Conflict)
             };
         }
-        if entries.len() >= MAX_CAPTURES {
+        if entries.by_id.len() >= MAX_CAPTURES {
             return Err(Error::Capacity);
         }
         let receipt = capture.receipt()?;
-        entries.insert(
+        entries.by_id.insert(
             capture.capture_id.clone(),
             Entry {
+                accepted_at_ms: now_ms,
                 digest,
                 receipt: receipt.clone(),
                 capture: Some(capture),
             },
         );
+        drop(entries);
+        self.pending.notify_waiters();
         Ok(receipt)
+    }
+
+    /// Observe the earliest pending receipt by acceptance time, then ID. This does
+    /// not claim it: concurrent consumers still arbitrate through atomic `claim`.
+    /// Cancellation or a sealed, drained inbox returns `None`; authorization
+    /// expiry remains an error, including while draining a sealed inbox.
+    pub async fn next_pending(
+        &self,
+        stop: &CancellationToken,
+    ) -> Result<Option<CaptureReceipt>, Error> {
+        self.media_mode()?;
+        loop {
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
+            let notified = self.pending.notified();
+            tokio::pin!(notified);
+            // Register before scanning so acceptance/sealing cannot lose a wakeup.
+            notified.as_mut().enable();
+            let remaining = {
+                let entries = self.entries.lock().map_err(|_| Error::Internal)?;
+                if stop.is_cancelled() {
+                    return Ok(None);
+                }
+                let now_ms = unix_ms()?;
+                self.active(now_ms)?;
+                if let Some(entry) = entries
+                    .by_id
+                    .values()
+                    .filter(|entry| entry.capture.is_some() && entry.receipt.expires_at_ms > now_ms)
+                    .min_by_key(|entry| (entry.accepted_at_ms, entry.receipt.capture_id.as_str()))
+                {
+                    return Ok(Some(entry.receipt.clone()));
+                }
+                if entries.sealed {
+                    return Ok(None);
+                }
+                Duration::from_millis(self.authorized_until_ms - now_ms)
+            };
+            tokio::select! { biased;
+                _ = stop.cancelled() => return Ok(None),
+                _ = notified => {},
+                _ = tokio::time::sleep(remaining) => {},
+            }
+        }
+    }
+
+    /// Stop admission atomically with acceptance, preserving pending captures and
+    /// tombstones for normal claim/revoke and expiry. The host drains before it
+    /// stops `serve`, whose existing shutdown still clears all entries.
+    pub fn seal(&self) -> Result<(), Error> {
+        self.entries.lock().map_err(|_| Error::Internal)?.sealed = true;
+        self.pending.notify_waiters();
+        Ok(())
     }
 
     /// At most once within this process. Losing a claim response is an unknown
     /// handoff result, not permission to create another business task automatically.
     pub fn claim(&self, id: &str, now_ms: u64) -> Result<Capture, Error> {
+        self.media_mode()?;
         self.active(now_ms)?;
         let mut entries = self.entries.lock().map_err(|_| Error::Internal)?;
-        entries.retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
-        let entry = entries.get_mut(id).ok_or(Error::NotFound)?;
+        entries
+            .by_id
+            .retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
+        let entry = entries.by_id.get_mut(id).ok_or(Error::NotFound)?;
         let capture = entry.capture.take().ok_or(Error::Conflict)?;
         entry.receipt.state = ReceiptState::Claimed;
         Ok(capture)
@@ -137,10 +237,13 @@ impl Receiver {
 
     /// Revokes only an unclaimed handoff. Task cancellation belongs to the host.
     pub fn revoke(&self, id: &str, now_ms: u64) -> Result<(), Error> {
+        self.media_mode()?;
         self.active(now_ms)?;
         let mut entries = self.entries.lock().map_err(|_| Error::Internal)?;
-        entries.retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
-        let entry = entries.get_mut(id).ok_or(Error::NotFound)?;
+        entries
+            .by_id
+            .retain(|_, entry| entry.receipt.expires_at_ms > now_ms);
+        let entry = entries.by_id.get_mut(id).ok_or(Error::NotFound)?;
         if entry.capture.take().is_none() {
             return Err(Error::Conflict);
         }
@@ -151,19 +254,56 @@ impl Receiver {
 
     pub fn expire(&self, now_ms: u64) -> Result<(), Error> {
         let mut entries = self.entries.lock().map_err(|_| Error::Internal)?;
-        entries.retain(|_, entry| {
+        entries.by_id.retain(|_, entry| {
             now_ms < self.authorized_until_ms && now_ms < entry.receipt.expires_at_ms
         });
+        let changed = entries
+            .credentials
+            .as_mut()
+            .is_some_and(|entry| entry.expire_pending(now_ms));
+        drop(entries);
+        if changed {
+            self.pending.notify_waiters();
+        }
         Ok(())
     }
 
     pub fn clear(&self) -> Result<(), Error> {
-        self.entries.lock().map_err(|_| Error::Internal)?.clear();
+        let mut entries = self.entries.lock().map_err(|_| Error::Internal)?;
+        if self.credential_target.is_some() {
+            entries.sealed = true;
+            if entries
+                .credentials
+                .as_ref()
+                .is_some_and(credentials::Entry::is_writing)
+            {
+                // Transport cleanup cannot erase an owned write awaiting its ACK.
+                drop(entries);
+                self.pending.notify_waiters();
+                return Err(Error::Conflict);
+            }
+            entries.credentials = None;
+        }
+        entries.by_id.clear();
+        drop(entries);
+        self.pending.notify_waiters();
+        Ok(())
+    }
+
+    fn media_mode(&self) -> Result<(), Error> {
+        if self.credential_target.is_some() {
+            return Err(Error::Forbidden);
+        }
         Ok(())
     }
 
     fn active(&self, now_ms: u64) -> Result<(), Error> {
-        if now_ms >= self.authorized_until_ms {
+        if now_ms >= self.authorized_until_ms
+            || self
+                .credential_target
+                .as_ref()
+                .is_some_and(|target| now_ms >= target.expires_at_ms)
+        {
             return Err(Error::Unauthorized);
         }
         Ok(())
@@ -199,6 +339,9 @@ impl Receiver {
     async fn dispatch(&self, request: Request) -> Result<Response, Error> {
         if request.uri().query().is_some() {
             return Err(Error::Invalid);
+        }
+        if self.credential_target.is_some() {
+            return self.dispatch_credentials(request).await;
         }
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
@@ -317,6 +460,7 @@ impl IntoResponse for Error {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Capacity => StatusCode::TOO_MANY_REQUESTS,
+            Self::Closed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TooLarge | Self::Capture(CaptureError::Capacity) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,

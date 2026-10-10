@@ -1,3 +1,6 @@
+mod browser_credential;
+#[cfg(test)]
+mod browser_credential_contract;
 #[cfg(test)]
 mod credential_contract;
 pub(crate) mod entities;
