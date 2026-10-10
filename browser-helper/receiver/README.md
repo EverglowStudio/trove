@@ -131,3 +131,57 @@ sources for these boundaries, using synthetic credentials. The original media
 contracts live in `crates/trove-browser-contract/tests/credential.rs`. This source
 preparation does not execute either contract suite or any Management RPC; the host
 integration supplies the actual account binding, CAS write and owned join.
+
+## Host-initiated Chrome capture (macOS / Unix)
+
+`trove-browser-native` is Chrome's framed Native Messaging host. It exposes one
+private, same-user UDS per connected profile under `~/.trove/browser-native`.
+The extension keeps one profile UUID and connects automatically. The host accepts
+only bounded, typed requests; it owns one active operation and up to eight clients,
+then waits for the matching extension terminal on cancellation or client loss.
+Chrome EOF closes and joins local tasks before the socket/lock is removed. Real
+reactor-backed pipe I/O avoids an uncancellable blocking stdin worker.
+
+Register a fixed executable outside a build cache once on macOS:
+
+```sh
+python3 tools/install_browser_native.py --binary /absolute/runtime/trove-browser-native --extension-id EXACT_EXTENSION_ID
+```
+
+The installer writes only the current user's Google Chrome NativeMessagingHosts
+manifest, permits exactly that extension origin, and retains the previous known
+manifest on an update. It does not edit a Chrome profile or grant site permissions.
+Chrome may require approval when loading the extension's nativeMessaging permission;
+site access remains an explicit Chrome permission. Linux default registration is
+not enabled; the protocol implementation and an explicit registration directory
+can be exercised independently. Windows is unsupported.
+
+Trove can list exact URL matches, or scope the probe to an already-known profile:
+
+```sh
+trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID list --page-url https://example.test/page
+trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID list --browser-id PROFILE_UUID --page-url https://example.test/page
+```
+
+A single observed match can be captured without popup actions:
+
+```sh
+trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID capture --page-url https://example.test/page --output /private/new-capture.json
+```
+
+Multiple matches fail instead of selecting another account. Supply the observed
+`--browser-id` and `--tab-id` together to choose explicitly. `--include-session` is
+off by default; enabling it still requires the browser's existing cookies and site
+permissions. `--request-id` and `--expires-at-ms` can pin the operation; the default
+window is at most five minutes. There is no repeated clipboard code, manual Scan,
+Send, automatic download, account update, publication or retry. Output is
+create-new/0600 and contains the existing Capture; stdout contains its sanitized
+receipt. A failed output write does not repeat a browser capture.
+
+The same-process entry is `native::Client::new(native::Config)`, then
+`list(page_url, expires_at_ms, optional_browser_id)` or
+`capture(request_id, page_url, expires_at_ms, include_session, optional_selection, stop)`.
+Capture returns the original `trove_browser_contract::Capture`. Dropping a local
+client does not release the host's active slot before its admitted browser work
+has settled. Capture CLI SIGINT/SIGTERM requests cancellation and awaits the result;
+no new database, Provider or task owner is introduced.

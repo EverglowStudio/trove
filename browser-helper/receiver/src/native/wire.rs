@@ -1,0 +1,279 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use trove_browser_contract::{Capture, MAX_LIFETIME_MS, http_url, unix_ms};
+use uuid::Uuid;
+
+pub(super) const JS_MAX: u64 = (1_u64 << 53) - 1;
+
+/// Only these fixed, non-secret codes cross either transport or stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum Error {
+    #[error("invalid_request")]
+    InvalidRequest,
+    #[error("permission_required")]
+    PermissionRequired,
+    #[error("page_not_found")]
+    PageNotFound,
+    #[error("page_changed")]
+    PageChanged,
+    #[error("no_media")]
+    NoMedia,
+    #[error("unsupported_page")]
+    UnsupportedPage,
+    #[error("capture_failed")]
+    CaptureFailed,
+    #[error("cancelled")]
+    Cancelled,
+    #[error("busy")]
+    Busy,
+    #[error("disconnected")]
+    Disconnected,
+    #[error("protocol")]
+    Protocol,
+    #[error("expired")]
+    Expired,
+}
+
+pub(super) fn now() -> Result<u64, Error> {
+    unix_ms().map_err(|_| Error::Expired)
+}
+
+pub(super) fn uuid(value: &str) -> Result<(), Error> {
+    let id = Uuid::parse_str(value).map_err(|_| Error::InvalidRequest)?;
+    if id.hyphenated().to_string() != value {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+pub(super) fn deadline(expires: u64, now: u64) -> Result<(), Error> {
+    if expires > JS_MAX || expires <= now || expires - now > MAX_LIFETIME_MS {
+        return Err(Error::Expired);
+    }
+    Ok(())
+}
+
+pub(super) fn page(value: &str) -> Result<(), Error> {
+    // http_url normalizes fragments for other consumers; this wire forbids them.
+    if value.contains('#') {
+        return Err(Error::InvalidRequest);
+    }
+    http_url(value).map_err(|_| Error::InvalidRequest)?;
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Hello {
+    pub version: u32,
+    #[serde(rename = "type")]
+    pub kind: HelloKind,
+    pub browser_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) enum HelloKind {
+    #[serde(rename = "hello")]
+    Hello,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Connected {
+    pub version: u32,
+    #[serde(rename = "type")]
+    pub kind: ConnectedKind,
+    pub browser_id: String,
+    pub extension_origin: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) enum ConnectedKind {
+    #[serde(rename = "connected")]
+    Connected,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Request {
+    Probe {
+        version: u32,
+        request_id: String,
+        page_url: String,
+        expires_at_ms: u64,
+    },
+    Capture {
+        version: u32,
+        request_id: String,
+        page_url: String,
+        tab_id: u64,
+        #[serde(default)]
+        include_session: bool,
+        expires_at_ms: u64,
+    },
+    Cancel {
+        version: u32,
+        request_id: String,
+    },
+}
+
+impl Request {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Probe { request_id, .. }
+            | Self::Capture { request_id, .. }
+            | Self::Cancel { request_id, .. } => request_id,
+        }
+    }
+
+    pub fn expiry(&self) -> Option<u64> {
+        match self {
+            Self::Probe { expires_at_ms, .. } | Self::Capture { expires_at_ms, .. } => {
+                Some(*expires_at_ms)
+            }
+            Self::Cancel { .. } => None,
+        }
+    }
+
+    pub fn validate(&self, time: u64) -> Result<(), Error> {
+        let version = match self {
+            Self::Probe { version, .. }
+            | Self::Capture { version, .. }
+            | Self::Cancel { version, .. } => *version,
+        };
+        if version != 1 {
+            return Err(Error::InvalidRequest);
+        }
+        uuid(self.id())?;
+        match self {
+            Self::Probe {
+                page_url,
+                expires_at_ms,
+                ..
+            } => {
+                page(page_url)?;
+                deadline(*expires_at_ms, time)
+            }
+            Self::Capture {
+                page_url,
+                tab_id,
+                expires_at_ms,
+                ..
+            } => {
+                page(page_url)?;
+                if *tab_id > JS_MAX {
+                    return Err(Error::InvalidRequest);
+                }
+                deadline(*expires_at_ms, time)
+            }
+            Self::Cancel { .. } => Ok(()),
+        }
+    }
+
+    pub fn cancel(&self) -> Self {
+        Self::Cancel {
+            version: 1,
+            request_id: self.id().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Tab {
+    pub id: u64,
+    pub window_id: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Outcome {
+    Tabs { tabs: Vec<Tab> },
+    Capture { capture: Box<Capture> },
+    Error { code: Error },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reply {
+    pub version: u32,
+    #[serde(rename = "type")]
+    pub kind: ReplyKind,
+    pub request_id: String,
+    pub result: Outcome,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) enum ReplyKind {
+    #[serde(rename = "result")]
+    Result,
+}
+
+impl Reply {
+    pub fn error(id: &str, code: Error) -> Self {
+        Self {
+            version: 1,
+            kind: ReplyKind::Result,
+            request_id: id.to_owned(),
+            result: Outcome::Error { code },
+        }
+    }
+
+    pub fn validate(&self, request: &Request, time: u64) -> Result<(), Error> {
+        if self.version != 1 || self.request_id != request.id() {
+            return Err(Error::Protocol);
+        }
+        // A terminal error still accounts for the chain after its deadline.
+        if matches!(self.result, Outcome::Error { .. }) {
+            return Ok(());
+        }
+        if request.expiry().is_none_or(|expiry| expiry <= time) {
+            return Err(Error::Expired);
+        }
+        match (&self.result, request) {
+            (Outcome::Tabs { tabs }, Request::Probe { .. }) => {
+                let mut ids = HashSet::new();
+                if tabs.len() > super::MAX_TABS
+                    || tabs
+                        .iter()
+                        .any(|tab| tab.id > JS_MAX || tab.window_id > JS_MAX || !ids.insert(tab.id))
+                {
+                    return Err(Error::Protocol);
+                }
+                Ok(())
+            }
+            (
+                Outcome::Capture { capture },
+                Request::Capture {
+                    page_url,
+                    include_session,
+                    expires_at_ms,
+                    ..
+                },
+            ) => {
+                if capture.capture_id != request.id()
+                    || capture.page.url != *page_url
+                    || capture.expires_at_ms > *expires_at_ms
+                    || capture.captured_at_ms > JS_MAX
+                    || capture.expires_at_ms > JS_MAX
+                    || (!*include_session
+                        && capture
+                            .page
+                            .headers
+                            .iter()
+                            .chain(capture.media.iter().map(|media| &media.headers))
+                            .flat_map(|headers| &headers.values)
+                            .any(|header| !header.name.eq_ignore_ascii_case("user-agent")))
+                {
+                    return Err(Error::Protocol);
+                }
+                // encode also checks the original 512 KiB Capture-body bound.
+                capture.encode(time).map_err(|_| Error::Protocol)?;
+                Ok(())
+            }
+            _ => Err(Error::Protocol),
+        }
+    }
+}

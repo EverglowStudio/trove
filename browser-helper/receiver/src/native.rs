@@ -1,0 +1,62 @@
+//! Unix-only Chrome Native Messaging handoff. No durable state or provider work.
+#![cfg(unix)]
+
+mod client;
+mod framing;
+mod host;
+mod local;
+mod wire;
+
+pub use client::{Client, Selection, TabMatch};
+pub use framing::Pipe;
+pub use host::run_host;
+pub use wire::Error;
+
+use std::path::PathBuf;
+
+pub const MAX_PROFILES: usize = 8;
+pub const MAX_CLIENTS: usize = 8;
+pub const MAX_CONTROL_BYTES: usize = 32 * 1024;
+pub const MAX_FRAME_BYTES: usize = 557_056;
+pub const MAX_TABS: usize = 128;
+pub const MAX_REQUESTS: usize = 128;
+
+#[derive(Clone)]
+pub struct Config {
+    pub directory: PathBuf,
+    /// Exact origin, without the trailing slash supplied by Chrome's argv.
+    pub extension_origin: String,
+}
+
+/// The installer may select a private directory without changing the wire.
+pub fn default_directory() -> Result<PathBuf, Error> {
+    let path = if let Some(path) = std::env::var_os("TROVE_BROWSER_NATIVE_DIR") {
+        PathBuf::from(path)
+    } else {
+        PathBuf::from(std::env::var_os("HOME").ok_or(Error::InvalidRequest)?)
+            .join(".trove/browser-native")
+    };
+    if !path.is_absolute() {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(path)
+}
+
+impl Config {
+    fn validate(&self) -> Result<(), Error> {
+        let id = self
+            .extension_origin
+            .strip_prefix("chrome-extension://")
+            .ok_or(Error::InvalidRequest)?;
+        if !self.directory.is_absolute()
+            || id.len() != 32
+            || !id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
 //! Bounded, authenticated, volatile capture inbox. No task or durable success claims.
 
 mod credentials;
+pub mod native;
 
 use std::{
     collections::HashMap,
