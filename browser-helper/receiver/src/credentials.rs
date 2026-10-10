@@ -233,13 +233,18 @@ impl Receiver {
         } else {
             return Err(Error::NotFound);
         };
-        // Credential routes are exclusively for this explicitly authorized extension.
-        let exact_origin = {
+        // Chrome extension GETs with host permission can omit Origin. Only reads
+        // allow that omission; authorize still requires the live capture bearer.
+        let valid_origin = {
             let mut origins = request.headers().get_all("origin").iter();
-            origins.next().map(HeaderValue::as_bytes) == Some(self.origin.as_bytes())
-                && origins.next().is_none()
+            match origins.next() {
+                Some(origin) => {
+                    origin.as_bytes() == self.origin.as_bytes() && origins.next().is_none()
+                }
+                None => request.method() == Method::GET && allowed == Method::GET,
+            }
         };
-        if !exact_origin {
+        if !valid_origin {
             return Err(Error::Forbidden);
         }
         if request.method() == Method::OPTIONS {
