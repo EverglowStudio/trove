@@ -4496,14 +4496,18 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "blake3",
+ "clap",
  "hyper",
  "hyper-util",
+ "nix",
+ "serde",
  "serde_json",
  "subtle",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
  "trove-browser-contract",
+ "uuid",
 ]
 
 [[package]]
