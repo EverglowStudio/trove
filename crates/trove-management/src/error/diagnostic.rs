@@ -50,6 +50,10 @@ impl Cause {
         }
     }
 
+    fn plugin_rpc(error: &weft_plugin_sdk::ConnectError) -> Self {
+        Self::connect("plugin.rpc", error.code)
+    }
+
     fn io(kind: &'static str, error: &io::Error) -> Self {
         Self {
             kind,
@@ -185,7 +189,7 @@ impl<'a> Node<'a> {
                     E::Identity => Leaf(Cause::plain("plugin.identity")),
                     E::Crashed(_) => Leaf(Cause::plain("plugin.crashed")),
                     E::Protocol(error) => Leaf(Cause::connect("plugin.protocol", error.code)),
-                    E::Rpc(error) => Leaf(Cause::connect("plugin.rpc", error.code)),
+                    E::Rpc(error) => Leaf(Cause::plugin_rpc(error)),
                     E::Cleanup(error) => Pair(
                         Self::Leaf(Cause::plain("plugin.cleanup")),
                         "plugin.cleanup",
@@ -641,4 +645,5 @@ mod tests {
             assert_eq!(record["fields"]["diagnostic_truncated"], false);
         }
     }
+
 }
