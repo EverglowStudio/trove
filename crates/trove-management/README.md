@@ -11,25 +11,6 @@ Weft source; central assembly owns the pin and lockfile.
 
 ## Explicit browser credential refresh
 
-`PrepareBrowserCredential(AccountKey) -> BrowserCredentialBinding` observes one
-enabled provider Account, its exact revision, credential presence/revision, and the
-actual management node under the same metadata transaction lock. It never
-loads credential payload bytes, writes a business record or creates a durable
-grant. `trove --socket PATH credential prepare-browser ACCOUNT` exposes this
-read-only snapshot. Build a browser target from this response, not a caller's
-guess or a download Route's node. Refresh still rechecks the complete binding.
-
-The original metadata transaction lock covers the real node check, Account
-existence/provider/enabled/exact revision, credential revision, payload read,
-and same-table revision increment. Only `credentials` is replaced with
-`{kind:"session",cookie,user_agent}`; all non-authentication JSON fields remain
-unchanged. Absent payloads, including deletion tombstones, initialize version 1;
-tombstone revisions are not reset. Existing payloads must be JSON objects with
-integer version 1, no top-level `route`, and a session credentials object with
-string `cookie` and absent/null/string `user_agent`. Unsupported authentication
-kinds or fields are rejected. Old cookie contents are replaced, not used to
-make a network request. The complete stored JSON must fit 65536 bytes.
-
 ```text
 trove --socket <private-management.sock> credential refresh-browser
 ```
@@ -390,10 +371,39 @@ credentials, browser capture or user-info response accompanies the source handof
 
 ## Browser sign-in update
 
-A session accepts one request. Lost write acknowledgements are **unconfirmed**;
-querying that original receipt never dispatches another write. The CLI retains
-the receipt until Ctrl-C/SIGTERM or authorization expiry. Close seals admission,
-cancels unclaimed input, awaits an already claimed RPC to its Connect deadline,
-and joins the loopback server before returning. Closing an observer does not
-cancel the claimed write. No additional Store, Owner, database, migration or
-background refresh is created. The first release supports X only.
+```sh
+trove --socket PATH credential browser ACCOUNT --extension-origin chrome-extension://ID \
+```
+
+This explicit command supports the eleven browser-session provider shapes in the
+[extension mapping](../../browser-helper/extension/README.md#update-site-sign-in-040) through the already installed
+Chrome Native Messaging connection. `--native-directory PATH` selects the same
+private socket directory as the installed native host; otherwise its existing
+default is used. Use `trove-browser-bridge list --page-url URL` with the same
+extension origin to obtain non-secret profile/tab IDs. Credentials always require
+an explicit selection. No connection code, Scan, Send, cookie file or secret CLI
+argument is required. Chrome must have granted the current exact page origin plus
+`cookies`; dynamic-header sites also need `webRequest` and their exact API origin.
+A missing permission is terminal and requires the popup's one-time
+**Allow this site** gesture. No alternate origin/profile or automatic retry is used.
+
+Only the sanitized final receipt reaches stdout, with `authenticated:false`.
+Updated means the exact next credential revision was acknowledged; it does not
+prove a valid upstream session, Account.remote_id equality, paid entitlement or
+accessible content. Lost write acknowledgments remain Unconfirmed and return a
+nonzero CLI exit. Ctrl-C/SIGTERM cancels uncommitted collection and drains any
+already dispatched Management request through its existing timeout. Neither
+cancellation nor reconnect resends a write.
+
+The existing `browser_credentials::Session` loopback API shares the same target
+preparation, typed write and CAS for hosts that explicitly embed its inbox. Its
+one-request receipt/unknown-outcome and close semantics remain; the CLI uses the
+native path. `build.rs` generates the Management Rust/Connect/JSON DTOs from
+`proto/trove/management/v1/management.proto` during the central build.
+
+Focused central checks are the browser-contract `credential` and `provider_credential` tests, helper native
+and credential loopback tests, Management `browser_credential_contract`,
+`credential_arguments` and `--test browser_credentials_contract`. The source
+handoff ran pure Node contracts and rustfmt only. Generated DTO compilation,
+Rust tests, installed native host, real Chrome authorization and upstream
+login/entitlement checks are separate evidence and remain central work.

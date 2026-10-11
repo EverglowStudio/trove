@@ -1,4 +1,4 @@
-# Host-initiated browser capture
+# Host-initiated browser handoff
 
 Chrome Native Messaging authenticates the installed extension through the native
 host manifest's exact `allowed_origins`. The native host is a byte/operation bridge,
@@ -34,6 +34,7 @@ Trove's local client sends one of these requests through its selected native hos
 ```json
 {"version":1,"type":"probe","request_id":"<uuid>","page_url":"<http(s) URL>","expires_at_ms":0}
 {"version":1,"type":"capture","request_id":"<uuid>","page_url":"<http(s) URL>","tab_id":0,"include_session":false,"expires_at_ms":0}
+{"version":1,"type":"credentials","request_id":"<uuid>","page_url":"<exact HTTPS URL>","tab_id":0,"target":"<existing CredentialTarget object>","expires_at_ms":0}
 {"version":1,"type":"cancel","request_id":"<original uuid>"}
 ```
 
@@ -46,6 +47,7 @@ selection and publication. A successful native reply is one of:
 ```json
 {"version":1,"type":"result","request_id":"<uuid>","result":{"type":"tabs","tabs":[{"id":0,"window_id":0}]}}
 {"version":1,"type":"result","request_id":"<uuid>","result":{"type":"capture","capture":"<existing typed Capture object>"}}
+{"version":1,"type":"result","request_id":"<uuid>","result":{"type":"credentials","refresh":"<existing CredentialRefresh object>"}}
 {"version":1,"type":"result","request_id":"<uuid>","result":{"type":"error","code":"permission_required"}}
 ```
 
@@ -79,3 +81,17 @@ Trove receives only an in-memory Capture; a CLI output uses create-new, mode 060
 prints only its sanitized receipt. No secret or pending Capture is written to Chrome
 storage. This protocol does not automatically update credentials, download, publish,
 retry business work or extend an authorization window.
+
+## Explicit account sign-in update
+
+`native::Client::credentials` returns this material in memory to Management's
+explicit update, which rechecks both revisions and writes the original credential
+store once. The sanitized CLI receipt keeps `authenticated:false`. An unknown
+write result is never retried automatically. Ctrl-C/SIGTERM drains native collection
+and any dispatched Management write. Nothing is collected merely on extension
+reload; reload only restores the native connection.
+
+Extension 0.4.0 leaves hello/probe/capture/cancel and the three original cookie
+payloads unchanged. New provider targets and dynamic sessions need the rebuilt
+shared contract/native host and Management RPC server; frontend reload alone
+does not make the new end-to-end update path available.

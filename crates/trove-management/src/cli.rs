@@ -113,13 +113,21 @@ struct ListArgs {
 }
 #[derive(Subcommand)]
 enum CredentialCommand {
-    #[command(about = "连接浏览器并更新所选 X 账号登录；Ctrl-C 正常排空关闭")]
+    #[command(about = "通过原生浏览器连接更新所选 Provider 账号登录；无需连接码")]
     Browser {
         account_id: String,
         #[arg(long, help = "已加载 Trove 扩展的精确 chrome-extension://ID 来源")]
         extension_origin: String,
+        #[arg(long, help = "当前授权站点的精确 HTTPS 页面 URL")]
+        page_url: String,
+        #[arg(long, help = "已授权的浏览器 profile UUID")]
+        browser_id: String,
+        #[arg(long, help = "该 profile 中精确的当前 tab ID")]
+        tab_id: u64,
+        #[arg(long, help = "既有 native host 私有 socket 目录")]
+        native_directory: Option<PathBuf>,
     },
-    #[command(about = "只读返回所选 X 账号、本管理节点和精确账号/凭据版本；不创建授权")]
+    #[command(about = "只读返回所选账号、本管理节点和精确账号/凭据版本；不创建授权")]
     PrepareBrowser {
         account_id: String,
     },
@@ -534,7 +542,29 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Credential(CredentialCommand::Browser {
             account_id,
             extension_origin,
-        }) => browser_credentials::run(client, account_id, extension_origin).await,
+            page_url,
+            browser_id,
+            tab_id,
+            native_directory,
+        }) => {
+            let directory = match native_directory {
+                Some(directory) => directory,
+                None => trove_browser_helper::native::default_directory().map_err(|error| {
+                    Failure::Browser(trove_management::browser_credentials::Error::Native(error))
+                })?,
+            };
+            browser_credentials::run(
+                client,
+                trove_management::browser_credentials::NativeConfig {
+                    account_id,
+                    extension_origin,
+                    directory,
+                    page_url,
+                    selected: trove_browser_helper::native::Selection { browser_id, tab_id },
+                },
+            )
+            .await
+        }
         Command::Credential(CredentialCommand::PrepareBrowser { account_id }) => call!(
             prepare_browser_credential,
             AccountKey {
@@ -775,6 +805,47 @@ mod credential_arguments {
             Command::Credential(CredentialCommand::RefreshBrowser)
         ));
         for extra in ["account", "--cookie", "--user-agent", "--expected-revision"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([extra, "synthetic"])).is_err());
+        }
+    }
+
+    #[test]
+    fn native_browser_sign_in_requires_explicit_profile_tab_and_page_without_secret_flags() {
+        let args = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "credential",
+            "browser",
+            "account",
+            "--extension-origin",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--page-url",
+            "https://provider.example/home",
+            "--browser-id",
+            "10000000-0000-4000-8000-000000000001",
+            "--tab-id",
+            "7",
+        ];
+        let parsed = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Credential(CredentialCommand::Browser {
+                tab_id: 7,
+                native_directory: None,
+                ..
+            })
+        ));
+        for flag in ["--page-url", "--browser-id", "--tab-id"] {
+            let index = args.iter().position(|item| *item == flag).unwrap();
+            let missing: Vec<_> = args
+                .iter()
+                .enumerate()
+                .filter_map(|(i, value)| (i != index && i != index + 1).then_some(*value))
+                .collect();
+            assert!(Cli::try_parse_from(missing).is_err());
+        }
+        for extra in ["--cookie", "--user-agent", "--context-stdin", "--token"] {
             assert!(Cli::try_parse_from(args.into_iter().chain([extra, "synthetic"])).is_err());
         }
     }

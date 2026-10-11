@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use trove_browser_contract::{Capture, MAX_LIFETIME_MS, http_url, unix_ms};
+use trove_browser_contract::{
+    Capture, CredentialRefresh, CredentialTarget, MAX_LIFETIME_MS, credential::validate_origin,
+    http_url, unix_ms,
+};
 use uuid::Uuid;
 
 pub(super) const JS_MAX: u64 = (1_u64 << 53) - 1;
@@ -113,6 +116,14 @@ pub(super) enum Request {
         include_session: bool,
         expires_at_ms: u64,
     },
+    Credentials {
+        version: u32,
+        request_id: String,
+        page_url: String,
+        tab_id: u64,
+        target: Box<CredentialTarget>,
+        expires_at_ms: u64,
+    },
     Cancel {
         version: u32,
         request_id: String,
@@ -124,15 +135,16 @@ impl Request {
         match self {
             Self::Probe { request_id, .. }
             | Self::Capture { request_id, .. }
+            | Self::Credentials { request_id, .. }
             | Self::Cancel { request_id, .. } => request_id,
         }
     }
 
     pub fn expiry(&self) -> Option<u64> {
         match self {
-            Self::Probe { expires_at_ms, .. } | Self::Capture { expires_at_ms, .. } => {
-                Some(*expires_at_ms)
-            }
+            Self::Probe { expires_at_ms, .. }
+            | Self::Capture { expires_at_ms, .. }
+            | Self::Credentials { expires_at_ms, .. } => Some(*expires_at_ms),
             Self::Cancel { .. } => None,
         }
     }
@@ -141,6 +153,7 @@ impl Request {
         let version = match self {
             Self::Probe { version, .. }
             | Self::Capture { version, .. }
+            | Self::Credentials { version, .. }
             | Self::Cancel { version, .. } => *version,
         };
         if version != 1 {
@@ -164,6 +177,25 @@ impl Request {
             } => {
                 page(page_url)?;
                 if *tab_id > JS_MAX {
+                    return Err(Error::InvalidRequest);
+                }
+                deadline(*expires_at_ms, time)
+            }
+            Self::Credentials {
+                page_url,
+                tab_id,
+                target,
+                expires_at_ms,
+                ..
+            } => {
+                page(page_url)?;
+                target.validate(time).map_err(|_| Error::InvalidRequest)?;
+                let origin = http_url(page_url)
+                    .map_err(|_| Error::InvalidRequest)?
+                    .origin()
+                    .ascii_serialization();
+                validate_origin(&target.provider, &origin).map_err(|_| Error::InvalidRequest)?;
+                if *tab_id > JS_MAX || *expires_at_ms > target.expires_at_ms {
                     return Err(Error::InvalidRequest);
                 }
                 deadline(*expires_at_ms, time)
@@ -192,6 +224,7 @@ pub(super) struct Tab {
 pub(super) enum Outcome {
     Tabs { tabs: Vec<Tab> },
     Capture { capture: Box<Capture> },
+    Credentials { refresh: Box<CredentialRefresh> },
     Error { code: Error },
 }
 
@@ -271,6 +304,31 @@ impl Reply {
                 }
                 // encode also checks the original 512 KiB Capture-body bound.
                 capture.encode(time).map_err(|_| Error::Protocol)?;
+                Ok(())
+            }
+            (
+                Outcome::Credentials { refresh },
+                Request::Credentials {
+                    page_url,
+                    target,
+                    expires_at_ms,
+                    ..
+                },
+            ) => {
+                let origin = http_url(page_url)
+                    .map_err(|_| Error::Protocol)?
+                    .origin()
+                    .ascii_serialization();
+                if refresh.request_id != request.id()
+                    || refresh.session_id != target.session_id
+                    || refresh.provider != target.provider
+                    || refresh.origin != origin
+                    || refresh.expires_at_ms > *expires_at_ms
+                    || refresh.expires_at_ms > target.expires_at_ms
+                {
+                    return Err(Error::Protocol);
+                }
+                refresh.encode(time).map_err(|_| Error::Protocol)?;
                 Ok(())
             }
             _ => Err(Error::Protocol),

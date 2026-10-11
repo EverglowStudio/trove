@@ -77,10 +77,18 @@ Central queue: build and run `cargo test --manifest-path browser-helper/receiver
 Tests use real loopback HTTP and synthetic tokens, covering auth, origin, expiry,
 idempotency, claim isolation, tombstones, capacity, restart, pending observation and
 wakeup, cancellation, competing claims/revocation, and sealed admission/draining.
-No tests were run by this source-only worker. The plugin's `helper_uds` additionally
+No Rust tests were run by this source-only worker. The plugin's `helper_uds` additionally
 consumes the actual endpoint through a real process and HTTP file transfer.
 
-## Explicit provider credential refresh
+## Explicit credential refresh
+
+`Receiver::new_credentials(Config, CredentialTarget)` creates an alternative mode
+with one fixed supported browser account/node/session target. Config, token validation and
+HTTP connection/time budgets are unchanged. The target is supplied by the Rust
+host, validates canonical decimal u64 revisions, and expires no later than Config's
+authorization. There is no browser-selected account or node. Media operations are
+unavailable in credential mode; the original constructor still creates media mode.
+The standalone capture binary does not construct a credential target.
 
 | Operation | Authentication | Result |
 | --- | --- | --- |
@@ -113,7 +121,7 @@ Only Writing may become Updated, Rejected, Unconfirmed or Cancelled. Updated mus
 name exactly the fixed target credential revision plus one as a canonical u64
 string. Revision overflow cannot produce Updated. A lost remote ACK is Unconfirmed;
 the receiver never infers success from another revision observation. Updated means
-the credential write was acknowledged, not that remote provider authentication succeeded.
+the credential write was acknowledged, not that remote authentication succeeded.
 
 Normal credential close is `seal()` → `cancel_pending_credentials()` → await and
 finish any claimed write in the existing host owner → stop and await `serve`.
@@ -185,3 +193,16 @@ Capture returns the original `trove_browser_contract::Capture`. Dropping a local
 client does not release the host's active slot before its admitted browser work
 has settled. Capture CLI SIGINT/SIGTERM requests cancellation and awaits the result;
 no new database, Provider or task owner is introduced.
+
+## Native credential collection
+
+`native::Client::credentials` uses the same private profile socket, explicit
+`Selection`, single-operation owner, cancellation/drain and frame bounds as
+capture. The request contains the existing `CredentialTarget`, exact page URL,
+request ID and deadline. Both the extension and Rust validate provider/origin;
+Rust also binds the response to the original session/request/provider and expiry.
+There is no native CLI command that dumps credential material to stdout or files.
+Management's `trove credential browser` performs the original typed CAS directly.
+An installed frontend alone is not proof that the native host or Management update
+has been built, installed, saved or authenticated. Central Rust/native and actual
+Chrome checks remain required for those separate conclusions.

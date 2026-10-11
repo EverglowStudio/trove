@@ -26,10 +26,11 @@ tasks, validation and byte reads remain in Rust. See [the native wire](../native
 
 Sign-in cookies are off by default. An explicit Trove request can include them only
 when the cookies API and that site's permission have already been granted. They are
-read from the actual tab's cookie store and only for same-origin URLs. There is no
-automatic credential update, download or publication. Existing explicit account
-updates and manual file selections remain under **Account sign-in updates and
-manual selections**; automatic capture does not fall back to those operations.
+read from the actual tab's cookie store and only for same-origin URLs. Explicit
+account updates now use the same native connection. The manual loopback inbox
+remains a separate host API under **Account sign-in updates and manual selections**;
+automatic capture does not fall back to it. No background sign-in collection,
+download or publication is started merely by opening a page.
 
 ## Explicit manual selection
 
@@ -79,16 +80,47 @@ creates a new ID. A validated receipt releases the controls for an explicit new
 selection. Remove pending handoff revokes only an unclaimed capture. It never
 claims to cancel a task already running on NAS.
 
-## Update site sign-in (X)
+## Update site sign-in (0.4.0)
 
-`credentials.js` owns the fixed target, payload and receipt validation; `popup.js`
-only connects it to controls. Requests use only `http://127.0.0.1:19281`, the
-existing Bearer token, no-store caching, redirect rejection and 15-second HTTP
-timeouts. `POST /v1/browser/credentials` sends exactly version, request/session
-UUIDs, provider, exact HTTPS origin, capture/expiry times and `{cookie,user_agent}`.
-The encoded envelope is at most 32,768 bytes; its fresh window is at most five
-minutes and ends no later than the target authorization. It contains no route,
-arbitrary endpoint, source bag or expected-revision override.
+The normal flow is host-initiated through the existing native port. Trove selects
+an explicit Account, native browser profile, tab and exact HTTPS page URL. The
+extension receives that fixed `CredentialTarget`; account/node/revisions never
+come from page content. No connection code, Scan or Send is needed. Reloading the
+extension reconnects transport but does not replay a credential update. An updated
+native host and Management RPC server are required for the new provider shapes.
+The v1 startup hello and existing capture requests are unchanged; installing this
+frontend first does not upgrade the native host or Management server.
+
+Chrome requires `cookies` and the exact page origin. Dynamic-header providers also
+require optional `webRequest`; the popup displays every requested origin before
+the **Allow this site** gesture. Enable the sign-in checkbox for this grant.
+The manifest's existing optional HTTP/HTTPS wildcard declarations serve generic
+page capture; the code never requests a wildcard grant or all-site access.
+Each origin below becomes an exact `https://HOST/*` grant; alternatives refer to
+the selected page, not a simultaneous grant of every alias.
+
+top-frame tab, its page initiator, and the fixed provider API path during this one
+authorization. Keep the page open and use the website normally if it has no current
+API traffic. No cached header, speculative login request, automatic reload, retry,
+POST, arbitrary-origin listener, storage scraping or permission bypass is used.
+An unsuccessful response, challenge, cancellation or deadline fails the operation;
+all listeners and pending material are removed. A successful request observation
+alone does not authenticate the Trove Account.
+
+The native response carries the existing bounded `CredentialRefresh` in memory,
+with the exact request/session/provider/origin and authorization deadline. Only
+the original Management credential CAS saves it, preserving unrelated context.
+No credential file or second store is created. An update acknowledges storage
+only: it does not authenticate the Account.remote_id or establish an entitlement.
+Errors contain fixed codes and no session values. Cancellation drains an in-flight
+Chrome call; lost replies never authorize automatic resend.
+
+The optional loopback host API uses the same fields and provider validation. Its
+popup displays the fixed target before an explicit update. The receiver serves
+either media capture or one fixed credential target; a missing target endpoint
+does not disable media capture. Requests keep the existing local endpoint, Bearer,
+no-store, redirect rejection and 15-second timeout. The manual-flow receipt rules
+below apply only to that loopback inbox; native updates use the CLI receipt.
 
 Before the single POST, trusted `chrome.storage.session` saves only
 `credentialPending = {request_id, session_id, expires_at_ms, token}`. Here expiry
@@ -121,13 +153,22 @@ authentication still require separate authorized runtime verification.
 Pure Node contracts (synthetic Chrome API/DOM adapters, no browser or network):
 
 ```sh
-node --test browser-helper/extension/tests/credentials.test.mjs browser-helper/extension/tests/popup-credentials.test.mjs
+node --test --test-reporter=dot \
+  browser-helper/extension/tests/protocol.test.mjs \
+  browser-helper/extension/tests/credentials.test.mjs \
+  browser-helper/extension/tests/popup-credentials.test.mjs \
+  browser-helper/extension/tests/native-session.test.mjs \
+  browser-helper/extension/tests/native-background.test.mjs \
+  browser-helper/extension/tests/native-credentials.test.mjs \
+  browser-helper/extension/tests/provider-credentials.test.mjs \
+  browser-helper/extension/tests/credential-requests.test.mjs \
+  browser-helper/extension/tests/native-permissions.test.mjs
 ```
 
 These exercise the actual credential module and popup control handlers. The
 original media browser contract also serves `credentials.js`; its assertions and
-timeouts are unchanged. The source worker prepared these contracts and performed
-syntax/static checks only, without executing tests or loading an extension.
+timeouts are unchanged. The contracts use synthetic data only; passing them does not establish installed
+Chrome permissions or upstream authentication.
 
 Central validation after authorized compilation of the receiver:
 
@@ -170,11 +211,12 @@ without visiting a private account. The source worker did not start this fixture
 
 Actual extension loading, optional permission prompts, current Chrome behavior,
 authorized account capture, Mac-to-NAS forwarding and real NAS downloads remain
-central verification. This worker did not run a browser or any tests.
+central verification. The credential implementation was checked with pure Node
+contracts; no browser, real cookie or upstream authentication was exercised.
 
 ## Native transport contracts
 
-`node --test browser-helper/extension/tests/native-session.test.mjs browser-helper/extension/tests/native-background.test.mjs`
+`node --test browser-helper/extension/tests/native-session.test.mjs browser-helper/extension/tests/native-background.test.mjs browser-helper/extension/tests/native-credentials.test.mjs`
 executes the actual native session and worker modules with synthetic Chrome API
 adapters. It covers exact-page selection, default cookie exclusion, same-store
 cookie scope, permission revocation, deadlines, duplicates, bounds, cancellation

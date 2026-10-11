@@ -53,7 +53,7 @@ function renderControls() {
     "credential-account": target ? `${target.account_label} (${target.account_id})` : "",
     "credential-remote": target?.remote_id, "credential-provider": target?.provider,
     "credential-node": target?.node_id, "credential-origin": credentials.tab?.origin
-      ?? (credentials.pending?.session_id === target?.session_id ? "No new capture; query the original request." : "Open an authorized HTTPS tab."),
+      ?? (credentials.pending?.session_id === target?.session_id ? "No new capture; query the original request." : "Open the authorized provider's HTTPS page."),
     "credential-expiry": target ? new Date(target.expires_at_ms).toLocaleString() : ""
   })) element(id).textContent = value ?? "";
   element("update-credentials").disabled = busy || Boolean(pending) || mode !== "credentials" || !credentials.canUpdate;

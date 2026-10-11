@@ -3,13 +3,8 @@
 
 use crate::{api, rpc::UnixClient};
 
-mod automatic;
 pub(crate) mod dto;
 mod native;
-pub use automatic::{
-    AutomaticBindingStatus, AutomaticCollection, AutomaticError, AutomaticFailure,
-    AutomaticSession, AutomaticSnapshot, SiteAuthentication,
-};
 use connectrpc::{ConnectError, ErrorCode as Code, client::CallOptions};
 use futures::{FutureExt, future::BoxFuture};
 pub use native::{NativeConfig, refresh_native};
@@ -84,9 +79,6 @@ impl Error {
                 }
                 trove_browser_helper::native::Error::Cancelled => ReceiptCode::Canceled,
                 trove_browser_helper::native::Error::Expired => ReceiptCode::DeadlineExceeded,
-                trove_browser_helper::native::Error::ResourceExhausted => {
-                    ReceiptCode::ResourceExhausted
-                }
                 trove_browser_helper::native::Error::InvalidRequest => ReceiptCode::InvalidArgument,
                 trove_browser_helper::native::Error::Protocol => ReceiptCode::DataLoss,
                 _ => ReceiptCode::Unavailable,
@@ -406,14 +398,6 @@ async fn prepare_target(
         .await
         .map_err(|error| Error::Rpc(Arc::new(error)))?
         .into_owned();
-    target_from_binding(binding, account_id, lifetime_ms)
-}
-
-fn target_from_binding(
-    binding: api::BrowserCredentialBinding,
-    account_id: &str,
-    lifetime_ms: u64,
-) -> Result<CredentialTarget> {
     let account = binding
         .account
         .into_option()
@@ -422,20 +406,12 @@ fn target_from_binding(
         .credential
         .into_option()
         .ok_or(Error::Invalid("missing credential status"))?;
-    if account.id != account_id || !account.enabled {
+    if account.id != account_id
+        || !trove_browser_contract::credential::supported_provider(&account.provider)
+        || !account.enabled
+    {
         return Err(Error::Invalid("account binding differs"));
     }
-    let rule_ref = dto::rule_contract(
-        binding
-            .rule
-            .into_option()
-            .ok_or(Error::Invalid("missing browser rule"))?,
-    );
-    if binding.collection_json.len() > trove_browser_contract::rules::MAX_COLLECTION_BYTES {
-        return Err(Error::Invalid("browser collection exceeds budget"));
-    }
-    let collection = serde_json::from_slice(&binding.collection_json)
-        .map_err(|_| Error::Invalid("invalid browser collection"))?;
     let expires_at_ms = now()?
         .checked_add(lifetime_ms)
         .ok_or(Error::Invalid("clock overflow"))?;
@@ -450,8 +426,6 @@ fn target_from_binding(
         account_revision: binding.account_revision.to_string(),
         credential_revision: credential.revision.to_string(),
         expires_at_ms,
-        rule_ref,
-        collection,
     };
     target
         .validate(now()?)
@@ -464,25 +438,15 @@ async fn write_refresh(
     target: &CredentialTarget,
     request: CredentialRefresh,
 ) -> Result<u64> {
-    let request = refresh_request(target, request)?;
-    let status = client
-        .refresh_browser_credential_with_options(
-            request,
-            CallOptions::default().with_timeout(RPC_TIMEOUT),
-        )
-        .await
-        .map_err(|error| Error::Rpc(Arc::new(error)))?
-        .into_owned();
-    confirmed_revision(target, status)
-}
-
-fn refresh_request(
-    target: &CredentialTarget,
-    request: CredentialRefresh,
-) -> Result<api::RefreshBrowserCredentialRequest> {
     request
-        .validate_for(target, now()?)
-        .map_err(|_| Error::Invalid("invalid or expired browser session binding"))?;
+        .validate(now()?)
+        .map_err(|_| Error::Invalid("invalid or expired browser session"))?;
+    if request.session_id != target.session_id
+        || request.provider != target.provider
+        || request.expires_at_ms > target.expires_at_ms
+    {
+        return Err(Error::Invalid("browser session binding differs"));
+    }
     let expected = target
         .credential_revision
         .parse::<u64>()
@@ -491,27 +455,25 @@ fn refresh_request(
         .account_revision
         .parse::<u64>()
         .map_err(|_| Error::Invalid("account revision"))?;
-    let refresh_json = request
-        .encode(now()?)
-        .map_err(|_| Error::Invalid("invalid browser refresh envelope"))?;
-    Ok(api::RefreshBrowserCredentialRequest {
+    let credential = dto::encode(&target.provider, &request.origin, request.session)
+        .map_err(|_| Error::Invalid("unsupported credential provider or session shape"))?;
+    let request = api::RefreshBrowserCredentialRequest {
         account_id: target.account_id.clone(),
         expected_node_id: target.node_id.clone(),
         expected_account_revision: account_revision,
         expected_credential_revision: expected,
-        refresh_json,
+        credential: Some(credential),
         ..Default::default()
-    })
-}
-
-fn confirmed_revision(target: &CredentialTarget, status: api::CredentialStatus) -> Result<u64> {
-    let expected = target
-        .credential_revision
-        .parse::<u64>()
-        .map_err(|_| Error::Invalid("credential revision"))?;
-    if !status.present
-        || (status.revision != expected && expected.checked_add(1) != Some(status.revision))
-    {
+    };
+    let status = client
+        .refresh_browser_credential_with_options(
+            request,
+            CallOptions::default().with_timeout(RPC_TIMEOUT),
+        )
+        .await
+        .map_err(|error| Error::Rpc(Arc::new(error)))?
+        .into_owned();
+    if !status.present || expected.checked_add(1) != Some(status.revision) {
         return Err(Error::Rpc(Arc::new(ConnectError::data_loss(
             "credential update receipt differs",
         ))));

@@ -65,3 +65,9 @@ actual claim and retains its permit until the entire ingest execution joins.
 Management additionally rejects inputs and complete contexts above 64 KiB.
 The standalone receiver and browser provider retain their existing default
 features, protocol budgets, provider pins and read/version behavior.
+
+## Explicit browser credential refresh
+
+The DTO is shared by explicit native collection and the existing loopback inbox.
+It introduces no credential store or upstream verification. Only a Management CAS
+acknowledgment can report Updated; that state does not authenticate Account.remote_id.

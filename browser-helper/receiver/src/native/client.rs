@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
-use trove_browser_contract::Capture;
+use trove_browser_contract::{Capture, CredentialRefresh, CredentialTarget};
 use uuid::Uuid;
 
 use super::{
@@ -130,6 +130,32 @@ impl Client {
         request.validate(wire::now()?)?;
         match self.exchange(&selected.browser_id, &request, stop).await? {
             Outcome::Capture { capture } => Ok(*capture),
+            Outcome::Error { code } => Err(code),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    /// Collect one authorized account's session from an explicit profile/tab.
+    /// The result is private transport material, never proof of authentication.
+    pub async fn credentials(
+        &self,
+        request_id: &str,
+        page_url: &str,
+        expires_at_ms: u64,
+        target: CredentialTarget,
+        selected: &Selection,
+        stop: &CancellationToken,
+    ) -> Result<CredentialRefresh, Error> {
+        let request = Request::Credentials {
+            version: 1,
+            request_id: request_id.to_owned(),
+            page_url: page_url.to_owned(),
+            tab_id: selected.tab_id,
+            target: Box::new(target),
+            expires_at_ms,
+        };
+        match self.exchange(&selected.browser_id, &request, stop).await? {
+            Outcome::Credentials { refresh } => Ok(*refresh),
             Outcome::Error { code } => Err(code),
             _ => Err(Error::Protocol),
         }
