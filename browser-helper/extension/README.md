@@ -98,13 +98,20 @@ It clears when another request starts or the native connection closes; opening
 the popup does not repeat collection. Saving a sign-in still does not prove that
 the provider has authenticated it.
 
-Chrome requires `cookies` and the exact page origin. Dynamic-header providers also
+Chrome requires `cookies` and the exact page origin. Cookie-only providers also
+request exact parent domains up to the supported site root, in both HTTP and
+HTTPS schemes: Chrome filters each cookie using its domain and Secure attribute,
+even when a non-Secure cookie accompanies an HTTPS page. Collection still uses
+the authorized HTTPS page URL and its exact cookie store; these grants do not
+send a request or transmit credentials over HTTP. Sibling subdomains and public
+suffixes are not requested. Dynamic-header providers also
 require optional `webRequest`; the popup displays every requested origin before
 the **Allow this site** gesture. Enable the sign-in checkbox for this grant.
 The manifest's existing optional HTTP/HTTPS wildcard declarations serve generic
 page capture; the code never requests a wildcard grant or all-site access.
-Each origin below becomes an exact `https://HOST/*` grant; alternatives refer to
-the selected page, not a simultaneous grant of every alias.
+Dynamic-header origins below remain exact `https://HOST/*` grants. Alternatives
+refer to the selected page, not a simultaneous grant of every alias. Cookie-only
+grants include the exact ancestors described above, never wildcard hostnames.
 
 top-frame tab, its page initiator, and the fixed provider API path during this one
 authorization. Keep the page open and use the website normally if it has no current
