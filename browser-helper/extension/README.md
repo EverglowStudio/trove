@@ -80,7 +80,7 @@ creates a new ID. A validated receipt releases the controls for an explicit new
 selection. Remove pending handoff revokes only an unclaimed capture. It never
 claims to cancel a task already running on NAS.
 
-## Update site sign-in (0.4.1)
+## Update site sign-in (0.4.2)
 
 The normal flow is host-initiated through the existing native port. Trove selects
 an explicit Account, native browser profile, tab and exact HTTPS page URL. The
@@ -90,6 +90,13 @@ extension reconnects transport but does not replay a credential update. An updat
 native host and Management RPC server are required for the new provider shapes.
 The v1 startup hello and existing capture requests are unchanged; installing this
 frontend first does not upgrade the native host or Management server.
+
+After a request fails, reopening the popup shows a fixed explanation for the
+most recent failure, such as a missing session cookie, unsupported cookie scope
+or a Chrome API failure. This status contains no cookie values or page details.
+It clears when another request starts or the native connection closes; opening
+the popup does not repeat collection. Saving a sign-in still does not prove that
+the provider has authenticated it.
 
 Chrome requires `cookies` and the exact page origin. Dynamic-header providers also
 require optional `webRequest`; the popup displays every requested origin before
