@@ -6,7 +6,7 @@ use trove_core::library::preview::{
     PreviewFinished, PreviewOperation, PreviewReady, PreviewRequest, ReadyPreview, ReadyTile,
     THUMBNAIL_MAX_EDGE,
 };
-use weft_core::{CancellationToken, ConnectError};
+use weft_core::{CancellationToken, ConnectError, files::FileUse};
 use weft_media_derive::ReadyDerivation;
 
 pub(super) type Completion = Shared<BoxFuture<'static, Result<ReadyDerivation>>>;
@@ -56,6 +56,7 @@ pub struct PreviewRun {
 pub(super) fn admit<F, Fut>(
     shared: &Arc<Mutex<State>>,
     operation: PreviewOperation,
+    file_use: FileUse,
     execute: F,
 ) -> Result<PreviewRun>
 where
@@ -71,6 +72,9 @@ where
     // The task starts while the slot lock is held, and cannot publish completion
     // until registration finishes. No handler owns its JoinHandle exclusively.
     let task = tokio::spawn(async move {
+        // Captured before spawn; observers never own the sole CAS guard.
+        // Keep it through the original failure/completed/slot bookkeeping below.
+        let _file_use = file_use;
         let result = AssertUnwindSafe(execute(cancelled))
             .catch_unwind()
             .await

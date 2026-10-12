@@ -535,6 +535,7 @@ async fn actual_m08_to_m10_ready_becomes_preview_and_completed_reuse_keeps_linea
             tools,
         },
         executable,
+        h.host.files().files().acquire_use().await.unwrap(),
     )
     .unwrap()
     .wait()

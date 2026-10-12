@@ -1,0 +1,120 @@
+// Placement control only; bytes and credentials stay on their original services.
+syntax = "proto3";
+package trove.placement.v1;
+import "trove/management/v1/management.proto";
+import "retention.proto";
+import "remote_remux.proto";
+
+message Scope {
+  string execution_node_id = 1;
+  trove.management.v1.PublicationItemSpace space = 2;
+}
+message Empty {}
+message StreamCopy { repeated uint32 streams = 1; }
+message Intent {
+  trove.retention.v1.PlacementKey key = 1;
+  string source_id = 2;
+  uint64 expected_source_revision = 3;
+  optional string association_id = 4;
+  string artifact = 5;
+  uint64 max_file_bytes = 6;
+  trove.management.v1.PublicationSourceTarget expected_root = 7;
+  repeated string save_node_ids = 8;
+  oneof processing { Empty original = 9; StreamCopy mp4_stream_copy = 10; }
+}
+message SubmitRequest { Scope expected = 1; Intent intent = 2; }
+message KeyRequest { Scope expected = 1; trove.retention.v1.PlacementKey key = 2; }
+// An account reference, never credentials, context JSON, or a plugin path.
+message RunOptions {
+  oneof identity { Empty anonymous = 1; string account_id = 2; }
+  trove.management.v1.RouteChoice route = 3;
+}
+message RunRequest { KeyRequest placement = 1; RunOptions options = 2; }
+
+message PreparedRemux {
+  trove.retention.v1.PublishedFile original = 1;
+  trove.library.remux.v1.RemuxRequest request = 2;
+  trove.management.v1.PublicationSubmitJob publication = 3;
+  string recipe_key = 4;
+}
+enum SavePhase {
+  SAVE_PHASE_UNSPECIFIED = 0;
+  SAVE_PHASE_PENDING = 1;
+  SAVE_PHASE_ENSURING = 2;
+  SAVE_PHASE_RETAINED = 3;
+  SAVE_PHASE_FAILED = 4;
+  SAVE_PHASE_CANCELLED = 5;
+}
+message SaveTarget {
+  string node_id = 1;
+  SavePhase phase = 2;
+  optional string request_digest = 3;
+  trove.retention.v1.RetentionReceipt receipt = 4;
+  optional trove.retention.v1.RetentionFailure first_error = 5;
+}
+enum ReleaseRefusal {
+  RELEASE_REFUSAL_UNSPECIFIED = 0;
+  RELEASE_REFUSAL_TARGETS_NOT_FRESH = 1;
+  RELEASE_REFUSAL_LOCAL_RETENTION = 2;
+  RELEASE_REFUSAL_SELECTED = 3;
+  RELEASE_REFUSAL_SHARED_REFERENCE = 4;
+  RELEASE_REFUSAL_RECOVERY_OBLIGATION = 5;
+  RELEASE_REFUSAL_BUSY = 6;
+  RELEASE_REFUSAL_CONFLICT = 7;
+  RELEASE_REFUSAL_COVERAGE_UNPROVEN = 8;
+  RELEASE_REFUSAL_RECOVERY_REQUIRED = 9;
+  RELEASE_REFUSAL_INTEGRITY = 10;
+  RELEASE_REFUSAL_STORAGE = 11;
+  RELEASE_REFUSAL_CANCELLED = 12;
+  RELEASE_REFUSAL_CLOSED = 13;
+  RELEASE_REFUSAL_CAPACITY = 14;
+}
+// Read-only historical projection. No release method exists on this service.
+message ReleaseRecord {
+  trove.retention.v1.PlacementKey key = 1;
+  string placement_digest = 2;
+  string p12_digest = 3;
+  trove.retention.v1.PublishedFile output = 4;
+  string space_epoch = 5;
+  repeated trove.retention.v1.RetentionReceipt receipts = 6;
+  optional ReleaseRefusal first_error = 7;
+  optional ReleaseRefusal last_refusal = 8;
+}
+message Release {
+  oneof state { Empty pending = 1; ReleaseRecord prepared = 2; ReleaseRecord released = 3; }
+}
+message PlacementSnapshot {
+  Intent intent = 1;
+  string placement_digest = 2;
+  string p12_digest = 3;
+  oneof processing {
+    Empty pending = 4;
+    trove.retention.v1.PublishedFile original_ready = 5;
+    PreparedRemux remux_prepared = 6;
+    trove.retention.v1.FixedArtifact fixed = 7;
+  }
+  repeated SaveTarget saves = 8;
+  Release release = 9;
+}
+message Snapshot {
+  PlacementSnapshot placement = 1;
+  trove.management.v1.Job job = 2;
+  // Optional live owned failure. It is not invented from P12 state after restart.
+  trove.retention.v1.Failure execution_failure = 3;
+}
+message Finished {
+  trove.retention.v1.PlacementKey key = 1;
+  oneof outcome { trove.management.v1.Job job = 2; trove.retention.v1.Failure failed = 3; }
+}
+message Event {
+  oneof event { trove.retention.v1.PlacementKey accepted = 1; Finished finished = 2; }
+}
+service PlacementControl {
+  rpc Submit(SubmitRequest) returns (PlacementSnapshot);
+  // Accepted -> Finished -> normal EOF. Dropping this observer never cancels.
+  rpc Run(RunRequest) returns (stream Event);
+  // Read-only durable projection, not a live join or a fresh retention receipt.
+  rpc Get(KeyRequest) returns (Snapshot);
+  // Existing command-scoped Management cancellation and its original owned join.
+  rpc CancelAndWait(KeyRequest) returns (Finished);
+}

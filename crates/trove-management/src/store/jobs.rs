@@ -5,6 +5,7 @@ use weft_storage::{
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
     pub source_id: String,
     pub source_revision: u64,
@@ -78,7 +79,7 @@ impl ManagementStore {
                 if row.digest != digest {
                     return Err(Error::Conflict);
                 }
-                let binding: Binding = decode_binding(&row.payload)?;
+                let binding = binding_projection::decode(&row)?;
                 if binding.request.target_node != source.execution_node_id {
                     return Err(Error::Conflict);
                 }
@@ -153,14 +154,16 @@ impl ManagementStore {
                     &binding.request,
                 )?);
             }
-            binding::Entity::insert(binding::ActiveModel {
+            let mut row = binding::ActiveModel {
                 command_id: Set(submit.command_id),
                 digest: Set(digest),
                 source_id: Set(submit.source_id),
-                payload: Set(encode_binding(&binding)?),
-            })
-            .exec_without_returning(&tx)
-            .await?;
+                ..Default::default()
+            };
+            binding_projection::set(&mut row, &binding)?;
+            binding::Entity::insert(row)
+                .exec_without_returning(&tx)
+                .await?;
             Ok(binding)
         }
         .await;
@@ -187,25 +190,21 @@ impl ManagementStore {
     }
 
     pub(crate) async fn binding(&self, command_id: &str) -> Result<Binding> {
+        self.binding_connection(&self.connection, command_id).await
+    }
+
+    pub(crate) async fn binding_connection(
+        &self,
+        connection: &impl ConnectionTrait,
+        command_id: &str,
+    ) -> Result<Binding> {
         uuid(command_id)?;
         let row = binding::Entity::find_by_id(command_id.to_owned())
-            .one(&self.connection)
+            .one(connection)
             .await?
             .ok_or(Error::NotFound)?;
-        let value: Binding = decode_binding(&row.payload)?;
-        if value.request.key != job_key(command_id)? || value.source_id != row.source_id {
-            return Err(Error::Schema);
-        }
-        value.request.validate()?;
-        if let Some(placement) = &value.placement {
-            placement.validate_binding(&value)?;
-            if row.digest != placement.placement_digest {
-                return Err(Error::Schema);
-            }
-        } else if value.request.expected_root.is_some() {
-            return Err(Error::Schema);
-        }
-        let source = read(&self.connection, "source", &value.source_id).await?;
+        let value = binding_projection::decode(&row)?;
+        let source = read(connection, "source", &value.source_id).await?;
         let Some(record::Value::Source(source)) = source.value else {
             return Err(Error::Schema);
         };
@@ -236,6 +235,11 @@ pub(crate) fn decode_binding(bytes: &[u8]) -> Result<Binding> {
     }
     let binding: Binding = serde_json::from_slice(bytes).map_err(|_| Error::Schema)?;
     if binding.placement.is_none() && bytes.len() > MAX_RECORD_BYTES {
+        return Err(Error::Schema);
+    }
+    // M5 reads only the exact persisted encoding. This also rejects ignored
+    // unknown fields in nested external types and noncanonical envelopes.
+    if encode_binding(&binding).map_err(|_| Error::Schema)? != bytes {
         return Err(Error::Schema);
     }
     Ok(binding)

@@ -94,6 +94,7 @@ impl Input {
             self.tools.identity.clone(),
             self.config.clone(),
             self.tools.executable.clone(),
+            verify::acquire_use(&self.owner).await?,
         )
         .map_err(failure::derivation)?;
         let result = tokio::select! { biased;
@@ -137,6 +138,7 @@ impl Input {
             submitted,
             self.config.clone(),
             self.tools.executable.clone(),
+            verify::acquire_use(&self.owner).await?,
         )
         .map_err(failure::derivation)?;
         tokio::select! { biased;

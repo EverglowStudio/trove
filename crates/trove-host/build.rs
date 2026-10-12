@@ -15,4 +15,18 @@ fn main() {
         .generate_json(true)
         .compile()
         .expect("generate Trove retention control protocol");
+    // Job belongs to Management. Mark it external so buffa skips the orphan
+    // From<Job> for Option<finished::Outcome> impl without changing the wire.
+    let mut placement_types = connectrpc_build::CodeGenConfig::default();
+    placement_types.extern_paths.push((
+        ".trove.management.v1.Job".into(),
+        "::trove_management::api::Job".into(),
+    ));
+    connectrpc_build::Config::new()
+        .buffa_config(placement_types)
+        .files(&["proto/placement.proto"])
+        .includes(&["proto", "../../proto", "../trove-core/proto"])
+        .generate_json(true)
+        .compile()
+        .expect("generate Trove placement control protocol");
 }

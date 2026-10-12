@@ -1,6 +1,9 @@
 //! Bounded placement processing over the existing Management/P12/RemoteRemux owner.
+pub mod control;
 mod processing;
+pub mod release;
 pub mod replication;
+pub(crate) use release::recover_prepared;
 
 use std::sync::Arc;
 use trove_management::{
@@ -11,23 +14,46 @@ use trove_management::{
 use weft_core::service::Owner;
 use weft_ingest::IngestRuntime;
 
-/// Same-node composition only. Host/NAS construction supplies its existing
-/// instances; remote control must call that node's explicitly authorized router.
+/// The actual checked startup branch, carried only inside this product crate.
+#[derive(Clone, Copy)]
+pub(crate) enum CasOrigin {
+    Internal,
+    External,
+    Nas,
+}
+
+/// Same-instance composition from the original TroveHost lifetime owners.
+/// External CAS placement remains usable, but normal release stays closed.
 pub struct ExecutionPlacement {
     management: Arc<Management>,
+    cas_origin: CasOrigin,
     processor: Arc<processing::Processor>,
     replication: Option<Arc<replication::Replication>>,
 }
 
 impl ExecutionPlacement {
-    pub fn new(
+    /// Compose the original NAS services. The caller must supply one checked
+    /// Management/Owner/Ingest lifetime, with its already enabled remux service.
+    /// NAS provenance never passes the internal SQLite source-release gate.
+    pub fn for_nas(
         management: Arc<Management>,
         owner: Arc<Owner>,
         ingest: Arc<IngestRuntime>,
         remux: Option<Arc<crate::remote_remux::RemoteRemux>>,
     ) -> Self {
+        Self::new(management, owner, ingest, remux, CasOrigin::Nas)
+    }
+
+    pub(crate) fn new(
+        management: Arc<Management>,
+        owner: Arc<Owner>,
+        ingest: Arc<IngestRuntime>,
+        remux: Option<Arc<crate::remote_remux::RemoteRemux>>,
+        cas_origin: CasOrigin,
+    ) -> Self {
         Self {
             management,
+            cas_origin,
             replication: None,
             processor: Arc::new(processing::Processor {
                 owner,
@@ -76,7 +102,23 @@ impl ExecutionPlacement {
                 Some(replication) => replication.clone(),
                 None => self.processor.clone(),
             };
-        self.management.start_placement(key, start, processor).await
+        // Acquire from this processor's Owner before Management can admit work.
+        // Neither the Host nor Management admission mutex is held across this await.
+        let file_use = self
+            .processor
+            .owner
+            .files()
+            .map_err(|error| {
+                trove_management::Error::Plugin(weft_plugin_host::Error::Rpc(Arc::new(error)))
+            })?
+            .acquire_use()
+            .await
+            .map_err(|error| {
+                trove_management::Error::Ingest(weft_ingest::Error::Cas(Arc::new(error)))
+            })?;
+        self.management
+            .start_placement(key, start, (processor, file_use))
+            .await
     }
 
     pub async fn snapshot(&self, key: &PlacementKey) -> Result<PlacementSnapshot> {

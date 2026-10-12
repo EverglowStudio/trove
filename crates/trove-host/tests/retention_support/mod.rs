@@ -221,13 +221,14 @@ impl Fixture {
             vec![Arc::new(self.local()), remote],
         )
         .unwrap();
+        let file_use = self.e.host.files().owner().files().unwrap().acquire_use().await.unwrap();
         self.e
             .host
             .management()
             .start_placement(
                 &self.request.artifact.key,
                 b::start(&self.request.artifact.key),
-                Arc::new(processor),
+                (Arc::new(processor), file_use),
             )
             .await
             .unwrap()

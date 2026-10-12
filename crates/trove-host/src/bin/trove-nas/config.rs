@@ -1,4 +1,6 @@
 use crate::p19_support::{Error, Result, private_file};
+#[path = "execution.rs"]
+pub mod execution;
 use serde::Deserialize;
 use std::{
     net::SocketAddr,
@@ -20,6 +22,8 @@ pub struct Config {
     pub staging_bytes: u64,
     pub log_filter: String,
     pub routes: Option<Routes>,
+    pub retention: Option<super::retention::Config>,
+    pub execution: Option<execution::Config>,
     pub writeback: Option<crate::p19_writeback::config::ReceiverConfig>,
 }
 
@@ -67,6 +71,12 @@ impl Config {
                 "verified archive and loopback route controller required",
             ));
         }
+        if let Some(retention) = &self.retention {
+            retention.validate(&self.workspace_id)?;
+        }
+        if let Some(execution) = &self.execution {
+            execution.validate(&self.workspace_id)?;
+        }
         if let Some(writeback) = &self.writeback {
             writeback.validate()?;
             if writeback.workspace_id != self.workspace_id {
@@ -90,11 +100,19 @@ impl Config {
         Ok(url.to_owned())
     }
 
-    pub fn lan(&self) -> Result<weft_core::lan::LanConfig> {
+    pub fn lan(
+        &self,
+    ) -> Result<(
+        weft_core::lan::LanConfig,
+        Option<trove_management::rpc::Authorizer>,
+    )> {
         let cert = private_file::read(&self.tls_cert_file, 64 * 1024, false)?;
         let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
         let token = private_file::text(&self.token_file, 514, true)?;
-        Ok(weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?)
+        let lan = weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?;
+        let authorize = (self.retention.is_some() || self.execution.is_some())
+            .then(|| super::retention::authorizer(&token));
+        Ok((lan, authorize))
     }
 
     pub fn ingest(&self) -> weft_ingest::Config {

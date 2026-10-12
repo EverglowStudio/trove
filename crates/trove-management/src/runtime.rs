@@ -5,6 +5,8 @@ mod controls;
 pub(crate) mod execution;
 mod external;
 mod progress;
+#[path = "placement/release/admission.rs"]
+mod release_admission;
 pub use progress::JobProgressStream;
 
 use crate::{

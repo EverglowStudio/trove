@@ -66,7 +66,7 @@ async fn local_and_remote_use_same_item_full_bytes_and_durable_receipts_without_
     );
     let second = f
         .receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -189,7 +189,7 @@ async fn historical_receipt_cannot_certify_corrupt_or_truncated_bytes_after_reop
         let mut f = Fixture::new(false, true).await;
         let retained = f
             .receiver()
-            .start(f.request.clone())
+            .start(f.request.clone()).await
             .unwrap()
             .wait()
             .await
@@ -223,7 +223,7 @@ async fn historical_receipt_cannot_certify_corrupt_or_truncated_bytes_after_reop
         );
         assert!(
             f.receiver()
-                .start(f.request.clone())
+                .start(f.request.clone()).await
                 .unwrap()
                 .wait()
                 .await
@@ -242,7 +242,7 @@ async fn missing_object_is_retransferred_instead_of_accepting_historical_retaine
     let f = Fixture::new(false, true).await;
     let before = f
         .receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -261,7 +261,7 @@ async fn missing_object_is_retransferred_instead_of_accepting_historical_retaine
     );
     let after = f
         .receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -278,7 +278,7 @@ async fn rejects_wrong_node_scope_reverse_pair_fence_and_changed_payload() {
     wrong.target_node_id = "wrong-node".into();
     wrong.save_node_ids.push(wrong.target_node_id.clone());
     wrong.save_node_ids.sort();
-    assert!(f.receiver().start(wrong).is_err());
+    assert!(f.receiver().start(wrong).await.is_err());
     let mut access = f.access();
     access.reverse_pairing_id = None;
     assert!(
@@ -289,7 +289,7 @@ async fn rejects_wrong_node_scope_reverse_pair_fence_and_changed_payload() {
     assert!(
         RetentionReceiver::new(f.target.management(), f.target.files().owner(), access)
             .unwrap()
-            .start(f.request.clone())
+            .start(f.request.clone()).await
             .is_err()
     );
     let mut access = f.access();
@@ -298,7 +298,7 @@ async fn rejects_wrong_node_scope_reverse_pair_fence_and_changed_payload() {
         RetentionReceiver::new(f.target.management(), f.target.files().owner(), access).unwrap();
     assert!(
         missing
-            .start(f.request.clone())
+            .start(f.request.clone()).await
             .unwrap()
             .wait()
             .await
@@ -311,9 +311,9 @@ async fn rejects_wrong_node_scope_reverse_pair_fence_and_changed_payload() {
     wrong.artifact.output.required_applied[0].counter += 1;
     wrong.artifact.original = wrong.artifact.output.clone();
     // The prior failed run retains this key's digest at synchronous admission.
-    assert!(matches!(f.receiver().start(wrong), Err(Error::Conflict)));
+    assert!(matches!(f.receiver().start(wrong).await, Err(Error::Conflict)));
     f.receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -327,7 +327,7 @@ async fn wrong_same_hash_size_and_unapplied_metadata_never_commit_retained() {
     // The target has neither Item metadata nor content; a claim cannot create it.
     assert!(
         f.receiver()
-            .start(f.request.clone())
+            .start(f.request.clone()).await
             .unwrap()
             .wait()
             .await
@@ -344,7 +344,7 @@ async fn wrong_same_hash_size_and_unapplied_metadata_never_commit_retained() {
     f.lan.pair(&f.target.files().owner(), TOKEN).await;
     wait_metadata(&f.target.files().owner(), &f.request).await;
     f.receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -370,7 +370,7 @@ async fn wrong_same_hash_size_and_unapplied_metadata_never_commit_retained() {
 async fn explicit_cancel_joins_inflight_transfer_and_keeps_intent_for_retry() {
     let f = Fixture::new(true, true).await;
     let receiver = f.receiver();
-    let run = receiver.start(f.request.clone()).unwrap();
+    let run = receiver.start(f.request.clone()).await.unwrap();
     let gate = f.lan.gate.as_ref().unwrap();
     tokio::time::timeout(WAIT, gate.entered.cancelled())
         .await
@@ -390,7 +390,7 @@ async fn explicit_cancel_joins_inflight_transfer_and_keeps_intent_for_retry() {
     assert_eq!(cancelled.phase, RetentionPhase::Cancelled);
     assert!(cancelled.retained.is_none());
     receiver
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -402,7 +402,7 @@ async fn explicit_cancel_joins_inflight_transfer_and_keeps_intent_for_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_observers_do_not_cancel_but_management_close_joins_real_transfer() {
     let f = Fixture::new(true, true).await;
-    let run = f.receiver().start(f.request.clone()).unwrap();
+    let run = f.receiver().start(f.request.clone()).await.unwrap();
     let gate = f.lan.gate.as_ref().unwrap();
     tokio::time::timeout(WAIT, gate.entered.cancelled())
         .await
@@ -420,7 +420,7 @@ async fn dropped_observers_do_not_cancel_but_management_close_joins_real_transfe
     let closing = tokio::spawn(async move { target.close().await });
     tokio::time::timeout(WAIT, async {
         loop {
-            match f.receiver().start(f.request.clone()) {
+            match f.receiver().start(f.request.clone()).await {
                 Err(Error::Closed) => break,
                 Ok(observer) => drop(observer),
                 Err(error) => panic!("unexpected admission result: {error}"),
@@ -485,7 +485,7 @@ async fn cached_cas_same_hash_wrong_size_still_fails_exact_manifest_verification
     wait_metadata(&f.target.files().owner(), &wrong).await;
     let failure = f
         .receiver()
-        .start(wrong.clone())
+        .start(wrong.clone()).await
         .unwrap()
         .wait()
         .await
@@ -501,7 +501,7 @@ async fn cached_cas_same_hash_wrong_size_still_fails_exact_manifest_verification
 async fn real_wrong_bearer_and_wrong_expected_source_node_are_rejected_even_with_cached_bytes() {
     let f = Fixture::new(false, true).await;
     f.receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -514,7 +514,7 @@ async fn real_wrong_bearer_and_wrong_expected_source_node_are_rejected_even_with
         .await;
     let error = f
         .receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -542,7 +542,7 @@ async fn real_wrong_bearer_and_wrong_expected_source_node_are_rejected_even_with
         },
     )
     .unwrap();
-    assert!(receiver.start(wrong.clone()).unwrap().wait().await.is_err());
+    assert!(receiver.start(wrong.clone()).await.unwrap().wait().await.is_err());
     assert!(
         receiver
             .get_retention(&wrong.key())
@@ -557,7 +557,7 @@ async fn real_wrong_bearer_and_wrong_expected_source_node_are_rejected_even_with
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_version_replacement_during_actual_transfer_prevents_retention_commit() {
     let f = Fixture::new(true, true).await;
-    let run = f.receiver().start(f.request.clone()).unwrap();
+    let run = f.receiver().start(f.request.clone()).await.unwrap();
     let gate = f.lan.gate.as_ref().unwrap();
     tokio::time::timeout(WAIT, gate.entered.cancelled())
         .await
@@ -613,7 +613,7 @@ async fn unapplied_fence_is_rejected_before_any_file_transfer() {
     request.artifact.original = request.artifact.output.clone();
     assert!(
         f.receiver()
-            .start(request.clone())
+            .start(request.clone()).await
             .unwrap()
             .wait()
             .await
@@ -638,7 +638,7 @@ async fn unapplied_fence_is_rejected_before_any_file_transfer() {
 async fn drop_detaches_only_and_cancel_after_commit_preserves_retained() {
     let f = Fixture::new(true, true).await;
     let receiver = f.receiver();
-    let run = receiver.start(f.request.clone()).unwrap();
+    let run = receiver.start(f.request.clone()).await.unwrap();
     let gate = f.lan.gate.as_ref().unwrap();
     tokio::time::timeout(WAIT, gate.entered.cancelled())
         .await
@@ -673,7 +673,7 @@ async fn changed_version_or_artifact_cannot_rebind_a_retention_key() {
     let f = Fixture::new(false, true).await;
     let original = f
         .receiver()
-        .start(f.request.clone())
+        .start(f.request.clone()).await
         .unwrap()
         .wait()
         .await

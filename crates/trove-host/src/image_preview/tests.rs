@@ -1,6 +1,9 @@
 //! Source contracts for the actual admission/observer primitive. These gates
 //! represent completion barriers, not substitute media workers or Ready proofs.
+mod file_use;
+
 use super::{failure, operation};
+use file_use::Cas;
 use std::sync::{Arc, Mutex};
 use trove_core::library::preview::{
     ImageRegion, PreviewFailureCode as Code, PreviewOperation, PreviewRequest, ThumbnailRequest,
@@ -54,10 +57,11 @@ fn tile_identity() -> PreviewOperation {
 
 #[tokio::test]
 async fn detached_observer_signals_but_slot_stays_busy_until_actual_completion() {
+    let cas = Cas::open().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
     let (signaled, saw_signal) = tokio::sync::oneshot::channel();
     let (reap, reaped) = tokio::sync::oneshot::channel();
-    let run = operation::admit(&state, identity(), |stop| async move {
+    let run = operation::admit(&state, identity(), cas.acquire().await, |stop| async move {
         stop.cancelled().await;
         signaled.send(()).unwrap();
         reaped.await.unwrap();
@@ -91,9 +95,10 @@ async fn detached_observer_signals_but_slot_stays_busy_until_actual_completion()
 
 #[tokio::test]
 async fn terminal_is_shared_until_last_observer_releases_then_unknown_is_not_ack() {
+    let cas = Cas::open().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
     let id = identity();
-    let run = operation::admit(&state, id.clone(), |stop| async move {
+    let run = operation::admit(&state, id.clone(), cas.acquire().await, |stop| async move {
         stop.cancelled().await;
         Err(failure::failure(Code::Cancelled))
     })
@@ -117,9 +122,10 @@ async fn terminal_is_shared_until_last_observer_releases_then_unknown_is_not_ack
 
 #[tokio::test]
 async fn cancel_identity_covers_node_operation_scope_source_and_complete_item_file() {
+    let cas = Cas::open().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
     let id = identity();
-    let run = operation::admit(&state, id.clone(), |stop| async move {
+    let run = operation::admit(&state, id.clone(), cas.acquire().await, |stop| async move {
         stop.cancelled().await;
         Err(failure::failure(Code::Cancelled))
     })
@@ -157,10 +163,11 @@ async fn cancel_identity_covers_node_operation_scope_source_and_complete_item_fi
 
 #[tokio::test]
 async fn tile_and_thumbnail_share_one_slot_and_tile_cancel_matches_all_fields() {
+    let cas = Cas::open().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
     let id = tile_identity();
     let (reap, reaped) = tokio::sync::oneshot::channel();
-    let run = operation::admit(&state, id.clone(), |stop| async move {
+    let run = operation::admit(&state, id.clone(), cas.acquire().await, |stop| async move {
         stop.cancelled().await;
         reaped.await.unwrap();
         Err(failure::failure(Code::Cancelled))
@@ -169,7 +176,7 @@ async fn tile_and_thumbnail_share_one_slot_and_tile_cancel_matches_all_fields() 
     for request in [identity(), tile_identity()] {
         let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let called = executed.clone();
-        let rejected = operation::admit(&state, request, |_| async move {
+        let rejected = operation::admit(&state, request, cas.acquire().await, |_| async move {
             called.store(true, std::sync::atomic::Ordering::SeqCst);
             Err(failure::failure(Code::Worker))
         });
@@ -238,13 +245,14 @@ async fn tile_and_thumbnail_share_one_slot_and_tile_cancel_matches_all_fields() 
 
 #[tokio::test]
 async fn closed_admission_rejects_before_work_and_retains_primary_plus_cleanup() {
+    let cas = Cas::open().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
     let expected = trove_core::library::preview::PreviewFailure {
         primary: Code::Cancelled,
         cleanup: vec![Code::Io, Code::Host],
     };
     let result = expected.clone();
-    let run = operation::admit(&state, identity(), |stop| async move {
+    let run = operation::admit(&state, identity(), cas.acquire().await, |stop| async move {
         stop.cancelled().await;
         Err(result)
     })
@@ -256,7 +264,7 @@ async fn closed_admission_rejects_before_work_and_retains_primary_plus_cleanup()
     }
     let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let invoked = executed.clone();
-    let rejected = operation::admit(&state, identity(), |_| async move {
+    let rejected = operation::admit(&state, identity(), cas.acquire().await, |_| async move {
         invoked.store(true, std::sync::atomic::Ordering::SeqCst);
         Err(failure::failure(Code::Worker))
     });
@@ -269,8 +277,9 @@ async fn closed_admission_rejects_before_work_and_retains_primary_plus_cleanup()
 
 #[tokio::test]
 async fn later_cleanup_cannot_be_hidden_by_an_earlier_business_failure() {
+    let cas = Cas::open().await;
     let state = Arc::new(Mutex::new(operation::State::default()));
-    let first = operation::admit(&state, identity(), |_| async {
+    let first = operation::admit(&state, identity(), cas.acquire().await, |_| async {
         Err(failure::failure(Code::VersionChanged))
     })
     .unwrap();
@@ -279,7 +288,7 @@ async fn later_cleanup_cannot_be_hidden_by_an_earlier_business_failure() {
         Code::VersionChanged
     );
     drop(first);
-    let second = operation::admit(&state, identity(), |_| async {
+    let second = operation::admit(&state, identity(), cas.acquire().await, |_| async {
         Err(trove_core::library::preview::PreviewFailure {
             primary: Code::Cancelled,
             cleanup: vec![Code::Io, Code::Host],
@@ -303,9 +312,10 @@ async fn later_cleanup_cannot_be_hidden_by_an_earlier_business_failure() {
 
 #[tokio::test]
 async fn close_joins_cleanup_once_before_or_after_terminal_publication() {
+    let cas = Cas::open().await;
     for completed_before_close in [false, true] {
         let state = Arc::new(Mutex::new(operation::State::default()));
-        let first = operation::admit(&state, identity(), |_| async {
+        let first = operation::admit(&state, identity(), cas.acquire().await, |_| async {
             Err(failure::failure(Code::VersionChanged))
         })
         .unwrap();
@@ -317,16 +327,17 @@ async fn close_joins_cleanup_once_before_or_after_terminal_publication() {
 
         let (cancelled, saw_cancel) = tokio::sync::oneshot::channel();
         let (reap, reaped) = tokio::sync::oneshot::channel();
-        let current = operation::admit(&state, identity(), |stop| async move {
-            stop.cancelled().await;
-            cancelled.send(()).unwrap();
-            reaped.await.unwrap();
-            Err(trove_core::library::preview::PreviewFailure {
-                primary: Code::Cancelled,
-                cleanup: vec![Code::Io, Code::Host, Code::Host],
+        let current =
+            operation::admit(&state, identity(), cas.acquire().await, |stop| async move {
+                stop.cancelled().await;
+                cancelled.send(()).unwrap();
+                reaped.await.unwrap();
+                Err(trove_core::library::preview::PreviewFailure {
+                    primary: Code::Cancelled,
+                    cleanup: vec![Code::Io, Code::Host, Code::Host],
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
         current.request_cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), saw_cancel)
             .await

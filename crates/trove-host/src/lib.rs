@@ -8,6 +8,7 @@ pub mod image_preview;
 pub mod mount;
 pub mod product_runtime;
 pub mod remote_remux;
+pub mod startup;
 mod transport;
 pub use error::{Error, Result};
 use futures::{
@@ -41,6 +42,7 @@ struct Admission {
 pub struct TroveHost {
     files: Arc<FileHost>,
     management: Arc<Management>,
+    cas_origin: execution_placement::CasOrigin,
     local_stop: tokio_util::sync::CancellationToken,
     platform_stop: weft_core::CancellationToken,
     admission: Mutex<Admission>,
@@ -66,17 +68,22 @@ impl TroveHost {
         cas_root: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
         tokio::spawn(async move {
-            let files = match (initialize, cas_root) {
-                (true, None) => FileHost::initialize(config.files).await?,
-                (false, None) => FileHost::open(config.files).await?,
-                (true, Some(cas)) => FileHost::initialize_with_cas(config.files, cas).await?,
-                (false, Some(cas)) => FileHost::open_with_cas(config.files, cas).await?,
+            // Preserve the selected startup branch, never infer it from paths.
+            let cas_origin = if cas_root.is_none() {
+                execution_placement::CasOrigin::Internal
+            } else {
+                execution_placement::CasOrigin::External
+            };
+            let check: weft_file_host::StartupCheck = Box::new(move |platform, files| {
+                Box::pin(startup::check(platform, files, initialize))
+            });
+            let files = if initialize {
+                FileHost::initialize_checked(config.files, cas_root, check).await?
+            } else {
+                FileHost::open_checked(config.files, cas_root, check).await?
             };
             let opened = async {
                 let platform = files.platform();
-                if !initialize {
-                    existing_management(&platform).await?;
-                }
                 let store = ManagementStore::open(&platform).await?;
                 let routes = files.owner().attach_routes(config.routes).await?;
                 Ok::<_, Error>(Arc::new(Management::new(
@@ -93,6 +100,7 @@ impl TroveHost {
                 Ok(management) => Ok(Arc::new(Self {
                     files,
                     management,
+                    cas_origin,
                     local_stop: tokio_util::sync::CancellationToken::new(),
                     platform_stop: weft_core::CancellationToken::new(),
                     admission: Mutex::new(Admission::default()),
@@ -120,6 +128,7 @@ impl TroveHost {
             self.files.owner(),
             self.files.ingest(),
             admission.remux.clone(),
+            self.cas_origin,
         ))
     }
 
@@ -405,29 +414,4 @@ impl Drop for TroveHost {
             }
         }
     }
-}
-
-async fn existing_management(store: &weft_storage::Store) -> Result<()> {
-    use weft_storage::sea_orm::{
-        ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Query},
-    };
-    // Only an existence guard: P17 owns and validates the schema. Refuse its
-    // initialize-empty branch on a product reopen, even if every product table is absent.
-    let query = Query::select()
-        .column(Alias::new("name"))
-        .from(Alias::new("sqlite_schema"))
-        .and_where(Expr::col(Alias::new("type")).eq("table"))
-        .and_where(Expr::col(Alias::new("name")).eq("trove_management_metadata"))
-        .to_owned();
-    if store
-        .connection()
-        .query_one(&query)
-        .await
-        .map_err(trove_management::Error::from)?
-        .is_none()
-    {
-        return Err(trove_management::Error::Schema.into());
-    }
-    Ok(())
 }

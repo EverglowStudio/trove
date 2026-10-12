@@ -395,7 +395,13 @@ async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
     };
     let recipe = recipe(&wanted);
     assert!(matches!(
-        weft_media_derive::start_video_probe(recipe.source, recipe.tools, config, h.worker.clone()),
+        weft_media_derive::start_video_probe(
+            recipe.source,
+            recipe.tools,
+            config,
+            h.worker.clone(),
+            h.host.files().files().acquire_use().await.unwrap(),
+        ),
         Err(weft_media_derive::Error::Capacity)
     ));
     let finished = tokio::time::timeout(WAIT, h.service.cancel_and_wait(operation.clone()))

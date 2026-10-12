@@ -4,11 +4,14 @@
 #[cfg(test)]
 mod contracts;
 mod intent;
+mod obligations;
 mod persistence;
 pub mod retention;
+pub mod release;
 mod validate;
 
 pub use intent::*;
+pub use obligations::{PlacementFileObligation, PlacementFileRole};
 pub(crate) use persistence::check_processing;
 
 use futures::future::BoxFuture;

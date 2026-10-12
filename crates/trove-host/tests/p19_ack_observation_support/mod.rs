@@ -190,6 +190,7 @@ pub async fn prepare(
         files.clone(),
         fixture.root.join("mount-dirty"),
         fixture.options.writeback.clone(),
+        fixture::acquire_use(&files).await,
     )
     .await
     .unwrap();

@@ -111,6 +111,7 @@ impl Fixture {
             files.clone(),
             root.join("mount-dirty"),
             options.writeback.clone(),
+            acquire_use(&files).await,
         )
         .await
         .unwrap();
@@ -138,7 +139,7 @@ impl Fixture {
         )
         .await;
         let rows = writeback
-            .list(String::new(), 128)
+            .list(String::new(), 128, acquire_use(&files).await)
             .unwrap()
             .wait()
             .await
@@ -250,6 +251,7 @@ pub async fn publish(
             },
             source,
             CancellationToken::new(),
+            acquire_use(files).await,
         )
         .unwrap()
         .wait()
@@ -262,6 +264,7 @@ pub async fn publish(
                 (i * weft_writeback::MAX_WRITE_BYTES) as u64,
                 Bytes::copy_from_slice(chunk),
                 CancellationToken::new(),
+                acquire_use(files).await,
             )
             .unwrap()
             .wait()
@@ -269,13 +272,22 @@ pub async fn publish(
             .unwrap();
     }
     handle
-        .truncate(support::id(), bytes.len() as u64, CancellationToken::new())
+        .truncate(
+            support::id(),
+            bytes.len() as u64,
+            CancellationToken::new(),
+            acquire_use(files).await,
+        )
         .unwrap()
         .wait()
         .await
         .unwrap();
     let receipt = handle
-        .close(support::id(), CancellationToken::new())
+        .close(
+            support::id(),
+            CancellationToken::new(),
+            acquire_use(files).await,
+        )
         .unwrap()
         .wait()
         .await
@@ -354,4 +366,15 @@ pub async fn contents(nas: &crate::runtime::NasHost, receipt: &FileReceipt, byte
             .size,
         receipt.file.size
     );
+}
+
+// The closed-host fixture uses its existing CAS on a native blocking worker.
+pub async fn acquire_use(files: &FileStore) -> Arc<weft_core::files::FileUse> {
+    let files = files.clone();
+    Arc::new(
+        tokio::task::spawn_blocking(move || files.acquire_use())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
 }

@@ -5,19 +5,37 @@ use super::{
 };
 use crate::{Error, store};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QuerySelect, Set,
 };
 
 impl ManagementStore {
     /// A read of historical facts only; no network or disk admission is implied.
     pub async fn retention(&self, key: &RetentionKey) -> Result<RetentionRecord> {
+        self.retention_connection(&self.connection, key).await
+    }
+
+    /// Exact historical intent on the caller's transaction, without starting
+    /// another transaction or acquiring lifecycle/native guards in a SQL lock.
+    pub async fn retention_in_transaction(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &RetentionKey,
+    ) -> Result<RetentionRecord> {
+        self.retention_connection(tx, key).await
+    }
+
+    async fn retention_connection(
+        &self,
+        connection: &impl ConnectionTrait,
+        key: &RetentionKey,
+    ) -> Result<RetentionRecord> {
         if key.target_node_id != self.node_id {
             return Err(Error::Conflict);
         }
         schema::decode(
             row::Entity::find_by_id(key.storage_key()?)
-                .one(&self.connection)
+                .one(connection)
                 .await?
                 .ok_or(Error::NotFound)?,
         )
@@ -26,20 +44,36 @@ impl ManagementStore {
     /// Every persisted intent protects this exact local object, including failed
     /// or interrupted receives. C never revokes or deletes retention obligations.
     pub async fn retains_hash(&self, hash: &str) -> Result<bool> {
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(Error::Invalid("invalid retention hash"));
-        }
-        Ok(row::Entity::find()
+        Ok(self
+            .first_retention_connection(&self.connection, hash)
+            .await?
+            .is_some())
+    }
+
+    /// Every phase protects the local output. None covers only this indexed
+    /// table/node lookup, not all file obligations or permission to release.
+    pub async fn first_retention_in_transaction(
+        &self,
+        tx: &DatabaseTransaction,
+        hash: &str,
+    ) -> Result<Option<RetentionRecord>> {
+        self.first_retention_connection(tx, hash).await
+    }
+
+    async fn first_retention_connection(
+        &self,
+        connection: &impl ConnectionTrait,
+        hash: &str,
+    ) -> Result<Option<RetentionRecord>> {
+        store::binding_projection::check_hash(hash)?;
+        row::Entity::find()
             .filter(row::Column::Hash.eq(hash))
             .filter(row::Column::NodeId.eq(&self.node_id))
             .limit(1)
-            .one(&self.connection)
+            .one(connection)
             .await?
-            .is_some())
+            .map(schema::decode)
+            .transpose()
     }
 
     /// Idempotent durable intent precedes Pair, CAS, and transfer work.

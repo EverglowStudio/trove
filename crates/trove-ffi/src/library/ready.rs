@@ -62,6 +62,12 @@ pub(super) async fn derive(
         return Err(LibraryError::Cancelled);
     }
     let files = native.host.get().files();
+    // This original command keeps use through M10 join and prepare/open_fixed.
+    let _file_use = files
+        .files()
+        .acquire_use()
+        .await
+        .map_err(|error| remember_file_use_error(shared, error))?;
     let submitted = request
         .submit(files.owner().identity().to_owned(), space.clone(), None)
         .map_err(|_| LibraryError::Derivation)?;
@@ -76,6 +82,11 @@ pub(super) async fn derive(
         },
         work.executable,
         cancel.clone(),
+        files
+            .files()
+            .acquire_use()
+            .await
+            .map_err(|error| remember_file_use_error(shared, error))?,
     );
     tokio::pin!(run);
     // M10 owns the process and P12 joins. This accepted product command keeps the
@@ -93,6 +104,23 @@ pub(super) async fn derive(
         }
     };
     prepare(shared, native, client, space, work.original, ready).await
+}
+
+fn remember_file_use_error(
+    shared: &Shared,
+    error: weft_core::managed_files::ManagedFileError,
+) -> LibraryError {
+    use weft_core::{files::FileError, managed_files::ManagedFileError};
+    use weft_media_derive::Error;
+    remember_error(
+        shared,
+        match error {
+            ManagedFileError::Closed => Error::Closed,
+            ManagedFileError::Capacity | ManagedFileError::File(FileError::Busy) => Error::Capacity,
+            ManagedFileError::Worker(_) => Error::Worker,
+            ManagedFileError::File(error) => error.into(),
+        },
+    )
 }
 
 fn remember_error(shared: &Shared, error: weft_media_derive::Error) -> LibraryError {

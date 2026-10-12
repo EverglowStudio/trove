@@ -1,3 +1,4 @@
+pub(crate) mod binding_projection;
 mod browser_credential;
 #[cfg(test)]
 mod browser_credential_contract;
@@ -99,7 +100,7 @@ impl ManagementStore {
         Ok(this)
     }
     pub(crate) async fn begin(&self) -> Result<DatabaseTransaction> {
-        Ok(self
+        let tx = self
             .connection
             .begin_with_options(sea_orm::TransactionOptions {
                 isolation_level: (self.connection.get_database_backend() == DbBackend::Postgres)
@@ -109,7 +110,12 @@ impl ManagementStore {
                     .then_some(sea_orm::SqliteTransactionMode::Immediate),
                 ..Default::default()
             })
-            .await?)
+            .await?;
+        // Acquire the shared platform fence before the management metadata row.
+        if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
+            return finish(tx, Err(error.into())).await;
+        }
+        Ok(tx)
     }
     pub(crate) async fn lock(tx: &DatabaseTransaction) -> Result<metadata::Model> {
         let updated = metadata::Entity::update_many()

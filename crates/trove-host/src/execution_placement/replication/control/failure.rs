@@ -23,7 +23,7 @@ pub(super) fn connect(error: Error) -> ConnectError {
 
 /// Keep ordered primary/cleanup categories. No raw database/provider/input text
 /// crosses the wire; an over-budget tree is rejected instead of truncated.
-pub(super) fn project(error: Failure) -> Result<ControlFailure, ConnectError> {
+pub(crate) fn project(error: Failure) -> Result<ControlFailure, ConnectError> {
     let mut codes = Vec::new();
     flatten(&error.cause, &mut codes)?;
     let result = ControlFailure {
@@ -50,6 +50,18 @@ fn flatten(error: &Error, codes: &mut Vec<F>) -> Result<(), ConnectError> {
         Error::Ingest(weft_ingest::Error::Provider(error)) => {
             flatten(&Error::Plugin(error.clone()), codes)
         }
+        Error::Ingest(weft_ingest::Error::Job(error)) => flatten(&Error::Job(error.clone()), codes),
+        Error::Job(weft_storage::jobs::JobError::Cleanup { primary, cleanup }) => {
+            flatten(&Error::Job(primary.as_ref().clone()), codes)?;
+            flatten(&Error::Job(cleanup.as_ref().clone()), codes)
+        }
+        Error::Plugin(weft_plugin_host::Error::Cleanup(error)) => {
+            flatten(&Error::Plugin(error.as_ref().clone()), codes)
+        }
+        Error::Plugin(weft_plugin_host::Error::CallObservation { cause, observation }) => {
+            flatten(&Error::Plugin(cause.as_ref().clone()), codes)?;
+            flatten(&Error::Plugin(observation.as_ref().clone()), codes)
+        }
         Error::Plugin(weft_plugin_host::Error::CallCleanup { cause, cleanup }) => {
             flatten(&Error::Plugin(cause.as_ref().clone()), codes)?;
             flatten(&Error::Plugin(cleanup.as_ref().clone()), codes)
@@ -60,7 +72,7 @@ fn flatten(error: &Error, codes: &mut Vec<F>) -> Result<(), ConnectError> {
         }
     }
 }
-pub(super) fn restore(error: ControlFailure) -> Error {
+pub(crate) fn restore(error: ControlFailure) -> Error {
     let mut primary = super::super::verify::rpc(ConnectError::new(
         code(error.primary),
         format!("retention failed; error_id={}", error.error_id),

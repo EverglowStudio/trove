@@ -19,6 +19,167 @@ use trove_management::{
 };
 use weft_core::{ConnectError, ErrorCode, client::Client, transport::Transport};
 
+async fn metadata_observer_active(f: &Fixture) {
+    tokio::time::timeout(WAIT, async {
+        while f
+            .target
+            .files()
+            .owner()
+            .stats
+            .watches
+            .load(Ordering::SeqCst)
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.receiver().get_retention(&f.request.key()).await,
+        Err(Error::NotFound)
+    ));
+}
+
+async fn metadata_observers_closed(f: &Fixture, server: &Server) {
+    tokio::time::timeout(WAIT, async {
+        while f
+            .target
+            .files()
+            .owner()
+            .stats
+            .watches
+            .load(Ordering::SeqCst)
+            != 0
+            || server.client.stats.watches.load(Ordering::SeqCst) != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_admission_waits_for_real_pair_sync_before_the_only_ensure() {
+    let f = Fixture::new(false, false).await;
+    let server = Server::start(&f, false).await;
+    let state = f
+        .target
+        .files()
+        .owner()
+        .item_state(f.access().space)
+        .await
+        .unwrap();
+    assert!(!covers(
+        &state.applied_version,
+        &f.request.artifact.output.required_applied
+    ));
+    let target = server.target();
+    let (cancel, shutdown) = tokens();
+    let wait = target.ensure(f.request.clone(), cancel, shutdown);
+    let pair = async {
+        metadata_observer_active(&f).await;
+        // The real P11 Pair supplies metadata only after Ensure is waiting.
+        // No Item or completion is manufactured, and Ensure is never retried.
+        f.lan
+            .pair(&f.target.files().owner(), retention_support::TOKEN)
+            .await;
+    };
+    let (result, ()) = tokio::join!(wait, pair);
+    let record = result.unwrap();
+    record.current_receipt().unwrap();
+    assert_eq!(record.request, f.request);
+    f.verify_bytes().await;
+    assert_eq!(server.client.stats.watches.load(Ordering::SeqCst), 0);
+    // The real Pair still owns its outgoing metadata watch. Verify that watch
+    // after the original target Owner has actually closed, not before.
+    let stats = f.target.files().owner().stats.clone();
+    server.close().await;
+    f.close(false, false).await;
+    assert_eq!(stats.watches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_admission_cancel_shutdown_and_client_close_never_admit_retention() {
+    for signal in 0..3 {
+        let f = Fixture::new(false, false).await;
+        let server = Server::start(&f, false).await;
+        let target = server.target();
+        let (cancel, shutdown) = tokens();
+        let wait = target.ensure(f.request.clone(), cancel.clone(), shutdown.clone());
+        let stop = async {
+            metadata_observer_active(&f).await;
+            match signal {
+                0 => cancel.cancel(),
+                1 => shutdown.cancel(),
+                _ => {
+                    assert!(!server.client.close().await);
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(wait, stop);
+        match signal {
+            0 => assert!(matches!(
+                result,
+                Err(Error::Ingest(weft_ingest::Error::Cancelled))
+            )),
+            _ => assert!(matches!(result, Err(Error::Closed))),
+        }
+        assert!(matches!(
+            f.receiver().get_retention(&f.request.key()).await,
+            Err(Error::NotFound)
+        ));
+        metadata_observers_closed(&f, &server).await;
+        server.close().await;
+        f.close(false, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_admission_preserves_tls_authentication_error_without_ensure() {
+    let f = Fixture::new(false, false).await;
+    let server = Server::start(&f, true).await;
+    let (url, cert) = server.tls.as_ref().unwrap();
+    let client = Client::peer(url, cert, "p25-retention-wrong-synthetic-token-0123456789").unwrap();
+    let target = RemoteRetentionTarget::new(client.clone(), server.scope.clone()).unwrap();
+    let (cancel, shutdown) = tokens();
+    let error = target
+        .ensure(f.request.clone(), cancel, shutdown)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Plugin(weft_plugin_host::Error::Rpc(ref error))
+        if error.code == ErrorCode::Unauthenticated)
+    );
+    assert!(matches!(
+        f.receiver().get_retention(&f.request.key()).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(client.stats.watches.load(Ordering::SeqCst), 0);
+    assert!(!client.close().await);
+    server.close().await;
+    f.close(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_admission_uses_original_deadline_without_ensure_or_retry() {
+    let f = Fixture::new(false, false).await;
+    let server = Server::start(&f, false).await;
+    let error = ensure(&server, &f).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Plugin(weft_plugin_host::Error::Rpc(ref error))
+        if error.code == ErrorCode::DeadlineExceeded)
+    );
+    assert!(matches!(
+        f.receiver().get_retention(&f.request.key()).await,
+        Err(Error::NotFound)
+    ));
+    metadata_observers_closed(&f, &server).await;
+    server.close().await;
+    f.close(false, false).await;
+}
+
 #[test]
 #[ignore = "SDK fixture child process, invoked only by the real Host"]
 fn placement_fixture() {
@@ -140,7 +301,7 @@ async fn captured_completion_survives_same_key_retry_and_old_cancel_never_target
         .await
         .unwrap();
     // Finish a genuinely new verification before polling the old server stream.
-    let second = f.receiver().start(f.request.clone()).unwrap();
+    let second = f.receiver().start(f.request.clone()).await.unwrap();
     assert_ne!(second.id(), first.run_id);
     let second_record = second.wait().await.unwrap();
     assert!(second_record.revision > first_record.revision);

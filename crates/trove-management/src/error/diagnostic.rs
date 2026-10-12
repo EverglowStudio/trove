@@ -112,12 +112,13 @@ enum Node<'a> {
 enum Step<'a> {
     Leaf(Cause),
     Next(Node<'a>),
+    Label(&'static str, &'static str, Node<'a>),
     Pair(Node<'a>, &'static str, Node<'a>),
 }
 
 impl<'a> Node<'a> {
     fn step(self) -> Step<'a> {
-        use Step::{Leaf, Next, Pair};
+        use Step::{Label, Leaf, Next, Pair};
         match self {
             Self::Leaf(cause) => Leaf(cause),
             Self::Management(error) => match error {
@@ -266,12 +267,33 @@ impl<'a> Node<'a> {
                 }
             }
             Self::File(error) => {
-                use weft_core::files::FileError as E;
+                use weft_core::files::{ExactFileState as S, FileError as E, ReleaseStage as R};
                 match error {
                     E::Io(error) => Leaf(Cause::io("file.io", error)),
                     E::Invalid(_) => Leaf(Cause::plain("file.invalid")),
                     E::Integrity(_) => Leaf(Cause::plain("file.integrity")),
                     E::Busy => Leaf(Cause::plain("file.busy")),
+                    E::Release {
+                        stage,
+                        state,
+                        source,
+                    } => Label(
+                        match stage {
+                            R::Validate => "validate",
+                            R::RemoveBlob => "remove_blob",
+                            R::SyncBlobParent => "sync_blob_parent",
+                            R::RemoveManifest => "remove_manifest",
+                            R::SyncManifestParent => "sync_manifest_parent",
+                        },
+                        match state {
+                            S::BothPresent => "both_present",
+                            S::BlobMissing => "blob_missing",
+                            S::ManifestMissing => "manifest_missing",
+                            S::BothMissing => "both_missing",
+                            S::Unknown => "unknown",
+                        },
+                        Self::File(source),
+                    ),
                     E::Cancelled => Leaf(Cause::plain("file.cancelled")),
                     E::Remote(error) => Leaf(Cause::connect("file.remote", error.code)),
                     E::Task(_) => Leaf(Cause::plain("file.task")),
@@ -338,7 +360,7 @@ struct Walk {
 }
 
 impl Walk {
-    fn visit(&mut self, node: Node<'_>, branch: Option<&'static str>) {
+    fn visit(&mut self, node: Node<'_>, branch: Option<&'static str>, prefix: &str) {
         if self.remaining == 0 {
             self.result.truncated = true;
             return;
@@ -346,16 +368,24 @@ impl Walk {
         // Both branches share the existing depth budget; fan-out cannot multiply work.
         self.remaining -= 1;
         match node.step() {
-            Step::Next(node) => self.visit(node, branch),
+            Step::Next(node) => self.visit(node, branch, prefix),
+            Step::Label(stage, state, source) => {
+                let mut label = Field::new();
+                if write!(label, "{prefix}file.release/{stage}/{state}:").is_err() {
+                    self.result.truncated = true;
+                    return;
+                }
+                self.visit(source, branch, &label.0);
+            }
             Step::Pair(cause, layer, cleanup) => {
-                self.visit(cause, branch);
-                self.visit(cleanup, Some(layer));
+                self.visit(cause, branch, prefix);
+                self.visit(cleanup, Some(layer), "");
             }
             Step::Leaf(cause) => {
                 let mut field = Field::new();
                 let formatted = match branch {
-                    None => write!(field, "{cause}"),
-                    Some(layer) => write!(field, "{layer}={cause}"),
+                    None => write!(field, "{prefix}{cause}"),
+                    Some(layer) => write!(field, "{layer}={prefix}{cause}"),
                 };
                 if formatted.is_err() {
                     self.result.truncated = true;
@@ -393,7 +423,7 @@ pub(super) fn project(error: &Error) -> Diagnostic {
         },
         remaining: MAX_ERROR_DEPTH,
     };
-    walk.visit(Node::Management(error), None);
+    walk.visit(Node::Management(error), None, "");
     walk.result
 }
 
@@ -461,6 +491,101 @@ mod tests {
             Some(format!("operation failed; error_id={}", failure.id))
         );
         (failure, record)
+    }
+
+    fn release_diagnostic_error(error: weft_core::files::FileError) -> Error {
+        Error::Ingest(weft_ingest::Error::Cas(Arc::new(
+            weft_core::managed_files::ManagedFileError::File(error),
+        )))
+    }
+
+    #[test]
+    fn release_labels_keep_every_stage_state_source_and_the_original_bounds() {
+        use weft_core::files::{ExactFileState as S, FileError as E, ReleaseStage as R};
+        for (stage, stage_label) in [
+            (R::Validate, "validate"),
+            (R::RemoveBlob, "remove_blob"),
+            (R::SyncBlobParent, "sync_blob_parent"),
+            (R::RemoveManifest, "remove_manifest"),
+            (R::SyncManifestParent, "sync_manifest_parent"),
+        ] {
+            for (state, state_label) in [
+                (S::BothPresent, "both_present"),
+                (S::BlobMissing, "blob_missing"),
+                (S::ManifestMissing, "manifest_missing"),
+                (S::BothMissing, "both_missing"),
+                (S::Unknown, "unknown"),
+            ] {
+                let error = release_diagnostic_error(E::Release {
+                    stage,
+                    state,
+                    source: Box::new(E::Remote(weft_core::ConnectError::unavailable(SECRET))),
+                });
+                let diagnostic = project(&error);
+                assert_eq!(
+                    diagnostic.primary,
+                    format!("file.release/{stage_label}/{state_label}:file.remote/unavailable")
+                );
+                assert_eq!(diagnostic.cleanup, "");
+                assert!(!diagnostic.truncated);
+                assert!(diagnostic.primary.len() <= MAX_FIELD_BYTES);
+                assert!(!diagnostic.primary.contains(SECRET));
+            }
+        }
+        let mut nested = E::Invalid(SECRET);
+        for _ in 0..MAX_ERROR_DEPTH + 1 {
+            nested = E::Release {
+                stage: R::Validate,
+                state: S::Unknown,
+                source: Box::new(nested),
+            };
+        }
+        let diagnostic = project(&release_diagnostic_error(nested));
+        assert!(diagnostic.truncated);
+        assert_eq!(diagnostic.primary, "diagnostic.truncated");
+        assert_eq!(diagnostic.cleanup, "");
+        assert!(diagnostic.primary.len() <= MAX_FIELD_BYTES);
+    }
+
+    #[tokio::test]
+    async fn release_nested_source_preserves_outer_primary_cleanup_and_typed_arcs() {
+        use weft_core::files::{ExactFileState as S, FileError as E, ReleaseStage as R};
+        let cause = Arc::new(release_diagnostic_error(E::Release {
+            stage: R::RemoveManifest,
+            state: S::BlobMissing,
+            source: Box::new(E::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                MustNotFormat,
+            ))),
+        }));
+        let cleanup = Arc::new(release_diagnostic_error(E::Release {
+            stage: R::SyncManifestParent,
+            state: S::BothMissing,
+            source: Box::new(E::Cancelled),
+        }));
+        let (failure, record) = emit(Error::Cleanup {
+            cause: cause.clone(),
+            cleanup: cleanup.clone(),
+        })
+        .await;
+        assert_eq!(
+            record["fields"]["error"],
+            "file.release/remove_manifest/blob_missing:file.io/PermissionDenied"
+        );
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "management.cleanup=file.release/sync_manifest_parent/both_missing:file.cancelled"
+        );
+        assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        let Error::Cleanup {
+            cause: retained,
+            cleanup: retained_cleanup,
+        } = &failure.cause
+        else {
+            panic!("both original typed branches required");
+        };
+        assert!(Arc::ptr_eq(retained, &cause));
+        assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
     }
 
     #[tokio::test]

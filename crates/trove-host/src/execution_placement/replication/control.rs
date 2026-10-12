@@ -1,10 +1,10 @@
 //! Authorized retention control on an existing Host/Connect transport.
 //! Management admission owns work; this module owns no worker, task table or listener.
 mod client;
-mod failure;
+pub(crate) mod failure;
 mod rpc;
 mod types;
-mod wire;
+pub(crate) mod wire;
 
 // connectrpc-build's unified generator uses package-relative paths. Generate only
 // retention.proto, then mount the imported packages as their original Rust types.

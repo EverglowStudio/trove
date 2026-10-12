@@ -57,7 +57,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .one(connection)
         .await?
         .ok_or(Error::Schema)?;
-    if state.schema_version != 4 || state.sequence < 0 {
+    if state.schema_version != 5 || state.sequence < 0 {
         return Err(Error::Schema);
     }
     // Opening an existing layout never repairs missing columns/tables.
@@ -139,7 +139,7 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
             break;
         }
         for row in batch {
-            let value: Binding = decode_binding(&row.payload)?;
+            let value = binding_projection::decode(&row)?;
             value.request.validate()?;
             if value.request.key != job_key(&row.command_id)?
                 || value.source_id != row.source_id
@@ -317,7 +317,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         }
         metadata::Entity::insert(metadata::ActiveModel {
             id: Set(1),
-            schema_version: Set(4),
+            schema_version: Set(5),
             sequence: Set(0),
         })
         .exec_without_returning(&tx)
@@ -385,6 +385,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
                 .unique(),
         )
         .await?;
+        binding_projection::create_indexes(&tx).await?;
         crate::scan::schema::create(&tx).await?;
         crate::external::schema::create(&tx).await?;
         crate::placement::retention::schema::create(&tx).await?;

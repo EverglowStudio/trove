@@ -42,7 +42,7 @@ fn job(v: common::PublicationJobKey) -> Result<JobKey, ConnectError> {
     value.validate().map_err(|_| missing())?;
     Ok(value)
 }
-fn source(v: common::PublicationSourceTarget) -> Result<SourceTarget, ConnectError> {
+pub(crate) fn source(v: common::PublicationSourceTarget) -> Result<SourceTarget, ConnectError> {
     checked(&v)?;
     let value = SourceTarget {
         id: v.id,
@@ -54,7 +54,7 @@ fn source(v: common::PublicationSourceTarget) -> Result<SourceTarget, ConnectErr
     value.validate().map_err(|_| missing())?;
     Ok(value)
 }
-fn publication(v: common::PublicationSubmitJob) -> Result<SubmitJob, ConnectError> {
+pub(crate) fn publication(v: common::PublicationSubmitJob) -> Result<SubmitJob, ConnectError> {
     checked(&v)?;
     let value = SubmitJob {
         key: job(v.key.into_option().ok_or_else(missing)?)?,

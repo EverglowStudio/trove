@@ -16,6 +16,10 @@ pub struct Replication {
     targets: Vec<Arc<dyn RetentionTarget>>,
 }
 impl Replication {
+    pub(crate) fn release_targets(&self) -> Vec<Arc<dyn RetentionTarget>> {
+        self.targets.clone()
+    }
+
     pub fn new(
         owner: Arc<Owner>,
         processing: Arc<dyn PlacementProcessor>,

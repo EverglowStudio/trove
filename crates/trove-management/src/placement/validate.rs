@@ -138,6 +138,7 @@ impl PlacementSnapshot {
             return Err(Error::Schema);
         }
         retention::validate_saves(self)?;
+        release::validate(self)?;
         self.processing.validate(self, request)
     }
 }

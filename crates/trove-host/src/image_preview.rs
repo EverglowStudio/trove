@@ -135,7 +135,10 @@ impl ImagePreview {
             request,
         };
         let execution = operation.clone();
-        operation::admit(&self.state, operation, move |stop| async move {
+        // Acquire from this Owner before the original synchronous slot admission.
+        // The owned operation retains it through verification and terminal cleanup.
+        let file_use = verify::acquire_use(&self.owner).await?;
+        operation::admit(&self.state, operation, file_use, move |stop| async move {
             preflight?;
             verify::execute(
                 owner,

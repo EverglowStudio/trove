@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::{Accepted, Finished, MAX_CONTROL_BYTES, RetentionScope, api, failure, wire};
 use connectrpc::{ConnectError, client::CallOptions};
-use futures::{FutureExt, future::BoxFuture};
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use std::future::Future;
 use tokio_util::sync::CancellationToken;
 use trove_management::{Error, Result, placement::retention::*};
@@ -57,6 +57,39 @@ impl RemoteRetentionTarget {
         Ok(finished)
     }
 
+    async fn wait_metadata(
+        &self,
+        request: &RetentionRequest,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+        lifetime: &weft_core::CancellationToken,
+    ) -> Result<()> {
+        // P11 applies metadata independently of processing. Observe its actual
+        // target fence before Ensure, within the original control deadline.
+        // This read-only stream admits no retention work and owns no task.
+        let file = &request.artifact.output;
+        let mut changes = self.client.item_watch(file.space().clone());
+        let wait = async {
+            while let Some(state) = changes.next().await {
+                let state = state?;
+                if state.key != *file.space() {
+                    return Err(ConnectError::data_loss("retention metadata scope"));
+                }
+                if covers(&state.applied_version, &file.required_applied) {
+                    return Ok(());
+                }
+            }
+            Err(ConnectError::unavailable("retention metadata watch ended"))
+        };
+        tokio::select! { biased;
+            _ = cancel.cancelled() => Err(Error::Ingest(weft_ingest::Error::Cancelled)),
+            _ = shutdown.cancelled() => Err(Error::Closed),
+            _ = lifetime.cancelled() => Err(Error::Closed),
+            result = until(deadline, wait) => result,
+        }
+    }
+
     async fn receive(
         &self,
         request: RetentionRequest,
@@ -71,6 +104,12 @@ impl RemoteRetentionTarget {
         }
         let request_wire = request.clone().try_into().map_err(rpc)?;
         let deadline = tokio::time::Instant::now() + CALL;
+        self.wait_metadata(&request, deadline, &cancel, &shutdown, &lifetime)
+            .await?;
+        stop(&cancel, &shutdown)?;
+        if lifetime.is_cancelled() {
+            return Err(Error::Closed);
+        }
         // Retain admission until Accepted or a concrete error/deadline. Before
         // Accepted there is no exact remote identity that a caller may invent.
         let mut stream = until(

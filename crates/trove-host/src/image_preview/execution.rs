@@ -1,5 +1,5 @@
 use std::{path::PathBuf, sync::Arc};
-use weft_core::CancellationToken;
+use weft_core::{CancellationToken, files::FileUse};
 use weft_ingest::{IngestRuntime, SubmitJob};
 use weft_media_derive::{DerivationOutcome, Error, Result, WorkerConfig};
 
@@ -13,11 +13,13 @@ pub async fn run_derivation(
     config: WorkerConfig,
     executable: PathBuf,
     cancel: CancellationToken,
+    file_use: FileUse,
 ) -> Result<DerivationOutcome> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let run = weft_media_derive::start_image_attempt(ingest, submitted, config, executable)?;
+    let run =
+        weft_media_derive::start_image_attempt(ingest, submitted, config, executable, file_use)?;
     tokio::select! { biased;
         _ = cancel.cancelled() => {
             // A completed publication may win withdrawal. The cancelled product
@@ -39,6 +41,7 @@ pub async fn run_derivation(
     _config: WorkerConfig,
     _executable: PathBuf,
     _cancel: CancellationToken,
+    _file_use: FileUse,
 ) -> Result<DerivationOutcome> {
     Err(Error::Invalid("image workers are unsupported on iOS"))
 }

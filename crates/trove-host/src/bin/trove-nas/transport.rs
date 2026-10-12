@@ -1,4 +1,4 @@
-use super::{layout::Layout, runtime::Completion};
+use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::p19_support::{Error, Result};
 use futures::FutureExt;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -20,6 +20,8 @@ pub struct Lan {
     pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
     pub receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
+    pub retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
+    pub execution: Option<execution::Controls>,
     pub preview: Option<Arc<trove_host::image_preview::ImagePreview>>,
     pub remux: Option<Arc<trove_host::remote_remux::RemoteRemux>>,
 }
@@ -58,6 +60,15 @@ impl Transport {
             Some(remux) => remux.register(router),
             None => router,
         };
+        let router = match lan.retention {
+            Some(retention) => retention.register(router),
+            None => router,
+        };
+        let local_router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+            owner: owner.clone(),
+            allow_proxy: true,
+        });
+        let (local_router, router) = execution::register(lan.execution, local_router, router);
         // Bind everything before spawning. A partial bind never leaves a live task.
         let local = layout.bind("management.sock")?;
         let platform = layout.bind("platform.sock")?;
@@ -77,8 +88,12 @@ impl Transport {
                 .with_subscriber(logging.dispatch()),
         );
         let platform_task = tokio::spawn(
-            weft_core::server::serve_unix(platform, owner.clone(), platform_stop.clone())
-                .with_subscriber(logging.dispatch()),
+            weft_core::server::serve_unix_service(
+                platform,
+                weft_core::rpc::configured_service(local_router),
+                platform_stop.clone(),
+            )
+            .with_subscriber(logging.dispatch()),
         );
         let lan_task = tokio::spawn(
             weft_core::lan::serve_lan_service(

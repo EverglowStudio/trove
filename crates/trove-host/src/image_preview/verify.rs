@@ -14,6 +14,24 @@ use weft_media_derive::{
     WorkerConfig,
 };
 
+/// Acquire only the actual Owner's CAS, outside admission and SQL locks.
+pub(super) async fn acquire_use(owner: &Owner) -> Result<weft_core::files::FileUse> {
+    use weft_core::{files::FileError, managed_files::ManagedFileError};
+    owner
+        .files()
+        .map_err(|_| failure(Code::Storage))?
+        .acquire_use()
+        .await
+        .map_err(|error| {
+            failure(match error {
+                ManagedFileError::Closed => Code::Closed,
+                ManagedFileError::Capacity | ManagedFileError::File(FileError::Busy) => Code::Busy,
+                ManagedFileError::Worker(_) => Code::Worker,
+                ManagedFileError::File(_) => Code::Cas,
+            })
+        })
+}
+
 fn get(request: &PreviewRequest) -> GetItem {
     GetItem {
         space: ItemSpaceKey {
@@ -94,6 +112,9 @@ pub(super) async fn execute(
         config,
         executable,
         stop.clone(),
+        // M10 owns this guard; the original operation retains its outer guard
+        // after M10 joins, through all publication/source verification below.
+        acquire_use(&owner).await?,
     )
     .await
     .map_err(derivation)?;

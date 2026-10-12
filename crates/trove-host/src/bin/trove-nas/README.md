@@ -146,6 +146,71 @@ nodes, workspace and mount are fixed; another authenticated node is not an
 automatic substitute. See the [exact ACK protocol](../p19_writeback/README.md)
 and [Mac listener configuration](../trove-nas-mount/README.md).
 
+## Explicit retention target (P25, source preparation)
+
+An omitted or null `retention` installs no retention control service. For a new,
+centrally provisioned isolated NAS target, the only additional configuration is:
+
+```json
+{
+  "retention": {
+    "execution_node_id": "ACTUAL_SOURCE_NODE_ID",
+    "source_pair_file": "/srv/trove-p25/private/source-pair.json"
+  }
+}
+```
+
+The original Pair JSON above supplies the source HTTPS URL, trust and token.
+Its workspace must match the NAS workspace, its pairing ID must differ from an
+enabled writeback Pair, and the source must differ from the NAS Owner identity.
+The application is always `trove`. Unknown fields, invalid scope components and
+relative Pair paths fail before listening. `init` validates the configuration
+shape but does not read the Pair or TLS/token files or install a listener.
+
+Setting `retention` explicitly grants the existing NAS LAN bearer control over
+this fixed source/target/workspace. LAN TLS configuration and the mandatory
+retention Authorizer use the same single private token read, including the
+existing optional LF/CRLF convention. The Authorizer requires exactly one valid
+Bearer value and compares the token with `subtle`; credentials are not logged.
+Existing clients keep their sensitive authorization header. There is no second
+token protocol, public Client header setter or independent authentication owner.
+Forwarded control and out-of-scope requests are rejected. Pair/FileService access
+without this explicit configuration does not install or grant retention control.
+
+`run` saves the reverse Pair through the original Owner. Pair restoration can
+start ordinary metadata sync; it is not a zero-traffic source-identity gate.
+The existing Receiver checks the actual source identity, scope, generation,
+applied fence and complete fixed bytes before persisting Retained. It borrows
+the same NAS Management, PG and CAS. An unavailable source or unapplied fence
+fails explicitly; it never discovers or substitutes another node.
+
+Services owns a partially opened Pair before `save().await` or later startup
+work. All startup validation completes before listeners start. Shutdown uses
+the original transport and Management cancellation/join, retaining that Pair
+until the original owned work actually ends, then calls its original close.
+A LAN grace timeout, lost response or closed Client is not a retention join ACK.
+The original typed primary/cleanup errors remain observable on repeated close.
+NAS source-side release remains disabled; this capability only receives saves.
+
+`tests/nas_retention_contract.rs` imports these exact binary modules, reuses the
+P25 SDK/Host/P12 source and TLS fixtures, and requires `trove-host/nas`. The two
+ordinary tests cover configuration and synthetic private-token loading. Each
+`nas_pg_*` test needs its **own fresh empty** isolated database from the central
+runner's `P19_TEST_DATABASE_URL_FILE`; run each with `--exact --ignored
+--test-threads=1`. They exercise absent service, scope/auth rejection, real
+PG/CAS receipt and reopen, startup failure after Pair save, exact cancellation,
+and original Management drainage after losing a close observer. Keep the
+existing 30-second P25 WAIT and all prior NAS/control contract assertions.
+No P09 external executable is needed for these new tests: `placement_fixture`
+is the existing controlled SDK child entry point, not a fabricated NAS runtime.
+
+This source slice has not been compiled or executed. Central integration must
+make the existing `subtle` dependency available to Unix/Linux (it is currently
+macOS-only), apply the sparse module wiring, then run its source guard, targeted
+contracts and strict checks before producing a new isolated Linux M5 artifact.
+It does not establish deployment readiness, real NAS acceptance, remote release,
+old-CAS adoption, FSKit behavior, throughput or third-party provider acceptance.
+
 ## Ownership and close
 
 Startup runs in an owned task, including partial-resource cleanup. Losing its

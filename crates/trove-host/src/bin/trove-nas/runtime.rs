@@ -21,6 +21,10 @@ use weft_ingest::IngestRuntime;
 use weft_plugin_host::Host;
 use weft_storage::Store;
 
+#[cfg(test)]
+#[path = "execution_tests.rs"]
+mod execution_tests;
+
 pub type Completion = Shared<BoxFuture<'static, Result<()>>>;
 
 /// One PG Owner, platform pool and CAS feed ingest, P17 and authenticated bytes.
@@ -45,6 +49,9 @@ struct Services {
     transport: Option<Transport>,
     receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
     mac_pair: Option<crate::pair::Pair>,
+    retention_pair: Option<crate::pair::Pair>,
+    execution_pairs: Vec<crate::pair::Pair>,
+    execution: Option<Arc<trove_host::execution_placement::ExecutionPlacement>>,
 }
 
 impl NasHost {
@@ -202,13 +209,17 @@ impl Services {
             layout.verify_identity(&identity)?;
             schema::require_management(platform).await?;
         }
+        let cas = layout.root.join("cas");
+        let file_store = tokio::task::spawn_blocking(move || FileStore::open(cas)).await??;
+        trove_host::startup::check(platform.clone(), file_store.clone(), initialize).await?;
         self.owner = Some(Owner::open_existing(&url).await?);
         let owner = self.owner.as_ref().expect("opened Owner");
         if owner.identity() != identity {
             return Err(Error::Invalid("NAS Owner and ingest identities differ"));
         }
-        let cas = layout.root.join("cas");
-        let file_store = tokio::task::spawn_blocking(move || FileStore::open(cas)).await??;
+        if !initialize && let Some(execution) = &config.execution {
+            execution.validate_owner(&config.workspace_id, owner)?;
+        }
         owner.attach_files(file_store.clone())?;
         self.files = Some(owner.files()?);
         self.plugins = Some(Arc::new(Host::new()));
@@ -266,6 +277,7 @@ impl Services {
             let layout = layout.clone();
             tokio::task::spawn_blocking(move || layout.finish_initialize(identity)).await??;
         } else {
+            let (lan, control_authorizer) = lan.expect("validated TLS");
             if let Some(tools) = tools {
                 // The adapter borrows the existing attached CAS. No SQLite host,
                 // new database, CAS writer or independent ingest is opened.
@@ -321,6 +333,72 @@ impl Services {
                     pair.pairing_id().to_owned(),
                 )?);
             }
+            let retention = if let Some(retention) = &config.retention {
+                retention.validate_target(&config.workspace_id, owner.identity())?;
+                let path = retention.source_pair_file.clone();
+                let workspace = config.workspace_id.clone();
+                // Own the partial Pair before save or any later fallible await.
+                self.retention_pair = Some(
+                    tokio::task::spawn_blocking(move || crate::pair::Pair::read(&path, &workspace))
+                        .await??,
+                );
+                let pair = self
+                    .retention_pair
+                    .as_ref()
+                    .expect("configured retention Pair");
+                if self
+                    .mac_pair
+                    .as_ref()
+                    .is_some_and(|mac| mac.pairing_id() == pair.pairing_id())
+                {
+                    return Err(Error::Invalid(
+                        "retention and writeback Pair IDs must differ",
+                    ));
+                }
+                pair.save(owner).await?;
+                Some(
+                    retention.control(
+                        &config.workspace_id,
+                        self.management.as_ref().expect("opened P17").clone(),
+                        owner.clone(),
+                        pair,
+                        control_authorizer
+                            .clone()
+                            .ok_or(Error::Invalid("retention authorization missing"))?,
+                    )?,
+                )
+            } else {
+                None
+            };
+            let execution = if let Some(execution) = &config.execution {
+                execution
+                    .open_pairs(
+                        owner,
+                        &mut self.execution_pairs,
+                        [self.mac_pair.as_ref(), self.retention_pair.as_ref()],
+                    )
+                    .await?;
+                self.execution = Some(execution.assemble(
+                    &config.workspace_id,
+                    self.management.as_ref().expect("opened P17").clone(),
+                    owner.clone(),
+                    self.ingest.as_ref().expect("opened ingest").clone(),
+                    self.remux.clone(),
+                    &self.execution_pairs,
+                )?);
+                Some(
+                    execution.controls(
+                        self.execution
+                            .as_ref()
+                            .expect("assembled execution")
+                            .clone(),
+                        control_authorizer
+                            .ok_or(Error::Invalid("execution authorization missing"))?,
+                    )?,
+                )
+            } else {
+                None
+            };
             self.transport = Some(
                 Transport::start(
                     layout,
@@ -330,7 +408,9 @@ impl Services {
                     config.listen,
                     super::transport::Lan {
                         workspace_id: config.workspace_id.clone(),
-                        config: lan.expect("validated TLS").with_files(file_store),
+                        config: lan.with_files(file_store),
+                        retention,
+                        execution,
                         receiver: self.receiver.clone(),
                         preview: self.preview.clone(),
                         remux: self.remux.clone(),
@@ -431,6 +511,14 @@ impl Services {
             preview,
             Error::combine(receiver, Error::combine(transport, management)),
         );
+        // A lost LAN response or its grace timeout is not a retention join.
+        // Management above owns that completion; keep the source Pair until then.
+        for pair in &self.execution_pairs {
+            pair.close().await;
+        }
+        if let Some(pair) = &self.retention_pair {
+            pair.close().await;
+        }
         if let Some(pair) = &self.mac_pair {
             pair.close().await;
         }

@@ -76,6 +76,11 @@ pub mod binding {
         pub digest: String,
         pub source_id: String,
         pub payload: Vec<u8>,
+        pub original_hash: Option<String>,
+        pub original_size: Option<i64>,
+        pub output_hash: Option<String>,
+        pub output_size: Option<i64>,
+        pub release_phase: Option<String>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

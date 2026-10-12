@@ -68,7 +68,7 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     let e = Harness::open(&content()).await;
     let mut intent = e.intent("pg-fixed", Processing::Original).await;
     intent.save_node_ids = vec![owner.identity().into()];
-    let control = e.host.execution_placement();
+    let control = e.host.execution_placement().unwrap();
     control.submit(intent.clone()).await.unwrap();
     control
         .run(&intent.key, placement_support::start(&intent.key))
@@ -108,7 +108,7 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     let receiver =
         RetentionReceiver::new(management.clone(), owner.clone(), access.clone()).unwrap();
     let retained = receiver
-        .start(request.clone())
+        .start(request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -142,7 +142,7 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     drop(other);
     other_platform.close().await.unwrap();
     let next = receiver
-        .start(request.clone())
+        .start(request.clone()).await
         .unwrap()
         .wait()
         .await
@@ -154,7 +154,12 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     drop(management);
     plugins.close().await.unwrap();
     owner.close().await.unwrap();
-    platform.close().await.unwrap();
+    Arc::try_unwrap(platform)
+        .ok()
+        .expect("platform users drained")
+        .close()
+        .await
+        .unwrap();
     logging.close().await.unwrap();
 
     // Strict reopen on the same PG data is history only, then actual source read

@@ -15,6 +15,8 @@ pub mod p19_writeback;
 #[path = "../trove-nas-mount/pair.rs"]
 mod pair;
 #[cfg(unix)]
+mod retention;
+#[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
 mod schema;

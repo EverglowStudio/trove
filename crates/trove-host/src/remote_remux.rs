@@ -116,6 +116,9 @@ impl RemoteRemux {
             .expect("remux admission")
             .check_available()?;
         let tools = self.startup.clone().await?;
+        // Acquire before original operation admission, then move the guard into
+        // its owned future through all prechecks, workers and postchecks.
+        let file_use = verify::acquire_use(&self.owner).await?;
         let operation = RemoteRemuxOperation {
             producer_node_id: self.owner.identity().to_owned(),
             operation_id: uuid::Uuid::new_v4().to_string(),
@@ -133,7 +136,10 @@ impl RemoteRemux {
             tools,
             request: operation.request.clone(),
         };
-        operation::admit(&self.state, operation, move |stop| input.execute(stop))
+        operation::admit(&self.state, operation, move |stop| async move {
+            let _file_use = file_use;
+            input.execute(stop).await
+        })
     }
 
     /// Exact full identity only. An evicted terminal is NotFound, never an ACK.

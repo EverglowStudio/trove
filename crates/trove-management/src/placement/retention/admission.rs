@@ -99,6 +99,7 @@ impl Management {
         &self,
         request: RetentionRequest,
         worker: Arc<dyn RetentionWorker>,
+        file_use: weft_core::files::FileUse,
     ) -> Result<RetentionRun> {
         request.validate()?;
         if request.target_node_id != self.store.node_id {
@@ -134,6 +135,7 @@ impl Management {
                     worker,
                     cancel.clone(),
                     self.stop.clone(),
+                    file_use,
                 ),
                 "ensure_retention",
                 &self.logging,
@@ -175,7 +177,11 @@ async fn run(
     worker: Arc<dyn RetentionWorker>,
     cancel: CancellationToken,
     shutdown: CancellationToken,
+    file_use: weft_core::files::FileUse,
 ) -> Result<RetentionRecord> {
+    // The original owned future captures this before its first poll, including
+    // the initial SQL queue wait and the final error/cleanup recording below.
+    let _file_use = file_use;
     // These started SQL calls are deliberately awaited without a cancellation
     // select. Even a lost observer cannot leave an admitted transaction detached.
     let record = store.ensure_retention_intent(request).await?;

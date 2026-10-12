@@ -528,6 +528,7 @@ async fn explicit_cancel_reports_committed_root_and_does_not_commit_pending_file
         .files()
         .unwrap()
         .download(remote.clone(), &"a".repeat(64))
+        .await
         .unwrap();
     tokio::time::timeout(DEADLINE, remote.entered.notified())
         .await

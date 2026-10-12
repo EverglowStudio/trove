@@ -56,11 +56,12 @@ impl api::RetentionControl for RetentionControl {
         self.authorize(&context)?;
         let request: RetentionRequest = request.to_owned_message().try_into()?;
         self.scope.request(&request)?;
-        // Synchronous admission before a stream is returned. The stream captures
-        // this exact completion, never calls Ensure/Get again at the terminal.
+        // Await pre-admission CAS use, then synchronously admit before returning
+        // the stream. It captures this exact completion, never another Ensure/Get.
         let run = self
             .receiver
             .start(request.clone())
+            .await
             .map_err(failure::connect)?;
         let accepted = Accepted {
             request,

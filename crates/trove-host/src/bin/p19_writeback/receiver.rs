@@ -262,7 +262,7 @@ impl Worker {
                     size: expected.size,
                 },
             )?;
-            let transfer = self.files.download(remote, &expected.hash)?;
+            let transfer = self.files.download(remote, &expected.hash).await?;
             let cancel = transfer.cancellation_token();
             let wait = transfer.wait();
             tokio::pin!(wait);

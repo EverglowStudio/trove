@@ -49,10 +49,18 @@ impl RetentionReceiver {
         }
         Ok(())
     }
-    pub fn start(&self, request: RetentionRequest) -> Result<RetentionRun> {
+    pub async fn start(&self, request: RetentionRequest) -> Result<RetentionRun> {
         self.authorize(&request)?;
+        // Acquisition belongs to the same Owner and precedes synchronous admission.
+        let file_use = self
+            .owner
+            .files()
+            .map_err(rpc)?
+            .acquire_use()
+            .await
+            .map_err(cas)?;
         self.management
-            .start_retention(request, Arc::new(self.clone()))
+            .start_retention(request, Arc::new(self.clone()), file_use)
     }
     /// The original admission owns the returned completion; this only observes it.
     pub fn accepted_run(&self, request: &RetentionRequest, run_id: &str) -> Result<RetentionRun> {
@@ -133,6 +141,7 @@ impl RetentionReceiver {
                 .files()
                 .map_err(rpc)?
                 .download(remote, &file.hash)
+                .await
                 .map_err(cas)?;
             let signal = transfer.cancellation_token();
             let wait = transfer.wait();
@@ -218,7 +227,7 @@ impl RetentionTarget for RetentionReceiver {
         let this = self.clone();
         async move {
             stop(&cancel, &shutdown)?;
-            let run = this.start(request)?;
+            let run = this.start(request).await?;
             let wait = run.wait();
             tokio::pin!(wait);
             // Returning only after wait keeps remote/direct adapters honest:

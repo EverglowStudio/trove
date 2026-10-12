@@ -9,6 +9,24 @@ use weft_core::{
 use weft_ingest::{IngestRuntime, JobState, SubmitJob};
 use weft_media_derive::{CasSource, DerivationOutcome, DerivationRequest};
 
+/// Only the Owner's real CAS participates; the retained guard is not a Ready receipt.
+pub(super) async fn acquire_use(owner: &Owner) -> Result<weft_core::files::FileUse> {
+    use weft_core::{files::FileError, managed_files::ManagedFileError};
+    owner
+        .files()
+        .map_err(|_| failure(Code::Storage))?
+        .acquire_use()
+        .await
+        .map_err(|error| {
+            failure(match error {
+                ManagedFileError::Closed => Code::Closed,
+                ManagedFileError::Capacity | ManagedFileError::File(FileError::Busy) => Code::Busy,
+                ManagedFileError::Worker(_) => Code::Worker,
+                ManagedFileError::File(_) => Code::Cas,
+            })
+        })
+}
+
 pub(super) fn space(request: &VideoSourceRequest) -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "trove".into(),

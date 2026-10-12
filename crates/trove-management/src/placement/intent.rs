@@ -89,10 +89,7 @@ pub enum ProcessingState {
 
 pub use super::retention::{SaveState, SaveTargetState};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ReleaseState {
-    Pending,
-}
+pub use super::release::ReleaseState;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,7 +1,7 @@
 use super::super::PlacementSnapshot;
 use super::*;
 use crate::{Error, store};
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
 
 impl ManagementStore {
     /// CAS update on one of at most eight slots of the original file binding.
@@ -44,7 +44,7 @@ impl ManagementStore {
                 .one(&tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-            let mut binding: store::Binding = store::decode_binding(&row.payload)?;
+            let mut binding = store::binding_projection::decode(&row)?;
             let old = binding.placement.as_ref().ok_or(Error::Conflict)?;
             old.validate_binding(&binding)?;
             if old.artifact() != Some(&request.artifact)
@@ -68,7 +68,7 @@ impl ManagementStore {
             updated.validate_binding(&binding)?;
             binding.placement = Some(updated.clone());
             let mut row = row.into_active_model();
-            row.payload = Set(store::encode_binding(&binding)?);
+            store::binding_projection::set(&mut row, &binding)?;
             row.update(&tx).await?;
             Ok(updated)
         }

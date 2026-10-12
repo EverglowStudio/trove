@@ -15,6 +15,10 @@ path = "src/bin/trove-nas/main.rs"
 required-features = ["nas"]
 
 [[bin]]
+name = "trove-placement"
+path = "src/bin/trove-placement/main.rs"
+
+[[bin]]
 name = "trove-nas-mount"
 path = "src/bin/trove-nas-mount/main.rs"
 
@@ -40,6 +44,7 @@ name = "trove-product-runtime"
 path = "src/bin/trove-product-runtime.rs"
 
 [target.'cfg(unix)'.dependencies]
+subtle = "2.6"
 buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
 uuid.workspace = true
 trove-core = { path = "../trove-core" }
@@ -70,7 +75,6 @@ weft-mount-bridge.workspace = true
 weft-mount-catalog.workspace = true
 weft-file-cache.workspace = true
 weft-writeback.workspace = true
-subtle = "2.6"
 
 [target.'cfg(unix)'.dev-dependencies]
 trove-browser-helper = { path = "../../browser-helper/receiver" }

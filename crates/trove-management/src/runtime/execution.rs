@@ -21,7 +21,10 @@ impl Management {
     pub(crate) async fn start_file(
         &self,
         mut request: Start,
-        processor: Option<Arc<dyn crate::placement::PlacementProcessor>>,
+        processor: Option<(
+            Arc<dyn crate::placement::PlacementProcessor>,
+            weft_core::files::FileUse,
+        )>,
     ) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
@@ -125,6 +128,12 @@ impl Management {
         let execution = Execution {
             done: owned(
                 async move {
+                    // This pair is already captured before the owned task's first poll.
+                    // Retain the guard through run/route cleanup and the entire tail.
+                    let (processor, _file_use) = match processor {
+                        Some((processor, file_use)) => (Some(processor), Some(file_use)),
+                        None => (None, None),
+                    };
                     let placement = binding.placement.clone();
                     let processing_cancel = control.cancel.clone();
                     let processing_shutdown = control.shutdown.clone();

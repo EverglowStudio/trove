@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Error, Management, ManagementStore, Result, api::record, store};
-use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
 use std::sync::Arc;
 use weft_storage::jobs::{JobRecord, JobState, JobStore};
 
@@ -35,7 +35,7 @@ impl Management {
         &self,
         key: &PlacementKey,
         start: crate::api::Start,
-        processor: Arc<dyn PlacementProcessor>,
+        processor: (Arc<dyn PlacementProcessor>, weft_core::files::FileUse),
     ) -> Result<crate::Execution> {
         let placement = self.store.placement(key).await?;
         if placement.intent.key.job.command_id != start.command_id {
@@ -111,7 +111,7 @@ impl ManagementStore {
                 .one(&tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-            let mut binding: store::Binding = store::decode_binding(&row.payload)?;
+            let mut binding = store::binding_projection::decode(&row)?;
             let old = binding.placement.as_ref().ok_or(Error::Conflict)?;
             old.validate_binding(&binding)?;
             if &old.intent.key != key {
@@ -129,7 +129,7 @@ impl ManagementStore {
             check_processing(&tx, &updated).await?;
             binding.placement = Some(updated.clone());
             let mut row = row.into_active_model();
-            row.payload = Set(store::encode_binding(&binding)?);
+            store::binding_projection::set(&mut row, &binding)?;
             row.update(&tx).await?;
             Ok(updated)
         }
