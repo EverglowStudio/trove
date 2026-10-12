@@ -21,14 +21,16 @@ fn plugin() -> BrowserPlugin {
     BrowserPlugin::new("fixture-v11").unwrap()
 }
 fn call() -> Call {
+    let invocation = Invocation {
+        request_id: "browser-fixture".into(),
+        attempt: 1,
+        lease_id: 1,
+        instance_id: "fixture-instance".into(),
+        ..Default::default()
+    };
     Call {
-        invocation: Invocation {
-            request_id: "browser-fixture".into(),
-            attempt: 1,
-            lease_id: 1,
-            instance_id: "fixture-instance".into(),
-            ..Default::default()
-        },
+        progress: weft_plugin_sdk::ProgressReporter::new(invocation.clone()).unwrap(),
+        invocation,
         cancelled: CancellationToken::new(),
     }
 }

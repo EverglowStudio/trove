@@ -256,7 +256,11 @@ async fn failures_reuse_one_error_id_and_cli_never_echoes_provider_text() {
         log.lines().filter(|line| line.contains(&first.id)).count(),
         1
     );
-    assert!(log.contains("fixture authentication rejected"));
+    assert!(!log.contains("fixture authentication rejected"));
+    let event: serde_json::Value =
+        serde_json::from_str(log.lines().find(|line| line.contains(&first.id)).unwrap()).unwrap();
+    assert_eq!(event["fields"]["error"], "plugin.rpc/unauthenticated");
+    assert_eq!(event["fields"]["cleanup_error"], "");
     drop(h.management);
     drop(h.ingest);
     std::sync::Arc::try_unwrap(h.platform)

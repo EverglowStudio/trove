@@ -8,7 +8,7 @@ mod jobs;
 mod schema;
 mod session;
 mod validate;
-pub(crate) use jobs::{Binding, job_key};
+pub(crate) use jobs::{Binding, decode_binding, encode_binding, job_key};
 
 use crate::{Error, Result, api::*};
 use entities::{credential, metadata, receipt, record as rows};
@@ -17,7 +17,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
-pub(crate) use validate::{decode, encode, json_context, text, uuid};
+pub(crate) use validate::{decode, encode, json_context, node_id, text, uuid};
 
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
@@ -45,7 +45,8 @@ impl ManagementStore {
         schema::validate_connection(connection).await?;
         schema::check_offline(connection).await?;
         crate::scan::check_offline(connection).await?;
-        crate::external::check_offline(connection).await
+        crate::external::check_offline(connection).await?;
+        crate::placement::retention::schema::check(connection, None).await
     }
 
     /// Read-only recovery admission under caller-owned writer/source/host gates.
@@ -62,6 +63,7 @@ impl ManagementStore {
         schema::check_offline(connection).await?;
         crate::scan::check_recoverable(connection, &checked.node_id).await?;
         crate::external::check_recoverable(connection, &checked.node_id).await?;
+        crate::placement::retention::schema::check(connection, Some(&checked.node_id)).await?;
         Ok(checked.node_id)
     }
 

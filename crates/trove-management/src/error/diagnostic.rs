@@ -200,6 +200,11 @@ impl<'a> Node<'a> {
                         "plugin.call_cleanup",
                         Self::Plugin(cleanup),
                     ),
+                    E::CallObservation { cause, observation } => Pair(
+                        Self::Plugin(cause),
+                        "plugin.call_observation",
+                        Self::Plugin(observation),
+                    ),
                     E::Io(error) => Leaf(Cause::io("plugin.io", error)),
                     E::WorkerStopped => Leaf(Cause::plain("plugin.worker_stopped")),
                 }
@@ -456,6 +461,40 @@ mod tests {
             Some(format!("operation failed; error_id={}", failure.id))
         );
         (failure, record)
+    }
+
+    #[tokio::test]
+    async fn observation_error_keeps_both_original_branches_without_provider_text() {
+        use weft_plugin_host::Error as E;
+        let cause = Arc::new(E::Cancelled);
+        let observation = Arc::new(E::Rpc(Arc::new(
+            weft_plugin_sdk::ConnectError::unavailable(SECRET),
+        )));
+        let (failure, record) = emit(Error::Ingest(weft_ingest::Error::Provider(
+            E::CallObservation {
+                cause: cause.clone(),
+                observation: observation.clone(),
+            },
+        )))
+        .await;
+        assert_eq!(
+            failure.connect_error().code,
+            connectrpc::ErrorCode::Canceled
+        );
+        assert_eq!(record["fields"]["error"], "plugin.cancelled");
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "plugin.call_observation=plugin.rpc/unavailable"
+        );
+        let Error::Ingest(weft_ingest::Error::Provider(E::CallObservation {
+            cause: retained_cause,
+            observation: retained_observation,
+        })) = failure.cause
+        else {
+            panic!("original branches required");
+        };
+        assert!(Arc::ptr_eq(&cause, &retained_cause));
+        assert!(Arc::ptr_eq(&observation, &retained_observation));
     }
 
     #[tokio::test]

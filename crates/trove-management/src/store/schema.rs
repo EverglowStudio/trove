@@ -4,12 +4,13 @@ use sea_orm::{
     sea_query::{Alias, Func, Index, Query},
 };
 
-const COMMON_TABLES: [&str; 5] = [
+const COMMON_TABLES: [&str; 6] = [
     "trove_management_metadata",
     "trove_management_record",
     "trove_management_receipt",
     "trove_management_credential",
     "trove_management_binding",
+    crate::placement::retention::schema::TABLE,
 ];
 
 async fn table_names(connection: &impl ConnectionTrait) -> Result<Vec<String>> {
@@ -56,7 +57,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .one(connection)
         .await?
         .ok_or(Error::Schema)?;
-    if state.schema_version != 3 || state.sequence < 0 {
+    if state.schema_version != 4 || state.sequence < 0 {
         return Err(Error::Schema);
     }
     // Opening an existing layout never repairs missing columns/tables.
@@ -78,6 +79,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
     binding::Entity::find().limit(1).all(connection).await?;
     crate::scan::schema::validate_layout(connection).await?;
     crate::external::schema::validate_layout(connection).await?;
+    crate::placement::retention::schema::validate_layout(connection).await?;
     Ok(())
 }
 
@@ -137,7 +139,7 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
             break;
         }
         for row in batch {
-            let value: Binding = decode(&row.payload)?;
+            let value: Binding = decode_binding(&row.payload)?;
             value.request.validate()?;
             if value.request.key != job_key(&row.command_id)?
                 || value.source_id != row.source_id
@@ -158,7 +160,7 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                 || value.request.source != source.remote_id
                 || value.request.target_node != source.execution_node_id
                 || value.request.publication_scope != jobs::publication_scope(&source)?
-                || value.request.expected_root.is_some()
+                || (value.placement.is_none() && value.request.expected_root.is_some())
             {
                 return Err(Error::Schema);
             }
@@ -170,6 +172,13 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                 if association.source_id != value.source_id {
                     return Err(Error::Schema);
                 }
+            }
+            if let Some(placement) = &value.placement {
+                placement.validate_binding(&value)?;
+                if row.digest != placement.placement_digest {
+                    return Err(Error::Schema);
+                }
+                crate::placement::check_processing(connection, placement).await?;
             }
             // A bind can precede submission; absence is a durable dispatch
             // intent, not a successful job. Existing submissions must match.
@@ -290,6 +299,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         let names = table_names(&tx).await?;
         if names.iter().any(|s| s.starts_with("trove_management_")) {
             validate_connection(&tx).await?;
+            crate::placement::retention::schema::check(&tx, Some(&store.node_id)).await?;
             return Ok(());
         }
         let schema = Schema::new(tx.get_database_backend());
@@ -307,7 +317,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         }
         metadata::Entity::insert(metadata::ActiveModel {
             id: Set(1),
-            schema_version: Set(3),
+            schema_version: Set(4),
             sequence: Set(0),
         })
         .exec_without_returning(&tx)
@@ -377,6 +387,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         .await?;
         crate::scan::schema::create(&tx).await?;
         crate::external::schema::create(&tx).await?;
+        crate::placement::retention::schema::create(&tx).await?;
         Ok(())
     }
     .await;

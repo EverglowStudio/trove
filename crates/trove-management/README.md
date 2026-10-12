@@ -9,6 +9,54 @@ The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
 Weft source; central assembly owns the pin and lockfile.
 
+## File task progress
+
+`Management::progress(command_id)` and `Management::watch_progress(command_id)`
+return the typed `api::JobProgress` projection. An admitted `Execution` also
+provides `progress() -> JobProgressStream`; `latest()` reads its current snapshot
+and `message().await` observes coalesced updates. The same authorized Connect
+service exposes `GetJobProgress(JobKey)` and server-streaming
+`WatchJobProgress(JobKey)`. This observes ordinary file jobs, including captured
+files; Scan, external operations and media derivations keep their own owners.
+
+Each stream binds to one existing execution. It retains only the latest value,
+emits at most four snapshots per second after the initial snapshot, ends after
+one terminal value, and does not follow a later explicit admission. Dropping or
+slowing an observer never cancels, restarts or blocks the work. The original
+bounded execution registry owns retention; no progress SQL or permanent history
+is added. Without a live retained execution, including after restart, the result
+is `Unobserved`: only the real durable job state is returned, with no replayed
+attempt, target, stage or receipt counter. `GetJob` remains the durable query.
+
+The exact original namespace, command, execution node, attempt, target key and
+provider invocation are carried separately. `TaskStage` gives phase, unit,
+completed, optional total, unknown/exact/estimated total kind, running/finished/
+reused state and stage instance. Provider counters never include writer
+`received_bytes`. Provider lease `finished`, P12 `Succeeded` and durable
+`Completed` are independent facts. Product `Succeeded` requires the original
+P12 wait, RoutePermit release and owned completion; cancellation stays
+`Draining` through cleanup. Failure retains the original error ID and typed
+cause, including distinct observation and cleanup errors.
+
+```text
+trove --socket <private-management.sock> job observe <command-id>
+```
+
+This explicit observer writes typed stage/counter lines to stderr and, after
+stream completion, consumes the terminal `JobProgress.result`: the unchanged
+Job or Connect error code plus original error ID, projected directly from that
+stream's original owned completion. It never looks up a later execution by
+command ID to decide this result. The final Job JSON and failure exit semantics
+are unchanged. `Unobserved` without a result instead queries `GetJob`
+and makes no outer success claim. Ctrl-C stops observation only; use the existing
+`job cancel` to cancel and join the work. `job start`/`job wait` keep their existing
+stdout and error semantics. A percentage is shown only for a known, nonzero,
+consistent stage denominator; estimates remain labelled, reused stages do not
+replay a percentage, and no weighted overall percentage is invented.
+
+This change is source-only. Central Weft pin/lock assembly, normal protocol
+generation, targeted contracts and strict checking have not run for this source.
+
 ## Explicit browser credential refresh
 
 ```text
@@ -31,8 +79,10 @@ change; central generation, compilation and execution remain required.
 `Start` adds field 6, `captured_file: CapturedFileInput`, alongside the unchanged
 fields 1–5. `CapturedFileInput` contains `capture_v1_json: bytes` and
 `media_id: string`. Management immediately decodes the bytes as Capture v1.
-It accepts only `provider="browser"`, exactly one media, null generic source
-keys, and the canonical `media_id` of that media. This input requires
+It accepts any validated Capture provider with exactly one media and its canonical
+`media_id`, matching Source/plugin `trove.<provider>`; generic `browser` source keys
+remain forbidden, and site-specific key authenticity is checked by the plugin.
+This input requires
 `anonymous=true`, absent `account_id`, empty `context_json`, and an explicit
 Direct, Node or Pool route. Local, mixed inputs, expired captures and identity
 mismatches are rejected. Here `anonymous` means no node Account lookup; the

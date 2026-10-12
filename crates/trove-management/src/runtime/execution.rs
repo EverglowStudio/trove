@@ -4,6 +4,7 @@ use weft_core::routes::{AcquireRoute, RouteEndpoint, RoutePermit, RouteSelection
 pub(super) struct Control {
     pub(super) shutdown: CancellationToken,
     pub(super) cancel: CancellationToken,
+    pub(super) progress: super::progress::ProgressState,
 }
 
 struct Input {
@@ -14,7 +15,14 @@ struct Input {
 impl Management {
     /// Admission owns the complete future, including route acquisition/release.
     /// Credentials are read afresh inside each explicitly requested attempt.
-    pub async fn start(&self, mut request: Start) -> Result<Execution> {
+    pub async fn start(&self, request: Start) -> Result<Execution> {
+        self.start_file(request, None).await
+    }
+    pub(crate) async fn start_file(
+        &self,
+        mut request: Start,
+        processor: Option<Arc<dyn crate::placement::PlacementProcessor>>,
+    ) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
             return Err(Error::Invalid("select one account or anonymous"));
@@ -42,10 +50,41 @@ impl Management {
         if let Some(input) = &captured {
             input.check_binding(&self.store, &binding).await?;
         }
-        let plugin = self.plugin(&binding.request.plugin_id).await?;
+        if binding.placement.is_some() != processor.is_some() {
+            return Err(Error::Conflict);
+        }
+        let previous = if processor.is_some() {
+            match self.ingest.jobs().query(&binding.request.key).await {
+                Ok(job) => Some(job),
+                Err(weft_storage::jobs::JobError::NotFound) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let published = previous
+            .as_ref()
+            .is_some_and(|job| matches!(job.state(), JobState::Completed | JobState::Cancelled));
+        // Only a new explicit Run may recover a previously cancelled Original.
+        // Counts admit proof verification; they never stand in for that proof.
+        let recover_cancelled_original = matches!(
+            previous,
+            Some(JobRecord::Full(job))
+                if job.state == JobState::Cancelled
+                    && job.targets == 1 && job.published_files == 1
+        ) && binding.placement.as_ref().is_some_and(|placement| {
+            placement.intent.processing == crate::placement::Processing::Original
+        });
+        let plugin = if published {
+            None
+        } else {
+            Some(self.plugin(&binding.request.plugin_id).await?)
+        };
         if captured.is_some()
-            && (plugin.manifest().plugin_id != binding.request.plugin_id
-                || plugin.manifest().artifact != binding.request.artifact)
+            && plugin.as_ref().is_none_or(|plugin| {
+                plugin.manifest().plugin_id != binding.request.plugin_id
+                    || plugin.manifest().artifact != binding.request.artifact
+            })
         {
             return Err(Error::Conflict);
         }
@@ -53,9 +92,12 @@ impl Management {
         let ingest = self.ingest.clone();
         let routes = self.routes.clone();
         let cancel = CancellationToken::new();
+        let progress =
+            super::progress::ProgressState::new(&binding.request.key, &binding.request.target_node);
         let control = Control {
             shutdown: self.stop.clone(),
             cancel: cancel.clone(),
+            progress: progress.clone(),
         };
         let mut admission = self.admission.lock().expect("management admission");
         if admission.closed {
@@ -82,23 +124,48 @@ impl Management {
         let id = request.command_id.clone();
         let execution = Execution {
             done: owned(
-                run(
-                    store,
-                    ingest,
-                    routes,
-                    plugin,
-                    binding,
-                    Input {
-                        start: request,
-                        captured,
-                    },
-                    control,
-                ),
+                async move {
+                    let placement = binding.placement.clone();
+                    let processing_cancel = control.cancel.clone();
+                    let processing_shutdown = control.shutdown.clone();
+                    let processing_store = store.clone();
+                    let job = run(
+                        store,
+                        ingest,
+                        routes,
+                        plugin,
+                        binding,
+                        Input {
+                            start: request,
+                            captured,
+                        },
+                        control,
+                    )
+                    .await?;
+                    if (job.state == "completed"
+                        || recover_cancelled_original
+                            && job.state == "cancelled"
+                            && !processing_cancel.is_cancelled()
+                            && !processing_shutdown.is_cancelled())
+                        && let (Some(processor), Some(placement)) = (processor, placement)
+                    {
+                        processor
+                            .process(
+                                processing_store,
+                                placement,
+                                processing_cancel,
+                                processing_shutdown,
+                            )
+                            .await?;
+                    }
+                    Ok(job)
+                },
                 "run_job",
                 &self.logging,
                 self.first_failure.clone(),
             ),
             cancel,
+            progress,
         };
         admission.executions.insert(id, execution.clone());
         Ok(execution)
@@ -112,6 +179,7 @@ impl Management {
         if let Some(execution) = admission.executions.get(id) {
             match execution.done.clone().now_or_never() {
                 None => {
+                    execution.progress.draining();
                     execution.cancel.cancel();
                     return Ok(execution.clone());
                 }
@@ -127,13 +195,17 @@ impl Management {
         let command_id = id.to_owned();
         let cancel = CancellationToken::new();
         cancel.cancel();
+        let progress = super::progress::ProgressState::new(&store::job_key(id)?, &store.node_id);
+        let retained_progress = progress.clone();
         let execution = Execution {
             done: owned(
                 async move {
                     let binding = store.binding(&command_id).await?;
                     // A file binding may have only a product intent. Persist its
                     // P12 identity before withdrawal, without starting a provider.
-                    ingest.submit(binding.request.clone()).await?;
+                    let snapshot = ingest.submit(binding.request.clone()).await?;
+                    retained_progress.durable(&snapshot);
+                    retained_progress.draining();
                     withdraw(&ingest, &binding).await
                 },
                 "cancel_job",
@@ -141,6 +213,7 @@ impl Management {
                 self.first_failure.clone(),
             ),
             cancel,
+            progress,
         };
         admission.executions.insert(id.into(), execution.clone());
         Ok(execution)
@@ -150,7 +223,7 @@ async fn run(
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
     routes: Option<Arc<RouteRuntime>>,
-    plugin: PluginHandle,
+    plugin: Option<PluginHandle>,
     binding: Binding,
     input: Input,
     control: Control,
@@ -161,6 +234,7 @@ async fn run(
     // Never select away from this owned SQL operation. A cancellation accepted
     // while it waits must withdraw the resulting durable job before completion.
     let snapshot = ingest.submit(binding.request.clone()).await?;
+    control.progress.durable(&snapshot);
     if snapshot.state() == JobState::Completed {
         return job_wire(&binding, &snapshot);
     }
@@ -170,6 +244,8 @@ async fn run(
     if control.shutdown.is_cancelled() {
         return job_wire(&binding, &snapshot);
     }
+    store.check_placement_source(&binding).await?;
+    let plugin = plugin.ok_or(Error::Conflict)?;
     if let Some(captured) = input.captured {
         if !matches!(&snapshot, JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0)
             || snapshot.request_digest() != binding.request.digest()?
@@ -342,19 +418,32 @@ async fn execute(
         Err(error) => return normalize(ingest, binding, Err(error.into())).await,
     };
     let revoked = permit.map(|p| p.cancellation()).unwrap_or_default();
-    let outcome = tokio::select! { biased;
-        _ = control.cancel.cancelled() => ingest.cancel_and_wait(&binding.request.key).await.map_err(Error::from),
-        _ = revoked.cancelled(), if permit.is_some() => {
-            let cancellation = ingest.cancel_and_wait(&binding.request.key).await.map(|_| ()).map_err(Error::from);
-            let finished = handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from);
-            Error::combine(finished, cancellation).and(Err(Error::Route(weft_core::routes::RouteError::Cancelled)))
+    let waiting = async {
+        tokio::select! { biased;
+            _ = control.cancel.cancelled() => {
+                control.progress.draining();
+                let cancelled = ingest.cancel_and_wait(&binding.request.key).await.map_err(Error::from);
+                let joined = handle.wait().await.map(|value| JobRecord::Full(Box::new(value))).map_err(Error::from);
+                match joined {
+                    Err(error) if !interrupted(&error) => Error::combine(Err(error), cancelled.map(|_| ())),
+                    _ => cancelled,
+                }
+            },
+            _ = revoked.cancelled(), if permit.is_some() => {
+                control.progress.draining();
+                let cancellation = ingest.cancel_and_wait(&binding.request.key).await.map(|_| ()).map_err(Error::from);
+                let finished = handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from);
+                Error::combine(finished, cancellation).and(Err(Error::Route(weft_core::routes::RouteError::Cancelled)))
+            }
+            _ = control.shutdown.cancelled() => {
+                control.progress.draining();
+                ingest.begin_close();
+                handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from)
+            }
+            result = handle.wait() => result.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from),
         }
-        _ = control.shutdown.cancelled() => {
-            ingest.begin_close();
-            handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from)
-        }
-        result = handle.wait() => result.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from),
     };
+    let outcome = control.progress.observe(handle.progress(), waiting).await;
     normalize(ingest, binding, outcome).await
 }
 pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
@@ -412,6 +501,18 @@ mod tests {
             },
         ));
         assert!(!interrupted(&error));
+    }
+
+    #[test]
+    fn cancelled_primary_with_failed_observation_is_never_a_successful_interrupt() {
+        let error = Error::Ingest(weft_ingest::Error::Provider(
+            weft_plugin_host::Error::CallObservation {
+                cause: Arc::new(weft_plugin_host::Error::Cancelled),
+                observation: Arc::new(weft_plugin_host::Error::Timeout),
+            },
+        ));
+        assert!(!interrupted(&error));
+        assert_eq!(error.code(), connectrpc::ErrorCode::Canceled);
     }
 
     #[tokio::test]

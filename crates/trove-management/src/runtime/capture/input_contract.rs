@@ -1,0 +1,419 @@
+//! Direct input admission against the real Store and persisted Binding.
+//! No plugin, RouteLease or successful ingest is simulated here. The existing
+//! browser_capture_product_contract and close_contract cover owned execution.
+use super::*;
+use trove_browser_contract::{CapturedMedia, CapturedPage, ScopedHeaders};
+use weft_storage::{Store, jobs::SourceTarget};
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn capture(provider: &str) -> Capture {
+    let now = now().unwrap();
+    Capture {
+        version: 1,
+        capture_id: id(),
+        provider: provider.into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: "https://capture.invalid/page".into(),
+            title: "Input contract".into(),
+            source_key: (provider != "browser").then(|| "page-key".into()),
+            headers: None,
+        },
+        media: vec![CapturedMedia {
+            url: "https://capture.invalid/media".into(),
+            display_name: "captured.bin".into(),
+            source_key: (provider != "browser").then(|| "media-key".into()),
+            headers: ScopedHeaders {
+                origin: "https://capture.invalid".into(),
+                values: vec![],
+            },
+        }],
+    }
+}
+
+fn start(capture: &Capture) -> Start {
+    Start {
+        command_id: id(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        captured_file: Some(CapturedFileInput {
+            // Raw transport serialization also permits invalid-envelope cases
+            // to reach the production parser, rather than failing in a helper.
+            capture_v1_json: serde_json::to_vec(capture).unwrap(),
+            media_id: capture
+                .media
+                .first()
+                .map(|media| media_id(capture, media).unwrap())
+                .unwrap_or_else(|| "media:missing".into()),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+fn input(capture: &Capture) -> Input {
+    Input::take(&mut start(capture)).unwrap().unwrap()
+}
+
+fn source(store: &ManagementStore, capture: &Capture) -> Source {
+    Source {
+        id: id(),
+        workspace_id: "capture-input-contract".into(),
+        provider: format!("trove.{}", capture.provider),
+        remote_id: media_id(capture, &capture.media[0]).unwrap(),
+        label: "Capture".into(),
+        entry_name: "captured.bin".into(),
+        execution_node_id: store.node_id.clone(),
+        enabled: true,
+        ..Default::default()
+    }
+}
+
+async fn put_source(store: &ManagementStore, source: &Source, expected_revision: u64) {
+    let receipt = store
+        .mutate(Mutation {
+            command_id: id(),
+            expected_revision,
+            record: Some(Record {
+                value: Some(record::Value::Source(source.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.record.revision, expected_revision + 1);
+    assert!(!receipt.duplicate);
+}
+
+async fn bind(store: &ManagementStore, source: &Source) -> Binding {
+    let command_id = id();
+    let original = store
+        .bind_job(Submit {
+            command_id: command_id.clone(),
+            source_id: source.id.clone(),
+            artifact: "capture-input-contract-v1".into(),
+            max_file_bytes: 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let saved = store.binding(&command_id).await.unwrap();
+    assert_eq!(saved.source_revision, original.source_revision);
+    assert_eq!(
+        saved.request.digest().unwrap(),
+        original.request.digest().unwrap()
+    );
+    saved
+}
+
+#[test]
+fn validated_providers_keep_one_media_and_the_selected_route() {
+    for provider in ["browser", "video", "gamma", "Adapter_01.future"] {
+        let capture = capture(provider);
+        capture.validate(now().unwrap()).unwrap();
+        for choice in [
+            route_choice::Selection::Direct(true),
+            route_choice::Selection::Node("selected-node".into()),
+            route_choice::Selection::Pool("selected-pool".into()),
+        ] {
+            let mut request = start(&capture);
+            request.route.as_option_mut().unwrap().selection = Some(choice.clone());
+            let input = Input::take(&mut request).unwrap().unwrap();
+            assert_eq!(input.capture.provider, provider);
+            assert_eq!(
+                input.media_id,
+                media_id(&capture, &capture.media[0]).unwrap()
+            );
+            assert!(request.captured_file.as_option().is_none());
+            assert!(request.context_json.is_empty());
+            match (choice, input.selection) {
+                (route_choice::Selection::Direct(true), RouteSelection::Direct) => {}
+                (route_choice::Selection::Node(expected), RouteSelection::Node(actual))
+                | (route_choice::Selection::Pool(expected), RouteSelection::Pool(actual)) => {
+                    assert_eq!(actual, expected);
+                }
+                _ => panic!("capture admission changed the selected route"),
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_browser_source_keys_remain_invalid_in_the_original_validator() {
+    for page in [false, true] {
+        let mut capture = capture("browser");
+        if page {
+            capture.page.source_key = Some("untrusted-page".into());
+        } else {
+            capture.media[0].source_key = Some("untrusted-media".into());
+        }
+        assert_eq!(
+            capture.validate(now().unwrap()),
+            Err(trove_browser_contract::Error::Invalid)
+        );
+        assert!(matches!(
+            Input::take(&mut start(&capture)),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn capture_version_provider_and_single_media_identity_are_checked() {
+    for case in [
+        "version",
+        "provider",
+        "empty-provider",
+        "empty",
+        "multiple",
+        "media-id",
+    ] {
+        let mut capture = capture("video");
+        match case {
+            "version" => capture.version = 2,
+            "provider" => capture.provider = "invalid/provider".into(),
+            "empty-provider" => capture.provider.clear(),
+            "empty" => capture.media.clear(),
+            "multiple" => {
+                let mut second = capture.media[0].clone();
+                second.source_key = Some("second-media".into());
+                capture.media.push(second);
+            }
+            "media-id" => {}
+            _ => unreachable!(),
+        }
+        let mut request = start(&capture);
+        if case == "media-id" {
+            request
+                .captured_file
+                .as_option_mut()
+                .unwrap()
+                .media_id
+                .push_str("-different");
+        }
+        assert!(
+            matches!(Input::take(&mut request), Err(Error::Invalid(_))),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn captured_input_keeps_anonymous_context_and_route_limits() {
+    for case in [
+        "account",
+        "not-anonymous",
+        "context",
+        "missing-route",
+        "local",
+        "false-direct",
+    ] {
+        let mut request = start(&capture("video"));
+        match case {
+            "account" => request.account_id = Some(id()),
+            "not-anonymous" => request.anonymous = false,
+            "context" => request.context_json = b"{}".to_vec(),
+            "missing-route" => request.route = None.into(),
+            "local" => {
+                request.route.as_option_mut().unwrap().selection =
+                    Some(route_choice::Selection::Local(true))
+            }
+            "false-direct" => {
+                request.route.as_option_mut().unwrap().selection =
+                    Some(route_choice::Selection::Direct(false))
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(Input::take(&mut request), Err(Error::Invalid(_))),
+            "{case}"
+        );
+    }
+    let mut capture = capture("video");
+    capture.expires_at_ms = capture.captured_at_ms;
+    assert!(matches!(
+        Input::take(&mut start(&capture)),
+        Err(Error::Ingest(weft_ingest::Error::ContextPreparation(error)))
+            if error.code == connectrpc::ErrorCode::Unauthenticated
+    ));
+    let mut request = start(&capture);
+    request
+        .captured_file
+        .as_option_mut()
+        .unwrap()
+        .capture_v1_json = vec![b' '; store::MAX_CONTEXT_BYTES + 1];
+    assert!(matches!(Input::take(&mut request), Err(Error::Capacity)));
+}
+
+#[tokio::test]
+async fn matching_provider_checks_the_real_source_and_persisted_binding() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    for provider in ["browser", "video", "gamma", "Adapter_01.future"] {
+        let capture = capture(provider);
+        let source = source(&store, &capture);
+        put_source(&store, &source, 0).await;
+        let binding = bind(&store, &source).await;
+        assert_eq!(binding.source_id, source.id);
+        assert_eq!(binding.source_revision, 1);
+        assert_eq!(binding.request.plugin_id, format!("trove.{provider}"));
+        assert_eq!(
+            binding.request.source,
+            media_id(&capture, &capture.media[0]).unwrap()
+        );
+        assert!(binding.request.expected_root.is_none());
+        input(&capture)
+            .check_binding(&store, &binding)
+            .await
+            .unwrap();
+    }
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stored_provider_and_media_must_match_the_capture_exactly() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let capture = capture("video");
+    let input = input(&capture);
+    for provider in [
+        "trove.browser",
+        "trove.gamma",
+        "video",
+        "trove.video",
+        "trove.video.extra",
+    ] {
+        let mut source = source(&store, &capture);
+        source.provider = provider.into();
+        put_source(&store, &source, 0).await;
+        let binding = bind(&store, &source).await;
+        // The Source and stored request agree; only the Capture differs.
+        assert_eq!(binding.request.plugin_id, source.provider);
+        assert!(matches!(
+            input.check_binding(&store, &binding).await,
+            Err(Error::Conflict)
+        ));
+    }
+    let mut source = source(&store, &capture);
+    source.remote_id.push_str("-different");
+    put_source(&store, &source, 0).await;
+    let binding = bind(&store, &source).await;
+    assert_eq!(binding.request.source, source.remote_id);
+    assert!(matches!(
+        input.check_binding(&store, &binding).await,
+        Err(Error::Conflict)
+    ));
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn changed_binding_fields_cannot_reinterpret_the_current_source() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let capture = capture("video");
+    let input = input(&capture);
+    let source = source(&store, &capture);
+    put_source(&store, &source, 0).await;
+    let binding = bind(&store, &source).await;
+    for case in [
+        "revision",
+        "plugin",
+        "remote",
+        "node",
+        "app",
+        "workspace",
+        "parent",
+        "name",
+        "root",
+    ] {
+        let mut changed = binding.clone();
+        match case {
+            "revision" => changed.source_revision += 1,
+            "plugin" => changed.request.plugin_id = "trove.gamma".into(),
+            "remote" => changed.request.source.push_str("-different"),
+            "node" => changed.request.target_node.push_str("-different"),
+            "app" => changed.request.space.app_id = "other-app".into(),
+            "workspace" => changed.request.space.workspace_id.push_str("-different"),
+            "parent" => changed.request.parent_item_id = Some(id()),
+            "name" => changed.request.name.push_str("-different"),
+            "root" => {
+                changed.request.expected_root = Some(SourceTarget {
+                    id: source.remote_id.clone(),
+                    name: source.entry_name.clone(),
+                    version: "pinned-v1".into(),
+                    size: Some(1024),
+                    directory: false,
+                })
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                input.check_binding(&store, &changed).await,
+                Err(Error::Conflict)
+            ),
+            "{case}"
+        );
+    }
+    let mut missing = binding.clone();
+    missing.source_id = id();
+    assert!(matches!(
+        input.check_binding(&store, &missing).await,
+        Err(Error::NotFound)
+    ));
+    let mut other = source.clone();
+    other.id = id();
+    other.remote_id.push_str("-different");
+    put_source(&store, &other, 0).await;
+    let mut switched = binding.clone();
+    switched.source_id = other.id;
+    assert!(matches!(
+        input.check_binding(&store, &switched).await,
+        Err(Error::Conflict)
+    ));
+    input.check_binding(&store, &binding).await.unwrap();
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn current_source_revision_and_enabled_state_are_rechecked() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let capture = capture("video");
+    let input = input(&capture);
+    let mut source = source(&store, &capture);
+    put_source(&store, &source, 0).await;
+    let original = bind(&store, &source).await;
+    input.check_binding(&store, &original).await.unwrap();
+    source.label = "Current Source revision changed".into();
+    put_source(&store, &source, 1).await;
+    assert!(matches!(
+        input.check_binding(&store, &original).await,
+        Err(Error::Conflict)
+    ));
+    let current = bind(&store, &source).await;
+    assert_eq!(current.source_revision, 2);
+    input.check_binding(&store, &current).await.unwrap();
+    source.enabled = false;
+    put_source(&store, &source, 2).await;
+    assert!(matches!(
+        input.check_binding(&store, &current).await,
+        Err(Error::Disabled)
+    ));
+    drop(store);
+    platform.close().await.unwrap();
+}

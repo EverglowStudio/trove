@@ -2,6 +2,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 mod error;
+pub mod execution_placement;
 pub mod image_preview;
 #[cfg(target_os = "macos")]
 pub mod mount;
@@ -106,6 +107,20 @@ impl TroveHost {
     }
     pub fn management(&self) -> Arc<Management> {
         self.management.clone()
+    }
+
+    /// Same-instance placement entry over this host's existing lifetime owners.
+    pub fn execution_placement(&self) -> Result<execution_placement::ExecutionPlacement> {
+        let admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        Ok(execution_placement::ExecutionPlacement::new(
+            self.management.clone(),
+            self.files.owner(),
+            self.files.ingest(),
+            admission.remux.clone(),
+        ))
     }
 
     /// Trusted Rust startup input only, before listeners or preview admission.
@@ -256,6 +271,25 @@ impl TroveHost {
             })?
         };
         preview.image_tile(request, cancel).await
+    }
+
+    /// Add retention to a caller-owned, authenticated router. File read access
+    /// alone is not control permission. Management owns all accepted work and
+    /// its existing close barrier drains it before Owner/CAS shutdown.
+    pub fn register_retention_control(
+        &self,
+        router: connectrpc::Router,
+        access: execution_placement::replication::RetentionAccess,
+        authorize: trove_management::rpc::Authorizer,
+    ) -> Result<connectrpc::Router> {
+        use execution_placement::replication::{RetentionReceiver, control::RetentionControl};
+        let admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        let receiver =
+            RetentionReceiver::new(self.management(), self.files.owner(), access.clone())?;
+        Ok(RetentionControl::new(receiver, access, authorize)?.register(router))
     }
 
     /// Same-instance reads stay in Rust and enforce Trove's fixed Item namespace.

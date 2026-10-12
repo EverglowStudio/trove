@@ -152,6 +152,10 @@ impl Error {
                 cause,
                 ..
             })) => Self::Plugin(cause.as_ref().clone()).code(),
+            Self::Plugin(weft_plugin_host::Error::CallObservation { cause, .. })
+            | Self::Ingest(weft_ingest::Error::Provider(
+                weft_plugin_host::Error::CallObservation { cause, .. },
+            )) => Self::Plugin(cause.as_ref().clone()).code(),
             Self::Ingest(weft_ingest::Error::Cleanup { cause, .. }) => {
                 Self::Ingest(cause.as_ref().clone()).code()
             }

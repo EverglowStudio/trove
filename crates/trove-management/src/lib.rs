@@ -6,11 +6,13 @@ pub mod proto {
 pub use proto::trove::management::v1 as api;
 
 #[cfg(unix)]
+pub mod browser_credentials;
+#[cfg(unix)]
 mod error;
 #[cfg(unix)]
 pub mod external;
 #[cfg(unix)]
-pub mod browser_credentials;
+pub mod placement;
 #[cfg(unix)]
 pub mod rpc;
 #[cfg(unix)]
@@ -26,6 +28,6 @@ pub use error::{Error, Failure, Result};
 #[cfg(unix)]
 pub use runtime::ScanExecution;
 #[cfg(unix)]
-pub use runtime::{Execution, Management};
+pub use runtime::{Execution, JobProgressStream, Management};
 #[cfg(unix)]
 pub use store::ManagementStore;

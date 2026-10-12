@@ -4,6 +4,8 @@ mod capture;
 mod controls;
 pub(crate) mod execution;
 mod external;
+mod progress;
+pub use progress::JobProgressStream;
 
 use crate::{
     Error, Failure, ManagementStore, Result,
@@ -29,22 +31,24 @@ use weft_storage::Store;
 pub struct Execution {
     done: Completion<Job>,
     cancel: CancellationToken,
+    progress: progress::ProgressState,
 }
 impl Execution {
     pub async fn wait(&self) -> std::result::Result<Job, Failure> {
         self.done.clone().await
     }
 }
-struct Admission {
-    closed: bool,
+pub(crate) struct Admission {
+    pub(crate) closed: bool,
+    pub(crate) retentions: crate::placement::retention::admission::RetentionAdmission,
     external: external::ExternalAdmission,
     executions: BTreeMap<String, Execution>,
     scans: scans::ScanAdmission,
 }
-type Completion<T> = Shared<BoxFuture<'static, std::result::Result<T, Failure>>>;
+pub(crate) type Completion<T> = Shared<BoxFuture<'static, std::result::Result<T, Failure>>>;
 
 /// Both the task and its shared join retain failures even without an observer.
-fn owned<T: Clone + Send + 'static>(
+pub(crate) fn owned<T: Clone + Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
     operation: &'static str,
     logging: &Logging,
@@ -69,7 +73,7 @@ fn owned<T: Clone + Send + 'static>(
         .shared()
 }
 impl Admission {
-    fn execution_capacity(&self, id: &str) -> Result<()> {
+    pub(crate) fn execution_capacity(&self, id: &str) -> Result<()> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -78,6 +82,7 @@ impl Admission {
             .values()
             .filter(|e| e.done.clone().now_or_never().is_none())
             .count()
+            + self.retentions.active()
             >= 136
             || !self.executions.contains_key(id)
                 && self.executions.len() >= weft_storage::jobs::MAX_JOBS as usize
@@ -99,7 +104,7 @@ pub struct Management {
     pub(crate) routes: Option<Arc<RouteRuntime>>,
     pub(crate) logging: Arc<Logging>,
     plugins: Arc<tokio::sync::Mutex<BTreeMap<String, PluginHandle>>>,
-    admission: Mutex<Admission>,
+    pub(crate) admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
     pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
 }
@@ -122,6 +127,7 @@ impl Management {
             plugins: Default::default(),
             admission: Mutex::new(Admission {
                 closed: false,
+                retentions: Default::default(),
                 external: Default::default(),
                 executions: BTreeMap::new(),
                 scans: Default::default(),
@@ -371,6 +377,11 @@ impl Management {
         let executions = {
             let mut admission = self.admission.lock().expect("management admission");
             admission.closed = true;
+            for execution in admission.executions.values() {
+                if execution.done.clone().now_or_never().is_none() {
+                    execution.progress.draining();
+                }
+            }
             self.stop.cancel();
             admission.executions.values().cloned().collect::<Vec<_>>()
         };
@@ -378,6 +389,7 @@ impl Management {
         // work and routes. Product ownership closes shared services afterwards.
         self.close_scans().await;
         self.close_external().await;
+        self.close_retentions().await;
         self.ingest.begin_close();
         let result = self.ingest.close().await;
         for execution in executions {

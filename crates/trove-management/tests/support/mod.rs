@@ -93,6 +93,9 @@ impl Plugin for Fixture {
     ) -> Result<ResolveResponse, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
         assert_eq!(context["route"]["kind"], "direct");
+        if request.target == "progress-gated" {
+            progress_stages(&call).await?;
+        }
         if request.target == "auth-failure" {
             return Err(ConnectError::unauthenticated(
                 "fixture authentication rejected",
@@ -127,6 +130,19 @@ impl Plugin for Fixture {
             call.cancelled.cancelled().await;
             return Err(ConnectError::canceled("fixture cancelled"));
         }
+        if request.target.id == "progress-gated" {
+            let stream = async_stream::try_stream! {
+                let half = CONTENT.len() / 2;
+                yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence: 1,
+                    offset: 0, data: CONTENT[..half].to_vec(), ..Default::default() };
+                progress_gate(&call, b't').await?;
+                yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence: 2,
+                    offset: half as u64, data: CONTENT[half..].to_vec(), ..Default::default() };
+                yield ReadFrame { invocation: Some(call.invocation).into(), sequence: 3,
+                    offset: CONTENT.len() as u64, complete: true, ..Default::default() };
+            };
+            return Ok(Box::pin(stream));
+        }
         let stream = async_stream::try_stream! {
             yield ReadFrame { invocation:Some(call.invocation.clone()).into(), sequence:1, offset:0,
                 data:CONTENT.to_vec(), ..Default::default() };
@@ -135,6 +151,93 @@ impl Plugin for Fixture {
         };
         Ok(Box::pin(stream))
     }
+}
+// A real provider gate, controlled by the contract over its existing private
+// event socket. No sleep chooses the ordering or fabricates completion.
+async fn progress_gate(call: &Call, marker: u8) -> Result<(), ConnectError> {
+    use tokio::io::AsyncReadExt;
+    let mut event =
+        tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
+            .await
+            .map_err(|_| ConnectError::internal("fixture event connect"))?;
+    event
+        .write_all(&[marker])
+        .await
+        .map_err(|_| ConnectError::internal("fixture event write"))?;
+    let mut release = [0];
+    tokio::select! {
+        _ = call.cancelled.cancelled() => Err(ConnectError::canceled("fixture cancelled")),
+        result = event.read_exact(&mut release) => result.map(|_| ()).map_err(|_| ConnectError::internal("fixture event read")),
+    }
+}
+
+async fn progress_stages(call: &Call) -> Result<(), ConnectError> {
+    for (marker, phase, unit, completed, total, kind, reused) in [
+        (
+            b'u',
+            ProgressPhase::SourceDownload,
+            ProgressUnit::Bytes,
+            11,
+            None,
+            ProgressTotalKind::Unknown,
+            false,
+        ),
+        (
+            b'z',
+            ProgressPhase::SourceDownload,
+            ProgressUnit::Bytes,
+            0,
+            Some(0),
+            ProgressTotalKind::Exact,
+            false,
+        ),
+        (
+            b'd',
+            ProgressPhase::SourceDownload,
+            ProgressUnit::Bytes,
+            11,
+            Some(22),
+            ProgressTotalKind::Exact,
+            false,
+        ),
+        (
+            b'm',
+            ProgressPhase::Remux,
+            ProgressUnit::MediaMicroseconds,
+            500,
+            Some(1000),
+            ProgressTotalKind::Estimated,
+            false,
+        ),
+        (
+            b'r',
+            ProgressPhase::Remux,
+            ProgressUnit::MediaMicroseconds,
+            1000,
+            Some(1000),
+            ProgressTotalKind::Exact,
+            true,
+        ),
+    ] {
+        let stage_instance = call.progress.begin(phase, unit, total, kind)?;
+        call.progress.report(Progress {
+            stage_instance,
+            phase: phase.into(),
+            unit: unit.into(),
+            completed,
+            total,
+            total_kind: kind.into(),
+            stage_state: if reused {
+                ProgressStageState::Reused
+            } else {
+                ProgressStageState::Running
+            }
+            .into(),
+            ..Default::default()
+        })?;
+        progress_gate(call, marker).await?;
+    }
+    Ok(())
 }
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()

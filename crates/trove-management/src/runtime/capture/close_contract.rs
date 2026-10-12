@@ -31,6 +31,13 @@ async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
         let (owner, routes, permit) = direct_permit(&writer_stop).await;
         let revoked = permit.cancellation();
         let control = execution::Control {
+            progress: super::super::progress::ProgressState::new(
+                &weft_ingest::JobKey {
+                    namespace: "trove".into(),
+                    command_id: uuid::Uuid::new_v4().to_string(),
+                },
+                "control-fixture",
+            ),
             cancel: CancellationToken::new(),
             shutdown: CancellationToken::new(),
         };
@@ -75,6 +82,13 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
     let (owner, routes, permit) = direct_permit(&writer_stop).await;
     let revoked = permit.cancellation();
     let control = execution::Control {
+        progress: super::super::progress::ProgressState::new(
+            &weft_ingest::JobKey {
+                namespace: "trove".into(),
+                command_id: uuid::Uuid::new_v4().to_string(),
+            },
+            "control-fixture",
+        ),
         cancel: CancellationToken::new(),
         shutdown: CancellationToken::new(),
     };
@@ -107,6 +121,13 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
 #[tokio::test]
 async fn explicit_cancel_keeps_its_existing_priority() {
     let control = execution::Control {
+        progress: super::super::progress::ProgressState::new(
+            &weft_ingest::JobKey {
+                namespace: "trove".into(),
+                command_id: uuid::Uuid::new_v4().to_string(),
+            },
+            "control-fixture",
+        ),
         cancel: CancellationToken::new(),
         shutdown: CancellationToken::new(),
     };

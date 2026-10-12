@@ -622,7 +622,9 @@ impl Worker {
             // Borrow the call cause for classification; leave the original
             // result and its cleanup failure intact for the caller.
             let mut cause = error;
-            while let weft_plugin_host::Error::CallCleanup { cause: primary, .. } = cause {
+            while let weft_plugin_host::Error::CallCleanup { cause: primary, .. }
+            | weft_plugin_host::Error::CallObservation { cause: primary, .. } = cause
+            {
                 cause = primary.as_ref();
             }
             if let weft_plugin_host::Error::Rpc(error) = cause

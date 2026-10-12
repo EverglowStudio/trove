@@ -23,7 +23,8 @@ pub const REMUX_PATH: &str = "/trove.library.remux.v1.RemoteRemux/Remux";
 pub const CANCEL_AND_WAIT_PATH: &str = "/trove.library.remux.v1.RemoteRemux/CancelAndWait";
 
 /// Exact persisted original identity, including its unchanged MIME.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VideoSourceRequest {
     pub workspace_id: String,
     pub source_item_id: String,
@@ -31,20 +32,23 @@ pub struct VideoSourceRequest {
 }
 
 /// Portable M10 fingerprint fields. No executable path or tool output crosses the wire.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolFingerprint {
     pub version: String,
     pub executable_blake3: String,
     pub version_output_blake3: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VideoToolIdentity {
     pub ffmpeg: ToolFingerprint,
     pub ffprobe: ToolFingerprint,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VideoProducer {
     pub artifact: String,
     pub tools: VideoToolIdentity,
@@ -79,7 +83,8 @@ pub struct VideoProbeReceipt {
 }
 
 /// Explicit MP4 stream copy only. The host verifies these selections against a fresh probe.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemuxRequest {
     pub source: VideoSourceRequest,
     pub expected_producer: VideoProducer,
@@ -110,7 +115,8 @@ pub struct RemoteRemuxOperation {
 }
 
 /// Authenticated publication receipt, not a local ReadyDerivation proof.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadyRemux {
     pub output_item_id: String,
     pub published_file: ItemFile,

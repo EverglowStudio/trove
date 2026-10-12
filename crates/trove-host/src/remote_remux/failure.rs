@@ -61,6 +61,7 @@ fn classify(error: &weft_media_derive::Error) -> Code {
         Error::Ingest(_) => Code::Ingest,
         Error::Host(_) => Code::Host,
         Error::Job(_) => Code::Job,
+        Error::Progress(_) => Code::Derivation,
         Error::Media(_) => Code::Media,
         Error::Tool { .. } => Code::Tool,
         Error::Cleanup { primary, .. } => classify(primary),
@@ -86,6 +87,10 @@ fn host(error: &weft_plugin_host::Error, causes: &mut Vec<Code>) {
         Error::CallCleanup { cause, cleanup } => {
             host(cause, causes);
             host(cleanup, causes);
+        }
+        Error::CallObservation { cause, observation } => {
+            host(cause, causes);
+            host(observation, causes);
         }
         Error::Cleanup(error) => host(error, causes),
         _ => causes.push(Code::Host),
@@ -180,3 +185,66 @@ pub(super) fn wire_bound(
 #[cfg(test)]
 #[path = "tests/failure.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p26_error_consumer_tests {
+    use super::*;
+    use std::sync::Arc;
+    use weft_media_derive::Error as DerivationError;
+    use weft_plugin_host::Error as HostError;
+
+    #[test]
+    fn call_observation_keeps_business_observation_and_cleanup_without_body_text() {
+        // This is the actual call owner's observation-then-cleanup nesting.
+        let error = HostError::CallCleanup {
+            cause: Arc::new(HostError::CallObservation {
+                cause: Arc::new(HostError::Cancelled),
+                observation: Arc::new(HostError::Protocol(Arc::new(
+                    weft_plugin_sdk::ConnectError::data_loss("private observer detail"),
+                ))),
+            }),
+            cleanup: Arc::new(HostError::Timeout),
+        };
+        for source in [
+            DerivationError::Host(Arc::new(error.clone())),
+            DerivationError::Ingest(Arc::new(weft_ingest::Error::Provider(error))),
+        ] {
+            let mapped = derivation(source);
+            assert_eq!(mapped.primary, Code::Host);
+            assert_eq!(mapped.cleanup, vec![Code::Host, Code::Host]);
+            assert!(!bare_cancel(&mapped));
+            let mut labels = Vec::new();
+            collect_labels(&host_error(mapped), &mut labels);
+            assert_eq!(labels, vec!["remote remux: provider host failure"; 3]);
+        }
+    }
+
+    #[test]
+    fn nested_observation_branch_keeps_every_leaf_past_the_wire_bound() {
+        let mut error = HostError::Timeout;
+        for _ in 0..32 {
+            error = HostError::CallObservation {
+                cause: Arc::new(HostError::Cancelled),
+                observation: Arc::new(error),
+            };
+        }
+        let mapped = derivation(DerivationError::Cleanup {
+            primary: Arc::new(DerivationError::Changed),
+            cleanup: Arc::new(DerivationError::Host(Arc::new(error))),
+        });
+        assert_eq!(mapped.primary, Code::VersionChanged);
+        assert_eq!(mapped.cleanup, vec![Code::Host; 33]);
+        assert!(mapped.validate().is_err());
+    }
+
+    fn collect_labels(error: &crate::Error, labels: &mut Vec<&'static str>) {
+        match error {
+            crate::Error::Invalid(label) => labels.push(*label),
+            crate::Error::Cleanup { cause, cleanup } => {
+                collect_labels(cause, labels);
+                collect_labels(cleanup, labels);
+            }
+            _ => panic!("unexpected mapped error category"),
+        }
+    }
+}

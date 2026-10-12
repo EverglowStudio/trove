@@ -38,15 +38,10 @@ impl Input {
             return Err(Error::Capacity);
         }
         let capture = Capture::parse(&input.capture_v1_json, now()?).map_err(contract_error)?;
-        if capture.provider != "browser"
-            || capture.media.len() != 1
-            || capture.page.source_key.is_some()
-            || capture.media[0].source_key.is_some()
+        if capture.media.len() != 1
             || media_id(&capture, &capture.media[0]).map_err(contract_error)? != input.media_id
         {
-            return Err(Error::Invalid(
-                "captured file requires one generic media identity",
-            ));
+            return Err(Error::Invalid("captured file requires one media identity"));
         }
         Ok(Some(Self {
             capture,
@@ -76,7 +71,7 @@ impl Input {
         let request = &binding.request;
         if record.revision != binding.source_revision
             || source.id != binding.source_id
-            || source.provider != "trove.browser"
+            || source.provider != format!("trove.{}", self.capture.provider)
             || source.provider != request.plugin_id
             || source.execution_node_id != store.node_id
             || source.execution_node_id != request.target_node
@@ -330,19 +325,23 @@ pub(super) async fn execute(
             Ok(handle) => handle,
             Err(error) => return execution::normalize(ingest, binding, Err(error.into())).await,
         };
-        let outcome = tokio::select! { biased;
-            reason = stopping(control, &mut rx) => {
-                let joined = match reason {
-                    Stop::Cancel | Stop::Revoked => cancel_join(ingest, binding, &handle, &retained).await,
-                    Stop::Shutdown => {
-                        ingest.begin_close();
-                        retained.restore(handle.wait().await.map(|s| JobRecord::Full(Box::new(s))).map_err(Error::from))
-                    }
-                };
-                reason.finish(joined)
+        let waiting = async {
+            tokio::select! { biased;
+                reason = stopping(control, &mut rx) => {
+                    control.progress.draining();
+                    let joined = match reason {
+                        Stop::Cancel | Stop::Revoked => cancel_join(ingest, binding, &handle, &retained).await,
+                        Stop::Shutdown => {
+                            ingest.begin_close();
+                            retained.restore(handle.wait().await.map(|s| JobRecord::Full(Box::new(s))).map_err(Error::from))
+                        }
+                    };
+                    reason.finish(joined)
+                }
+                result = handle.wait() => retained.restore(result.map(|s| JobRecord::Full(Box::new(s))).map_err(Error::from)),
             }
-            result = handle.wait() => retained.restore(result.map(|s| JobRecord::Full(Box::new(s))).map_err(Error::from)),
         };
+        let outcome = control.progress.observe(handle.progress(), waiting).await;
         execution::normalize(ingest, binding, outcome).await
     }.await;
     let permit = retained.permit.lock().expect("capture route").take();
@@ -381,3 +380,5 @@ async fn cancel_join(
 
 #[cfg(test)]
 mod close_contract;
+#[cfg(test)]
+mod input_contract;

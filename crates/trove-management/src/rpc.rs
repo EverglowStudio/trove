@@ -437,6 +437,31 @@ impl ManagementService for Rpc {
         |m: Arc<Management>, r: JobKey| async move { m.job(&r.command_id).await }
     );
     unary!(
+        get_job_progress,
+        JobKey,
+        JobProgress,
+        |m: Arc<Management>, r: JobKey| async move { m.progress(&r.command_id).await }
+    );
+    async fn watch_job_progress(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, JobKey>,
+    ) -> ServiceResult<connectrpc::ServiceStream<impl Encodable<JobProgress> + Send + use<>>> {
+        (self.authorize)(&context)?;
+        let command_id = request.to_owned_message().command_id;
+        let stream = self
+            .finish(
+                "watch_job_progress",
+                self.management.watch_progress(&command_id),
+            )
+            .await?
+            .body;
+        Response::stream_ok(futures::stream::unfold(stream, |mut stream| async move {
+            let value = stream.message().await?;
+            Some((Ok(value), stream))
+        }))
+    }
+    unary!(
         list_jobs,
         JobPage,
         Jobs,

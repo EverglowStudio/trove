@@ -24,7 +24,7 @@ pub(crate) fn text(value: &str, max: usize) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn node_id(value: &str) -> Result<()> {
+pub(crate) fn node_id(value: &str) -> Result<()> {
     // Match the platform peer component rule; Store identities are owner-UUIDs.
     if value.is_empty()
         || value.len() > 128

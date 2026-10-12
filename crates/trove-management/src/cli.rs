@@ -7,6 +7,8 @@ use std::{
 use trove_management::{api::*, rpc};
 #[path = "cli/browser_credentials.rs"]
 mod browser_credentials;
+#[path = "cli/progress.rs"]
+mod progress;
 
 #[derive(Parser)]
 #[command(
@@ -153,6 +155,10 @@ enum JobCommand {
     #[command(about = "stdin 读取 Submit JSON；只提交持久任务，不自动执行")]
     Submit,
     Start(StartArgs),
+    #[command(about = "观察当前执行；阶段写 stderr、最终 Job JSON 写 stdout；中断只停止观察")]
+    Observe {
+        command_id: String,
+    },
     Get {
         command_id: String,
     },
@@ -606,6 +612,9 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 ..Default::default()
             }
         ),
+        Command::Job(JobCommand::Observe { command_id }) => {
+            progress::observe(&client, command_id).await
+        }
         Command::Job(JobCommand::Submit) => call!(submit_job, stdin_json::<Submit>()?),
         Command::Job(JobCommand::Get { command_id }) => call!(
             get_job,

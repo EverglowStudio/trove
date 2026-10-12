@@ -10,6 +10,7 @@ pub(crate) struct Binding {
     pub source_revision: u64,
     pub association_id: Option<String>,
     pub request: SubmitJob,
+    pub placement: Option<crate::placement::PlacementSnapshot>,
 }
 pub(super) fn publication_scope(source: &Source) -> Result<String> {
     Ok(blake3::hash(&encode(&(
@@ -36,13 +37,29 @@ impl ManagementStore {
     /// follows explicitly and idempotently; an interrupted dispatch leaves this
     /// intent available for replay, never a fabricated successful ingest receipt.
     pub(crate) async fn bind_job(&self, submit: Submit) -> Result<Binding> {
+        self.bind_file_job(submit, None).await
+    }
+    pub(crate) async fn bind_file_job(
+        &self,
+        submit: Submit,
+        placement: Option<crate::placement::PlacementIntent>,
+    ) -> Result<Binding> {
         let key = job_key(&submit.command_id)?;
         uuid(&submit.source_id)?;
         text(&submit.artifact, 256)?;
         if let Some(id) = &submit.association_id {
             uuid(id)?;
         }
-        let digest = blake3::hash(&encode(&submit)?).to_hex().to_string();
+        let placement = placement.map(|intent| intent.canonical()).transpose()?;
+        if let Some(intent) = &placement
+            && (intent.submit() != submit || intent.key.execution_node_id != self.node_id)
+        {
+            return Err(Error::Conflict);
+        }
+        let digest = match &placement {
+            Some(intent) => intent.digest()?,
+            None => blake3::hash(&encode(&submit)?).to_hex().to_string(),
+        };
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -61,11 +78,24 @@ impl ManagementStore {
                 if row.digest != digest {
                     return Err(Error::Conflict);
                 }
-                let binding: Binding = decode(&row.payload)?;
+                let binding: Binding = decode_binding(&row.payload)?;
                 if binding.request.target_node != source.execution_node_id {
                     return Err(Error::Conflict);
                 }
+                match (&placement, &binding.placement) {
+                    (Some(intent), Some(saved)) if &saved.intent == intent => {
+                        saved.validate_binding(&binding)?
+                    }
+                    (None, None) => {}
+                    _ => return Err(Error::Conflict),
+                }
                 return Ok(binding);
+            }
+            if placement
+                .as_ref()
+                .is_some_and(|intent| intent.expected_source_revision != revision)
+            {
+                return Err(Error::Conflict);
             }
             use sea_orm::PaginatorTrait;
             if binding::Entity::find().count(&tx).await? >= u64::from(weft_storage::jobs::MAX_JOBS)
@@ -92,14 +122,17 @@ impl ManagementStore {
                 }
             }
             let publication_scope = publication_scope(&source)?;
-            let binding = Binding {
+            let mut binding = Binding {
                 source_id: source.id,
                 source_revision: revision,
                 association_id: submit.association_id,
+                placement: None,
                 request: SubmitJob {
                     key,
                     publication_scope,
-                    expected_root: None,
+                    expected_root: placement
+                        .as_ref()
+                        .map(|intent| intent.expected_root.clone()),
                     target_node: self.node_id.clone(),
                     plugin_id: source.provider,
                     artifact: submit.artifact,
@@ -114,11 +147,17 @@ impl ManagementStore {
                 },
             };
             binding.request.validate()?;
+            if let Some(intent) = placement {
+                binding.placement = Some(crate::placement::PlacementSnapshot::pending(
+                    intent,
+                    &binding.request,
+                )?);
+            }
             binding::Entity::insert(binding::ActiveModel {
                 command_id: Set(submit.command_id),
                 digest: Set(digest),
                 source_id: Set(submit.source_id),
-                payload: Set(encode(&binding)?),
+                payload: Set(encode_binding(&binding)?),
             })
             .exec_without_returning(&tx)
             .await?;
@@ -153,11 +192,19 @@ impl ManagementStore {
             .one(&self.connection)
             .await?
             .ok_or(Error::NotFound)?;
-        let value: Binding = decode(&row.payload)?;
+        let value: Binding = decode_binding(&row.payload)?;
         if value.request.key != job_key(command_id)? || value.source_id != row.source_id {
             return Err(Error::Schema);
         }
         value.request.validate()?;
+        if let Some(placement) = &value.placement {
+            placement.validate_binding(&value)?;
+            if row.digest != placement.placement_digest {
+                return Err(Error::Schema);
+            }
+        } else if value.request.expected_root.is_some() {
+            return Err(Error::Schema);
+        }
         let source = read(&self.connection, "source", &value.source_id).await?;
         let Some(record::Value::Source(source)) = source.value else {
             return Err(Error::Schema);
@@ -169,4 +216,27 @@ impl ManagementStore {
         }
         Ok(value)
     }
+}
+
+// Only placement binding envelopes use the existing one-MiB control budget.
+// The ordinary record limit and all public record mutation limits stay unchanged.
+pub(crate) fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
+    if binding.placement.is_none() {
+        return encode(binding);
+    }
+    let bytes = serde_json::to_vec(binding).map_err(|_| Error::Schema)?;
+    if bytes.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+        return Err(Error::Capacity);
+    }
+    Ok(bytes)
+}
+pub(crate) fn decode_binding(bytes: &[u8]) -> Result<Binding> {
+    if bytes.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+        return Err(Error::Schema);
+    }
+    let binding: Binding = serde_json::from_slice(bytes).map_err(|_| Error::Schema)?;
+    if binding.placement.is_none() && bytes.len() > MAX_RECORD_BYTES {
+        return Err(Error::Schema);
+    }
+    Ok(binding)
 }

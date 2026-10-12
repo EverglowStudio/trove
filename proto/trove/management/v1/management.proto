@@ -114,6 +114,140 @@ message Job {
     PublicationCompleted compacted = 12;
   }
 }
+// Latest observation of one admitted file execution. No durable progress history.
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_UNOBSERVED = 1;
+  TASK_STATE_RUNNING = 2;
+  TASK_STATE_DRAINING = 3;
+  TASK_STATE_SUCCEEDED = 4;
+  TASK_STATE_CANCELLED = 5;
+  TASK_STATE_PAUSED = 6;
+  TASK_STATE_FAILED = 7;
+}
+enum IngestState {
+  INGEST_STATE_UNSPECIFIED = 0;
+  INGEST_STATE_UNOBSERVED = 1;
+  INGEST_STATE_RUNNING = 2;
+  INGEST_STATE_DRAINING = 3;
+  INGEST_STATE_SUCCEEDED = 4; // P12 only, never outer execution success.
+  INGEST_STATE_INTERRUPTED = 5;
+  INGEST_STATE_FAILED = 6;
+}
+enum DurableJobState {
+  DURABLE_JOB_STATE_UNSPECIFIED = 0;
+  DURABLE_JOB_STATE_PENDING = 1;
+  DURABLE_JOB_STATE_RUNNING = 2;
+  DURABLE_JOB_STATE_PAUSED = 3;
+  DURABLE_JOB_STATE_COMPLETED = 4;
+  DURABLE_JOB_STATE_CANCELLED = 5;
+  DURABLE_JOB_STATE_FAILED = 6;
+}
+enum ProviderObservationState {
+  PROVIDER_OBSERVATION_STATE_UNSPECIFIED = 0;
+  PROVIDER_OBSERVATION_STATE_UNOBSERVED = 1;
+  PROVIDER_OBSERVATION_STATE_AVAILABLE = 2;
+  PROVIDER_OBSERVATION_STATE_UNAVAILABLE = 3;
+}
+enum TaskPhase {
+  TASK_PHASE_UNSPECIFIED = 0;
+  TASK_PHASE_QUEUED = 1;
+  TASK_PHASE_DISCOVER = 2;
+  TASK_PHASE_RESOLVE = 3;
+  TASK_PHASE_PROBE = 4;
+  TASK_PHASE_SOURCE_DOWNLOAD = 5;
+  TASK_PHASE_REMUX = 6;
+  TASK_PHASE_TRANSCODE = 7;
+  TASK_PHASE_TRANSFER = 8;
+  TASK_PHASE_VERIFY = 9;
+  TASK_PHASE_SEAL = 10;
+  TASK_PHASE_PUBLISH = 11;
+  TASK_PHASE_CLEANUP = 12;
+}
+enum TaskUnit {
+  TASK_UNIT_UNSPECIFIED = 0;
+  TASK_UNIT_NONE = 1;
+  TASK_UNIT_BYTES = 2;
+  TASK_UNIT_ITEMS = 3;
+  TASK_UNIT_MEDIA_MICROSECONDS = 4;
+}
+enum TaskTotalKind {
+  TASK_TOTAL_KIND_UNSPECIFIED = 0;
+  TASK_TOTAL_KIND_UNKNOWN = 1;
+  TASK_TOTAL_KIND_EXACT = 2;
+  TASK_TOTAL_KIND_ESTIMATED = 3;
+}
+enum TaskStageState {
+  TASK_STAGE_STATE_UNSPECIFIED = 0;
+  TASK_STAGE_STATE_RUNNING = 1;
+  TASK_STAGE_STATE_FINISHED = 2;
+  TASK_STAGE_STATE_REUSED = 3;
+}
+message TaskStage {
+  uint64 completed = 1;
+  optional uint64 total = 2;
+  TaskPhase phase = 3;
+  TaskUnit unit = 4;
+  TaskTotalKind total_kind = 5;
+  TaskStageState stage_state = 6;
+  // Provider: scoped to Invocation; P12: scoped to this admitted run.
+  uint64 stage_instance = 7;
+}
+message ProgressInvocation {
+  string request_id = 1;
+  uint64 attempt = 2;
+  uint64 lease_id = 3;
+  string instance_id = 4;
+}
+message ProviderProgress {
+  ProgressInvocation invocation = 1;
+  uint64 sequence = 2;
+  TaskStage stage = 3;
+  ProviderObservationState availability = 4;
+  bool finished = 5; // Lease closure, never business success.
+}
+// The original Management Failure's Connect/gRPC code, not a P12 outcome.
+enum TaskErrorCode {
+  TASK_ERROR_CODE_UNSPECIFIED = 0;
+  TASK_ERROR_CODE_CANCELED = 1;
+  TASK_ERROR_CODE_UNKNOWN = 2;
+  TASK_ERROR_CODE_INVALID_ARGUMENT = 3;
+  TASK_ERROR_CODE_DEADLINE_EXCEEDED = 4;
+  TASK_ERROR_CODE_NOT_FOUND = 5;
+  TASK_ERROR_CODE_ALREADY_EXISTS = 6;
+  TASK_ERROR_CODE_PERMISSION_DENIED = 7;
+  TASK_ERROR_CODE_RESOURCE_EXHAUSTED = 8;
+  TASK_ERROR_CODE_FAILED_PRECONDITION = 9;
+  TASK_ERROR_CODE_ABORTED = 10;
+  TASK_ERROR_CODE_OUT_OF_RANGE = 11;
+  TASK_ERROR_CODE_UNIMPLEMENTED = 12;
+  TASK_ERROR_CODE_INTERNAL = 13;
+  TASK_ERROR_CODE_UNAVAILABLE = 14;
+  TASK_ERROR_CODE_DATA_LOSS = 15;
+  TASK_ERROR_CODE_UNAUTHENTICATED = 16;
+}
+message JobProgress {
+  string namespace = 1;
+  string command_id = 2;
+  string execution_node_id = 3;
+  optional uint64 attempt = 4;
+  optional string target_key = 5;
+  uint64 sequence = 6; // Product snapshot sequence; resets on explicit admission.
+  TaskStage stage = 7;
+  ProviderProgress provider = 8;
+  uint64 received_bytes = 9; // Writer receipts, not provider source download.
+  optional uint64 received_total = 10;
+  optional DurableJobState durable_state = 11;
+  IngestState p12_state = 12;
+  TaskState state = 13;
+  optional string error_id = 14; // The original retained Management Failure.
+  // Set only from this stream's original owned completion. Absent while running
+  // or Unobserved; a terminal failure always carries the original error_id.
+  oneof result {
+    Job job = 15;
+    TaskErrorCode failure = 16;
+  }
+}
 message Jobs { repeated Job jobs = 1; string next = 2; }
 message RouteChoice {
   oneof selection {
@@ -123,7 +257,7 @@ message RouteChoice {
     string pool = 4;
   }
 }
-// Ephemeral Capture v1, parsed immediately; never a credential-store record.
+// Ephemeral single-media provider Capture v1, parsed immediately; never a credential-store record.
 message CapturedFileInput {
   bytes capture_v1_json = 1;
   string media_id = 2;
@@ -134,7 +268,7 @@ message Start {
   bool anonymous = 3;
   RouteChoice route = 4;
   bytes context_json = 5; // Per-call non-account context, read from stdin by CLI.
-  CapturedFileInput captured_file = 6; // Generic browser, one media, explicit route.
+  CapturedFileInput captured_file = 6; // Provider matches Source/plugin as trove.<provider>; explicit route.
 }
 message MappingPage { string command_id = 1; string after = 2; uint32 limit = 3; }
 message Mapping {
@@ -198,6 +332,8 @@ service ManagementService {
   rpc WaitJob(JobKey) returns (Job);
   rpc CancelJob(JobKey) returns (Job);
   rpc GetJob(JobKey) returns (Job);
+  rpc GetJobProgress(JobKey) returns (JobProgress);
+  rpc WatchJobProgress(JobKey) returns (stream JobProgress);
   rpc ListJobs(JobPage) returns (Jobs);
   rpc ListMappings(MappingPage) returns (Mappings);
   rpc ResolveLocalSource(ResolveLocal) returns (Receipt);
