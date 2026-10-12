@@ -42,6 +42,58 @@ pub(super) fn report(error: &Error) {
             eprintln!("cleanup:");
             report(cleanup);
         }
-        _ => eprintln!("登录更新失败；code={:?}", error.code()),
+        _ => eprintln!("{}", failure_line(error)),
+    }
+}
+
+fn failure_line(error: &Error) -> String {
+    // Only closed categories reach stderr; nested transport text can contain secrets.
+    let source = match error {
+        Error::Native(code) => format!("native.{code}"),
+        Error::Rpc(_) => "management_rpc".into(),
+        Error::Invalid(_) => "validation".into(),
+        Error::Receiver(_) => "receiver".into(),
+        Error::Io(_) => "io".into(),
+        Error::Task(_) => "task".into(),
+        Error::Cleanup { .. } => "cleanup".into(),
+    };
+    format!("登录更新失败；code={:?}; source={source}", error.code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use trove_browser_helper::native::Error as NativeError;
+
+    #[test]
+    fn native_failure_keeps_its_closed_code() {
+        assert_eq!(
+            failure_line(&Error::Native(NativeError::CaptureFailed)),
+            "登录更新失败；code=Unavailable; source=native.capture_failed"
+        );
+        assert_eq!(
+            failure_line(&Error::Native(NativeError::PermissionRequired)),
+            "登录更新失败；code=PermissionDenied; source=native.permission_required"
+        );
+    }
+
+    #[test]
+    fn transport_and_validation_messages_are_redacted() {
+        let rpc = Error::Rpc(Arc::new(connectrpc::ConnectError::unavailable(
+            "private transport body",
+        )));
+        assert_eq!(
+            failure_line(&rpc),
+            "登录更新失败；code=Unavailable; source=management_rpc"
+        );
+        assert_eq!(
+            failure_line(&Error::Invalid("private input")),
+            "登录更新失败；code=InvalidArgument; source=validation"
+        );
+        assert_eq!(
+            failure_line(&Error::Io(Arc::new(std::io::Error::other("private path")))),
+            "登录更新失败；code=Internal; source=io"
+        );
     }
 }

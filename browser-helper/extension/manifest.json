@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Trove Browser Helper",
   "description": "Connect Trove to pages in this browser, with site access you control.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
   "permissions": ["activeTab", "scripting", "storage", "nativeMessaging", "alarms"],

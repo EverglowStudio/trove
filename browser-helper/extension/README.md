@@ -80,7 +80,7 @@ creates a new ID. A validated receipt releases the controls for an explicit new
 selection. Remove pending handoff revokes only an unclaimed capture. It never
 claims to cancel a task already running on NAS.
 
-## Update site sign-in (0.4.0)
+## Update site sign-in (0.4.1)
 
 The normal flow is host-initiated through the existing native port. Trove selects
 an explicit Account, native browser profile, tab and exact HTTPS page URL. The
