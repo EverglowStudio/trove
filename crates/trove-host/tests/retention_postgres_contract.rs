@@ -108,7 +108,8 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     let receiver =
         RetentionReceiver::new(management.clone(), owner.clone(), access.clone()).unwrap();
     let retained = receiver
-        .start(request.clone()).await
+        .start(request.clone())
+        .await
         .unwrap()
         .wait()
         .await
@@ -142,7 +143,8 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     drop(other);
     other_platform.close().await.unwrap();
     let next = receiver
-        .start(request.clone()).await
+        .start(request.clone())
+        .await
         .unwrap()
         .wait()
         .await

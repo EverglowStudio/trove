@@ -90,7 +90,8 @@ pub(crate) fn set(row: &mut binding::ActiveModel, value: &Binding) -> Result<()>
     row.original_size = Set(original.1);
     row.output_hash = Set(output.0);
     row.output_size = Set(output.1);
-    row.release_phase = Set(crate::placement::release::phase(value.placement.as_ref()).map(str::to_owned));
+    row.release_phase =
+        Set(crate::placement::release::phase(value.placement.as_ref()).map(str::to_owned));
     Ok(())
 }
 
@@ -123,7 +124,8 @@ pub(crate) fn decode(row: &binding::Model) -> Result<Binding> {
         || row.original_size != original.1
         || row.output_hash != output.0
         || row.output_size != output.1
-        || row.release_phase.as_deref() != crate::placement::release::phase(value.placement.as_ref())
+        || row.release_phase.as_deref()
+            != crate::placement::release::phase(value.placement.as_ref())
     {
         return Err(Error::Schema);
     }

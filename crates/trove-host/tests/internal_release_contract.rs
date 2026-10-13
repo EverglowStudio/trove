@@ -416,13 +416,12 @@ async fn close_joins_original_adapter_tail_preserves_primary_and_releases_file_u
         error,
         trove_host::Error::Execution(ref failure) if matches!(&failure.cause, Error::Closed)
     ));
-    let failure = f
-        .e
-        .host
-        .management()
-        .wait(&f.request.artifact.key.job.command_id)
-        .await
-        .unwrap_err();
+    let failure =
+        f.e.host
+            .management()
+            .wait(&f.request.artifact.key.job.command_id)
+            .await
+            .unwrap_err();
     assert!(matches!(failure.cause, Error::Closed));
     assert!(tail.finished.is_cancelled());
     assert!(control.release(&f.request.artifact.key).await.is_err());

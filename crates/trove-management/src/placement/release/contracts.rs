@@ -1,7 +1,7 @@
 //! Source-only contracts. Synthetic projection rows test classification, never
 //! stand in for a publication, fresh network Ensure, or deletion permission.
-use super::*;
 use super::obligations;
+use super::*;
 use crate::placement::*;
 use weft_storage::{
     items::*,

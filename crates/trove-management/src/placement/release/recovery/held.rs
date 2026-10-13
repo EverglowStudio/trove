@@ -298,8 +298,8 @@ fn file_error(error: FileError) -> Error {
 
 #[cfg(test)]
 mod token_contracts {
-    use super::*;
     use super::super::fixture::Fixture;
+    use super::*;
     use std::{
         future::Future,
         task::{Context, Poll, Waker},
@@ -320,10 +320,16 @@ mod token_contracts {
                 let mut context = Context::from_waker(Waker::noop());
                 // Synchronous polls while the original worker is blocked on
                 // its actual guard; no await occurs while this test lock lives.
-                assert!(matches!(recovery.as_mut().poll(&mut context), Poll::Pending));
+                assert!(matches!(
+                    recovery.as_mut().poll(&mut context),
+                    Poll::Pending
+                ));
                 stop.cancel();
                 // Cancellation forwards, but cannot return before that join.
-                assert!(matches!(recovery.as_mut().poll(&mut context), Poll::Pending));
+                assert!(matches!(
+                    recovery.as_mut().poll(&mut context),
+                    Poll::Pending
+                ));
             }
             recovery.await.unwrap_err()
         };

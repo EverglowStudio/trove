@@ -2,8 +2,8 @@
 //! Remote receipts model only an old Prepared journal, never a fresh Ensure.
 use super::super::*;
 use crate::api::{Mutation, Record, Source, record};
-use crate::placement::*;
 use crate::placement::PlacementSnapshot;
+use crate::placement::*;
 use std::path::PathBuf;
 use weft_core::files::{FileStore, HeldRecoveryGuard, RecoveryState};
 use weft_storage::{items::*, jobs::*};

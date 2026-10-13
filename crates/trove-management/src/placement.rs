@@ -6,8 +6,8 @@ mod contracts;
 mod intent;
 mod obligations;
 mod persistence;
-pub mod retention;
 pub mod release;
+pub mod retention;
 mod validate;
 
 pub use intent::*;

@@ -222,17 +222,28 @@ async fn lost_remux_response_recovers_original_derived_job_without_provider_prob
         .submit_placement(intent.clone())
         .await
         .unwrap();
-    let file_use = h.host.files().owner().files().unwrap().acquire_use().await.unwrap();
+    let file_use = h
+        .host
+        .files()
+        .owner()
+        .files()
+        .unwrap()
+        .acquire_use()
+        .await
+        .unwrap();
     let run = h
         .host
         .management()
         .start_placement(
             &intent.key,
             start(&intent.key),
-            (Arc::new(LosePublishedResponse {
-                host: h.host.clone(),
-                service: service.clone(),
-            }), file_use),
+            (
+                Arc::new(LosePublishedResponse {
+                    host: h.host.clone(),
+                    service: service.clone(),
+                }),
+                file_use,
+            ),
         )
         .await
         .unwrap();

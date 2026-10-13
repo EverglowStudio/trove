@@ -221,7 +221,16 @@ impl Fixture {
             vec![Arc::new(self.local()), remote],
         )
         .unwrap();
-        let file_use = self.e.host.files().owner().files().unwrap().acquire_use().await.unwrap();
+        let file_use = self
+            .e
+            .host
+            .files()
+            .owner()
+            .files()
+            .unwrap()
+            .acquire_use()
+            .await
+            .unwrap();
         self.e
             .host
             .management()
