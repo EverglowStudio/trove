@@ -291,7 +291,13 @@ message ResolveLocal {
   string entry_name = 5;
   optional string parent_item_id = 6;
 }
-message PluginRegistration { string plugin_id = 1; string artifact = 2; string executable = 3; }
+message PluginRegistration {
+  string plugin_id = 1;
+  string artifact = 2;
+  string executable = 3;
+  // Explicit child environment only; the Host retains its own protocol entries.
+  map<string, string> env = 4;
+}
 message PluginKey { string plugin_id = 1; }
 message Plugin { string plugin_id = 1; string artifact = 2; string instance_id = 3; repeated string capabilities = 4; }
 message Plugins { repeated Plugin plugins = 1; }

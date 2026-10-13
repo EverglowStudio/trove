@@ -487,12 +487,21 @@ impl ManagementService for Rpc {
             if !Path::new(&r.executable).is_absolute() {
                 return Err(Error::Invalid("absolute executable path required"));
             }
-            m.register(weft_plugin_host::Registration::executable(
-                r.plugin_id,
-                r.artifact,
-                r.executable,
-            ))
-            .await
+            if r.env.iter().any(|(key, value)| {
+                key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
+            }) {
+                return Err(Error::Invalid("invalid plugin environment"));
+            }
+            let mut registration =
+                weft_plugin_host::Registration::executable(r.plugin_id, r.artifact, r.executable);
+            if let weft_plugin_host::Endpoint::Executable(executable) = &mut registration.endpoint {
+                executable.env = r
+                    .env
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect();
+            }
+            m.register(registration).await
         }
     );
     unary!(

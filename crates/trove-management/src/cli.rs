@@ -217,6 +217,11 @@ enum PluginCommand {
         plugin_id: String,
         artifact: String,
         executable: String,
+        #[arg(
+            long,
+            help = "从 stdin 读取至多 64 KiB 的环境变量字符串映射 JSON；不继承父环境"
+        )]
+        env_stdin: bool,
     },
     Remove {
         plugin_id: String,
@@ -712,12 +717,19 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             plugin_id,
             artifact,
             executable,
+            env_stdin,
         }) => call!(
             register_plugin,
             PluginRegistration {
                 plugin_id,
                 artifact,
                 executable,
+                env: if env_stdin {
+                    serde_json::from_slice(&stdin_bytes(64 * 1024)?)
+                        .map_err(|_| Failure::Local("stdin 必须为环境变量字符串映射 JSON"))?
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             }
         ),
@@ -787,6 +799,38 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn plugin_registration_environment_uses_only_explicit_stdin() {
+        let args = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "plugin",
+            "register",
+            "management-fixture",
+            "v1",
+            "/fixture-plugin",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Plugin(PluginCommand::Register {
+                env_stdin: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--env-stdin"]))
+                .unwrap()
+                .command,
+            Command::Plugin(PluginCommand::Register {
+                env_stdin: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--env", "KEY=value"])).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--env-stdin", "KEY=value"])).is_err());
+    }
 
     #[test]
     fn browser_refresh_takes_only_typed_stdin_and_no_secret_arguments() {

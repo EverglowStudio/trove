@@ -49,6 +49,236 @@ fn fixture_plugin() {
         });
 }
 
+#[test]
+#[ignore = "only the fixture subprocess entrypoint, never a standalone acceptance case"]
+fn fixture_plugin_with_environment() {
+    assert_eq!(
+        std::env::var("TROVE_REGISTRATION_VALUE").unwrap(),
+        "explicit value=one\n二"
+    );
+    assert_eq!(std::env::var("TROVE_REGISTRATION_EMPTY").unwrap(), "");
+    assert_eq!(
+        std::env::var("TROVE_FIXTURE_SCRATCH_ROOT").unwrap(),
+        "/operator-selected-fixture-parent"
+    );
+    assert_eq!(
+        std::env::var("WEFT_PLUGIN_PROTOCOL_VERSION").unwrap(),
+        weft_plugin_sdk::PROTOCOL_VERSION.to_string()
+    );
+    assert_ne!(
+        std::env::var_os("WEFT_PLUGIN_SOCKET").unwrap(),
+        std::ffi::OsString::from("/not-the-host-socket")
+    );
+    assert!(std::env::var_os("WEFT_PLUGIN_INHERITED_FD").is_none());
+    let closed = std::path::PathBuf::from(std::env::var_os("TROVE_REGISTRATION_CLOSED").unwrap());
+    assert!(closed.is_absolute());
+    fixture_plugin();
+    // Written only after the original SDK server has actually returned.
+    std::fs::write(closed, b"sdk-server-returned").unwrap();
+}
+
+#[test]
+#[ignore = "only the fixture subprocess entrypoint, never a standalone acceptance case"]
+fn fixture_plugin_empty_environment() {
+    for key in [
+        "TROVE_REGISTRATION_VALUE",
+        "TROVE_REGISTRATION_EMPTY",
+        "TROVE_FIXTURE_SCRATCH_ROOT",
+    ] {
+        assert!(std::env::var_os(key).is_none());
+    }
+    fixture_plugin();
+}
+
+fn registration_fixture_entry(h: &Harness, entry: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let executable = std::env::current_exe().unwrap();
+    let executable = executable.to_str().unwrap().replace('\'', "'\\''");
+    let path = h.root.path().join(entry);
+    // Test entry only: exec the existing SDK fixture without assigning any env.
+    // The real RPC and Host supply every environment value observed above.
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\nexec '{executable}' --exact '{entry}' --ignored --nocapture\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_registration_environment_reaches_sdk_child_and_removes_then_closes() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    client
+        .remove_plugin(PluginKey {
+            plugin_id: "management-fixture".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let empty = registration_fixture_entry(&h, "fixture_plugin_empty_environment");
+    let configured = registration_fixture_entry(&h, "fixture_plugin_with_environment");
+    let closed = h.root.path().join("environment.closed");
+    let configured_map = serde_json::to_vec(&serde_json::json!({
+        "TROVE_REGISTRATION_VALUE": "explicit value=one\n二",
+        "TROVE_REGISTRATION_EMPTY": "",
+        "TROVE_FIXTURE_SCRATCH_ROOT": "/operator-selected-fixture-parent",
+        "TROVE_REGISTRATION_CLOSED": closed.to_str().unwrap(),
+        "WEFT_PLUGIN_SOCKET": "/not-the-host-socket",
+        "WEFT_PLUGIN_PROTOCOL_VERSION": "not-the-host-protocol",
+        "WEFT_PLUGIN_INHERITED_FD": "77"
+    }))
+    .unwrap();
+    let mut boundary_map = b"{}".to_vec();
+    boundary_map.resize(64 * 1024, b' ');
+    for (executable, input) in [
+        (&empty, None),
+        (&empty, Some(boundary_map)),
+        (&configured, Some(configured_map)),
+    ] {
+        let mut args = vec![
+            "plugin",
+            "register",
+            "management-fixture",
+            "v1",
+            executable.to_str().unwrap(),
+        ];
+        if input.is_some() {
+            args.push("--env-stdin");
+        }
+        let output = h.cli(&args, input.as_deref().unwrap_or_default()).await;
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let plugin: Plugin = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plugin.plugin_id, "management-fixture");
+        assert_eq!(plugin.artifact, "v1");
+        assert!(!plugin.instance_id.is_empty());
+        assert_eq!(h.management.plugins().await.plugins, vec![plugin]);
+        assert!(!closed.exists());
+        client
+            .remove_plugin(PluginKey {
+                plugin_id: "management-fixture".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(h.management.plugins().await.plugins.is_empty());
+        if executable == &configured {
+            assert_eq!(std::fs::read(&closed).unwrap(), b"sdk-server-returned");
+        }
+    }
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_registration_environment_invalid_input_is_typed_and_never_echoed() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let before = h.management.plugins().await;
+    for (key, value) in [
+        ("", "ENV_NEVER_ECHO"),
+        ("has=equals", "ENV_NEVER_ECHO"),
+        ("has\0nul", "ENV_NEVER_ECHO"),
+        ("KEY", "ENV_NEVER_ECHO\0value"),
+    ] {
+        let error = client
+            .register_plugin(PluginRegistration {
+                plugin_id: "invalid-environment".into(),
+                artifact: "v1".into(),
+                executable: "/not-a-plugin".into(),
+                env: [(key.into(), value.into())].into_iter().collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+        assert!(!format!("{error:?}").contains("ENV_NEVER_ECHO"));
+        let bytes = serde_json::to_vec(&std::collections::BTreeMap::from([(key, value)])).unwrap();
+        let output = h
+            .cli(
+                &[
+                    "plugin",
+                    "register",
+                    "invalid-environment",
+                    "v1",
+                    "/not-a-plugin",
+                    "--env-stdin",
+                ],
+                &bytes,
+            )
+            .await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            !String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("ENV_NEVER_ECHO")
+        );
+        assert_eq!(h.management.plugins().await, before);
+    }
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_registration_environment_stdin_requires_bounded_json_string_map() {
+    let h = Harness::open().await;
+    let before = h.management.plugins().await;
+    let invalid_json: [&[u8]; 5] = [
+        b"",
+        b"[]",
+        b"null",
+        br#"{"KEY":false,"SECRET":"ENV_NEVER_ECHO"}"#,
+        br#"{"KEY":"ENV_NEVER_ECHO""#,
+    ];
+    for input in invalid_json {
+        let output = h
+            .cli(
+                &[
+                    "plugin",
+                    "register",
+                    "invalid-environment",
+                    "v1",
+                    "/not-a-plugin",
+                    "--env-stdin",
+                ],
+                input,
+            )
+            .await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            "stdin 必须为环境变量字符串映射 JSON"
+        );
+        assert_eq!(h.management.plugins().await, before);
+    }
+    let output = h
+        .cli(
+            &[
+                "plugin",
+                "register",
+                "invalid-environment",
+                "v1",
+                "/not-a-plugin",
+                "--env-stdin",
+            ],
+            &vec![b' '; 64 * 1024 + 1],
+        )
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        "stdin 超出输入预算"
+    );
+    assert_eq!(h.management.plugins().await, before);
+    assert!(h.finish().await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_and_cli_import_real_plugin_bytes_and_reopen_mapping() {
     let h = Harness::open().await;

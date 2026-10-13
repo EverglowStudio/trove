@@ -9,6 +9,15 @@ The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
 Weft source; central assembly owns the pin and lockfile.
 
+## Explicit plugin environment
+
+`PluginRegistration.env` is a string map copied to the existing Host
+`Executable.env`. An omitted map is empty; the Host still clears the parent
+environment, removes its inherited-descriptor locator and sets its own socket
+and protocol entries. Registration, removal and close retain their existing
+owners and budgets. Empty keys, keys containing `=` or NUL, and values containing
+NUL return `InvalidArgument` without exposing the input value.
+
 ## File task progress
 
 `Management::progress(command_id)` and `Management::watch_progress(command_id)`
