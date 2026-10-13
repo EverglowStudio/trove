@@ -183,6 +183,9 @@ impl<'a> Node<'a> {
                 match error {
                     E::Cancelled => Leaf(Cause::plain("plugin.cancelled")),
                     E::Timeout => Leaf(Cause::plain("plugin.timeout")),
+                    E::RemoteTimeout(error) => {
+                        Leaf(Cause::connect("plugin.remote_timeout", error.code))
+                    }
                     E::StaleAttempt => Leaf(Cause::plain("plugin.stale_attempt")),
                     E::Closed => Leaf(Cause::plain("plugin.closed")),
                     E::Capacity => Leaf(Cause::plain("plugin.capacity")),
@@ -497,6 +500,106 @@ mod tests {
         Error::Ingest(weft_ingest::Error::Cas(Arc::new(
             weft_core::managed_files::ManagedFileError::File(error),
         )))
+    }
+
+    #[tokio::test]
+    async fn timeout_diagnostics_distinguish_host_and_connect_origins_without_payload() {
+        use weft_plugin_host::Error as E;
+        let rpc = Arc::new(
+            weft_plugin_sdk::ConnectError::deadline_exceeded(SECRET).with_source(MustNotFormat),
+        );
+        for (cause, expected) in [
+            (E::Timeout, "plugin.timeout"),
+            (
+                E::RemoteTimeout(rpc.clone()),
+                "plugin.remote_timeout/deadline_exceeded",
+            ),
+        ] {
+            let (failure, record) = emit(Error::Plugin(cause)).await;
+            assert_eq!(record["fields"]["error"], expected);
+            assert_eq!(record["fields"]["cleanup_error"], "");
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+            assert_eq!(
+                failure.connect_error().code,
+                connectrpc::ErrorCode::DeadlineExceeded
+            );
+            if let Error::Plugin(E::RemoteTimeout(retained)) = &failure.cause {
+                assert!(Arc::ptr_eq(retained, &rpc));
+                assert!(Arc::ptr_eq(
+                    &retained.source_arc().unwrap(),
+                    &rpc.source_arc().unwrap()
+                ));
+                assert_eq!(retained.message.as_deref(), Some(SECRET));
+            } else {
+                assert!(matches!(&failure.cause, Error::Plugin(E::Timeout)));
+                assert_eq!(expected, "plugin.timeout");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_timeout_diagnostic_preserves_primary_observation_and_cleanup_arcs() {
+        use weft_plugin_host::Error as E;
+        for local_primary in [false, true] {
+            let primary = Arc::new(if local_primary {
+                E::Timeout
+            } else {
+                E::from(weft_plugin_sdk::ConnectError::deadline_exceeded(SECRET))
+            });
+            let observation = Arc::new(E::from(
+                weft_plugin_sdk::ConnectError::deadline_exceeded(SECRET).with_source(MustNotFormat),
+            ));
+            let cleanup = Arc::new(E::from(
+                weft_plugin_sdk::ConnectError::deadline_exceeded(SECRET).with_source(MustNotFormat),
+            ));
+            let (failure, record) = emit(Error::Ingest(weft_ingest::Error::Provider(
+                E::CallCleanup {
+                    cause: Arc::new(E::CallObservation {
+                        cause: primary.clone(),
+                        observation: observation.clone(),
+                    }),
+                    cleanup: cleanup.clone(),
+                },
+            )))
+            .await;
+            assert_eq!(
+                record["fields"]["error"],
+                if local_primary {
+                    "plugin.timeout"
+                } else {
+                    "plugin.remote_timeout/deadline_exceeded"
+                }
+            );
+            assert_eq!(
+                record["fields"]["cleanup_error"],
+                concat!(
+                    "plugin.call_observation=plugin.remote_timeout/deadline_exceeded;",
+                    "plugin.call_cleanup=plugin.remote_timeout/deadline_exceeded"
+                )
+            );
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+            assert_eq!(
+                failure.connect_error().code,
+                connectrpc::ErrorCode::DeadlineExceeded
+            );
+            let Error::Ingest(weft_ingest::Error::Provider(E::CallCleanup {
+                cause,
+                cleanup: retained_cleanup,
+            })) = &failure.cause
+            else {
+                panic!("original call and cleanup branches required");
+            };
+            let E::CallObservation {
+                cause: retained_primary,
+                observation: retained_observation,
+            } = cause.as_ref()
+            else {
+                panic!("original primary and observation branches required");
+            };
+            assert!(Arc::ptr_eq(retained_primary, &primary));
+            assert!(Arc::ptr_eq(retained_observation, &observation));
+            assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
+        }
     }
 
     #[test]

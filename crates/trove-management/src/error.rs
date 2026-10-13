@@ -187,9 +187,10 @@ impl Error {
                 C::Canceled
             }
             Self::Plugin(weft_plugin_host::Error::Timeout)
-            | Self::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::Timeout)) => {
-                C::DeadlineExceeded
-            }
+            | Self::Plugin(weft_plugin_host::Error::RemoteTimeout(_))
+            | Self::Ingest(weft_ingest::Error::Provider(
+                weft_plugin_host::Error::Timeout | weft_plugin_host::Error::RemoteTimeout(_),
+            )) => C::DeadlineExceeded,
             Self::Ingest(weft_ingest::Error::Capacity)
             | Self::Plugin(weft_plugin_host::Error::Capacity) => C::ResourceExhausted,
             Self::Job(e) | Self::Ingest(weft_ingest::Error::Job(e)) => match e {
@@ -233,6 +234,36 @@ impl Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_timeout_origins_keep_the_primary_deadline_code_through_cleanup() {
+        use weft_plugin_host::Error as E;
+        for timeout in [
+            E::Timeout,
+            E::from(weft_plugin_sdk::ConnectError::deadline_exceeded(
+                "synthetic upstream",
+            )),
+        ] {
+            let combined = E::CallCleanup {
+                cause: Arc::new(E::CallObservation {
+                    cause: Arc::new(timeout.clone()),
+                    observation: Arc::new(E::Closed),
+                }),
+                cleanup: Arc::new(E::Timeout),
+            };
+            for error in [
+                Error::Plugin(timeout.clone()),
+                Error::Ingest(weft_ingest::Error::Provider(timeout)),
+                Error::Plugin(combined.clone()),
+                Error::Ingest(weft_ingest::Error::Cleanup {
+                    cause: Arc::new(weft_ingest::Error::Provider(combined)),
+                    cleanup: Arc::new(weft_ingest::Error::Closed),
+                }),
+            ] {
+                assert_eq!(error.code(), connectrpc::ErrorCode::DeadlineExceeded);
+            }
+        }
+    }
 
     #[test]
     fn host_call_cleanup_keeps_primary_code_and_a_separate_cleanup_branch() {
