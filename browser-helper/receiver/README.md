@@ -83,7 +83,7 @@ consumes the actual endpoint through a real process and HTTP file transfer.
 ## Explicit credential refresh
 
 `Receiver::new_credentials(Config, CredentialTarget)` creates an alternative mode
-with one fixed supported browser account/node/session target. Config, token validation and
+with one fixed browser account/node/session target and its validated collection rule. Config, token validation and
 HTTP connection/time budgets are unchanged. The target is supplied by the Rust
 host, validates canonical decimal u64 revisions, and expires no later than Config's
 authorization. There is no browser-selected account or node. Media operations are

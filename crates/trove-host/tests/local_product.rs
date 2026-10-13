@@ -64,7 +64,7 @@ async fn trove_management_connect_imports_reads_and_reopens_real_local_files() {
         .register_local_import(registration)
         .await
         .unwrap();
-    host.management().attach_plugin(plugin).await.unwrap();
+    host.management().attach_plugin(plugin, None).await.unwrap();
     let endpoints = host.listen().unwrap();
     assert!(host.listen().is_err());
     let client = rpc::connect(&endpoints.management).await.unwrap();

@@ -177,7 +177,9 @@ impl Fixture {
                 shutdown_timeout: std::time::Duration::from_secs(5),
             })
             .await?;
-        host.management().attach_plugin(plugin.clone()).await?;
+        host.management()
+            .attach_plugin(plugin.clone(), None)
+            .await?;
         self.h = Some(b::Harness {
             root: self.root.take().unwrap(),
             host: host.clone(),

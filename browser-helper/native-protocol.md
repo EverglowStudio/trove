@@ -56,7 +56,8 @@ equals the request ID; its expiry cannot exceed the request's original deadline.
 Rust validates the complete Capture, expected page/tab operation and deadline before
 returning it. Result error codes are exactly `invalid_request`, `permission_required`,
 `page_not_found`, `page_changed`, `no_media`, `unsupported_page`, `capture_failed`,
-`cancelled`, `busy`, `disconnected`, `protocol`, and `expired`. No page data, error
+`cancelled`, `busy`, `disconnected`, `protocol`, `expired`, and
+`resource_exhausted`. No page data, error
 message, cookie or arbitrary exception text is included in errors.
 
 The native host's socket handshake identifies its fixed extension origin and browser
@@ -84,6 +85,19 @@ retry business work or extend an authorization window.
 
 ## Explicit account sign-in update
 
+`CredentialTarget` binds version, session/provider, Account ID/label/remote ID,
+node ID, canonical decimal account/credential revisions, expiry, and a validated
+`collection` with `rule_ref: {provider,artifact,declaration_digest}`. The
+`CredentialRefresh` response carries that same rule reference, exact origin,
+request/session/provider, capture/expiry timestamps and finite typed `materials`.
+Each material has a declared ID and either a text value or the original CaptureV1.
+The complete declaration and its context mapping remain in Management; only the
+collection plan reaches Chrome. Unknown capabilities, fields, material IDs and
+executable rules are rejected. The [shared grammar](../crates/trove-browser-contract/DECLARATIVE-CREDENTIALS.md)
+defines the exact wire, provider bundles and limits. Rust validates the 32 KiB
+envelope and exact original target/request/deadline before returning material.
+Target metadata does not assert that the browser is authenticated as remote_id.
+
 `native::Client::credentials` returns this material in memory to Management's
 explicit update, which rechecks both revisions and writes the original credential
 store once. The sanitized CLI receipt keeps `authenticated:false`. An unknown
@@ -91,7 +105,8 @@ write result is never retried automatically. Ctrl-C/SIGTERM drains native collec
 and any dispatched Management write. Nothing is collected merely on extension
 reload; reload only restores the native connection.
 
-Extension 0.4.0 leaves hello/probe/capture/cancel and the three original cookie
-payloads unchanged. New provider targets and dynamic sessions need the rebuilt
-shared contract/native host and Management RPC server; frontend reload alone
-does not make the new end-to-end update path available.
+Extension 0.5.0 keeps hello/probe/capture/cancel unchanged and replaces the fixed
+credential variants with declarations and typed materials. There is no legacy
+credential fallback. Install matching native host and Management products before
+reloading the frontend. Automatic session-change collection and account-private
+multi-device synchronization are separate capabilities, not supplied by this wire.

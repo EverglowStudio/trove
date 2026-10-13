@@ -4,8 +4,9 @@
 <body>
   <h1>Trove browser connection</h1>
   <p id="native-status" role="status">Checking the Trove connection…</p>
-  <p class="detail">Allow a site once, then start capture or update site sign-in in Trove. Trove uses the exact page you request.</p>
+  <p class="detail">Allow the displayed site access, then start a new capture or sign-in request in Trove. Granting permission does not retry a failed request.</p>
   <p id="native-site"></p>
+  <pre id="native-collection" class="detail" hidden></pre>
   <label class="consent"><input id="native-session" type="checkbox"> Allow site sign-in cookies and required session fields when Trove requests them</label>
   <button id="native-permission" type="button" disabled>Allow this site</button>
   <details id="manual-tools">
@@ -30,6 +31,7 @@
       <dt>Provider</dt><dd id="credential-provider"></dd>
       <dt>Node</dt><dd id="credential-node"></dd>
       <dt>Current site</dt><dd id="credential-origin"></dd>
+      <dt>Requested site access</dt><dd id="credential-permissions"></dd>
       <dt>Authorization expires</dt><dd id="credential-expiry"></dd>
     </dl>
     <p class="detail">Review this target before granting site access. Trove collects only this tab’s authorized site session. Some sites need their next normal API request; keep the selected page open. Saving does not verify a valid site login.</p>

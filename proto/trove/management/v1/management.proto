@@ -71,12 +71,20 @@ message Changes { repeated Change changes = 1; uint64 next = 2; }
 // Never returned by any read/list/change method. Opaque provider JSON omits route.
 message CredentialWrite { string account_id = 1; bytes context_json = 2; uint64 expected_revision = 3; }
 message CredentialDelete { string account_id = 1; uint64 expected_revision = 2; }
-// Explicitly selected Account; saving material does not authenticate its remote_id.
+// Public identity of the declaration bound to the registered provider artifact.
+message BrowserCredentialRuleRef {
+  string provider = 1;
+  string artifact = 2;
+  string declaration_digest = 3;
+}
+// The complete contract envelope includes its RuleRef, timestamps and materials.
+// Management validates it against the currently registered declaration before CAS.
 message RefreshBrowserCredentialRequest {
   string account_id = 1;
   string expected_node_id = 2;
   uint64 expected_account_revision = 3;
   uint64 expected_credential_revision = 4;
+  reserved 5 to 15;
   bytes refresh_json = 16;
 }
 message AccountKey { string account_id = 1; }
@@ -87,6 +95,8 @@ message BrowserCredentialBinding {
   uint64 account_revision = 2;
   CredentialStatus credential = 3;
   string node_id = 4;
+  BrowserCredentialRuleRef rule = 5;
+  bytes collection_json = 6;
 }
 message Empty {}
 message Submit {
@@ -297,6 +307,8 @@ message PluginRegistration {
   string executable = 3;
   // Explicit child environment only; the Host retains its own protocol entries.
   map<string, string> env = 4;
+  // Validated by Management and bound to this exact provider/artifact; empty means none.
+  bytes browser_credentials_json = 5;
 }
 message PluginKey { string plugin_id = 1; }
 message Plugin { string plugin_id = 1; string artifact = 2; string instance_id = 3; repeated string capabilities = 4; }
@@ -308,6 +320,71 @@ message RouteEnable { string node_id = 1; bool enabled = 2; }
 message RouteImport { string subscription_id = 1; string url = 2; bytes content = 3; uint32 first_port = 4; }
 message LogFilter { string filter = 1; }
 message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; }
+
+// Preparing observes and verifies a window; only CommitScan advances its heads.
+// The caller explicitly opts into back-number. Omitting it preserves that head.
+// Message fragments for trove.management.v1; assembled into the existing service.
+// Every field projects the frozen Integration DTO; no serialized business envelope.
+message IntegrationFormat { string name = 1; uint32 version = 2; }
+message IntegrationDigest { bytes value = 1; } // Exactly 32 bytes, checked on input.
+message IntegrationProvider { string provider_id = 1; string artifact = 2; }
+message IntegrationRecordRef { string id = 1; uint64 revision = 2; } // Canonical UUID.
+message IntegrationReference { IntegrationFormat format = 1; string key = 2; }
+message IntegrationRemoteAccount { IntegrationReference reference = 1; uint64 revision = 2; }
+enum IntegrationCapability { INTEGRATION_CAPABILITY_UNSPECIFIED = 0; INTEGRATION_CAPABILITY_SESSION = 1; INTEGRATION_CAPABILITY_SCAN = 2; INTEGRATION_CAPABILITY_EXTERNAL_OPERATION = 3; }
+message IntegrationBinding {
+  string workspace_id = 1; string node_id = 2; IntegrationProvider provider = 3;
+  IntegrationRecordRef source = 4; IntegrationRecordRef account = 5;
+  IntegrationRemoteAccount remote_account = 6; uint64 credential_revision = 7;
+  IntegrationRecordRef subscription = 8; IntegrationRecordRef association = 9;
+  IntegrationDigest selection_digest = 10; IntegrationFormat identity_format = 11;
+  IntegrationCapability capability = 12; uint32 capability_version = 13; IntegrationFormat state_format = 14;
+}
+message IntegrationStatePart { IntegrationFormat format = 1; IntegrationDigest scope = 2; uint32 length = 3; IntegrationDigest digest = 4; bytes value = 5; }
+message IntegrationMaterial { IntegrationFormat format = 1; IntegrationDigest scope = 2; uint32 length = 3; IntegrationDigest digest = 4; bytes value = 5; }
+message IntegrationExecution { IntegrationBinding binding = 1; IntegrationStatePart source = 2; IntegrationStatePart selection = 3; }
+
+// Invocation-local plugin context, the existing Start/Action context contract.
+// Never a ScanStep/Decision/P12 DTO, credential reference, durable result or log.
+message ScanCallOptions { RouteChoice route = 1; bytes context_json = 2; }
+message ScanHeadPin { uint32 slot = 1; string scope_id = 2; uint64 old_revision = 3; }
+message ScanPrepare {
+  string command_id = 1; string scope_id = 2; IntegrationExecution execution = 3;
+  repeated ScanHeadPin heads = 4; uint64 max_file_bytes = 5; ScanCallOptions call = 6;
+  IntegrationStatePart run_input = 7;
+}
+message ScanCommit { string command_id = 1; ScanCallOptions call = 2; }
+message ScanId { string command_id = 1; }
+message ScanPage { string scope_id = 1; optional string after = 2; uint32 limit = 3; }
+enum ScanStatus { SCAN_STATUS_UNSPECIFIED = 0; SCAN_STATUS_OBSERVING = 1; SCAN_STATUS_PREPARED = 2; SCAN_STATUS_PUBLISHING = 3; SCAN_STATUS_COMMITTED = 4; SCAN_STATUS_INTERRUPTED = 5; SCAN_STATUS_CANCELLED = 6; }
+enum ScanDetailStatus { SCAN_DETAIL_STATUS_UNSPECIFIED = 0; SCAN_DETAIL_STATUS_FULL = 1; SCAN_DETAIL_STATUS_ARCHIVING = 2; SCAN_DETAIL_STATUS_ARCHIVED = 3; }
+message ScanCommittedHead { uint32 slot = 1; string scope_id = 2; uint64 revision = 3; }
+message ScanReceipt {
+  string command_id = 1; IntegrationDigest request_digest = 2; ScanStatus state = 3;
+  ScanDetailStatus details = 4; uint64 revision = 5; uint64 step = 6;
+  uint64 pages = 7; uint64 records = 8; uint64 outcomes = 9; bool cancel_requested = 10;
+  repeated ScanCommittedHead committed_heads = 11;
+}
+message Scans { repeated ScanReceipt scans = 1; }
+message ScanCheckpointKey { string scope_id = 1; }
+message ScanCheckpoint { string scope_id = 1; uint64 revision = 2; IntegrationStatePart header = 3; uint64 entry_count = 4; }
+message ScanStatePoint { string set = 1; string key = 2; }
+message ScanStatePage { string set = 1; optional uint64 after = 2; uint32 limit = 3; }
+message ScanStateRead { oneof read { bool header = 1; ScanStatePoint point = 2; ScanStatePage page = 3; } }
+message ScanCheckpointRead { ScanHeadPin head = 1; ScanStateRead read = 2; }
+message ScanStateEntry { uint32 head = 1; string set = 2; uint64 ordinal = 3; string key = 4; IntegrationStatePart value = 5; }
+message ScanHeadHeader { uint32 head = 1; IntegrationStatePart value = 2; }
+message ScanStateEntries { repeated ScanStateEntry entries = 1; oneof end { uint64 more_after = 2; bool exhausted = 3; } }
+message ScanStateResult { oneof result { bool missing = 1; ScanHeadHeader header = 2; ScanStateEntry entry = 3; ScanStateEntries page = 4; } }
+message ScanSourceObjectPage { string source_id = 1; string publication_scope = 2; string after = 3; uint32 limit = 4; }
+message ScanSourceObject { string target_key = 1; string publication_scope = 2; string canonical_id = 3; string source_id = 4; optional string item_id = 5; optional uint64 object_revision = 6; string source_version = 7; PublicationReference publication_ref = 8; }
+message ScanSourceObjects { repeated ScanSourceObject objects = 1; }
+
+// Additional shared message: exact original SDK Target projection.
+message IntegrationTarget {
+  string id = 1; string display_name = 2; string version = 3;
+  bool directory = 4; optional uint64 size = 5; bytes metadata = 6;
+}
 
 service ManagementService {
   rpc InspectSession(SessionInspect) returns (SessionReceipt);

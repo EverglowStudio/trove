@@ -278,7 +278,7 @@ impl Harness {
             .await
             .unwrap();
         host.management()
-            .attach_plugin(plugin.clone())
+            .attach_plugin(plugin.clone(), None)
             .await
             .unwrap();
         Self {

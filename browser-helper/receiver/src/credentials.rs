@@ -90,6 +90,7 @@ impl Receiver {
         if request.expires_at_ms > target.expires_at_ms {
             return Err(Error::Capture(trove_browser_contract::Error::Expired));
         }
+        request.validate_for(target, now_ms)?;
         let receipt = CredentialRefreshReceipt {
             version: VERSION,
             request_id: request.request_id.clone(),

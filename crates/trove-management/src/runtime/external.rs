@@ -37,7 +37,7 @@ pub(super) struct ExternalAdmission {
 struct Worker {
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
-    plugins: Arc<tokio::sync::Mutex<BTreeMap<String, PluginHandle>>>,
+    plugins: RegisteredPlugins,
     routes: Option<Arc<RouteRuntime>>,
     cancel: CancellationToken,
 }
@@ -499,7 +499,7 @@ impl Worker {
             .lock()
             .await
             .get(provider)
-            .cloned()
+            .map(|plugin| plugin.handle.clone())
             .ok_or(Error::NotFound)?;
         let attempt = Attempt::new(Uuid::new_v4().to_string(), 1)?;
         let pending = Client::attach(handle, &attempt, Duration::from_secs(30));

@@ -2,8 +2,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use trove_browser_contract::{
-    Capture, CredentialRefresh, CredentialTarget, MAX_LIFETIME_MS, credential::validate_origin,
-    http_url, unix_ms,
+    Capture, CredentialRefresh, CredentialTarget, MAX_LIFETIME_MS, http_url, unix_ms,
 };
 use uuid::Uuid;
 
@@ -27,6 +26,8 @@ pub enum Error {
     UnsupportedPage,
     #[error("capture_failed")]
     CaptureFailed,
+    #[error("resource_exhausted")]
+    ResourceExhausted,
     #[error("cancelled")]
     Cancelled,
     #[error("busy")]
@@ -194,7 +195,10 @@ impl Request {
                     .map_err(|_| Error::InvalidRequest)?
                     .origin()
                     .ascii_serialization();
-                validate_origin(&target.provider, &origin).map_err(|_| Error::InvalidRequest)?;
+                target
+                    .collection
+                    .validate_origin(&origin)
+                    .map_err(|_| Error::InvalidRequest)?;
                 if *tab_id > JS_MAX || *expires_at_ms > target.expires_at_ms {
                     return Err(Error::InvalidRequest);
                 }
@@ -328,6 +332,9 @@ impl Reply {
                 {
                     return Err(Error::Protocol);
                 }
+                refresh
+                    .validate_for(target, time)
+                    .map_err(|_| Error::Protocol)?;
                 refresh.encode(time).map_err(|_| Error::Protocol)?;
                 Ok(())
             }

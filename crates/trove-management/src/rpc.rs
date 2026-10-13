@@ -352,7 +352,7 @@ impl ManagementService for Rpc {
         RefreshBrowserCredentialRequest,
         CredentialStatus,
         |m: Arc<Management>, r: RefreshBrowserCredentialRequest| async move {
-            m.store.refresh_browser_credential(r).await
+            m.refresh_browser_credential(r).await
         }
     );
     unary!(
@@ -360,7 +360,7 @@ impl ManagementService for Rpc {
         AccountKey,
         BrowserCredentialBinding,
         |m: Arc<Management>, r: AccountKey| async move {
-            m.store.prepare_browser_credential(&r.account_id).await
+            m.prepare_browser_credential(&r.account_id).await
         }
     );
     unary!(
@@ -492,6 +492,13 @@ impl ManagementService for Rpc {
             }) {
                 return Err(Error::Invalid("invalid plugin environment"));
             }
+            let declaration = if r.browser_credentials_json.is_empty() {
+                None
+            } else {
+                Some(trove_browser_contract::rules::Declaration::parse(
+                    &r.browser_credentials_json,
+                )?)
+            };
             let mut registration =
                 weft_plugin_host::Registration::executable(r.plugin_id, r.artifact, r.executable);
             if let weft_plugin_host::Endpoint::Executable(executable) = &mut registration.endpoint {
@@ -501,7 +508,7 @@ impl ManagementService for Rpc {
                     .map(|(key, value)| (key.into(), value.into()))
                     .collect();
             }
-            m.register(registration).await
+            m.register(registration, declaration).await
         }
     );
     unary!(

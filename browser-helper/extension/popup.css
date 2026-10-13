@@ -18,3 +18,5 @@ select { display: block; padding: 6px; }
 dt { font-size: 12px; opacity: .75; }
 dd { margin: 0 0 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
 #credential-status { overflow-wrap: anywhere; }
+#native-site { overflow-wrap: anywhere; }
+#native-collection { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

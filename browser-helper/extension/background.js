@@ -62,7 +62,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || message?.type !== "native_status"
       || Object.keys(message).length !== 1) return false;
   respond({ connected: Boolean(connection && !connection.session.closed), busy: Boolean(connection?.session.active),
-    last_failure: connection?.session.lastFailure ?? null });
+    last_failure: connection?.session.lastFailure ?? null, permission_plan: connection?.session.permissionPlan ?? null });
   return false;
 });
 void open();

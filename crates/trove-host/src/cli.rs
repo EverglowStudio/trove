@@ -195,7 +195,7 @@ async fn execute(args: Args) -> Result<()> {
                         endpoint: Endpoint::Executable(Executable::new(executable)),
                         startup_timeout: Duration::from_secs(30), shutdown_timeout: Duration::from_secs(5),
                     }).await?;
-                    host.management().attach_plugin(plugin).await?;
+                    host.management().attach_plugin(plugin, None).await?;
                 }
                 let endpoints = host.listen()?;
                 let status = serde_json::json!({"management_socket":endpoints.management,"platform_socket":endpoints.platform});

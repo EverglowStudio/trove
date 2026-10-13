@@ -385,7 +385,7 @@ impl Harness {
             Some(routes.clone()),
             logging.clone(),
         ));
-        management.attach_plugin(plugin).await.unwrap();
+        management.attach_plugin(plugin, None).await.unwrap();
         let socket = root.path().join("management.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let transport_stop = CancellationToken::new();

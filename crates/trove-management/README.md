@@ -68,20 +68,55 @@ generation, targeted contracts and strict checking have not run for this source.
 
 ## Explicit browser credential refresh
 
+Browser capabilities belong to the product's registered declaration. Native
+`register` and `attach_plugin` require an explicit optional declaration; `None`
+means the plugin has no browser credential capability. The CLI reads
+`--browser-credentials FILE` within the contract budget and sends
+`PluginRegistration.browser_credentials_json`. Management validates the
+provider binding and computes the canonical declaration digest for the exact
+registered artifact. Adding an ordinary site needs declaration JSON, not a new
+provider enum, database, service or SDK.
+
+`PrepareBrowserCredential(AccountKey)` first observes the enabled Account,
+Account revision, credential presence/revision and actual node in the original
+metadata transaction. After that transaction ends, Management looks up the
+registered declaration and returns its `RuleRef` and public collection rules.
+It does not read the credential payload or create a durable grant. The browser
+target uses this response; an unregistered or undeclared provider cannot prepare.
+
+`RefreshBrowserCredentialRequest` contains the original account/node/revision
+binding and `refresh_json`, the complete contract envelope including rule
+reference, origin, timestamps and materials. Management requires the exact
+currently registered provider, artifact and declaration digest. It retains the
+registration mutex through the original Store transaction's CAS, so removal or
+replacement cannot cross an accepted write. The lock order is registration then
+metadata; Prepare releases metadata before acquiring registration. Contract
+validation runs again at the transaction boundary so expired material cannot
+be committed after waiting for the database lock.
+
+The host-held declaration maps only validated materials into the original
+node/account credential row. Unrelated settings, signing rules and DRM options
+remain intact; declarations cannot write `route`. The existing Account and
+credential revisions, tombstone increments and complete 64 KiB context limit
+remain authoritative. Saving material does not authenticate the Account's
+immutable `remote_id` or assert that an upstream request succeeded.
+
 ```text
-trove --socket <private-management.sock> credential refresh-browser
+trove --socket SOCKET plugin register PROVIDER ARTIFACT EXECUTABLE --browser-credentials DECLARATION.json
+trove --socket SOCKET credential prepare-browser ACCOUNT_UUID
+trove --socket SOCKET credential refresh-browser  # Typed ProtoJSON on private stdin
 ```
 
-A node/provider/revision mismatch is Conflict/Aborted; unknown Account is
-NotFound; disabled Account is FailedPrecondition; malformed material or stored
-context is InvalidArgument. A failed response after dispatch can leave the
-write outcome unknown. Querying credential state cannot identify which writer
-advanced its revision; do not automatically fetch a new revision and retry.
-Original PutCredential/DeleteCredential behavior, schema and Account mutation
-rules are unchanged. No secret read RPC or durable refresh ledger is added.
+The refresh CLI calls the RPC once and prints only `CredentialStatus`. Contract
+errors retain their typed causes; diagnostics expose fixed classifications,
+never material or parser input. A lost reply after dispatch remains unconfirmed;
+credential status cannot identify which writer advanced a revision. No automatic
+retry, credential read RPC, second store or file-store fallback is added. Existing
+session expiry, claimed-write ownership and receiver/transport close behavior
+remain in force.
 
-The direct SQLite, Connect/CLI and boundary contracts are source-only in this
-change; central generation, compilation and execution remain required.
+The contracts in this change are source-only; generation, compilation and actual
+execution belong to the central validation queue.
 
 ## Single browser Capture
 
@@ -319,6 +354,7 @@ trove --socket SOCKET list association --subscription UUID --limit 64
 trove --socket SOCKET changes --after 0 --limit 64
 trove --socket SOCKET credential put ACCOUNT_UUID --expected-revision 0 # context JSON
 trove --socket SOCKET credential delete ACCOUNT_UUID --expected-revision REV
+trove --socket SOCKET plugin register PROVIDER ARTIFACT EXECUTABLE --browser-credentials DECLARATION.json
 trove --socket SOCKET resolve-local             # ResolveLocal JSON
 trove --socket SOCKET job submit                # Submit JSON
 trove --socket SOCKET job start COMMAND_UUID --account ACCOUNT_UUID --direct
@@ -434,9 +470,10 @@ credentials, browser capture or user-info response accompanies the source handof
 trove --socket PATH credential browser ACCOUNT --extension-origin chrome-extension://ID \
 ```
 
-This explicit command supports the eleven browser-session provider shapes in the
-[extension mapping](../../browser-helper/extension/README.md#update-site-sign-in-040) through the already installed
-Chrome Native Messaging connection. `--native-directory PATH` selects the same
+The selected plugin must already be registered with its validated browser
+declaration. The eleven checked-in bundles and additional ordinary sites use
+the same declaration-driven Chrome Native Messaging connection; no provider
+enum is added to Management. `--native-directory PATH` selects the same
 private socket directory as the installed native host; otherwise its existing
 default is used. Use `trove-browser-bridge list --page-url URL` with the same
 extension origin to obtain non-secret profile/tab IDs. Credentials always require
@@ -460,9 +497,15 @@ one-request receipt/unknown-outcome and close semantics remain; the CLI uses the
 native path. `build.rs` generates the Management Rust/Connect/JSON DTOs from
 `proto/trove/management/v1/management.proto` during the central build.
 
-Focused central checks are the browser-contract `credential` and `provider_credential` tests, helper native
-and credential loopback tests, Management `browser_credential_contract`,
-`credential_arguments` and `--test browser_credentials_contract`. The source
-handoff ran pure Node contracts and rustfmt only. Generated DTO compilation,
-Rust tests, installed native host, real Chrome authorization and upstream
-login/entitlement checks are separate evidence and remain central work.
+Focused central checks include the browser-contract declaration/envelope tests,
+helper native and credential loopback tests, and Management
+`browser_credential_contract`, `credential_arguments`,
+`--test browser_credentials_contract`, `--test declarative_credentials_contract`
+and the related `process_contract` cases. The new-provider contract uses a real
+SDK development socket, the original Account/CAS and Direct Start/P12 path,
+publication and readback of synthetic fixture bytes. Rule mismatch, replacement,
+withdrawal, malformed materials and expiry after a metadata-lock wait retain
+their rejection assertions. This Management change was checked with rustfmt and
+source inspection only. Generated DTO compilation, Rust contracts, installed
+native host, real Chrome authorization and upstream login/entitlement checks
+remain separate central evidence.

@@ -152,7 +152,7 @@ async fn scan(state: &str) -> tempfile::TempDir {
         })
         .await
         .unwrap();
-    h.management.attach_plugin(plugin).await.unwrap();
+    h.management.attach_plugin(plugin, None).await.unwrap();
     let request = h.request().await;
     let id = request.command_id;
     let blocked = matches!(state, "interrupted" | "cancelled_owned");

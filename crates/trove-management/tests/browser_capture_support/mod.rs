@@ -56,7 +56,7 @@ pub async fn register(h: &Harness) -> String {
         ))
         .await
         .unwrap();
-    h.management.attach_plugin(plugin).await.unwrap();
+    h.management.attach_plugin(plugin, None).await.unwrap();
     artifact
 }
 

@@ -68,6 +68,14 @@ features, protocol budgets, provider pins and read/version behavior.
 
 ## Explicit browser credential refresh
 
+`CredentialTarget` is the host's exact Account/node/session and revision snapshot,
+bound to a `RuleRef` and validated `CollectionRule`. `CredentialRefresh` carries
+that reference, typed `Text | CaptureV1` materials, exact origin, request/session
+IDs and fresh timestamps. The complete declaration stays in the host; only its
+collection plan reaches the extension. Provider packages ship
+`browser-credentials.v1.json`; there is no second fixed-provider dispatch table.
+See the [serde grammar and host API](DECLARATIVE-CREDENTIALS.md).
+
 The DTO is shared by explicit native collection and the existing loopback inbox.
 It introduces no credential store or upstream verification. Only a Management CAS
 acknowledgment can report Updated; that state does not authenticate Account.remote_id.

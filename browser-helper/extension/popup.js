@@ -1,5 +1,6 @@
 import { ENDPOINT, networkUrl, submitCapture } from "./protocol.js";
-import { CredentialFlow } from "./credentials.js";
+import { CredentialFlow } from "./credential-flow.js";
+import { credentialPermissions } from "./credential-rules.js";
 import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.js";
 
 const element = (id) => document.getElementById(id);
@@ -54,6 +55,7 @@ function renderControls() {
     "credential-remote": target?.remote_id, "credential-provider": target?.provider,
     "credential-node": target?.node_id, "credential-origin": credentials.tab?.origin
       ?? (credentials.pending?.session_id === target?.session_id ? "No new capture; query the original request." : "Open the authorized provider's HTTPS page."),
+    "credential-permissions": target && credentials.tab ? credentialPermissions(target.collection, credentials.tab.origin).origins.join(", ") : "",
     "credential-expiry": target ? new Date(target.expires_at_ms).toLocaleString() : ""
   })) element(id).textContent = value ?? "";
   element("update-credentials").disabled = busy || Boolean(pending) || mode !== "credentials" || !credentials.canUpdate;

@@ -6,6 +6,8 @@ mod diagnostic;
 pub enum Error {
     #[error("invalid management input: {0}")]
     Invalid(&'static str),
+    #[error("browser credential declaration or material is invalid")]
+    BrowserCredential(#[source] Arc<trove_browser_contract::Error>),
     #[error("scan evidence rejected: {0}")]
     Evidence(&'static str),
     #[error("management identity or revision conflicts")]
@@ -51,6 +53,11 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl From<trove_browser_contract::Error> for Error {
+    fn from(value: trove_browser_contract::Error) -> Self {
+        Self::BrowserCredential(Arc::new(value))
+    }
+}
 impl From<trove_integration_protocol::Error> for Error {
     fn from(value: trove_integration_protocol::Error) -> Self {
         Self::IntegrationProtocol(Arc::new(value))
@@ -176,6 +183,7 @@ impl Error {
             },
             Self::Ingest(weft_ingest::Error::ContextPreparation(error)) => error.code,
             Self::Invalid(_) => C::InvalidArgument,
+            Self::BrowserCredential(_) => C::InvalidArgument,
             Self::Conflict | Self::Evidence(_) => C::Aborted,
             Self::NotFound => C::NotFound,
             Self::Disabled | Self::Schema => C::FailedPrecondition,

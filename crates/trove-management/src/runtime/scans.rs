@@ -264,7 +264,7 @@ impl Management {
     }
 }
 
-type Plugins = Arc<tokio::sync::Mutex<BTreeMap<String, PluginHandle>>>;
+type Plugins = RegisteredPlugins;
 
 async fn observe(
     store: ManagementStore,
@@ -293,7 +293,7 @@ async fn observe(
         .lock()
         .await
         .get(&request.execution.binding.provider.provider_id)
-        .cloned()
+        .map(|plugin| plugin.handle.clone())
         .ok_or(Error::NotFound)?;
     let attempt = Attempt::new(Uuid::new_v4().to_string(), 1)?;
     let attach = Client::attach(plugin.clone(), &attempt, Duration::from_secs(30));
@@ -374,7 +374,7 @@ async fn commit(
             .lock()
             .await
             .get(&request.execution.binding.provider.provider_id)
-            .cloned()
+            .map(|plugin| plugin.handle.clone())
             .ok_or(Error::NotFound)?;
         if plugin.manifest().artifact != request.execution.binding.provider.artifact {
             return Err(Error::Conflict);

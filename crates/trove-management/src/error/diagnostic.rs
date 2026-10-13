@@ -123,6 +123,13 @@ impl<'a> Node<'a> {
             Self::Leaf(cause) => Leaf(cause),
             Self::Management(error) => match error {
                 Error::Invalid(_) => Leaf(Cause::plain("management.invalid")),
+                Error::BrowserCredential(error) => Leaf(Cause::plain(match error.as_ref() {
+                    trove_browser_contract::Error::Capacity => {
+                        "management.invalid/browser.capacity"
+                    }
+                    trove_browser_contract::Error::Expired => "management.invalid/browser.expired",
+                    _ => "management.invalid/browser.contract",
+                })),
                 Error::Evidence(_) => Leaf(Cause::plain("management.evidence")),
                 Error::Conflict => Leaf(Cause::plain("management.conflict")),
                 Error::NotFound => Leaf(Cause::plain("management.not_found")),

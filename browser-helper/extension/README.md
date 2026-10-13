@@ -80,14 +80,29 @@ creates a new ID. A validated receipt releases the controls for an explicit new
 selection. Remove pending handoff revokes only an unclaimed capture. It never
 claims to cancel a task already running on NAS.
 
-## Update site sign-in (0.4.2)
+## Declarative site sign-in (0.5.0)
 
 The normal flow is host-initiated through the existing native port. Trove selects
 an explicit Account, native browser profile, tab and exact HTTPS page URL. The
-extension receives that fixed `CredentialTarget`; account/node/revisions never
-come from page content. No connection code, Scan or Send is needed. Reloading the
-extension reconnects transport but does not replay a credential update. An updated
-native host and Management RPC server are required for the new provider shapes.
+extension receives that fixed `CredentialTarget`, its `rule_ref`, and its validated
+`collection` declaration; account/node/revisions never come from page content.
+Provider packages declare collection capabilities and Management binds the
+provider, artifact and declaration digest. The extension validates the finite
+capabilities and returns that same rule reference with a bounded typed `materials`
+list. Context mapping stays in the host and never reaches the extension. Ordinary
+new sites need declaration data; new collection capabilities need an extension
+update. There is no production provider table or per-provider fallback.
+
+The exact wire grammar lives in the shared [contract](../../crates/trove-browser-contract/DECLARATIVE-CREDENTIALS.md).
+The Node fixtures read `plugins/*/browser-credentials.v1.json` directly; they do
+not install a second site table in the extension. Optional unavailable sources
+are omitted from materials and mapped by the host's declaration. Material IDs
+are validated before use in Maps; neither the rule nor page content selects a
+browser profile, tab or cookie store.
+
+No connection code, Scan or Send is needed. Reloading the extension reconnects
+transport but does not replay a credential update. An updated native host and
+Management RPC server are required for the new declarative wire.
 The v1 startup hello and existing capture requests are unchanged; installing this
 frontend first does not upgrade the native host or Management server.
 
@@ -98,8 +113,17 @@ It clears when another request starts or the native connection closes; opening
 the popup does not repeat collection. Saving a sign-in still does not prove that
 the provider has authenticated it.
 
-Chrome requires `cookies` and the exact page origin. Cookie-only providers also
-request exact parent domains up to the supported site root, in both HTTP and
+Rules and declaration digests do not grant Chrome permissions. A missing grant
+ends the native request with `permission_required` before collection. The service
+worker keeps only this request's validated non-secret collection plan in memory
+until its deadline, another request or disconnection. The popup shows the plan and
+its exact permission ranges before **Allow this site**. That actual user gesture
+only grants access; it neither collects nor replays the failed request. Start a new
+authorization in Trove afterwards. Opening the popup never requests permission.
+Ordinary page Probe/List remains independent of credential declarations.
+
+Chrome requires `cookies` and the exact page origin. Cookie capabilities also
+request exact parent domains up to the declared cookie root, in both HTTP and
 HTTPS schemes: Chrome filters each cookie using its domain and Secure attribute,
 even when a non-Secure cookie accompanies an HTTPS page. Collection still uses
 the authorized HTTPS page URL and its exact cookie store; these grants do not
@@ -120,14 +144,6 @@ POST, arbitrary-origin listener, storage scraping or permission bypass is used.
 An unsuccessful response, challenge, cancellation or deadline fails the operation;
 all listeners and pending material are removed. A successful request observation
 alone does not authenticate the Trove Account.
-
-The native response carries the existing bounded `CredentialRefresh` in memory,
-with the exact request/session/provider/origin and authorization deadline. Only
-the original Management credential CAS saves it, preserving unrelated context.
-No credential file or second store is created. An update acknowledges storage
-only: it does not authenticate the Account.remote_id or establish an entitlement.
-Errors contain fixed codes and no session values. Cancellation drains an in-flight
-Chrome call; lost replies never authorize automatic resend.
 
 The optional loopback host API uses the same fields and provider validation. Its
 popup displays the fixed target before an explicit update. The receiver serves
@@ -176,13 +192,25 @@ node --test --test-reporter=dot \
   browser-helper/extension/tests/native-credentials.test.mjs \
   browser-helper/extension/tests/provider-credentials.test.mjs \
   browser-helper/extension/tests/credential-requests.test.mjs \
-  browser-helper/extension/tests/native-permissions.test.mjs
+  browser-helper/extension/tests/native-permissions.test.mjs \
+  browser-helper/extension/tests/credential-cookies.test.mjs \
+  browser-helper/extension/tests/credential-observer.test.mjs \
+  browser-helper/extension/tests/declarative-credentials.test.mjs
 ```
 
 These exercise the actual credential module and popup control handlers. The
-original media browser contract also serves `credentials.js`; its assertions and
+original media browser contract also serves the collection modules; its assertions and
 timeouts are unchanged. The contracts use synthetic data only; passing them does not establish installed
 Chrome permissions or upstream authentication.
+
+Version 0.5.0 provides the collector entry points for later automatic refresh.
+`NativeSession.credentials()` owns one admitted collection and
+`observeSessionRequest()` attaches bounded request listeners during that
+operation. A `cookies.onChanged` subscription is not implemented in this version.
+Automatic refresh still needs host-owned authorization subscriptions, bounded
+change notifications and deduplication before the same credential CAS. Browser
+material persistence, a second delivery queue and remote authentication claims
+are not part of these entry points.
 
 Central validation after authorized compilation of the receiver:
 

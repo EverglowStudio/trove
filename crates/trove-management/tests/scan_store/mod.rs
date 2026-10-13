@@ -1122,7 +1122,7 @@ async fn prepare_run_input_required_nullable_and_connect_binary_json_projection(
 }
 
 #[tokio::test]
-async fn management4_is_explicit_and_previous_schema_is_not_repaired() {
+async fn management5_is_explicit_and_previous_schema_is_not_repaired() {
     use crate::store::entities::metadata;
     let db = Db::open(None).await;
     let current = metadata::Entity::find_by_id(1)
@@ -1130,8 +1130,8 @@ async fn management4_is_explicit_and_previous_schema_is_not_repaired() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.schema_version, 4);
-    for previous in [1, 2, 3] {
+    assert_eq!(current.schema_version, 5);
+    for previous in [1, 2, 3, 4] {
         let mut old = current.clone().into_active_model();
         old.schema_version = Set(previous);
         old.update(&db.store.connection).await.unwrap();

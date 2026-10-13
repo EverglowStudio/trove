@@ -222,6 +222,12 @@ enum PluginCommand {
             help = "从 stdin 读取至多 64 KiB 的环境变量字符串映射 JSON；不继承父环境"
         )]
         env_stdin: bool,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "读取有界浏览器凭据声明 JSON，并绑定本次 provider/artifact"
+        )]
+        browser_credentials: Option<PathBuf>,
     },
     Remove {
         plugin_id: String,
@@ -318,6 +324,18 @@ fn stdin_bytes(limit: usize) -> Result<Vec<u8>, Failure> {
 fn stdin_json<T: serde::de::DeserializeOwned>() -> Result<T, Failure> {
     serde_json::from_slice(&stdin_bytes(1024 * 1024)?)
         .map_err(|_| Failure::Local("stdin 必须为对应命令的 JSON"))
+}
+fn declaration_file(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| Failure::Local("无法打开浏览器凭据声明文件"))?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::Local("无法读取浏览器凭据声明文件"))?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(Failure::Local("浏览器凭据声明为空或超出输入预算"));
+    }
+    Ok(bytes)
 }
 fn output(value: &impl serde::Serialize) -> Result<(), Failure> {
     let mut stdout = io::stdout().lock();
@@ -718,6 +736,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             artifact,
             executable,
             env_stdin,
+            browser_credentials,
         }) => call!(
             register_plugin,
             PluginRegistration {
@@ -730,6 +749,14 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 } else {
                     Default::default()
                 },
+                browser_credentials_json: browser_credentials
+                    .as_deref()
+                    .map(|path| declaration_file(
+                        path,
+                        trove_browser_contract::rules::MAX_RULE_BYTES
+                    ))
+                    .transpose()?
+                    .unwrap_or_default(),
                 ..Default::default()
             }
         ),
@@ -830,6 +857,27 @@ mod credential_arguments {
         ));
         assert!(Cli::try_parse_from(args.into_iter().chain(["--env", "KEY=value"])).is_err());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--env-stdin", "KEY=value"])).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--browser-credentials", "/declaration.json"]))
+                .unwrap()
+                .command,
+            Command::Plugin(PluginCommand::Register {
+                browser_credentials: Some(path),
+                ..
+            }) if path == std::path::Path::new("/declaration.json")
+        ));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--browser-credentials"])).is_err());
+    }
+
+    #[test]
+    fn browser_declaration_file_rejects_empty_and_over_budget_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("declaration.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(declaration_file(&path, 2).unwrap(), b"{}");
+        assert!(declaration_file(&path, 1).is_err());
+        std::fs::write(&path, b"").unwrap();
+        assert!(declaration_file(&path, 2).is_err());
     }
 
     #[test]
@@ -860,6 +908,34 @@ mod credential_arguments {
         for extra in ["account", "--cookie", "--user-agent", "--expected-revision"] {
             assert!(Cli::try_parse_from(args.into_iter().chain([extra, "synthetic"])).is_err());
         }
+        let refresh = serde_json::json!({
+            "version": 1, "request_id": "00000000-0000-4000-8000-000000000002",
+            "session_id": "00000000-0000-4000-8000-000000000003",
+            "provider": "trove.new-json-site", "origin": "https://new-json-site.invalid",
+            "rule_ref": {"provider":"trove.new-json-site", "artifact":"v1", "declaration_digest":"a".repeat(64)},
+            "captured_at_ms": 1000, "expires_at_ms": 2000,
+            "materials": [
+                {"id":"cookie","value":{"kind":"text","value":"auth_token=synthetic"}},
+                {"id":"user_agent","value":{"kind":"text","value":"fixture"}}
+            ]
+        });
+        let original = RefreshBrowserCredentialRequest {
+            account_id: "00000000-0000-4000-8000-000000000001".into(),
+            expected_node_id: "owner-fixture".into(),
+            expected_account_revision: 1,
+            expected_credential_revision: 0,
+            refresh_json: serde_json::to_vec(&refresh).unwrap(),
+            ..Default::default()
+        };
+        let request: RefreshBrowserCredentialRequest =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(request, original);
+        assert_eq!(request.expected_account_revision, 1);
+        assert_eq!(request.expected_credential_revision, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.refresh_json).unwrap(),
+            refresh
+        );
     }
 
     #[test]
@@ -900,6 +976,36 @@ mod credential_arguments {
         }
         for extra in ["--cookie", "--user-agent", "--context-stdin", "--token"] {
             assert!(Cli::try_parse_from(args.into_iter().chain([extra, "synthetic"])).is_err());
+        }
+        for (provider, cookie) in [
+            ("trove.beta", "BETA_SESS=synthetic"),
+            ("trove.gamma", "session_id=synthetic"),
+        ] {
+            let envelope = serde_json::json!({
+                "version":1, "request_id":"00000000-0000-4000-8000-000000000002",
+                "session_id":"00000000-0000-4000-8000-000000000003", "provider":provider,
+                "origin":"https://fixture.invalid", "captured_at_ms":1000, "expires_at_ms":2000,
+                "rule_ref":{"provider":provider,"artifact":"v1","declaration_digest":"a".repeat(64)},
+                "materials":[
+                    {"id":"cookie","value":{"kind":"text","value":cookie}},
+                    {"id":"user_agent","value":{"kind":"text","value":"fixture"}}
+                ]
+            });
+            let input = RefreshBrowserCredentialRequest {
+                account_id: "00000000-0000-4000-8000-000000000001".into(),
+                expected_node_id: "owner-fixture".into(),
+                expected_account_revision: 1,
+                refresh_json: serde_json::to_vec(&envelope).unwrap(),
+                ..Default::default()
+            };
+            let request: RefreshBrowserCredentialRequest =
+                serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
+            assert_eq!(request, input);
+            let received: serde_json::Value =
+                serde_json::from_slice(&request.refresh_json).unwrap();
+            assert_eq!(received["provider"], provider);
+            assert_eq!(received["materials"][0]["value"]["value"], cookie);
+            assert_eq!(received["materials"][1]["value"]["value"], "fixture");
         }
     }
 

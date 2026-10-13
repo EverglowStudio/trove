@@ -1,7 +1,6 @@
 import { bytes, exact, fail, headerText, immutable, time, uuid } from "./credential-values.js";
 import { credentialOrigin, validateCollection, validateRuleRef } from "./credential-rules.js";
 import { validateCollectedMaterials } from "./credential-collection.js";
-import { usesRequestWatch } from "./credential-requests.js";
 
 export { collectCredentialMaterials } from "./credential-collection.js";
 export { credentialErrorCode } from "./credential-values.js";
@@ -38,24 +37,13 @@ export function credentialTab(tab, collection) {
   return Object.freeze({ id: tab.id, url: url.href, origin: url.origin });
 }
 
-export function prepareSessionRefresh(target, origin, materials, requestId = crypto.randomUUID(), now = Date.now(), observationTime) {
+export function prepareSessionRefresh(target, origin, materials, requestId = crypto.randomUUID(), now = Date.now()) {
   validateCredentialTarget(target, now);
   credentialOrigin(target.collection, origin);
   validateCollectedMaterials(target.collection, origin, materials);
   if (!uuid(requestId) || !time(now)) fail("Invalid sign-in identity or timestamp.", "credential_session");
   const payload = { version: 1, request_id: requestId, session_id: target.session_id, provider: target.provider, origin,
     captured_at_ms: now, expires_at_ms: Math.min(now + 300_000, target.expires_at_ms), rule_ref: structuredClone(target.rule_ref), materials };
-  if (observationTime !== undefined) {
-    const { observed_at_ms, expires_at_ms } = observationTime;
-    if (!usesRequestWatch(target.collection.collector.capability)
-        || !exact(observationTime, ["observed_at_ms", "expires_at_ms"])
-        || !time(observed_at_ms) || !time(expires_at_ms) || observed_at_ms > now || expires_at_ms <= now
-        || expires_at_ms <= observed_at_ms || expires_at_ms - observed_at_ms > 300000) {
-      fail("The observed site session expired or differs from this authorization.", "credential_session");
-    }
-    payload.captured_at_ms = observed_at_ms;
-    payload.expires_at_ms = Math.min(expires_at_ms, target.expires_at_ms);
-  }
   const captures = materials.filter((material) => material.value.kind === "capture_v1");
   if (captures.length > 1) fail("The sign-in update has ambiguous captures.", "credential_session");
   if (captures.length) {

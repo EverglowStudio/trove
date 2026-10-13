@@ -1,4 +1,8 @@
 #![cfg(unix)]
+#[path = "browser_rule_support/provider.rs"]
+mod browser_provider;
+#[path = "browser_rule_support/rules.rs"]
+mod browser_rules;
 mod support;
 use futures::FutureExt;
 use std::time::Duration;
@@ -169,6 +173,92 @@ async fn plugin_registration_environment_reaches_sdk_child_and_removes_then_clos
             assert_eq!(std::fs::read(&closed).unwrap(), b"sdk-server-returned");
         }
     }
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_registration_cli_binds_declaration_to_public_prepare() {
+    let h = Harness::open().await;
+    h.management
+        .remove_plugin("management-fixture")
+        .await
+        .unwrap();
+    let executable = registration_fixture_entry(&h, "fixture_plugin_empty_environment");
+    let mut declaration = browser_rules::declaration("trove.alpha");
+    declaration.provider = "management-fixture".into();
+    let path = h.root.path().join("browser-credentials.v1.json");
+    std::fs::write(&path, serde_json::to_vec(&declaration).unwrap()).unwrap();
+    let output = h
+        .cli(
+            &[
+                "plugin",
+                "register",
+                "management-fixture",
+                "v1",
+                executable.to_str().unwrap(),
+                "--browser-credentials",
+                path.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let plugin: Plugin = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (plugin.plugin_id.as_str(), plugin.artifact.as_str()),
+        ("management-fixture", "v1")
+    );
+    let account_id = id();
+    let client = rpc::connect(&h.socket).await.unwrap();
+    client
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: account_id.clone(),
+                        provider: "management-fixture".into(),
+                        remote_id: id(),
+                        label: "Declaration selected by CLI".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let binding = client
+        .prepare_browser_credential(AccountKey {
+            account_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let rule = declaration.rule_ref("v1").unwrap();
+    assert_eq!(binding.rule.provider, rule.provider);
+    assert_eq!(binding.rule.artifact, rule.artifact);
+    assert_eq!(binding.rule.declaration_digest, rule.declaration_digest);
+    assert_eq!(
+        binding.collection_json,
+        serde_json::to_vec(&declaration.collection).unwrap()
+    );
+    assert_eq!(binding.account_revision, 1);
+    assert_eq!(
+        (binding.credential.present, binding.credential.revision),
+        (false, 0)
+    );
+    h.management
+        .remove_plugin("management-fixture")
+        .await
+        .unwrap();
     drop(client);
     assert!(h.finish().await.is_none());
 }
@@ -639,6 +729,14 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_credential_prepare_refresh_connect_cli_and_close_contract() {
     let h = Harness::open().await;
+    let browser = browser_provider::Registered::start(
+        &h.management,
+        h.root.path(),
+        "trove.alpha",
+        "fixture-v1",
+        Some(browser_rules::declaration("trove.alpha")),
+    )
+    .await;
     let client = rpc::connect(&h.socket).await.unwrap();
     let account_id = id();
     let selected = Account {
@@ -679,7 +777,9 @@ async fn browser_credential_prepare_refresh_connect_cli_and_close_contract() {
         expected_node_id: before.node_id,
         expected_account_revision: before.account_revision,
         expected_credential_revision: before.credential.revision,
-        refresh_json: br#"{"cookie":"synthetic-transport-secret"}"#.to_vec(),
+        refresh_json: serde_json::to_vec(&browser_rules::envelope("trove.alpha", "fixture-v1", serde_json::json!({
+            "cookie":"auth_token=synthetic-transport-secret; ct0=synthetic-csrf", "user_agent":"synthetic-transport-agent"
+        }))).unwrap(),
         ..Default::default()
     };
     let bytes = serde_json::to_vec(&request).unwrap();
@@ -726,6 +826,8 @@ async fn browser_credential_prepare_refresh_connect_cli_and_close_contract() {
         .unwrap()
         .into_owned();
     assert_eq!(status, saved);
+    h.management.remove_plugin("trove.alpha").await.unwrap();
+    browser.close().await;
     drop(client);
     assert!(h.finish().await.is_none());
 }

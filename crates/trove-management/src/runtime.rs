@@ -1,5 +1,6 @@
 mod scans;
 pub use scans::ScanExecution;
+mod browser_credentials;
 mod capture;
 mod controls;
 pub(crate) mod execution;
@@ -22,6 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+use trove_browser_contract::rules::{Declaration, ValidatedDeclaration};
 use weft_core::routes::RouteRuntime;
 use weft_host_logging::Logging;
 use weft_ingest::{IngestRuntime, JobRecord, JobState};
@@ -95,6 +97,13 @@ impl Admission {
     }
 }
 
+type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugin>>>;
+#[derive(Clone)]
+struct RegisteredPlugin {
+    handle: PluginHandle,
+    browser_credentials: Option<ValidatedDeclaration>,
+}
+
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; P18 then closes Host/routes/files/DB
 /// and finally its single logging owner.
@@ -105,7 +114,7 @@ pub struct Management {
     host: Arc<Host>,
     pub(crate) routes: Option<Arc<RouteRuntime>>,
     pub(crate) logging: Arc<Logging>,
-    plugins: Arc<tokio::sync::Mutex<BTreeMap<String, PluginHandle>>>,
+    plugins: RegisteredPlugins,
     pub(crate) admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
     pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
@@ -138,30 +147,63 @@ impl Management {
             first_failure: Default::default(),
         }
     }
-    pub async fn register(&self, registration: Registration) -> Result<Plugin> {
+    pub async fn register(
+        &self,
+        registration: Registration,
+        declaration: Option<Declaration>,
+    ) -> Result<Plugin> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
+        let browser_credentials =
+            validate_declaration(declaration, &registration.plugin_id, &registration.artifact)?;
         let mut plugins = self.plugins.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
         if plugins.contains_key(&registration.plugin_id) || plugins.len() >= 64 {
             return Err(Error::Conflict);
         }
         let plugin = self.host.register(registration).await?;
         let result = plugin_wire(&plugin);
-        plugins.insert(result.plugin_id.clone(), plugin);
+        plugins.insert(
+            result.plugin_id.clone(),
+            RegisteredPlugin {
+                handle: plugin,
+                browser_credentials,
+            },
+        );
         Ok(result)
     }
     /// Attach a handle already registered by P18 without owning another host.
-    pub async fn attach_plugin(&self, plugin: PluginHandle) -> Result<()> {
+    pub async fn attach_plugin(
+        &self,
+        plugin: PluginHandle,
+        declaration: Option<Declaration>,
+    ) -> Result<()> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
+        let browser_credentials = validate_declaration(
+            declaration,
+            &plugin.manifest().plugin_id,
+            &plugin.manifest().artifact,
+        )?;
         let mut plugins = self.plugins.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
         let id = plugin.manifest().plugin_id.clone();
         if plugins.contains_key(&id) || plugins.len() >= 64 {
             return Err(Error::Conflict);
         }
-        plugins.insert(id, plugin);
+        plugins.insert(
+            id,
+            RegisteredPlugin {
+                handle: plugin,
+                browser_credentials,
+            },
+        );
         Ok(())
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
@@ -181,7 +223,7 @@ impl Management {
                 .lock()
                 .await
                 .values()
-                .map(plugin_wire)
+                .map(|plugin| plugin_wire(&plugin.handle))
                 .collect(),
             ..Default::default()
         }
@@ -191,7 +233,7 @@ impl Management {
             .lock()
             .await
             .get(id)
-            .cloned()
+            .map(|plugin| plugin.handle.clone())
             .ok_or(Error::NotFound)
     }
     pub async fn submit(&self, input: Submit) -> Result<Job> {
@@ -419,6 +461,22 @@ impl Drop for Management {
         self.stop.cancel();
         self.ingest.begin_close();
     }
+}
+fn validate_declaration(
+    declaration: Option<Declaration>,
+    provider: &str,
+    artifact: &str,
+) -> Result<Option<ValidatedDeclaration>> {
+    declaration
+        .map(|declaration| {
+            let validated = declaration.validate()?;
+            if validated.provider() != provider {
+                return Err(Error::Conflict);
+            }
+            validated.rule_ref(artifact)?;
+            Ok(validated)
+        })
+        .transpose()
 }
 fn plugin_wire(plugin: &PluginHandle) -> Plugin {
     let m = plugin.manifest();
