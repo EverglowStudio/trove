@@ -34,6 +34,7 @@ type Completion = Shared<BoxFuture<'static, Result<()>>>;
 struct Admission {
     close: Option<Completion>,
     transport: Option<Completion>,
+    automatic: Option<Arc<trove_management::browser_credentials::AutomaticSession>>,
     preview: Option<Arc<image_preview::ImagePreview>>,
     remux: Option<Arc<remote_remux::RemoteRemux>>,
     #[cfg(target_os = "macos")]
@@ -84,8 +85,10 @@ impl TroveHost {
             };
             let opened = async {
                 let platform = files.platform();
-                let store = ManagementStore::open(&platform).await?;
-                let routes = files.owner().attach_routes(config.routes).await?;
+                let owner = files.owner();
+                let mut store = ManagementStore::open(&platform).await?;
+                store.attach_owner(&owner);
+                let routes = owner.attach_routes(config.routes).await?;
                 Ok::<_, Error>(Arc::new(Management::new(
                     store,
                     platform,
@@ -115,6 +118,22 @@ impl TroveHost {
     }
     pub fn management(&self) -> Arc<Management> {
         self.management.clone()
+    }
+
+    /// Observe collection, durable save/sync and authentication separately.
+    /// The retained receiver remains readable after the host has closed.
+    pub fn browser_credential_states(
+        &self,
+    ) -> Result<
+        tokio::sync::watch::Receiver<trove_management::browser_credentials::AutomaticSnapshot>,
+    > {
+        self.admission
+            .lock()
+            .expect("Trove host admission")
+            .automatic
+            .as_ref()
+            .map(|automatic| automatic.states())
+            .ok_or(Error::Invalid("listeners have not started"))
     }
 
     /// Same-instance placement entry over this host's existing lifetime owners.
@@ -335,8 +354,12 @@ impl TroveHost {
         if let Some(remux) = &remux {
             remux.begin_close();
         }
-        self.local_stop.cancel();
-        self.platform_stop.cancel();
+        let automatic = admission.automatic.clone();
+        if let Some(automatic) = &automatic {
+            automatic.begin_close();
+        }
+        let local_stop = self.local_stop.clone();
+        let platform_stop = self.platform_stop.clone();
         let transport = admission.transport.clone();
         let management = self.management.clone();
         let files = self.files.clone();
@@ -347,6 +370,14 @@ impl TroveHost {
             mount.request_close();
         }
         let task = tokio::spawn(async move {
+            // Keep Management and its transport alive until accepted captures,
+            // credential writes and Chrome listener removal have joined.
+            let automatic = match automatic {
+                Some(automatic) => automatic.close().await.map_err(Error::from),
+                None => Ok(()),
+            };
+            local_stop.cancel();
+            platform_stop.cancel();
             // Management.close also closes ingest. M10's withdrawal, provider
             // shutdown and process reap must settle before that boundary.
             let preview = match preview {
@@ -357,7 +388,7 @@ impl TroveHost {
                 Some(remux) => remux.close().await.map_err(remote_remux::host_error),
                 None => Ok(()),
             };
-            let preview = Error::combine(preview, remux);
+            let preview = Error::combine(automatic, Error::combine(preview, remux));
             // Native Complete/Reclaim transport outlives unmount and every
             // accepted native reply. The shared Owner is still open here.
             #[cfg(target_os = "macos")]
@@ -399,6 +430,14 @@ impl Drop for TroveHost {
         if tokio::runtime::Handle::try_current().is_ok() {
             drop(self.start_close());
         } else {
+            if let Some(automatic) = &self
+                .admission
+                .lock()
+                .expect("Trove host admission")
+                .automatic
+            {
+                automatic.begin_close();
+            }
             if let Some(preview) = &self.admission.lock().expect("Trove host admission").preview {
                 preview.begin_close();
             }

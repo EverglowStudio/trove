@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::net::UnixStream;
+use tokio::net::{
+    UnixStream,
+    unix::{OwnedReadHalf, OwnedWriteHalf},
+};
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::{Capture, CredentialRefresh, CredentialTarget};
 use uuid::Uuid;
@@ -172,10 +175,8 @@ impl Client {
         if stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        local::directory(&self.config, false)?;
-        let path = self.config.directory.join(format!("{browser_id}.sock"));
-        let before = local::socket(&path)?;
         let expires = request.expiry().ok_or(Error::InvalidRequest)?;
+        let (mut reader, mut writer) = self.connect(browser_id, expires).await?;
         let remaining = || -> Result<Duration, Error> {
             let time = wire::now()?;
             if expires <= time {
@@ -183,26 +184,6 @@ impl Client {
             }
             Ok(Duration::from_millis(expires - time))
         };
-        let stream = tokio::time::timeout(remaining()?, UnixStream::connect(&path))
-            .await
-            .map_err(|_| Error::Expired)?
-            .map_err(|_| Error::Disconnected)?;
-        local::peer(&stream)?;
-        if !local::same(&before, &local::socket(&path)?) {
-            return Err(Error::Protocol);
-        }
-        let (mut reader, mut writer) = stream.into_split();
-        let connected: Connected =
-            tokio::time::timeout(remaining()?, framing::read(&mut reader, MAX_FRAME_BYTES))
-                .await
-                .map_err(|_| Error::Expired)??
-                .ok_or(Error::Disconnected)?;
-        if connected.version != 1
-            || connected.browser_id != browser_id
-            || connected.extension_origin != self.config.extension_origin
-        {
-            return Err(Error::Protocol);
-        }
         tokio::time::timeout(
             remaining()?,
             framing::write(&mut writer, request, MAX_CONTROL_BYTES),
@@ -227,5 +208,44 @@ impl Client {
         let reply = read.await?.ok_or(Error::Disconnected)?;
         reply.validate(request, wire::now()?)?;
         Err(reason)
+    }
+
+    pub(super) async fn connect(
+        &self,
+        browser_id: &str,
+        expires: u64,
+    ) -> Result<(OwnedReadHalf, OwnedWriteHalf), Error> {
+        wire::uuid(browser_id)?;
+        local::directory(&self.config, false)?;
+        let path = self.config.directory.join(format!("{browser_id}.sock"));
+        let before = local::socket(&path)?;
+        let remaining = || -> Result<Duration, Error> {
+            let time = wire::now()?;
+            if expires <= time {
+                return Err(Error::Expired);
+            }
+            Ok(Duration::from_millis(expires - time))
+        };
+        let stream = tokio::time::timeout(remaining()?, UnixStream::connect(&path))
+            .await
+            .map_err(|_| Error::Expired)?
+            .map_err(|_| Error::Disconnected)?;
+        local::peer(&stream)?;
+        if !local::same(&before, &local::socket(&path)?) {
+            return Err(Error::Protocol);
+        }
+        let (mut reader, writer) = stream.into_split();
+        let connected: Connected =
+            tokio::time::timeout(remaining()?, framing::read(&mut reader, MAX_FRAME_BYTES))
+                .await
+                .map_err(|_| Error::Expired)??
+                .ok_or(Error::Disconnected)?;
+        if connected.version != 1
+            || connected.browser_id != browser_id
+            || connected.extension_origin != self.config.extension_origin
+        {
+            return Err(Error::Protocol);
+        }
+        Ok((reader, writer))
     }
 }

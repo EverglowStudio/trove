@@ -1,7 +1,7 @@
 syntax = "proto3";
 package trove.management.v1;
 
-// Stable business identities. Credentials and execution state are node-local.
+// Account identity is shared explicitly; label, enabled and execution stay local.
 message Account {
   string id = 1;
   string provider = 2;
@@ -69,8 +69,8 @@ message Change { uint64 sequence = 1; Mutation mutation = 2; }
 message Changes { repeated Change changes = 1; uint64 next = 2; }
 
 // Never returned by any read/list/change method. Opaque provider JSON omits route.
-message CredentialWrite { string account_id = 1; bytes context_json = 2; uint64 expected_revision = 3; }
-message CredentialDelete { string account_id = 1; uint64 expected_revision = 2; }
+message CredentialWrite { string account_id = 1; bytes context_json = 2; uint64 expected_revision = 3; string command_id = 4; }
+message CredentialDelete { string account_id = 1; uint64 expected_revision = 2; string command_id = 3; }
 // Public identity of the declaration bound to the registered provider artifact.
 message BrowserCredentialRuleRef {
   string provider = 1;
@@ -88,7 +88,56 @@ message RefreshBrowserCredentialRequest {
   bytes refresh_json = 16;
 }
 message AccountKey { string account_id = 1; }
-message CredentialStatus { bool present = 1; uint64 revision = 2; }
+// Trusted local-admin UDS only; these requests are never authorized by a
+// Library bearer or a generic Management Authorizer. JSON is bounded to 64 KiB.
+message PrivateAccountInput { bytes private_json = 1; }
+message PrivateAccountOutput { bytes private_json = 1; }
+message PrivateGrantKey { string grant_id = 1; }
+// Local non-secret watch configuration. Rule/collection are prepared afresh;
+// no credential payload, captured materials, or secret retry queue belongs here.
+message BrowserWatchBinding {
+  string binding_id = 1;
+  string account_id = 2;
+  string browser_id = 3;
+  uint64 tab_id = 4;
+  string page_url = 5;
+  string extension_origin = 6;
+  bool enabled = 7;
+}
+message BrowserWatchBindingRecord { BrowserWatchBinding binding = 1; uint64 revision = 2; }
+message PutBrowserWatchBindingRequest { BrowserWatchBinding binding = 1; uint64 expected_revision = 2; }
+message BrowserWatchBindings { repeated BrowserWatchBindingRecord bindings = 1; }
+enum CredentialPhase {
+  CREDENTIAL_PHASE_UNSPECIFIED = 0;
+  CREDENTIAL_PHASE_MISSING = 1;
+  CREDENTIAL_PHASE_READY = 2;
+  CREDENTIAL_PHASE_CONFLICT = 3;
+  CREDENTIAL_PHASE_DELETED = 4;
+  CREDENTIAL_PHASE_BOOTSTRAPPING = 5;
+}
+enum CredentialSyncState {
+  CREDENTIAL_SYNC_STATE_UNSPECIFIED = 0;
+  CREDENTIAL_SYNC_STATE_LOCAL_ONLY = 1;
+  CREDENTIAL_SYNC_STATE_PENDING = 2;
+  CREDENTIAL_SYNC_STATE_SYNCHRONIZED = 3;
+  CREDENTIAL_SYNC_STATE_BOOTSTRAPPING = 4;
+  CREDENTIAL_SYNC_STATE_PERMISSION_DENIED = 5;
+}
+// Only durable confirmation of the current state counts as synchronized.
+// No configured members means local-only, never synchronized.
+message CredentialSyncStatus {
+  CredentialSyncState state = 1;
+  uint32 authorized_members = 2;
+  uint32 pending_members = 3;
+}
+// Public local projection; no candidate, payload, token or credential digest.
+// present is true only for Ready. revision is local and is not compared across nodes.
+message CredentialStatus {
+  bool present = 1;
+  uint64 revision = 2;
+  CredentialPhase phase = 3;
+  CredentialSyncStatus sync = 4;
+}
 // Read-only snapshot of the explicit target on this management node; no grant.
 message BrowserCredentialBinding {
   Account account = 1;
@@ -406,10 +455,18 @@ service ManagementService {
   rpc List(Page) returns (Records);
   rpc ReadChanges(ChangesRequest) returns (Changes);
   rpc PutCredential(CredentialWrite) returns (CredentialStatus);
+  // Explicit user decisions; automatic browser refresh only performs Put.
+  rpc ResolveCredential(CredentialWrite) returns (CredentialStatus);
+  rpc RestoreCredential(CredentialWrite) returns (CredentialStatus);
   rpc RefreshBrowserCredential(RefreshBrowserCredentialRequest) returns (CredentialStatus);
   rpc PrepareBrowserCredential(AccountKey) returns (BrowserCredentialBinding);
   rpc DeleteCredential(CredentialDelete) returns (CredentialStatus);
   rpc CredentialState(AccountKey) returns (CredentialStatus);
+  rpc IssuePrivateGrant(PrivateAccountInput) returns (PrivateAccountOutput);
+  rpc AcceptPrivateBinding(PrivateAccountInput) returns (PrivateAccountOutput);
+  rpc RevokePrivateGrant(PrivateGrantKey) returns (Empty);
+  rpc PutBrowserWatchBinding(PutBrowserWatchBindingRequest) returns (BrowserWatchBindingRecord);
+  rpc ListBrowserWatchBindings(Empty) returns (BrowserWatchBindings);
   rpc SubmitJob(Submit) returns (Job);
   rpc StartJob(Start) returns (Job);
   rpc WaitJob(JobKey) returns (Job);

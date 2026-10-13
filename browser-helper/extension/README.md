@@ -14,7 +14,8 @@ selects this browser profile; it is not a provider account identity. Probe repor
 only matching tab/window IDs for an explicit URL. Capture then checks the exact
 profile/tab/URL before and after collection. Multiple matches are not guessed.
 Missing site permission, a changed tab, expiry or disconnection fails explicitly.
-No persistent content script or site-wide network listener is installed.
+No persistent content script is installed. Explicit Rust-owned credential watch
+bindings may install bounded cookie and request-metadata listeners as described below.
 
 Each profile admits one operation. Cancellation prevents further Chrome API calls
 and awaits any call already in progress before completing. A port loss drains the
@@ -195,7 +196,8 @@ node --test --test-reporter=dot \
   browser-helper/extension/tests/native-permissions.test.mjs \
   browser-helper/extension/tests/credential-cookies.test.mjs \
   browser-helper/extension/tests/credential-observer.test.mjs \
-  browser-helper/extension/tests/declarative-credentials.test.mjs
+  browser-helper/extension/tests/declarative-credentials.test.mjs \
+  browser-helper/extension/tests/credential-watch.test.mjs
 ```
 
 These exercise the actual credential module and popup control handlers. The
@@ -203,14 +205,66 @@ original media browser contract also serves the collection modules; its assertio
 timeouts are unchanged. The contracts use synthetic data only; passing them does not establish installed
 Chrome permissions or upstream authentication.
 
-Version 0.5.0 provides the collector entry points for later automatic refresh.
-`NativeSession.credentials()` owns one admitted collection and
-`observeSessionRequest()` attaches bounded request listeners during that
-operation. A `cookies.onChanged` subscription is not implemented in this version.
-Automatic refresh still needs host-owned authorization subscriptions, bounded
-change notifications and deduplication before the same credential CAS. Browser
-material persistence, a second delivery queue and remote authentication claims
-are not part of these entry points.
+## Rust-owned credential change observation (0.6.0)
+
+This source adds invalidation observation to the existing native port. Release and
+extension reload must accompany the usable Rust binding/save integration; this
+entry point alone does not implement automatic account saving or synchronization.
+
+The public Rust entry is `native::Client::watch_credentials(browser_id, bindings,
+expires_at_ms, updates, stop) -> Result<(), native::Error>`. `updates` is a
+`tokio::sync::watch::Sender<Option<CredentialWatchSnapshot>>`; it retains only the
+latest complete snapshot. The caller owns and awaits the future, cancels it before
+replacement, and restores persisted bindings after reconnect. Setup's deadline is
+at most five minutes. Once admitted, the local connection owns the subscription
+until cancellation or browser EOF. Cancellation waits for the extension terminal
+after listener removal; it does not cancel an unrelated media/credential operation.
+
+One subscription per profile contains at most eight `CredentialWatchBinding`s:
+`{binding_id, account_id, tab_id, page_url, rule_ref, collection}`. Binding/account
+IDs must be UUIDs and unique within the subscription; the whole command, including
+all rules, is limited to 32 KiB. No rule selects a profile or cookie store. Rust
+supplies an explicit account/rule binding, and admission uses the original single
+Chrome API chain to check exact page permissions, tab and cookie store. Missing
+permission terminates setup with `permission_required` and the existing popup
+gesture plan. Granting permission alone does not subscribe or retry anything.
+
+The wire command is `{version:1,type:"watch_credentials",request_id,bindings,
+expires_at_ms}`. The normal result `{type:"watching"}` releases the operation slot.
+Subsequent independent frames are `{version:1,type:"credential_watch",snapshot}`,
+where the snapshot is `{request_id,sequence,bindings:[{binding_id,generation,state,
+reason}]}`. `state` is `dirty`, `permission_required`, `page_changed` or
+`page_not_found`. Reasons are `subscribed`, `cookie_changed`, `request_observed`,
+`page_ready`, `permission_changed`, `page_changed`, and `page_closed`.
+The normal `cancel` for the subscription ID unregisters listeners and returns the
+matching `cancelled` terminal. Rust separates these snapshots from operation
+results before routing them; events cannot consume or complete the operation slot.
+
+Every subscription begins dirty, including after browser/worker restart. Cookie
+overwrite removal/addition coalesces within 100 ms into one dirty generation;
+removal never means deleting an account. Cookie filters use the admitted store,
+domain/path and declared finite names. Header capabilities observe only scoped
+top-frame GET request metadata, with no header/body capture. They still use the
+existing one-operation header collector for full material reads; a trigger does
+not cache a past request, replay it or guarantee another matching request arrives.
+All bindings appear in each snapshot, so coalescing never loses which bindings
+changed. Generations are transport invalidation counters, not account versions.
+
+Navigation away from the exact bound URL reports `page_changed`; returning to the
+same URL reports `page_ready`/dirty. Closing the bound tab reports `page_not_found`.
+No new tab/profile is selected automatically. Permission removal immediately
+suspends affected listeners' observation; a later grant reports a change but needs
+a new Rust subscription to recheck permission/store/tab. Disconnect/close removes
+listeners, timers and bindings. Nothing new is persisted in Chrome: neither
+bindings nor dirty snapshots nor cookies/headers/context/materials.
+
+Rust must reread current full materials through `Client::credentials`, compare
+binding generations around each read, and own deduplication, account revisions,
+private-data persistence and synchronization. Unknown write results remain the
+original Rust operation's responsibility; dirty/reconnect never resends a write.
+The native real-pipe/UDS source contracts live in
+`receiver/src/native/tests/credential_watch.rs`. This source delivery has not run
+the new Node or native contracts, and has not reloaded or published an extension.
 
 Central validation after authorized compilation of the receiver:
 

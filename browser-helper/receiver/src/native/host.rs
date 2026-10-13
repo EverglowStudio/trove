@@ -3,15 +3,19 @@ use std::{collections::HashMap, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Config, Error, MAX_CLIENTS, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, MAX_REQUESTS, framing, local,
-    wire::{self, Connected, ConnectedKind, Hello, Reply, Request},
+    Config, CredentialWatchSnapshot, Error, MAX_CLIENTS, MAX_CONTROL_BYTES, MAX_FRAME_BYTES,
+    MAX_REQUESTS, framing, local,
+    wire::{
+        self, BrowserFrame, Connected, ConnectedKind, Hello, Outcome, Reply, Request, WatchFrame,
+        WatchKind,
+    },
 };
 
 const WINDOW: Duration = Duration::from_millis(trove_browser_contract::MAX_LIFETIME_MS);
@@ -21,6 +25,7 @@ enum Command {
         owner: Uuid,
         request: Request,
         reply: oneshot::Sender<Reply>,
+        observation: Option<WatchDelivery>,
     },
     Cancel {
         owner: Uuid,
@@ -33,6 +38,19 @@ struct Pending {
     request: Request,
     reply: oneshot::Sender<Reply>,
     failure: Option<Error>,
+    observation: Option<WatchDelivery>,
+}
+
+struct WatchDelivery {
+    updates: watch::Sender<Option<CredentialWatchSnapshot>>,
+    terminal: oneshot::Sender<Reply>,
+}
+
+struct Watching {
+    owner: Uuid,
+    request: Request,
+    delivery: WatchDelivery,
+    cancelled: bool,
 }
 
 impl Pending {
@@ -80,12 +98,19 @@ async fn connection(
     }
     let owner = Uuid::new_v4();
     let request_id = request.id().to_owned();
+    let watching = matches!(request, Request::WatchCredentials { .. });
+    let (updates_tx, mut updates) = watch::channel(None);
+    let (watch_terminal_tx, watch_terminal) = oneshot::channel();
     let (reply, terminal) = oneshot::channel();
     commands
         .send(Command::Start {
             owner,
             request,
             reply,
+            observation: watching.then_some(WatchDelivery {
+                updates: updates_tx,
+                terminal: watch_terminal_tx,
+            }),
         })
         .await
         .map_err(|_| Error::Disconnected)?;
@@ -93,26 +118,84 @@ async fn connection(
     // Pin one complete read: select cancellation must not lose a partial frame.
     let incoming = framing::read::<_, Request>(&mut reader, MAX_CONTROL_BYTES);
     tokio::pin!(incoming);
+    let mut initial_cancel = None;
     let result = tokio::select! {
         result = &mut terminal => result.map_err(|_| Error::Disconnected)?,
         message = &mut incoming => {
             let valid = matches!(&message, Ok(Some(Request::Cancel { version: 1, request_id: id })) if id == &request_id);
+            initial_cancel = Some(valid);
             commands.send(Command::Cancel { owner, request_id: request_id.clone() }).await
                 .map_err(|_| Error::Disconnected)?;
             // EOF, malformed input and observer drop still wait for the owner.
-            let result = terminal.await.map_err(|_| Error::Disconnected)?;
-            if !valid {
-                return Err(Error::Disconnected);
-            }
-            result
+            terminal.await.map_err(|_| Error::Disconnected)?
         }
     };
-    tokio::time::timeout(
+    let subscribed = matches!(result.result, Outcome::Watching);
+    if let Some(valid) = initial_cancel {
+        let terminal = if subscribed {
+            watch_terminal.await.map_err(|_| Error::Disconnected)?
+        } else {
+            result
+        };
+        return if valid {
+            framing::write(&mut writer, &terminal, MAX_FRAME_BYTES).await
+        } else {
+            Err(Error::Disconnected)
+        };
+    }
+    let delivered = tokio::time::timeout(
         WINDOW,
         framing::write(&mut writer, &result, MAX_FRAME_BYTES),
     )
     .await
-    .map_err(|_| Error::Expired)?
+    .map_err(|_| Error::Expired)
+    .and_then(|result| result);
+    if !subscribed {
+        return delivered;
+    }
+    tokio::pin!(watch_terminal);
+    // Keep the same pinned input read across setup and observation: an arriving
+    // partial cancel frame must not be discarded when setup finishes.
+    let ended: Result<bool, Error> = if let Err(error) = delivered {
+        Err(error)
+    } else {
+        loop {
+            tokio::select! {
+                biased;
+                terminal = &mut watch_terminal => {
+                    let terminal = terminal.map_err(|_| Error::Disconnected)?;
+                    return framing::write(&mut writer, &terminal, MAX_FRAME_BYTES).await;
+                }
+                message = &mut incoming => {
+                    break Ok(matches!(&message, Ok(Some(Request::Cancel { version: 1, request_id: id })) if id == &request_id));
+                }
+                changed = updates.changed() => {
+                    if changed.is_err() { break Err(Error::Disconnected); }
+                    let snapshot = updates.borrow_and_update().clone();
+                    if let Some(snapshot) = snapshot {
+                        let frame = WatchFrame { version: 1, kind: WatchKind::CredentialWatch, snapshot };
+                        match tokio::time::timeout(WINDOW, framing::write(&mut writer, &frame, MAX_CONTROL_BYTES)).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => break Err(error),
+                            Err(_) => break Err(Error::Expired),
+                        }
+                    }
+                }
+            }
+        }
+    };
+    commands
+        .send(Command::Cancel { owner, request_id })
+        .await
+        .map_err(|_| Error::Disconnected)?;
+    // Client EOF and slow-client failure still remove Chrome listeners before
+    // this observer exits. A local socket is not an independent work owner.
+    let terminal = watch_terminal.await.map_err(|_| Error::Disconnected)?;
+    if ended? {
+        framing::write(&mut writer, &terminal, MAX_FRAME_BYTES).await
+    } else {
+        Err(Error::Disconnected)
+    }
 }
 
 /// Own the Chrome pipes and this profile's listener until browser EOF. Every
@@ -143,7 +226,7 @@ where
             let result = tokio::select! {
                 biased;
                 _ = read_stop.cancelled() => return Ok::<_, Error>(()),
-                result = framing::read::<_, Reply>(&mut reader, MAX_FRAME_BYTES) => result,
+                result = framing::read::<_, BrowserFrame>(&mut reader, MAX_FRAME_BYTES) => result,
             };
             let done = !matches!(result, Ok(Some(_)));
             tokio::select! {
@@ -174,6 +257,7 @@ where
     let (commands_tx, mut commands) = mpsc::channel::<Command>(MAX_CLIENTS);
     let mut clients = JoinSet::new();
     let mut pending: Option<Pending> = None;
+    let mut watching: Option<Watching> = None;
     let mut recent = HashMap::<String, u64>::new();
     let result = async {
         loop {
@@ -187,16 +271,58 @@ where
                 biased;
                 message = incoming.recv() => {
                     let Some(message) = message else { return Err(Error::Disconnected) };
-                    let Some(reply) = message? else {
-                        return if pending.is_some() { Err(Error::Disconnected) } else { Ok(()) };
+                    let Some(frame) = message? else {
+                        return if pending.is_some() || watching.is_some() { Err(Error::Disconnected) } else { Ok(()) };
                     };
+                    let reply = match frame {
+                        BrowserFrame::Watch(frame) => {
+                            if watching.is_none()
+                                && let Some(active) = &pending
+                                && active.failure.is_some()
+                                && let Request::WatchCredentials { bindings, .. } = &active.request
+                            {
+                                if frame.version != 1 { return Err(Error::Protocol); }
+                                frame.snapshot.validate(active.request.id(), bindings, None)?;
+                                continue;
+                            }
+                            let observer = watching.as_mut().ok_or(Error::Protocol)?;
+                            let Request::WatchCredentials { bindings, .. } = &observer.request else { return Err(Error::Protocol) };
+                            if frame.version != 1 { return Err(Error::Protocol); }
+                            frame.snapshot.validate(observer.request.id(), bindings, observer.delivery.updates.borrow().as_ref())?;
+                            observer.delivery.updates.send_replace(Some(frame.snapshot));
+                            continue;
+                        }
+                        BrowserFrame::Result(reply) => reply,
+                    };
+                    if watching.as_ref().is_some_and(|observer| observer.request.id() == reply.request_id) {
+                        let observer = watching.take().ok_or(Error::Protocol)?;
+                        if reply.version != 1 || !matches!(reply.result, Outcome::Error { .. }) {
+                            return Err(Error::Protocol);
+                        }
+                        let _ = observer.delivery.terminal.send(reply);
+                        continue;
+                    }
                     let Some(active) = pending.as_mut() else { return Err(Error::Protocol) };
                     if reply.version != 1 || reply.request_id != active.request.id() {
                         active.cancel(&outgoing, Error::Protocol)?;
                         continue;
                     }
-                    let active = pending.take().ok_or(Error::Protocol)?;
                     let validation = reply.validate(&active.request, wire::now()?);
+                    if matches!(reply.result, Outcome::Watching) {
+                        if !matches!(active.request, Request::WatchCredentials { .. }) { return Err(Error::Protocol); }
+                        let failure = active.failure.or(validation.err());
+                        if let Some(code) = failure {
+                            outgoing.try_send(active.request.cancel()).map_err(|_| Error::Disconnected)?;
+                            active.failure = Some(code);
+                            continue;
+                        }
+                    }
+                    let mut active = pending.take().ok_or(Error::Protocol)?;
+                    if matches!(reply.result, Outcome::Watching) && validation.is_ok() {
+                        let delivery = active.observation.take().ok_or(Error::Protocol)?;
+                        watching = Some(Watching { owner: active.owner, request: active.request.clone(), delivery,
+                            cancelled: false });
+                    }
                     let response = match active.failure.or(validation.err()) {
                         Some(code) => Reply::error(active.request.id(), code),
                         None => reply,
@@ -215,12 +341,14 @@ where
                 }
                 command = commands.recv() => {
                     match command.ok_or(Error::Disconnected)? {
-                        Command::Start { owner, request, reply } => {
+                        Command::Start { owner, request, reply, observation } => {
                             let time = wire::now()?;
                             recent.retain(|_, expiry| *expiry > time);
                             let code = request.validate(time).err().or_else(|| {
-                                if recent.contains_key(request.id()) { Some(Error::Protocol) }
-                                else if pending.is_some() || recent.len() >= MAX_REQUESTS { Some(Error::Busy) }
+                                if recent.contains_key(request.id())
+                                    || watching.as_ref().is_some_and(|observer| observer.request.id() == request.id()) { Some(Error::Protocol) }
+                                else if pending.is_some() || recent.len() >= MAX_REQUESTS
+                                    || matches!(request, Request::WatchCredentials { .. }) && watching.is_some() { Some(Error::Busy) }
                                 else { None }
                             });
                             if let Some(code) = code {
@@ -229,12 +357,18 @@ where
                             }
                             recent.insert(request.id().to_owned(), request.expiry().ok_or(Error::Protocol)?);
                             outgoing.try_send(request.clone()).map_err(|_| Error::Disconnected)?;
-                            pending = Some(Pending { owner, request, reply, failure: None });
+                            pending = Some(Pending { owner, request, reply, failure: None, observation });
                         }
                         Command::Cancel { owner, request_id } => {
                             if let Some(active) = &mut pending
                                 && active.owner == owner && active.request.id() == request_id
                             { active.cancel(&outgoing, Error::Cancelled)?; }
+                            if let Some(observer) = &mut watching
+                                && observer.owner == owner && observer.request.id() == request_id && !observer.cancelled
+                            {
+                                outgoing.try_send(observer.request.cancel()).map_err(|_| Error::Disconnected)?;
+                                observer.cancelled = true;
+                            }
                         }
                     }
                 }
@@ -263,6 +397,12 @@ where
         let _ = active
             .reply
             .send(Reply::error(active.request.id(), Error::Disconnected));
+    }
+    if let Some(observer) = watching.take() {
+        let _ = observer
+            .delivery
+            .terminal
+            .send(Reply::error(observer.request.id(), Error::Disconnected));
     }
     drop(commands);
     drop(outgoing);

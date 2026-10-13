@@ -85,7 +85,12 @@ impl Db {
                 .unwrap();
         }
         store
-            .put_credential(&account.to_string(), 0, b"{}".to_vec())
+            .put_credential(
+                &account.to_string(),
+                0,
+                b"{}".to_vec(),
+                &::uuid::Uuid::new_v4().to_string(),
+            )
             .await
             .unwrap();
         let binding = FrozenBinding {
@@ -553,9 +558,17 @@ async fn sqlite_credential_aba_and_foreign_owner_are_rejected() {
         .await
         .unwrap();
     let account = db.request.execution.binding.account.id.to_string();
-    db.store.delete_credential(&account, 1).await.unwrap();
     db.store
-        .put_credential(&account, 2, b"{}".to_vec())
+        .delete_credential(&account, 1, &::uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    db.store
+        .restore_credential(
+            &account,
+            2,
+            b"{}".to_vec(),
+            &::uuid::Uuid::new_v4().to_string(),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -1122,7 +1135,7 @@ async fn prepare_run_input_required_nullable_and_connect_binary_json_projection(
 }
 
 #[tokio::test]
-async fn management5_is_explicit_and_previous_schema_is_not_repaired() {
+async fn management6_is_explicit_and_previous_schema_is_not_repaired() {
     use crate::store::entities::metadata;
     let db = Db::open(None).await;
     let current = metadata::Entity::find_by_id(1)
@@ -1130,8 +1143,8 @@ async fn management5_is_explicit_and_previous_schema_is_not_repaired() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.schema_version, 5);
-    for previous in [1, 2, 3, 4] {
+    assert_eq!(current.schema_version, 6);
+    for previous in [1, 2, 3, 4, 5] {
         let mut old = current.clone().into_active_model();
         old.schema_version = Set(previous);
         old.update(&db.store.connection).await.unwrap();

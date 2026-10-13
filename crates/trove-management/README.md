@@ -4,7 +4,8 @@ P17's native product crate is `trove-management`; its CLI binary is `trove`.
 The typed wire API is `trove_management::api` (package
 `trove.management.v1`), generated from
 [`management.proto`](../../proto/trove/management/v1/management.proto).
-There is no product FFI, management UI, automatic retry or account switching.
+There is no product FFI or management UI. Unknown credential writes are never
+automatically replayed, and account selection is explicit.
 The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
 Weft source; central assembly owns the pin and lockfile.
@@ -66,6 +67,58 @@ replay a percentage, and no weighted overall percentage is invented.
 This change is source-only. Central Weft pin/lock assembly, normal protocol
 generation, targeted contracts and strict checking have not run for this source.
 
+## Account-private credentials
+
+Management consumes the same-database Weft account-private projection as its
+sole credential authority. The fixed scope is `trove/accounts`, keyed by the
+logical Account UUID with immutable provider/remote identity; its resource is
+`credentials`. The old Management credential payload table is removed, with no
+dual write or compatibility migration. Each device explicitly admits the same
+Account identity; label/enabled remain local. Network synchronization never
+creates Management Accounts. An unknown Account/scope is `NotFound`; an existing
+initialized scope without material is `Missing` at revision zero.
+
+Account-backed execution requires `Ready`. `Conflict`, `Deleted`, `Bootstrapping`
+and `Missing` remain typed refusals. Browser refresh may initialize Missing or
+update Ready, but cannot resolve a conflict or restore deleted material. Use
+explicit `credential resolve` for Conflict and `credential restore` for Deleted.
+Put/Resolve/Restore/Delete require the exact local revision and a command UUID;
+command replay returns its original receipt. Identical canonical JSON and a
+repeated tombstone preserve the content revision. Revisions are local CAS tokens,
+not cross-device ordering. Account/node checks, the original transaction fence,
+context rules and 64 KiB bound remain in force; `route` is never stored.
+
+Private grants and bindings are configured through trusted local Rust or the
+private `rpc::serve_local` UDS. A Library bearer or a successful ordinary
+`Rpc::new` Authorizer cannot issue, accept or revoke a private grant/binding, or
+read/write browser-watch configuration; request headers cannot confer authority.
+
+```text
+trove --socket SOCKET credential private issue --input grant-request.json --output grant.json
+trove --socket SOCKET credential private accept --input accept-binding.json
+trove --socket SOCKET credential private revoke GRANT_UUID
+trove --socket SOCKET credential status ACCOUNT_UUID
+trove --socket SOCKET credential resolve ACCOUNT_UUID --expected-revision REV --command-id COMMAND_UUID
+trove --socket SOCKET credential restore ACCOUNT_UUID --expected-revision REV --command-id COMMAND_UUID
+```
+
+`issue` reads `GrantRequest { account_id, peer_id }` and writes its capability only
+to a newly created 0600 file. `accept` reads the full
+[`AcceptBinding`](src/account_private.rs): explicit shared Account identity/local
+settings, stable binding UUID, actual Library `pair_space`/`pairing_id`, pinned
+remote node, issued grant and both expected revisions. New Accounts start
+Bootstrapping until the authorized initial pull completes. Private input is
+bounded to 64 KiB; omit `--input` to use private stdin. Input files must be regular
+files without group/other permissions. Resolve/Restore read complete context JSON
+from private stdin. Capabilities and payloads never enter CLI diagnostics.
+
+`CredentialStatus` exposes only presence, local revision, phase and non-secret
+sync state/counts. Saved/Ready means local material is available. Pending means
+authorized peers have not durably confirmed the current state; Synchronized
+requires those confirmations. No configured members means LocalOnly. None of
+these states proves site authentication or paid access. Each Management consumes
+its local admitted projection; synchronization uses the existing Weft Pair/Owner.
+
 ## Explicit browser credential refresh
 
 Browser capabilities belong to the product's registered declaration. Native
@@ -94,10 +147,10 @@ metadata; Prepare releases metadata before acquiring registration. Contract
 validation runs again at the transaction boundary so expired material cannot
 be committed after waiting for the database lock.
 
-The host-held declaration maps only validated materials into the original
-node/account credential row. Unrelated settings, signing rules and DRM options
+The host-held declaration maps only validated materials into the Account's
+local private projection. Unrelated settings, signing rules and DRM options
 remain intact; declarations cannot write `route`. The existing Account and
-credential revisions, tombstone increments and complete 64 KiB context limit
+credential CAS, explicit delete/restore boundary and complete 64 KiB context limit
 remain authoritative. Saving material does not authenticate the Account's
 immutable `remote_id` or assert that an upstream request succeeded.
 
@@ -115,8 +168,44 @@ retry, credential read RPC, second store or file-store fallback is added. Existi
 session expiry, claimed-write ownership and receiver/transport close behavior
 remain in force.
 
-The contracts in this change are source-only; generation, compilation and actual
-execution belong to the central validation queue.
+Generation, compilation and actual execution are tracked by the central
+validation queue; this API description does not establish live-site acceptance.
+
+## Automatic browser collection
+
+`credential watch put` reads a typed `PutBrowserWatchBindingRequest` on stdin:
+`binding` contains `binding_id`, `account_id`, `browser_id`, `tab_id`, `page_url`,
+`extension_origin` and `enabled`; `expected_revision` is zero for creation and
+the returned revision for edits. Use `enabled=false` with CAS to stop a binding.
+`credential watch status` lists the complete configuration with local credential
+and sync status; it does not expose the live collector stream or secrets.
+
+```text
+trove --socket SOCKET credential watch put       # typed ProtoJSON on stdin
+trove --socket SOCKET credential watch status
+```
+
+The same database stores only this non-secret configuration and its revision:
+at most eight bindings in total, including disabled ones. Binding/account/profile
+IDs are canonical UUIDs; the selected page is canonical HTTPS without userinfo,
+fragment or port, and the extension origin is exact. Each profile/account pair
+is unique and all bindings in a profile use one extension origin. An enabled
+configuration uses the current registered declaration through Prepare; disabling
+does not require an available rule or Ready credentials. No rule, collection,
+context, material or dirty queue is persisted with the binding.
+
+The host owns `browser_credentials::AutomaticSession::start(management,
+owner.changes(), native_directory)`. It groups enabled bindings into one native
+subscription per profile, obtains current RuleRef/collection through Prepare,
+and prepares again before each collection. Startup/reconnect resamples enabled
+bindings. Rebinding cancels and joins the old listener
+before using the new page/tab. Conflict, Deleted and Bootstrapping stop automatic
+writes; missing permission needs explicit browser authorization, and PageNotFound
+does not delete an Account. An unconfirmed write suspends further automatic
+writes for the unchanged binding. `snapshot()`/`states()` expose collection,
+saved credential and sync state separately, with site authentication Unverified.
+Call `close().await` before closing Management; it joins subscriptions and any
+accepted write. This documents the implementation, not a NAS or live-site PASS.
 
 ## Single browser Capture
 
@@ -210,16 +299,17 @@ remain required. They do not establish actual MV3 permission or NAS acceptance.
 
 Create the existing platform services once. Pass the **same database and node**
 to every service; the product store borrows the platform pool and does not close
-it. Open PostgreSQL using the platform's explicit provisioning/migration path.
-`ManagementStore::open` initializes the final Management2 layout: five common,
-thirteen scan and five external tables. Existing incomplete or older layouts are
-rejected without migration or fallback. It does not alter Weft's root, Item, body
-or jobs2 schema.
+it. Provision PostgreSQL through the platform's explicit entry point.
+`ManagementStore::open` initializes Management schema **6**, including the local
+browser-watch table, on Weft Store schema **7** with account-private storage.
+These are separate version checks. Existing incomplete or older layouts are
+rejected without migration or fallback; Management does not initialize or repair
+the platform's private tables.
 
 `ManagementStore::check_offline(&impl sea_orm::ConnectionTrait)` borrows the
 caller's existing read-only connection. Common validation checks records,
-receipts, credential revisions and file bindings; strict scan/external checks
-then reject live ownership. All checks page bounded rows and validate typed
+receipts, private Account bindings, watch configuration and file bindings;
+strict scan/external checks then reject live ownership. All checks page bounded rows and validate typed
 payloads and references. Original P12 job keys/digests and historical target proofs
 use the borrowed P12 point readers. A valid unsubmitted intent may have no P12 row.
 Credentials are not returned, and reads do not initialize tables or start workers.
@@ -230,8 +320,8 @@ Management maintenance wrapper: it takes the existing metadata lock and invokes
 scan then external recovery in the same transaction, with one commit or rollback.
 It never calls `open`, performs DDL, starts a Host or contacts a provider. The
 adapter retains its writer/source/host exclusions through close and final
-read-only Check. P22's final product format is
-`trove-p22-v2-root5-items6-body2-jobs2-management2-cas02`.
+read-only Check. Schema admission uses the current product and platform versions
+above.
 
 Recovery changes this node's Observing scans to Interrupted, Publishing scans to
 Prepared with original intents/proofs intact, and external fences to drained
@@ -241,7 +331,8 @@ Provider policy, including timestamps and remote status interpretation, remains
 inside the provider plugin.
 
 ```rust,ignore
-let management_store = trove_management::ManagementStore::open(&platform).await?;
+let mut management_store = trove_management::ManagementStore::open(&platform).await?;
+management_store.attach_owner(&owner); // Existing Arc<weft_core::service::Owner>, same DB
 let management = std::sync::Arc::new(trove_management::Management::new(
     management_store,
     platform.clone(), // Arc<weft_storage::Store>
@@ -250,19 +341,23 @@ let management = std::sync::Arc::new(trove_management::Management::new(
     Some(routes.clone()), // Arc<weft_core::routes::RouteRuntime>
     logging.clone(),  // Arc<weft_host_logging::Logging>, the one host output
 ));
-management.attach_plugin(already_registered_handle).await?;
+management.attach_plugin(already_registered_handle, None).await?; // No browser capability
 ```
 
-Alternatively `register(weft_plugin_host::Registration)` uses the existing host
-to start or attach an actual plugin process. Registration and attached handles
+Alternatively `register(registration, declaration)` takes the existing Host
+`Registration` and `Option<Declaration>` to start or attach an actual plugin process.
+Registration and attached handles
 are bounded to 64. `plugins` and `remove_plugin` operate that host's handles;
 registration is an explicit host action after restart.
+Browser-capable plugins pass `Some(declaration)` to either method. The store
+retains only a weak reference to the original Owner; committed private/config
+changes wake that owner's observers without starting another worker or pool.
 
 | Native entry | Contract |
 | --- | --- |
 | `management.store.mutate(api::Mutation)` | Canonical nonnil UUID identities; create at revision zero, otherwise exact revision. Same command/input returns its original receipt; changed input conflicts. |
 | `get`, `lookup_remote`, `list`, `changes` | Fixed account/source/subscription/association records, provider remote-identity lookup and live keyset pages of 1–128 records. |
-| `put_credential`, `delete_credential`, `credential_state` | Node/account credentials use expected-revision CAS; successful writes and tombstones advance revision. Missing is revision zero; status returns only present/revision. Private context is bounded to 64 KiB and no public API returns it. |
+| `put_credential`, `resolve_credential`, `restore_credential`, `delete_credential`, `credential_state` | Same-database private projection with exact local revision and command UUID. Content changes advance revision; canonical no-ops do not. Public status contains phase/sync metadata, never the bounded 64 KiB payload. |
 | `submit(api::Submit)` | Atomically freezes the product source/association intent, then explicitly dispatches to real `IngestRuntime::submit`. An interrupted dispatch leaves a replayable intent, not a successful ingest result. |
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
 | `Execution::wait`, `wait`, `job`, `jobs`, `cancel` | Real P12 attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed P12 submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
@@ -274,8 +369,9 @@ registration is an explicit host action after restart.
 Records contain business identities only. The change journal replays typed
 business commands through `mutate`; a consumer advances its own change cursor
 only after the corresponding receipt. It is an explicit replication API,
-not automatic full-database copying. Account context, job state and scan
-evidence stay local to this execution database and do not enter that journal.
+not automatic full-database copying. Account context uses the separately
+authorized Weft private sync path and never enters that journal. Job state and
+scan evidence remain in their execution database.
 Sources require a stable provider ID, remote ID, immutable `execution_node_id` and entry name; parent Items
 must already exist when ingest publishes below them. Associations require an
 existing source/subscription in the same workspace. Their identities and
@@ -352,8 +448,8 @@ trove --socket SOCKET mutate                    # Mutation JSON on stdin
 trove --socket SOCKET lookup source PROVIDER REMOTE --workspace WORKSPACE
 trove --socket SOCKET list association --subscription UUID --limit 64
 trove --socket SOCKET changes --after 0 --limit 64
-trove --socket SOCKET credential put ACCOUNT_UUID --expected-revision 0 # context JSON
-trove --socket SOCKET credential delete ACCOUNT_UUID --expected-revision REV
+trove --socket SOCKET credential put ACCOUNT_UUID --expected-revision 0 --command-id COMMAND_UUID # context JSON
+trove --socket SOCKET credential delete ACCOUNT_UUID --expected-revision REV --command-id COMMAND_UUID
 trove --socket SOCKET plugin register PROVIDER ARTIFACT EXECUTABLE --browser-credentials DECLARATION.json
 trove --socket SOCKET resolve-local             # ResolveLocal JSON
 trove --socket SOCKET job submit                # Submit JSON
@@ -436,9 +532,10 @@ identity, continuity across rename/reassignment, or unobserved remote ABA.
 `receipt.external_execution(&request)` checks the receipt/request association,
 sets ExternalOperation plus the derived account, and reconstructs both state
 scopes from the changed binding digest. Select still verifies current persisted
-facts; no durable Session certificate requirement is added. New credential
-writes, including identical bytes or a delete/recreate, advance c and invalidate
-old inputs. Refresh and automatic credential migration are unsupported.
+facts; no durable Session certificate requirement is added. Changed credential
+content, deletion and explicit restore advance c and invalidate old inputs;
+an identical canonical Put preserves c. Session Inspect does not refresh material
+or bypass explicit conflict resolution and restore.
 
 `cancel_session(command_id)` cancels and awaits that original admitted completion.
 Dropping an observer only detaches it; Management close cancels and drains the
@@ -484,7 +581,8 @@ A missing permission is terminal and requires the popup's one-time
 **Allow this site** gesture. No alternate origin/profile or automatic retry is used.
 
 Only the sanitized final receipt reaches stdout, with `authenticated:false`.
-Updated means the exact next credential revision was acknowledged; it does not
+Updated means the exact returned local credential revision was acknowledged,
+including an unchanged revision for identical canonical content; it does not
 prove a valid upstream session, Account.remote_id equality, paid entitlement or
 accessible content. Lost write acknowledgments remain Unconfirmed and return a
 nonzero CLI exit. Ctrl-C/SIGTERM cancels uncommitted collection and drains any

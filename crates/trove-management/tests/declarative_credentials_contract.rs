@@ -140,7 +140,12 @@ async fn new_json_provider_account_cas_flows_into_original_start_and_preserves_s
         "filters":{"keep":true},"rules":{"keep":"signing"},"drm":{"keep":"authorized-config"},"request_interval_ms":1234});
     h.management
         .store
-        .put_credential(&account.id, 0, serde_json::to_vec(&context).unwrap())
+        .put_credential(
+            &account.id,
+            0,
+            serde_json::to_vec(&context).unwrap(),
+            &::uuid::Uuid::new_v4().to_string(),
+        )
         .await
         .unwrap();
     let prepared = h

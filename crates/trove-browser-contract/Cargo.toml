@@ -19,4 +19,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 url = "2"
-weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "427c1dd253acdd3a1958f03819ccf110a0c66822", optional = true }
+weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "b0fff532385fa03bb9b7f922f0ff6fba933b9361", optional = true }

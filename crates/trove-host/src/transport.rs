@@ -1,6 +1,6 @@
 use crate::{Error, Result, TroveHost};
 use futures::FutureExt;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use tracing::instrument::WithSubscriber;
 
 #[derive(Clone, Debug)]
@@ -17,6 +17,8 @@ impl TroveHost {
         if admission.close.is_some() || admission.transport.is_some() {
             return Err(Error::Invalid("listeners already started or host closing"));
         }
+        let native_directory = trove_browser_helper::native::default_directory()
+            .map_err(trove_management::browser_credentials::AutomaticError::from)?;
         if let Some(preview) = &admission.preview {
             preview
                 .require_initialized()
@@ -43,9 +45,12 @@ impl TroveHost {
             )
             .with_subscriber(self.files.logging().dispatch()),
         );
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::AccountPrivateOwner {
             owner: self.files.owner(),
             allow_proxy: true,
+            // The private UDS directory authorizes the transport. Core still
+            // requires an exact account capability and rejects forwarding.
+            authorizer: Arc::new(|_| Ok(())),
         });
         let router = match &admission.preview {
             Some(preview) => preview.register(router),
@@ -76,10 +81,23 @@ impl TroveHost {
             Error::combine(local.await, core.await)
         });
         admission.transport = Some(async move { task.await? }.boxed().shared());
+        admission.automatic = Some(
+            trove_management::browser_credentials::AutomaticSession::start(
+                self.management.clone(),
+                self.files.owner().changes(),
+                native_directory,
+            ),
+        );
         Ok(endpoints)
     }
     /// The daemon selects this result against SIGINT/SIGTERM, then always closes.
     pub async fn wait_stopped(&self) -> Result<()> {
+        let automatic = self
+            .admission
+            .lock()
+            .expect("Trove host admission")
+            .automatic
+            .clone();
         #[cfg(target_os = "macos")]
         let mount = self
             .admission
@@ -96,6 +114,12 @@ impl TroveHost {
             .ok_or(Error::Invalid("listeners have not started"))?;
         tokio::select! {
             result = done => result,
+            result = async move {
+                match automatic {
+                    Some(automatic) => automatic.wait_stopped().await.map_err(Error::from),
+                    None => futures::future::pending::<Result<()>>().await,
+                }
+            } => result,
             error = self.files.wait_failure() => Err(error.into()),
             result = async move {
                 #[cfg(target_os = "macos")]

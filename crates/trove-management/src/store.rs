@@ -2,23 +2,27 @@ pub(crate) mod binding_projection;
 mod browser_credential;
 #[cfg(test)]
 mod browser_credential_contract;
+mod browser_watch;
+mod credential;
 #[cfg(test)]
 mod credential_contract;
 pub(crate) mod entities;
 mod jobs;
+mod private_admin;
 mod schema;
 mod session;
 mod validate;
 pub(crate) use jobs::{Binding, decode_binding, encode_binding, job_key};
 
 use crate::{Error, Result, api::*};
-use entities::{credential, metadata, receipt, record as rows};
+use entities::{metadata, receipt, record as rows};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
 pub(crate) use validate::{decode, encode, json_context, node_id, text, uuid};
+use weft_storage::account_private::*;
 
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
@@ -36,6 +40,7 @@ pub(crate) struct CredentialSnapshot {
 pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     pub(crate) node_id: String,
+    owner: Option<std::sync::Weak<weft_core::service::Owner>>,
 }
 impl ManagementStore {
     /// Check the current product schema, record/intent envelopes and SQL
@@ -73,6 +78,7 @@ impl ManagementStore {
     /// Caller retains all offline gates through pool close and final Check.
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
+            owner: None,
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
         };
@@ -93,11 +99,47 @@ impl ManagementStore {
 
     pub async fn open(store: &weft_storage::Store) -> Result<Self> {
         let this = Self {
+            owner: None,
             connection: store.connection().clone(),
             node_id: store.identity().await?,
         };
         schema::open(&this).await?;
         Ok(this)
+    }
+    /// Install the existing host owner before cloning this store into Management.
+    /// This handle never owns a worker or extends the owner's lifetime.
+    pub fn attach_owner(&mut self, owner: &std::sync::Arc<weft_core::service::Owner>) {
+        self.owner = Some(std::sync::Arc::downgrade(owner));
+    }
+
+    async fn finish_private<T>(
+        &self,
+        tx: DatabaseTransaction,
+        result: Result<(T, bool)>,
+    ) -> Result<T> {
+        let (value, changed) = finish(tx, result).await?;
+        if changed {
+            self.notify_storage_changed().await?;
+        }
+        Ok(value)
+    }
+
+    /// Wake the existing host owner after a committed product or registry change.
+    /// Callers must release database transactions and registration locks first.
+    pub(crate) async fn notify_storage_changed(&self) -> Result<()> {
+        if let Some(owner) = &self.owner {
+            owner
+                .upgrade()
+                .ok_or_else(|| {
+                    Error::PrivateWake(std::sync::Arc::new(connectrpc::ConnectError::unavailable(
+                        "owner unavailable after management change",
+                    )))
+                })?
+                .notify_storage_changed()
+                .await
+                .map_err(|error| Error::PrivateWake(std::sync::Arc::new(error)))?;
+        }
+        Ok(())
     }
     pub(crate) async fn begin(&self) -> Result<DatabaseTransaction> {
         let tx = self
@@ -135,7 +177,29 @@ impl ManagementStore {
             .ok_or(Error::Schema)
     }
     /// Replaying a command returns its original receipt, even after later edits.
-    pub async fn mutate(&self, mut command: Mutation) -> Result<Receipt> {
+    pub async fn mutate(&self, command: Mutation) -> Result<Receipt> {
+        let tx = self.begin().await?;
+        let result = self
+            .mutate_in(&tx, command, ScopeInitialization::Original)
+            .await;
+        let receipt = finish(tx, result).await?;
+        if !receipt.duplicate
+            && receipt
+                .record
+                .as_option()
+                .is_some_and(|record| matches!(&record.value, Some(record::Value::Account(_))))
+        {
+            self.notify_storage_changed().await?;
+        }
+        Ok(receipt)
+    }
+
+    async fn mutate_in(
+        &self,
+        tx: &DatabaseTransaction,
+        mut command: Mutation,
+        initialization: ScopeInitialization,
+    ) -> Result<Receipt> {
         uuid(&command.command_id)?;
         if command.expected_revision >= i64::MAX as u64 {
             return Err(Error::Capacity);
@@ -150,117 +214,121 @@ impl ManagementStore {
         command.record = Some(value.clone()).into();
         let bytes = encode(&command)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
-        let tx = self.begin().await?;
-        let result = async {
-            let state = Self::lock(&tx).await?;
-            if let Some(old) = receipt::Entity::find_by_id(command.command_id.clone())
-                .one(&tx)
-                .await?
-            {
-                if old.digest != digest {
-                    return Err(Error::Conflict);
-                }
-                let mut result: Receipt = decode(&old.result)?;
-                result.duplicate = true;
-                return Ok(result);
-            }
-            if let Some(record::Value::Association(association)) = &value.value {
-                let subscription = read(&tx, "subscription", &association.subscription_id).await?;
-                let source = read(&tx, "source", &association.source_id).await?;
-                let (
-                    Some(record::Value::Subscription(subscription)),
-                    Some(record::Value::Source(source)),
-                ) = (&subscription.value, &source.value)
-                else {
-                    return Err(Error::Schema);
-                };
-                if subscription.workspace_id != source.workspace_id {
-                    return Err(Error::Conflict);
-                }
-                identity.workspace = source.workspace_id.clone();
-            }
-            let old = rows::Entity::find_by_id(identity.id.clone())
-                .one(&tx)
-                .await?;
-            if old.as_ref().map_or(0, |r| r.revision as u64) != command.expected_revision {
+        let state = Self::lock(tx).await?;
+        if let Some(old) = receipt::Entity::find_by_id(command.command_id.clone())
+            .one(tx)
+            .await?
+        {
+            if old.digest != digest {
                 return Err(Error::Conflict);
             }
-            if let Some(old) = &old
-                && (old.kind != identity.kind
-                    || old.workspace != identity.workspace
-                    || old.provider != identity.provider
-                    || old.remote_key != identity.remote_key
-                    || old.subscription_id != identity.subscription_id
-                    || old.source_id != identity.source_id)
-            {
-                return Err(Error::Conflict);
-            }
-            if let (Some(old), Some(record::Value::Source(source))) = (&old, &value.value) {
-                let previous = from_row(old.clone())?;
-                let Some(record::Value::Source(previous)) = previous.value else {
-                    return Err(Error::Schema);
-                };
-                if previous.execution_node_id != source.execution_node_id {
-                    return Err(Error::Conflict);
-                }
-            }
-            if let Some(remote) = &identity.remote_key {
-                let other = rows::Entity::find()
-                    .filter(rows::Column::Kind.eq(identity.kind))
-                    .filter(rows::Column::Workspace.eq(&identity.workspace))
-                    .filter(rows::Column::Provider.eq(&identity.provider))
-                    .filter(rows::Column::RemoteKey.eq(remote))
-                    .one(&tx)
-                    .await?;
-                if other.is_some_and(|r| r.id != identity.id) {
-                    return Err(Error::Conflict);
-                }
-            }
-            let sequence = state.sequence.checked_add(1).ok_or(Error::Capacity)?;
-            value.revision = command.expected_revision + 1;
-            let model = rows::ActiveModel {
-                id: Set(identity.id),
-                kind: Set(identity.kind.into()),
-                workspace: Set(identity.workspace),
-                provider: Set(identity.provider),
-                remote_key: Set(identity.remote_key),
-                subscription_id: Set(identity.subscription_id),
-                source_id: Set(identity.source_id),
-                revision: Set(value.revision as i64),
-                payload: Set(encode(&value)?),
-            };
-            rows::Entity::insert(model)
-                .on_conflict(
-                    OnConflict::column(rows::Column::Id)
-                        .update_columns([rows::Column::Revision, rows::Column::Payload])
-                        .to_owned(),
-                )
-                .exec_without_returning(&tx)
-                .await?;
-            let result = Receipt {
-                command_id: command.command_id.clone(),
-                sequence: sequence as u64,
-                record: Some(value).into(),
-                ..Default::default()
-            };
-            receipt::Entity::insert(receipt::ActiveModel {
-                command_id: Set(command.command_id),
-                digest: Set(digest),
-                sequence: Set(sequence),
-                mutation: Set(bytes),
-                result: Set(encode(&result)?),
-            })
-            .exec_without_returning(&tx)
-            .await?;
-            metadata::Entity::update_many()
-                .col_expr(metadata::Column::Sequence, Expr::val(sequence))
-                .filter(metadata::Column::Id.eq(1))
-                .exec(&tx)
-                .await?;
-            Ok(result)
+            let mut result: Receipt = decode(&old.result)?;
+            result.duplicate = true;
+            return Ok(result);
         }
-        .await;
-        finish(tx, result).await
+        if let Some(record::Value::Association(association)) = &value.value {
+            let subscription = read(tx, "subscription", &association.subscription_id).await?;
+            let source = read(tx, "source", &association.source_id).await?;
+            let (
+                Some(record::Value::Subscription(subscription)),
+                Some(record::Value::Source(source)),
+            ) = (&subscription.value, &source.value)
+            else {
+                return Err(Error::Schema);
+            };
+            if subscription.workspace_id != source.workspace_id {
+                return Err(Error::Conflict);
+            }
+            identity.workspace = source.workspace_id.clone();
+        }
+        let old = rows::Entity::find_by_id(identity.id.clone())
+            .one(tx)
+            .await?;
+        if old.as_ref().map_or(0, |r| r.revision as u64) != command.expected_revision {
+            return Err(Error::Conflict);
+        }
+        if let Some(old) = &old
+            && (old.kind != identity.kind
+                || old.workspace != identity.workspace
+                || old.provider != identity.provider
+                || old.remote_key != identity.remote_key
+                || old.subscription_id != identity.subscription_id
+                || old.source_id != identity.source_id)
+        {
+            return Err(Error::Conflict);
+        }
+        if let (Some(old), Some(record::Value::Source(source))) = (&old, &value.value) {
+            let previous = from_row(old.clone())?;
+            let Some(record::Value::Source(previous)) = previous.value else {
+                return Err(Error::Schema);
+            };
+            if previous.execution_node_id != source.execution_node_id {
+                return Err(Error::Conflict);
+            }
+        }
+        if let Some(remote) = &identity.remote_key {
+            let other = rows::Entity::find()
+                .filter(rows::Column::Kind.eq(identity.kind))
+                .filter(rows::Column::Workspace.eq(&identity.workspace))
+                .filter(rows::Column::Provider.eq(&identity.provider))
+                .filter(rows::Column::RemoteKey.eq(remote))
+                .one(tx)
+                .await?;
+            if other.is_some_and(|r| r.id != identity.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        let sequence = state.sequence.checked_add(1).ok_or(Error::Capacity)?;
+        value.revision = command.expected_revision + 1;
+        let model = rows::ActiveModel {
+            id: Set(identity.id),
+            kind: Set(identity.kind.into()),
+            workspace: Set(identity.workspace),
+            provider: Set(identity.provider),
+            remote_key: Set(identity.remote_key),
+            subscription_id: Set(identity.subscription_id),
+            source_id: Set(identity.source_id),
+            revision: Set(value.revision as i64),
+            payload: Set(encode(&value)?),
+        };
+        rows::Entity::insert(model)
+            .on_conflict(
+                OnConflict::column(rows::Column::Id)
+                    .update_columns([rows::Column::Revision, rows::Column::Payload])
+                    .to_owned(),
+            )
+            .exec_without_returning(tx)
+            .await?;
+        if let Some(record::Value::Account(account)) = &value.value {
+            private_ensure_scope_in(
+                tx,
+                &crate::account_private::key(&account.id).scope,
+                &crate::account_private::identity(account),
+                initialization,
+            )
+            .await?;
+        }
+        let result = Receipt {
+            command_id: command.command_id.clone(),
+            sequence: sequence as u64,
+            record: Some(value).into(),
+            ..Default::default()
+        };
+        receipt::Entity::insert(receipt::ActiveModel {
+            command_id: Set(command.command_id),
+            digest: Set(digest),
+            sequence: Set(sequence),
+            mutation: Set(bytes),
+            result: Set(encode(&result)?),
+        })
+        .exec_without_returning(tx)
+        .await?;
+        metadata::Entity::update_many()
+            .col_expr(metadata::Column::Sequence, Expr::val(sequence))
+            .filter(metadata::Column::Id.eq(1))
+            .exec(tx)
+            .await?;
+        Ok(result)
     }
     pub async fn get(&self, key: Key) -> Result<Record> {
         validate::kind(&key.kind)?;
@@ -358,142 +426,6 @@ impl ManagementStore {
             next,
             ..Default::default()
         })
-    }
-    pub async fn put_credential(
-        &self,
-        account_id: &str,
-        expected_revision: u64,
-        bytes: Vec<u8>,
-    ) -> Result<CredentialStatus> {
-        json_context(&bytes)?;
-        self.write_credential(account_id, expected_revision, Some(bytes))
-            .await
-    }
-    pub async fn delete_credential(
-        &self,
-        account_id: &str,
-        expected_revision: u64,
-    ) -> Result<CredentialStatus> {
-        self.write_credential(account_id, expected_revision, None)
-            .await
-    }
-    async fn write_credential(
-        &self,
-        account_id: &str,
-        expected_revision: u64,
-        payload: Option<Vec<u8>>,
-    ) -> Result<CredentialStatus> {
-        uuid(account_id)?;
-        let tx = self.begin().await?;
-        let result = async {
-            Self::lock(&tx).await?;
-            read(&tx, "account", account_id).await?;
-            let current = credential_state_in(&tx, &self.node_id, account_id).await?;
-            if current.revision != expected_revision {
-                return Err(Error::Conflict);
-            }
-            let revision = i64::try_from(current.revision)
-                .map_err(|_| Error::Schema)?
-                .checked_add(1)
-                .ok_or(Error::Capacity)?;
-            let present = payload.is_some();
-            credential::Entity::insert(credential::ActiveModel {
-                node_id: Set(self.node_id.clone()),
-                account_id: Set(account_id.into()),
-                revision: Set(revision),
-                payload: Set(payload),
-            })
-            .on_conflict(
-                OnConflict::columns([credential::Column::NodeId, credential::Column::AccountId])
-                    .update_columns([credential::Column::Revision, credential::Column::Payload])
-                    .to_owned(),
-            )
-            .exec_without_returning(&tx)
-            .await?;
-            Ok(CredentialStatus {
-                present,
-                revision: revision as u64,
-                ..Default::default()
-            })
-        }
-        .await;
-        finish(tx, result).await
-    }
-    pub async fn credential_state(&self, account_id: &str) -> Result<CredentialStatus> {
-        uuid(account_id)?;
-        credential_state_in(&self.connection, &self.node_id, account_id).await
-    }
-    /// The caller holds the metadata lock in this transaction through use of
-    /// the snapshot's revisions. No separate transaction or secret is persisted.
-    pub(crate) async fn credential_snapshot_in(
-        &self,
-        tx: &DatabaseTransaction,
-        account_id: &str,
-        provider: &str,
-    ) -> Result<CredentialSnapshot> {
-        uuid(account_id)?;
-        let account = read(tx, "account", account_id).await?;
-        let account_revision = account.revision;
-        let Some(record::Value::Account(account)) = account.value else {
-            return Err(Error::Schema);
-        };
-        if account.provider != provider {
-            return Err(Error::Conflict);
-        }
-        if !account.enabled {
-            return Err(Error::Disabled);
-        }
-        let credential =
-            credential::Entity::find_by_id((self.node_id.clone(), account_id.to_owned()))
-                .one(tx)
-                .await?
-                .ok_or(Error::NotFound)?;
-        if credential.revision < 1 {
-            return Err(Error::Schema);
-        }
-        Ok(CredentialSnapshot {
-            account_revision,
-            credential_revision: credential.revision as u64,
-            payload: credential.payload.ok_or(Error::NotFound)?,
-        })
-    }
-    pub(crate) async fn credentials(&self, account_id: &str, provider: &str) -> Result<Vec<u8>> {
-        let tx = self.begin().await?;
-        let result = async {
-            Self::lock(&tx).await?;
-            Ok(self
-                .credential_snapshot_in(&tx, account_id, provider)
-                .await?
-                .payload)
-        }
-        .await;
-        finish(tx, result).await
-    }
-}
-async fn credential_state_in(
-    db: &impl ConnectionTrait,
-    node_id: &str,
-    account_id: &str,
-) -> Result<CredentialStatus> {
-    // SQL computes presence; status never loads credential bytes.
-    let state = credential::Entity::find_by_id((node_id.to_owned(), account_id.to_owned()))
-        .select_only()
-        .column(credential::Column::Revision)
-        .expr_as(
-            Expr::col(credential::Column::Payload).is_not_null(),
-            "present",
-        )
-        .into_tuple::<(i64, bool)>()
-        .one(db)
-        .await?;
-    match state {
-        None => Ok(CredentialStatus::default()),
-        Some((revision, present)) if revision > 0 => Ok(CredentialStatus {
-            present,
-            revision: revision as u64,
-            ..Default::default()
-        }),
-        Some(_) => Err(Error::Schema),
     }
 }
 pub(crate) async fn read(db: &impl ConnectionTrait, kind: &str, id: &str) -> Result<Record> {

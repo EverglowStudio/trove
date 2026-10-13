@@ -17,6 +17,8 @@ pub enum Error {
     Files(#[from] weft_file_host::Error),
     #[error("Trove management operation failed")]
     Management(#[from] trove_management::Error),
+    #[error("automatic browser credentials failed")]
+    Automatic(#[from] trove_management::browser_credentials::AutomaticError),
     #[error(transparent)]
     Execution(#[from] trove_management::Failure),
     #[error("Trove transport failed")]

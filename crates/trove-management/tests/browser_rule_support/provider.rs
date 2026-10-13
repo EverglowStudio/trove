@@ -10,7 +10,7 @@ use tokio::{net::UnixListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::rules::Declaration;
 use trove_management::Management;
-use weft_plugin_host::{Endpoint, Registration};
+use weft_plugin_host::{Endpoint, Host, Registration};
 use weft_plugin_sdk::{
     Call, ConnectError, DiscoverRequest, DiscoverResponse, Manifest, PROTOCOL_VERSION, Plugin,
     PluginStream, ReadFrame, ReadRequest, ResolveRequest, ResolveResponse, Server, Target,
@@ -94,6 +94,36 @@ impl Registered {
         artifact: &str,
         declaration: Option<Declaration>,
     ) -> Self {
+        Self::start_inner(management, None, root, provider, artifact, declaration).await
+    }
+
+    pub async fn attach(
+        management: &Management,
+        host: &Host,
+        root: &Path,
+        provider: &str,
+        artifact: &str,
+        declaration: Option<Declaration>,
+    ) -> Self {
+        Self::start_inner(
+            management,
+            Some(host),
+            root,
+            provider,
+            artifact,
+            declaration,
+        )
+        .await
+    }
+
+    async fn start_inner(
+        management: &Management,
+        host: Option<&Host>,
+        root: &Path,
+        provider: &str,
+        artifact: &str,
+        declaration: Option<Declaration>,
+    ) -> Self {
         let path = root.join(format!("{}.sock", uuid::Uuid::new_v4().simple()));
         let listener = UnixListener::bind(&path).unwrap();
         let contexts = Arc::new(Mutex::new(Vec::new()));
@@ -105,19 +135,22 @@ impl Registered {
         .unwrap();
         let stop = CancellationToken::new();
         let join = tokio::spawn(server.serve(listener, stop.clone()));
-        management
-            .register(
-                Registration {
-                    plugin_id: provider.into(),
-                    artifact: artifact.into(),
-                    endpoint: Endpoint::DevelopmentSocket(path.clone()),
-                    startup_timeout: Duration::from_secs(5),
-                    shutdown_timeout: Duration::from_secs(2),
-                },
-                declaration,
-            )
-            .await
-            .unwrap();
+        let registration = Registration {
+            plugin_id: provider.into(),
+            artifact: artifact.into(),
+            endpoint: Endpoint::DevelopmentSocket(path.clone()),
+            startup_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(2),
+        };
+        if let Some(host) = host {
+            let plugin = host.register(registration).await.unwrap();
+            management.attach_plugin(plugin, declaration).await.unwrap();
+        } else {
+            management
+                .register(registration, declaration)
+                .await
+                .unwrap();
+        }
         Self {
             stop,
             join,

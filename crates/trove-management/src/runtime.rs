@@ -173,6 +173,8 @@ impl Management {
                 browser_credentials,
             },
         );
+        drop(plugins);
+        self.store.notify_storage_changed().await?;
         Ok(result)
     }
     /// Attach a handle already registered by P18 without owning another host.
@@ -204,7 +206,8 @@ impl Management {
                 browser_credentials,
             },
         );
-        Ok(())
+        drop(plugins);
+        self.store.notify_storage_changed().await
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
         let mut plugins = self.plugins.lock().await;
@@ -213,8 +216,13 @@ impl Management {
         }
         let result = self.host.remove(id).await;
         plugins.remove(id);
-        result?;
-        Ok(())
+        drop(plugins);
+        // Removal changed the registry even when the original host close failed.
+        // Wake its consumers after releasing registration, retaining both failures.
+        Error::combine(
+            result.map(|_| ()).map_err(Error::from),
+            self.store.notify_storage_changed().await,
+        )
     }
     pub async fn plugins(&self) -> Plugins {
         Plugins {

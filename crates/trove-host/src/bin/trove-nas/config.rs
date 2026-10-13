@@ -100,18 +100,14 @@ impl Config {
         Ok(url.to_owned())
     }
 
-    pub fn lan(
-        &self,
-    ) -> Result<(
-        weft_core::lan::LanConfig,
-        Option<trove_management::rpc::Authorizer>,
-    )> {
+    pub fn lan(&self) -> Result<(weft_core::lan::LanConfig, trove_management::rpc::Authorizer)> {
         let cert = private_file::read(&self.tls_cert_file, 64 * 1024, false)?;
         let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
         let token = private_file::text(&self.token_file, 514, true)?;
         let lan = weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?;
-        let authorize = (self.retention.is_some() || self.execution.is_some())
-            .then(|| super::retention::authorizer(&token));
+        // Private account RPCs and optional controls share this same token load.
+        // A transport bearer alone does not grant access to account data.
+        let authorize = super::retention::authorizer(&token);
         Ok((lan, authorize))
     }
 

@@ -460,7 +460,12 @@ impl Harness {
         }
         self.management
             .store
-            .put_credential(&account.to_string(), 0, b"{}".to_vec())
+            .put_credential(
+                &account.to_string(),
+                0,
+                b"{}".to_vec(),
+                &::uuid::Uuid::new_v4().to_string(),
+            )
             .await
             .unwrap();
         let binding = p::FrozenBinding {

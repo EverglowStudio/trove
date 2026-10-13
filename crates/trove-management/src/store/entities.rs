@@ -34,6 +34,26 @@ pub mod metadata {
     pub enum Relation {}
     impl ActiveModelBehavior for ActiveModel {}
 }
+/// Non-secret local configuration only; no captured material or rule snapshot.
+pub mod browser_watch {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_management_browser_watch")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub binding_id: String,
+        pub account_id: String,
+        pub browser_id: String,
+        pub tab_id: i64,
+        pub page_url: String,
+        pub extension_origin: String,
+        pub enabled: bool,
+        pub revision: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
 pub mod receipt {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -45,22 +65,6 @@ pub mod receipt {
         pub sequence: i64,
         pub mutation: Vec<u8>,
         pub result: Vec<u8>,
-    }
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-    impl ActiveModelBehavior for ActiveModel {}
-}
-pub mod credential {
-    use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
-    #[sea_orm(table_name = "trove_management_credential")]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub node_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub account_id: String,
-        pub revision: i64,
-        pub payload: Option<Vec<u8>>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

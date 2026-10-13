@@ -3,7 +3,7 @@ use super::{
     phase::{Phase, PhaseExt},
 };
 use crate::{Error, Result, api::record, store};
-use sea_orm::{ConnectionTrait, EntityTrait};
+use sea_orm::ConnectionTrait;
 
 pub(crate) const MAX_MATERIAL_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_PAGE: u64 = 128;
@@ -155,21 +155,21 @@ pub(crate) async fn validate_references(
     row: &operation::Model,
     executing: bool,
 ) -> Result<()> {
-    let credential = store::entities::credential::Entity::find_by_id((
-        row.node_id.clone(),
-        row.account_id.clone(),
-    ))
-    .one(db)
-    .await?
-    .ok_or(Error::Schema)?;
-    if credential.revision < row.credential_revision
-        || credential.revision == row.credential_revision
+    let credential = weft_storage::account_private::private_read_in(
+        db,
+        &crate::account_private::key(&row.account_id),
+    )
+    .await?;
+    if credential.revision < row.credential_revision as u64
+        || credential.revision == row.credential_revision as u64
             && credential
-                .payload
-                .as_ref()
+                .ready_payload()
                 .is_none_or(|bytes| blake3::hash(bytes).to_hex().as_str() != row.credential_digest)
     {
         return Err(Error::Schema);
+    }
+    if executing {
+        crate::account_private::require_ready(credential.phase)?;
     }
     let source = store::read(db, "source", &row.source_id).await?;
     let account = store::read(db, "account", &row.account_id).await?;
@@ -195,6 +195,9 @@ pub(crate) async fn validate_references(
         || account.remote_id != row.remote_account_id
     {
         return Err(Error::Conflict);
+    }
+    if credential.state.binding != crate::account_private::identity(&account) {
+        return Err(weft_storage::account_private::PrivateError::BindingMismatch.into());
     }
     if executing && (!source.enabled || !account.enabled) {
         return Err(Error::Disabled);

@@ -66,7 +66,12 @@ pub(crate) async fn selected(store: &ManagementStore) -> SelectOperation {
             .unwrap();
     }
     store
-        .put_credential(&account.to_string(), 0, b"{}".to_vec())
+        .put_credential(
+            &account.to_string(),
+            0,
+            b"{}".to_vec(),
+            &::uuid::Uuid::new_v4().to_string(),
+        )
         .await
         .unwrap();
     let provider = wire::ProviderIdentity {
@@ -347,9 +352,17 @@ async fn not_sent_needs_new_quote_and_confirmation_and_credential_aba_is_rejecte
     let receipt = confirmed(&store, &input, result.revision).await;
     assert!(receipt.revision > result.revision);
     let account = input.execution.binding.account.id.to_string();
-    store.delete_credential(&account, 1).await.unwrap();
     store
-        .put_credential(&account, 2, b"{}".to_vec())
+        .delete_credential(&account, 1, &::uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    store
+        .restore_credential(
+            &account,
+            2,
+            b"{}".to_vec(),
+            &::uuid::Uuid::new_v4().to_string(),
+        )
         .await
         .unwrap();
     let input = DispatchOperation {

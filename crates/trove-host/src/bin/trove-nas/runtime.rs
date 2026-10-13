@@ -264,7 +264,8 @@ impl Services {
             None
         };
         let routes = owner.attach_routes(engine).await?;
-        let store = ManagementStore::open(platform).await?;
+        let mut store = ManagementStore::open(platform).await?;
+        store.attach_owner(owner);
         self.management = Some(Arc::new(Management::new(
             store,
             platform.clone(),
@@ -356,17 +357,13 @@ impl Services {
                     ));
                 }
                 pair.save(owner).await?;
-                Some(
-                    retention.control(
-                        &config.workspace_id,
-                        self.management.as_ref().expect("opened P17").clone(),
-                        owner.clone(),
-                        pair,
-                        control_authorizer
-                            .clone()
-                            .ok_or(Error::Invalid("retention authorization missing"))?,
-                    )?,
-                )
+                Some(retention.control(
+                    &config.workspace_id,
+                    self.management.as_ref().expect("opened P17").clone(),
+                    owner.clone(),
+                    pair,
+                    control_authorizer.clone(),
+                )?)
             } else {
                 None
             };
@@ -392,8 +389,7 @@ impl Services {
                             .as_ref()
                             .expect("assembled execution")
                             .clone(),
-                        control_authorizer
-                            .ok_or(Error::Invalid("execution authorization missing"))?,
+                        control_authorizer.clone(),
                     )?,
                 )
             } else {
@@ -409,6 +405,7 @@ impl Services {
                     super::transport::Lan {
                         workspace_id: config.workspace_id.clone(),
                         config: lan.with_files(file_store),
+                        account_private: control_authorizer,
                         retention,
                         execution,
                         receiver: self.receiver.clone(),

@@ -324,8 +324,9 @@ impl Harness {
         let url =
             database.unwrap_or_else(|| format!("sqlite:{}", root.path().join("data.db").display()));
         let platform = Arc::new(Store::open(&url).await.unwrap());
-        let store = ManagementStore::open(&platform).await.unwrap();
+        let mut store = ManagementStore::open(&platform).await.unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
+        store.attach_owner(&route_owner);
         let routes = route_owner.attach_routes(None).await.unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),

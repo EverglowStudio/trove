@@ -56,8 +56,7 @@ async fn all_four_product_entrypoints_require_the_same_current_management_layout
                 TroveHost::initialize(config(&root)).await
             }
             .unwrap();
-            // This source belongs to the future strict M5 assembly, never M4.
-            assert_eq!(schema_version(&host.files().platform()).await, 5);
+            assert_eq!(schema_version(&host.files().platform()).await, 6);
             let identity = host.files().owner().identity().to_owned();
             host.close().await.unwrap();
             let reopened = if external {
@@ -67,7 +66,7 @@ async fn all_four_product_entrypoints_require_the_same_current_management_layout
             }
             .unwrap();
             assert_eq!(reopened.files().owner().identity(), identity);
-            assert_eq!(schema_version(&reopened.files().platform()).await, 5);
+            assert_eq!(schema_version(&reopened.files().platform()).await, 6);
             if external {
                 assert_eq!(reopened.files().cas_root(), cas);
                 assert!(!root.join("cas").exists());
@@ -115,37 +114,39 @@ async fn existing_without_management_is_not_initialized_by_product_open() {
 #[tokio::test]
 async fn old_management_version_is_rejected_and_never_repaired() {
     tokio::time::timeout(WAIT, async {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().join("library");
-        let host = TroveHost::initialize(config(&root)).await.unwrap();
-        assert_eq!(schema_version(&host.files().platform()).await, 5);
-        let update = Query::update()
-            .table(Alias::new("trove_management_metadata"))
-            .value(Alias::new("schema_version"), 4)
-            .to_owned();
-        host.files()
-            .platform()
-            .connection()
-            .execute(&update)
-            .await
-            .unwrap();
-        host.close().await.unwrap();
-        let error = TroveHost::open(config(&root))
-            .await
-            .err()
-            .expect("M4 must reject");
-        let crate::Error::Files(weft_file_host::Error::Core(core)) = error else {
-            panic!("original startup Core error expected");
-        };
-        assert!(matches!(
-            core.source_arc()
-                .unwrap()
-                .downcast_ref::<trove_management::Error>(),
-            Some(trove_management::Error::Schema)
-        ));
-        let platform = Store::open_existing(&database_url(&root)).await.unwrap();
-        assert_eq!(schema_version(&platform).await, 4);
-        platform.connection().close_by_ref().await.unwrap();
+        for old_version in [4, 5] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("library");
+            let host = TroveHost::initialize(config(&root)).await.unwrap();
+            assert_eq!(schema_version(&host.files().platform()).await, 6);
+            let update = Query::update()
+                .table(Alias::new("trove_management_metadata"))
+                .value(Alias::new("schema_version"), old_version)
+                .to_owned();
+            host.files()
+                .platform()
+                .connection()
+                .execute(&update)
+                .await
+                .unwrap();
+            host.close().await.unwrap();
+            let error = TroveHost::open(config(&root))
+                .await
+                .err()
+                .expect("old management layout must reject");
+            let crate::Error::Files(weft_file_host::Error::Core(core)) = error else {
+                panic!("original startup Core error expected");
+            };
+            assert!(matches!(
+                core.source_arc()
+                    .unwrap()
+                    .downcast_ref::<trove_management::Error>(),
+                Some(trove_management::Error::Schema)
+            ));
+            let platform = Store::open_existing(&database_url(&root)).await.unwrap();
+            assert_eq!(schema_version(&platform).await, old_version);
+            platform.connection().close_by_ref().await.unwrap();
+        }
     })
     .await
     .unwrap();
@@ -188,7 +189,7 @@ async fn actual_cas_exclusion_rejects_before_fresh_product_schema_and_keeps_type
         ));
         drop(gate);
         check(platform.clone(), files, true).await.unwrap();
-        assert_eq!(schema_version(&platform).await, 5);
+        assert_eq!(schema_version(&platform).await, 6);
         platform.connection().close_by_ref().await.unwrap();
     })
     .await

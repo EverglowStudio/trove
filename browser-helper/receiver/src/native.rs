@@ -2,12 +2,18 @@
 #![cfg(unix)]
 
 mod client;
+mod credential_watch;
+mod credential_watch_client;
 mod framing;
 mod host;
 mod local;
 mod wire;
 
 pub use client::{Client, Selection, TabMatch};
+pub use credential_watch::{
+    CredentialWatchBinding, CredentialWatchChange, CredentialWatchReason, CredentialWatchSnapshot,
+    CredentialWatchState, MAX_CREDENTIAL_WATCH_BINDINGS,
+};
 pub use framing::Pipe;
 pub use host::run_host;
 pub use wire::Error;

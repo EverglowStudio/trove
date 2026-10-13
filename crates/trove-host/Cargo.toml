@@ -50,6 +50,7 @@ uuid.workspace = true
 trove-core = { path = "../trove-core" }
 weft-media-derive.workspace = true
 trove-management = { path = "../trove-management" }
+trove-browser-helper = { path = "../../browser-helper/receiver" }
 weft-file-host.workspace = true
 weft-host-logging.workspace = true
 weft-core.workspace = true
@@ -77,7 +78,6 @@ weft-file-cache.workspace = true
 weft-writeback.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-trove-browser-helper = { path = "../../browser-helper/receiver" }
 trove-browser-contract = { path = "../trove-browser-contract" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 weft-plugin-sdk.workspace = true

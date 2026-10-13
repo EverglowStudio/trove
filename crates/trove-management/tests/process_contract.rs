@@ -255,10 +255,120 @@ async fn plugin_registration_cli_binds_declaration_to_public_prepare() {
         (binding.credential.present, binding.credential.revision),
         (false, 0)
     );
+    let mut watch = BrowserWatchBinding {
+        binding_id: id(),
+        account_id: binding.account.id.clone(),
+        browser_id: id(),
+        tab_id: 7,
+        page_url: "https://provider.example/home".into(),
+        extension_origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut wrong_origin = watch.clone();
+    wrong_origin.page_url = "https://unrelated.example/home".into();
+    let error = client
+        .put_browser_watch_binding(PutBrowserWatchBindingRequest {
+            binding: Some(wrong_origin).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+    assert!(
+        client
+            .list_browser_watch_bindings(Empty::default())
+            .await
+            .unwrap()
+            .into_owned()
+            .bindings
+            .is_empty()
+    );
+    let saved = client
+        .put_browser_watch_binding(PutBrowserWatchBindingRequest {
+            binding: Some(watch.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(saved.revision, 1);
+    assert_eq!(saved.binding.as_option(), Some(&watch));
+    assert_eq!(
+        client
+            .list_browser_watch_bindings(Empty::default())
+            .await
+            .unwrap()
+            .into_owned()
+            .bindings,
+        vec![saved.clone()]
+    );
+    assert_eq!(
+        client
+            .credential_state(AccountKey {
+                account_id: watch.account_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned(),
+        binding.credential.into_option().unwrap()
+    );
     h.management
         .remove_plugin("management-fixture")
         .await
         .unwrap();
+    let error = client
+        .put_browser_watch_binding(PutBrowserWatchBindingRequest {
+            binding: Some(watch.clone()).into(),
+            expected_revision: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, connectrpc::ErrorCode::NotFound);
+    let deleted = client
+        .delete_credential(CredentialDelete {
+            account_id: watch.account_id.clone(),
+            command_id: id(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    // Withdrawal or a private tombstone cannot prevent an explicit local disable.
+    watch.enabled = false;
+    let disabled = client
+        .put_browser_watch_binding(PutBrowserWatchBindingRequest {
+            binding: Some(watch.clone()).into(),
+            expected_revision: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(disabled.revision, 2);
+    assert_eq!(disabled.binding.as_option(), Some(&watch));
+    assert_eq!(
+        client
+            .list_browser_watch_bindings(Empty::default())
+            .await
+            .unwrap()
+            .into_owned()
+            .bindings,
+        vec![disabled]
+    );
+    assert_eq!(
+        client
+            .credential_state(AccountKey {
+                account_id: watch.account_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned(),
+        deleted
+    );
     drop(client);
     assert!(h.finish().await.is_none());
 }
@@ -877,6 +987,7 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     let secret = br#"{"credentials":{"token":"transport-secret-fixture"}}"#;
     let first = client
         .put_credential(CredentialWrite {
+            command_id: ::uuid::Uuid::new_v4().to_string(),
             account_id: account_id.clone(),
             context_json: secret.to_vec(),
             expected_revision: 0,
@@ -889,7 +1000,15 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     assert_eq!(first.revision, 1);
     let put = h
         .cli(
-            &["credential", "put", &account_id, "--expected-revision", "1"],
+            &[
+                "credential",
+                "put",
+                &account_id,
+                "--expected-revision",
+                "1",
+                "--command-id",
+                &id(),
+            ],
             secret,
         )
         .await;
@@ -900,13 +1019,14 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     );
     let second: CredentialStatus = serde_json::from_slice(&put.stdout).unwrap();
     assert!(second.present);
-    assert_eq!(second.revision, 2);
+    assert_eq!(second.revision, 1);
     assert!(!String::from_utf8_lossy(&put.stdout).contains("transport-secret-fixture"));
     assert!(!String::from_utf8_lossy(&put.stderr).contains("transport-secret-fixture"));
     let stale = client
         .delete_credential(CredentialDelete {
+            command_id: ::uuid::Uuid::new_v4().to_string(),
             account_id: account_id.clone(),
-            expected_revision: 1,
+            expected_revision: 0,
             ..Default::default()
         })
         .await
@@ -919,7 +1039,9 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
                 "delete",
                 &account_id,
                 "--expected-revision",
-                "2",
+                "1",
+                "--command-id",
+                &id(),
             ],
             &[],
         )
@@ -931,24 +1053,26 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     );
     let state: CredentialStatus = serde_json::from_slice(&deleted.stdout).unwrap();
     assert!(!state.present);
-    assert_eq!(state.revision, 3);
+    assert_eq!(state.revision, 2);
     let repeated = client
         .delete_credential(CredentialDelete {
+            command_id: ::uuid::Uuid::new_v4().to_string(),
             account_id: account_id.clone(),
-            expected_revision: 3,
+            expected_revision: 2,
             ..Default::default()
         })
         .await
         .unwrap()
         .into_owned();
     assert!(!repeated.present);
-    assert_eq!(repeated.revision, 4);
+    assert_eq!(repeated.revision, 2);
     let status = h.cli(&["credential", "status", &account_id], &[]).await;
     assert!(status.status.success());
     let state: CredentialStatus = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(state, repeated);
     let stale_put = client
         .put_credential(CredentialWrite {
+            command_id: ::uuid::Uuid::new_v4().to_string(),
             account_id,
             expected_revision: 0,
             context_json: secret.to_vec(),
@@ -1118,5 +1242,71 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_p12_rows() {
     );
     assert_ne!(later.request_digest, frozen.request_digest);
     drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_authorizer_cannot_issue_accept_or_revoke_private_configuration() {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        service::TowerToHyperService,
+    };
+    use std::sync::Arc;
+    let h = Harness::open().await;
+    let path = h.root.path().join("ordinary-management.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let service = connectrpc::ConnectRpcService::new(
+        Arc::new(rpc::Rpc::new(h.management.clone(), Arc::new(|_| Ok(()))))
+            .register(connectrpc::Router::new()),
+    );
+    let stop = CancellationToken::new();
+    let cancelled = stop.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        let connection =
+            builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+        tokio::pin!(connection);
+        tokio::select! { result = &mut connection => result.unwrap(), _ = cancelled.cancelled() => {} }
+    });
+    let client = rpc::connect(&path).await.unwrap();
+    // Even invalid secret-bearing input must be denied before parsing or SQL.
+    for error in [
+        client
+            .issue_private_grant(PrivateAccountInput {
+                private_json: b"synthetic-must-not-be-parsed".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err(),
+        client
+            .accept_private_binding(PrivateAccountInput {
+                private_json: b"synthetic-must-not-be-parsed".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err(),
+        client
+            .revoke_private_grant(PrivateGrantKey {
+                grant_id: "synthetic-invalid-id".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err(),
+        client
+            .put_browser_watch_binding(PutBrowserWatchBindingRequest::default())
+            .await
+            .unwrap_err(),
+        client
+            .list_browser_watch_bindings(Empty::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.code, connectrpc::ErrorCode::PermissionDenied);
+        assert!(!error.to_string().contains("synthetic"));
+    }
+    drop(client);
+    stop.cancel();
+    server.await.unwrap();
     assert!(h.finish().await.is_none());
 }

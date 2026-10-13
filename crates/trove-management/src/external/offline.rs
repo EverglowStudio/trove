@@ -349,14 +349,12 @@ async fn check_gates(db: &impl ConnectionTrait, node_id: &str) -> Result<()> {
             {
                 return Err(Error::Schema);
             }
-            let credential = store::entities::credential::Entity::find_by_id((
-                row.node_id.clone(),
-                row.account_id.clone(),
-            ))
-            .one(db)
-            .await?
-            .ok_or(Error::Schema)?;
-            if credential.revision < row.credential_revision {
+            let credential = weft_storage::account_private::private_metadata_in(
+                db,
+                &crate::account_private::key(&row.account_id),
+            )
+            .await?;
+            if credential.revision < row.credential_revision as u64 {
                 return Err(Error::Schema);
             }
             node = row.node_id;

@@ -16,12 +16,23 @@ pub type Authorizer =
 pub struct Rpc {
     management: Arc<Management>,
     authorize: Authorizer,
+    local_admin: bool,
 }
 impl Rpc {
     pub fn new(management: Arc<Management>, authorize: Authorizer) -> Self {
         Self {
             management,
             authorize,
+            local_admin: false,
+        }
+    }
+    // Only serve_local installs this authority. Headers and Authorizer success
+    // cannot turn a Library-authenticated router into a local administrator.
+    fn local_admin(management: Arc<Management>, authorize: Authorizer) -> Self {
+        Self {
+            management,
+            authorize,
+            local_admin: true,
         }
     }
     async fn finish<T>(
@@ -55,6 +66,27 @@ macro_rules! unary {
         }
     };
 }
+macro_rules! local_admin_unary {
+    ($method:ident, $request:ty, $response:ty, $body:expr) => {
+        async fn $method<'a>(
+            &'a self,
+            context: RequestContext,
+            request: ServiceRequest<'_, $request>,
+        ) -> ServiceResult<impl Encodable<$response> + Send + use<'a>> {
+            (self.authorize)(&context)?;
+            if !self.local_admin {
+                return Err(ConnectError::permission_denied(
+                    "trusted local administration required",
+                ));
+            }
+            self.finish(
+                stringify!($method),
+                ($body)(self.management.clone(), request.to_owned_message()),
+            )
+            .await
+        }
+    };
+}
 // External commands enter the same authenticated service and original owner.
 macro_rules! external_unary {
     ($method:ident, $request:ty, $response:ty, $convert:expr) => {
@@ -76,6 +108,79 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    local_admin_unary!(
+        put_browser_watch_binding,
+        PutBrowserWatchBindingRequest,
+        BrowserWatchBindingRecord,
+        |m: Arc<Management>, r: PutBrowserWatchBindingRequest| async move {
+            let binding = r
+                .binding
+                .into_option()
+                .ok_or(Error::Invalid("browser watch binding required"))?
+                .try_into()?;
+            Ok::<BrowserWatchBindingRecord, Error>(
+                m.put_browser_watch_binding(binding, r.expected_revision)
+                    .await?
+                    .into(),
+            )
+        }
+    );
+    local_admin_unary!(
+        list_browser_watch_bindings,
+        Empty,
+        BrowserWatchBindings,
+        |m: Arc<Management>, _: Empty| async move {
+            Ok(BrowserWatchBindings {
+                bindings: m
+                    .store
+                    .list_browser_watch_bindings()
+                    .await?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                ..Default::default()
+            })
+        }
+    );
+    local_admin_unary!(
+        issue_private_grant,
+        PrivateAccountInput,
+        PrivateAccountOutput,
+        |m: Arc<Management>, r: PrivateAccountInput| async move {
+            let grant = m
+                .store
+                .issue_private_grant(crate::account_private::decode(&r.private_json)?)
+                .await?;
+            Ok(PrivateAccountOutput {
+                private_json: crate::account_private::encode(&grant)?,
+                ..Default::default()
+            })
+        }
+    );
+    local_admin_unary!(
+        accept_private_binding,
+        PrivateAccountInput,
+        PrivateAccountOutput,
+        |m: Arc<Management>, r: PrivateAccountInput| async move {
+            let receipt = m
+                .store
+                .accept_private_binding(crate::account_private::decode(&r.private_json)?)
+                .await?;
+            Ok(PrivateAccountOutput {
+                private_json: crate::account_private::encode(&receipt)?,
+                ..Default::default()
+            })
+        }
+    );
+    local_admin_unary!(
+        revoke_private_grant,
+        PrivateGrantKey,
+        Empty,
+        |m: Arc<Management>, r: PrivateGrantKey| async move {
+            m.store.revoke_private_grant(&r.grant_id).await?;
+            Ok(Empty::default())
+        }
+    );
     external_unary!(
         inspect_session,
         SessionInspect,
@@ -343,7 +448,42 @@ impl ManagementService for Rpc {
         CredentialStatus,
         |m: Arc<Management>, r: CredentialWrite| async move {
             m.store
-                .put_credential(&r.account_id, r.expected_revision, r.context_json)
+                .put_credential(
+                    &r.account_id,
+                    r.expected_revision,
+                    r.context_json,
+                    &r.command_id,
+                )
+                .await
+        }
+    );
+    unary!(
+        resolve_credential,
+        CredentialWrite,
+        CredentialStatus,
+        |m: Arc<Management>, r: CredentialWrite| async move {
+            m.store
+                .resolve_credential(
+                    &r.account_id,
+                    r.expected_revision,
+                    r.context_json,
+                    &r.command_id,
+                )
+                .await
+        }
+    );
+    unary!(
+        restore_credential,
+        CredentialWrite,
+        CredentialStatus,
+        |m: Arc<Management>, r: CredentialWrite| async move {
+            m.store
+                .restore_credential(
+                    &r.account_id,
+                    r.expected_revision,
+                    r.context_json,
+                    &r.command_id,
+                )
                 .await
         }
     );
@@ -369,7 +509,7 @@ impl ManagementService for Rpc {
         CredentialStatus,
         |m: Arc<Management>, r: CredentialDelete| async move {
             m.store
-                .delete_credential(&r.account_id, r.expected_revision)
+                .delete_credential(&r.account_id, r.expected_revision, &r.command_id)
                 .await
         }
     );
@@ -603,7 +743,7 @@ pub async fn serve_local(
         rt::{TokioExecutor, TokioIo},
         service::TowerToHyperService,
     };
-    let rpc = Rpc::new(
+    let rpc = Rpc::local_admin(
         management,
         Arc::new(|context| {
             if context.header("x-weft-remote").is_some() || context.header("x-weft-pair").is_some()

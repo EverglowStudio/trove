@@ -3,6 +3,7 @@ import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.j
 import { collectCredentialMaterials, credentialErrorCode, credentialStore, credentialTab, prepareSessionRefresh,
   validateCredentialTarget } from "./credentials.js";
 import { credentialPermissions } from "./credential-rules.js";
+import { CredentialWatch, validateWatchBindings } from "./credential-watch.js";
 
 export const NATIVE_HOST = "com.everglow.trove.browser";
 export const MAX_CONTROL_BYTES = 32 * 1024;
@@ -26,12 +27,17 @@ export function validateNativeCommand(value, now) {
   const fields = value?.type === "cancel" ? common
     : value?.type === "probe" ? [...common, "page_url", "expires_at_ms"]
     : value?.type === "capture" ? [...common, "page_url", "tab_id", "include_session", "expires_at_ms"]
-    : value?.type === "credentials" ? [...common, "page_url", "tab_id", "target", "expires_at_ms"] : [];
+    : value?.type === "credentials" ? [...common, "page_url", "tab_id", "target", "expires_at_ms"]
+    : value?.type === "watch_credentials" ? [...common, "bindings", "expires_at_ms"] : [];
   if (!fields.length || !exact(value, fields)
       || value.version !== 1 || !validBrowserId(value.request_id)) throw new CaptureError("invalid_request");
   if (value.type === "cancel") return value;
   if (!Number.isSafeInteger(value.expires_at_ms) || value.expires_at_ms > now + 300_000) throw new CaptureError("invalid_request");
   if (value.expires_at_ms <= now) throw new CaptureError("expired");
+  if (value.type === "watch_credentials") {
+    try { return Object.freeze({ ...value, bindings: validateWatchBindings(value.bindings) }); }
+    catch { throw new CaptureError("invalid_request"); }
+  }
   try {
     if (typeof value.page_url !== "string" || new TextEncoder().encode(value.page_url).length > 16 * 1024
         || networkUrl(value.page_url).href !== value.page_url) throw new Error();
@@ -64,10 +70,26 @@ export class NativeSession {
     this.active = undefined;
     this.closed = false;
     this.seen = new Map();
+    this.watch = new CredentialWatch(api, (frame) => {
+      try {
+        if (this.closed) return;
+        if (!frame || bytes(frame) > MAX_CONTROL_BYTES) throw new Error();
+        this.send(frame);
+      } catch { this.failProtocol(); }
+    });
   }
 
   // One local category, never an error object, request identity, URL or session value.
   get lastFailure() { return this.#lastFailure; }
+
+  failProtocol() {
+    this.closed = true;
+    this.#lastFailure = null;
+    this.#permissionPlan = null;
+    this.watch.clear();
+    this.cancelActive();
+    this.protocolFailure();
+  }
 
   get permissionPlan() {
     if (this.closed || this.#permissionPlan?.expires_at_ms <= this.now()) this.#permissionPlan = null;
@@ -81,10 +103,7 @@ export class NativeSession {
       if (bytes(frame) > MAX_NATIVE_BYTES) throw new Error();
       this.send(frame);
     } catch {
-      this.closed = true;
-      this.#lastFailure = null;
-      this.cancelActive();
-      this.protocolFailure();
+      this.failProtocol();
     }
   }
 
@@ -94,32 +113,33 @@ export class NativeSession {
     let command;
     try { command = validateNativeCommand(value, this.now()); }
     catch (error) {
-      if (validBrowserId(value?.request_id) && value.request_id !== this.active?.command.request_id) {
+      if (validBrowserId(value?.request_id) && value.request_id !== this.active?.command.request_id
+          && value.request_id !== this.watch.requestId) {
         this.reply(value.request_id, { type: "error", code: error.code ?? "invalid_request" });
       }
       else {
-        this.closed = true;
-        this.#lastFailure = null;
-        this.cancelActive();
-        this.protocolFailure();
+        this.failProtocol();
       }
       return this.closed ? this.active?.done ?? Promise.resolve() : Promise.resolve();
     }
     if (command.type === "cancel") {
       this.#permissionPlan = null;
+      if (this.watch.requestId === command.request_id && this.active?.command.request_id !== command.request_id) {
+        this.watch.clear();
+        this.reply(command.request_id, { type: "error", code: "cancelled" });
+        return Promise.resolve();
+      }
       if (this.active?.command.request_id === command.request_id) this.cancelActive();
       return this.active?.command.request_id === command.request_id ? this.active.done : Promise.resolve();
     }
     for (const [id, expiry] of this.seen) if (expiry <= this.now()) this.seen.delete(id);
-    if (this.seen.has(command.request_id)) {
+    if (this.seen.has(command.request_id) || this.watch.requestId === command.request_id
+        || this.active?.command.request_id === command.request_id) {
       // A duplicate active ID must not masquerade as its terminal result.
-      this.closed = true;
-      this.#lastFailure = null;
-      this.cancelActive();
-      this.protocolFailure();
+      this.failProtocol();
       return this.active?.done ?? Promise.resolve();
     }
-    if (this.active || this.seen.size >= MAX_REQUESTS) {
+    if (this.active || this.seen.size >= MAX_REQUESTS || command.type === "watch_credentials" && this.watch.requestId) {
       this.reply(command.request_id, { type: "error", code: "busy" });
       return Promise.resolve();
     }
@@ -151,8 +171,11 @@ export class NativeSession {
       : credentialErrorCode(error) ?? (result.code === "capture_failed" && task.command.type === "credentials"
         ? "credential_collection" : result.code);
     if (this.closed || result.type !== "error" || result.code !== "permission_required") this.#permissionPlan = null;
+    if (task.command.type === "watch_credentials" && result.type !== "watching"
+        && this.watch.requestId === task.command.request_id) this.watch.clear();
     if (this.active === task) this.active = undefined;
     this.reply(task.command.request_id, result);
+    if (result.type === "watching" && !this.closed) this.watch.activate(task.command.request_id);
   }
 
   guard(task) {
@@ -172,8 +195,7 @@ export class NativeSession {
     return value;
   }
 
-  async permission(task) {
-    const command = task.command;
+  async permission(task, command = task.command) {
     const origin = new URL(command.page_url).origin;
     const request = command.type === "credentials" ? credentialPermissions(command.target.collection, origin)
       : { origins: [`${origin}/*`], ...(command.include_session ? { permissions: ["cookies"] } : {}) };
@@ -186,19 +208,20 @@ export class NativeSession {
     }
   }
 
-  async tab(task) {
+  async tab(task, command = task.command) {
     let tab;
-    try { tab = await this.checked(task, () => this.api.tabs.get(task.command.tab_id)); }
+    try { tab = await this.checked(task, () => this.api.tabs.get(command.tab_id)); }
     catch (error) {
       if (error instanceof CaptureError) throw error;
       throw new CaptureError("page_not_found", "tab_lookup_api");
     }
-    if (!tab || tab.incognito || tab.id !== task.command.tab_id) throw new CaptureError("page_not_found");
-    if (tab.url !== task.command.page_url || tab.pendingUrl) throw new CaptureError("page_changed");
+    if (!tab || tab.incognito || tab.id !== command.tab_id) throw new CaptureError("page_not_found");
+    if (tab.url !== command.page_url || tab.pendingUrl) throw new CaptureError("page_changed");
     return tab;
   }
 
   async run(task) {
+    if (task.command.type === "watch_credentials") return this.watchCredentials(task);
     await this.permission(task);
     const command = task.command;
     if (command.type === "probe") {
@@ -255,6 +278,32 @@ export class NativeSession {
     return { type: "credentials", refresh };
   }
 
+  async watchCredentials(task) {
+    const bindings = [];
+    for (const binding of task.command.bindings) {
+      const command = { ...binding, type: "credentials", target: binding, expires_at_ms: task.command.expires_at_ms };
+      await this.permission(task, command);
+      const tab = credentialTab(await this.tab(task, command), binding.collection);
+      const storeId = credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id);
+      await this.tab(task, command);
+      await this.permission(task, command);
+      bindings.push({ ...binding, storeId, permissions: credentialPermissions(binding.collection, tab.origin) });
+    }
+    this.guard(task);
+    this.watch.install(task.command.request_id, bindings);
+    // Listeners are installed before the final check. Revocation/navigation in
+    // that window is either rejected here or retained in the initial snapshot.
+    for (const binding of bindings) {
+      const command = { ...binding, type: "credentials", target: binding, expires_at_ms: task.command.expires_at_ms };
+      await this.tab(task, command);
+      await this.permission(task, command);
+      if (credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), binding.tab_id) !== binding.storeId) {
+        throw new CaptureError("page_changed", "cookie_store");
+      }
+    }
+    return { type: "watching" };
+  }
+
   cancelActive() {
     if (this.active) { this.active.cancelled = true; this.active.controller.abort(); }
   }
@@ -263,6 +312,7 @@ export class NativeSession {
     this.closed = true;
     this.#lastFailure = null;
     this.#permissionPlan = null;
+    this.watch.clear();
     if (this.active) {
       this.cancelActive();
       await this.active.done;

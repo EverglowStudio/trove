@@ -8,8 +8,8 @@ const COMMON_TABLES: [&str; 6] = [
     "trove_management_metadata",
     "trove_management_record",
     "trove_management_receipt",
-    "trove_management_credential",
     "trove_management_binding",
+    "trove_management_browser_watch",
     crate::placement::retention::schema::TABLE,
 ];
 
@@ -57,26 +57,17 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .one(connection)
         .await?
         .ok_or(Error::Schema)?;
-    if state.schema_version != 5 || state.sequence < 0 {
+    if state.schema_version != 6 || state.sequence < 0 {
         return Err(Error::Schema);
     }
     // Opening an existing layout never repairs missing columns/tables.
     rows::Entity::find().limit(1).all(connection).await?;
     receipt::Entity::find().limit(1).all(connection).await?;
-    credential::Entity::find()
-        .select_only()
-        .column(credential::Column::NodeId)
-        .column(credential::Column::AccountId)
-        .column(credential::Column::Revision)
-        .expr_as(
-            Expr::col(credential::Column::Payload).is_not_null(),
-            "present",
-        )
+    binding::Entity::find().limit(1).all(connection).await?;
+    entities::browser_watch::Entity::find()
         .limit(0)
-        .into_tuple::<(String, String, i64, bool)>()
         .all(connection)
         .await?;
-    binding::Entity::find().limit(1).all(connection).await?;
     crate::scan::schema::validate_layout(connection).await?;
     crate::external::schema::validate_layout(connection).await?;
     crate::placement::retention::schema::validate_layout(connection).await?;
@@ -123,6 +114,14 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                 || value != checked
             {
                 return Err(Error::Schema);
+            }
+            if let Some(record::Value::Account(account)) = &value.value {
+                let metadata =
+                    private_metadata_in(connection, &crate::account_private::key(&account.id))
+                        .await?;
+                if metadata.binding != crate::account_private::identity(account) {
+                    return Err(Error::Schema);
+                }
             }
             after = row.id;
         }
@@ -199,36 +198,9 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
         }
     }
     check_receipts(connection).await?;
-    check_credentials(connection).await?;
-    for (source, target, keys, kind) in [(
-        "trove_management_credential",
-        "trove_management_record",
-        &[("account_id", "id")][..],
-        Some("account"),
-    )] {
-        let mut referenced = Query::select();
-        referenced
-            .expr(Expr::val(1))
-            .from_as(Alias::new(target), Alias::new("target"));
-        for (left, right) in keys {
-            referenced.and_where(
-                Expr::col((Alias::new("source"), Alias::new(*left)))
-                    .eq(Expr::col((Alias::new("target"), Alias::new(*right)))),
-            );
-        }
-        if let Some(kind) = kind {
-            referenced.and_where(Expr::col((Alias::new("target"), Alias::new("kind"))).eq(kind));
-        }
-        let query = Query::select()
-            .expr(Expr::val(1))
-            .from_as(Alias::new(source), Alias::new("source"))
-            .and_where(Expr::not_exists(referenced.to_owned()))
-            .limit(1)
-            .to_owned();
-        if connection.query_one(&query).await?.is_some() {
-            return Err(Error::Schema);
-        }
-    }
+    browser_watch::check(connection).await?;
+    // Weft owns private rows and their schema. This check never loads payloads.
+    weft_storage::account_private::private_check_schema_in(connection).await?;
     Ok(())
 }
 
@@ -299,6 +271,7 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         let names = table_names(&tx).await?;
         if names.iter().any(|s| s.starts_with("trove_management_")) {
             validate_connection(&tx).await?;
+            browser_watch::check(&tx).await?;
             crate::placement::retention::schema::check(&tx, Some(&store.node_id)).await?;
             return Ok(());
         }
@@ -307,17 +280,18 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             schema.create_table_from_entity(metadata::Entity),
             schema.create_table_from_entity(rows::Entity),
             schema.create_table_from_entity(receipt::Entity),
-            schema
-                .create_table_from_entity(credential::Entity)
-                .check(Expr::col(credential::Column::Revision).gte(1))
-                .to_owned(),
             schema.create_table_from_entity(binding::Entity),
+            schema
+                .create_table_from_entity(entities::browser_watch::Entity)
+                .check(Expr::col(entities::browser_watch::Column::Revision).gte(1))
+                .check(Expr::col(entities::browser_watch::Column::TabId).gte(0))
+                .to_owned(),
         ] {
             tx.execute(&table).await?;
         }
         metadata::Entity::insert(metadata::ActiveModel {
             id: Set(1),
-            schema_version: Set(5),
+            schema_version: Set(6),
             sequence: Set(0),
         })
         .exec_without_returning(&tx)
@@ -393,49 +367,4 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
     }
     .await;
     finish(tx, result).await
-}
-
-/// Validate only credential identities, revisions and account references. A
-/// tombstone is valid; neither payload bytes nor executor state are read here.
-pub(super) async fn check_credentials(connection: &impl ConnectionTrait) -> Result<()> {
-    let mut after: Option<(String, String)> = None;
-    loop {
-        let mut query = credential::Entity::find()
-            .select_only()
-            .column(credential::Column::NodeId)
-            .column(credential::Column::AccountId)
-            .column(credential::Column::Revision)
-            .order_by_asc(credential::Column::NodeId)
-            .order_by_asc(credential::Column::AccountId)
-            .limit(u64::from(MAX_PAGE));
-        if let Some((node_id, account_id)) = &after {
-            query = query.filter(
-                credential::Column::NodeId
-                    .gt(node_id)
-                    .or(credential::Column::NodeId
-                        .eq(node_id)
-                        .and(credential::Column::AccountId.gt(account_id))),
-            );
-        }
-        let batch = query
-            .into_tuple::<(String, String, i64)>()
-            .all(connection)
-            .await?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        for (node_id, account_id, revision) in batch {
-            validate::node_id(&node_id).map_err(|_| Error::Schema)?;
-            uuid(&account_id).map_err(|_| Error::Schema)?;
-            if revision < 1 {
-                return Err(Error::Schema);
-            }
-            match read(connection, "account", &account_id).await {
-                Ok(_) => {}
-                Err(Error::NotFound) => return Err(Error::Schema),
-                Err(error) => return Err(error),
-            }
-            after = Some((node_id, account_id));
-        }
-    }
 }

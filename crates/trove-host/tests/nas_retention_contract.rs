@@ -103,13 +103,19 @@ fn lan_and_control_use_one_private_token_load_with_exact_bearer_checks() {
     nas_fixture::write(&config.tls_cert_file, cert.pem().as_bytes());
     nas_fixture::write(&config.tls_key_file, signing_key.serialize_pem().as_bytes());
     nas_fixture::write(&config.token_file, format!("{TOKEN}\r\n").as_bytes());
-    assert!(config.lan().unwrap().1.is_none());
+    let (_, private_authorize) = config.lan().unwrap();
+    assert_eq!(
+        private_authorize(&RequestContext::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthenticated
+    );
+    private_authorize(&context(&format!("Bearer {TOKEN}"))).unwrap();
     config.retention = Some(retention::Config {
         execution_node_id: "source-01".into(),
         source_pair_file: root.path().join("source.json"),
     });
     let (_, authorize) = config.lan().unwrap();
-    let authorize = authorize.unwrap();
     // Change only this synthetic private file after the single shared load.
     let rotated = "p25-rotated-synthetic-token-0123456789abcdef";
     std::fs::write(&config.token_file, rotated).unwrap();
@@ -145,7 +151,6 @@ fn lan_and_control_use_one_private_token_load_with_exact_bearer_checks() {
         );
     }
     let (_, refreshed) = config.lan().unwrap();
-    let refreshed = refreshed.unwrap();
     assert!(refreshed(&valid).is_err());
     refreshed(&context(&format!("Bearer {rotated}"))).unwrap();
 }

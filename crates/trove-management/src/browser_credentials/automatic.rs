@@ -1,0 +1,437 @@
+//! Host-owned browser invalidations and fresh, revision-checked credential writes.
+//! Only explicit local bindings survive restart; no captured material is queued.
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+use connectrpc::ConnectError;
+use futures::{FutureExt, future::BoxFuture};
+use serde::Serialize;
+use tokio::{sync::watch, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use trove_browser_contract::{CredentialRefreshCode, CredentialRefreshReceipt};
+use trove_browser_helper::native::{CredentialWatchBinding, Error as NativeError};
+
+use super::{dto, receipt_code};
+use crate::{Management, api, browser_watch::BrowserWatchBindingRecord};
+
+mod profile;
+
+type Result<T> = std::result::Result<T, AutomaticError>;
+type Completion = futures::future::Shared<BoxFuture<'static, Result<()>>>;
+type OwnerChanges = watch::Receiver<std::result::Result<(), ConnectError>>;
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum AutomaticError {
+    #[error("automatic browser management failed")]
+    Management(#[from] crate::Error),
+    #[error("automatic browser handoff failed")]
+    Native(#[from] NativeError),
+    #[error("automatic browser owner failed")]
+    Owner(Arc<ConnectError>),
+    #[error("automatic browser worker failed")]
+    Task(Arc<tokio::task::JoinError>),
+    #[error("automatic browser operation and cleanup failed")]
+    Cleanup {
+        cause: Arc<Self>,
+        cleanup: Arc<Self>,
+    },
+}
+
+impl AutomaticError {
+    fn combine(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+        match (result, cleanup) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(cause), Err(cleanup)) => Err(Self::Cleanup {
+                cause: Arc::new(cause),
+                cleanup: Arc::new(cleanup),
+            }),
+        }
+    }
+
+    fn public(&self) -> AutomaticFailure {
+        match self {
+            Self::Management(error) => AutomaticFailure::Management {
+                code: receipt_code(error.code()),
+            },
+            Self::Native(code) => AutomaticFailure::Native { code: *code },
+            Self::Owner(error) => AutomaticFailure::Owner {
+                code: receipt_code(error.code),
+            },
+            Self::Task(_) => AutomaticFailure::Task,
+            Self::Cleanup { cause, .. } => cause.public(),
+        }
+    }
+}
+
+/// Closed categories only: no transport diagnostic, credential or page content.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum AutomaticFailure {
+    Management { code: CredentialRefreshCode },
+    Native { code: NativeError },
+    Owner { code: CredentialRefreshCode },
+    Task,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteAuthentication {
+    Unverified,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AutomaticCollection {
+    Disabled,
+    Starting,
+    Observing,
+    Collecting,
+    Writing,
+    Saved,
+    Conflict,
+    Deleted,
+    Bootstrapping,
+    PermissionRequired,
+    PageChanged,
+    PageNotFound,
+    Unavailable { code: CredentialRefreshCode },
+    RetryWaiting { code: NativeError, delay_ms: u64 },
+    Rejected { code: CredentialRefreshCode },
+    Unconfirmed { code: CredentialRefreshCode },
+    Closed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AutomaticBindingStatus {
+    pub binding: BrowserWatchBindingRecord,
+    pub collection: AutomaticCollection,
+    /// The durable local projection, including independent Pending/Synchronized.
+    pub credential: Option<api::CredentialStatus>,
+    /// A non-secret receipt. An unconfirmed write suspends further automatic writes
+    /// until the user changes this binding; unrelated notifications cannot retry it.
+    pub receipt: Option<CredentialRefreshReceipt>,
+    pub site_authentication: SiteAuthentication,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AutomaticSnapshot {
+    pub closed: bool,
+    pub bindings: Vec<AutomaticBindingStatus>,
+    pub failure: Option<AutomaticFailure>,
+}
+
+/// One host-owned session. Close before Management and its existing UDS transport.
+pub struct AutomaticSession {
+    stop: CancellationToken,
+    state: watch::Sender<AutomaticSnapshot>,
+    done: Completion,
+}
+
+impl AutomaticSession {
+    pub fn start(
+        management: Arc<Management>,
+        changes: OwnerChanges,
+        native_directory: PathBuf,
+    ) -> Arc<Self> {
+        let stop = management.stop.child_token();
+        let (state, _) = watch::channel(AutomaticSnapshot::default());
+        let worker = Worker {
+            management,
+            changes,
+            directory: native_directory,
+            stop: stop.clone(),
+            state: state.clone(),
+            profiles: BTreeMap::new(),
+        };
+        let task = tokio::spawn(worker.run());
+        Arc::new(Self {
+            stop,
+            state,
+            done: async move {
+                task.await
+                    .map_err(|error| AutomaticError::Task(Arc::new(error)))?
+            }
+            .boxed()
+            .shared(),
+        })
+    }
+
+    pub fn snapshot(&self) -> AutomaticSnapshot {
+        self.state.borrow().clone()
+    }
+
+    pub fn states(&self) -> watch::Receiver<AutomaticSnapshot> {
+        self.state.subscribe()
+    }
+
+    pub fn begin_close(&self) {
+        self.stop.cancel();
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        self.begin_close();
+        self.done.clone().await
+    }
+
+    pub async fn wait_stopped(&self) -> Result<()> {
+        self.done.clone().await
+    }
+}
+
+impl Drop for AutomaticSession {
+    fn drop(&mut self) {
+        self.begin_close();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Prepared {
+    record: BrowserWatchBindingRecord,
+    watch: CredentialWatchBinding,
+    account_revision: u64,
+    node_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProfileSpec(Vec<Prepared>);
+
+struct Running {
+    spec: ProfileSpec,
+    stop: CancellationToken,
+    task: JoinHandle<Result<()>>,
+}
+
+struct Worker {
+    management: Arc<Management>,
+    changes: OwnerChanges,
+    directory: PathBuf,
+    stop: CancellationToken,
+    state: watch::Sender<AutomaticSnapshot>,
+    profiles: BTreeMap<String, Running>,
+}
+
+impl Worker {
+    async fn run(mut self) -> Result<()> {
+        let mut result = self.observe().await;
+        self.stop.cancel();
+        // Signal all subscriptions first, then join every accepted capture/write.
+        for (_, profile) in std::mem::take(&mut self.profiles) {
+            result = AutomaticError::combine(result, joined(profile.task.await));
+        }
+        self.state.send_modify(|state| {
+            state.closed = true;
+            state.failure = result.as_ref().err().map(AutomaticError::public);
+            for binding in &mut state.bindings {
+                if !matches!(binding.collection, AutomaticCollection::Unconfirmed { .. }) {
+                    binding.collection = AutomaticCollection::Closed;
+                }
+            }
+        });
+        result
+    }
+
+    async fn observe(&mut self) -> Result<()> {
+        self.check_owner()?;
+        self.reload().await?;
+        loop {
+            enum Event {
+                Stop,
+                Changed(std::result::Result<(), watch::error::RecvError>),
+                Ended(String, Result<()>),
+            }
+            let active = !self.profiles.is_empty();
+            let event = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => Event::Stop,
+                ended = ended(&mut self.profiles), if active => Event::Ended(ended.0, ended.1),
+                changed = self.changes.changed() => Event::Changed(changed),
+            };
+            match event {
+                Event::Stop => return Ok(()),
+                Event::Changed(result) => {
+                    result.map_err(|_| {
+                        AutomaticError::Owner(Arc::new(ConnectError::unavailable(
+                            "owner changes closed",
+                        )))
+                    })?;
+                    self.check_owner()?;
+                }
+                Event::Ended(id, result) => {
+                    self.profiles.remove(&id);
+                    result?;
+                }
+            }
+            self.reload().await?;
+        }
+    }
+
+    fn check_owner(&mut self) -> Result<()> {
+        self.changes
+            .borrow_and_update()
+            .clone()
+            .map_err(|error| AutomaticError::Owner(Arc::new(error)))
+    }
+
+    async fn reload(&mut self) -> Result<()> {
+        let records = self.management.store.list_browser_watch_bindings().await?;
+        if records.len() > crate::browser_watch::MAX_BINDINGS {
+            return Err(crate::Error::Capacity.into());
+        }
+        let mut plans = BTreeMap::<String, ProfileSpec>::new();
+        let mut observed = Vec::with_capacity(records.len());
+        for record in records {
+            let credential = self
+                .management
+                .store
+                .credential_state(&record.binding.account_id)
+                .await?;
+            let (prepared, blocked) = prepare(&self.management, &record, &credential).await?;
+            if let Some(prepared) = prepared {
+                plans
+                    .entry(record.binding.browser_id.clone())
+                    .or_insert_with(|| ProfileSpec(Vec::new()))
+                    .0
+                    .push(prepared);
+            }
+            observed.push((record, credential, blocked));
+        }
+        self.state.send_modify(|state| {
+            state.bindings = observed
+                .into_iter()
+                .map(|(record, credential, blocked)| {
+                    let previous = state.bindings.iter().find(|old| old.binding == record);
+                    AutomaticBindingStatus {
+                        binding: record,
+                        collection: blocked.unwrap_or_else(|| {
+                            previous
+                                .map_or(AutomaticCollection::Starting, |old| old.collection.clone())
+                        }),
+                        credential: Some(credential),
+                        receipt: previous.and_then(|old| old.receipt.clone()),
+                        site_authentication: SiteAuthentication::Unverified,
+                    }
+                })
+                .collect();
+        });
+        let retired: Vec<_> = self
+            .profiles
+            .iter()
+            .filter_map(|(id, old)| (plans.get(id) != Some(&old.spec)).then_some(id.clone()))
+            .collect();
+        for id in &retired {
+            self.profiles[id].stop.cancel();
+        }
+        let mut cleanup = Ok(());
+        for id in retired {
+            if let Some(profile) = self.profiles.remove(&id) {
+                cleanup = AutomaticError::combine(cleanup, joined(profile.task.await));
+            }
+        }
+        cleanup?;
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        for (id, spec) in plans {
+            if self.profiles.contains_key(&id) {
+                continue;
+            }
+            let stop = self.stop.child_token();
+            let worker = profile::Profile {
+                management: self.management.clone(),
+                directory: self.directory.clone(),
+                spec: spec.clone(),
+                stop: stop.clone(),
+                state: self.state.clone(),
+            };
+            self.profiles.insert(
+                id,
+                Running {
+                    spec,
+                    stop,
+                    task: tokio::spawn(worker.run()),
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn ended(profiles: &mut BTreeMap<String, Running>) -> (String, Result<()>) {
+    let waiting = profiles.iter_mut().map(|(id, profile)| {
+        async move { (id.clone(), joined((&mut profile.task).await)) }.boxed()
+    });
+    futures::future::select_all(waiting).await.0
+}
+
+fn joined(result: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    result.map_err(|error| AutomaticError::Task(Arc::new(error)))?
+}
+
+fn blocked(credential: &api::CredentialStatus) -> Option<AutomaticCollection> {
+    use api::CredentialPhase as Phase;
+    if credential.phase == Phase::Missing || credential.phase == Phase::Ready {
+        None
+    } else if credential.phase == Phase::Conflict {
+        Some(AutomaticCollection::Conflict)
+    } else if credential.phase == Phase::Deleted {
+        Some(AutomaticCollection::Deleted)
+    } else if credential.phase == Phase::Bootstrapping {
+        Some(AutomaticCollection::Bootstrapping)
+    } else {
+        Some(AutomaticCollection::Unavailable {
+            code: CredentialRefreshCode::DataLoss,
+        })
+    }
+}
+
+async fn prepare(
+    management: &Management,
+    record: &BrowserWatchBindingRecord,
+    credential: &api::CredentialStatus,
+) -> Result<(Option<Prepared>, Option<AutomaticCollection>)> {
+    if !record.binding.enabled {
+        return Ok((None, Some(AutomaticCollection::Disabled)));
+    }
+    if let Some(blocked) = blocked(credential) {
+        return Ok((None, Some(blocked)));
+    }
+    let binding = match management
+        .prepare_browser_credential(&record.binding.account_id)
+        .await
+    {
+        Ok(binding) => binding,
+        Err(
+            error @ (crate::Error::NotFound
+            | crate::Error::Disabled
+            | crate::Error::Invalid(_)
+            | crate::Error::CredentialUnavailable(_)),
+        ) => {
+            return Ok((
+                None,
+                Some(AutomaticCollection::Unavailable {
+                    code: receipt_code(error.code()),
+                }),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let rule_ref = dto::rule_contract(binding.rule.into_option().ok_or(crate::Error::Schema)?);
+    let collection =
+        serde_json::from_slice(&binding.collection_json).map_err(|_| crate::Error::Schema)?;
+    Ok((
+        Some(Prepared {
+            record: record.clone(),
+            account_revision: binding.account_revision,
+            node_id: binding.node_id,
+            watch: CredentialWatchBinding {
+                binding_id: record.binding.binding_id.clone(),
+                account_id: record.binding.account_id.clone(),
+                tab_id: record.binding.tab_id,
+                page_url: record.binding.page_url.clone(),
+                rule_ref,
+                collection,
+            },
+        }),
+        None,
+    ))
+}

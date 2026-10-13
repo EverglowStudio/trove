@@ -131,6 +131,56 @@ impl<'a> Node<'a> {
                     _ => "management.invalid/browser.contract",
                 })),
                 Error::Evidence(_) => Leaf(Cause::plain("management.evidence")),
+                Error::CredentialUnavailable(error) => Leaf(Cause::plain(match error {
+                    crate::account_private::CredentialUnavailable::Missing => {
+                        "management.credentials.missing"
+                    }
+                    crate::account_private::CredentialUnavailable::Conflict => {
+                        "management.credentials.conflict"
+                    }
+                    crate::account_private::CredentialUnavailable::Deleted => {
+                        "management.credentials.deleted"
+                    }
+                    crate::account_private::CredentialUnavailable::Bootstrapping => {
+                        "management.credentials.bootstrapping"
+                    }
+                })),
+                Error::PrivateWake(_) => Leaf(Cause::plain("management.private.wake_after_commit")),
+                Error::Private(error) => Leaf(Cause::plain(match error {
+                    weft_storage::account_private::PrivateError::Invalid => {
+                        "management.private.invalid"
+                    }
+                    weft_storage::account_private::PrivateError::Capacity => {
+                        "management.private.capacity"
+                    }
+                    weft_storage::account_private::PrivateError::Conflict => {
+                        "management.private.conflict"
+                    }
+                    weft_storage::account_private::PrivateError::BindingMismatch => {
+                        "management.private.binding_mismatch"
+                    }
+                    weft_storage::account_private::PrivateError::PermissionDenied => {
+                        "management.private.permission_denied"
+                    }
+                    weft_storage::account_private::PrivateError::NotFound => {
+                        "management.private.not_found"
+                    }
+                    weft_storage::account_private::PrivateError::InvalidPhase => {
+                        "management.private.invalid_phase"
+                    }
+                    weft_storage::account_private::PrivateError::Bootstrapping => {
+                        "management.private.bootstrapping"
+                    }
+                    weft_storage::account_private::PrivateError::CommandMismatch => {
+                        "management.private.command_mismatch"
+                    }
+                    weft_storage::account_private::PrivateError::Schema => {
+                        "management.private.schema"
+                    }
+                    weft_storage::account_private::PrivateError::Database => {
+                        "management.private.database"
+                    }
+                })),
                 Error::Conflict => Leaf(Cause::plain("management.conflict")),
                 Error::NotFound => Leaf(Cause::plain("management.not_found")),
                 Error::Disabled => Leaf(Cause::plain("management.disabled")),

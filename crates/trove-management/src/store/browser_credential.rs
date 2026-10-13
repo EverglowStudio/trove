@@ -16,7 +16,11 @@ impl ManagementStore {
             let record = read(&tx, "account", account_id).await?;
             let account_revision = record.revision;
             let account = browser_account(record)?;
-            let credential = credential_state_in(&tx, &self.node_id, account_id).await?;
+            let metadata = self.private_metadata_in(&tx, account_id).await?;
+            if !matches!(metadata.phase, PrivatePhase::Missing | PrivatePhase::Ready) {
+                crate::account_private::require_ready(metadata.phase)?;
+            }
+            let credential = self.credential_state_in(&tx, account_id).await?;
             Ok(BrowserCredentialBinding {
                 account: Some(account).into(),
                 account_revision,
@@ -58,49 +62,44 @@ impl ManagementStore {
             }) {
                 return Err(Error::Conflict);
             }
-            browser_account(account)?;
+            let account = browser_account(account)?;
             let current =
-                credential::Entity::find_by_id((self.node_id.clone(), request.account_id.clone()))
-                    .one(&tx)
-                    .await?;
-            let revision = current.as_ref().map_or(0, |row| row.revision);
-            if current.is_some() && revision < 1 {
-                return Err(Error::Schema);
+                private_read_in(&tx, &crate::account_private::key(&request.account_id)).await?;
+            if current.state.binding != crate::account_private::identity(&account) {
+                return Err(PrivateError::BindingMismatch.into());
             }
-            if revision as u64 != request.expected_credential_revision {
+            if current.revision != request.expected_credential_revision {
                 return Err(Error::Conflict);
             }
-            let revision = revision.checked_add(1).ok_or(Error::Capacity)?;
+            if !matches!(current.phase, PrivatePhase::Missing | PrivatePhase::Ready) {
+                crate::account_private::require_ready(current.phase)?;
+            }
             // Validation and expiry are repeated after acquiring the original metadata lock.
             // The caller retains the matching registration mutex through this CAS and commit.
-            let previous = current.as_ref().and_then(|row| row.payload.as_deref());
+            let previous = current.ready_payload();
             if let Some(previous) = previous {
                 json_context(previous)?;
             }
             let payload =
                 declaration.apply_context(previous, refresh, trove_browser_contract::unix_ms()?)?;
             json_context(&payload)?;
-            credential::Entity::insert(credential::ActiveModel {
-                node_id: Set(self.node_id.clone()),
-                account_id: Set(request.account_id.clone()),
-                revision: Set(revision),
-                payload: Set(Some(payload)),
-            })
-            .on_conflict(
-                OnConflict::columns([credential::Column::NodeId, credential::Column::AccountId])
-                    .update_columns([credential::Column::Revision, credential::Column::Payload])
-                    .to_owned(),
+            let receipt = private_write_in(
+                &tx,
+                &PrivateWrite {
+                    key: crate::account_private::key(&request.account_id),
+                    command_id: refresh.request_id.clone(),
+                    expected_revision: request.expected_credential_revision,
+                    intent: PrivateIntent::Put(payload),
+                },
             )
-            .exec_without_returning(&tx)
             .await?;
-            Ok(CredentialStatus {
-                present: true,
-                revision: revision as u64,
-                ..Default::default()
-            })
+            Ok((
+                self.credential_state_in(&tx, &request.account_id).await?,
+                receipt.changed,
+            ))
         }
         .await;
-        finish(tx, result).await
+        self.finish_private(tx, result).await
     }
 }
 

@@ -21,14 +21,9 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            let credential = store::entities::credential::Entity::find_by_id((
-                self.node_id.clone(),
-                account_id.to_owned(),
-            ))
-            .one(&tx)
-            .await?
-            .ok_or(Error::NotFound)?;
-            if credential.revision as u64 != credential_revision || credential.payload.is_none() {
+            let credential = self.private_metadata_in(&tx, account_id).await?;
+            crate::account_private::require_ready(credential.phase)?;
+            if credential.revision != credential_revision {
                 return Err(Error::Conflict);
             }
             let now = now_ms()?;

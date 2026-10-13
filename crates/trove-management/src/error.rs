@@ -8,6 +8,12 @@ pub enum Error {
     Invalid(&'static str),
     #[error("browser credential declaration or material is invalid")]
     BrowserCredential(#[source] Arc<trove_browser_contract::Error>),
+    #[error(transparent)]
+    CredentialUnavailable(#[from] crate::account_private::CredentialUnavailable),
+    #[error(transparent)]
+    Private(#[from] weft_storage::account_private::PrivateError),
+    #[error("private state committed but owner invalidation failed")]
+    PrivateWake(#[source] Arc<connectrpc::ConnectError>),
     #[error("scan evidence rejected: {0}")]
     Evidence(&'static str),
     #[error("management identity or revision conflicts")]
@@ -184,6 +190,23 @@ impl Error {
             Self::Ingest(weft_ingest::Error::ContextPreparation(error)) => error.code,
             Self::Invalid(_) => C::InvalidArgument,
             Self::BrowserCredential(_) => C::InvalidArgument,
+            Self::CredentialUnavailable(_) => C::FailedPrecondition,
+            Self::PrivateWake(error) => error.code,
+            Self::Private(error) => match error {
+                weft_storage::account_private::PrivateError::Invalid => C::InvalidArgument,
+                weft_storage::account_private::PrivateError::Capacity => C::ResourceExhausted,
+                weft_storage::account_private::PrivateError::Conflict
+                | weft_storage::account_private::PrivateError::BindingMismatch
+                | weft_storage::account_private::PrivateError::CommandMismatch => C::Aborted,
+                weft_storage::account_private::PrivateError::PermissionDenied => {
+                    C::PermissionDenied
+                }
+                weft_storage::account_private::PrivateError::NotFound => C::NotFound,
+                weft_storage::account_private::PrivateError::InvalidPhase
+                | weft_storage::account_private::PrivateError::Bootstrapping
+                | weft_storage::account_private::PrivateError::Schema => C::FailedPrecondition,
+                weft_storage::account_private::PrivateError::Database => C::Internal,
+            },
             Self::Conflict | Self::Evidence(_) => C::Aborted,
             Self::NotFound => C::NotFound,
             Self::Disabled | Self::Schema => C::FailedPrecondition,

@@ -26,6 +26,19 @@ The platform socket serves existing Item/route/relay controls. File-byte reads
 use the same-instance Rust API below. macOS mounting is an explicit additional
 lifetime, described below; no HTTP player listener is added.
 
+Account-private RPCs use the same platform socket with an explicit host
+authorizer. The private OS boundary does not replace the per-account capability;
+ordinary Library access does not grant access to credentials. NAS uses its
+existing TLS listener and the same loaded bearer authorizer for both controls.
+
+After `listen()`, one automatic credential session observes explicitly configured
+browser bindings and the same Management/Owner. It adds no database or business
+owner. `browser_credential_states()` returns typed collection, saved/sync and
+authentication states; saved or synchronized data is not proof of website
+authentication. Browser permissions and account/profile/tab binding remain
+explicit prerequisites. A changed account or provider registration invalidates
+the current plan, and the old listener is joined before a replacement starts.
+
 `read_file(workspace_id, item_id, offset, length)` fixes app_id to `trove`,
 checks Item/Ready and uses the shared verified CAS reader (maximum 256 KiB).
 The P12 completion observer wakes the same Owner after SQL and cleanup,
@@ -34,7 +47,9 @@ not a commit acknowledgment. Sidecar fields remain P09 observations; JSON
 sidecars encountered in a directory are imported as ordinary immutable files.
 Names are real provider names or the explicit P17 source entry name.
 
-`close()` stops ordinary UDS admission. If a mount is active, it first drains
+`close()` first signals and joins automatic collection, accepted credential
+writes and browser listener removal while Management is still available. It then
+stops ordinary UDS admission. If a mount is active, it drains
 publisher syscalls and releases the publisher's mounted root descriptor, then
 requests that exact OS unmount, drains the shared mount host and joins its
 separate loopback listener. It then drains the UDS listeners, P17 executions

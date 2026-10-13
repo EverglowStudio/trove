@@ -206,8 +206,10 @@ async fn sqlite_services(root: &Path) -> Services {
     );
     let plugins = Arc::new(Host::new());
     let logging = Arc::new(Logging::open(root.join("logs"), "warn").unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    store.attach_owner(&owner);
     let management = Arc::new(Management::new(
-        ManagementStore::open(&platform).await.unwrap(),
+        store,
         platform.clone(),
         ingest.clone(),
         plugins.clone(),
@@ -364,16 +366,18 @@ async fn local_uds_needs_no_token_while_lan_uses_the_single_loaded_bearer() {
     let mut services = sqlite_services(root.path()).await;
     let mut config = input(root.path());
     private_tls(&config);
-    assert!(config.lan().unwrap().1.is_none());
+    let (_, private_authorize) = config.lan().unwrap();
+    assert_eq!(
+        private_authorize(&context(None)).unwrap_err().code,
+        ErrorCode::Unauthenticated
+    );
+    private_authorize(&context(Some(TOKEN))).unwrap();
     config.execution = Some(grant(services.owner.as_ref().unwrap().identity()));
     let (_, authorize) = config.lan().unwrap();
     let grant = config.execution.as_ref().unwrap();
     assemble(&mut services, grant);
     let controls = grant
-        .controls(
-            services.execution.as_ref().unwrap().clone(),
-            authorize.unwrap(),
-        )
+        .controls(services.execution.as_ref().unwrap().clone(), authorize)
         .unwrap();
     let intent = intent(&services).await;
     services

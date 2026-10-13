@@ -6,6 +6,8 @@ use trove_browser_contract::{
 };
 use uuid::Uuid;
 
+use super::{CredentialWatchBinding, CredentialWatchSnapshot, credential_watch};
+
 pub(super) const JS_MAX: u64 = (1_u64 << 53) - 1;
 
 /// Only these fixed, non-secret codes cross either transport or stderr.
@@ -125,6 +127,13 @@ pub(super) enum Request {
         target: Box<CredentialTarget>,
         expires_at_ms: u64,
     },
+    WatchCredentials {
+        version: u32,
+        request_id: String,
+        bindings: Vec<CredentialWatchBinding>,
+        /// Bounds setup only. The live local connection owns the subscription.
+        expires_at_ms: u64,
+    },
     Cancel {
         version: u32,
         request_id: String,
@@ -137,6 +146,7 @@ impl Request {
             Self::Probe { request_id, .. }
             | Self::Capture { request_id, .. }
             | Self::Credentials { request_id, .. }
+            | Self::WatchCredentials { request_id, .. }
             | Self::Cancel { request_id, .. } => request_id,
         }
     }
@@ -146,6 +156,7 @@ impl Request {
             Self::Probe { expires_at_ms, .. }
             | Self::Capture { expires_at_ms, .. }
             | Self::Credentials { expires_at_ms, .. } => Some(*expires_at_ms),
+            Self::WatchCredentials { expires_at_ms, .. } => Some(*expires_at_ms),
             Self::Cancel { .. } => None,
         }
     }
@@ -155,12 +166,20 @@ impl Request {
             Self::Probe { version, .. }
             | Self::Capture { version, .. }
             | Self::Credentials { version, .. }
+            | Self::WatchCredentials { version, .. }
             | Self::Cancel { version, .. } => *version,
         };
         if version != 1 {
             return Err(Error::InvalidRequest);
         }
         uuid(self.id())?;
+        if serde_json::to_vec(self)
+            .map_err(|_| Error::InvalidRequest)?
+            .len()
+            > super::MAX_CONTROL_BYTES
+        {
+            return Err(Error::ResourceExhausted);
+        }
         match self {
             Self::Probe {
                 page_url,
@@ -205,6 +224,14 @@ impl Request {
                 deadline(*expires_at_ms, time)
             }
             Self::Cancel { .. } => Ok(()),
+            Self::WatchCredentials {
+                bindings,
+                expires_at_ms,
+                ..
+            } => {
+                credential_watch::validate_bindings(bindings)?;
+                deadline(*expires_at_ms, time)
+            }
         }
     }
 
@@ -229,6 +256,7 @@ pub(super) enum Outcome {
     Tabs { tabs: Vec<Tab> },
     Capture { capture: Box<Capture> },
     Credentials { refresh: Box<CredentialRefresh> },
+    Watching,
     Error { code: Error },
 }
 
@@ -270,6 +298,7 @@ impl Reply {
             return Err(Error::Expired);
         }
         match (&self.result, request) {
+            (Outcome::Watching, Request::WatchCredentials { .. }) => Ok(()),
             (Outcome::Tabs { tabs }, Request::Probe { .. }) => {
                 let mut ids = HashSet::new();
                 if tabs.len() > super::MAX_TABS
@@ -341,4 +370,26 @@ impl Reply {
             _ => Err(Error::Protocol),
         }
     }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WatchFrame {
+    pub version: u32,
+    #[serde(rename = "type")]
+    pub kind: WatchKind,
+    pub snapshot: CredentialWatchSnapshot,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) enum WatchKind {
+    #[serde(rename = "credential_watch")]
+    CredentialWatch,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum BrowserFrame {
+    Result(Reply),
+    Watch(WatchFrame),
 }

@@ -6,7 +6,11 @@ pub mod proto {
 pub use proto::trove::management::v1 as api;
 
 #[cfg(unix)]
+pub mod account_private;
+#[cfg(unix)]
 pub mod browser_credentials;
+#[cfg(unix)]
+pub mod browser_watch;
 #[cfg(unix)]
 mod error;
 #[cfg(unix)]

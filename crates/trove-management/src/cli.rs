@@ -115,6 +115,13 @@ struct ListArgs {
 }
 #[derive(Subcommand)]
 enum CredentialCommand {
+    #[command(
+        subcommand,
+        about = "配置已授权 profile/tab 的自动采集；保存与同步不代表网站认证"
+    )]
+    Watch(BrowserWatchCommand),
+    #[command(subcommand, about = "可信本地账户共享配置；能力材料只经私有文件/stdin")]
+    Private(PrivateCredentialCommand),
     #[command(about = "通过原生浏览器连接更新所选 Provider 账号登录；无需连接码")]
     Browser {
         account_id: String,
@@ -135,19 +142,64 @@ enum CredentialCommand {
     },
     #[command(about = "stdin 读取类型化浏览器凭据更新 JSON；保存材料，不验证登录身份")]
     RefreshBrowser,
-    #[command(about = "stdin 读取账号 context JSON（不含 route）；仅保存本节点")]
+    #[command(about = "stdin 读取账号 context JSON（不含 route）；保存同库私有投影")]
     Put {
         account_id: String,
-        #[arg(long, help = "当前凭据版本；首次写入为 0")]
+        #[arg(long)]
         expected_revision: u64,
+        #[arg(long, help = "本次命令的固定 UUID；重试使用同一值")]
+        command_id: String,
+    },
+    #[command(about = "stdin 读取选定的完整 context；仅显式解决 Conflict")]
+    Resolve {
+        account_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        command_id: String,
+    },
+    #[command(about = "stdin 读取新 context；仅显式恢复 Deleted")]
+    Restore {
+        account_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        command_id: String,
     },
     Delete {
         account_id: String,
-        #[arg(long, help = "当前凭据版本；删除也推进版本并保留墓碑")]
+        #[arg(long)]
         expected_revision: u64,
+        #[arg(long)]
+        command_id: String,
     },
     Status {
         account_id: String,
+    },
+}
+#[derive(Subcommand)]
+enum BrowserWatchCommand {
+    #[command(about = "stdin 读取绑定与 expected_revision；enabled=false 停用，秘密不写入配置")]
+    Put,
+    #[command(about = "读取全部本地绑定及凭据保存/同步状态；网站认证始终另列")]
+    Status,
+}
+#[derive(Subcommand)]
+enum PrivateCredentialCommand {
+    #[command(about = "读取 GrantRequest；能力输出到新建的 0600 文件，不输出到终端")]
+    Issue {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    #[command(about = "读取完整 AcceptBinding；同一事务接纳 UUID/身份并开始 Bootstrap")]
+    Accept {
+        #[arg(long)]
+        input: Option<PathBuf>,
+    },
+    Revoke {
+        grant_id: String,
     },
 }
 #[derive(Subcommand)]
@@ -318,6 +370,27 @@ fn stdin_bytes(limit: usize) -> Result<Vec<u8>, Failure> {
         .map_err(|_| Failure::Local("无法读取 stdin"))?;
     if bytes.len() > limit {
         return Err(Failure::Local("stdin 超出输入预算"));
+    }
+    Ok(bytes)
+}
+fn private_input(path: Option<&std::path::Path>) -> Result<Vec<u8>, Failure> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = path else {
+        return stdin_bytes(64 * 1024);
+    };
+    let file = std::fs::File::open(path).map_err(|_| Failure::Local("无法读取私有输入文件"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| Failure::Local("无法检查私有输入文件"))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(Failure::Local("私有输入必须是仅当前用户可访问的普通文件"));
+    }
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::Local("无法读取私有输入文件"))?;
+    if bytes.len() > 64 * 1024 {
+        return Err(Failure::Local("私有输入超出预算"));
     }
     Ok(bytes)
 }
@@ -568,6 +641,42 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             }
         ),
         Command::ResolveLocal => call!(resolve_local_source, stdin_json::<ResolveLocal>()?),
+        Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::Put)) => {
+            let binding = client
+                .put_browser_watch_binding(stdin_json::<PutBrowserWatchBindingRequest>()?)
+                .await?
+                .into_owned();
+            output(&serde_json::json!({
+                "event": "browser_watch_configured",
+                "binding": binding,
+                "site_authentication": "unverified"
+            }))
+        }
+        Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::Status)) => {
+            let configured = client
+                .list_browser_watch_bindings(Empty::default())
+                .await?
+                .into_owned();
+            let mut bindings = Vec::with_capacity(configured.bindings.len());
+            for binding in configured.bindings {
+                let credential = client
+                    .credential_state(AccountKey {
+                        account_id: binding.binding.account_id.clone(),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_owned();
+                bindings.push(serde_json::json!({
+                    "binding": binding,
+                    "saved": credential.present,
+                    "credential": credential,
+                    "site_authentication": "unverified"
+                }));
+            }
+            output(
+                &serde_json::json!({"event": "browser_watch_configuration_status", "bindings": bindings}),
+            )
+        }
         Command::Credential(CredentialCommand::Browser {
             account_id,
             extension_origin,
@@ -608,11 +717,41 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Credential(CredentialCommand::Put {
             account_id,
             expected_revision,
+            command_id,
         }) => call!(
             put_credential,
             CredentialWrite {
                 account_id,
                 expected_revision,
+                command_id,
+                context_json: stdin_bytes(64 * 1024)?,
+                ..Default::default()
+            }
+        ),
+        Command::Credential(CredentialCommand::Resolve {
+            account_id,
+            expected_revision,
+            command_id,
+        }) => call!(
+            resolve_credential,
+            CredentialWrite {
+                account_id,
+                expected_revision,
+                command_id,
+                context_json: stdin_bytes(64 * 1024)?,
+                ..Default::default()
+            }
+        ),
+        Command::Credential(CredentialCommand::Restore {
+            account_id,
+            expected_revision,
+            command_id,
+        }) => call!(
+            restore_credential,
+            CredentialWrite {
+                account_id,
+                expected_revision,
+                command_id,
                 context_json: stdin_bytes(64 * 1024)?,
                 ..Default::default()
             }
@@ -620,11 +759,70 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Credential(CredentialCommand::Delete {
             account_id,
             expected_revision,
+            command_id,
         }) => call!(
             delete_credential,
             CredentialDelete {
                 account_id,
                 expected_revision,
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Issue {
+            input,
+            output: path,
+        })) => {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Reserve the private destination before issuing a capability.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|_| Failure::Local("无法新建私有能力文件"))?;
+            let response = client
+                .issue_private_grant(PrivateAccountInput {
+                    private_json: private_input(input.as_deref())?,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            if response.private_json.len() > 64 * 1024 {
+                return Err(Failure::Local("能力响应超出预算"));
+            }
+            let _: trove_management::account_private::GrantReceipt =
+                serde_json::from_slice(&response.private_json)
+                    .map_err(|_| Failure::Local("能力响应无效"))?;
+            file.write_all(&response.private_json)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| Failure::Local("无法保存私有能力文件"))?;
+            Ok(())
+        }
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Accept {
+            input,
+        })) => {
+            let response = client
+                .accept_private_binding(PrivateAccountInput {
+                    private_json: private_input(input.as_deref())?,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            if response.private_json.len() > 64 * 1024 {
+                return Err(Failure::Local("接纳响应超出预算"));
+            }
+            let receipt: trove_management::account_private::BindingReceipt =
+                serde_json::from_slice(&response.private_json)
+                    .map_err(|_| Failure::Local("接纳响应无效"))?;
+            output(&receipt)
+        }
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Revoke {
+            grant_id,
+        })) => call!(
+            revoke_private_grant,
+            PrivateGrantKey {
+                grant_id,
                 ..Default::default()
             }
         ),
@@ -1068,7 +1266,7 @@ mod credential_arguments {
 
     #[test]
     fn writes_require_explicit_expected_revision() {
-        for command in ["put", "delete"] {
+        for command in ["put", "delete", "resolve", "restore"] {
             let args = [
                 "trove",
                 "--socket",
@@ -1078,14 +1276,25 @@ mod credential_arguments {
                 "account",
             ];
             assert!(Cli::try_parse_from(args).is_err());
-            let cli =
-                Cli::try_parse_from(args.into_iter().chain(["--expected-revision", "0"])).unwrap();
+            let cli = Cli::try_parse_from(args.into_iter().chain([
+                "--expected-revision",
+                "0",
+                "--command-id",
+                "00000000-0000-4000-8000-000000000001",
+            ]))
+            .unwrap();
             assert!(matches!(
                 cli.command,
                 Command::Credential(CredentialCommand::Put {
                     expected_revision: 0,
                     ..
                 }) | Command::Credential(CredentialCommand::Delete {
+                    expected_revision: 0,
+                    ..
+                }) | Command::Credential(CredentialCommand::Resolve {
+                    expected_revision: 0,
+                    ..
+                }) | Command::Credential(CredentialCommand::Restore {
                     expected_revision: 0,
                     ..
                 })

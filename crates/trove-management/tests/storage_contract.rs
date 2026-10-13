@@ -43,6 +43,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
             &account_id,
             0,
             br#"{"credentials":{"token":"private-fixture-only"}}"#.to_vec(),
+            &::uuid::Uuid::new_v4().to_string(),
         )
         .await
         .unwrap();
@@ -66,10 +67,10 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
         .await
         .unwrap();
     assert_eq!(imported.record, receipt.record);
-    assert_eq!(
-        replica.credential_state(&account_id).await.unwrap(),
-        CredentialStatus::default()
-    );
+    let missing = replica.credential_state(&account_id).await.unwrap();
+    assert!(!missing.present);
+    assert_eq!(missing.revision, 0);
+    assert_eq!(missing.phase, CredentialPhase::Missing);
     drop(replica);
     remote.close().await.unwrap();
     drop(store);
@@ -85,7 +86,10 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
     let mut changed = command.clone();
     changed.expected_revision = 1;
     assert!(matches!(store.mutate(changed).await, Err(Error::Conflict)));
-    let deleted = store.delete_credential(&account_id, 1).await.unwrap();
+    let deleted = store
+        .delete_credential(&account_id, 1, &::uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
     assert!(!deleted.present);
     assert_eq!(deleted.revision, 2);
     drop(store);
@@ -94,12 +98,26 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
     let store = ManagementStore::open(&platform).await.unwrap();
     assert_eq!(store.credential_state(&account_id).await.unwrap(), deleted);
     assert!(matches!(
-        store.put_credential(&account_id, 0, b"{}".to_vec()).await,
-        Err(Error::Conflict)
+        store
+            .put_credential(
+                &account_id,
+                0,
+                b"{}".to_vec(),
+                &::uuid::Uuid::new_v4().to_string()
+            )
+            .await,
+        Err(Error::Private(
+            weft_storage::account_private::PrivateError::Conflict
+        ))
     ));
     assert_eq!(
         store
-            .put_credential(&account_id, 2, b"{}".to_vec())
+            .restore_credential(
+                &account_id,
+                2,
+                b"{}".to_vec(),
+                &::uuid::Uuid::new_v4().to_string()
+            )
             .await
             .unwrap()
             .revision,
@@ -277,13 +295,23 @@ async fn existing_schema_is_rejected_without_repair_and_context_is_not_business_
         .unwrap();
     assert!(
         store
-            .put_credential(&account_id, 0, br#"{"route":{"kind":"direct"}}"#.to_vec())
+            .put_credential(
+                &account_id,
+                0,
+                br#"{"route":{"kind":"direct"}}"#.to_vec(),
+                &::uuid::Uuid::new_v4().to_string()
+            )
             .await
             .is_err()
     );
     assert!(
         store
-            .put_credential(&account_id, 0, vec![b' '; 65537])
+            .put_credential(
+                &account_id,
+                0,
+                vec![b' '; 65537],
+                &::uuid::Uuid::new_v4().to_string()
+            )
             .await
             .is_err()
     );
