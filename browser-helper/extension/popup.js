@@ -1,6 +1,7 @@
 import { ENDPOINT, networkUrl, submitCapture } from "./protocol.js";
 import { CredentialFlow } from "./credential-flow.js";
 import { credentialPermissions } from "./credential-rules.js";
+import { sitePermissionRequest } from "./site-permissions.js";
 import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.js";
 
 const element = (id) => document.getElementById(id);
@@ -12,7 +13,24 @@ let receipt;
 let controller;
 let pairing;
 let mode = "media";
+let scanning = false;
+let mediaPermission = null, permissionRevision = 0;
 const credentials = new CredentialFlow();
+
+async function refreshMediaPermission() {
+  const revision = ++permissionRevision, selected = snapshot;
+  mediaPermission = null;
+  if (!selected) return;
+  const granted = await chrome.permissions.contains({ permissions: ["cookies"], origins: [`${networkUrl(selected.url).origin}/*`] });
+  if (revision === permissionRevision && selected === snapshot) mediaPermission = granted;
+}
+
+async function refreshPermissions() {
+  const operation = Promise.allSettled([refreshMediaPermission(), credentials.refreshPermission()]);
+  renderControls();
+  await operation;
+  renderControls();
+}
 
 function validatedReceipt(value) {
   const fields = ["version", "capture_id", "page_id", "media_ids", "expires_at_ms", "state"];
@@ -30,10 +48,11 @@ function validatedReceipt(value) {
 }
 
 function renderControls() {
-  const busy = Boolean(controller) || credentials.busy;
+  const busy = scanning || Boolean(controller) || credentials.busy;
   const locked = busy || Boolean(pending) || credentials.locked;
   for (const id of ["forget", "token", "connect", "mode"]) element(id).disabled = locked;
   for (const id of ["scan", "session"]) element(id).disabled = locked || mode !== "media";
+  if (snapshot && mediaPermission === null) element("session").disabled = true;
   for (const checkbox of element("media").querySelectorAll("input")) {
     checkbox.disabled = locked || mode !== "media";
     if (pending) checkbox.checked = pending.selection.includes(Number(checkbox.value));
@@ -55,7 +74,8 @@ function renderControls() {
     "credential-remote": target?.remote_id, "credential-provider": target?.provider,
     "credential-node": target?.node_id, "credential-origin": credentials.tab?.origin
       ?? (credentials.pending?.session_id === target?.session_id ? "No new capture; query the original request." : "Open the authorized provider's HTTPS page."),
-    "credential-permissions": target && credentials.tab ? credentialPermissions(target.collection, credentials.tab.origin).origins.join(", ") : "",
+    "credential-permissions": target && credentials.tab
+      ? `${credentialPermissions(target.collection, credentials.tab.origin).origins.join(", ")} · ${credentials.permissionGranted === null ? "Checking permissions" : credentials.permissionGranted ? "Already authorized" : "Permission required; approval covers all HTTP/HTTPS sites"}` : "",
     "credential-expiry": target ? new Date(target.expires_at_ms).toLocaleString() : ""
   })) element(id).textContent = value ?? "";
   element("update-credentials").disabled = busy || Boolean(pending) || mode !== "credentials" || !credentials.canUpdate;
@@ -77,6 +97,11 @@ function renderControls() {
 }
 
 function blockPendingEdit() {
+  if (scanning) {
+    renderControls();
+    status("Wait for the page scan to finish.");
+    return true;
+  }
   if (!pending && !controller && !credentials.locked) return false;
   renderControls();
   status(pending || controller ? "Confirm the original handoff's result before changing its selection, sign-in authorization or connection."
@@ -85,7 +110,7 @@ function blockPendingEdit() {
 }
 
 async function credentialAction(action) {
-  if (pending || controller || credentials.busy) return;
+  if (scanning || pending || controller || credentials.busy) return;
   const operation = action();
   renderControls();
   await operation;
@@ -106,6 +131,8 @@ if (credentials.pending) {
   status("Check the original sign-in update result. Reopening does not submit another update.");
 }
 renderControls();
+chrome.permissions.onAdded.addListener(refreshPermissions);
+chrome.permissions.onRemoved.addListener(refreshPermissions);
 
 element("mode").addEventListener("change", async () => {
   if (blockPendingEdit()) return;
@@ -153,7 +180,7 @@ element("forget").addEventListener("click", async () => {
 });
 
 element("copy-receipt").addEventListener("click", async () => {
-  if (controller || pending || credentials.locked || mode !== "media" || !receipt) return;
+  if (scanning || controller || pending || credentials.locked || mode !== "media" || !receipt) return;
   const current = receipt;
   const text = element("receipt-details").value;
   if (text !== JSON.stringify(current, null, 2)) return;
@@ -167,13 +194,14 @@ element("copy-receipt").addEventListener("click", async () => {
 
 element("scan").addEventListener("click", async () => {
   if (blockPendingEdit() || mode !== "media") return;
+  scanning = true;
+  renderControls();
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (blockPendingEdit() || mode !== "media") return;
     if (!tab?.id || !tab.url) throw new Error("Open a regular web page first.");
     const scanner = scannerFor(tab.url);
     const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: scanner });
-    if (blockPendingEdit() || mode !== "media") return;
+    // Replace the snapshot and its selection together before any further await.
     snapshot = result.result;
     tabId = tab.id;
     pending = undefined;
@@ -187,19 +215,22 @@ element("scan").addEventListener("click", async () => {
       element("media").append(label);
     }
     renderControls();
+    await refreshMediaPermission();
     status(snapshot.media.length ? "Choose files to send." : "No complete media URLs found. Streaming playlists and blob media need a site provider.");
   } catch { status("Could not scan this page. Open a regular web page and try again."); }
+  finally { scanning = false; renderControls(); }
 });
 
 element("session").addEventListener("change", async () => {
   if (blockPendingEdit() || mode !== "media") return;
   if (!element("session").checked) return;
   if (!snapshot) { element("session").checked = false; status("Scan the page first."); return; }
-  const origin = networkUrl(snapshot.url).origin;
   try {
-    const granted = await chrome.permissions.request({ permissions: ["cookies"], origins: [`${origin}/*`] });
+    if (mediaPermission === null) throw new Error();
+    const granted = mediaPermission || await chrome.permissions.request(sitePermissionRequest());
     if (blockPendingEdit() || mode !== "media") return;
     if (!granted) { element("session").checked = false; status("Cookie permission was not granted."); }
+    else { mediaPermission = true; status("Sign-in access is already authorized. Cookies are read only when you Send."); }
   } catch {
     if (blockPendingEdit() || mode !== "media") return;
     element("session").checked = false;
@@ -211,7 +242,7 @@ element("media").addEventListener("change", () => { blockPendingEdit(); });
 
 
 element("send").addEventListener("click", async () => {
-  if (controller || credentials.locked || mode !== "media") return;
+  if (scanning || controller || credentials.locked || mode !== "media") return;
   controller = new AbortController();
   receipt = undefined;
   renderControls();

@@ -5,8 +5,10 @@ This directly loadable Manifest V3 extension connects to Trove automatically usi
 Install the user-level `com.everglow.trove.browser` host for this extension ID once.
 After Chrome has granted a site's access, Trove requests the exact open page without
 copying a connection code or clicking Scan and Send. The popup shows connection
-status and supplies Chrome's one-time **Allow this site** gesture. New extension
-permissions still require Chrome approval. No npm build is required.
+status and supplies Chrome's one-time **Allow all HTTP/HTTPS sites** gesture.
+It requests exactly `http://*/*`, `https://*/*`, `cookies` and `webRequest` together;
+it does not request `<all_urls>`, file/FTP access or other optional APIs.
+New extension permissions still require Chrome approval. No npm build is required.
 
 The module service worker keeps one native port and reconnects the transport after
 disconnection. It never replays an operation. A persistent random profile UUID
@@ -51,9 +53,10 @@ are presentation only. Rust computes the stable target IDs. A site-specific
 provider is needed for API discovery, signed-link renewal, segmented media or
 stable remote task identity.
 
-Sign-in capture is optional and off by default. Enabling it requests the
-[cookies API and exact site permission](https://developer.chrome.com/docs/extensions/reference/api/cookies)
-under a user gesture. Only Send reads cookies for the page and each selected media
+Sign-in capture is optional and off by default. Enabling it checks the existing
+site/cookies grant; if missing, its user gesture requests the same HTTP/HTTPS and
+sign-in permissions described above. Existing access does not prompt again.
+Only Send reads cookies for the page and each selected media
 URL on the scanned page's exact origin, using that tab's cookie store. Page-session
 headers have their own scope for site adapters. Cross-origin media gets
 no page cookies. Only unpartitioned cookies are supported; any returned partitioned
@@ -118,25 +121,33 @@ Rules and declaration digests do not grant Chrome permissions. A missing grant
 ends the native request with `permission_required` before collection. The service
 worker keeps only this request's validated non-secret collection plan in memory
 until its deadline, another request or disconnection. The popup shows the plan and
-its exact permission ranges before **Allow this site**. That actual user gesture
-only grants access; it neither collects nor replays the failed request. Start a new
+its exact collection ranges independently of the broader Chrome grant.
+**Allow all HTTP/HTTPS sites** includes both existing optional collection APIs,
+`cookies` and `webRequest`, so moving from a cookie provider to a dynamic-header
+provider does not require another site grant. The request runs directly in the
+click handler, without awaiting a permission lookup first. That user gesture only
+grants access; it neither collects nor replays the failed request. Start a new
 authorization in Trove afterwards. Opening the popup never requests permission.
+The popup uses Chrome's actual `permissions.contains` results and refreshes on
+`onAdded`/`onRemoved`. Complete access shows **Already authorized** and disables
+repeat approval. A pre-existing site grant is shown as authorized separately from
+the optional, still incomplete all-website grant. Manual collection uses existing
+required access without requesting it again.
 Ordinary page Probe/List remains independent of credential declarations.
 
-Chrome requires `cookies` and the exact page origin. Cookie capabilities also
-request exact parent domains up to the declared cookie root, in both HTTP and
+Collection still checks `cookies` and the exact page origin. Cookie capabilities
+also check exact parent domains up to the declared cookie root, in both HTTP and
 HTTPS schemes: Chrome filters each cookie using its domain and Secure attribute,
 even when a non-Secure cookie accompanies an HTTPS page. Collection still uses
 the authorized HTTPS page URL and its exact cookie store; these grants do not
 send a request or transmit credentials over HTTP. Sibling subdomains and public
-suffixes are not requested. Dynamic-header providers also
-require optional `webRequest`; the popup displays every requested origin before
-the **Allow this site** gesture. Enable the sign-in checkbox for this grant.
-The manifest's existing optional HTTP/HTTPS wildcard declarations serve generic
-page capture; the code never requests a wildcard grant or all-site access.
-Dynamic-header origins below remain exact `https://HOST/*` grants. Alternatives
-refer to the selected page, not a simultaneous grant of every alias. Cookie-only
-grants include the exact ancestors described above, never wildcard hostnames.
+suffixes are not added to collection scopes. Dynamic-header providers also check
+`webRequest` and their exact declared API origins. The broad Chrome grant does not
+create account bindings, choose other tabs, widen a declaration or install an
+unbounded observer. The original profile/account/tab/rule checks and cancellation
+remain in force. Dynamic-header scopes below remain exact `https://HOST/*` checks.
+Alternatives refer to the selected page, not simultaneous collection from every
+alias. Cookie collection scopes include only the exact ancestors described above.
 
 top-frame tab, its page initiator, and the fixed provider API path during this one
 authorization. Keep the page open and use the website normally if it has no current

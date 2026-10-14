@@ -2,6 +2,7 @@ import { boundedJson } from "./protocol.js";
 import { CredentialError, exact, fail, time, uuid } from "./credential-values.js";
 import { credentialStore } from "./credential-cookies.js";
 import { credentialPermissions } from "./credential-rules.js";
+import { sitePermissionRequest } from "./site-permissions.js";
 import { collectCredentialMaterials, credentialTab, prepareSessionRefresh, validateCredentialTarget } from "./credentials.js";
 
 const ENDPOINT = "http://127.0.0.1:19281/v1/browser";
@@ -78,18 +79,32 @@ export class CredentialFlow {
   pending;
   receipt;
   busy = false;
+  permissionGranted = null;
   unknown = false;
   message = "Select Update site sign-in to see the exact Trove target before granting site access.";
   #token;
   #restored = false;
+  #permissionRevision = 0;
 
   get locked() {
     return this.busy || this.#lockedPending();
   }
 
   get canUpdate() {
-    return Boolean(this.#restored && !this.locked && this.target?.expires_at_ms > Date.now() && this.tab
+    return Boolean(this.#restored && !this.locked && this.permissionGranted !== null
+      && this.target?.expires_at_ms > Date.now() && this.tab
       && this.pending?.session_id !== this.target.session_id);
+  }
+
+  async refreshPermission() {
+    const revision = ++this.#permissionRevision;
+    const target = this.target, tab = this.tab;
+    this.permissionGranted = null;
+    if (!target || !tab) return;
+    const granted = await chrome.permissions.contains(credentialPermissions(target.collection, tab.origin));
+    if (revision === this.#permissionRevision && target === this.target && tab === this.tab) {
+      this.permissionGranted = granted;
+    }
   }
 
   async #run(operation) {
@@ -140,6 +155,7 @@ export class CredentialFlow {
         return;
       }
       this.tab = await activeTab(target.collection);
+      await this.refreshPermission();
       this.message = "Review the account, provider, node and current site. Update reads this tab’s site session after cookie permission.";
     });
   }
@@ -158,9 +174,10 @@ export class CredentialFlow {
     const token = this.#token;
     return this.#run(async () => {
       validateCredentialTarget(target);
-      // This is the first async API in the click path: preserve the user gesture.
+      // Inspect/permission events check contains before enabling the click. If a
+      // grant is needed, keep request as the first async API in that gesture.
       const permission = credentialPermissions(target.collection, tab.origin);
-      const granted = await chrome.permissions.request(permission);
+      const granted = this.permissionGranted || await chrome.permissions.request(sitePermissionRequest());
       if (!granted) fail("Site cookie permission was not granted. No update was sent.");
       await sameTab(tab, target.collection);
       const requestId = crypto.randomUUID();

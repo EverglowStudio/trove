@@ -10,11 +10,11 @@
     <div id="account-status-list"></div>
     <p class="detail account-auth-note">Saving and device sync do not verify website sign-in.</p>
   </section>
-  <p class="detail">Allow the displayed site access, then start a new capture or sign-in request in Trove. Granting permission does not retry a failed request.</p>
+  <p class="detail">Allow all HTTP/HTTPS websites, cookies and request observation once. Trove still collects only the accounts, tabs and site rules you authorize. Granting permission does not start collection or retry a failed request.</p>
   <p id="native-site"></p>
   <pre id="native-collection" class="detail" hidden></pre>
-  <label class="consent"><input id="native-session" type="checkbox"> Allow site sign-in cookies and required session fields when Trove requests them</label>
-  <button id="native-permission" type="button" disabled>Allow this site</button>
+  <p id="native-access" role="status" aria-live="polite">Checking Chrome permissions…</p>
+  <button id="native-permission" type="button" disabled>Allow all HTTP/HTTPS sites</button>
   <details id="manual-tools">
   <summary>Account sign-in updates and manual selections</summary>
   <p>Choose media capture or explicitly update a Trove account's site sign-in.</p>
