@@ -1454,7 +1454,7 @@ dependencies = [
 [[package]]
 name = "weft-route-client"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=b0fff532385fa03bb9b7f922f0ff6fba933b9361#b0fff532385fa03bb9b7f922f0ff6fba933b9361"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=c60855997f2b1b9b2ef9da8e5d92afd5ff5d8222#c60855997f2b1b9b2ef9da8e5d92afd5ff5d8222"
 dependencies = [
  "bytes",
  "reqwest",
