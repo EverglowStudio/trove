@@ -13,14 +13,38 @@ use super::{
     Config, CredentialWatchSnapshot, Error, MAX_CLIENTS, MAX_CONTROL_BYTES, MAX_FRAME_BYTES,
     MAX_REQUESTS, framing, local,
     wire::{
-        self, BrowserFrame, Connected, ConnectedKind, Hello, Outcome, Reply, Request, WatchFrame,
-        WatchKind,
+        self, BrowserFrame, Connected, ConnectedKind, Hello, NativeMessage, Outcome, Reply,
+        Request, WatchFrame, WatchKind,
     },
 };
+
+mod status;
+
+struct Outgoing {
+    message: NativeMessage,
+    delivered: Option<oneshot::Sender<Result<(), Error>>>,
+}
+
+impl From<Request> for Outgoing {
+    fn from(request: Request) -> Self {
+        Self {
+            message: NativeMessage::Request(request),
+            delivered: None,
+        }
+    }
+}
 
 const WINDOW: Duration = Duration::from_millis(trove_browser_contract::MAX_LIFETIME_MS);
 
 enum Command {
+    Status {
+        owner: Uuid,
+        frame: super::CredentialStatusFrame,
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+    StatusEnded {
+        owner: Uuid,
+    },
     Start {
         owner: Uuid,
         request: Request,
@@ -54,10 +78,10 @@ struct Watching {
 }
 
 impl Pending {
-    fn cancel(&mut self, writer: &mpsc::Sender<Request>, code: Error) -> Result<(), Error> {
+    fn cancel(&mut self, writer: &mpsc::Sender<Outgoing>, code: Error) -> Result<(), Error> {
         if self.failure.is_none() {
             writer
-                .try_send(self.request.cancel())
+                .try_send(self.request.cancel().into())
                 .map_err(|_| Error::Disconnected)?;
             self.failure = Some(code);
         }
@@ -78,11 +102,18 @@ async fn connection(
     )
     .await
     .map_err(|_| Error::Expired)??;
-    let request: Request =
+    let message: NativeMessage =
         tokio::time::timeout(WINDOW, framing::read(&mut reader, MAX_CONTROL_BYTES))
             .await
             .map_err(|_| Error::Expired)??
             .ok_or(Error::Disconnected)?;
+    let request = match message {
+        NativeMessage::Request(request) => request,
+        NativeMessage::Status(frame) => {
+            return status::connection(reader, writer, &connected.browser_id, commands, frame)
+                .await;
+        }
+    };
     if matches!(request, Request::Cancel { .. }) {
         return Err(Error::Protocol);
     }
@@ -218,7 +249,12 @@ where
     let mut endpoint = local::Endpoint::bind(&config, &hello.browser_id)?;
     let stop = CancellationToken::new();
     let (incoming_tx, mut incoming) = mpsc::channel(8);
-    let (outgoing, mut outgoing_rx) = mpsc::channel::<Request>(8);
+    let (outgoing, mut outgoing_rx) = mpsc::channel::<Outgoing>(8);
+    let mut publication = status::Publication::new(hello.browser_id.clone());
+    // A newly connected extension must never retain a previous host's cards.
+    outgoing
+        .try_send(publication.initial()?)
+        .map_err(|_| Error::Disconnected)?;
     let mut io_tasks = JoinSet::new();
     let read_stop = stop.clone();
     io_tasks.spawn(async move {
@@ -250,7 +286,10 @@ where
             tokio::select! {
                 biased;
                 _ = write_stop.cancelled() => return Ok(()),
-                result = framing::write(&mut writer, &request, MAX_CONTROL_BYTES) => result?,
+                result = framing::write(&mut writer, &request.message, MAX_CONTROL_BYTES) => {
+                    if let Some(delivered) = request.delivered { let _ = delivered.send(result); }
+                    result?;
+                },
             }
         }
     });
@@ -312,7 +351,7 @@ where
                         if !matches!(active.request, Request::WatchCredentials { .. }) { return Err(Error::Protocol); }
                         let failure = active.failure.or(validation.err());
                         if let Some(code) = failure {
-                            outgoing.try_send(active.request.cancel()).map_err(|_| Error::Disconnected)?;
+                            outgoing.try_send(active.request.cancel().into()).map_err(|_| Error::Disconnected)?;
                             active.failure = Some(code);
                             continue;
                         }
@@ -341,6 +380,10 @@ where
                 }
                 command = commands.recv() => {
                     match command.ok_or(Error::Disconnected)? {
+                        Command::Status { owner, frame, reply } => {
+                            publication.accept(owner, frame, reply, &outgoing)?;
+                        },
+                        Command::StatusEnded { owner } => publication.ended(owner, &outgoing)?,
                         Command::Start { owner, request, reply, observation } => {
                             let time = wire::now()?;
                             recent.retain(|_, expiry| *expiry > time);
@@ -356,7 +399,7 @@ where
                                 continue;
                             }
                             recent.insert(request.id().to_owned(), request.expiry().ok_or(Error::Protocol)?);
-                            outgoing.try_send(request.clone()).map_err(|_| Error::Disconnected)?;
+                            outgoing.try_send(request.clone().into()).map_err(|_| Error::Disconnected)?;
                             pending = Some(Pending { owner, request, reply, failure: None, observation });
                         }
                         Command::Cancel { owner, request_id } => {
@@ -366,7 +409,7 @@ where
                             if let Some(observer) = &mut watching
                                 && observer.owner == owner && observer.request.id() == request_id && !observer.cancelled
                             {
-                                outgoing.try_send(observer.request.cancel()).map_err(|_| Error::Disconnected)?;
+                                outgoing.try_send(observer.request.cancel().into()).map_err(|_| Error::Disconnected)?;
                                 observer.cancelled = true;
                             }
                         }

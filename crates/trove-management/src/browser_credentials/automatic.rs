@@ -15,6 +15,7 @@ use super::{dto, receipt_code};
 use crate::{Management, api, browser_watch::BrowserWatchBindingRecord};
 
 mod profile;
+mod status;
 
 type Result<T> = std::result::Result<T, AutomaticError>;
 type Completion = futures::future::Shared<BoxFuture<'static, Result<()>>>;
@@ -141,6 +142,8 @@ impl AutomaticSession {
             directory: native_directory,
             stop: stop.clone(),
             state: state.clone(),
+            publications_changed: state.subscribe(),
+            publications: BTreeMap::new(),
             profiles: BTreeMap::new(),
         };
         let task = tokio::spawn(worker.run());
@@ -207,6 +210,8 @@ struct Worker {
     directory: PathBuf,
     stop: CancellationToken,
     state: watch::Sender<AutomaticSnapshot>,
+    publications_changed: watch::Receiver<AutomaticSnapshot>,
+    publications: BTreeMap<String, status::Publisher>,
     profiles: BTreeMap<String, Running>,
 }
 
@@ -227,24 +232,44 @@ impl Worker {
                 }
             }
         });
+        // Keep display connections alive through the actual listener/write drain.
+        // Only then clear the cards, flush the terminal frame and join every owner.
+        let failure = result
+            .as_ref()
+            .err()
+            .map(|error| status::failure(&error.public()));
+        for publisher in self.publications.values() {
+            publisher.close(failure);
+        }
+        for (_, publisher) in std::mem::take(&mut self.publications) {
+            result = AutomaticError::combine(result, joined(publisher.task.await));
+        }
+        self.state
+            .send_modify(|state| state.failure = result.as_ref().err().map(AutomaticError::public));
         result
     }
 
     async fn observe(&mut self) -> Result<()> {
         self.check_owner()?;
         self.reload().await?;
+        self.publish().await?;
         loop {
             enum Event {
                 Stop,
                 Changed(std::result::Result<(), watch::error::RecvError>),
                 Ended(String, Result<()>),
+                DisplayChanged,
+                DisplayEnded(String, Result<()>),
             }
             let active = !self.profiles.is_empty();
+            let publishing = !self.publications.is_empty();
             let event = tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => Event::Stop,
                 ended = ended(&mut self.profiles), if active => Event::Ended(ended.0, ended.1),
                 changed = self.changes.changed() => Event::Changed(changed),
+                ended = publication_ended(&mut self.publications), if publishing => Event::DisplayEnded(ended.0, ended.1),
+                _ = self.publications_changed.changed() => Event::DisplayChanged,
             };
             match event {
                 Event::Stop => return Ok(()),
@@ -260,8 +285,19 @@ impl Worker {
                     self.profiles.remove(&id);
                     result?;
                 }
+                Event::DisplayEnded(id, result) => {
+                    self.publications.remove(&id);
+                    result?;
+                    // A display worker only completes after an owned close.
+                    return Err(NativeError::Protocol.into());
+                }
+                Event::DisplayChanged => {
+                    self.publish().await?;
+                    continue;
+                }
             }
             self.reload().await?;
+            self.publish().await?;
         }
     }
 
@@ -270,6 +306,57 @@ impl Worker {
             .borrow_and_update()
             .clone()
             .map_err(|error| AutomaticError::Owner(Arc::new(error)))
+    }
+
+    async fn publish(&mut self) -> Result<()> {
+        use trove_browser_helper::native::{CredentialHostState, CredentialStatusSnapshot};
+        let snapshot = self.publications_changed.borrow_and_update().clone();
+        let mut latest = BTreeMap::<String, (String, CredentialStatusSnapshot)>::new();
+        for binding in &snapshot.bindings {
+            let config = &binding.binding.binding;
+            let (_, projection) = latest.entry(config.browser_id.clone()).or_insert_with(|| {
+                (
+                    config.extension_origin.clone(),
+                    CredentialStatusSnapshot::cleared(CredentialHostState::Live),
+                )
+            });
+            projection
+                .bindings
+                .push(status::binding(&self.management, binding).await?);
+        }
+        let retired: Vec<_> = self
+            .publications
+            .iter()
+            .filter_map(|(id, previous)| {
+                (!latest
+                    .get(id)
+                    .is_some_and(|(origin, _)| origin == &previous.origin))
+                .then_some(id.clone())
+            })
+            .collect();
+        for id in &retired {
+            self.publications[id].close(None);
+        }
+        let mut cleanup = Ok(());
+        for id in retired {
+            if let Some(publisher) = self.publications.remove(&id) {
+                cleanup = AutomaticError::combine(cleanup, joined(publisher.task.await));
+            }
+        }
+        cleanup?;
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        for (id, (origin, projection)) in latest {
+            if let Some(publisher) = self.publications.get(&id) {
+                publisher.replace(projection);
+            } else {
+                let publisher =
+                    status::Publisher::start(&self.directory, id.clone(), origin, projection)?;
+                self.publications.insert(id, publisher);
+            }
+        }
+        Ok(())
     }
 
     async fn reload(&mut self) -> Result<()> {
@@ -359,6 +446,15 @@ impl Worker {
 async fn ended(profiles: &mut BTreeMap<String, Running>) -> (String, Result<()>) {
     let waiting = profiles.iter_mut().map(|(id, profile)| {
         async move { (id.clone(), joined((&mut profile.task).await)) }.boxed()
+    });
+    futures::future::select_all(waiting).await.0
+}
+
+async fn publication_ended(
+    publications: &mut BTreeMap<String, status::Publisher>,
+) -> (String, Result<()>) {
+    let waiting = publications.iter_mut().map(|(id, publisher)| {
+        async move { (id.clone(), joined((&mut publisher.task).await)) }.boxed()
     });
     futures::future::select_all(waiting).await.0
 }

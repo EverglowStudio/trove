@@ -110,3 +110,87 @@ credential variants with declarations and typed materials. There is no legacy
 credential fallback. Install matching native host and Management products before
 reloading the frontend. Automatic session-change collection and account-private
 multi-device synchronization are separate capabilities, not supplied by this wire.
+
+## Account display status
+
+`native::Client::publish_credential_status(browser_id, updates, stop)` publishes a
+latest-only `CredentialStatusSnapshot` through the same profile socket and native
+port. It has no capture capability and never occupies the pending operation slot
+or the credential-watch lease. The existing `AutomaticSession` owns and joins
+this finite connection alongside its watchers. It reads Account metadata and
+private progress in the original Store transaction after original Owner wakes;
+collection transitions update the view without resubscribing the browser. Host
+close first drains accepted captures/writes and listeners, then clears and joins
+display connections before closing its transports and Management.
+
+The native-to-extension frame is defined by
+[`CredentialStatusFrame`](receiver/src/native/credential_status.rs). Every object
+rejects unknown fields. All listed nullable fields are emitted as JSON null when
+absent. There is no extension response to this frame:
+
+```json
+{
+  "version": 1, "type": "credential_status",
+  "browser_id": "<profile uuid>", "host_instance_id": "<publication uuid>",
+  "sequence": 1, "issued_at_ms": 0, "expires_at_ms": 30000,
+  "host_state": "live", "failure": null,
+  "bindings": [{
+    "binding_id": "<uuid>", "binding_revision": "1",
+    "account_id": "<uuid>", "account_revision": "1",
+    "enabled": true, "tab_id": 7, "collection": "saved", "collection_error": null,
+    "saved": true, "credential_revision": "1", "phase": "ready", "sync": "pending",
+    "members": [{
+      "peer_id": "<node component>", "delivery": "pending",
+      "current_phase": "ready", "confirmed_revision": null
+    }],
+    "site_authentication": "unverified"
+  }]
+}
+```
+
+Zero timestamps above illustrate shape only. The full serialized frame is at most
+32 KiB, with at most eight distinct binding/account pairs and 64 distinct members
+per binding. Revisions are canonical decimal strings in `0..=i64::MAX`; binding
+and Account revisions are positive. UUIDs use the existing canonical spelling;
+tab IDs/timestamps and positive sequence numbers are JavaScript safe integers.
+Provider is nonempty UTF-8 at most 128 bytes, label at most 1024 bytes. Peer IDs
+are 1–128 ASCII alphanumeric, underscore, dot or hyphen characters. If the complete
+projection exceeds the envelope, Rust sends an empty `unavailable` frame with
+`failure: "resource_exhausted"`; it never silently omits accounts or members.
+
+| Field | Exact values and meaning |
+| --- | --- |
+| `host_state` | `live`, `closed`, `unavailable`; non-live frames have no bindings |
+| `failure`, `collection_error` | null or the existing `CredentialRefreshCode`; a live frame has null `failure` |
+| `collection` | `disabled`, `starting`, `observing`, `collecting`, `writing`, `saved`, `conflict`, `deleted`, `bootstrapping`, `permission_required`, `page_changed`, `page_not_found`, `unavailable`, `retry_waiting`, `rejected`, `unconfirmed`, `closed` |
+| `phase`, member `current_phase` | `missing`, `ready`, `conflict`, `deleted`, `bootstrapping`; both describe the same **local** current state, never an inferred remote phase |
+| `saved` | True exactly when the local private projection is `ready` |
+| `sync` | Original Store aggregate: `local_only`, `pending`, `synchronized`, `bootstrapping`, `permission_denied` |
+| member `delivery` | Original Store progress: `pending`, `confirmed`, `denied`, `bootstrapping` |
+| `confirmed_revision` | Non-null only for `confirmed`, exactly equal to the current `credential_revision`; Store must match the current publication epoch, position and digest |
+| `site_authentication` | `unverified`; there is no versioned website authentication observation in this path |
+
+Saved receipts, open native connections, pipe flushes and counts never imply member
+ACK or website authentication. Context, materials, cookies, request bodies, tokens,
+private clocks/digests, remote account identity and page URL are absent. Labels and
+identities come only from the current explicit local binding's Account. JavaScript
+renders these facts; it performs no sync or authentication inference and stores no
+status persistently.
+
+A native port starts with empty `unavailable`. Each admitted publication connection
+has a fresh instance UUID, strictly increasing sequence and a 10-second heartbeat;
+every frame expires exactly 30 seconds after issue. The native host admits one
+publisher per profile: a competing UDS owner receives `busy`, changing instance on
+an admitted connection or replaying its sequence is rejected. Only that owner's
+termination can clear its view. The original FIFO native writer orders its empty
+terminal frame before any replacement publisher's first frame, so an old owner
+cannot interleave status after a new instance. Unexpected publication EOF emits
+empty `unavailable`; normal close emits empty `closed`. Invalid, expired, wrong
+profile, stale sequence and native port loss clear the extension's old cards.
+Expiry clearing is presentation freshness, not a change to durable business state.
+
+The UDS-only response is `{host_instance_id, sequence, error}` with `error` null or
+an existing native error code. It acknowledges the actual native pipe flush, not
+browser acceptance, a credential write or a member receipt. It is never forwarded
+to the extension. Cancel and await the publishing future; display reconnect uses
+only the latest non-secret projection and never replays business payloads.

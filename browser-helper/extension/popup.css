@@ -1,5 +1,5 @@
 :root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
-body { width: 370px; padding: 18px; margin: 0; }
+body { width: 390px; padding: 18px; margin: 0; }
 h1 { margin: 0; font-size: 23px; }
 p { margin: 10px 0; }
 label { display: block; }
@@ -20,3 +20,28 @@ dd { margin: 0 0 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
 #credential-status { overflow-wrap: anywhere; }
 #native-site { overflow-wrap: anywhere; }
 #native-collection { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.account-status { border-block: 1px solid #8885; margin-block: 16px; padding-block: 12px; }
+.account-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.account-section-heading h2 { margin: 0; }
+#account-status-list { max-height: 360px; overflow: auto; }
+.status-badge { display: inline-block; border: 1px solid #8885; border-radius: 20px; padding: 1px 8px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.status-badge[data-tone=positive] { color: #176440; background: #e8f6ee; border-color: #b6dbc6; }
+.status-badge[data-tone=pending] { color: #74520b; background: #fff5d8; border-color: #e8d6a3; }
+.status-badge[data-tone=attention] { color: #a02c24; background: #ffefeb; border-color: #ebc5bf; }
+.account-card { border: 1px solid #8885; border-radius: 9px; padding: 12px; margin-top: 12px; overflow-wrap: anywhere; }
+.account-card h3 { margin: 0; font-size: 15px; }
+.account-identity { font-size: 12px; opacity: .75; margin: 3px 0 10px; }
+.account-facts { margin: 0; }
+.account-fact { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 8px; align-items: baseline; margin-block: 6px; }
+.account-fact dt, .account-fact dd { margin: 0; }
+.account-fact dd { white-space: normal; }
+.account-sync-title { font-size: 12px; margin: 12px 0 6px; font-weight: 600; }
+.account-sync-list { list-style: none; margin: 0; padding: 0; }
+.account-sync-target { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; padding-block: 7px; border-top: 1px solid #8883; }
+.account-sync-detail { grid-column: 1 / -1; font-size: 12px; opacity: .75; }
+.account-auth-note { margin-bottom: 0; }
+@media (prefers-color-scheme: dark) {
+  .status-badge[data-tone=positive] { color: #a3e2bb; background: #183628; border-color: #396149; }
+  .status-badge[data-tone=pending] { color: #f4d98d; background: #3c321c; border-color: #6b5730; }
+  .status-badge[data-tone=attention] { color: #ffb9b0; background: #452521; border-color: #77453e; }
+}

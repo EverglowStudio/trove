@@ -4,6 +4,12 @@
 <body>
   <h1>Trove browser connection</h1>
   <p id="native-status" role="status">Checking the Trove connection…</p>
+  <section id="account-status" class="account-status" aria-labelledby="account-status-title">
+    <div class="account-section-heading"><h2 id="account-status-title">Accounts</h2><span id="account-status-availability" class="status-badge" data-tone="neutral">Unavailable</span></div>
+    <p id="account-status-message" class="detail" role="status" aria-live="polite">Waiting for account status from Trove.</p>
+    <div id="account-status-list"></div>
+    <p class="detail account-auth-note">Saving and device sync do not verify website sign-in.</p>
+  </section>
   <p class="detail">Allow the displayed site access, then start a new capture or sign-in request in Trove. Granting permission does not retry a failed request.</p>
   <p id="native-site"></p>
   <pre id="native-collection" class="detail" hidden></pre>
@@ -63,5 +69,6 @@
   </details>
   <script type="module" src="popup.js"></script>
   <script type="module" src="native-status.js"></script>
+  <script type="module" src="account-status-popup.js"></script>
 </body>
 </html>

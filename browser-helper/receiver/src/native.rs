@@ -2,6 +2,8 @@
 #![cfg(unix)]
 
 mod client;
+mod credential_status;
+mod credential_status_client;
 mod credential_watch;
 mod credential_watch_client;
 mod framing;
@@ -10,6 +12,12 @@ mod local;
 mod wire;
 
 pub use client::{Client, Selection, TabMatch};
+pub use credential_status::{
+    CredentialAuthentication, CredentialBindingStatus, CredentialCollectionState,
+    CredentialDelivery, CredentialHostState, CredentialMemberStatus, CredentialPhase,
+    CredentialStatusFrame, CredentialStatusKind, CredentialStatusSnapshot, CredentialSyncState,
+    MAX_STATUS_BINDINGS, MAX_STATUS_MEMBERS, STATUS_FRESHNESS_MS, STATUS_HEARTBEAT_MS,
+};
 pub use credential_watch::{
     CredentialWatchBinding, CredentialWatchChange, CredentialWatchReason, CredentialWatchSnapshot,
     CredentialWatchState, MAX_CREDENTIAL_WATCH_BINDINGS,

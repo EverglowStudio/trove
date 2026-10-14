@@ -1,4 +1,5 @@
 import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
+import { CredentialStatusView } from "./account-status.js";
 
 const RECONNECT = "trove-native-reconnect";
 let opening;
@@ -10,6 +11,7 @@ async function reconnectLater() {
 
 function teardown(current, disconnect) {
   if (current.closing) return current.closing;
+  current.status.clear();
   current.closing = (async () => {
     await current.session.close();
     if (connection === current) connection = undefined;
@@ -35,12 +37,16 @@ async function open() {
     }
     if (!validBrowserId(browserId)) throw new Error("Invalid browser identity");
     const port = chrome.runtime.connectNative(NATIVE_HOST);
-    const current = { port, session: undefined, closing: undefined };
+    const current = { port, session: undefined, closing: undefined, status: new CredentialStatusView(browserId) };
     current.session = new NativeSession(chrome, (frame) => port.postMessage(frame), {
       protocolFailure: () => { void teardown(current, true); }
     });
     connection = current;
-    port.onMessage.addListener((frame) => { void current.session.receive(frame); });
+    port.onMessage.addListener((frame) => {
+      if (current.closing || current.session.closed || connection !== current) return;
+      if (frame?.type === "credential_status") { current.status.accept(frame); return; }
+      void current.session.receive(frame);
+    });
     port.onDisconnect.addListener(() => {
       // Consume Chrome's diagnostic without forwarding arbitrary native error text.
       void chrome.runtime.lastError;
@@ -62,7 +68,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || message?.type !== "native_status"
       || Object.keys(message).length !== 1) return false;
   respond({ connected: Boolean(connection && !connection.session.closed), busy: Boolean(connection?.session.active),
-    last_failure: connection?.session.lastFailure ?? null, permission_plan: connection?.session.permissionPlan ?? null });
+    last_failure: connection?.session.lastFailure ?? null, permission_plan: connection?.session.permissionPlan ?? null,
+    credential_status: connection?.status.read() ?? { availability: "disconnected", frame: null } });
   return false;
 });
 void open();

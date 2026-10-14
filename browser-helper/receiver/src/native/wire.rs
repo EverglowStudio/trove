@@ -393,3 +393,11 @@ pub(super) enum BrowserFrame {
     Result(Reply),
     Watch(WatchFrame),
 }
+
+/// The public status stream shares framing only; it is not a browser operation.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum NativeMessage {
+    Request(Request),
+    Status(super::CredentialStatusFrame),
+}
