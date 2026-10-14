@@ -28,7 +28,10 @@ export function validateWatchBindings(bindings) {
 // values, request headers, query values or material, and never run Chrome reads.
 // The native owner's existing credentials operation performs every reread.
 export class CredentialWatch {
-  constructor(api, emit, { schedule = setTimeout, unschedule = clearTimeout } = {}) {
+  constructor(api, emit, {
+    schedule = (...args) => globalThis.setTimeout(...args),
+    unschedule = (...args) => globalThis.clearTimeout(...args)
+  } = {}) {
     this.api = api;
     this.emit = emit;
     this.schedule = schedule;

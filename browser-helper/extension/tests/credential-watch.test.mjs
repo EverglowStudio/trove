@@ -27,7 +27,7 @@ function credentials() {
     rule_ref: binding().rule_ref, collection: binding().collection };
   return { version: 1, type: "credentials", request_id: id(12), page_url: page, tab_id: 7, target, expires_at_ms: now + 60000 };
 }
-function fixture() {
+function fixture({ defaultTimers = false } = {}) {
   const frames = [], calls = [], timers = new Set();
   const api = {
     tabs: { onUpdated: event(), onRemoved: event(), onReplaced: event(), async get() { calls.push("tab"); return { id: 7, url: page }; },
@@ -41,8 +41,10 @@ function fixture() {
     scripting: { executeScript() { assert.fail("Watch must not inject a script"); } }
   };
   const session = new NativeSession(api, (frame) => frames.push(frame), { now: () => now, userAgent: () => "Synthetic" });
-  session.watch.schedule = (fn) => { timers.add(fn); return fn; };
-  session.watch.unschedule = (fn) => timers.delete(fn);
+  if (!defaultTimers) {
+    session.watch.schedule = (fn) => { timers.add(fn); return fn; };
+    session.watch.unschedule = (fn) => timers.delete(fn);
+  }
   const flush = () => { for (const fn of [...timers]) { timers.delete(fn); fn(); } };
   return { api, session, frames, calls, flush, timers };
 }
@@ -245,4 +247,67 @@ test("a replaced tab is reported as unavailable and is never followed to the rep
   f.api.tabs.onUpdated.emit(8, { status: "complete" }, { id: 8, url: page }); f.flush();
   assert.equal(snapshot(f).bindings[0].state, "page_not_found");
   await f.session.close();
+});
+
+test("default timers preserve the browser receiver through initial dirty, debounce and cancel", async () => {
+  const originalSetTimeout = globalThis.setTimeout, originalClearTimeout = globalThis.clearTimeout;
+  const pending = new Map(), delays = [], cleared = [];
+  let nextTimer = 0;
+  // Web IDL defaults a null/undefined receiver to the global, but rejects an
+  // unrelated object. Node's timer functions and arrow mocks do not check this.
+  globalThis.setTimeout = function (callback, delay, ...args) {
+    if (this !== undefined && this !== null && this !== globalThis) throw new TypeError("Illegal invocation");
+    const handle = ++nextTimer;
+    delays.push(delay);
+    pending.set(handle, () => callback(...args));
+    return handle;
+  };
+  globalThis.clearTimeout = function (handle) {
+    if (this !== undefined && this !== null && this !== globalThis) throw new TypeError("Illegal invocation");
+    cleared.push(handle);
+    pending.delete(handle);
+  };
+  try {
+    const f = fixture({ defaultTimers: true });
+    for (const receiver of [undefined, null, globalThis]) {
+      const handle = Reflect.apply(globalThis.setTimeout, receiver, [() => {}, 100]);
+      Reflect.apply(globalThis.clearTimeout, receiver, [handle]);
+    }
+    assert.throws(() => Reflect.apply(globalThis.setTimeout, f.session.watch, [() => {}, 100]), TypeError);
+    assert.throws(() => Reflect.apply(globalThis.clearTimeout, f.session.watch, [undefined]), TypeError);
+    assert.equal(pending.size, 0);
+    delays.length = 0;
+    cleared.length = 0;
+
+    await f.session.receive(command());
+    assert.deepEqual(f.frames[0], { version: 1, type: "result", request_id: id(1), result: { type: "watching" } });
+    assert.deepEqual(snapshot(f), { request_id: id(1), sequence: 1, bindings: [{ binding_id: id(2), generation: 1, state: "dirty", reason: "subscribed" }] });
+    assert.equal(f.session.active, undefined);
+    assert.deepEqual(cleared, [undefined]);
+
+    f.api.cookies.onChanged.emit({ ...cookie(), removed: true, cause: "overwrite" });
+    f.api.cookies.onChanged.emit({ ...cookie(), removed: false, cause: "explicit" });
+    assert.deepEqual(delays, [100]);
+    assert.equal(pending.size, 1);
+    const [handle, callback] = pending.entries().next().value;
+    pending.delete(handle);
+    callback();
+    assert.equal(cleared.at(-1), handle);
+    assert.equal(snapshot(f).sequence, 2);
+    assert.deepEqual(snapshot(f).bindings[0], { binding_id: id(2), generation: 2, state: "dirty", reason: "cookie_changed" });
+
+    f.api.cookies.onChanged.emit(cookie());
+    assert.deepEqual(delays, [100, 100]);
+    assert.equal(pending.size, 1);
+    await f.session.receive(cancel());
+    assert.equal(pending.size, 0);
+    assert.deepEqual(f.frames.at(-1), { version: 1, type: "result", request_id: id(1), result: { type: "error", code: "cancelled" } });
+    for (const event of [f.api.cookies.onChanged, f.api.permissions.onAdded, f.api.permissions.onRemoved, f.api.tabs.onRemoved, f.api.tabs.onUpdated, f.api.tabs.onReplaced]) {
+      assert.equal(event.listeners.size, 0);
+    }
+    await f.session.close();
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
 });
