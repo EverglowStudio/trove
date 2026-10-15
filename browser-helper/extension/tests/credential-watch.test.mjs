@@ -6,8 +6,8 @@ const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const now = 1_800_000_000_000;
 const page = "https://login.synthetic.test/session";
 function event() {
-  const listeners = new Set();
-  return { listeners, addListener(fn) { listeners.add(fn); }, removeListener(fn) { listeners.delete(fn); },
+  const listeners = new Set(), filters = [];
+  return { listeners, filters, addListener(fn, ...filter) { listeners.add(fn); filters.push(filter); }, removeListener(fn) { listeners.delete(fn); },
     emit(...args) { for (const fn of [...listeners]) fn(...args); } };
 }
 function binding() {
@@ -28,7 +28,7 @@ function credentials() {
   return { version: 1, type: "credentials", request_id: id(12), page_url: page, tab_id: 7, target, expires_at_ms: now + 60000 };
 }
 function fixture({ defaultTimers = false } = {}) {
-  const frames = [], calls = [], timers = new Set();
+  const frames = [], calls = [], timers = new Map();
   const api = {
     tabs: { onUpdated: event(), onRemoved: event(), onReplaced: event(), async get() { calls.push("tab"); return { id: 7, url: page }; },
       async query() { return [{ id: 7, windowId: 1, url: page }]; } },
@@ -36,16 +36,16 @@ function fixture({ defaultTimers = false } = {}) {
       async getAll() { calls.push("materials"); return [{ name: "sid", value: "synthetic-secret", domain: ".synthetic.test", path: "/", storeId: "store-1" }]; } },
     permissions: { onAdded: event(), onRemoved: event(), async contains() { calls.push("permission"); return true; },
       request() { assert.fail("Native watch must never request permission"); } },
-    webRequest: { onBeforeRequest: event() },
+    webRequest: { onBeforeRequest: event(), onBeforeSendHeaders: event(), onHeadersReceived: event(), onCompleted: event(), onErrorOccurred: event() },
     storage: { local: { set() { assert.fail("Watch must not persist anything in Chrome"); } } },
     scripting: { executeScript() { assert.fail("Watch must not inject a script"); } }
   };
   const session = new NativeSession(api, (frame) => frames.push(frame), { now: () => now, userAgent: () => "Synthetic" });
   if (!defaultTimers) {
-    session.watch.schedule = (fn) => { timers.add(fn); return fn; };
+    session.watch.schedule = (fn, delay) => { timers.set(fn, delay); return fn; };
     session.watch.unschedule = (fn) => timers.delete(fn);
   }
-  const flush = () => { for (const fn of [...timers]) { timers.delete(fn); fn(); } };
+  const flush = () => { for (const [fn, delay] of [...timers]) if (delay === 100) { timers.delete(fn); fn(); } };
   return { api, session, frames, calls, flush, timers };
 }
 const snapshot = (f) => f.frames.filter((frame) => frame.type === "credential_watch").at(-1)?.snapshot;
@@ -87,26 +87,71 @@ test("overwrite remove/add coalesces to one dirty generation and never deletes a
   await f.session.close();
 });
 
-test("request capability observes only finite routing metadata, never headers or query secrets", async () => {
+test("an admitted request-header watch reads bounded declared headers early and publishes only after complete 2xx", async () => {
   const f = fixture(), b = binding();
   b.collection.collector = { capability: "request_headers_v1", parameters: { cookie_root: "synthetic.test", scope: {
     origin: "https://api.synthetic.test", path: "/session", path_match: "exact", required_headers: ["authorization"], optional_headers: [] } } };
   b.collection.fields = [{ id: "authorization", source: { kind: "header", name: "authorization", transform: "none" },
     required: true, validation: { kind: "header", max_bytes: 1024 } }];
-  await f.session.receive(command([b]));
-  const request = { tabId: 7, frameId: 0, method: "GET", type: "xmlhttprequest", initiator: new URL(page).origin,
-    url: "https://api.synthetic.test/session?secret=synthetic-private-query" };
-  Object.defineProperty(request, "requestHeaders", { get() { assert.fail("Watch must not read headers"); } });
-  for (const change of [{ tabId: 8 }, { frameId: 1 }, { method: "POST" }, { initiator: "https://other.test" },
-    { url: "https://api.synthetic.test/session/other" }]) f.api.webRequest.onBeforeRequest.emit({ ...request, ...change });
-  f.flush();
-  assert.equal(snapshot(f).sequence, 1);
-  f.api.webRequest.onBeforeRequest.emit(request);
-  f.flush();
-  assert.equal(snapshot(f).bindings[0].reason, "request_observed");
-  assert.equal(JSON.stringify(snapshot(f)).includes("private-query"), false);
-  await f.session.close();
-  assert.equal(f.api.webRequest.onBeforeRequest.listeners.size, 0);
+  try {
+    await f.session.receive(command([b]));
+    assert.deepEqual(f.frames[0].result, { type: "watching" });
+    assert.equal(f.session.active, undefined);
+    assert.equal(f.api.webRequest.onBeforeRequest.listeners.size, 0);
+    const filter = { urls: ["https://api.synthetic.test/session*"], types: ["xmlhttprequest"], tabId: 7 };
+    assert.deepEqual(f.api.webRequest.onBeforeSendHeaders.filters, [[filter, ["requestHeaders", "extraHeaders"]]]);
+    assert.deepEqual(f.api.webRequest.onHeadersReceived.filters, [[filter, ["responseHeaders", "extraHeaders"]]]);
+    assert.deepEqual(f.api.webRequest.onCompleted.filters, [[filter]]);
+    let headerReads = 0, undeclaredReads = 0, unscopedReads = 0;
+    const request = { requestId: "synthetic-get", tabId: 7, frameId: 0, method: "GET", type: "xmlhttprequest", initiator: new URL(page).origin,
+      url: "https://api.synthetic.test/session?secret=synthetic-private-query",
+      requestHeaders: [
+        { name: "authorization", get value() { headerReads++; return "synthetic-private-header"; } },
+        { name: "x-undeclared", get value() { undeclaredReads++; return "synthetic-undeclared-header"; } }
+      ] };
+    for (const change of [{ tabId: 8 }, { frameId: 1 }, { method: "POST" }, { initiator: "https://other.test" },
+      { url: "https://api.synthetic.test/session/other" }]) {
+      f.api.webRequest.onBeforeSendHeaders.emit({ ...request, ...change,
+        get requestHeaders() { unscopedReads++; return request.requestHeaders; } });
+    }
+    assert.equal(unscopedReads, 0, "Watch must not read headers outside the admitted scope");
+    assert.equal(headerReads, 0);
+    const oversized = { ...request, requestId: "oversized", requestHeaders: [{ name: "authorization", value: "x".repeat(1025) }] };
+    f.api.webRequest.onBeforeSendHeaders.emit(oversized);
+    f.api.webRequest.onHeadersReceived.emit({ ...oversized, statusCode: 200, responseHeaders: [] });
+    f.api.webRequest.onCompleted.emit({ ...oversized, statusCode: 200 });
+    f.flush();
+    assert.equal(snapshot(f).sequence, 1, "A complete response cannot authorize fields above the declaration's byte limit");
+
+    f.api.webRequest.onBeforeSendHeaders.emit(request);
+    assert.ok(headerReads > 0, "The admitted watch captures headers before a credentials command exists");
+    assert.equal(undeclaredReads, 0, "Watch must not read undeclared header values");
+    f.flush();
+    assert.equal(snapshot(f).sequence, 1);
+    f.api.webRequest.onHeadersReceived.emit({ ...request, statusCode: 200, responseHeaders: [] });
+    f.flush();
+    assert.equal(snapshot(f).sequence, 1, "Response headers alone cannot dirty the binding");
+    f.api.webRequest.onCompleted.emit({ ...request, statusCode: 200 });
+    f.flush();
+    assert.deepEqual(snapshot(f), { request_id: id(1), sequence: 2,
+      bindings: [{ binding_id: id(2), generation: 2, state: "dirty", reason: "request_observed" }] });
+    assert.equal(JSON.stringify(f.frames).includes("synthetic-private"), false);
+    assert.ok(!f.calls.includes("materials"));
+
+    const read = credentials(), observedReads = headerReads;
+    read.target.rule_ref = b.rule_ref;
+    read.target.collection = b.collection;
+    await f.session.receive(read);
+    assert.equal(f.frames.at(-1).result.type, "credentials");
+    assert.deepEqual(f.frames.at(-1).result.refresh.materials,
+      [{ id: "authorization", value: { kind: "text", value: "synthetic-private-header" } }]);
+    assert.equal(headerReads, observedReads, "Native credentials use the completed cache without observing another request");
+    assert.equal(f.session.watch.requestId, id(1));
+  } finally {
+    await f.session.close();
+    for (const observer of Object.values(f.api.webRequest)) assert.equal(observer.listeners.size, 0);
+    assert.equal(f.timers.size, 0);
+  }
 });
 
 test("missing permission terminates admission and leaves only the existing gesture plan", async () => {

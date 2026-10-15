@@ -5,9 +5,12 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::{
-    CredentialRefreshOutcome as Outcome, CredentialRefreshReceipt, MAX_LIFETIME_MS, unix_ms,
+    CredentialRefreshOutcome as Outcome, CredentialRefreshReceipt, MAX_LIFETIME_MS,
+    rules::Collector, unix_ms,
 };
-use trove_browser_helper::native::{self, CredentialWatchSnapshot, CredentialWatchState};
+use trove_browser_helper::native::{
+    self, CredentialWatchReason, CredentialWatchSnapshot, CredentialWatchState,
+};
 
 use super::{
     AutomaticBindingStatus, AutomaticCollection as Collection, AutomaticError, AutomaticSnapshot,
@@ -158,7 +161,18 @@ impl Profile {
                         match change.state {
                             CredentialWatchState::Dirty => {
                                 if !self.unconfirmed(prepared) {
-                                    self.collect(prepared, &capture_stop).await?;
+                                    if matches!(
+                                        prepared.watch.collection.collector,
+                                        Collector::RequestHeadersV1(_)
+                                    ) && change.reason != CredentialWatchReason::RequestObserved
+                                    {
+                                        // The authorized watch retains a validated observation.
+                                        // Initial/page/cookie events do not contain request headers;
+                                        // waiting for traffic here would block every other binding.
+                                        self.update(prepared, Collection::Observing);
+                                    } else {
+                                        self.collect(prepared, &capture_stop).await?;
+                                    }
                                 }
                             }
                             CredentialWatchState::PermissionRequired => {

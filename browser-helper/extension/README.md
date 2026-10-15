@@ -17,7 +17,7 @@ only matching tab/window IDs for an explicit URL. Capture then checks the exact
 profile/tab/URL before and after collection. Multiple matches are not guessed.
 Missing site permission, a changed tab, expiry or disconnection fails explicitly.
 No persistent content script is installed. Explicit Rust-owned credential watch
-bindings may install bounded cookie and request-metadata listeners as described below.
+bindings may install bounded cookie listeners and scoped request observation as described below.
 
 Each profile admits one operation. Cancellation prevents further Chrome API calls
 and awaits any call already in progress before completing. A port loss drains the
@@ -149,14 +149,6 @@ remain in force. Dynamic-header scopes below remain exact `https://HOST/*` check
 Alternatives refer to the selected page, not simultaneous collection from every
 alias. Cookie collection scopes include only the exact ancestors described above.
 
-top-frame tab, its page initiator, and the fixed provider API path during this one
-authorization. Keep the page open and use the website normally if it has no current
-API traffic. No cached header, speculative login request, automatic reload, retry,
-POST, arbitrary-origin listener, storage scraping or permission bypass is used.
-An unsuccessful response, challenge, cancellation or deadline fails the operation;
-all listeners and pending material are removed. A successful request observation
-alone does not authenticate the Trove Account.
-
 The optional loopback host API uses the same fields and provider validation. Its
 popup displays the fixed target before an explicit update. The receiver serves
 either media capture or one fixed credential target; a missing target endpoint
@@ -208,7 +200,8 @@ node --test --test-reporter=dot \
   browser-helper/extension/tests/credential-cookies.test.mjs \
   browser-helper/extension/tests/credential-observer.test.mjs \
   browser-helper/extension/tests/declarative-credentials.test.mjs \
-  browser-helper/extension/tests/credential-watch.test.mjs
+  browser-helper/extension/tests/credential-watch.test.mjs \
+  browser-helper/extension/tests/credential-request-watch.test.mjs
 ```
 
 These exercise the actual credential module and popup control handlers. The
@@ -251,31 +244,49 @@ The normal `cancel` for the subscription ID unregisters listeners and returns th
 matching `cancelled` terminal. Rust separates these snapshots from operation
 results before routing them; events cannot consume or complete the operation slot.
 
-Every subscription begins dirty, including after browser/worker restart. Cookie
-overwrite removal/addition coalesces within 100 ms into one dirty generation;
-removal never means deleting an account. Cookie filters use the admitted store,
-domain/path and declared finite names. Header capabilities observe only scoped
-top-frame GET request metadata, with no header/body capture. They still use the
-existing one-operation header collector for full material reads; a trigger does
-not cache a past request, replay it or guarantee another matching request arrives.
-All bindings appear in each snapshot, so coalescing never loses which bindings
-changed. Generations are transport invalidation counters, not account versions.
+The subscription shares a limit of 32 pending observations and 256 KiB of retained
+UTF-8 data across its at most eight bindings. Each binding retains at most one
+latest completed observation. Selected header/query values are limited to 32 KiB,
+each value to 16 KiB, each request URL to 16 KiB and each request ID to 256 bytes;
+the original final-material limits still apply. The shared byte budget accounts
+for selected values, pending request URL/ID and timestamps. Completion discards
+the pending URL/ID while conservatively retaining its budget charge until expiry
+or replacement. Overflow discards only the contributing binding's ready/pending
+material, and cannot fill a slot with a later response from that discarded batch.
+Expiry timers release pending and ready data even without a subsequent read.
+
+Observation TTL is exactly 300000 ms from the first accepted header event, never
+from completion or collection time. `CredentialWatch.read(command, storeId)`
+returns a copy of `{headers, query, observed_at_ms, expires_at_ms}` only for the
+matching authorized binding. Native collection injects that reader into
+`collectCredentialMaterials`; its `observationTime` is passed to
+`prepareSessionRefresh`, which uses the existing wire `captured_at_ms` and
+`expires_at_ms` fields. The response expiry is also capped by target and command
+deadlines. Repeated reads within TTL retain the original times; Rust owns durable
+deduplication, so merged generations need no second browser request. Missing,
+expired or invalidated observations immediately return wire `capture_failed` and
+the fixed local diagnostic `credential_observation_unavailable`. There is no
+native no-watch waiting path and no new wire message.
 
 Navigation away from the exact bound URL reports `page_changed`; returning to the
 same URL reports `page_ready`/dirty. Closing the bound tab reports `page_not_found`.
 No new tab/profile is selected automatically. Permission removal immediately
 suspends affected listeners' observation; a later grant reports a change but needs
 a new Rust subscription to recheck permission/store/tab. Disconnect/close removes
-listeners, timers and bindings. Nothing new is persisted in Chrome: neither
+listeners, timers, bindings and retained observations. Invalid responses, page or
+store changes, revocation and cancellation clear the affected binding's data and
+invalidate an in-flight reader. Late responses cannot repopulate a cleared or
+replaced subscription. Cancellation still joins an admitted Chrome API call before
+returning its terminal result. Nothing new is persisted in Chrome: neither
 bindings nor dirty snapshots nor cookies/headers/context/materials.
 
-Rust must reread current full materials through `Client::credentials`, compare
-binding generations around each read, and own deduplication, account revisions,
+Rust reads materials through `Client::credentials`, compares
+binding generations around each read, and owns deduplication, account revisions,
 private-data persistence and synchronization. Unknown write results remain the
 original Rust operation's responsibility; dirty/reconnect never resends a write.
 The native real-pipe/UDS source contracts live in
-`receiver/src/native/tests/credential_watch.rs`. This source delivery has not run
-the new Node or native contracts, and has not reloaded or published an extension.
+`receiver/src/native/tests/credential_watch.rs`. Synthetic Node/native contracts,
+extension reload and actual installed browser behavior are separate validation steps.
 
 Central validation after authorized compilation of the receiver:
 

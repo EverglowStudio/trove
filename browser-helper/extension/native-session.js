@@ -76,7 +76,7 @@ export class NativeSession {
         if (!frame || bytes(frame) > MAX_CONTROL_BYTES) throw new Error();
         this.send(frame);
       } catch { this.failProtocol(); }
-    });
+    }, { now, userAgent });
   }
 
   // One local category, never an error object, request identity, URL or session value.
@@ -173,6 +173,7 @@ export class NativeSession {
     if (this.closed || result.type !== "error" || result.code !== "permission_required") this.#permissionPlan = null;
     if (task.command.type === "watch_credentials" && result.type !== "watching"
         && this.watch.requestId === task.command.request_id) this.watch.clear();
+    if (result.type === "error") task.observationReader?.clear();
     if (this.active === task) this.active = undefined;
     this.reply(task.command.request_id, result);
     if (result.type === "watching" && !this.closed) this.watch.activate(task.command.request_id);
@@ -222,7 +223,13 @@ export class NativeSession {
 
   async run(task) {
     if (task.command.type === "watch_credentials") return this.watchCredentials(task);
+    const observationWatch = this.watch.current;
+    const requestHeaders = task.command.type === "credentials" && task.command.target.collection.collector.capability === "request_headers_v1";
+    if (requestHeaders && observationWatch?.active) task.observationReader = this.watch.credentialReader(task.command, observationWatch);
     await this.permission(task);
+    if (requestHeaders && !task.observationReader) {
+      task.observationReader = this.watch.credentialReader(task.command, observationWatch);
+    }
     const command = task.command;
     if (command.type === "probe") {
       const tabs = await this.checked(task, () => this.api.tabs.query({ url: `${new URL(command.page_url).origin}/*` }), "tab_query_api");
@@ -264,15 +271,17 @@ export class NativeSession {
       await this.permission(task);
       return value;
     };
-    const { materials, storeId } = await collectCredentialMaterials(this.api, tab, command.target.collection, this.userAgent(),
-      { checked, signal: task.controller.signal,
+    const { materials, storeId, observationTime } = await collectCredentialMaterials(this.api, tab, command.target.collection, this.userAgent(),
+      { checked, signal: task.controller.signal, readObservation: task.observationReader?.read,
         requestId: command.request_id, expiresAt: command.expires_at_ms, now: this.now });
     await this.tab(task);
     await this.permission(task);
-    if (credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id) !== storeId) {
+    const finalStore = credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id);
+    task.observationReader?.check(finalStore);
+    if (finalStore !== storeId) {
       throw new CaptureError("page_changed", "cookie_store");
     }
-    const refresh = prepareSessionRefresh(command.target, tab.origin, materials, command.request_id, this.now());
+    const refresh = prepareSessionRefresh(command.target, tab.origin, materials, command.request_id, this.now(), observationTime);
     refresh.expires_at_ms = Math.min(refresh.expires_at_ms, command.expires_at_ms);
     this.guard(task);
     return { type: "credentials", refresh };
@@ -305,7 +314,11 @@ export class NativeSession {
   }
 
   cancelActive() {
-    if (this.active) { this.active.cancelled = true; this.active.controller.abort(); }
+    if (this.active) {
+      this.active.cancelled = true;
+      this.active.observationReader?.clear();
+      this.active.controller.abort();
+    }
   }
 
   async close() {

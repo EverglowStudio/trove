@@ -1,6 +1,7 @@
 import { credentialOrigin, cookieRoot, validateCollection, validateRuleRef } from "./credential-rules.js";
 import { exact, immutable, uuid } from "./credential-values.js";
 import { networkUrl } from "./protocol.js";
+import { CredentialRequestWatch, observationUnavailable } from "./credential-request-watch.js";
 
 export const MAX_WATCH_BINDINGS = 8;
 const within = (host, root) => host === root || host.endsWith(`.${root}`);
@@ -24,18 +25,20 @@ export function validateWatchBindings(bindings) {
   return immutable(structuredClone(bindings));
 }
 
-// These listeners only inspect routing metadata. They never retain cookie
-// values, request headers, query values or material, and never run Chrome reads.
-// The native owner's existing credentials operation performs every reread.
+// Cookie and specialized collectors retain metadata only. An admitted generic
+// request-header binding owns a bounded, expiring in-memory observation pool.
 export class CredentialWatch {
   constructor(api, emit, {
     schedule = (...args) => globalThis.setTimeout(...args),
-    unschedule = (...args) => globalThis.clearTimeout(...args)
+    unschedule = (...args) => globalThis.clearTimeout(...args),
+    now = Date.now, userAgent = () => navigator.userAgent
   } = {}) {
     this.api = api;
     this.emit = emit;
     this.schedule = schedule;
     this.unschedule = unschedule;
+    this.now = now;
+    this.userAgent = userAgent;
     this.listeners = [];
     this.current = null;
     this.timer = undefined;
@@ -56,6 +59,7 @@ export class CredentialWatch {
       change: { binding_id: binding.binding_id, generation: 0, state: "dirty", reason: "subscribed" }
     })) };
     this.current = current;
+    current.requests = new CredentialRequestWatch(this, current);
     try {
       this.listen(this.api.cookies.onChanged, ({ cookie }) => {
         // Both overwrite removal and addition mean dirty. There is no Delete.
@@ -63,6 +67,7 @@ export class CredentialWatch {
           if (!binding.authorized || !binding.available || !cookie || cookie.storeId !== binding.storeId
               || Object.hasOwn(cookie, "partitionKey") || cookie.partitioned === true) continue;
           const { capability, parameters } = binding.collection.collector;
+          if (capability === "request_headers_v1") continue;
           if (capability === "cookies_v1" && parameters.names !== null && !parameters.names.includes(cookie.name)) continue;
           const domain = typeof cookie.domain === "string" ? cookie.domain.replace(/^\./, "") : "";
           const page = new URL(binding.page_url), root = cookieRoot(binding.collection, page.origin);
@@ -75,6 +80,10 @@ export class CredentialWatch {
       });
       for (const binding of current.bindings) {
         if (binding.collection.collector.capability === "cookies_v1") continue;
+        if (binding.collection.collector.capability === "request_headers_v1") {
+          current.requests.install(binding);
+          continue;
+        }
         const scope = binding.collection.collector.parameters.scope;
         this.listen(this.api.webRequest?.onBeforeRequest, (details) => {
           if (!binding.authorized || !binding.available || details.tabId !== binding.tab_id || details.frameId !== 0
@@ -91,6 +100,7 @@ export class CredentialWatch {
       const removed = (tabId) => {
         for (const binding of current.bindings) if (binding.tab_id === tabId) {
           binding.available = false;
+          current.requests.invalidate(binding);
           this.mark(binding, "page_not_found", "page_closed");
         }
       };
@@ -101,10 +111,12 @@ export class CredentialWatch {
           if (!binding.authorized) continue;
           if (change.status === "loading" || tab?.pendingUrl || tab?.incognito || tab?.url !== binding.page_url) {
             binding.available = false;
+            current.requests.invalidate(binding);
             this.mark(binding, "page_changed", "page_changed");
           } else if (change.status === "complete") {
+            const becameAvailable = !binding.available;
             binding.available = true;
-            this.mark(binding, "dirty", "page_ready");
+            if (becameAvailable || binding.collection.collector.capability !== "request_headers_v1") this.mark(binding, "dirty", "page_ready");
           }
         }
       });
@@ -114,6 +126,7 @@ export class CredentialWatch {
             || removed.origins?.some((pattern) => binding.permissions.origins.some((origin) => permissionCovers(pattern, origin)));
           if (!affected) continue;
           binding.authorized = false;
+          current.requests.invalidate(binding);
           this.mark(binding, "permission_required", "permission_changed");
         }
       });
@@ -133,12 +146,35 @@ export class CredentialWatch {
     this.flush();
   }
 
+  credentialReader(command, expected = this.current) {
+    if (!expected?.active || this.current !== expected) observationUnavailable();
+    const binding = this.current?.bindings.find((binding) => binding.account_id === command.target.account_id
+      && binding.tab_id === command.tab_id && binding.page_url === command.page_url
+      && sameDeclaration(binding.rule_ref, command.target.rule_ref) && sameDeclaration(binding.collection, command.target.collection));
+    if (!binding || binding.collection.collector.capability !== "request_headers_v1") observationUnavailable();
+    return this.current.requests.reader(binding);
+  }
+
+  read(command, storeId) { return this.credentialReader(command).read(storeId); }
+
   mark(binding, state, reason) {
     if (!this.current) return;
+    if (reason === "request_observed") {
+      binding.beforeObservation ??= { pending: binding.pending, change: { ...binding.change } };
+    } else binding.beforeObservation = undefined;
     binding.pending = true;
     binding.change.state = state;
     binding.change.reason = reason;
     if (this.current.active && this.timer === undefined) this.timer = this.schedule(() => this.flush(), 100);
+  }
+
+  retractObservation(binding) {
+    if (!binding.beforeObservation) return;
+    // Restore the whole unsent change, including the initial pending snapshot.
+    // A generation already sent must never acquire different state/reason data.
+    binding.change = binding.beforeObservation.change;
+    binding.pending = binding.beforeObservation.pending;
+    binding.beforeObservation = undefined;
   }
 
   flush() {
@@ -151,6 +187,7 @@ export class CredentialWatch {
     for (const binding of current.bindings) if (binding.pending) {
       binding.change.generation++;
       binding.pending = false;
+      binding.beforeObservation = undefined;
     }
     this.emit({ version: 1, type: "credential_watch", snapshot: {
       request_id: current.request_id, sequence: current.sequence,
@@ -161,9 +198,17 @@ export class CredentialWatch {
   clear() {
     this.unschedule(this.timer);
     this.timer = undefined;
+    this.current?.requests.clear();
     this.current = null;
     for (const remove of this.listeners.splice(0)) remove();
   }
+}
+
+function sameDeclaration(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" || Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.hasOwn(right, key) && sameDeclaration(left[key], right[key]));
 }
 
 function permissionCovers(pattern, origin) {
