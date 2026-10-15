@@ -589,10 +589,47 @@ nonzero CLI exit. Ctrl-C/SIGTERM cancels uncommitted collection and drains any
 already dispatched Management request through its existing timeout. Neither
 cancellation nor reconnect resends a write.
 
+For a user-operated popup, start the existing loopback Session directly:
+
+```sh
+trove --socket PATH credential browser-manual ACCOUNT --extension-origin chrome-extension://ID \
+  --connection-file /absolute/private/new-connection
+```
+
+The Account and its registered declaration must already exist. The listener is
+fixed at `http://127.0.0.1:19281`. The connection file is created exclusively with
+mode `0600`; an existing path is never overwritten, regardless of its mode. Its
+contents are the raw connection token followed by a newline, not JSON or Base64.
+After creating the file, stdout emits one public JSON line:
+
+```json
+{"event":"browser_credential_manual_ready","endpoint":"http://127.0.0.1:19281","account_id":"ACCOUNT_UUID","expires_at_ms":1234567890000}
+```
+
+The user copies the connection code into the loaded extension popup, clicks
+**Connect for this session**, selects **Update site sign-in**, and explicitly
+submits the update for the selected site. **Check update result** queries the
+existing receipt.
+This CLI does not navigate a page, select a tab, invoke Native Messaging or
+collect browser material. The token, target and credential context never appear
+on stdout. It emits at most one actual terminal `browser_credential_receipt`
+line with the original typed `receipt` and `authenticated:false`; Accepted and
+Writing are not final receipts, and no receipt is invented before a request.
+
+After a terminal receipt, the listener stays available for popup queries until
+SIGINT/SIGTERM or the original one-hour Session deadline. Every path after Session
+startup, including connection-file or output failure, awaits `Session.close()`.
+A claimed Management write is joined through its existing timeout and is never
+resent. Exit status is zero only for an acknowledged Updated receipt and
+successful output and cleanup; cancellation without an update, a rejected or
+unconfirmed outcome, and output or close failure return one. Primary and cleanup
+errors are both retained. Closing invalidates the token; the file remains for the
+user to remove, and a later invocation requires a new file path.
+
 The existing `browser_credentials::Session` loopback API shares the same target
-preparation, typed write and CAS for hosts that explicitly embed its inbox. Its
-one-request receipt/unknown-outcome and close semantics remain; the CLI uses the
-native path. `build.rs` generates the Management Rust/Connect/JSON DTOs from
+preparation, typed write and CAS with the native path. The manual CLI is a thin
+adapter over its one-request receipt/unknown-outcome and close semantics.
+`build.rs` generates the Management Rust/Connect/JSON DTOs from
 `proto/trove/management/v1/management.proto` during the central build.
 
 Focused central checks include the browser-contract declaration/envelope tests,

@@ -136,6 +136,14 @@ enum CredentialCommand {
         #[arg(long, help = "既有 native host 私有 socket 目录")]
         native_directory: Option<PathBuf>,
     },
+    #[command(about = "启动手动 popup 登录接收；连接码只写入新建私有文件")]
+    BrowserManual {
+        account_id: String,
+        #[arg(long, help = "用户已加载扩展的精确 chrome-extension://ID 来源")]
+        extension_origin: String,
+        #[arg(long, value_parser = browser_credentials::connection_path, help = "新建连接码文件的绝对路径；不覆盖已有文件")]
+        connection_file: PathBuf,
+    },
     #[command(about = "只读返回所选账号、本管理节点和精确账号/凭据版本；不创建授权")]
     PrepareBrowser {
         account_id: String,
@@ -703,6 +711,14 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             )
             .await
         }
+        Command::Credential(CredentialCommand::BrowserManual {
+            account_id,
+            extension_origin,
+            connection_file,
+        }) => {
+            browser_credentials::run_manual(client, account_id, extension_origin, connection_file)
+                .await
+        }
         Command::Credential(CredentialCommand::PrepareBrowser { account_id }) => call!(
             prepare_browser_credential,
             AccountKey {
@@ -1204,6 +1220,54 @@ mod credential_arguments {
             assert_eq!(received["provider"], provider);
             assert_eq!(received["materials"][0]["value"]["value"], cookie);
             assert_eq!(received["materials"][1]["value"]["value"], "fixture");
+        }
+    }
+
+    #[test]
+    fn manual_browser_requires_absolute_new_file_and_only_public_arguments() {
+        let args = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "credential",
+            "browser-manual",
+            "account",
+            "--extension-origin",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--connection-file",
+            "/private/new-connection",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Credential(CredentialCommand::BrowserManual {
+                account_id,
+                connection_file,
+                ..
+            }) if account_id == "account" && connection_file == std::path::Path::new("/private/new-connection")
+        ));
+        for flag in ["--extension-origin", "--connection-file"] {
+            let index = args.iter().position(|item| *item == flag).unwrap();
+            let missing: Vec<_> = args
+                .iter()
+                .enumerate()
+                .filter_map(|(i, value)| (i != index && i != index + 1).then_some(*value))
+                .collect();
+            assert!(Cli::try_parse_from(missing).is_err());
+        }
+        let mut relative = args;
+        relative[9] = "relative-connection";
+        assert!(Cli::try_parse_from(relative).is_err());
+        for flag in [
+            "--token",
+            "--cookie",
+            "--context-stdin",
+            "--page-url",
+            "--browser-id",
+            "--tab-id",
+            "--native-directory",
+            "--listen",
+        ] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([flag, "synthetic"])).is_err());
         }
     }
 
