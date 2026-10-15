@@ -77,7 +77,7 @@ export class CredentialRequestWatch {
         // observation, and never extend its lifetime to response/read time.
         if (!state.latest || state.latest.observed_at_ms <= item.observedAt) {
           state.latest = { ...item.values, observed_at_ms: item.observedAt, expires_at_ms: item.expiresAt, size: item.size };
-          this.owner.mark(binding, "dirty", "request_observed");
+          if (!binding.loading) this.owner.mark(binding, "dirty", "request_observed");
         }
         this.armExpiry();
       } catch { reject(); }
@@ -99,6 +99,14 @@ export class CredentialRequestWatch {
     state.latest = undefined;
     this.owner.retractObservation(binding);
     this.armExpiry();
+  }
+
+  pageReady(binding) {
+    this.prune();
+    const state = this.states.get(binding);
+    if (!this.live(binding) || binding.loading || !state?.latest) return false;
+    this.owner.mark(binding, "dirty", "request_observed");
+    return true;
   }
 
   prune() {
@@ -130,7 +138,7 @@ export class CredentialRequestWatch {
     let observedAt, expiresAt;
     const check = (storeId) => {
       if (storeId !== binding.storeId) this.invalidate(binding);
-      if (!this.live(binding) || !state || state.epoch !== epoch || storeId !== binding.storeId) observationUnavailable();
+      if (!this.live(binding) || binding.loading || !state || state.epoch !== epoch || storeId !== binding.storeId) observationUnavailable();
       if (expiresAt !== undefined && (this.owner.now() >= expiresAt || this.owner.now() < observedAt)) observationUnavailable();
     };
     return {

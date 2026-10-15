@@ -177,6 +177,66 @@ test("one completed GET before credentials dispatch is sufficient, with no secon
   assert.equal(f.timers.size, 0);
 });
 
+test("an exact-page reload retains its early successful GET until page completion without a second request", async () => {
+  const f = fixture(), b = f.bindings[0];
+  await f.watch();
+  f.observe(f.request(undefined, "previous-document"));
+  const old = f.request(undefined, "old-pending");
+  f.api.webRequest.onBeforeSendHeaders.emit(old); f.headers(old);
+  f.tabs.set(b.tab_id, { id: b.tab_id, url: b.page_url, pendingUrl: b.page_url, status: "loading" });
+  f.api.tabs.onUpdated.emit(b.tab_id, { status: "loading" }, f.tabs.get(b.tab_id));
+  f.complete(old);
+  assert.deepEqual(f.pool().usage, { pending: 0, totalBytes: 0 });
+  const current = f.request(undefined, "current-document", "current-secret");
+  f.observe(current); f.advance(100);
+  assert.equal(f.snapshot().bindings[0].reason, "page_changed");
+  unavailable(() => f.session.watch.read(f.command(), "selected"));
+  f.tabs.set(b.tab_id, { id: b.tab_id, url: b.page_url, status: "complete" });
+  f.api.tabs.onUpdated.emit(b.tab_id, { status: "complete" }, f.tabs.get(b.tab_id));
+  f.advance(100);
+  assert.equal(f.snapshot().bindings[0].reason, "request_observed");
+  await f.session.receive(f.command());
+  assert.equal(f.result().refresh.materials[0].value.value, "current-secret");
+  assert.equal(f.result().refresh.captured_at_ms, start);
+  const snapshot = structuredClone(f.snapshot());
+  f.api.tabs.onUpdated.emit(b.tab_id, { status: "complete" }, f.tabs.get(b.tab_id)); f.advance(100);
+  assert.deepEqual(f.snapshot(), snapshot, "Repeated completion must not create another collection");
+  assertGenerationSnapshots(f);
+  await f.session.close();
+});
+
+test("reload capture rejects a different pending page and clears early material on subsequent navigation", async () => {
+  for (const change of [
+    { pendingUrl: "https://login.synthetic.test/other" },
+    { url: "https://login.synthetic.test/other" }, { incognito: true }
+  ]) {
+    const f = fixture(), b = f.bindings[0]; await f.watch();
+    const loading = { id: b.tab_id, url: b.page_url, status: "loading" };
+    f.api.tabs.onUpdated.emit(b.tab_id, { status: "loading" }, loading);
+    f.observe(f.request(undefined, "before-navigation"));
+    f.api.tabs.onUpdated.emit(b.tab_id, { status: "loading" }, { ...loading, ...change });
+    f.observe(f.request(undefined, "wrong-page")); f.advance(100);
+    assert.deepEqual(f.pool().usage, { pending: 0, totalBytes: 0 });
+    f.api.tabs.onUpdated.emit(b.tab_id, { status: "complete" }, f.tabs.get(b.tab_id)); f.advance(100);
+    assert.equal(f.snapshot().bindings[0].reason, "page_ready");
+    unavailable(() => f.session.watch.read(f.command(), "selected"));
+    assertGenerationSnapshots(f);
+    await f.session.close();
+  }
+});
+
+test("page completion cannot extend the TTL of an early reload observation", async () => {
+  const f = fixture(), b = f.bindings[0]; await f.watch();
+  f.api.tabs.onUpdated.emit(b.tab_id, { status: "loading" }, f.tabs.get(b.tab_id));
+  f.observe(); f.advance(OBSERVATION_TTL_MS);
+  f.api.tabs.onUpdated.emit(b.tab_id, { status: "complete" }, f.tabs.get(b.tab_id)); f.advance(100);
+  assert.equal(f.snapshot().bindings[0].reason, "page_ready");
+  assert.deepEqual(f.pool().usage, { pending: 0, totalBytes: 0 });
+  unavailable(() => f.session.watch.read(f.command(), "selected"));
+  assertGenerationSnapshots(f);
+  await f.session.close();
+});
+
 test("an empty binding releases the operation immediately and cannot block another binding's ready material", async () => {
   const f = fixture([binding(), binding(1)]);
   await f.watch();

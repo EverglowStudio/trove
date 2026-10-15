@@ -55,7 +55,7 @@ export class CredentialWatch {
   install(requestId, bindings) {
     if (this.current) throw new Error("Watch already active");
     const current = { request_id: requestId, sequence: 0, active: false, bindings: bindings.map((binding) => ({
-      ...binding, available: true, authorized: true, pending: true,
+      ...binding, available: true, authorized: true, pending: true, loading: false,
       change: { binding_id: binding.binding_id, generation: 0, state: "dirty", reason: "subscribed" }
     })) };
     this.current = current;
@@ -113,10 +113,19 @@ export class CredentialWatch {
             binding.available = false;
             current.requests.invalidate(binding);
             this.mark(binding, "page_changed", "page_changed");
+            // A normal reload issues API requests before tabs reports complete.
+            // Clear the previous document's observations, then retain new ones
+            // only while both committed and pending URLs match this exact page.
+            binding.loading = change.status === "loading" || tab?.status === "loading";
+            if (binding.loading && binding.collection.collector.capability === "request_headers_v1"
+                && !tab?.incognito && tab?.url === binding.page_url
+                && (!tab.pendingUrl || tab.pendingUrl === binding.page_url)) binding.available = true;
           } else if (change.status === "complete") {
-            const becameAvailable = !binding.available;
+            const becameAvailable = !binding.available || binding.loading;
+            binding.loading = false;
             binding.available = true;
-            if (becameAvailable || binding.collection.collector.capability !== "request_headers_v1") this.mark(binding, "dirty", "page_ready");
+            if (!(becameAvailable && current.requests.pageReady(binding))
+                && (becameAvailable || binding.collection.collector.capability !== "request_headers_v1")) this.mark(binding, "dirty", "page_ready");
           }
         }
       });
