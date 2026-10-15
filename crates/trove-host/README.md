@@ -153,12 +153,75 @@ go to the single P07 log owner and stderr. Credentials and root context are
 supplied through P17's existing stdin interface, never daemon arguments or
 logs. Its CLI documents `resolve-local`, `job submit`, `job start --anonymous
 --local --context-stdin`, `job wait`, `job cancel` and `job mappings`. Reopen
-preserves state but requires explicit plugin registration and job start with
-fresh context. `--staging-bytes` is the raw staging budget; CAS copies require
+preserves state. Provider registration can be restored from the explicit startup
+manifest below; job start still requires an explicit request with fresh context.
+`--staging-bytes` is the raw staging budget; CAS copies require
 additional disk space. `--mihomo-archive` enables the existing pinned engine
 on its supported platform; it does not download or replace that engine.
 
+### Startup provider registrations
+
+`run`, `mount` and `mount-init` accept `--plugins /absolute/path/plugins.json`.
+The operator can reuse this file in the same machine's service startup command:
+
+```json
+{
+  "plugins": [
+    {
+      "env": {
+        "TMPDIR": "/private/path/provider-staging",
+        "SSL_CERT_FILE": "/private/path/public-ca.pem"
+      },
+    }
+  ]
+}
+```
+
+```sh
+trove-daemon --data-root /private/path/existing-library run \
+  --plugins /private/path/plugins.json
+```
+
+Each entry requires the exact plugin ID, artifact, absolute executable path and
+an explicit string environment map (`{}` for none). Host does not inherit the
+daemon environment. `browser_credentials` may be omitted or null; otherwise it
+is an absolute file path containing the original complete browser `Declaration`,
+validated by `Management::register` against the provider and artifact. No new
+browser rule format, credential material, Account, pairing or watch binding is
+stored or created by this configuration. It is operator startup configuration,
+not a place for captured credentials; environment values are never logged.
+
+All paths must name existing regular files; executable permission is left to
+the OS without a numeric mode gate. The manifest is limited to the existing
+1 MiB management control budget, each environment map to 64 KiB and each browser
+declaration to 32 KiB. Unknown fields, duplicate plugin/environment keys, invalid
+environment strings and relative paths are rejected. The original registry cap
+is 64 plugins including a configured local-import; it is independent of the
+unchanged eight-watch limit. The local-import ID is reserved for the original
+`--local-import` / `--local-import-artifact` pair and cannot be overridden here.
+
+Startup registers entries in order through the same Management and P05 Host,
+then starts listeners and the existing automatic credential session. A failure
+stops startup without retry or fallback and awaits the original Host close,
+including previously registered providers, before returning failure. Existing
+watch configuration is read from the same library; no tab/account is guessed.
+The session remains active for the daemon's lifetime and closes with it. This
+does not install an OS service or claim a deployed, permanently running receiver.
+
 ## Prepared verification
+
+The central queue can check startup configuration and the actual daemon/SDK
+subprocess lifecycle with these targets (no live browser or provider account):
+
+```sh
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p trove-host --bin trove-daemon startup_plugins_
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p trove-host --test startup_plugins_contract
+```
+
+The integration contract starts, registers, closes and reopens the same library,
+then checks that a later registration failure closes an earlier provider before
+the daemon exits and releases the library. Its SDK fixture entrypoint is an
+ignored test launched only as an owned child by those contracts.
 
 After integrating P17/P18 and the parent's fixed Weft dependency, set both
 `WEFT_LOCAL_IMPORT_EXECUTABLE` and `WEFT_LOCAL_IMPORT_ARTIFACT` to the same

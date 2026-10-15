@@ -3,6 +3,9 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use trove_host::{Config, Error, Result, TroveHost};
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
+#[path = "cli/plugins.rs"]
+mod plugins;
+
 #[derive(Parser)]
 #[command(
     name = "trove-daemon",
@@ -36,6 +39,9 @@ enum Command {
 
 #[derive(ClapArgs)]
 struct RunArgs {
+    /// Restore explicit provider registrations from a local JSON manifest.
+    #[arg(long, value_name = "FILE")]
+    plugins: Option<PathBuf>,
     /// An already built local-import executable, checked by P05's handshake.
     #[arg(long, requires = "local_import_artifact")]
     local_import: Option<PathBuf>,
@@ -150,6 +156,14 @@ async fn execute(args: Args) -> Result<()> {
     // A signal during bounded startup stays queued for the normal close path.
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let plugins = match args.command.runtime() {
+        Some(runtime) => runtime
+            .plugins
+            .as_deref()
+            .map(|path| plugins::Manifest::read(path, runtime.local_import.is_some()))
+            .transpose()?,
+        None => None,
+    };
     let routes = match args.command.runtime() {
         Some(RunArgs {
             mihomo_archive: Some(path),
@@ -197,6 +211,9 @@ async fn execute(args: Args) -> Result<()> {
                     }).await?;
                     host.management().attach_plugin(plugin, None).await?;
                 }
+                if let Some(plugins) = plugins {
+                    plugins.restore(host.management().as_ref()).await?;
+                }
                 let endpoints = host.listen()?;
                 let status = serde_json::json!({"management_socket":endpoints.management,"platform_socket":endpoints.platform});
                 #[cfg(target_os = "macos")]
@@ -230,4 +247,69 @@ async fn execute(args: Args) -> Result<()> {
         });
     }
     Error::combine(result, host.close().await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_plugins_cli_accepts_run_manifest_without_changing_local_import_pair() {
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "--data-root",
+            "/library",
+            "run",
+            "--plugins",
+            "/plugins.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.command.runtime().unwrap().plugins.as_deref(),
+            Some(std::path::Path::new("/plugins.json"))
+        );
+        assert!(
+            Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                "/library",
+                "run",
+                "--plugins",
+                "/plugins.json",
+                "--local-import",
+                "/local-import",
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                "/library",
+                "run",
+                "--plugins",
+                "/plugins.json",
+                "--local-import",
+                "/local-import",
+                "--local-import-artifact",
+                "local:fixed",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn startup_plugins_cli_does_not_restore_during_init() {
+        assert!(
+            Args::try_parse_from([
+                "trove-daemon",
+                "--data-root",
+                "/library",
+                "init",
+                "--plugins",
+                "/plugins.json",
+            ])
+            .is_err()
+        );
+    }
 }
