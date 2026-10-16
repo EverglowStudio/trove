@@ -155,6 +155,100 @@ impl ManagementStore {
         snapshot(&load_run(&self.connection, &command_id.to_string()).await?)
     }
 
+    /// SELECT-only lookup of an original intent. Current source/credential
+    /// revisions do not fence historical reads; no binding guard is called.
+    pub async fn scan_publication(
+        &self,
+        command_id: Uuid,
+        record_ordinal: u64,
+    ) -> Result<ScanPublication> {
+        use weft_storage::jobs::{JobError, JobRecord, JobStore, SubmitJob};
+        let db = &self.connection;
+        let run = load_run(db, &command_id.to_string()).await?;
+        let scan = snapshot(&run)?;
+        if scan.details != ScanDetails::Full {
+            return Err(Error::Invalid("scan details are archiving or archived"));
+        }
+        let ordinal = i64::try_from(record_ordinal).map_err(|_| Error::NotFound)?;
+        let row = record::Entity::find_by_id((run.command_id.clone(), ordinal))
+            .one(db)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let mut result = ScanPublication {
+            scan,
+            record_ordinal,
+            request: None,
+            request_digest: None,
+            submission_recorded: row.job_submitted,
+            job: None,
+            targets: None,
+        };
+        let Some(bytes) = &row.job_request else {
+            if row.decision_kind.as_deref() == Some("publish")
+                || row.job_command_id.is_some()
+                || row.job_request_digest.is_some()
+                || row.job_submitted
+            {
+                return Err(Error::Schema);
+            }
+            return Ok(result);
+        };
+        let request: SubmitJob = decode(bytes)?;
+        let request_digest = request.digest().map_err(|_| Error::Schema)?;
+        let command: PrepareScan = decode(&run.request)?;
+        if row.decision_kind.as_deref() != Some("publish")
+            || row.job_command_id.as_deref() != Some(request.key.command_id.as_str())
+            || row.job_request_digest.as_deref() != Some(request_digest.as_str())
+            || request.key.namespace != "trove"
+            || request.target_node != run.node_id
+            || request.publication_scope != publication_scope(&command.execution)?
+            || request.plugin_id != command.execution.binding.provider.provider_id
+            || request.artifact != command.execution.binding.provider.artifact
+            || request.space.app_id != "trove"
+            || request.space.workspace_id != command.execution.binding.workspace_id
+        {
+            return Err(Error::Schema);
+        }
+        result.job = match JobStore::query_connection(db, &request.key).await {
+            Ok(job) => {
+                if job.key() != &request.key
+                    || job.request_digest() != request_digest
+                    || matches!(&job, JobRecord::Full(full) if full.request != request)
+                {
+                    return Err(Error::Schema);
+                }
+                Some(job)
+            }
+            Err(JobError::NotFound) if !row.job_submitted => {
+                // Absence is valid only before any original acceptance/proof.
+                // Select keys only; no proof bodies or current objects are read.
+                let outcome = outcome::Entity::find_by_id((run.command_id.clone(), ordinal))
+                    .select_only()
+                    .column(outcome::Column::Ordinal)
+                    .into_tuple::<i64>()
+                    .one(db)
+                    .await?;
+                let proof = target_proof::Entity::find()
+                    .filter(target_proof::Column::ScanId.eq(&run.command_id))
+                    .filter(target_proof::Column::Ordinal.eq(ordinal))
+                    .select_only()
+                    .column(target_proof::Column::TargetKey)
+                    .into_tuple::<String>()
+                    .one(db)
+                    .await?;
+                if outcome.is_some() || proof.is_some() {
+                    return Err(Error::Schema);
+                }
+                None
+            }
+            Err(JobError::NotFound) => return Err(Error::Schema),
+            Err(error) => return Err(error.into()),
+        };
+        result.request = Some(request);
+        result.request_digest = Some(request_digest);
+        Ok(result)
+    }
+
     pub async fn scans(
         &self,
         scope_id: Uuid,

@@ -106,6 +106,53 @@ impl TryFrom<Scan> for a::ScanReceipt {
         })
     }
 }
+impl TryFrom<a::ScanPublicationTargetPage> for ScanPublicationTargetPage {
+    type Error = Error;
+    fn try_from(v: a::ScanPublicationTargetPage) -> Result<Self> {
+        let page = Self {
+            after: v.after,
+            limit: limit(v.limit)?,
+        };
+        page.validate()?;
+        Ok(page)
+    }
+}
+impl TryFrom<ScanPublication> for a::ScanPublication {
+    type Error = Error;
+    fn try_from(v: ScanPublication) -> Result<Self> {
+        Ok(Self {
+            scan: Some(v.scan.try_into()?).into(),
+            record_ordinal: v.record_ordinal,
+            request: v.request.map(Into::into).into(),
+            request_digest: v.request_digest,
+            submission_recorded: v.submission_recorded,
+            job: v.job.map(Into::into).into(),
+            targets: v
+                .targets
+                .map(|targets| a::ScanPublicationTargets {
+                    targets: targets.into_iter().map(Into::into).collect(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        })
+    }
+}
+impl From<ScanPublicationTarget> for a::ScanPublicationTarget {
+    fn from(v: ScanPublicationTarget) -> Self {
+        Self {
+            key: v.key,
+            size: v.size,
+            staged_bytes: v.staged_bytes,
+            directory: v.directory,
+            enumerated: v.enumerated,
+            sealed: v.sealed,
+            has_intent: v.has_intent,
+            published: v.published,
+            ..Default::default()
+        }
+    }
+}
 impl From<Checkpoint> for a::ScanCheckpoint {
     fn from(v: Checkpoint) -> Self {
         Self {

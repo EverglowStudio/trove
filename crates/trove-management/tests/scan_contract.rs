@@ -4,10 +4,10 @@ use scan_support::*;
 use tokio::io::AsyncWriteExt;
 use trove_management::{
     api, rpc,
-    scan::{ScanDetails, ScanState},
+    scan::{self, ScanDetails, ScanState},
 };
 use weft_plugin_sdk::{CancellationToken, Server};
-use weft_storage::jobs::JobRecord;
+use weft_storage::jobs::{JobRecord, JobSnapshot, JobState};
 
 #[test]
 #[ignore = "original UDS plugin child entrypoint, not a standalone acceptance test"]
@@ -55,6 +55,156 @@ async fn compaction_event(
     }
 }
 
+fn publication_query(id: uuid::Uuid, targets: Option<(&str, u32)>) -> api::ScanPublicationQuery {
+    api::ScanPublicationQuery {
+        command_id: id.to_string(),
+        record_ordinal: 0,
+        targets: targets
+            .map(|(after, limit)| api::ScanPublicationTargetPage {
+                after: after.into(),
+                limit,
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    }
+}
+
+async fn publication(
+    client: &rpc::UnixClient,
+    id: uuid::Uuid,
+    targets: Option<(&str, u32)>,
+) -> api::ScanPublication {
+    client
+        .get_scan_publication(publication_query(id, targets))
+        .await
+        .unwrap()
+        .into_owned()
+}
+
+#[derive(Debug, PartialEq)]
+struct PublicationState {
+    scan: scan::Scan,
+    jobs: Vec<JobRecord>,
+    heads: Vec<scan::Checkpoint>,
+    objects: Vec<scan::SourceObject>,
+}
+
+async fn publication_state(
+    h: &Harness,
+    request: &scan::PrepareScan,
+    publication_scope: &str,
+) -> PublicationState {
+    let mut heads = Vec::new();
+    for head in &request.heads {
+        heads.push(h.management.store.checkpoint(head.scope_id).await.unwrap());
+    }
+    PublicationState {
+        scan: h.management.get_scan(request.command_id).await.unwrap(),
+        jobs: h.ingest.jobs().list("trove", "", 128).await.unwrap(),
+        heads,
+        objects: h
+            .management
+            .store
+            .source_objects(
+                request.execution.binding.source.id,
+                publication_scope,
+                "",
+                128,
+            )
+            .await
+            .unwrap(),
+    }
+}
+
+// Call only at the completion gate or after joining the failed execution.
+// This freezes the fixture's writers, not the RPC's live keyset semantics.
+async fn assert_full_publication_queries(
+    h: &Harness,
+    client: &rpc::UnixClient,
+    request: &scan::PrepareScan,
+    full: &JobSnapshot,
+) -> api::ScanPublication {
+    let id = request.command_id;
+    let before = publication_state(h, request, &full.request.publication_scope).await;
+    let original = publication(client, id, None).await;
+    assert_eq!(
+        original.scan.as_option(),
+        Some(&api::ScanReceipt::try_from(before.scan.clone()).unwrap())
+    );
+    assert_eq!(original.record_ordinal, 0);
+    assert_eq!(
+        original.request.as_option(),
+        Some(&api::PublicationSubmitJob::from(full.request.clone()))
+    );
+    assert_eq!(
+        original.request_digest.as_deref(),
+        Some(full.request_digest.as_str())
+    );
+    assert!(original.submission_recorded);
+    assert_eq!(
+        original.job.as_option(),
+        Some(&api::PublicationJobRecord::from(JobRecord::Full(Box::new(
+            full.clone()
+        ))))
+    );
+    assert!(original.targets.is_unset());
+    let targets = h
+        .ingest
+        .jobs()
+        .targets(&full.request.key, "", 128)
+        .await
+        .unwrap();
+    assert_eq!(targets.len() as u64, full.targets);
+    assert_eq!(targets.len(), 3);
+    let expected = targets
+        .iter()
+        .map(|target| api::ScanPublicationTarget {
+            key: target.key.clone(),
+            size: target.source.size,
+            staged_bytes: target.staged_bytes,
+            directory: target.source.directory,
+            enumerated: target.enumerated,
+            sealed: target.sealed,
+            has_intent: target.intent.is_some(),
+            published: target.publication.is_some(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let mut maximum = publication(client, id, Some(("", 128))).await;
+    assert_eq!(maximum.targets.as_option().unwrap().targets, expected);
+    maximum.targets = None.into();
+    assert_eq!(maximum, original);
+    let mut after = String::new();
+    for chunk in expected.chunks(2) {
+        let mut page = publication(client, id, Some((&after, 2))).await;
+        assert_eq!(page.targets.as_option().unwrap().targets, chunk);
+        for target in chunk {
+            assert!(target.key > after);
+            after = target.key.clone();
+        }
+        page.targets = None.into();
+        assert_eq!(page, original);
+    }
+    let mut end = publication(client, id, Some((&after, 2))).await;
+    assert!(end.targets.as_option().unwrap().targets.is_empty());
+    end.targets = None.into();
+    assert_eq!(end, original);
+    assert_eq!(
+        publication_state(h, request, &full.request.publication_scope).await,
+        before
+    );
+    assert_eq!(
+        h.ingest
+            .jobs()
+            .targets(&full.request.key, "", 128)
+            .await
+            .unwrap(),
+        targets
+    );
+    original
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_management_uds_prepare_has_no_p12_and_commit_saves_complete_tree_before_head() {
     let h = Harness::open().await;
@@ -79,6 +229,52 @@ async fn original_management_uds_prepare_has_no_p12_and_commit_saves_complete_tr
     assert_eq!(
         h.management.store.checkpoint(scope).await.unwrap().revision,
         0
+    );
+    let intent = publication(&client, id, None).await;
+    assert_eq!(intent.scan.as_option(), Some(&prepared));
+    assert_eq!(intent.record_ordinal, 0);
+    assert!(!intent.submission_recorded);
+    assert!(intent.job.is_unset());
+    assert!(intent.targets.is_unset());
+    let original_request = intent.request.as_option().unwrap();
+    assert_eq!(original_request.key.namespace, "trove");
+    assert_eq!(original_request.source, "root");
+    assert_eq!(original_request.expected_root.id, "root");
+    assert!(original_request.expected_root.directory);
+    assert_eq!(original_request.max_file_bytes, request.max_file_bytes);
+    assert!(intent.request_digest.is_some());
+    let before = publication_state(&h, &request, &original_request.publication_scope).await;
+    assert!(before.jobs.is_empty());
+    assert_eq!(before.objects.len(), 1);
+    assert!(before.objects[0].item_id.is_none());
+    assert!(before.objects[0].publication_ref.is_none());
+    assert_eq!(publication(&client, id, Some(("", 1))).await, intent);
+    let mut missing = publication_query(id, None);
+    missing.record_ordinal = 1;
+    assert_eq!(
+        client.get_scan_publication(missing).await.unwrap_err().code,
+        connectrpc::ErrorCode::NotFound
+    );
+    let oversized_cursor = "x".repeat(65);
+    for (after, limit) in [
+        ("", 0),
+        ("", 129),
+        ("", u32::MAX),
+        (oversized_cursor.as_str(), 1),
+        ("invalid\0cursor", 1),
+    ] {
+        assert_eq!(
+            client
+                .get_scan_publication(publication_query(id, Some((after, limit))))
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::InvalidArgument
+        );
+    }
+    assert_eq!(
+        publication_state(&h, &request, &original_request.publication_scope).await,
+        before
     );
     let commit = h
         .management
@@ -112,6 +308,30 @@ async fn original_management_uds_prepare_has_no_p12_and_commit_saves_complete_tr
     assert_eq!(proof.targets, 3);
     assert_eq!(proof.published_files, 2);
     assert_eq!(proof.published_bytes, 2 * CONTENT.len() as u64);
+    let before = publication_state(&h, &request, &original_request.publication_scope).await;
+    let completed = publication(&client, id, None).await;
+    assert_eq!(
+        completed.scan.as_option(),
+        Some(&api::ScanReceipt::try_from(done.clone()).unwrap())
+    );
+    assert_eq!(completed.record_ordinal, 0);
+    assert_eq!(completed.request, intent.request);
+    assert_eq!(completed.request_digest, intent.request_digest);
+    assert_eq!(
+        completed.request_digest.as_deref(),
+        Some(proof.request_digest.as_str())
+    );
+    assert!(completed.submission_recorded);
+    assert_eq!(
+        completed.job.as_option(),
+        Some(&api::PublicationJobRecord::from(jobs[0].clone()))
+    );
+    assert!(completed.targets.is_unset());
+    assert_eq!(publication(&client, id, Some(("", 2))).await, completed);
+    assert_eq!(
+        publication_state(&h, &request, &original_request.publication_scope).await,
+        before
+    );
     let repeated = h
         .management
         .commit_scan(id, options("blocked_read"))
@@ -144,6 +364,21 @@ async fn original_management_uds_prepare_has_no_p12_and_commit_saves_complete_tr
         .unwrap()
         .into_owned();
     assert_eq!(got.details.to_i32(), 3);
+    let before = publication_state(&h, &request, &original_request.publication_scope).await;
+    for targets in [None, Some(("", 2))] {
+        assert_eq!(
+            client
+                .get_scan_publication(publication_query(id, targets))
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::InvalidArgument
+        );
+    }
+    assert_eq!(
+        publication_state(&h, &request, &original_request.publication_scope).await,
+        before
+    );
     drop(client);
     assert!(h.finish().await.is_none());
 }
@@ -243,6 +478,73 @@ async fn product_close_joins_p12_read_and_releases_route_without_advancing_head(
     assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_publication_uds_failed_full_survives_credential_revision_change_without_retry() {
+    let h = Harness::open().await;
+    let mut request = h.request().await;
+    // The existing provider discovers two real files. Reject their declared
+    // size before Read, leaving the original Failed/Full publication queryable.
+    request.max_file_bytes = CONTENT.len() as u64 - 1;
+    let id = request.command_id;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    client
+        .prepare_scan(wire_request(request.clone(), "publish"))
+        .await
+        .unwrap();
+    let failure = h
+        .management
+        .commit_scan(id, options("publish"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    let jobs = h.ingest.jobs().list("trove", "", 128).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let JobRecord::Full(full) = &jobs[0] else {
+        panic!("failed publication must retain its original full job")
+    };
+    assert_eq!(full.state, JobState::Failed);
+    assert_eq!(
+        full.failure.as_ref().unwrap().kind,
+        weft_storage::jobs::FailureKind::Capacity
+    );
+    assert_eq!(full.published_files, 0);
+    assert_eq!(
+        h.management.get_scan(id).await.unwrap().state,
+        ScanState::Prepared
+    );
+    assert_eq!(
+        h.management
+            .store
+            .checkpoint(request.heads[0].scope_id)
+            .await
+            .unwrap()
+            .revision,
+        0
+    );
+    let original = assert_full_publication_queries(&h, &client, &request, full).await;
+    let credential = h
+        .management
+        .store
+        .put_credential(
+            &request.execution.binding.account.id.to_string(),
+            request.execution.binding.credential_revision,
+            br#"{"session":"new credential revision"}"#.to_vec(),
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(credential.revision, 2);
+    assert_eq!(
+        assert_full_publication_queries(&h, &client, &request, full).await,
+        original
+    );
+    assert_eq!(h.management.wait_scan(id).await.unwrap_err().id, failure.id);
+    drop(client);
+    assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
+}
+
 async fn published_before_product_commit(database: Option<String>) {
     use std::sync::Arc;
     use trove_integration_protocol as p;
@@ -260,6 +562,7 @@ async fn published_before_product_commit(database: Option<String>) {
         })
     });
     let h = Harness::with_completion(database, Some(completion)).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
     let request = h.request().await;
     let id = request.command_id;
     let scope = request.heads[0].scope_id;
@@ -303,6 +606,7 @@ async fn published_before_product_commit(database: Option<String>) {
         h.routes.status().borrow().active_leases > 0,
         "route must survive the P12 completion observer"
     );
+    let original_publication = assert_full_publication_queries(&h, &client, &request, full).await;
     let mut source = h
         .management
         .store
@@ -327,6 +631,10 @@ async fn published_before_product_commit(database: Option<String>) {
         })
         .await
         .unwrap();
+    assert_eq!(
+        assert_full_publication_queries(&h, &client, &request, full).await,
+        original_publication
+    );
     released.add_permits(1);
     compaction_event(&reached, &publishing).await;
     released.add_permits(1);
@@ -399,6 +707,7 @@ async fn published_before_product_commit(database: Option<String>) {
         assert_eq!(receipt.root_item_id, proof.root_item_id);
         assert_eq!(receipt.root_object_revision, proof.root_object_revision);
     }
+    drop(client);
     assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

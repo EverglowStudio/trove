@@ -322,6 +322,17 @@ enum ScanCommand {
     Get {
         command_id: String,
     },
+    #[command(about = "只读查询 Scan 原发布 intent 和实际 Job；目标摘要需显式分页")]
+    Publication {
+        command_id: String,
+        record_ordinal: u64,
+        #[arg(long)]
+        targets: bool,
+        #[arg(long, requires = "targets", default_value = "")]
+        after: String,
+        #[arg(long, requires = "targets", default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=128))]
+        limit: u32,
+    },
     Wait {
         command_id: String,
     },
@@ -500,6 +511,27 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             get_scan,
             ScanId {
                 command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Scan(ScanCommand::Publication {
+            command_id,
+            record_ordinal,
+            targets,
+            after,
+            limit,
+        }) => call!(
+            get_scan_publication,
+            ScanPublicationQuery {
+                command_id,
+                record_ordinal,
+                targets: targets
+                    .then_some(ScanPublicationTargetPage {
+                        after,
+                        limit,
+                        ..Default::default()
+                    })
+                    .into(),
                 ..Default::default()
             }
         ),
@@ -1040,6 +1072,47 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn scan_publication_arguments_require_explicit_bounded_targets() {
+        let base = [
+            "trove",
+            "--socket",
+            "/fixture.sock",
+            "scan",
+            "publication",
+            "command",
+            "0",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(base).unwrap().command,
+            Command::Scan(ScanCommand::Publication {
+                targets: false,
+                limit: 128,
+                record_ordinal: 0,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(base.into_iter().chain([
+            "--targets",
+            "--after",
+            "key",
+            "--limit",
+            "1",
+        ]))
+        .unwrap();
+        assert!(matches!(cli.command,
+            Command::Scan(ScanCommand::Publication { targets: true, after, limit: 1, .. }) if after == "key"));
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--targets"])).is_ok());
+        for flags in [
+            vec!["--after", "key"],
+            vec!["--limit", "1"],
+            vec!["--targets", "--limit", "0"],
+            vec!["--targets", "--limit", "129"],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(flags)).is_err());
+        }
+    }
 
     #[test]
     fn plugin_registration_environment_uses_only_explicit_stdin() {

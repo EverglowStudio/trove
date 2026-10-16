@@ -222,6 +222,34 @@ impl Management {
         self.store.scan(id).await
     }
 
+    /// Read retained publication facts without admission or provider execution.
+    /// Job and optional target pages are live reads, not one atomic snapshot.
+    pub async fn get_scan_publication(
+        &self,
+        id: Uuid,
+        record_ordinal: u64,
+        targets: Option<scan::ScanPublicationTargetPage>,
+    ) -> Result<scan::ScanPublication> {
+        if let Some(page) = &targets {
+            page.validate()?;
+        }
+        let mut publication = self.store.scan_publication(id, record_ordinal).await?;
+        if let (Some(page), Some(weft_storage::jobs::JobRecord::Full(job))) =
+            (targets, &publication.job)
+        {
+            publication.targets = Some(
+                self.ingest
+                    .jobs()
+                    .targets(&job.request.key, &page.after, u32::from(page.limit))
+                    .await?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            );
+        }
+        Ok(publication)
+    }
+
     /// Completed detailed rows are retired explicitly, after every owned join.
     pub async fn archive_scan(&self, id: Uuid) -> Result<ScanExecution> {
         let store = self.store.clone();

@@ -94,6 +94,65 @@ pub struct Scan {
     pub committed_heads: Vec<CommittedHead>,
 }
 
+/// Original frozen intent and actual P12 record, independent of the submit marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanPublication {
+    pub scan: Scan,
+    pub record_ordinal: u64,
+    pub request: Option<weft_storage::jobs::SubmitJob>,
+    pub request_digest: Option<String>,
+    pub submission_recorded: bool,
+    pub job: Option<weft_storage::jobs::JobRecord>,
+    /// Opt-in live keyset page, present only for a Full job. An empty page ends
+    /// this read; continue a nonempty page after its last key.
+    pub targets: Option<Vec<ScanPublicationTarget>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanPublicationTargetPage {
+    pub after: String,
+    pub limit: u16,
+}
+impl ScanPublicationTargetPage {
+    pub(crate) fn validate(&self) -> Result<()> {
+        page_limit(self.limit)?;
+        // Match the existing P12 target keyset bound.
+        if self.after.len() > 64 || self.after.contains('\0') {
+            return Err(Error::Invalid("scan publication target cursor"));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded facts only; P12 targets have no independent state enum.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanPublicationTarget {
+    pub key: String,
+    pub size: Option<u64>,
+    pub staged_bytes: u64,
+    pub directory: bool,
+    pub enumerated: bool,
+    pub sealed: bool,
+    pub has_intent: bool,
+    pub published: bool,
+}
+impl From<weft_storage::jobs::TargetSnapshot> for ScanPublicationTarget {
+    fn from(target: weft_storage::jobs::TargetSnapshot) -> Self {
+        Self {
+            key: target.key,
+            size: target.source.size,
+            staged_bytes: target.staged_bytes,
+            directory: target.source.directory,
+            enumerated: target.enumerated,
+            sealed: target.sealed,
+            has_intent: target.intent.is_some(),
+            published: target.publication.is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {

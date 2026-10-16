@@ -253,6 +253,21 @@ impl ManagementService for Rpc {
         }
     );
     unary!(
+        get_scan_publication,
+        ScanPublicationQuery,
+        ScanPublication,
+        |m: Arc<Management>, r: ScanPublicationQuery| async move {
+            ScanPublication::try_from(
+                m.get_scan_publication(
+                    crate::scan::wire::id(&r.command_id)?,
+                    r.record_ordinal,
+                    r.targets.into_option().map(TryInto::try_into).transpose()?,
+                )
+                .await?,
+            )
+        }
+    );
+    unary!(
         list_scans,
         ScanPage,
         Scans,

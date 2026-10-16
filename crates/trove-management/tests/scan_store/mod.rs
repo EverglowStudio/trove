@@ -389,7 +389,332 @@ async fn sqlite_pending_read_is_exact_next_step_and_record_digest_is_full_row() 
             .job_request
             .is_none()
     );
+    let publication = db
+        .store
+        .scan_publication(db.request.command_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(publication.scan.state, ScanState::Prepared);
+    assert!(publication.request.is_none());
+    assert!(publication.request_digest.is_none());
+    assert!(!publication.submission_recorded);
+    assert!(publication.job.is_none());
+    assert!(publication.targets.is_none());
     db.close().await;
+}
+
+async fn prepare_publication_query(db: &Db) -> record::Model {
+    let input = db.input().await;
+    let observed = row(&input, 0, 8);
+    let mut output = response(&input);
+    output.records = vec![observed.clone()];
+    output.seal_page = Some(seal(&output.records));
+    output.decisions = vec![Decision {
+        record: 0,
+        outcome: PreparedOutcome::Publish {
+            target: weft_plugin_sdk::Target {
+                id: observed.source_key.clone(),
+                display_name: "root".into(),
+                directory: true,
+                ..Default::default()
+            },
+        },
+    }];
+    output.next = prepared(&[observed], &output.decisions, vec![]);
+    db.store
+        .accept_scan_step(&db.owner, &input, &output)
+        .await
+        .unwrap();
+    record::Entity::find_by_id((db.request.command_id.to_string(), 0))
+        .one(&db.store.connection)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
+    let db = Db::open(None).await;
+    db.begin().await;
+    let original = prepare_publication_query(&db).await;
+    let id = db.request.command_id;
+    let request: weft_storage::jobs::SubmitJob =
+        decode(original.job_request.as_deref().unwrap()).unwrap();
+    let before = load_run(&db.store.connection, &id.to_string())
+        .await
+        .unwrap();
+    let publication = db.store.scan_publication(id, 0).await.unwrap();
+    assert_eq!(publication.request.as_ref(), Some(&request));
+    assert_eq!(publication.request_digest, original.job_request_digest);
+    assert_eq!(publication.record_ordinal, 0);
+    assert!(!publication.submission_recorded);
+    assert!(publication.job.is_none());
+    assert!(publication.targets.is_none());
+    assert_ne!(request.key.command_id, id.to_string());
+    assert!(matches!(
+        db.store.scan_publication(Uuid::new_v4(), 0).await,
+        Err(Error::NotFound)
+    ));
+    for ordinal in [1, u64::MAX] {
+        assert!(matches!(
+            db.store.scan_publication(id, ordinal).await,
+            Err(Error::NotFound)
+        ));
+    }
+
+    // Historical inspection must survive both source and credential revisions.
+    let mut source = db
+        .store
+        .get(api::Key {
+            kind: "source".into(),
+            id: db.request.execution.binding.source.id.to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let Some(api::record::Value::Source(value)) = &mut source.value else {
+        unreachable!()
+    };
+    value.label = "updated after prepare".into();
+    db.store
+        .mutate(api::Mutation {
+            command_id: Uuid::new_v4().to_string(),
+            expected_revision: 1,
+            record: Some(source).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    db.store
+        .put_credential(
+            &db.request.execution.binding.account.id.to_string(),
+            1,
+            br#"{"updated":true}"#.to_vec(),
+            &Uuid::new_v4().to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(db.store.scan_publication(id, 0).await.unwrap(), publication);
+    assert_eq!(
+        load_run(&db.store.connection, &id.to_string())
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        record::Entity::find_by_id((id.to_string(), 0))
+            .one(&db.store.connection)
+            .await
+            .unwrap()
+            .unwrap(),
+        original
+    );
+
+    for variant in 0..5 {
+        let mut bad = original.clone().into_active_model();
+        match variant {
+            0 => bad.job_submitted = Set(true),
+            1 => bad.job_command_id = Set(Some(Uuid::new_v4().to_string())),
+            2 => bad.job_request_digest = Set(Some("0".repeat(64))),
+            3 => bad.job_request = Set(None),
+            4 => bad.decision_kind = Set(Some("metadata_only".into())),
+            _ => unreachable!(),
+        }
+        bad.update(&db.store.connection).await.unwrap();
+        assert!(matches!(
+            db.store.scan_publication(id, 0).await,
+            Err(Error::Schema)
+        ));
+        original
+            .clone()
+            .into_active_model()
+            .reset_all()
+            .update(&db.store.connection)
+            .await
+            .unwrap();
+    }
+
+    // A missing Job with either retained outcome or target proof is corrupt,
+    // even before the acceptance marker. Only existence keys need to be read.
+    outcome::ActiveModel {
+        scan_id: Set(id.to_string()),
+        ordinal: Set(0),
+        kind: Set("published".into()),
+        job_command_id: Set(Some(request.key.command_id.clone())),
+        request_digest: Set(original.job_request_digest.clone()),
+        target_key: Set(None),
+        digest: Set(String::new()),
+        proof: Set(vec![]),
+    }
+    .insert(&db.store.connection)
+    .await
+    .unwrap();
+    assert!(matches!(
+        db.store.scan_publication(id, 0).await,
+        Err(Error::Schema)
+    ));
+    outcome::Entity::delete_by_id((id.to_string(), 0))
+        .exec(&db.store.connection)
+        .await
+        .unwrap();
+    target_proof::ActiveModel {
+        scan_id: Set(id.to_string()),
+        ordinal: Set(0),
+        target_key: Set("proof".into()),
+        job_command_id: Set(request.key.command_id),
+        digest: Set(String::new()),
+        proof: Set(vec![]),
+    }
+    .insert(&db.store.connection)
+    .await
+    .unwrap();
+    assert!(matches!(
+        db.store.scan_publication(id, 0).await,
+        Err(Error::Schema)
+    ));
+    target_proof::Entity::delete_by_id((id.to_string(), 0, "proof".to_owned()))
+        .exec(&db.store.connection)
+        .await
+        .unwrap();
+
+    for details in ["archiving", "archived"] {
+        let mut unavailable = before.clone().into_active_model();
+        unavailable.details = Set(details.into());
+        unavailable.update(&db.store.connection).await.unwrap();
+        assert!(matches!(
+            db.store.scan_publication(id, 0).await,
+            Err(Error::Invalid("scan details are archiving or archived"))
+        ));
+    }
+    before
+        .into_active_model()
+        .reset_all()
+        .update(&db.store.connection)
+        .await
+        .unwrap();
+    assert_eq!(db.store.scan_publication(id, 0).await.unwrap(), publication);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_scan_publication_marker_window_and_failed_full_are_read_only() {
+    use weft_storage::jobs::{FailureKind, JobFailure, JobRecord, JobState, JobStore, SubmitJob};
+    let db = Db::open(None).await;
+    db.begin().await;
+    let original = prepare_publication_query(&db).await;
+    let id = db.request.command_id;
+    db.store
+        .begin_scan_publication(id, &db.owner)
+        .await
+        .unwrap();
+    let request: SubmitJob = decode(original.job_request.as_deref().unwrap()).unwrap();
+    let jobs = JobStore::new(&db.platform);
+    let accepted = jobs.submit(request.clone()).await.unwrap();
+    let before = db.store.scan(id).await.unwrap();
+    let publication = db.store.scan_publication(id, 0).await.unwrap();
+    assert!(!publication.submission_recorded);
+    assert_eq!(publication.job, Some(accepted.clone()));
+    assert_eq!(publication.scan, before);
+    assert_eq!(jobs.query(&request.key).await.unwrap(), accepted);
+
+    let claim = jobs
+        .claim(&request.key, &db.store.node_id, "publication-query", 60_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(&claim, request.expected_root.clone().unwrap())
+        .await
+        .unwrap();
+    let failure = JobFailure {
+        kind: FailureKind::Capacity,
+        operation: "record_page".into(),
+        detail: "job.capacity".into(),
+    };
+    let failed = jobs.fail(&claim, failure.clone()).await.unwrap();
+    let mut marked = original.into_active_model();
+    marked.job_submitted = Set(true);
+    let recorded = marked.update(&db.store.connection).await.unwrap();
+    let publication = db.store.scan_publication(id, 0).await.unwrap();
+    assert!(publication.submission_recorded);
+    assert_eq!(publication.scan, before);
+    assert_eq!(publication.request.as_ref(), Some(&request));
+    assert_eq!(
+        publication.job,
+        Some(JobRecord::Full(Box::new(failed.clone())))
+    );
+    assert_eq!(failed.state, JobState::Failed);
+    assert_eq!(failed.failure, Some(failure));
+    assert!(publication.targets.is_none());
+    assert!(encode(&publication).is_ok());
+    assert_eq!(
+        jobs.query(&request.key).await.unwrap(),
+        publication.job.unwrap()
+    );
+    assert_eq!(
+        jobs.target(&request.key, &target.key).await.unwrap(),
+        target
+    );
+    assert_eq!(db.store.scan(id).await.unwrap(), before);
+    assert_eq!(
+        record::Entity::find_by_id((id.to_string(), 0))
+            .one(&db.store.connection)
+            .await
+            .unwrap()
+            .unwrap(),
+        recorded
+    );
+    assert_eq!(
+        db.store
+            .checkpoint(db.request.heads[0].scope_id)
+            .await
+            .unwrap()
+            .revision,
+        0
+    );
+
+    // A different frozen request may not borrow the actual job's result.
+    let mut changed = request;
+    changed.name = "different request".into();
+    let mut bad = recorded.into_active_model();
+    bad.job_request = Set(Some(encode(&changed).unwrap()));
+    bad.job_request_digest = Set(Some(changed.digest().unwrap()));
+    bad.update(&db.store.connection).await.unwrap();
+    assert!(matches!(
+        db.store.scan_publication(id, 0).await,
+        Err(Error::Schema)
+    ));
+    db.close().await;
+}
+
+#[test]
+fn scan_publication_target_page_uses_original_bounds() {
+    for (after, limit) in [
+        (String::new(), 0),
+        (String::new(), 129),
+        ("a".repeat(65), 128),
+        ("\0".into(), 1),
+    ] {
+        assert!(
+            ScanPublicationTargetPage { after, limit }
+                .validate()
+                .is_err()
+        );
+    }
+    assert!(
+        ScanPublicationTargetPage {
+            after: "a".repeat(64),
+            limit: 128
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        ScanPublicationTargetPage::try_from(api::ScanPublicationTargetPage {
+            limit: u32::MAX,
+            ..Default::default()
+        })
+        .is_err()
+    );
 }
 
 #[tokio::test]

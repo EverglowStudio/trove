@@ -415,6 +415,22 @@ message ScanReceipt {
   repeated ScanCommittedHead committed_heads = 11;
 }
 message Scans { repeated ScanReceipt scans = 1; }
+// Read one original publication intent. No work is submitted or resumed.
+// Target pages are opt-in live keysets, not an atomic snapshot with the job.
+message ScanPublicationTargetPage { string after = 1; uint32 limit = 2; }
+message ScanPublicationQuery { string command_id = 1; uint64 record_ordinal = 2; ScanPublicationTargetPage targets = 3; }
+message ScanPublicationTarget {
+  string key = 1; optional uint64 size = 2; uint64 staged_bytes = 3; bool directory = 4;
+  bool enumerated = 5; bool sealed = 6; bool has_intent = 7; bool published = 8;
+}
+message ScanPublicationTargets { repeated ScanPublicationTarget targets = 1; }
+message ScanPublication {
+  ScanReceipt scan = 1; uint64 record_ordinal = 2; PublicationSubmitJob request = 3;
+  optional string request_digest = 4; bool submission_recorded = 5; PublicationJobRecord job = 6;
+  // Absent unless requested and the original job retains Full details.
+  // Continue after the last returned key; an empty page ends this live read.
+  ScanPublicationTargets targets = 7;
+}
 message ScanCheckpointKey { string scope_id = 1; }
 message ScanCheckpoint { string scope_id = 1; uint64 revision = 2; IntegrationStatePart header = 3; uint64 entry_count = 4; }
 message ScanStatePoint { string set = 1; string key = 2; }
@@ -488,6 +504,7 @@ service ManagementService {
   rpc GetLogStatus(Empty) returns (LogStatus);
   rpc PrepareScan(ScanPrepare) returns (ScanReceipt);
   rpc GetScan(ScanId) returns (ScanReceipt);
+  rpc GetScanPublication(ScanPublicationQuery) returns (ScanPublication);
   rpc ListScans(ScanPage) returns (Scans);
   rpc WaitScan(ScanId) returns (ScanReceipt);
   rpc CancelScan(ScanId) returns (ScanReceipt);
