@@ -291,26 +291,42 @@ export class NativeSession {
     const bindings = [];
     for (const binding of task.command.bindings) {
       const command = { ...binding, type: "credentials", target: binding, expires_at_ms: task.command.expires_at_ms };
-      await this.permission(task, command);
-      const tab = credentialTab(await this.tab(task, command), binding.collection);
-      const storeId = credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id);
-      await this.tab(task, command);
-      await this.permission(task, command);
-      bindings.push({ ...binding, storeId, permissions: credentialPermissions(binding.collection, tab.origin) });
+      const admitted = { ...binding, permissions: credentialPermissions(binding.collection, new URL(binding.page_url).origin) };
+      try {
+        await this.permission(task, command);
+        const tab = credentialTab(await this.tab(task, command), binding.collection);
+        admitted.storeId = credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id);
+        await this.tab(task, command);
+        await this.permission(task, command);
+      } catch (error) {
+        admitted.admissionState = this.watchBindingState(task, error);
+      }
+      bindings.push(admitted);
     }
     this.guard(task);
     this.watch.install(task.command.request_id, bindings);
     // Listeners are installed before the final check. Revocation/navigation in
-    // that window is either rejected here or retained in the initial snapshot.
+    // that window suspends only that binding in the initial snapshot.
     for (const binding of bindings) {
+      if (binding.admissionState) continue;
       const command = { ...binding, type: "credentials", target: binding, expires_at_ms: task.command.expires_at_ms };
-      await this.tab(task, command);
-      await this.permission(task, command);
-      if (credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), binding.tab_id) !== binding.storeId) {
-        throw new CaptureError("page_changed", "cookie_store");
+      try {
+        await this.tab(task, command);
+        await this.permission(task, command);
+        if (credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), binding.tab_id) !== binding.storeId) {
+          throw new CaptureError("page_changed", "cookie_store");
+        }
+      } catch (error) {
+        this.watch.rejectAdmission(binding.binding_id, this.watchBindingState(task, error));
       }
     }
     return { type: "watching" };
+  }
+
+  watchBindingState(task, error) {
+    this.guard(task);
+    if (!(error instanceof CaptureError) || !["page_not_found", "page_changed", "permission_required"].includes(error.code)) throw error;
+    return error.code;
   }
 
   cancelActive() {

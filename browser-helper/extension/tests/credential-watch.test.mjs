@@ -27,7 +27,7 @@ function credentials() {
     rule_ref: binding().rule_ref, collection: binding().collection };
   return { version: 1, type: "credentials", request_id: id(12), page_url: page, tab_id: 7, target, expires_at_ms: now + 60000 };
 }
-function fixture({ defaultTimers = false } = {}) {
+function fixture({ defaultTimers = false, clock = () => now } = {}) {
   const frames = [], calls = [], timers = new Map();
   const api = {
     tabs: { onUpdated: event(), onRemoved: event(), onReplaced: event(), async get() { calls.push("tab"); return { id: 7, url: page }; },
@@ -40,7 +40,7 @@ function fixture({ defaultTimers = false } = {}) {
     storage: { local: { set() { assert.fail("Watch must not persist anything in Chrome"); } } },
     scripting: { executeScript() { assert.fail("Watch must not inject a script"); } }
   };
-  const session = new NativeSession(api, (frame) => frames.push(frame), { now: () => now, userAgent: () => "Synthetic" });
+  const session = new NativeSession(api, (frame) => frames.push(frame), { now: clock, userAgent: () => "Synthetic" });
   if (!defaultTimers) {
     session.watch.schedule = (fn, delay) => { timers.set(fn, delay); return fn; };
     session.watch.unschedule = (fn) => timers.delete(fn);
@@ -52,6 +52,71 @@ const snapshot = (f) => f.frames.filter((frame) => frame.type === "credential_wa
 function cookie(overrides = {}) {
   return { cookie: { name: "sid", domain: ".synthetic.test", path: "/", hostOnly: false, storeId: "store-1",
     get value() { assert.fail("Watch must not read a cookie value"); }, ...overrides } };
+}
+
+function headerBinding() {
+  const b = binding();
+  b.collection.collector = { capability: "request_headers_v1", parameters: { cookie_root: "synthetic.test", scope: {
+    origin: "https://api.synthetic.test", path: "/session", path_match: "exact", required_headers: ["authorization"], optional_headers: [] } } };
+  b.collection.fields = [{ id: "authorization", source: { kind: "header", name: "authorization", transform: "none" },
+    required: true, validation: { kind: "header", max_bytes: 1024 } }];
+  return b;
+}
+function separateBinding(b, tabId) {
+  b.binding_id = id(100 + tabId); b.account_id = id(200 + tabId); b.tab_id = tabId;
+  const origin = `https://tab${tabId}.synthetic.test`;
+  b.page_url = `${origin}/session`; b.collection.page_scopes[0].origin = origin;
+  return b;
+}
+function admissionFixture(bindings, options) {
+  const f = fixture(options);
+  f.tabs = new Map(bindings.map((b) => [b.tab_id, { id: b.tab_id, url: b.page_url }]));
+  f.denied = new Set();
+  f.stores = [{ id: "store-1", tabIds: bindings.map((b) => b.tab_id) }];
+  f.api.tabs.get = async (tabId) => {
+    f.calls.push("tab");
+    if (!f.tabs.has(tabId)) throw new Error("Synthetic missing tab");
+    return f.tabs.get(tabId);
+  };
+  f.api.permissions.contains = async ({ origins }) => { f.calls.push("permission"); return !origins.some((origin) => f.denied.has(origin)); };
+  f.api.cookies.getAllCookieStores = async () => { f.calls.push("store"); return f.stores; };
+  return f;
+}
+const admissionFailures = [
+  { state: "page_not_found", reason: "page_closed" },
+  { state: "page_changed", reason: "page_changed" },
+  { state: "permission_required", reason: "permission_changed" }
+];
+function failBinding(f, b, state) {
+  if (state === "page_not_found") f.tabs.delete(b.tab_id);
+  else if (state === "page_changed") f.tabs.set(b.tab_id, { id: b.tab_id, url: `${b.page_url}/changed` });
+  else if (state === "permission_required") f.denied.add(`${new URL(b.page_url).origin}/*`);
+  else if (state === "store_changed") {
+    f.stores = [{ id: "store-1", tabIds: f.stores[0].tabIds.filter((id) => id !== b.tab_id) }, { id: "store-2", tabIds: [b.tab_id] }];
+  }
+}
+function afterInstall(f, action) {
+  const add = f.api.permissions.onAdded.addListener;
+  f.api.permissions.onAdded.addListener = (...args) => { add(...args); action(); };
+}
+function completeRequest(f, b) {
+  const reads = { headers: 0, responses: 0 };
+  const details = { requestId: `synthetic-${b.tab_id}`, tabId: b.tab_id, frameId: 0, method: "GET", type: "xmlhttprequest",
+    initiator: new URL(b.page_url).origin, url: "https://api.synthetic.test/session" };
+  f.api.webRequest.onBeforeSendHeaders.emit({ ...details,
+    get requestHeaders() { reads.headers++; return [{ name: "authorization", value: "synthetic-private-header" }]; } });
+  f.api.webRequest.onHeadersReceived.emit({ ...details, statusCode: 200,
+    get responseHeaders() { reads.responses++; return []; } });
+  f.api.webRequest.onCompleted.emit({ ...details, statusCode: 200 });
+  return reads;
+}
+function assertWatchCleared(f) {
+  assert.equal(f.session.active, undefined);
+  assert.equal(f.session.watch.requestId, undefined);
+  assert.equal(f.timers.size, 0);
+  for (const group of Object.values(f.api)) for (const observer of Object.values(group)) {
+    if (observer?.listeners) assert.equal(observer.listeners.size, 0);
+  }
 }
 
 test("unknown declarative site subscribes only after permission/store binding and frees the original operation slot", async () => {
@@ -88,11 +153,7 @@ test("overwrite remove/add coalesces to one dirty generation and never deletes a
 });
 
 test("an admitted request-header watch reads bounded declared headers early and publishes only after complete 2xx", async () => {
-  const f = fixture(), b = binding();
-  b.collection.collector = { capability: "request_headers_v1", parameters: { cookie_root: "synthetic.test", scope: {
-    origin: "https://api.synthetic.test", path: "/session", path_match: "exact", required_headers: ["authorization"], optional_headers: [] } } };
-  b.collection.fields = [{ id: "authorization", source: { kind: "header", name: "authorization", transform: "none" },
-    required: true, validation: { kind: "header", max_bytes: 1024 } }];
+  const f = fixture(), b = headerBinding();
   try {
     await f.session.receive(command([b]));
     assert.deepEqual(f.frames[0].result, { type: "watching" });
@@ -154,18 +215,157 @@ test("an admitted request-header watch reads bounded declared headers early and 
   }
 });
 
-test("missing permission terminates admission and leaves only the existing gesture plan", async () => {
-  const f = fixture();
-  f.api.permissions.contains = async () => false;
-  await f.session.receive(command());
-  assert.equal(f.frames.at(-1).result.code, "permission_required");
-  assert.deepEqual(f.session.permissionPlan.rule_ref, binding().rule_ref);
-  assert.deepEqual(f.session.permissionPlan.permissions.origins, ["https://login.synthetic.test/*", "http://login.synthetic.test/*", "https://synthetic.test/*", "http://synthetic.test/*"]);
-  assert.equal(f.session.watch.requestId, undefined);
-  assert.equal(f.api.cookies.onChanged.listeners.size, 0);
-  assert.ok(!f.calls.includes("store"));
-  await f.session.close();
+for (const failure of admissionFailures) for (const makeBinding of [binding, headerBinding]) {
+  test(`mixed admission keeps ${makeBinding === binding ? "cookie" : "request_headers"} observation alive beside ${failure.state}`, async () => {
+    const invalid = separateBinding(makeBinding(), 8), valid = makeBinding();
+    const f = admissionFixture([invalid, valid]);
+    failBinding(f, invalid, failure.state);
+    try {
+      await f.session.receive(command([invalid, valid]));
+      assert.deepEqual(f.frames[0].result, { type: "watching" });
+      assert.deepEqual(snapshot(f), { request_id: id(1), sequence: 1, bindings: [
+        { binding_id: invalid.binding_id, generation: 1, ...failure },
+        { binding_id: valid.binding_id, generation: 1, state: "dirty", reason: "subscribed" }
+      ] });
+      assert.equal(f.session.active, undefined);
+      assert.deepEqual(completeRequest(f, invalid), { headers: 0, responses: 0 });
+
+      // Restoring Chrome's state is not a new Rust admission.
+      f.tabs.set(invalid.tab_id, { id: invalid.tab_id, url: invalid.page_url }); f.denied.clear();
+      f.api.permissions.onAdded.emit({ permissions: ["cookies", "webRequest"] });
+      f.api.tabs.onUpdated.emit(invalid.tab_id, { status: "complete" }, f.tabs.get(invalid.tab_id));
+      assert.deepEqual(completeRequest(f, invalid), { headers: 0, responses: 0 });
+      f.api.cookies.onChanged.emit(cookie());
+      if (makeBinding === headerBinding) assert.ok(completeRequest(f, valid).headers > 0);
+      f.flush();
+      assert.deepEqual(snapshot(f).bindings.map(({ state, reason }) => ({ state, reason })), [failure,
+        { state: "dirty", reason: makeBinding === binding ? "cookie_changed" : "request_observed" }]);
+      assert.equal(snapshot(f).bindings[1].generation, 2);
+      assert.ok(!f.calls.includes("materials"));
+      assert.equal(JSON.stringify(f.frames).includes("synthetic-private-header"), false);
+      await f.session.receive(cancel());
+      assert.equal(f.frames.at(-1).result.code, "cancelled");
+      assertWatchCleared(f);
+    } finally { await f.session.close(); assertWatchCleared(f); }
+  });
+}
+
+test("all-invalid admission reports each exact state without dirty or saved material", async () => {
+  const bindings = admissionFailures.map((_, i) => separateBinding(i === 1 ? binding() : headerBinding(), 8 + i));
+  const f = admissionFixture(bindings);
+  bindings.forEach((b, i) => failBinding(f, b, admissionFailures[i].state));
+  try {
+    await f.session.receive(command(bindings));
+    assert.deepEqual(f.frames[0].result, { type: "watching" });
+    assert.deepEqual(snapshot(f), { request_id: id(1), sequence: 1,
+      bindings: bindings.map((b, i) => ({ binding_id: b.binding_id, generation: 1, ...admissionFailures[i] })) });
+    assert.ok(!f.calls.includes("store"));
+    f.denied.clear();
+    f.api.permissions.onAdded.emit({ permissions: ["cookies", "webRequest"] });
+    for (const b of bindings) {
+      f.tabs.set(b.tab_id, { id: b.tab_id, url: b.page_url });
+      f.api.tabs.onUpdated.emit(b.tab_id, { status: "complete" }, f.tabs.get(b.tab_id));
+      assert.deepEqual(completeRequest(f, b), { headers: 0, responses: 0 });
+    }
+    f.api.cookies.onChanged.emit(cookie()); f.flush();
+    for (const frame of f.frames.filter((frame) => frame.type === "credential_watch")) {
+      assert.deepEqual(frame.snapshot.bindings.map(({ state, reason }) => ({ state, reason })), admissionFailures);
+    }
+    assert.deepEqual(f.frames.filter((frame) => frame.type === "result").map((frame) => frame.result), [{ type: "watching" }]);
+    assert.ok(!f.calls.includes("materials"));
+    assert.equal(f.timers.size, 0);
+  } finally { await f.session.close(); assertWatchCleared(f); }
 });
+
+for (const change of [...admissionFailures.map((failure) => failure.state), "store_changed"]) {
+  test(`final admission check isolates ${change} and invalidates only that observation`, async () => {
+    const invalid = separateBinding(headerBinding(), 8), valid = binding(), f = admissionFixture([invalid, valid]);
+    const failure = admissionFailures.find((failure) => failure.state === change) ?? admissionFailures[1];
+    afterInstall(f, () => {
+      assert.ok(completeRequest(f, invalid).headers > 0);
+      failBinding(f, invalid, change);
+    });
+    try {
+      await f.session.receive(command([invalid, valid]));
+      assert.deepEqual(f.frames[0].result, { type: "watching" });
+      assert.deepEqual(snapshot(f), { request_id: id(1), sequence: 1, bindings: [
+        { binding_id: invalid.binding_id, generation: 1, ...failure },
+        { binding_id: valid.binding_id, generation: 1, state: "dirty", reason: "subscribed" }
+      ] });
+      assert.equal(f.timers.size, 0, "The rejected binding must discard its observation and expiry timer");
+      f.tabs.set(invalid.tab_id, { id: invalid.tab_id, url: invalid.page_url }); f.denied.clear();
+      f.api.permissions.onAdded.emit({ permissions: ["cookies", "webRequest"] });
+      f.api.tabs.onUpdated.emit(invalid.tab_id, { status: "complete" }, f.tabs.get(invalid.tab_id));
+      assert.deepEqual(completeRequest(f, invalid), { headers: 0, responses: 0 });
+      f.api.cookies.onChanged.emit(cookie()); f.flush();
+      assert.deepEqual(snapshot(f).bindings.map(({ state, reason }) => ({ state, reason })), [failure,
+        { state: "dirty", reason: "cookie_changed" }]);
+      assert.ok(!f.calls.includes("materials"));
+    } finally { await f.session.close(); assertWatchCleared(f); }
+  });
+}
+
+for (const stage of ["initial", "final"]) for (const failure of ["cookie store API", "ambiguous cookie store"]) {
+  test(`${stage} admission ${failure} failure still terminates the whole setup`, async () => {
+    const bindings = [headerBinding(), separateBinding(binding(), 8)], f = admissionFixture(bindings);
+    const failStore = () => {
+      if (failure === "cookie store API") f.api.cookies.getAllCookieStores = async () => { f.calls.push("store"); throw new Error("Synthetic API failure"); };
+      else f.stores.push({ id: "ambiguous", tabIds: [7] });
+    };
+    if (stage === "final") afterInstall(f, () => { completeRequest(f, bindings[0]); failStore(); });
+    else failStore();
+    try {
+      await f.session.receive(command(bindings));
+      assert.deepEqual(f.frames, [{ version: 1, type: "result", request_id: id(1), result: { type: "error", code: "capture_failed" } }]);
+      assert.ok(!f.calls.includes("materials"));
+      assertWatchCleared(f);
+    } finally { await f.session.close(); assertWatchCleared(f); }
+  });
+}
+
+for (const ending of ["cancel", "close", "expired", "protocol"]) {
+  test(`${ending} during the pending final Chrome check drains before releasing setup`, async () => {
+    let time = now, entered, release;
+    const ready = new Promise((resolve) => { entered = resolve; });
+    const b = headerBinding(), f = admissionFixture([b], { clock: () => time }), get = f.api.tabs.get;
+    f.api.tabs.get = async (tabId) => {
+      const tab = await get(tabId);
+      if (!f.api.permissions.onAdded.listeners.size) return tab;
+      entered();
+      return new Promise((resolve) => { release = () => resolve(tab); });
+    };
+    const setup = f.session.receive(command([b]));
+    let setupDone = false;
+    setup.then(() => { setupDone = true; });
+    try {
+      await ready;
+      assert.ok(completeRequest(f, b).headers > 0);
+      assert.ok(f.timers.size > 0);
+      let stopped;
+      if (ending === "cancel") stopped = f.session.receive(cancel());
+      else if (ending === "close") stopped = f.session.close();
+      else if (ending === "protocol") stopped = f.session.receive({ ...command([b]), extra: true });
+      else { time = now + 60000; stopped = setup; }
+      let stopDone = false;
+      stopped.then(() => { stopDone = true; });
+      await Promise.resolve();
+      assert.equal(setupDone, false); assert.equal(stopDone, false);
+      assert.ok(f.session.active);
+      assert.deepEqual(f.frames, []);
+      const before = f.calls.length;
+      release();
+      await Promise.all([setup, stopped]);
+      assert.equal(f.calls.length, before, "No further Chrome call may start after the pending call drains");
+      assert.deepEqual(f.frames, ending === "close" || ending === "protocol" ? [] : [
+        { version: 1, type: "result", request_id: id(1), result: { type: "error", code: ending === "cancel" ? "cancelled" : "expired" } }
+      ]);
+      assertWatchCleared(f);
+    } finally {
+      const closing = f.session.close(); release?.();
+      await Promise.all([setup, closing]); assertWatchCleared(f);
+    }
+  });
+}
 
 test("permission revocation suspends observation, grants do not resume it, and navigation is explicit", async () => {
   const f = fixture();
@@ -231,6 +431,9 @@ test("watch admission rejects unknown keys, duplicate account/binding, scripts a
   const invalid = [];
   for (const mutate of [
     (c) => { c.bindings[0].cookie_store = "rule-chosen"; },
+    ...["admissionState", "admitted", "available", "authorized", "storeId", "permissions"].map((field) => (c) => {
+      c.bindings.push({ ...separateBinding(binding(), 8), [field]: field === "admissionState" ? "dirty" : true });
+    }),
     (c) => { c.bindings[0].collection.script = "fetch('secret')"; },
     (c) => { c.bindings[0].collection.collector.capability = "download_script"; },
     (c) => { c.bindings.push(structuredClone(c.bindings[0])); },

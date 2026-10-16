@@ -4,6 +4,7 @@ import { MAX_WATCH_BINDINGS, networkUrl } from "./protocol.js";
 import { CredentialRequestWatch, observationUnavailable } from "./credential-request-watch.js";
 
 const within = (host, root) => host === root || host.endsWith(`.${root}`);
+const admissionReasons = { dirty: "subscribed", page_not_found: "page_closed", page_changed: "page_changed", permission_required: "permission_changed" };
 
 export function validateWatchBindings(bindings) {
   if (!Array.isArray(bindings) || !bindings.length || bindings.length > MAX_WATCH_BINDINGS) throw new Error();
@@ -53,9 +54,10 @@ export class CredentialWatch {
 
   install(requestId, bindings) {
     if (this.current) throw new Error("Watch already active");
-    const current = { request_id: requestId, sequence: 0, active: false, bindings: bindings.map((binding) => ({
-      ...binding, available: true, authorized: true, pending: true, loading: false,
-      change: { binding_id: binding.binding_id, generation: 0, state: "dirty", reason: "subscribed" }
+    const current = { request_id: requestId, sequence: 0, active: false, bindings: bindings.map(({ admissionState = "dirty", ...binding }) => ({
+      ...binding, admitted: admissionState === "dirty", available: admissionState === "dirty",
+      authorized: admissionState !== "permission_required", pending: true, loading: false,
+      change: { binding_id: binding.binding_id, generation: 0, state: admissionState, reason: admissionReasons[admissionState] }
     })) };
     this.current = current;
     current.requests = new CredentialRequestWatch(this, current);
@@ -78,7 +80,7 @@ export class CredentialWatch {
         }
       });
       for (const binding of current.bindings) {
-        if (binding.collection.collector.capability === "cookies_v1") continue;
+        if (!binding.admitted || binding.collection.collector.capability === "cookies_v1") continue;
         if (binding.collection.collector.capability === "request_headers_v1") {
           current.requests.install(binding);
           continue;
@@ -107,7 +109,9 @@ export class CredentialWatch {
       this.listen(this.api.tabs.onReplaced, (_addedTabId, removedTabId) => removed(removedTabId));
       this.listen(this.api.tabs.onUpdated, (tabId, change, tab) => {
         for (const binding of current.bindings) if (binding.tab_id === tabId) {
-          if (!binding.authorized) continue;
+          // An initially rejected binding has no admitted store/listeners.
+          // Rust must rebind it through the full permission/tab/store checks.
+          if (!binding.admitted || !binding.authorized) continue;
           if (change.status === "loading" || tab?.pendingUrl || tab?.incognito || tab?.url !== binding.page_url) {
             binding.available = false;
             current.requests.invalidate(binding);
@@ -146,6 +150,17 @@ export class CredentialWatch {
         }
       });
     } catch (error) { this.clear(); throw error; }
+  }
+
+  rejectAdmission(bindingId, state) {
+    const binding = this.current?.bindings.find((binding) => binding.binding_id === bindingId);
+    if (!binding) return;
+    binding.admitted = false;
+    binding.available = false;
+    binding.loading = false;
+    if (state === "permission_required") binding.authorized = false;
+    this.current.requests.invalidate(binding);
+    this.mark(binding, state, admissionReasons[state]);
   }
 
   activate(requestId) {
