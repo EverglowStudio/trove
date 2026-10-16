@@ -1,9 +1,8 @@
 import { credentialOrigin, cookieRoot, validateCollection, validateRuleRef } from "./credential-rules.js";
 import { exact, immutable, uuid } from "./credential-values.js";
-import { networkUrl } from "./protocol.js";
+import { MAX_WATCH_BINDINGS, networkUrl } from "./protocol.js";
 import { CredentialRequestWatch, observationUnavailable } from "./credential-request-watch.js";
 
-export const MAX_WATCH_BINDINGS = 8;
 const within = (host, root) => host === root || host.endsWith(`.${root}`);
 
 export function validateWatchBindings(bindings) {

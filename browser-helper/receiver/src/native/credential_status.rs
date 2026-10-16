@@ -4,9 +4,9 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use trove_browser_contract::CredentialRefreshCode;
 
-use super::{Error, MAX_CONTROL_BYTES, wire};
+use super::{Error, MAX_CONTROL_BYTES, MAX_CREDENTIAL_WATCH_BINDINGS, wire};
 
-pub const MAX_STATUS_BINDINGS: usize = 8;
+pub const MAX_STATUS_BINDINGS: usize = MAX_CREDENTIAL_WATCH_BINDINGS;
 pub const MAX_STATUS_MEMBERS: usize = 64;
 pub const STATUS_FRESHNESS_MS: u64 = 30_000;
 pub const STATUS_HEARTBEAT_MS: u64 = 10_000;

@@ -1,4 +1,5 @@
 import { bytes, immutable, uuid } from "./credential-values.js";
+import { MAX_WATCH_BINDINGS } from "./protocol.js";
 
 export const STATUS_FRESHNESS_MS = 30_000;
 const codes = new Set(["invalid_argument", "not_found", "permission_denied", "resource_exhausted", "failed_precondition", "conflict",
@@ -29,7 +30,7 @@ export function validateCredentialStatus(value, browserId, now = Date.now()) {
       || !uuid(value.host_instance_id) || !integer(value.sequence) || value.sequence === 0
       || !integer(value.issued_at_ms) || !integer(value.expires_at_ms) || value.issued_at_ms > now
       || value.expires_at_ms - value.issued_at_ms !== STATUS_FRESHNESS_MS || !hosts.has(value.host_state) || !code(value.failure)
-      || !Array.isArray(value.bindings) || value.bindings.length > 8
+      || !Array.isArray(value.bindings) || value.bindings.length > MAX_WATCH_BINDINGS
       || value.host_state !== "live" && value.bindings.length !== 0 || value.host_state === "live" && value.failure !== null) invalid();
   const bindingIds = new Set(), accountIds = new Set();
   for (const binding of value.bindings) {

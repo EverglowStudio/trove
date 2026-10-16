@@ -8,7 +8,7 @@ use trove_browser_contract::rules::{CollectionRule, RuleRef};
 
 use super::{Error, MAX_CONTROL_BYTES, wire};
 
-pub const MAX_CREDENTIAL_WATCH_BINDINGS: usize = 8;
+pub const MAX_CREDENTIAL_WATCH_BINDINGS: usize = 16;
 
 /// Explicit account/rule/profile-tab binding supplied by the Rust owner after
 /// first-site permission. The extension independently checks Chrome permission.

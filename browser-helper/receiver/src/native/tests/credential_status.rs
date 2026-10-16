@@ -3,6 +3,7 @@ use crate::native::{
     CredentialAuthentication, CredentialBindingStatus, CredentialCollectionState,
     CredentialDelivery, CredentialHostState, CredentialMemberStatus, CredentialPhase,
     CredentialStatusFrame, CredentialStatusSnapshot, CredentialSyncState,
+    MAX_CREDENTIAL_WATCH_BINDINGS, MAX_STATUS_BINDINGS, MAX_STATUS_MEMBERS,
     credential_status::StatusAck, wire::NativeMessage,
 };
 use tokio::sync::watch;
@@ -107,12 +108,12 @@ fn status_bounds_exact_schema_and_confirmation_identity() {
     assert!(serde_json::from_value::<CredentialStatusFrame>(missing).is_err());
     let mut huge = snapshot();
     let template = huge.bindings[0].clone();
-    huge.bindings = (0..8)
+    huge.bindings = (0..MAX_STATUS_BINDINGS)
         .map(|_| {
             let mut binding = template.clone();
             binding.binding_id = Uuid::new_v4().to_string();
             binding.account_id = Uuid::new_v4().to_string();
-            binding.members = (0..64)
+            binding.members = (0..MAX_STATUS_MEMBERS)
                 .map(|index| CredentialMemberStatus {
                     peer_id: format!("member-{index}"),
                     ..template.members[0].clone()
@@ -127,6 +128,44 @@ fn status_bounds_exact_schema_and_confirmation_identity() {
     assert_eq!(
         bounded.failure,
         Some(trove_browser_contract::CredentialRefreshCode::ResourceExhausted)
+    );
+}
+
+#[test]
+fn status_keeps_sixteen_complete_bindings_and_rejects_the_seventeenth() {
+    assert_eq!(MAX_STATUS_BINDINGS, 16);
+    assert_eq!(MAX_STATUS_BINDINGS, MAX_CREDENTIAL_WATCH_BINDINGS);
+    let time = wire::now().unwrap();
+    let instance = Uuid::new_v4().to_string();
+    let mut status = snapshot();
+    let template = status.bindings[0].clone();
+    status.bindings = (0..MAX_STATUS_BINDINGS)
+        .map(|_| CredentialBindingStatus {
+            binding_id: Uuid::new_v4().to_string(),
+            account_id: Uuid::new_v4().to_string(),
+            ..template.clone()
+        })
+        .collect();
+    let mut frame = status.frame(PROFILE1, &instance, 1, time).unwrap();
+    assert_eq!(frame.host_state, CredentialHostState::Live);
+    assert_eq!(frame.failure, None);
+    assert_eq!(frame.bindings, status.bindings);
+    assert_eq!(frame.validate(PROFILE1, time), Ok(()));
+    let encoded = serde_json::to_vec(&frame).unwrap();
+    assert!(encoded.len() <= MAX_CONTROL_BYTES);
+    assert_eq!(
+        serde_json::from_slice::<CredentialStatusFrame>(&encoded).unwrap(),
+        frame
+    );
+    frame.bindings.push(template);
+    assert_eq!(frame.validate(PROFILE1, time), Err(Error::InvalidRequest));
+    status.bindings = frame.bindings;
+    let rejected = status.frame(PROFILE1, &instance, 2, time).unwrap();
+    assert_eq!(rejected.host_state, CredentialHostState::Unavailable);
+    assert!(rejected.bindings.is_empty());
+    assert_eq!(
+        rejected.failure,
+        Some(trove_browser_contract::CredentialRefreshCode::DataLoss)
     );
 }
 

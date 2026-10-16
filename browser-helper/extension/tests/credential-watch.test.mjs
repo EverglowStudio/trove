@@ -234,7 +234,7 @@ test("watch admission rejects unknown keys, duplicate account/binding, scripts a
     (c) => { c.bindings[0].collection.script = "fetch('secret')"; },
     (c) => { c.bindings[0].collection.collector.capability = "download_script"; },
     (c) => { c.bindings.push(structuredClone(c.bindings[0])); },
-    (c) => { c.bindings = Array.from({ length: 9 }, (_, i) => ({ ...binding(), binding_id: id(20 + i), account_id: id(30 + i) })); },
+    (c) => { c.bindings = Array.from({ length: 17 }, (_, i) => ({ ...binding(), binding_id: id(20 + i), account_id: id(30 + i) })); },
     (c) => { c.bindings[0].rule_ref.declaration_digest = "A".repeat(64); },
     (c) => { c.bindings[0].page_url = "https://other.test/"; },
     (c) => { c.bindings[0].collection.fields[0].id = "__proto__"; }

@@ -201,13 +201,18 @@ node --test --test-reporter=dot \
   browser-helper/extension/tests/credential-observer.test.mjs \
   browser-helper/extension/tests/declarative-credentials.test.mjs \
   browser-helper/extension/tests/credential-watch.test.mjs \
-  browser-helper/extension/tests/credential-request-watch.test.mjs
+  browser-helper/extension/tests/credential-request-watch.test.mjs \
+  browser-helper/extension/tests/credential-capacity.test.mjs
 ```
 
 These exercise the actual credential module and popup control handlers. The
 original media browser contract also serves the collection modules; its assertions and
-timeouts are unchanged. The contracts use synthetic data only; passing them does not establish installed
-Chrome permissions or upstream authentication.
+timeouts are unchanged. The capacity contract reads the eleven public
+`plugins/*/browser-credentials.v1.json` declarations with synthetic account/tab
+identities, admits eleven and sixteen complete bindings, rejects seventeen, and
+reports UTF-8 request/status/snapshot sizes within the unchanged 32 KiB budgets.
+No contract reads runtime credentials. Passing these contracts does not establish
+installed Chrome permissions or upstream authentication.
 
 ## Rust-owned credential change observation (0.6.0)
 
@@ -224,10 +229,12 @@ at most five minutes. Once admitted, the local connection owns the subscription
 until cancellation or browser EOF. Cancellation waits for the extension terminal
 after listener removal; it does not cancel an unrelated media/credential operation.
 
-One subscription per profile contains at most eight `CredentialWatchBinding`s:
+One subscription per profile contains at most sixteen `CredentialWatchBinding`s:
 `{binding_id, account_id, tab_id, page_url, rule_ref, collection}`. Binding/account
 IDs must be UUIDs and unique within the subscription; the whole command, including
-all rules, is limited to 32 KiB. No rule selects a profile or cookie store. Rust
+all rules, is limited to 32 KiB. Account status uses the same sixteen-binding
+limit and independently limits the complete status frame to 32 KiB; neither path
+truncates bindings to fit. No rule selects a profile or cookie store. Rust
 supplies an explicit account/rule binding, and admission uses the original single
 Chrome API chain to check exact page permissions, tab and cookie store. Missing
 permission terminates setup with `permission_required` and the existing popup
@@ -245,7 +252,7 @@ matching `cancelled` terminal. Rust separates these snapshots from operation
 results before routing them; events cannot consume or complete the operation slot.
 
 The subscription shares a limit of 32 pending observations and 256 KiB of retained
-UTF-8 data across its at most eight bindings. Each binding retains at most one
+UTF-8 data across its at most sixteen bindings. Each binding retains at most one
 latest completed observation. Selected header/query values are limited to 32 KiB,
 each value to 16 KiB, each request URL to 16 KiB and each request ID to 256 bytes;
 the original final-material limits still apply. The shared byte budget accounts

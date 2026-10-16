@@ -77,7 +77,7 @@ impl ManagementStore {
     }
 
     /// Complete deterministic snapshot. Disabled entries count toward the cap.
-    /// An incomplete or corrupt ninth row is rejected rather than truncated.
+    /// Any row beyond the binding cap is rejected rather than truncated.
     pub async fn list_browser_watch_bindings(&self) -> Result<Vec<BrowserWatchBindingRecord>> {
         let tx = self.begin().await?;
         let result = async {

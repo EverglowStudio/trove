@@ -73,7 +73,7 @@ test("binding/member count and whole-frame byte budgets are independently enforc
   binding.members.push({ ...binding.members[0], peer_id: "overflow" });
   assert.throws(() => validate(frame));
   binding.members = [];
-  frame.bindings = Array.from({ length: 8 }, (_, index) => ({ ...structuredClone(binding), binding_id: statusId(20 + index), account_id: statusId(40 + index) }));
+  frame.bindings = Array.from({ length: 16 }, (_, index) => ({ ...structuredClone(binding), binding_id: statusId(20 + index), account_id: statusId(40 + index) }));
   validate(frame);
   frame.bindings.push({ ...binding, binding_id: statusId(99), account_id: statusId(100) });
   assert.throws(() => validate(frame));

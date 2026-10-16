@@ -370,21 +370,21 @@ test("failed, redirected, challenged, incomplete and late responses clear the bi
   }
 });
 
-test("pending count and retained bytes share one budget across eight bindings", async () => {
-  const f = fixture(Array.from({ length: 8 }, (_, index) => binding(index)));
+test("pending count and retained bytes share one budget across sixteen bindings", async () => {
+  const f = fixture(Array.from({ length: 16 }, (_, index) => binding(index)));
   await f.watch();
-  for (const [index, b] of f.bindings.entries()) for (let n = 0; n < 4; n++) {
+  for (const [index, b] of f.bindings.entries()) for (let n = 0; n < 2; n++) {
     f.api.webRequest.onBeforeSendHeaders.emit(f.request(b, `pending-${index}-${n}`));
   }
   assert.equal(f.pool().usage.pending, MAX_PENDING_OBSERVATIONS);
   f.api.webRequest.onBeforeSendHeaders.emit(f.request(f.bindings[0], "overflow"));
-  assert.equal(f.pool().usage.pending, 28, "Overflow only discards the contributing binding");
+  assert.equal(f.pool().usage.pending, 30, "Overflow only discards the contributing binding");
   const other = f.request(f.bindings[1], "pending-1-0");
   f.headers(other); f.complete(other);
   assert.ok(f.session.watch.read(f.command(f.bindings[1]), "selected"));
   await f.session.close();
 
-  const g = fixture(Array.from({ length: 8 }, (_, index) => binding(index)));
+  const g = fixture(Array.from({ length: 16 }, (_, index) => binding(index)));
   await g.watch();
   let highWater = 0, overflowed = false;
   for (let round = 0; round < 4; round++) for (const [index, b] of g.bindings.entries()) {

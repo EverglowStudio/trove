@@ -150,6 +150,12 @@ then waits for the matching extension terminal on cancellation or client loss.
 Chrome EOF closes and joins local tasks before the socket/lock is removed. Real
 reactor-backed pipe I/O avoids an uncancellable blocking stdin worker.
 
+Each profile's credential watch and complete display status share the sixteen-binding
+cap. Management's total configuration cap, including disabled bindings, uses the
+same native constant. Control requests and status snapshots remain limited to
+32 KiB, and the general native frame limit remains 557,056 bytes. Oversized
+snapshots are rejected as a whole; bindings are never paginated or omitted.
+
 Register a fixed executable outside a build cache once on macOS:
 
 ```sh

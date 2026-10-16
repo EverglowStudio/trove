@@ -1,6 +1,7 @@
 export const ENDPOINT = "http://127.0.0.1:19281/v1/browser/captures";
 export const MAX_MEDIA = 128;
 export const MAX_CAPTURE_BYTES = 512 * 1024;
+export const MAX_WATCH_BINDINGS = 16;
 
 export function networkUrl(value) {
   if (typeof value !== "string" || value.length > 16 * 1024) throw new Error("Invalid media URL.");

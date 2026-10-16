@@ -117,8 +117,11 @@ async fn configuration_cas_survives_reopen_without_changing_credentials_or_accou
 }
 
 #[tokio::test]
-async fn disabled_bindings_count_toward_eight_and_ninth_row_is_never_hidden() {
-    let platform = Store::open("sqlite::memory:").await.unwrap();
+async fn disabled_bindings_count_toward_sixteen_and_overflow_is_never_hidden() {
+    assert_eq!(MAX_BINDINGS, 16);
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("watch-capacity.db").display());
+    let platform = Store::open(&url).await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
     let account_id = account(&store).await;
     let mut expected = Vec::new();
@@ -126,8 +129,17 @@ async fn disabled_bindings_count_toward_eight_and_ninth_row_is_never_hidden() {
         let mut config = binding(&account_id);
         config.enabled = false;
         expected.push(store.put_browser_watch_binding(config, 0).await.unwrap());
+        if expected.len() == 11 {
+            expected.sort_by(|a, b| a.binding.binding_id.cmp(&b.binding.binding_id));
+            assert_eq!(store.list_browser_watch_bindings().await.unwrap(), expected);
+        }
     }
     expected.sort_by(|a, b| a.binding.binding_id.cmp(&b.binding.binding_id));
+    assert_eq!(store.list_browser_watch_bindings().await.unwrap(), expected);
+    drop(store);
+    platform.close().await.unwrap();
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
     assert_eq!(store.list_browser_watch_bindings().await.unwrap(), expected);
     assert!(matches!(
         store
@@ -141,15 +153,15 @@ async fn disabled_bindings_count_toward_eight_and_ninth_row_is_never_hidden() {
     expected[0] = store.put_browser_watch_binding(changed, 1).await.unwrap();
     assert_eq!(store.list_browser_watch_bindings().await.unwrap(), expected);
     // A corrupt physical table cannot turn the public complete list into a page.
-    let mut ninth = watch::Entity::find_by_id(&expected[0].binding.binding_id)
+    let mut overflow = watch::Entity::find_by_id(&expected[0].binding.binding_id)
         .one(&store.connection)
         .await
         .unwrap()
         .unwrap()
         .into_active_model();
-    ninth.binding_id = Set(id());
-    ninth.browser_id = Set(id());
-    watch::Entity::insert(ninth)
+    overflow.binding_id = Set(id());
+    overflow.browser_id = Set(id());
+    watch::Entity::insert(overflow)
         .exec_without_returning(&store.connection)
         .await
         .unwrap();
