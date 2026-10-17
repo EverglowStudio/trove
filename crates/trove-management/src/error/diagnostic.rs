@@ -276,6 +276,7 @@ impl<'a> Node<'a> {
                     E::Invalid(_) => Leaf(Cause::plain("job.invalid")),
                     E::Conflict => Leaf(Cause::plain("job.conflict")),
                     E::Capacity => Leaf(Cause::plain("job.capacity")),
+                    E::FileSizeLimit { .. } => Leaf(Cause::plain("job.file_size_limit")),
                     E::NotFound => Leaf(Cause::plain("job.not_found")),
                     E::LeaseLost => Leaf(Cause::plain("job.lease_lost")),
                     E::Schema => Leaf(Cause::plain("job.schema")),
@@ -891,6 +892,63 @@ mod tests {
             "job.cleanup=item.database;management.cleanup=store.schema;store.cleanup=store.database"
         );
         assert_eq!(record["fields"]["diagnostic_truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn file_size_limit_diagnostic_keeps_typed_payload_and_cleanup_branches() {
+        use weft_storage::jobs::JobError;
+        let job = JobError::FileSizeLimit {
+            observed: u64::MAX,
+            limit: 1024,
+        };
+        for cause in [
+            Error::Job(job.clone()),
+            Error::Ingest(weft_ingest::Error::Job(job.clone())),
+        ] {
+            let (failure, record) = emit(cause).await;
+            assert_eq!(record["fields"]["error"], "job.file_size_limit");
+            assert_eq!(record["fields"]["cleanup_error"], "");
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+            assert_eq!(
+                failure.connect_error().code,
+                connectrpc::ErrorCode::ResourceExhausted
+            );
+        }
+        let cause = Arc::new(weft_ingest::Error::Job(job));
+        let cleanup = Arc::new(weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(
+            Arc::new(weft_plugin_sdk::ConnectError::unavailable(SECRET)),
+        )));
+        let (failure, record) = emit(Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: cause.clone(),
+            cleanup: cleanup.clone(),
+        }))
+        .await;
+        assert_eq!(record["fields"]["error"], "job.file_size_limit");
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "ingest.cleanup=plugin.rpc/unavailable"
+        );
+        assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        assert_eq!(
+            failure.connect_error().code,
+            connectrpc::ErrorCode::ResourceExhausted
+        );
+        let Error::Ingest(weft_ingest::Error::Cleanup {
+            cause: retained,
+            cleanup: retained_cleanup,
+        }) = &failure.cause
+        else {
+            panic!("both original ingest branches retained");
+        };
+        assert!(Arc::ptr_eq(retained, &cause));
+        assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
+        assert!(matches!(
+            retained.as_ref(),
+            weft_ingest::Error::Job(JobError::FileSizeLimit {
+                observed: u64::MAX,
+                limit: 1024,
+            })
+        ));
     }
 
     #[tokio::test]

@@ -229,7 +229,8 @@ impl Error {
                 weft_storage::jobs::JobError::Conflict
                 | weft_storage::jobs::JobError::LeaseLost => C::Aborted,
                 weft_storage::jobs::JobError::NotFound => C::NotFound,
-                weft_storage::jobs::JobError::Capacity => C::ResourceExhausted,
+                weft_storage::jobs::JobError::Capacity
+                | weft_storage::jobs::JobError::FileSizeLimit { .. } => C::ResourceExhausted,
                 _ => C::Internal,
             },
             Self::Plugin(weft_plugin_host::Error::Rpc(e))

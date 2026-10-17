@@ -509,6 +509,16 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
         full.failure.as_ref().unwrap().kind,
         weft_storage::jobs::FailureKind::Capacity
     );
+    let expected_detail = format!(
+        "reason=file_size_limit observed_bytes={} limit_bytes={}",
+        CONTENT.len(),
+        request.max_file_bytes,
+    );
+    assert_eq!(full.failure.as_ref().unwrap().detail, expected_detail);
+    assert_eq!(
+        failure.connect_error().code,
+        connectrpc::ErrorCode::ResourceExhausted
+    );
     assert_eq!(full.published_files, 0);
     assert_eq!(
         h.management.get_scan(id).await.unwrap().state,
@@ -524,6 +534,15 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
         0
     );
     let original = assert_full_publication_queries(&h, &client, &request, full).await;
+    let Some(api::publication_job_record::Record::Full(wire_full)) =
+        original.job.as_option().unwrap().record.as_ref()
+    else {
+        panic!("UDS query must retain the original full job");
+    };
+    let wire_failure = wire_full.failure.as_option().unwrap();
+    assert_eq!(wire_failure.kind.to_i32(), 9);
+    assert_eq!(wire_failure.operation, "ingest");
+    assert_eq!(wire_failure.detail, expected_detail);
     let credential = h
         .management
         .store
