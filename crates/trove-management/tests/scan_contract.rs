@@ -562,6 +562,107 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     assert_eq!(h.management.wait_scan(id).await.unwrap_err().id, failure.id);
     drop(client);
     assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
+
+    // An ordinary fresh Job must expose the same persisted capacity detail
+    // through GetJob; it has no ScanPublication intent to query.
+    let h = Harness::open().await;
+    let request = h.request().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let key = api::JobKey {
+        command_id: command_id.clone(),
+        ..Default::default()
+    };
+    let submitted = client
+        .submit_job(api::Submit {
+            command_id: command_id.clone(),
+            source_id: request.execution.binding.source.id.to_string(),
+            artifact: request.execution.binding.provider.artifact.clone(),
+            max_file_bytes: CONTENT.len() as u64 - 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(submitted.state, "pending");
+    assert!(submitted.failure.is_unset());
+    assert!(submitted.failure_kind.is_none());
+    assert_eq!(
+        client.get_job(key.clone()).await.unwrap().into_owned(),
+        submitted
+    );
+    let start_failure = client
+        .start_job(api::Start {
+            command_id: command_id.clone(),
+            account_id: Some(request.execution.binding.account.id.to_string()),
+            route: Some(api::RouteChoice {
+                selection: Some(api::route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(start_failure.code, connectrpc::ErrorCode::ResourceExhausted);
+    let failure = h.management.wait(&command_id).await.unwrap_err();
+    let waited = client.wait_job(key.clone()).await.unwrap_err();
+    assert_eq!(waited.code, start_failure.code);
+    assert_eq!(waited.message, start_failure.message);
+    let durable_key = weft_storage::jobs::JobKey {
+        namespace: "trove".into(),
+        command_id: command_id.clone(),
+    };
+    let full = h
+        .ingest
+        .jobs()
+        .query(&durable_key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(full.state, JobState::Failed);
+    assert_eq!((full.published_files, full.published_bytes), (0, 0));
+    let persisted = full.failure.as_ref().unwrap();
+    assert_eq!(persisted.kind, weft_storage::jobs::FailureKind::Capacity);
+    assert_eq!(persisted.operation, "ingest");
+    assert_eq!(persisted.detail, expected_detail);
+    let actual = client.get_job(key).await.unwrap().into_owned();
+    assert_eq!(
+        actual,
+        api::Job {
+            command_id,
+            source_id: submitted.source_id,
+            state: "failed".into(),
+            attempt: Some(full.attempt),
+            revision: Some(full.revision),
+            targets: full.targets,
+            published_files: full.published_files,
+            published_bytes: full.published_bytes,
+            failure_kind: Some("Capacity".into()),
+            error_id: Some(failure.id.clone()),
+            failure: Some(api::PublicationFailure::from(persisted.clone())).into(),
+            ..Default::default()
+        }
+    );
+    let json = serde_json::to_value(&actual).unwrap();
+    assert_eq!(json["failureKind"], "Capacity");
+    assert_eq!(json["failure"]["kind"], "PUBLICATION_FAILURE_KIND_CAPACITY");
+    assert_eq!(json["failure"]["operation"], "ingest");
+    assert_eq!(json["failure"]["detail"], expected_detail);
+    assert_eq!(
+        h.ingest
+            .jobs()
+            .query(&durable_key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap(),
+        full
+    );
+    assert_eq!(h.routes.status().borrow().active_leases, 0);
+    drop(client);
+    assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
 }
 
 async fn published_before_product_commit(database: Option<String>) {

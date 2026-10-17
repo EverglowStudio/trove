@@ -524,6 +524,11 @@ fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
             value.published_files = snapshot.published_files;
             value.published_bytes = snapshot.published_bytes;
             value.failure_kind = snapshot.failure.as_ref().map(|f| format!("{:?}", f.kind));
+            value.failure = snapshot
+                .failure
+                .clone()
+                .map(PublicationFailure::from)
+                .into();
         }
         JobRecord::Compacting(receipt) | JobRecord::Compacted(receipt) => {
             value.targets = receipt.targets;

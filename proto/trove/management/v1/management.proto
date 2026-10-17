@@ -172,6 +172,7 @@ message Job {
     PublicationCompleted compacting = 11;
     PublicationCompleted compacted = 12;
   }
+  PublicationFailure failure = 13;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
