@@ -191,6 +191,8 @@ enum BrowserWatchCommand {
     Put,
     #[command(about = "读取全部本地绑定及凭据保存/同步状态；网站认证始终另列")]
     Status,
+    #[command(about = "只读当前 Host 的监听状态；不连接浏览器、不采集；未观测原因明确为 unknown")]
+    LiveStatus,
 }
 #[derive(Subcommand)]
 enum PrivateCredentialCommand {
@@ -692,6 +694,9 @@ async fn run(cli: Cli) -> Result<(), Failure> {
                 "site_authentication": "unverified"
             }))
         }
+        Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::LiveStatus)) => {
+            call!(get_browser_watch_live_status, Empty::default())
+        }
         Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::Status)) => {
             let configured = client
                 .list_browser_watch_bindings(Empty::default())
@@ -1072,6 +1077,35 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn browser_watch_live_status_is_a_separate_read_without_capture_arguments() {
+        let args = ["trove", "--socket", "/fixture.sock", "credential", "watch"];
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["live-status"]))
+                .unwrap()
+                .command,
+            Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::LiveStatus))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["status"]))
+                .unwrap()
+                .command,
+            Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::Status))
+        ));
+        for flag in [
+            "--browser-id",
+            "--tab-id",
+            "--cookie",
+            "--capture",
+            "--native-directory",
+        ] {
+            assert!(
+                Cli::try_parse_from(args.into_iter().chain(["live-status", flag, "synthetic"]))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn scan_publication_arguments_require_explicit_bounded_targets() {

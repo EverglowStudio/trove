@@ -14,6 +14,7 @@ use trove_browser_helper::native::{CredentialWatchBinding, Error as NativeError}
 use super::{dto, receipt_code};
 use crate::{Management, api, browser_watch::BrowserWatchBindingRecord};
 
+mod live_status;
 mod profile;
 mod status;
 
@@ -112,6 +113,15 @@ pub struct AutomaticBindingStatus {
     /// until the user changes this binding; unrelated notifications cannot retry it.
     pub receipt: Option<CredentialRefreshReceipt>,
     pub site_authentication: SiteAuthentication,
+    #[serde(skip)]
+    pub(crate) observation: Option<WatchObservation>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WatchObservation {
+    pub state: trove_browser_helper::native::CredentialWatchState,
+    pub reason: trove_browser_helper::native::CredentialWatchReason,
+    pub received_at: std::time::Instant,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -119,6 +129,8 @@ pub struct AutomaticSnapshot {
     pub closed: bool,
     pub bindings: Vec<AutomaticBindingStatus>,
     pub failure: Option<AutomaticFailure>,
+    #[serde(skip)]
+    pub(crate) initialized: bool,
 }
 
 /// One host-owned session. Close before Management and its existing UDS transport.
@@ -136,6 +148,12 @@ impl AutomaticSession {
     ) -> Arc<Self> {
         let stop = management.stop.child_token();
         let (state, _) = watch::channel(AutomaticSnapshot::default());
+        // Borrow the original session's public observation channel. RPC reads
+        // cannot start/reconnect a browser, retain material or own this worker.
+        *management
+            .browser_credential_states
+            .lock()
+            .expect("browser credential observation") = Some(state.subscribe());
         let worker = Worker {
             management,
             changes,
@@ -396,9 +414,11 @@ impl Worker {
                         credential: Some(credential),
                         receipt: previous.and_then(|old| old.receipt.clone()),
                         site_authentication: SiteAuthentication::Unverified,
+                        observation: previous.and_then(|old| old.observation.clone()),
                     }
                 })
                 .collect();
+            state.initialized = true;
         });
         let retired: Vec<_> = self
             .profiles

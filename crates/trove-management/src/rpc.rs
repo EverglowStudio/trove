@@ -109,6 +109,12 @@ macro_rules! external_unary {
 }
 impl ManagementService for Rpc {
     local_admin_unary!(
+        get_browser_watch_live_status,
+        Empty,
+        BrowserWatchLiveStatus,
+        |m: Arc<Management>, _: Empty| async move { Ok(m.browser_watch_live_status()) }
+    );
+    local_admin_unary!(
         put_browser_watch_binding,
         PutBrowserWatchBindingRequest,
         BrowserWatchBindingRecord,

@@ -107,6 +107,90 @@ message BrowserWatchBinding {
 message BrowserWatchBindingRecord { BrowserWatchBinding binding = 1; uint64 revision = 2; }
 message PutBrowserWatchBindingRequest { BrowserWatchBinding binding = 1; uint64 expected_revision = 2; }
 message BrowserWatchBindings { repeated BrowserWatchBindingRecord bindings = 1; }
+// Latest in-memory observation from the existing local Host session. Reading
+// this projection never starts a browser operation or reads credential material.
+enum BrowserWatchAvailability {
+  BROWSER_WATCH_AVAILABILITY_UNSPECIFIED = 0;
+  BROWSER_WATCH_AVAILABILITY_UNKNOWN = 1;
+  // The Host snapshot is initialized; this does not assert browser connectivity.
+  BROWSER_WATCH_AVAILABILITY_LIVE = 2;
+  BROWSER_WATCH_AVAILABILITY_CLOSED = 3;
+  BROWSER_WATCH_AVAILABILITY_UNAVAILABLE = 4;
+}
+enum BrowserCollectionState {
+  BROWSER_COLLECTION_STATE_UNSPECIFIED = 0;
+  BROWSER_COLLECTION_STATE_UNKNOWN = 1;
+  BROWSER_COLLECTION_STATE_DISABLED = 2;
+  BROWSER_COLLECTION_STATE_STARTING = 3;
+  BROWSER_COLLECTION_STATE_OBSERVING = 4;
+  BROWSER_COLLECTION_STATE_COLLECTING = 5;
+  BROWSER_COLLECTION_STATE_WRITING = 6;
+  BROWSER_COLLECTION_STATE_SAVED = 7;
+  BROWSER_COLLECTION_STATE_CONFLICT = 8;
+  BROWSER_COLLECTION_STATE_DELETED = 9;
+  BROWSER_COLLECTION_STATE_BOOTSTRAPPING = 10;
+  BROWSER_COLLECTION_STATE_PERMISSION_REQUIRED = 11;
+  BROWSER_COLLECTION_STATE_PAGE_CHANGED = 12;
+  BROWSER_COLLECTION_STATE_PAGE_NOT_FOUND = 13;
+  BROWSER_COLLECTION_STATE_UNAVAILABLE = 14;
+  BROWSER_COLLECTION_STATE_RETRY_WAITING = 15;
+  BROWSER_COLLECTION_STATE_REJECTED = 16;
+  BROWSER_COLLECTION_STATE_UNCONFIRMED = 17;
+  BROWSER_COLLECTION_STATE_CLOSED = 18;
+}
+enum BrowserCollectionError {
+  BROWSER_COLLECTION_ERROR_UNSPECIFIED = 0;
+  BROWSER_COLLECTION_ERROR_INVALID_ARGUMENT = 1;
+  BROWSER_COLLECTION_ERROR_NOT_FOUND = 2;
+  BROWSER_COLLECTION_ERROR_PERMISSION_DENIED = 3;
+  BROWSER_COLLECTION_ERROR_RESOURCE_EXHAUSTED = 4;
+  BROWSER_COLLECTION_ERROR_FAILED_PRECONDITION = 5;
+  BROWSER_COLLECTION_ERROR_CONFLICT = 6;
+  BROWSER_COLLECTION_ERROR_CANCELED = 7;
+  BROWSER_COLLECTION_ERROR_DEADLINE_EXCEEDED = 8;
+  BROWSER_COLLECTION_ERROR_UNAVAILABLE = 9;
+  BROWSER_COLLECTION_ERROR_UNAUTHENTICATED = 10;
+  BROWSER_COLLECTION_ERROR_DATA_LOSS = 11;
+  BROWSER_COLLECTION_ERROR_INTERNAL = 12;
+  BROWSER_COLLECTION_ERROR_UNKNOWN = 13;
+}
+enum BrowserWatchState {
+  BROWSER_WATCH_STATE_UNSPECIFIED = 0;
+  BROWSER_WATCH_STATE_UNKNOWN = 1;
+  BROWSER_WATCH_STATE_DIRTY = 2;
+  BROWSER_WATCH_STATE_PERMISSION_REQUIRED = 3;
+  BROWSER_WATCH_STATE_PAGE_CHANGED = 4;
+  BROWSER_WATCH_STATE_PAGE_NOT_FOUND = 5;
+}
+enum BrowserWatchReason {
+  BROWSER_WATCH_REASON_UNSPECIFIED = 0;
+  BROWSER_WATCH_REASON_UNKNOWN = 1;
+  BROWSER_WATCH_REASON_SUBSCRIBED = 2;
+  BROWSER_WATCH_REASON_COOKIE_CHANGED = 3;
+  BROWSER_WATCH_REASON_REQUEST_OBSERVED = 4;
+  BROWSER_WATCH_REASON_PAGE_READY = 5;
+  BROWSER_WATCH_REASON_PAGE_CHANGED = 6;
+  BROWSER_WATCH_REASON_PAGE_CLOSED = 7;
+  BROWSER_WATCH_REASON_PERMISSION_CHANGED = 8;
+}
+message BrowserWatchLiveBinding {
+  string binding_id = 1;
+  uint64 binding_revision = 2;
+  string account_id = 3;
+  string browser_id = 4;
+  uint64 tab_id = 5;
+  BrowserCollectionState collection = 6;
+  optional BrowserCollectionError collection_error = 7;
+  BrowserWatchState watch_state = 8;
+  BrowserWatchReason reason = 9;
+  // Age since the Host processed the last watch event, not header/material age.
+  // Absent with Unknown when no event has been observed in this connection.
+  optional uint64 observation_age_ms = 10;
+}
+message BrowserWatchLiveStatus {
+  BrowserWatchAvailability availability = 1;
+  repeated BrowserWatchLiveBinding bindings = 2;
+}
 enum CredentialPhase {
   CREDENTIAL_PHASE_UNSPECIFIED = 0;
   CREDENTIAL_PHASE_MISSING = 1;
@@ -484,6 +568,8 @@ service ManagementService {
   rpc RevokePrivateGrant(PrivateGrantKey) returns (Empty);
   rpc PutBrowserWatchBinding(PutBrowserWatchBindingRequest) returns (BrowserWatchBindingRecord);
   rpc ListBrowserWatchBindings(Empty) returns (BrowserWatchBindings);
+  // Local-admin UDS only; reads the current Host's existing observation channel.
+  rpc GetBrowserWatchLiveStatus(Empty) returns (BrowserWatchLiveStatus);
   rpc SubmitJob(Submit) returns (Job);
   rpc StartJob(Start) returns (Job);
   rpc WaitJob(JobKey) returns (Job);

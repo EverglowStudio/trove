@@ -1253,6 +1253,24 @@ async fn ordinary_authorizer_cannot_issue_accept_or_revoke_private_configuration
     };
     use std::sync::Arc;
     let h = Harness::open().await;
+    let local = rpc::connect(&h.socket).await.unwrap();
+    let live = local
+        .get_browser_watch_live_status(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(live.availability, BrowserWatchAvailability::Unknown);
+    assert!(live.bindings.is_empty());
+    // The read has no attached session to observe and must not create one.
+    assert_eq!(
+        local
+            .get_browser_watch_live_status(Empty::default())
+            .await
+            .unwrap()
+            .into_owned(),
+        live
+    );
+    drop(local);
     let path = h.root.path().join("ordinary-management.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let service = connectrpc::ConnectRpcService::new(
@@ -1299,6 +1317,10 @@ async fn ordinary_authorizer_cannot_issue_accept_or_revoke_private_configuration
             .unwrap_err(),
         client
             .list_browser_watch_bindings(Empty::default())
+            .await
+            .unwrap_err(),
+        client
+            .get_browser_watch_live_status(Empty::default())
             .await
             .unwrap_err(),
     ] {

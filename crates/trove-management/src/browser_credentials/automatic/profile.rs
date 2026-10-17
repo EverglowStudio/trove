@@ -158,6 +158,13 @@ impl Profile {
                             change.binding_id.clone(),
                             (snapshot.request_id.clone(), change.generation),
                         );
+                        self.modify(prepared, |status| {
+                            status.observation = Some(super::WatchObservation {
+                                state: change.state,
+                                reason: change.reason,
+                                received_at: std::time::Instant::now(),
+                            });
+                        });
                         match change.state {
                             CredentialWatchState::Dirty => {
                                 if !self.unconfirmed(prepared) {
@@ -375,6 +382,9 @@ impl Profile {
 
     fn each(&self, collection: Collection) {
         for prepared in &self.spec.0 {
+            if matches!(collection, Collection::Starting) {
+                self.modify(prepared, |status| status.observation = None);
+            }
             self.update(prepared, collection.clone());
         }
     }

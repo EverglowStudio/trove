@@ -118,6 +118,8 @@ pub struct Management {
     pub(crate) admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
     pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
+    pub(crate) browser_credential_states:
+        Mutex<Option<tokio::sync::watch::Receiver<crate::browser_credentials::AutomaticSnapshot>>>,
 }
 impl Management {
     pub fn new(
@@ -145,6 +147,7 @@ impl Management {
             }),
             stop: CancellationToken::new(),
             first_failure: Default::default(),
+            browser_credential_states: Mutex::new(None),
         }
     }
     pub async fn register(
