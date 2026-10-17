@@ -221,6 +221,10 @@ enum JobCommand {
     Observe {
         command_id: String,
     },
+    #[command(about = "读取一次当前 JobProgress JSON；不等待任务完成或改变执行")]
+    Progress {
+        command_id: String,
+    },
     Get {
         command_id: String,
     },
@@ -889,6 +893,13 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Job(JobCommand::Observe { command_id }) => {
             progress::observe(&client, command_id).await
         }
+        Command::Job(JobCommand::Progress { command_id }) => call!(
+            get_job_progress,
+            JobKey {
+                command_id,
+                ..Default::default()
+            }
+        ),
         Command::Job(JobCommand::Submit) => call!(submit_job, stdin_json::<Submit>()?),
         Command::Job(JobCommand::Get { command_id }) => call!(
             get_job,
@@ -1077,6 +1088,25 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn job_progress_requires_only_one_job_id() {
+        let base = ["trove", "--socket", "/fixture.sock", "job", "progress"];
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(base.into_iter().chain(["command"]))
+                .unwrap()
+                .command,
+            Command::Job(JobCommand::Progress { command_id }) if command_id == "command"
+        ));
+        for extra in [
+            vec!["another"],
+            vec!["--account", "account"],
+            vec!["--watch"],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(["command"]).chain(extra)).is_err());
+        }
+    }
 
     #[test]
     fn browser_watch_live_status_is_a_separate_read_without_capture_arguments() {

@@ -31,6 +31,7 @@ struct Cause {
     kind: &'static str,
     code: Option<&'static str>,
     io: Option<(io::ErrorKind, Option<i32>)>,
+    http_status: Option<u16>,
 }
 
 impl Cause {
@@ -39,6 +40,7 @@ impl Cause {
             kind,
             code: None,
             io: None,
+            http_status: None,
         }
     }
 
@@ -47,6 +49,7 @@ impl Cause {
             kind,
             code: Some(code.as_str()),
             io: None,
+            http_status: None,
         }
     }
 
@@ -59,6 +62,7 @@ impl Cause {
             kind,
             code: None,
             io: Some((error.kind(), error.raw_os_error())),
+            http_status: None,
         }
     }
 
@@ -74,6 +78,7 @@ impl Cause {
             kind,
             code: Some(code),
             io: None,
+            http_status: None,
         }
     }
 }
@@ -81,6 +86,9 @@ impl Cause {
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.kind)?;
+        if let Some(status) = self.http_status {
+            write!(f, "_{status}")?;
+        }
         if let Some(code) = self.code {
             write!(f, "/{code}")?;
         }
