@@ -281,5 +281,6 @@ pub(crate) fn receipt(row: &operation::Model, command_id: Uuid) -> Result<Operat
         publication: row.publication.as_deref().map(decode).transpose()?,
         cancel_requested: row.cancel_requested,
         locally_drained: row.locally_drained,
+        last_dispatch_diagnostic: None,
     })
 }

@@ -268,6 +268,11 @@ async fn sqlite_withdrawal_releases_only_its_guard_and_reopens_both_histories() 
         store.get_operation(next.operation.id).await.unwrap(),
         OperationReceipt {
             command_id: next.operation.id,
+            last_dispatch_diagnostic: Some(DispatchDiagnostic {
+                state: wire::ExternalState::Unknown,
+                reason: Some(DispatchReason::LostCompletion),
+                http_status: None,
+            }),
             ..unknown
         }
     );

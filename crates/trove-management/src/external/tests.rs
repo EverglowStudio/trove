@@ -1,4 +1,5 @@
 //! Real storage contracts, prepared for central execution only.
+mod diagnostic;
 mod need_confirm_cancel;
 
 use super::{codec::*, *};

@@ -100,6 +100,37 @@ pub struct OperationReceipt {
     pub publication: Option<OperationPublication>,
     pub cancel_requested: bool,
     pub locally_drained: bool,
+    /// GetOperation only. Command history retains its original receipt bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dispatch_diagnostic: Option<DispatchDiagnostic>,
+}
+
+/// A bounded public projection, never provider material or retry authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchDiagnostic {
+    pub state: wire::ExternalState,
+    pub reason: Option<DispatchReason>,
+    pub http_status: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchReason {
+    Accepted,
+    NeedConfirm,
+    Rejected,
+    Cancelled,
+    TransportSetup,
+    InvalidInput,
+    InvalidContextBeforeExecute,
+    Transport,
+    Unreadable,
+    CancelledAfterSend,
+    AmbiguousResponse,
+    LostCompletion,
+    InvalidCompletion,
+    RecoveredFence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

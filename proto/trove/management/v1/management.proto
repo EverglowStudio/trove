@@ -680,12 +680,29 @@ message ExternalPublish {
 }
 message ExternalId { string operation_id = 1; }
 message ExternalPage { string source_id = 1; optional string after = 2; uint32 limit = 3; }
+// Read-only projection of a persisted dispatch; no provider material or text.
+enum ExternalDispatchReason {
+  EXTERNAL_DISPATCH_REASON_UNSPECIFIED = 0;
+  EXTERNAL_DISPATCH_REASON_ACCEPTED = 1; EXTERNAL_DISPATCH_REASON_NEED_CONFIRM = 2;
+  EXTERNAL_DISPATCH_REASON_REJECTED = 3; EXTERNAL_DISPATCH_REASON_CANCELLED = 4;
+  EXTERNAL_DISPATCH_REASON_TRANSPORT_SETUP = 5; EXTERNAL_DISPATCH_REASON_INVALID_INPUT = 6;
+  EXTERNAL_DISPATCH_REASON_INVALID_CONTEXT_BEFORE_EXECUTE = 7;
+  EXTERNAL_DISPATCH_REASON_TRANSPORT = 8; EXTERNAL_DISPATCH_REASON_UNREADABLE = 9;
+  EXTERNAL_DISPATCH_REASON_CANCELLED_AFTER_SEND = 10; EXTERNAL_DISPATCH_REASON_AMBIGUOUS_RESPONSE = 11;
+  EXTERNAL_DISPATCH_REASON_LOST_COMPLETION = 12; EXTERNAL_DISPATCH_REASON_INVALID_COMPLETION = 13;
+  EXTERNAL_DISPATCH_REASON_RECOVERED_FENCE = 14;
+}
+message ExternalDispatchDiagnostic {
+  ExternalState state = 1; ExternalDispatchReason reason = 2; optional uint32 http_status = 3;
+}
 message ExternalReceipt {
   string command_id = 1; ExternalOperationRef operation = 2; IntegrationBinding binding = 3;
   ExternalSelectedMaterial selection = 4; uint64 revision = 5; ExternalState state = 6;
   ExternalQuoteProposal quote = 7; ExternalConsent consent = 8; optional string last_dispatch = 9;
   ExternalAcceptedReference accepted = 10; ExternalInspection observation = 11; ExternalPublication publication = 12;
   bool cancel_requested = 13; bool locally_drained = 14;
+  // GetOperation only; describes last_dispatch, never grants retry authority.
+  ExternalDispatchDiagnostic last_dispatch_diagnostic = 15;
 }
 message ExternalOperations { repeated ExternalReceipt operations = 1; optional string next = 2; }
 message ExternalPublication { PublicationSubmitJob request = 1; ExternalReadyVersion ready = 2; PublicationJobRecord job = 3; PublicationTarget proof = 4; PublicationCompleted completed = 5; }

@@ -255,26 +255,57 @@ impl From<p::InspectExternalResponse> for a::ExternalInspection {
         }
     }
 }
+fn external_state(state: p::ExternalState) -> i32 {
+    match state {
+        p::ExternalState::Selected => 1,
+        p::ExternalState::Quoted => 2,
+        p::ExternalState::DispatchFenced => 3,
+        p::ExternalState::Accepted => 4,
+        p::ExternalState::NeedConfirm => 5,
+        p::ExternalState::Rejected => 6,
+        p::ExternalState::NotSent => 7,
+        p::ExternalState::Unknown => 8,
+        p::ExternalState::Withdrawn => 9,
+    }
+}
+
+impl From<DispatchDiagnostic> for a::ExternalDispatchDiagnostic {
+    fn from(v: DispatchDiagnostic) -> Self {
+        let reason = match v.reason {
+            None => 0,
+            Some(DispatchReason::Accepted) => 1,
+            Some(DispatchReason::NeedConfirm) => 2,
+            Some(DispatchReason::Rejected) => 3,
+            Some(DispatchReason::Cancelled) => 4,
+            Some(DispatchReason::TransportSetup) => 5,
+            Some(DispatchReason::InvalidInput) => 6,
+            Some(DispatchReason::InvalidContextBeforeExecute) => 7,
+            Some(DispatchReason::Transport) => 8,
+            Some(DispatchReason::Unreadable) => 9,
+            Some(DispatchReason::CancelledAfterSend) => 10,
+            Some(DispatchReason::AmbiguousResponse) => 11,
+            Some(DispatchReason::LostCompletion) => 12,
+            Some(DispatchReason::InvalidCompletion) => 13,
+            Some(DispatchReason::RecoveredFence) => 14,
+        };
+        Self {
+            state: external_state(v.state).into(),
+            reason: reason.into(),
+            http_status: v.http_status.map(u32::from),
+            ..Default::default()
+        }
+    }
+}
+
 impl From<OperationReceipt> for a::ExternalReceipt {
     fn from(v: OperationReceipt) -> Self {
-        let state = match v.state {
-            p::ExternalState::Selected => 1,
-            p::ExternalState::Quoted => 2,
-            p::ExternalState::DispatchFenced => 3,
-            p::ExternalState::Accepted => 4,
-            p::ExternalState::NeedConfirm => 5,
-            p::ExternalState::Rejected => 6,
-            p::ExternalState::NotSent => 7,
-            p::ExternalState::Unknown => 8,
-            p::ExternalState::Withdrawn => 9,
-        };
         Self {
             command_id: v.command_id.to_string(),
             operation: Some(v.operation.into()).into(),
             binding: Some(v.binding.into()).into(),
             selection: Some(v.selection.into()).into(),
             revision: v.revision,
-            state: state.into(),
+            state: external_state(v.state).into(),
             quote: v.quote.map(Into::into).into(),
             consent: v.consent.map(Into::into).into(),
             last_dispatch: v.last_dispatch.map(|v| v.to_string()),
@@ -283,6 +314,7 @@ impl From<OperationReceipt> for a::ExternalReceipt {
             publication: v.publication.map(Into::into).into(),
             cancel_requested: v.cancel_requested,
             locally_drained: v.locally_drained,
+            last_dispatch_diagnostic: v.last_dispatch_diagnostic.map(Into::into).into(),
             ..Default::default()
         }
     }

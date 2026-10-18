@@ -1,3 +1,4 @@
+pub(super) mod diagnostic;
 mod dispatch;
 mod publication;
 mod quotation;
@@ -224,7 +225,9 @@ impl ManagementStore {
 
     pub async fn get_operation(&self, id: Uuid) -> Result<OperationReceipt> {
         let row = self.external_plan(id).await?;
-        receipt(&row, id)
+        let mut result = receipt(&row, id)?;
+        result.last_dispatch_diagnostic = diagnostic::load(&self.connection, &row).await?;
+        Ok(result)
     }
 
     pub async fn list_operations(&self, page: OperationPage) -> Result<Operations> {
