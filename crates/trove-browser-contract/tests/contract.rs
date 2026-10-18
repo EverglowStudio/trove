@@ -65,6 +65,40 @@ fn ingest_encoder_keeps_the_exact_typed_lease_and_rechecks_lifetime() {
 }
 
 #[test]
+fn stored_structure_preserves_capture_while_intake_checks_real_time() {
+    let original = capture();
+    let encoded = original.encode(2_000).unwrap();
+    original.validate_structure().unwrap();
+    assert_eq!(original.validate(100_000), Err(Error::Expired));
+    assert_eq!(original.encode(100_000), Err(Error::Expired));
+    assert!(matches!(
+        Capture::parse(&encoded, 100_000),
+        Err(Error::Expired)
+    ));
+    assert_eq!(serde_json::to_vec(&original).unwrap(), encoded);
+
+    let mut invalid = original.clone();
+    invalid.expires_at_ms = invalid.captured_at_ms + MAX_LIFETIME_MS + 1;
+    assert_eq!(invalid.validate_structure(), Err(Error::Expired));
+    invalid.expires_at_ms = invalid.captured_at_ms;
+    assert_eq!(invalid.validate_structure(), Err(Error::Expired));
+    invalid = original.clone();
+    invalid.version = VERSION + 1;
+    assert_eq!(invalid.validate_structure(), Err(Error::Version));
+    invalid = original.clone();
+    invalid.media[0].headers.origin = "https://different.invalid".into();
+    assert_eq!(invalid.validate_structure(), Err(Error::HeaderScope));
+    invalid = original.clone();
+    invalid.provider = "invalid provider".into();
+    assert_eq!(invalid.validate_structure(), Err(Error::Invalid));
+
+    let mut future = original;
+    future.captured_at_ms = 40_000;
+    future.validate_structure().unwrap();
+    assert_eq!(future.validate(2_000), Err(Error::Expired));
+}
+
+#[test]
 fn meaningful_queries_and_source_keys_have_distinct_identity_rules() {
     let first = capture();
     let mut second = first.clone();

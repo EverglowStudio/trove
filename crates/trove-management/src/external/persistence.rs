@@ -72,6 +72,36 @@ pub(crate) async fn guard_owner(db: &impl ConnectionTrait, row: &operation::Mode
     Ok(())
 }
 
+/// A withdrawn operation may retire its guard only while retaining the exact
+/// last request whose durable outcome explicitly required more confirmation.
+/// A later quote, an uncertain send, or an accepted reference is not this case.
+pub(crate) fn withdrawn_after_need_confirm(
+    row: &operation::Model,
+    dispatched: &entities::dispatch::Model,
+) -> Result<bool> {
+    if row.phase != Phase::Withdrawn.as_str()
+        || !row.cancel_requested
+        || !row.locally_drained
+        || row.reference.is_some()
+        || row.last_dispatch.as_deref() != Some(dispatched.id.as_str())
+        || dispatched.phase != Phase::NeedConfirm.as_str()
+        || dispatched.operation_id != row.id
+        || dispatched.node_id != row.node_id
+        || dispatched.uncertainty.is_some()
+        || row.quote.as_ref() != Some(&dispatched.quote)
+        || row.confirmation_id.as_ref() != Some(&dispatched.confirmation_id)
+    {
+        return Ok(false);
+    }
+    let response: wire::DispatchResponse =
+        decode(dispatched.outcome.as_deref().ok_or(Error::Schema)?)?;
+    Ok(
+        matches!(response.outcome, wire::DispatchOutcome::NeedConfirm { .. })
+            && response.dispatch.fence_id.to_string() == dispatched.id
+            && response.dispatch.operation == operation_ref(row)?,
+    )
+}
+
 async fn claim(
     tx: &DatabaseTransaction,
     node: &str,
@@ -287,8 +317,30 @@ impl ManagementStore {
             if row.revision as u64 != input.expected_revision && !row.cancel_requested {
                 return Err(Error::Conflict);
             }
+            let phase = Phase::parse(&row.phase)?;
             row.cancel_requested = true;
-            if matches!(Phase::parse(&row.phase)?, Phase::Selected | Phase::Quoted) {
+            if phase == Phase::NeedConfirm && row.locally_drained && row.reference.is_none() {
+                let dispatched = entities::dispatch::Entity::find_by_id(
+                    row.last_dispatch.clone().ok_or(Error::Schema)?,
+                )
+                .one(&tx)
+                .await?
+                .ok_or(Error::Schema)?;
+                row.phase = Phase::Withdrawn.as_str().into();
+                if !withdrawn_after_need_confirm(&row, &dispatched)? {
+                    return Err(Error::Schema);
+                }
+                // Retire only this operation's guard, atomically with its
+                // terminal state. Historical dispatch/command rows stay intact.
+                let removed = source_guard::Entity::delete_many()
+                    .filter(source_guard::Column::Key.eq(&row.guard_key))
+                    .filter(source_guard::Column::OperationId.eq(&row.id))
+                    .exec(&tx)
+                    .await?;
+                if removed.rows_affected != 1 {
+                    return Err(Error::Schema);
+                }
+            } else if matches!(phase, Phase::Selected | Phase::Quoted) {
                 row.phase = Phase::Withdrawn.as_str().into();
             }
             bump(&mut row)?;

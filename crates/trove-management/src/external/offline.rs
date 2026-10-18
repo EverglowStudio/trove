@@ -2,7 +2,7 @@ use super::{
     codec::*,
     entities::{account_gate, command, dispatch, operation, source_guard},
     facts::{MAX_MATERIAL_BYTES, MAX_PAGE, valid_digest, validate_references, validate_structure},
-    persistence::outcome_phase,
+    persistence::{outcome_phase, withdrawn_after_need_confirm},
     phase::{Phase, PhaseExt},
     schema,
 };
@@ -206,19 +206,40 @@ async fn check(db: &impl ConnectionTrait, node_id: &str, allow_fence: bool) -> R
                 }
             }
             validate_dispatch(db, &row, &operation).await?;
-            let guard = source_guard::Entity::find_by_id(operation.guard_key.clone())
-                .one(db)
-                .await?
-                .ok_or(Error::Schema)?;
-            if guard.operation_id != row.operation_id {
-                return Err(Error::Schema);
-            }
+            check_dispatch_guard(db, &operation).await?;
             after = row.id;
         }
     }
     check_commands(db).await?;
     check_guards(db).await?;
     check_gates(db, node_id).await
+}
+
+async fn check_dispatch_guard(
+    db: &impl ConnectionTrait,
+    operation: &operation::Model,
+) -> Result<()> {
+    let retired = if operation.phase == Phase::Withdrawn.as_str() {
+        let last =
+            dispatch::Entity::find_by_id(operation.last_dispatch.clone().ok_or(Error::Schema)?)
+                .one(db)
+                .await?
+                .ok_or(Error::Schema)?;
+        withdrawn_after_need_confirm(operation, &last)?
+    } else {
+        false
+    };
+    let guard = source_guard::Entity::find_by_id(operation.guard_key.clone())
+        .one(db)
+        .await?;
+    let owns_guard = guard.is_some_and(|value| value.operation_id == operation.id);
+    // Retired history remains fully validated above, but its source may now
+    // have no guard or a guard owned by a separately confirmed new operation.
+    // Every other historical dispatch still requires its original live guard.
+    if retired == owns_guard {
+        return Err(Error::Schema);
+    }
+    Ok(())
 }
 
 async fn check_commands(db: &impl ConnectionTrait) -> Result<()> {

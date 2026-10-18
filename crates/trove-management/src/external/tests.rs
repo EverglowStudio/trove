@@ -1,4 +1,6 @@
 //! Real storage contracts, prepared for central execution only.
+mod need_confirm_cancel;
+
 use super::{codec::*, *};
 use crate::{ManagementStore, api, store};
 use sea_orm::{EntityTrait, IntoActiveModel, Set};

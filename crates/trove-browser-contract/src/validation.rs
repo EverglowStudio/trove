@@ -41,13 +41,25 @@ pub fn http_url(value: &str) -> Result<Url, Error> {
 }
 
 impl Capture {
+    /// Validate a live capture handoff against the receiver's current clock.
     pub fn validate(&self, now_ms: u64) -> Result<(), Error> {
         if self.version != VERSION {
             return Err(Error::Version);
         }
-        if self.expires_at_ms <= now_ms
-            || self.captured_at_ms > now_ms.saturating_add(30_000)
-            || self.expires_at_ms <= self.captured_at_ms
+        if self.expires_at_ms <= now_ms || self.captured_at_ms > now_ms.saturating_add(30_000) {
+            return Err(Error::Expired);
+        }
+        self.validate_structure()
+    }
+
+    /// Validate the recorded observation without asserting its current liveness.
+    /// Account consumers must separately enforce provider, authorization and call
+    /// scope. Capture intake must continue to use `validate` with the real clock.
+    pub fn validate_structure(&self) -> Result<(), Error> {
+        if self.version != VERSION {
+            return Err(Error::Version);
+        }
+        if self.expires_at_ms <= self.captured_at_ms
             || self.expires_at_ms - self.captured_at_ms > MAX_LIFETIME_MS
         {
             return Err(Error::Expired);

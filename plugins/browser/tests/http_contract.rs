@@ -343,6 +343,7 @@ async fn invalid_context_expiry_lease_and_target_fail_before_network() {
         ("version", ErrorCode::FailedPrecondition),
         ("attempt", ErrorCode::PermissionDenied),
         ("expired", ErrorCode::Unauthenticated),
+        ("old", ErrorCode::Unauthenticated),
         ("origin", ErrorCode::PermissionDenied),
     ] {
         let mut value: BrowserContext = serde_json::from_slice(&bytes(&base)).unwrap();
@@ -350,6 +351,10 @@ async fn invalid_context_expiry_lease_and_target_fail_before_network() {
             "version" => value.version = 2,
             "attempt" => value.route.attempt = 2,
             "expired" => value.capture.expires_at_ms = value.capture.captured_at_ms,
+            "old" => {
+                value.capture.captured_at_ms -= 600_000;
+                value.capture.expires_at_ms -= 600_000;
+            }
             "origin" => value.capture.media[0].headers.origin = "http://other.invalid".into(),
             _ => unreachable!(),
         }
@@ -496,5 +501,77 @@ async fn cancellation_drops_a_stalled_body_and_a_new_invocation_can_read() {
     newer.invocation.attempt = 2;
     context.route = lease(RouteEndpoint::Direct, 2);
     resolve(&context, newer).await.unwrap();
+    fixture.drained();
+}
+
+#[tokio::test]
+async fn stored_media_expiry_closes_the_original_body() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut stalled = Reply::raw(format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: {ETAG}\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/8\r\nConnection: close\r\n\r\nabc"
+    ));
+    stalled.stalled = Some(dropped.clone());
+    let fixture = Fixture::start(vec![Reply::head(8), Reply::head(8), stalled]).await;
+    let mut context = context(&fixture.url(), RouteEndpoint::Direct);
+    context.capture.captured_at_ms -= 600_000;
+    context.capture.expires_at_ms -= 600_000;
+    let before = bytes(&context);
+    assert!(context.validate(&call(), "browser").is_err());
+    context.validate_stored(&call(), "browser").unwrap();
+    assert_eq!(bytes(&context), before);
+    let target_id = media_id(&context.capture, &context.capture.media[0]).unwrap();
+    let resolve_request = || ResolveRequest {
+        target: target_id.clone(),
+        ..Default::default()
+    };
+    let clone_context = || serde_json::from_slice::<BrowserContext>(&before).unwrap();
+    let now = trove_browser_contract::unix_ms().unwrap();
+    assert_eq!(
+        plugin()
+            .resolve_with_media_expiry(call(), resolve_request(), clone_context(), now)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FailedPrecondition
+    );
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    let target = plugin()
+        .resolve_with_media_expiry(call(), resolve_request(), clone_context(), now + 5000)
+        .await
+        .unwrap()
+        .target
+        .into_option()
+        .unwrap();
+    // One real link deadline, retained across HEAD/GET and all body polling.
+    let expiry = trove_browser_contract::unix_ms().unwrap() + 1000;
+    let mut stream = plugin()
+        .read_with_media_expiry(
+            call(),
+            ReadRequest {
+                target: target.into(),
+                ..Default::default()
+            },
+            context,
+            expiry,
+        )
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().data, b"abc");
+    let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::FailedPrecondition);
+    assert!(trove_browser_contract::unix_ms().unwrap() >= expiry);
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !dropped.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.requests.lock().unwrap().len(), 3);
     fixture.drained();
 }

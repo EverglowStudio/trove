@@ -11,13 +11,39 @@ use crate::context::{BrowserContext, contract_error};
 
 pub const MAX_REDIRECTS: usize = 5;
 
+#[derive(Clone, Copy)]
+enum Expiry {
+    Capture(u64),
+    Media(u64),
+}
+
+impl Expiry {
+    fn remaining(self) -> Result<Duration, ConnectError> {
+        let (Self::Capture(expires_at_ms) | Self::Media(expires_at_ms)) = self;
+        let now = unix_ms().map_err(contract_error)?;
+        if now >= expires_at_ms {
+            return Err(self.error());
+        }
+        Ok(Duration::from_millis(expires_at_ms - now))
+    }
+
+    fn error(self) -> ConnectError {
+        match self {
+            Self::Capture(_) => {
+                ConnectError::unauthenticated("browser capture expired; recapture explicitly")
+            }
+            Self::Media(_) => ConnectError::failed_precondition("file link expired; resolve again"),
+        }
+    }
+}
+
 /// A single immutable route and Chrome136 TLS/HTTP2 profile for the entire call.
 /// P06 Acquire revocation/EOF must cancel Call.cancelled in the controlling host.
 pub struct BrowserHttp {
     client: wreq::Client,
     route: RouteLease,
     cancelled: CancellationToken,
-    expires_at_ms: u64,
+    expiry: Expiry,
 }
 
 impl BrowserHttp {
@@ -27,6 +53,26 @@ impl BrowserHttp {
         provider: &str,
     ) -> Result<Self, ConnectError> {
         context.validate(call, provider)?;
+        Self::build(
+            context,
+            call,
+            Expiry::Capture(context.capture.expires_at_ms),
+        )
+    }
+
+    pub(crate) fn for_stored_media(
+        context: &BrowserContext,
+        call: &Call,
+        provider: &str,
+        expires_at_ms: u64,
+    ) -> Result<Self, ConnectError> {
+        context.validate_stored(call, provider)?;
+        let expiry = Expiry::Media(expires_at_ms);
+        expiry.remaining()?;
+        Self::build(context, call, expiry)
+    }
+
+    fn build(context: &BrowserContext, call: &Call, expiry: Expiry) -> Result<Self, ConnectError> {
         let mut builder = wreq::Client::builder()
             .emulation(
                 wreq_util::Emulation::builder()
@@ -57,7 +103,7 @@ impl BrowserHttp {
             client,
             route: context.route.clone(),
             cancelled: call.cancelled.clone(),
-            expires_at_ms: context.capture.expires_at_ms,
+            expiry,
         })
     }
 
@@ -74,11 +120,7 @@ impl BrowserHttp {
     }
 
     fn remaining(&self) -> Result<Duration, ConnectError> {
-        let now = unix_ms().map_err(contract_error)?;
-        if now >= self.expires_at_ms {
-            return Err(expired());
-        }
-        Ok(Duration::from_millis(self.expires_at_ms - now))
+        self.expiry.remaining()
     }
 
     /// Captured headers are all treated as origin-sensitive, including custom
@@ -121,7 +163,7 @@ impl BrowserHttp {
             }
             let response = tokio::select! { biased;
                 _ = self.cancelled.cancelled() => return Err(ConnectError::canceled("browser call cancelled")),
-                _ = tokio::time::sleep(self.remaining()?) => return Err(expired()),
+                _ = tokio::time::sleep(self.remaining()?) => return Err(self.expiry.error()),
                 response = request.send() => response.map_err(transport_error)?,
             };
             if !response.status().is_redirection() {
@@ -173,7 +215,7 @@ pub struct BrowserResponse {
     pending: bytes::Bytes,
     failed: bool,
     cancelled: CancellationToken,
-    expires_at_ms: u64,
+    expiry: Expiry,
 }
 
 impl BrowserResponse {
@@ -198,7 +240,7 @@ impl BrowserResponse {
             pending: bytes::Bytes::new(),
             failed: false,
             cancelled: http.cancelled.clone(),
-            expires_at_ms: http.expires_at_ms,
+            expiry: http.expiry,
         })
     }
 
@@ -242,10 +284,7 @@ impl BrowserResponse {
         if self.cancelled.is_cancelled() {
             return Err(ConnectError::canceled("browser call cancelled"));
         }
-        let now = unix_ms().map_err(contract_error)?;
-        if now >= self.expires_at_ms {
-            return Err(expired());
-        }
+        let remaining = self.expiry.remaining()?;
         if !self.pending.is_empty() {
             return Ok(Some(self.pending.split_to(
                 self.pending.len().min(weft_plugin_sdk::MAX_CHUNK_BYTES),
@@ -253,7 +292,7 @@ impl BrowserResponse {
         }
         let chunk = tokio::select! { biased;
             _ = self.cancelled.cancelled() => return Err(ConnectError::canceled("browser call cancelled")),
-            _ = tokio::time::sleep(Duration::from_millis(self.expires_at_ms - now)) => return Err(expired()),
+            _ = tokio::time::sleep(remaining) => return Err(self.expiry.error()),
             chunk = self.body.next() => chunk.transpose().map_err(transport_error)?,
         };
         if chunk
@@ -283,10 +322,6 @@ fn check_redirect(previous: &Url, next: &Url) -> Result<(), ConnectError> {
         ));
     }
     Ok(())
-}
-
-fn expired() -> ConnectError {
-    ConnectError::unauthenticated("browser capture expired; recapture explicitly")
 }
 
 pub(crate) fn transport_error(error: wreq::Error) -> ConnectError {

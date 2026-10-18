@@ -1,8 +1,9 @@
 # Browser file provider
 
 The standalone SDK, host and route dependencies are fixed to Weft
-`1509fae2c9aaaaea6d335ad0123052a4b4eea78c` in the manifest and lockfile. The
-current pin passed 1 unit, 2 real UDS and 10 HTTP contracts plus strict all-target
+`8c44a61b142313acea566773064422a68c173194` in the manifest and lockfile.
+Historical validation of `1509fae2c9aaaaea6d335ad0123052a4b4eea78c` passed
+1 unit, 2 real UDS and 10 HTTP contracts plus strict all-target
 Clippy on 2026-10-09. Existing Capture product evidence retains its original
 binary and runtime scope; this dependency update does not repeat that run.
 
@@ -27,6 +28,18 @@ The generic extension does not supply those keys. The public `BrowserHttp` keeps
 one immutable route per call and offers bounded GET/HEAD. `BrowserResponse::chunk`
 enforces cancellation, expiry and a 256 KiB chunk size without exposing a raw body.
 Site-specific page/API parsing and remote-job state remain their stages.
+
+For a site adapter consuming an already admitted account, `validate_stored_capture`
+and `BrowserContext::validate_stored` use `Capture::validate_structure` and check
+future skew against the real clock, without changing either timestamp.
+`BrowserPlugin::{resolve_with_media_expiry, read_with_media_expiry}` take a typed
+BrowserContext and the site's actual signed-link expiry. These Rust-only methods
+reuse the original probe and range/body implementation, with the same route and
+cancellation checks. Expiry remains fixed across redirects and chunks; a link
+expiry reports that the file must be resolved again, not that the account expired.
+There is no serialized liveness override. Ordinary Plugin calls and the capture
+receiver retain live capture admission. The new adapter contracts remain pending
+central execution and require a newly fixed artifact for affected consumers.
 
 Discovery uses the captured `page_id`, an opaque cursor bound to the exact capture
 and page size, and at most 128 records. Each returned target is probed via HEAD.

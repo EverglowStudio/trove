@@ -75,6 +75,16 @@ pub(crate) fn read(
 ) -> Result<PluginStream, ConnectError> {
     check_control(&request)?;
     let context = BrowserContext::parse(&request.context, &call, provider)?;
+    let http = BrowserHttp::new(&context, &call, provider)?;
+    read_with_http(call, request, context, http)
+}
+
+pub(crate) fn read_with_http(
+    call: Call,
+    request: ReadRequest,
+    context: BrowserContext,
+    http: BrowserHttp,
+) -> Result<PluginStream, ConnectError> {
     let target = request
         .target
         .as_option()
@@ -101,7 +111,6 @@ pub(crate) fn read(
             "browser range exceeds pinned size",
         ));
     }
-    let http = BrowserHttp::new(&context, &call, provider)?;
     // No detached producer: SDK credits govern polling and dropping closes the body.
     Ok(Box::pin(async_stream::try_stream! {
         let actual = probe(&http, &context.capture, &media).await?;

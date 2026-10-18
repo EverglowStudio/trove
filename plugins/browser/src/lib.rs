@@ -49,6 +49,34 @@ impl BrowserPlugin {
         }
         Ok(value)
     }
+
+    /// A site adapter has resolved a stored account's current signed file link.
+    /// Keep its real expiry separate from the original capture admission window.
+    pub async fn resolve_with_media_expiry(
+        &self,
+        call: Call,
+        request: ResolveRequest,
+        context: BrowserContext,
+        expires_at_ms: u64,
+    ) -> Result<ResolveResponse, ConnectError> {
+        check_control(&request)?;
+        let http = BrowserHttp::for_stored_media(&context, &call, &self.provider, expires_at_ms)?;
+        resolve_with_http(call, &request.target, context, http).await
+    }
+
+    /// The same link expiry governs HEAD, GET, redirects and the original body.
+    /// The caller validates its site identity and strips account API credentials.
+    pub fn read_with_media_expiry(
+        &self,
+        call: Call,
+        request: ReadRequest,
+        context: BrowserContext,
+        expires_at_ms: u64,
+    ) -> Result<PluginStream, ConnectError> {
+        check_control(&request)?;
+        let http = BrowserHttp::for_stored_media(&context, &call, &self.provider, expires_at_ms)?;
+        read::read_with_http(call, request, context, http)
+    }
 }
 
 impl Plugin for BrowserPlugin {
@@ -140,21 +168,30 @@ impl Plugin for BrowserPlugin {
     ) -> Result<ResolveResponse, ConnectError> {
         check_control(&request)?;
         let context = BrowserContext::parse(&request.context, &call, &self.provider)?;
-        let media = find_media(&context.capture, &request.target)?;
         let http = BrowserHttp::new(&context, &call, &self.provider)?;
-        let target = read::probe(&http, &context.capture, media).await?.target;
-        let response = ResolveResponse {
-            invocation: call.invocation.into(),
-            target: target.into(),
-            ..Default::default()
-        };
-        check_control(&response)?;
-        Ok(response)
+        resolve_with_http(call, &request.target, context, http).await
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         read::read(call, request, &self.provider)
     }
+}
+
+async fn resolve_with_http(
+    call: Call,
+    target: &str,
+    context: BrowserContext,
+    http: BrowserHttp,
+) -> Result<ResolveResponse, ConnectError> {
+    let media = find_media(&context.capture, target)?;
+    let target = read::probe(&http, &context.capture, media).await?.target;
+    let response = ResolveResponse {
+        invocation: call.invocation.into(),
+        target: target.into(),
+        ..Default::default()
+    };
+    check_control(&response)?;
+    Ok(response)
 }
 
 fn find_media<'a>(capture: &'a Capture, id: &str) -> Result<&'a CapturedMedia, ConnectError> {
