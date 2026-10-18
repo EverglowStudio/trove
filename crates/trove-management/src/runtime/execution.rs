@@ -1,5 +1,7 @@
 use super::*;
-use weft_core::routes::{AcquireRoute, RouteEndpoint, RoutePermit, RouteSelection};
+mod context;
+use context::Preparation;
+use weft_core::routes::RouteError;
 
 pub(super) struct Control {
     pub(super) shutdown: CancellationToken,
@@ -266,149 +268,22 @@ async fn run(
         )
         .await;
     }
-    let preparing = control.shutdown.child_token();
-    let prepare = prepare_call(
-        &store,
+    let prepared = Arc::new(Preparation::new(
+        store,
         routes,
-        &binding.request.plugin_id,
+        binding.request.plugin_id.clone(),
         input.start,
-        preparing.clone(),
-    );
-    tokio::pin!(prepare);
-    let prepared = tokio::select! { biased;
-        _ = control.cancel.cancelled() => {
-            preparing.cancel();
-            prepare.await
-        }
-        result = &mut prepare => result,
-    };
-    let (bytes, permit) = match prepared {
-        Ok(value) => value,
-        Err(error) => {
-            let interrupted = matches!(
-                error,
-                Error::Closed | Error::Route(weft_core::routes::RouteError::Cancelled)
-            );
-            if control.cancel.is_cancelled() {
-                let withdrawal = withdraw(&ingest, &binding).await;
-                return if interrupted {
-                    withdrawal
-                } else {
-                    Error::combine(Err(error), withdrawal.map(|_| ()))
-                };
-            }
-            return if control.shutdown.is_cancelled() && interrupted {
-                job_wire(&binding, &snapshot)
-            } else {
-                Err(error)
-            };
-        }
-    };
-    let result = execute(&ingest, &binding, plugin, bytes, permit.as_ref(), &control).await;
-    let release = match permit {
-        Some(permit) => permit.release().await.map_err(Error::from),
-        None => Ok(()),
-    };
+    ));
+    let result = execute(&ingest, &binding, plugin, &prepared, &control).await;
+    // Preparation and provider work have joined before the explicit Release ACK.
+    let release = prepared.release().await;
     Error::combine(result, release)
-}
-pub(crate) async fn prepare_call(
-    store: &ManagementStore,
-    routes: Option<Arc<RouteRuntime>>,
-    plugin_id: &str,
-    request: Start,
-    stop: CancellationToken,
-) -> Result<(Vec<u8>, Option<RoutePermit>)> {
-    if stop.is_cancelled() {
-        return Err(Error::Closed);
-    }
-    let mut context = if let Some(account) = &request.account_id {
-        let credentials = tokio::select! { biased;
-            _ = stop.cancelled() => return Err(Error::Closed),
-            credentials = store.credentials(account, plugin_id) => credentials?,
-        };
-        store::json_context(&credentials)?
-    } else {
-        serde_json::Map::new()
-    };
-    if !request.context_json.is_empty() {
-        for (key, value) in store::json_context(&request.context_json)? {
-            if context.insert(key, value).is_some() {
-                return Err(Error::Invalid("call context overrides account context"));
-            }
-        }
-    }
-    if request.anonymous && context.contains_key("credentials") {
-        return Err(Error::Invalid("anonymous context must omit credentials"));
-    }
-    let choice = request
-        .route
-        .into_option()
-        .and_then(|r| r.selection)
-        .ok_or(Error::Invalid("route required"))?;
-    let permit = match choice {
-        route_choice::Selection::Local(true)
-            if plugin_id == "weft.local-import" && request.anonymous =>
-        {
-            None
-        }
-        route_choice::Selection::Local(_) => {
-            return Err(Error::Invalid(
-                "local route requires anonymous local-import",
-            ));
-        }
-        choice => {
-            if plugin_id == "weft.local-import" {
-                return Err(Error::Invalid("local-import requires local route"));
-            }
-            let selection = match choice {
-                route_choice::Selection::Direct(true) => RouteSelection::Direct,
-                route_choice::Selection::Node(id) => RouteSelection::Node(id),
-                route_choice::Selection::Pool(id) => RouteSelection::Pool(id),
-                _ => return Err(Error::Invalid("route required")),
-            };
-            let routes = routes.ok_or(Error::Invalid("route runtime is not attached"))?;
-            // This is a separate route operation identity, never a guessed P12
-            // durable claim. P12 alone allocates its database-clock authority.
-            let permit = routes
-                .acquire(
-                    AcquireRoute {
-                        plugin_id: plugin_id.into(),
-                        request_id: uuid::Uuid::new_v4().to_string(),
-                        attempt: 1,
-                        selection,
-                    },
-                    stop.clone(),
-                )
-                .await?;
-            let route = match permit.lease().endpoint {
-                RouteEndpoint::Direct => serde_json::json!({"kind":"direct"}),
-                RouteEndpoint::Mixed { address } => {
-                    serde_json::json!({"kind":"proxy", "url":format!("http://{address}")})
-                }
-            };
-            context.insert("route".into(), route);
-            Some(permit)
-        }
-    };
-    let bytes = serde_json::to_vec(&context).map_err(|_| Error::Invalid("context JSON"));
-    match bytes {
-        Ok(bytes) if bytes.len() <= store::MAX_CONTEXT_BYTES => Ok((bytes, permit)),
-        result => {
-            let error = result.err().unwrap_or(Error::Capacity);
-            let cleanup = match permit {
-                Some(p) => p.release().await.map_err(Error::from),
-                None => Ok(()),
-            };
-            Error::combine(Err(error), cleanup)
-        }
-    }
 }
 async fn execute(
     ingest: &IngestRuntime,
     binding: &Binding,
     plugin: PluginHandle,
-    context: Vec<u8>,
-    permit: Option<&RoutePermit>,
+    prepared: &Arc<Preparation>,
     control: &Control,
 ) -> Result<Job> {
     if control.cancel.is_cancelled() {
@@ -422,38 +297,63 @@ async fn execute(
         )
         .await;
     }
-    let handle = match ingest.start(&binding.request.key, plugin, context).await {
+    // Admission owns its SQL even if cancel or close arrives while it waits.
+    let handle = match ingest
+        .start_with_context(&binding.request.key, plugin, prepared.callback())
+        .await
+    {
         Ok(handle) => handle,
         Err(error) => return normalize(ingest, binding, Err(error.into())).await,
     };
-    let revoked = permit.map(|p| p.cancellation()).unwrap_or_default();
     let waiting = async {
         tokio::select! { biased;
             _ = control.cancel.cancelled() => {
                 control.progress.draining();
-                let cancelled = ingest.cancel_and_wait(&binding.request.key).await.map_err(Error::from);
-                let joined = handle.wait().await.map(|value| JobRecord::Full(Box::new(value))).map_err(Error::from);
-                match joined {
-                    Err(error) if !interrupted(&error) => Error::combine(Err(error), cancelled.map(|_| ())),
-                    _ => cancelled,
-                }
+                cancel_join(ingest, binding, &handle, prepared).await
             },
-            _ = revoked.cancelled(), if permit.is_some() => {
-                control.progress.draining();
-                let cancellation = ingest.cancel_and_wait(&binding.request.key).await.map(|_| ()).map_err(Error::from);
-                let finished = handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from);
-                Error::combine(finished, cancellation).and(Err(Error::Route(weft_core::routes::RouteError::Cancelled)))
-            }
             _ = control.shutdown.cancelled() => {
                 control.progress.draining();
                 ingest.begin_close();
-                handle.wait().await.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from)
+                prepared.join(&handle).await
             }
-            result = handle.wait() => result.map(|v| JobRecord::Full(Box::new(v))).map_err(Error::from),
+            _ = prepared.revoked() => {
+                control.progress.draining();
+                // A concurrent host close keeps its original close/pause
+                // path instead of submitting a new withdrawal.
+                if control.shutdown.is_cancelled() {
+                    ingest.begin_close();
+                    prepared.join(&handle).await
+                } else {
+                    match cancel_join(ingest, binding, &handle, prepared).await {
+                        Err(error) if !interrupted(&error) => Err(error),
+                        _ => Err(Error::Route(RouteError::Cancelled)),
+                    }
+                }
+            }
+            result = prepared.join(&handle) => result,
         }
     };
     let outcome = control.progress.observe(handle.progress(), waiting).await;
     normalize(ingest, binding, outcome).await
+}
+
+async fn cancel_join(
+    ingest: &IngestRuntime,
+    binding: &Binding,
+    handle: &weft_ingest::RunHandle,
+    prepared: &Preparation,
+) -> Result<JobRecord> {
+    let cancelled = ingest
+        .cancel_and_wait(&binding.request.key)
+        .await
+        .map_err(Error::from);
+    // Always join the original handle, including failed withdrawal/close.
+    let joined = prepared.join(handle).await;
+    let cancelled = prepared.restore(cancelled);
+    match joined {
+        Err(error) if !interrupted(&error) => Error::combine(Err(error), cancelled.map(|_| ())),
+        _ => cancelled,
+    }
 }
 pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
     let snapshot = ingest.cancel_and_wait(&binding.request.key).await?;
@@ -535,22 +435,20 @@ mod tests {
         // real credential query; cancellation must finish while it stays held.
         let lock = platform.connection().begin().await.unwrap();
         let stop = CancellationToken::new();
-        let mut pending = Box::pin(prepare_call(
-            &store,
-            None,
-            "fixture",
-            Start {
-                account_id: Some(uuid::Uuid::new_v4().to_string()),
-                ..Default::default()
-            },
-            stop.clone(),
-        ));
+        let request = Start {
+            account_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        let mut pending = Box::pin(context::account_context(&store, "fixture", &request, &stop));
         assert!(futures::poll!(pending.as_mut()).is_pending());
         stop.cancel();
         let result = tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .unwrap();
-        assert!(matches!(result, Err(Error::Closed)));
+        assert!(matches!(
+            result,
+            Err(Error::Ingest(weft_ingest::Error::Cancelled))
+        ));
         lock.rollback().await.unwrap();
         drop(store);
         platform.close().await.unwrap();
