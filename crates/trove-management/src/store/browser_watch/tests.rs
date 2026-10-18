@@ -7,6 +7,10 @@ fn id() -> String {
 }
 
 async fn account(store: &ManagementStore) -> String {
+    account_for(store, "watch.fixture").await
+}
+
+async fn account_for(store: &ManagementStore, provider: &str) -> String {
     let account_id = id();
     store
         .mutate(Mutation {
@@ -15,7 +19,7 @@ async fn account(store: &ManagementStore) -> String {
                 value: Some(record::Value::Account(
                     Account {
                         id: account_id.clone(),
-                        provider: "watch.fixture".into(),
+                        provider: provider.into(),
                         remote_id: id(),
                         label: "Local watch fixture".into(),
                         enabled: true,
@@ -31,6 +35,65 @@ async fn account(store: &ManagementStore) -> String {
         .await
         .unwrap();
     account_id
+}
+
+#[tokio::test]
+async fn enrollment_commits_configuration_only_and_rechecks_concurrent_account_or_binding_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("enrollment.db").display());
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let anchor_id = account_for(&store, "anchor.fixture").await;
+    let anchor = store
+        .put_browser_watch_binding(binding(&anchor_id), 0)
+        .await
+        .unwrap();
+    let target = account_for(&store, "new.fixture").await;
+    let snapshot = store.browser_enrollment_snapshot().await.unwrap();
+    let credential = store.credential_state(&target).await.unwrap();
+    let page = ChangesRequest {
+        limit: MAX_PAGE,
+        ..Default::default()
+    };
+    let changes = store.changes(page.clone()).await.unwrap();
+    let mut new = binding(&target);
+    new.browser_id = anchor.binding.browser_id.clone();
+    let enrolled = store
+        .enroll_browser_watch(&snapshot, new.clone())
+        .await
+        .unwrap();
+    assert_eq!(enrolled.revision, 1);
+    assert_eq!(store.credential_state(&target).await.unwrap(), credential);
+    assert_eq!(store.changes(page).await.unwrap(), changes);
+    assert!(matches!(
+        store.enroll_browser_watch(&snapshot, new).await,
+        Err(Error::Conflict)
+    ));
+
+    let second = account_for(&store, "second.fixture").await;
+    let snapshot = store.browser_enrollment_snapshot().await.unwrap();
+    let mut new = binding(&second);
+    new.browser_id = anchor.binding.browser_id.clone();
+    account_for(&store, "second.fixture").await;
+    assert!(matches!(
+        store.enroll_browser_watch(&snapshot, new).await,
+        Err(Error::Conflict)
+    ));
+
+    let third = account_for(&store, "third.fixture").await;
+    let snapshot = store.browser_enrollment_snapshot().await.unwrap();
+    let mut new = binding(&third);
+    new.browser_id = anchor.binding.browser_id.clone();
+    let mut disabled = anchor.binding;
+    disabled.enabled = false;
+    store.put_browser_watch_binding(disabled, 1).await.unwrap();
+    assert!(matches!(
+        store.enroll_browser_watch(&snapshot, new).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(store.list_browser_watch_bindings().await.unwrap().len(), 2);
+    drop(store);
+    platform.close().await.unwrap();
 }
 
 fn binding(account_id: &str) -> BrowserWatchBinding {

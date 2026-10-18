@@ -14,6 +14,29 @@ read cookies or fetch a page. A caller must handle multiple matching profiles/ta
 explicitly. The CLI can capture automatically when the exact URL has one observed
 match, or use an explicit browser/tab pair. No site-specific URL bypass is added.
 
+First credential watches can use `credential_tabs` within one already selected
+profile. It discovers exact HTTPS tab URLs allowed by the registered collection,
+with the required Chrome permissions already granted. It reads tab metadata only,
+never cookies, page contents or network responses, and never requests permission.
+The result is `{ "type": "credential_tabs", "tabs": [{ "tab_id": 7,
+"page_url": "https://site.example/account" }] }`; it is bounded to 128 candidates
+and 32 KiB. Before enumeration and again before returning, all declared page
+origins (including declared subdomains) must be observable through existing host
+permissions; Chrome can otherwise hide ungranted tab URLs. Missing permission or
+an oversized result fails the complete request;
+the caller cannot infer a unique match from a truncated list. The existing
+one-shot cancellation and terminal/EOF ownership apply alongside a live watch.
+
+Management enrolls only a unique enabled Account for its provider, with no existing
+watch (including disabled entries), in the unique profile established by enabled
+local bindings. It requires exactly one discovered tab and rechecks the complete
+bounded Account/binding snapshot and current registration before committing.
+Zero or multiple profiles/accounts/tabs never trigger a guessed enrollment.
+Pending candidates are revisited one at a time every 30 seconds by the original
+owner; each metadata discovery has a five-second setup deadline. Account sets
+beyond the existing 128-record page bound are not partially enrolled. Existing
+watches retain their original capture/CAS, permission and close behavior.
+
 All frames contain UTF-8 JSON preceded by a native-endian u32 byte length, as in
 Chrome Native Messaging (little endian on the supported macOS/Linux targets).
 Control requests are at most 32 KiB; every other frame is at most 557,056 bytes.
@@ -35,6 +58,7 @@ Trove's local client sends one of these requests through its selected native hos
 {"version":1,"type":"probe","request_id":"<uuid>","page_url":"<http(s) URL>","expires_at_ms":0}
 {"version":1,"type":"capture","request_id":"<uuid>","page_url":"<http(s) URL>","tab_id":0,"include_session":false,"expires_at_ms":0}
 {"version":1,"type":"credentials","request_id":"<uuid>","page_url":"<exact HTTPS URL>","tab_id":0,"target":"<existing CredentialTarget object>","expires_at_ms":0}
+{"version":1,"type":"credential_tabs","request_id":"<uuid>","rule_ref":"<existing RuleRef object>","collection":"<existing CollectionRule object>","expires_at_ms":0}
 {"version":1,"type":"cancel","request_id":"<original uuid>"}
 ```
 

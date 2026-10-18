@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use trove_browser_contract::rules::{CollectionRule, RuleRef};
 use trove_browser_contract::{
     Capture, CredentialRefresh, CredentialTarget, MAX_LIFETIME_MS, http_url, unix_ms,
 };
 use uuid::Uuid;
 
-use super::{CredentialWatchBinding, CredentialWatchSnapshot, credential_watch};
+use super::{CredentialTab, CredentialWatchBinding, CredentialWatchSnapshot, credential_watch};
 
 pub(super) const JS_MAX: u64 = (1_u64 << 53) - 1;
 
@@ -127,6 +128,13 @@ pub(super) enum Request {
         target: Box<CredentialTarget>,
         expires_at_ms: u64,
     },
+    CredentialTabs {
+        version: u32,
+        request_id: String,
+        rule_ref: RuleRef,
+        collection: Box<CollectionRule>,
+        expires_at_ms: u64,
+    },
     WatchCredentials {
         version: u32,
         request_id: String,
@@ -146,6 +154,7 @@ impl Request {
             Self::Probe { request_id, .. }
             | Self::Capture { request_id, .. }
             | Self::Credentials { request_id, .. }
+            | Self::CredentialTabs { request_id, .. }
             | Self::WatchCredentials { request_id, .. }
             | Self::Cancel { request_id, .. } => request_id,
         }
@@ -156,8 +165,17 @@ impl Request {
             Self::Probe { expires_at_ms, .. }
             | Self::Capture { expires_at_ms, .. }
             | Self::Credentials { expires_at_ms, .. } => Some(*expires_at_ms),
+            Self::CredentialTabs { expires_at_ms, .. } => Some(*expires_at_ms),
             Self::WatchCredentials { expires_at_ms, .. } => Some(*expires_at_ms),
             Self::Cancel { .. } => None,
+        }
+    }
+
+    pub fn reply_limit(&self) -> usize {
+        if matches!(self, Self::CredentialTabs { .. }) {
+            super::MAX_CONTROL_BYTES
+        } else {
+            super::MAX_FRAME_BYTES
         }
     }
 
@@ -166,6 +184,7 @@ impl Request {
             Self::Probe { version, .. }
             | Self::Capture { version, .. }
             | Self::Credentials { version, .. }
+            | Self::CredentialTabs { version, .. }
             | Self::WatchCredentials { version, .. }
             | Self::Cancel { version, .. } => *version,
         };
@@ -224,6 +243,16 @@ impl Request {
                 deadline(*expires_at_ms, time)
             }
             Self::Cancel { .. } => Ok(()),
+            Self::CredentialTabs {
+                rule_ref,
+                collection,
+                expires_at_ms,
+                ..
+            } => {
+                rule_ref.validate().map_err(|_| Error::InvalidRequest)?;
+                collection.validate().map_err(|_| Error::InvalidRequest)?;
+                deadline(*expires_at_ms, time)
+            }
             Self::WatchCredentials {
                 bindings,
                 expires_at_ms,
@@ -254,6 +283,7 @@ pub(super) struct Tab {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Outcome {
     Tabs { tabs: Vec<Tab> },
+    CredentialTabs { tabs: Vec<CredentialTab> },
     Capture { capture: Box<Capture> },
     Credentials { refresh: Box<CredentialRefresh> },
     Watching,
@@ -290,6 +320,11 @@ impl Reply {
         if self.version != 1 || self.request_id != request.id() {
             return Err(Error::Protocol);
         }
+        if matches!(request, Request::CredentialTabs { .. })
+            && serde_json::to_vec(self).map_err(|_| Error::Protocol)?.len() > request.reply_limit()
+        {
+            return Err(Error::Protocol);
+        }
         // A terminal error still accounts for the chain after its deadline.
         if matches!(self.result, Outcome::Error { .. }) {
             return Ok(());
@@ -299,6 +334,28 @@ impl Reply {
         }
         match (&self.result, request) {
             (Outcome::Watching, Request::WatchCredentials { .. }) => Ok(()),
+            (Outcome::CredentialTabs { tabs }, Request::CredentialTabs { collection, .. }) => {
+                if tabs.len() > super::MAX_TABS {
+                    return Err(Error::Protocol);
+                }
+                let mut ids = HashSet::new();
+                for tab in tabs {
+                    page(&tab.page_url).map_err(|_| Error::Protocol)?;
+                    let url = http_url(&tab.page_url).map_err(|_| Error::Protocol)?;
+                    if tab.tab_id > JS_MAX
+                        || !ids.insert(tab.tab_id)
+                        || url.as_str() != tab.page_url
+                        || url.scheme() != "https"
+                        || url.port().is_some()
+                    {
+                        return Err(Error::Protocol);
+                    }
+                    collection
+                        .validate_origin(&url.origin().ascii_serialization())
+                        .map_err(|_| Error::Protocol)?;
+                }
+                Ok(())
+            }
             (Outcome::Tabs { tabs }, Request::Probe { .. }) => {
                 let mut ids = HashSet::new();
                 if tabs.len() > super::MAX_TABS

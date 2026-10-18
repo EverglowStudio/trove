@@ -1,15 +1,49 @@
 //! One bounded local configuration table, under the original Management fence.
 use super::*;
-use crate::browser_watch::{BrowserWatchBinding, BrowserWatchBindingRecord, MAX_BINDINGS};
+use crate::browser_watch::{
+    BrowserWatchBinding, BrowserWatchBindingRecord, EnrollmentSnapshot, MAX_BINDINGS,
+};
 use entities::browser_watch as watch;
 
 impl ManagementStore {
+    pub(crate) async fn browser_enrollment_snapshot(&self) -> Result<EnrollmentSnapshot> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            Ok(EnrollmentSnapshot {
+                accounts: accounts_in(&tx).await?,
+                bindings: bindings_in(&tx).await?,
+            })
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn enroll_browser_watch(
+        &self,
+        snapshot: &EnrollmentSnapshot,
+        binding: BrowserWatchBinding,
+    ) -> Result<BrowserWatchBindingRecord> {
+        self.write_browser_watch_binding(binding, 0, Some(snapshot))
+            .await
+    }
+
     /// Trusted local configuration, not an Account mutation or credential write.
     /// The runtime wrapper separately checks the currently registered collection.
     pub async fn put_browser_watch_binding(
         &self,
         binding: BrowserWatchBinding,
         expected_revision: u64,
+    ) -> Result<BrowserWatchBindingRecord> {
+        self.write_browser_watch_binding(binding, expected_revision, None)
+            .await
+    }
+
+    async fn write_browser_watch_binding(
+        &self,
+        binding: BrowserWatchBinding,
+        expected_revision: u64,
+        enrollment: Option<&EnrollmentSnapshot>,
     ) -> Result<BrowserWatchBindingRecord> {
         binding.validate()?;
         if expected_revision >= i64::MAX as u64 {
@@ -19,6 +53,18 @@ impl ManagementStore {
         let result = async {
             Self::lock(&tx).await?;
             let existing = bindings_in(&tx).await?;
+            if let Some(snapshot) = enrollment {
+                if existing != snapshot.bindings
+                    || accounts_in(&tx).await? != snapshot.accounts
+                    || !snapshot.admits(&binding)
+                {
+                    return Err(Error::Conflict);
+                }
+                let metadata = self.private_metadata_in(&tx, &binding.account_id).await?;
+                if !matches!(metadata.phase, PrivatePhase::Missing | PrivatePhase::Ready) {
+                    crate::account_private::require_ready(metadata.phase)?;
+                }
+            }
             let old = existing
                 .iter()
                 .find(|record| record.binding.binding_id == binding.binding_id);
@@ -87,6 +133,19 @@ impl ManagementStore {
         .await;
         finish(tx, result).await
     }
+}
+
+async fn accounts_in(db: &impl ConnectionTrait) -> Result<Vec<Record>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq("account"))
+        .order_by_asc(rows::Column::Id)
+        .limit(u64::from(MAX_PAGE) + 1)
+        .all(db)
+        .await?;
+    if rows.len() > MAX_PAGE as usize {
+        return Err(Error::Capacity);
+    }
+    rows.into_iter().map(from_row).collect()
 }
 
 async fn account_in(db: &impl ConnectionTrait, account_id: &str) -> Result<()> {

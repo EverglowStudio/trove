@@ -84,6 +84,15 @@ pub(super) async fn read<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
     limit: usize,
 ) -> Result<Option<T>, Error> {
+    Ok(read_with_size(reader, limit).await?.map(|(value, _)| value))
+}
+
+/// Retain the received byte count for operation-specific control-frame limits,
+/// including JSON whitespace, on the shared capture/control native pipe.
+pub(super) async fn read_with_size<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<(T, usize)>, Error> {
     let mut prefix = [0_u8; 4];
     // Only EOF before the first length byte is a clean transport EOF.
     if reader
@@ -108,7 +117,7 @@ pub(super) async fn read<R: AsyncRead + Unpin, T: DeserializeOwned>(
         .await
         .map_err(|_| Error::Protocol)?;
     serde_json::from_slice(&bytes)
-        .map(Some)
+        .map(|value| Some((value, length)))
         .map_err(|_| Error::Protocol)
 }
 

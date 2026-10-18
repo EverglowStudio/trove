@@ -156,6 +156,13 @@ same native constant. Control requests and status snapshots remain limited to
 32 KiB, and the general native frame limit remains 557,056 bytes. Oversized
 snapshots are rejected as a whole; bindings are never paginated or omitted.
 
+`native::Client::credential_tabs(browser_id, rule_ref, collection, expires_at_ms,
+stop)` discovers only permitted tab metadata in the explicitly selected profile.
+It returns bounded `CredentialTab { tab_id, page_url }` values and uses the same
+one-shot cancellation/terminal lifecycle. Account selection and persistent watch
+enrollment belong to Management; this bridge never chooses an account or stores
+credentials. See [the enrollment contract](../native-protocol.md).
+
 Register a fixed executable outside a build cache once on macOS:
 
 ```sh

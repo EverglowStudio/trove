@@ -1,5 +1,6 @@
 //! Host-owned browser invalidations and fresh, revision-checked credential writes.
-//! Only explicit local bindings survive restart; no captured material is queued.
+//! Local bindings survive restart; first enrollment reuses one selected profile.
+//! No captured material is queued.
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
@@ -14,6 +15,7 @@ use trove_browser_helper::native::{CredentialWatchBinding, Error as NativeError}
 use super::{dto, receipt_code};
 use crate::{Management, api, browser_watch::BrowserWatchBindingRecord};
 
+mod enrollment;
 mod live_status;
 mod profile;
 mod status;
@@ -163,6 +165,8 @@ impl AutomaticSession {
             publications_changed: state.subscribe(),
             publications: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            enrollment_after: None,
+            enrollment_due: None,
         };
         let task = tokio::spawn(worker.run());
         Arc::new(Self {
@@ -231,6 +235,8 @@ struct Worker {
     publications_changed: watch::Receiver<AutomaticSnapshot>,
     publications: BTreeMap<String, status::Publisher>,
     profiles: BTreeMap<String, Running>,
+    enrollment_after: Option<String>,
+    enrollment_due: Option<tokio::time::Instant>,
 }
 
 impl Worker {
@@ -278,9 +284,11 @@ impl Worker {
                 Ended(String, Result<()>),
                 DisplayChanged,
                 DisplayEnded(String, Result<()>),
+                Enrollment,
             }
             let active = !self.profiles.is_empty();
             let publishing = !self.publications.is_empty();
+            let enrollment_due = self.enrollment_due;
             let event = tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => Event::Stop,
@@ -288,6 +296,12 @@ impl Worker {
                 changed = self.changes.changed() => Event::Changed(changed),
                 ended = publication_ended(&mut self.publications), if publishing => Event::DisplayEnded(ended.0, ended.1),
                 _ = self.publications_changed.changed() => Event::DisplayChanged,
+                _ = async {
+                    match enrollment_due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                } => Event::Enrollment,
             };
             match event {
                 Event::Stop => return Ok(()),
@@ -313,6 +327,7 @@ impl Worker {
                     self.publish().await?;
                     continue;
                 }
+                Event::Enrollment => {}
             }
             self.reload().await?;
             self.publish().await?;
@@ -378,6 +393,7 @@ impl Worker {
     }
 
     async fn reload(&mut self) -> Result<()> {
+        self.enroll().await?;
         let records = self.management.store.list_browser_watch_bindings().await?;
         if records.len() > crate::browser_watch::MAX_BINDINGS {
             return Err(crate::Error::Capacity.into());

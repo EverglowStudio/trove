@@ -129,6 +129,7 @@ async fn connection(
     }
     let owner = Uuid::new_v4();
     let request_id = request.id().to_owned();
+    let reply_limit = request.reply_limit();
     let watching = matches!(request, Request::WatchCredentials { .. });
     let (updates_tx, mut updates) = watch::channel(None);
     let (watch_terminal_tx, watch_terminal) = oneshot::channel();
@@ -169,18 +170,15 @@ async fn connection(
             result
         };
         return if valid {
-            framing::write(&mut writer, &terminal, MAX_FRAME_BYTES).await
+            framing::write(&mut writer, &terminal, reply_limit).await
         } else {
             Err(Error::Disconnected)
         };
     }
-    let delivered = tokio::time::timeout(
-        WINDOW,
-        framing::write(&mut writer, &result, MAX_FRAME_BYTES),
-    )
-    .await
-    .map_err(|_| Error::Expired)
-    .and_then(|result| result);
+    let delivered = tokio::time::timeout(WINDOW, framing::write(&mut writer, &result, reply_limit))
+        .await
+        .map_err(|_| Error::Expired)
+        .and_then(|result| result);
     if !subscribed {
         return delivered;
     }
@@ -262,7 +260,7 @@ where
             let result = tokio::select! {
                 biased;
                 _ = read_stop.cancelled() => return Ok::<_, Error>(()),
-                result = framing::read::<_, BrowserFrame>(&mut reader, MAX_FRAME_BYTES) => result,
+                result = framing::read_with_size::<_, BrowserFrame>(&mut reader, MAX_FRAME_BYTES) => result,
             };
             let done = !matches!(result, Ok(Some(_)));
             tokio::select! {
@@ -310,7 +308,7 @@ where
                 biased;
                 message = incoming.recv() => {
                     let Some(message) = message else { return Err(Error::Disconnected) };
-                    let Some(frame) = message? else {
+                    let Some((frame, frame_bytes)) = message? else {
                         return if pending.is_some() || watching.is_some() { Err(Error::Disconnected) } else { Ok(()) };
                     };
                     let reply = match frame {
@@ -346,7 +344,11 @@ where
                         active.cancel(&outgoing, Error::Protocol)?;
                         continue;
                     }
-                    let validation = reply.validate(&active.request, wire::now()?);
+                    let validation = if frame_bytes > active.request.reply_limit() {
+                        Err(Error::Protocol)
+                    } else {
+                        reply.validate(&active.request, wire::now()?)
+                    };
                     if matches!(reply.result, Outcome::Watching) {
                         if !matches!(active.request, Request::WatchCredentials { .. }) { return Err(Error::Protocol); }
                         let failure = active.failure.or(validation.err());

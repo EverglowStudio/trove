@@ -2,7 +2,8 @@ import { MAX_CAPTURE_BYTES, networkUrl } from "./protocol.js";
 import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.js";
 import { collectCredentialMaterials, credentialErrorCode, credentialStore, credentialTab, prepareSessionRefresh,
   validateCredentialTarget } from "./credentials.js";
-import { credentialPermissions } from "./credential-rules.js";
+import { credentialPermissions, validateCollection, validateRuleRef } from "./credential-rules.js";
+import { immutable } from "./credential-values.js";
 import { usesRequestWatch } from "./credential-requests.js";
 import { CredentialWatch, validateWatchBindings } from "./credential-watch.js";
 
@@ -29,12 +30,20 @@ export function validateNativeCommand(value, now) {
     : value?.type === "probe" ? [...common, "page_url", "expires_at_ms"]
     : value?.type === "capture" ? [...common, "page_url", "tab_id", "include_session", "expires_at_ms"]
     : value?.type === "credentials" ? [...common, "page_url", "tab_id", "target", "expires_at_ms"]
+    : value?.type === "credential_tabs" ? [...common, "rule_ref", "collection", "expires_at_ms"]
     : value?.type === "watch_credentials" ? [...common, "bindings", "expires_at_ms"] : [];
   if (!fields.length || !exact(value, fields)
       || value.version !== 1 || !validBrowserId(value.request_id)) throw new CaptureError("invalid_request");
   if (value.type === "cancel") return value;
   if (!Number.isSafeInteger(value.expires_at_ms) || value.expires_at_ms > now + 300_000) throw new CaptureError("invalid_request");
   if (value.expires_at_ms <= now) throw new CaptureError("expired");
+  if (value.type === "credential_tabs") {
+    try {
+      validateRuleRef(value.rule_ref);
+      validateCollection(value.collection);
+      return immutable(structuredClone(value));
+    } catch { throw new CaptureError("invalid_request"); }
+  }
   if (value.type === "watch_credentials") {
     try { return Object.freeze({ ...value, bindings: validateWatchBindings(value.bindings) }); }
     catch { throw new CaptureError("invalid_request"); }
@@ -101,7 +110,7 @@ export class NativeSession {
     if (this.closed) return;
     const frame = { version: 1, type: "result", request_id: requestId, result };
     try {
-      if (bytes(frame) > MAX_NATIVE_BYTES) throw new Error();
+      if (bytes(frame) > (result.type === "credential_tabs" ? MAX_CONTROL_BYTES : MAX_NATIVE_BYTES)) throw new Error();
       this.send(frame);
     } catch {
       this.failProtocol();
@@ -224,6 +233,7 @@ export class NativeSession {
 
   async run(task) {
     if (task.command.type === "watch_credentials") return this.watchCredentials(task);
+    if (task.command.type === "credential_tabs") return this.credentialTabs(task);
     const observationWatch = this.watch.current;
     const requestObservation = task.command.type === "credentials" && usesRequestWatch(task.command.target.collection.collector.capability);
     if (requestObservation && observationWatch?.active) task.observationReader = this.watch.credentialReader(task.command, observationWatch);
@@ -261,6 +271,51 @@ export class NativeSession {
     if (capture.page.url !== command.page_url || bytes(capture) > MAX_CAPTURE_BYTES) throw new CaptureError("capture_failed", "capture_result");
     this.guard(task);
     return { type: "capture", capture };
+  }
+
+  async credentialTabs(task) {
+    const { rule_ref, collection, expires_at_ms, request_id } = task.command;
+    // Without the tabs permission, Chrome may omit URLs outside granted hosts.
+    // Require every declared scope before treating visible tabs as an inventory.
+    const pagePermissions = { origins: collection.page_scopes.map((scope) => scope.include_subdomains
+      ? `https://*.${new URL(scope.origin).hostname}/*` : `${scope.origin}/*`) };
+    const checkScopes = async () => {
+      if (!await this.checked(task, () => this.api.permissions.contains(pagePermissions), "permission_api")) {
+        throw new CaptureError("permission_required");
+      }
+    };
+    await checkScopes();
+    const tabs = await this.checked(task, () => this.api.tabs.query({}), "tab_query_api");
+    if (!Array.isArray(tabs)) throw new CaptureError("capture_failed", "tab_inventory");
+    const candidates = new Map();
+    for (const tab of tabs) {
+      let candidate;
+      try {
+        candidate = credentialTab(tab, collection);
+        // Keep the original canonical page required by the Rust binding. Do
+        // not silently remove a fragment, a default port or a normalization.
+        if (candidate.url !== tab.url || networkUrl(tab.url).href !== tab.url) continue;
+      } catch { continue; }
+      const previous = candidates.get(candidate.id);
+      if (previous && previous.page_url !== candidate.url) throw new CaptureError("capture_failed", "tab_inventory");
+      candidates.set(candidate.id, { tab_id: candidate.id, page_url: candidate.url });
+      if (candidates.size > MAX_TABS) throw new CaptureError("resource_exhausted", "tab_inventory");
+    }
+    // Missing permission for any matching tab fails the whole inventory. A
+    // partial grant must never turn an ambiguous account into a unique match.
+    for (const candidate of candidates.values()) {
+      await this.permission(task, { ...candidate, type: "credentials", target: { rule_ref, collection }, expires_at_ms });
+    }
+    for (const candidate of candidates.values()) {
+      const command = { ...candidate, type: "credentials", target: { rule_ref, collection }, expires_at_ms };
+      credentialTab(await this.tab(task, command), collection);
+      await this.permission(task, command);
+    }
+    const result = { type: "credential_tabs", tabs: [...candidates.values()] };
+    if (bytes({ version: 1, type: "result", request_id, result }) > MAX_CONTROL_BYTES) throw new CaptureError("resource_exhausted");
+    await checkScopes();
+    this.guard(task);
+    return result;
   }
 
   async credentials(task) {

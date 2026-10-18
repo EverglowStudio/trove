@@ -11,7 +11,7 @@ mod host;
 mod local;
 mod wire;
 
-pub use client::{Client, Selection, TabMatch};
+pub use client::{Client, CredentialTab, Selection, TabMatch};
 pub use credential_status::{
     CredentialAuthentication, CredentialBindingStatus, CredentialCollectionState,
     CredentialDelivery, CredentialHostState, CredentialMemberStatus, CredentialPhase,

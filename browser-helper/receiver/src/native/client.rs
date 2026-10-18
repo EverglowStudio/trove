@@ -1,11 +1,12 @@
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{
     UnixStream,
     unix::{OwnedReadHalf, OwnedWriteHalf},
 };
 use tokio_util::sync::CancellationToken;
+use trove_browser_contract::rules::{CollectionRule, RuleRef};
 use trove_browser_contract::{Capture, CredentialRefresh, CredentialTarget};
 use uuid::Uuid;
 
@@ -20,6 +21,15 @@ pub struct TabMatch {
     pub browser_id: String,
     pub tab_id: u64,
     pub window_id: u64,
+}
+
+/// Eligible metadata in the explicitly selected browser profile. The caller
+/// decides whether zero or multiple candidates permit an account binding.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialTab {
+    pub tab_id: u64,
+    pub page_url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +174,29 @@ impl Client {
         }
     }
 
+    /// Discover authorized matching tabs without collecting session material.
+    pub async fn credential_tabs(
+        &self,
+        browser_id: &str,
+        rule_ref: RuleRef,
+        collection: CollectionRule,
+        expires_at_ms: u64,
+        stop: &CancellationToken,
+    ) -> Result<Vec<CredentialTab>, Error> {
+        let request = Request::CredentialTabs {
+            version: 1,
+            request_id: Uuid::new_v4().to_string(),
+            rule_ref,
+            collection: Box::new(collection),
+            expires_at_ms,
+        };
+        match self.exchange(browser_id, &request, stop).await? {
+            Outcome::CredentialTabs { tabs } => Ok(tabs),
+            Outcome::Error { code } => Err(code),
+            _ => Err(Error::Protocol),
+        }
+    }
+
     async fn exchange(
         &self,
         browser_id: &str,
@@ -190,7 +223,7 @@ impl Client {
         )
         .await
         .map_err(|_| Error::Expired)??;
-        let read = framing::read::<_, Reply>(&mut reader, MAX_FRAME_BYTES);
+        let read = framing::read::<_, Reply>(&mut reader, request.reply_limit());
         tokio::pin!(read);
         let reason = tokio::select! {
             biased;

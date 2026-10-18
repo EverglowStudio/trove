@@ -24,6 +24,62 @@ pub struct BrowserWatchBindingRecord {
     pub revision: u64,
 }
 
+/// A bounded public metadata snapshot. Enrollment must recheck it under the
+/// original Store fence; a discovery result alone never authorizes a write.
+#[derive(Clone, PartialEq)]
+pub(crate) struct EnrollmentSnapshot {
+    pub accounts: Vec<api::Record>,
+    pub bindings: Vec<BrowserWatchBindingRecord>,
+}
+
+impl EnrollmentSnapshot {
+    pub fn profile(&self) -> Option<(&str, &str)> {
+        let mut profiles = self.bindings.iter().filter(|r| r.binding.enabled).map(|r| {
+            (
+                r.binding.browser_id.as_str(),
+                r.binding.extension_origin.as_str(),
+            )
+        });
+        let first = profiles.next()?;
+        profiles.all(|profile| profile == first).then_some(first)
+    }
+
+    pub fn candidates(&self) -> Vec<&api::Account> {
+        if self.bindings.len() >= MAX_BINDINGS || self.profile().is_none() {
+            return Vec::new();
+        }
+        let accounts: Vec<_> = self
+            .accounts
+            .iter()
+            .filter_map(|record| match record.value.as_ref()? {
+                api::record::Value::Account(account) if account.enabled => Some(account.as_ref()),
+                _ => None,
+            })
+            .collect();
+        accounts
+            .iter()
+            .copied()
+            .filter(|account| {
+                !self
+                    .bindings
+                    .iter()
+                    .any(|r| r.binding.account_id == account.id)
+                    && accounts
+                        .iter()
+                        .filter(|a| a.provider == account.provider)
+                        .count()
+                        == 1
+            })
+            .collect()
+    }
+
+    pub fn admits(&self, binding: &BrowserWatchBinding) -> bool {
+        binding.enabled
+            && self.profile() == Some((&binding.browser_id, &binding.extension_origin))
+            && self.candidates().iter().any(|a| a.id == binding.account_id)
+    }
+}
+
 impl BrowserWatchBinding {
     pub fn validate(&self) -> Result<()> {
         crate::store::uuid(&self.binding_id)?;
@@ -144,6 +200,66 @@ impl TryFrom<api::BrowserWatchBindingRecord> for BrowserWatchBindingRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(id: &str, provider: &str, enabled: bool) -> api::Record {
+        api::Record {
+            revision: 1,
+            value: Some(api::record::Value::Account(
+                api::Account {
+                    id: id.into(),
+                    provider: provider.into(),
+                    enabled,
+                    ..Default::default()
+                }
+                .into(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enrollment_requires_unique_account_existing_profile_and_no_disabled_binding() {
+        let anchor = BrowserWatchBindingRecord {
+            binding: binding(),
+            revision: 1,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let base = EnrollmentSnapshot {
+            accounts: vec![
+                account(&anchor.binding.account_id, "anchor", true),
+                account(&id, "new", true),
+            ],
+            bindings: vec![anchor.clone()],
+        };
+        assert_eq!(base.candidates().len(), 1);
+        let mut candidate = anchor.binding.clone();
+        candidate.binding_id = uuid::Uuid::new_v4().to_string();
+        candidate.account_id = id.clone();
+        assert!(base.admits(&candidate));
+        let mut ambiguous = base.clone();
+        ambiguous
+            .accounts
+            .push(account(&uuid::Uuid::new_v4().to_string(), "new", true));
+        assert!(ambiguous.candidates().is_empty());
+        let mut disabled = base.clone();
+        candidate.enabled = false;
+        disabled.bindings.push(BrowserWatchBindingRecord {
+            binding: candidate,
+            revision: 1,
+        });
+        assert!(disabled.candidates().is_empty());
+        let mut other_profile = base.clone();
+        let mut other = anchor.clone();
+        other.binding.browser_id = uuid::Uuid::new_v4().to_string();
+        other_profile.bindings.push(other);
+        assert!(other_profile.candidates().is_empty());
+        let mut no_anchor = base.clone();
+        no_anchor.bindings[0].binding.enabled = false;
+        assert!(no_anchor.candidates().is_empty());
+        let mut full = base;
+        full.bindings = vec![anchor; MAX_BINDINGS];
+        assert!(full.candidates().is_empty());
+    }
 
     fn binding() -> BrowserWatchBinding {
         BrowserWatchBinding {

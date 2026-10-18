@@ -19,6 +19,14 @@ Missing site permission, a changed tab, expiry or disconnection fails explicitly
 No persistent content script is installed. Explicit Rust-owned credential watch
 bindings may install bounded cookie listeners and scoped request observation as described below.
 
+For an existing selected profile, the Rust owner can discover an unbound account's
+already permitted tab through `credential_tabs`. The extension returns only exact
+tab IDs and URLs matching the validated declaration, after permission and page
+rechecks; it does not read credentials during discovery. Rust establishes a watch
+only for one eligible account and one unambiguous tab. Disabled watches, multiple
+profiles/accounts/tabs and missing permissions are not silently overridden. No
+connection code, Connect, Scan or Send step is needed for this enrollment.
+
 Each profile admits one operation. Cancellation prevents further Chrome API calls
 and awaits any call already in progress before completing. A port loss drains the
 same chain before reconnecting. IDs/deadlines, request history, frames and tab lists
