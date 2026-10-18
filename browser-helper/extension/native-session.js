@@ -284,34 +284,39 @@ export class NativeSession {
         throw new CaptureError("permission_required");
       }
     };
-    await checkScopes();
-    const tabs = await this.checked(task, () => this.api.tabs.query({}), "tab_query_api");
-    if (!Array.isArray(tabs)) throw new CaptureError("capture_failed", "tab_inventory");
-    const candidates = new Map();
-    for (const tab of tabs) {
-      let candidate;
-      try {
-        candidate = credentialTab(tab, collection);
-        // Keep the original canonical page required by the Rust binding. Do
-        // not silently remove a fragment, a default port or a normalization.
-        if (candidate.url !== tab.url || networkUrl(tab.url).href !== tab.url) continue;
-      } catch { continue; }
-      const previous = candidates.get(candidate.id);
-      if (previous && previous.page_url !== candidate.url) throw new CaptureError("capture_failed", "tab_inventory");
-      candidates.set(candidate.id, { tab_id: candidate.id, page_url: candidate.url });
-      if (candidates.size > MAX_TABS) throw new CaptureError("resource_exhausted", "tab_inventory");
-    }
-    const focusedTab = async () => {
-      const focused = await this.checked(task,
-        () => this.api.tabs.query({ active: true, lastFocusedWindow: true }), "tab_query_api");
-      if (!Array.isArray(focused) || focused.length > 1 || focused.length === 1
-          && (!Number.isSafeInteger(focused[0]?.id) || focused[0].id < 0)) {
-        throw new CaptureError("capture_failed", "tab_inventory");
+    const inventory = async () => {
+      const tabs = await this.checked(task, () => this.api.tabs.query({}), "tab_query_api");
+      if (!Array.isArray(tabs)) throw new CaptureError("capture_failed", "tab_inventory");
+      const candidates = new Map();
+      for (const tab of tabs) {
+        let candidate;
+        try {
+          candidate = credentialTab(tab, collection);
+          // Keep the original canonical page required by the Rust binding. Do
+          // not silently remove a fragment, a default port or a normalization.
+          if (candidate.url !== tab.url || networkUrl(tab.url).href !== tab.url) continue;
+        } catch { continue; }
+        const lastAccessed = Number.isFinite(tab.lastAccessed) && tab.lastAccessed >= 0 ? tab.lastAccessed : null;
+        const previous = candidates.get(candidate.id);
+        if (previous && (previous.page_url !== candidate.url || previous.lastAccessed !== lastAccessed)) {
+          throw new CaptureError("capture_failed", "tab_inventory");
+        }
+        candidates.set(candidate.id, { tab_id: candidate.id, page_url: candidate.url, lastAccessed });
+        if (candidates.size > MAX_TABS) throw new CaptureError("resource_exhausted", "tab_inventory");
       }
-      const tab = focused[0];
-      return tab ? { id: tab.id, url: tab.url, pendingUrl: tab.pendingUrl, incognito: !!tab.incognito } : null;
+      return candidates;
     };
-    const initialFocus = await focusedTab();
+    const recentTab = (candidates) => {
+      const tabs = [...candidates.values()];
+      // A sole candidate remains eligible through Management's unique-tab path.
+      // Chrome Tab.lastAccessed is epoch milliseconds, independent of window focus.
+      if (tabs.length < 2 || tabs.some((tab) => tab.lastAccessed === null)) return null;
+      tabs.sort((left, right) => right.lastAccessed - left.lastAccessed);
+      return tabs[0].lastAccessed > tabs[1].lastAccessed ? tabs[0] : null;
+    };
+    await checkScopes();
+    const candidates = await inventory();
+    const initialRecent = recentTab(candidates);
     // Missing permission for any matching tab fails the whole inventory. A
     // partial grant must never turn an ambiguous account into a unique match.
     for (const candidate of candidates.values()) {
@@ -323,16 +328,18 @@ export class NativeSession {
       await this.permission(task, command);
     }
     await checkScopes();
-    // Active alone can identify one tab per window. Only a stable last-focused
-    // tab may select a candidate, after every page and permission recheck.
-    const finalFocus = await focusedTab();
-    if (initialFocus?.id !== finalFocus?.id || initialFocus?.url !== finalFocus?.url
-        || initialFocus?.pendingUrl !== finalFocus?.pendingUrl || initialFocus?.incognito !== finalFocus?.incognito) {
+    // A full final inventory catches newly matching tabs as well as navigation.
+    // Activity outside the declaration does not affect the candidate or winner checks.
+    const finalCandidates = await inventory();
+    const finalRecent = recentTab(finalCandidates);
+    if (candidates.size !== finalCandidates.size
+        || [...candidates.values()].some((candidate) => finalCandidates.get(candidate.tab_id)?.page_url !== candidate.page_url)
+        || initialRecent?.tab_id !== finalRecent?.tab_id || initialRecent?.page_url !== finalRecent?.page_url
+        || initialRecent?.lastAccessed !== finalRecent?.lastAccessed) {
       throw new CaptureError("page_changed");
     }
-    const result = { type: "credential_tabs", tabs: [...candidates.values()].map((candidate) => ({ ...candidate,
-      selected: finalFocus?.id === candidate.tab_id && finalFocus.url === candidate.page_url
-        && !finalFocus.pendingUrl && !finalFocus.incognito })) };
+    const result = { type: "credential_tabs", tabs: [...candidates.values()].map((candidate) => ({
+      tab_id: candidate.tab_id, page_url: candidate.page_url, selected: finalRecent?.tab_id === candidate.tab_id })) };
     if (bytes({ version: 1, type: "result", request_id, result }) > MAX_CONTROL_BYTES) throw new CaptureError("resource_exhausted");
     this.guard(task);
     return result;
