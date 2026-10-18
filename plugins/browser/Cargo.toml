@@ -11,8 +11,8 @@ resolver = "3"
 
 [dependencies]
 trove-browser-contract = { path = "../../crates/trove-browser-contract" }
-weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "1be84d6bdd67c6a7c305897755662e2f21cdc7af" }
-weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "1be84d6bdd67c6a7c305897755662e2f21cdc7af" }
+weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "8c44a61b142313acea566773064422a68c173194" }
+weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "8c44a61b142313acea566773064422a68c173194" }
 async-stream = "0.3"
 blake3 = "1"
 bytes = "1"
@@ -27,5 +27,5 @@ wreq-util = { version = "=3.0.0-rc.13", default-features = false, features = ["e
 [dev-dependencies]
 trove-browser-helper = { path = "../../browser-helper/receiver" }
 reqwest = { version = "=0.13.4", default-features = false, features = ["json"] }
-weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "1be84d6bdd67c6a7c305897755662e2f21cdc7af" }
+weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "8c44a61b142313acea566773064422a68c173194" }
 tokio = { version = "1", features = ["io-util", "process", "sync"] }
