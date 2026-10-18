@@ -1,5 +1,5 @@
 //! First watches use an already selected profile and public tab metadata only.
-//! Discovery never reads credentials or chooses between accounts/profiles/pages.
+//! Discovery never reads credentials or guesses an account, profile or page.
 
 use std::{
     collections::BTreeSet,
@@ -128,16 +128,28 @@ impl Worker {
         };
         // The native response already enforces MAX_TABS, well below u32::MAX.
         let matching_tab_count = Some(tabs.len() as u32);
-        if tabs.len() != 1 || self.stop.is_cancelled() {
-            let (state, error) = match tabs.len() {
-                0 => (State::NoMatchingPage, None),
-                1 => (State::Cancelled, Some(CredentialRefreshCode::Canceled)),
-                _ => (State::AmbiguousPages, None),
-            };
-            self.observe_enrollment(state, error, None, matching_tab_count);
+        let mut selected = tabs.iter().filter(|tab| tabs.len() == 1 || tab.selected);
+        let tab = match (selected.next(), selected.next()) {
+            (Some(tab), None) => tab,
+            _ => {
+                let state = if tabs.is_empty() {
+                    State::NoMatchingPage
+                } else {
+                    State::AmbiguousPages
+                };
+                self.observe_enrollment(state, None, None, matching_tab_count);
+                return Ok(());
+            }
+        };
+        if self.stop.is_cancelled() {
+            self.observe_enrollment(
+                State::Cancelled,
+                Some(CredentialRefreshCode::Canceled),
+                None,
+                matching_tab_count,
+            );
             return Ok(());
         }
-        let tab = &tabs[0];
         let binding = BrowserWatchBinding {
             binding_id: uuid::Uuid::new_v4().to_string(),
             account_id: account.id.clone(),

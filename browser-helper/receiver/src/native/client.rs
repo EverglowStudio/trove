@@ -30,6 +30,7 @@ pub struct TabMatch {
 pub struct CredentialTab {
     pub tab_id: u64,
     pub page_url: String,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug)]

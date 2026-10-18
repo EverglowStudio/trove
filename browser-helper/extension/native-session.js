@@ -301,6 +301,17 @@ export class NativeSession {
       candidates.set(candidate.id, { tab_id: candidate.id, page_url: candidate.url });
       if (candidates.size > MAX_TABS) throw new CaptureError("resource_exhausted", "tab_inventory");
     }
+    const focusedTab = async () => {
+      const focused = await this.checked(task,
+        () => this.api.tabs.query({ active: true, lastFocusedWindow: true }), "tab_query_api");
+      if (!Array.isArray(focused) || focused.length > 1 || focused.length === 1
+          && (!Number.isSafeInteger(focused[0]?.id) || focused[0].id < 0)) {
+        throw new CaptureError("capture_failed", "tab_inventory");
+      }
+      const tab = focused[0];
+      return tab ? { id: tab.id, url: tab.url, pendingUrl: tab.pendingUrl, incognito: !!tab.incognito } : null;
+    };
+    const initialFocus = await focusedTab();
     // Missing permission for any matching tab fails the whole inventory. A
     // partial grant must never turn an ambiguous account into a unique match.
     for (const candidate of candidates.values()) {
@@ -311,9 +322,18 @@ export class NativeSession {
       credentialTab(await this.tab(task, command), collection);
       await this.permission(task, command);
     }
-    const result = { type: "credential_tabs", tabs: [...candidates.values()] };
-    if (bytes({ version: 1, type: "result", request_id, result }) > MAX_CONTROL_BYTES) throw new CaptureError("resource_exhausted");
     await checkScopes();
+    // Active alone can identify one tab per window. Only a stable last-focused
+    // tab may select a candidate, after every page and permission recheck.
+    const finalFocus = await focusedTab();
+    if (initialFocus?.id !== finalFocus?.id || initialFocus?.url !== finalFocus?.url
+        || initialFocus?.pendingUrl !== finalFocus?.pendingUrl || initialFocus?.incognito !== finalFocus?.incognito) {
+      throw new CaptureError("page_changed");
+    }
+    const result = { type: "credential_tabs", tabs: [...candidates.values()].map((candidate) => ({ ...candidate,
+      selected: finalFocus?.id === candidate.tab_id && finalFocus.url === candidate.page_url
+        && !finalFocus.pendingUrl && !finalFocus.incognito })) };
+    if (bytes({ version: 1, type: "result", request_id, result }) > MAX_CONTROL_BYTES) throw new CaptureError("resource_exhausted");
     this.guard(task);
     return result;
   }

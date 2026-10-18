@@ -335,7 +335,9 @@ impl Reply {
         match (&self.result, request) {
             (Outcome::Watching, Request::WatchCredentials { .. }) => Ok(()),
             (Outcome::CredentialTabs { tabs }, Request::CredentialTabs { collection, .. }) => {
-                if tabs.len() > super::MAX_TABS {
+                if tabs.len() > super::MAX_TABS
+                    || tabs.iter().filter(|tab| tab.selected).count() > 1
+                {
                     return Err(Error::Protocol);
                 }
                 let mut ids = HashSet::new();

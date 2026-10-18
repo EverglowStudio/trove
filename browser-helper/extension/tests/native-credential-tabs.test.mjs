@@ -7,6 +7,7 @@ const now = 1_800_000_000_000;
 const id = (n = 1) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const page = "https://login.synthetic.test/session";
 const pagePermissions = { origins: ["https://*.synthetic.test/*", "https://login.synthetic.test/*", "https://second.test/*"] };
+const focusQuery = { active: true, lastFocusedWindow: true };
 const deferred = () => { let resolve; const promise = new Promise((yes) => { resolve = yes; }); return { promise, resolve }; };
 const forbidden = () => assert.fail("Tab inventory must only read tab metadata and existing permissions");
 const byteLength = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -24,13 +25,19 @@ function command(requestId = id()) {
       fields: [{ id: "cookie", source: { kind: "cookie_header" }, required: true,
         validation: { kind: "cookie", required: ["sid"], allowed: ["sid"], token_values: false } }] } };
 }
-function setup(tabs = [{ id: 7, url: page }]) {
+function setup(tabs = [{ id: 7, url: page }], focused = []) {
   const frames = [], calls = [];
+  const focus = { tabs: focused };
   let time = now;
   const current = new Map(tabs.filter((tab) => tab?.id !== undefined).map((tab) => [tab.id, tab]));
   const api = {
     tabs: { onUpdated: event(), onRemoved: event(), onReplaced: event(),
-      async query(query) { calls.push(["query", query]); return structuredClone(tabs); },
+      async query(query) {
+        calls.push(["query", query]);
+        if (Object.keys(query).length === 0) return structuredClone(tabs);
+        assert.deepEqual(query, focusQuery);
+        return structuredClone(focus.tabs);
+      },
       async get(tabId) { calls.push(["get", tabId]); if (!current.has(tabId)) throw new Error("private tab error"); return structuredClone(current.get(tabId)); } },
     permissions: { onAdded: event(), onRemoved: event(),
       async contains(request) { calls.push(["permission", request]); return true; }, request: forbidden },
@@ -38,7 +45,7 @@ function setup(tabs = [{ id: 7, url: page }]) {
     scripting: { executeScript: forbidden }, storage: { local: { get: forbidden, set: forbidden } }
   };
   const session = new NativeSession(api, (frame) => frames.push(frame), { now: () => time, userAgent: forbidden });
-  return { frames, calls, current, api, session, advance: () => { time = now + 60000; } };
+  return { frames, calls, current, focus, api, session, advance: () => { time = now + 60000; } };
 }
 const result = (s) => s.frames.at(-1)?.result;
 
@@ -75,16 +82,99 @@ test("credential-tabs returns every canonical matching tab once across overlappi
     { id: 9, url: "https://second.test/path?view=1" }, { id: 7, url: page }];
   const s = setup(tabs), c = command();
   await s.session.receive(c);
-  assert.deepEqual(result(s), { type: "credential_tabs", tabs: tabs.slice(0, 3).map((tab) => ({ tab_id: tab.id, page_url: tab.url })) });
-  assert.deepEqual(s.calls.filter(([kind]) => kind === "query"), [["query", {}]]);
+  assert.deepEqual(result(s), { type: "credential_tabs", tabs: tabs.slice(0, 3).map((tab) => ({ tab_id: tab.id, page_url: tab.url, selected: false })) });
+  assert.deepEqual(s.calls.filter(([kind]) => kind === "query"), [["query", {}], ["query", focusQuery], ["query", focusQuery]]);
   assert.deepEqual(s.calls.filter(([kind]) => kind === "get"), [["get", 7], ["get", 8], ["get", 9]]);
   const permissions = tabs.slice(0, 3).map((tab) => ["permission", credentialPermissions(c.collection, new URL(tab.url).origin)]);
   assert.deepEqual(s.calls.filter(([kind]) => kind === "permission"), [["permission", pagePermissions], ...permissions, ...permissions,
     ["permission", pagePermissions]]);
   assert.deepEqual(s.calls.slice(0, 2), [["permission", pagePermissions], ["query", {}]]);
-  assert.deepEqual(s.calls.at(-1), ["permission", pagePermissions]);
+  assert.deepEqual(s.calls.slice(-2), [["permission", pagePermissions], ["query", focusQuery]]);
+  for (const namespace of [s.api.tabs, s.api.permissions, s.api.cookies]) {
+    for (const value of Object.values(namespace)) if (value.listeners) assert.equal(value.listeners.size, 0);
+  }
   assert.equal(s.session.active, undefined);
   await s.session.close();
+});
+
+test("credential-tabs retains 60 candidates and selects only the stable active tab in the last-focused window", async () => {
+  const tabs = Array.from({ length: 60 }, (_, index) => ({ id: index + 1, windowId: index % 3,
+    active: index >= 57, url: `${page}?tab=${index}` }));
+  const selected = tabs[58], s = setup(tabs, [selected]);
+  await s.session.receive(command());
+  assert.deepEqual(result(s), { type: "credential_tabs", tabs: tabs.map((tab) => ({ tab_id: tab.id,
+    page_url: tab.url, selected: tab.id === selected.id })) });
+  assert.deepEqual(s.calls.filter(([kind]) => kind === "query"), [["query", {}], ["query", focusQuery], ["query", focusQuery]]);
+  assert.deepEqual(s.calls.filter(([kind]) => kind === "get"), tabs.map((tab) => ["get", tab.id]));
+  assert.equal(s.calls.filter(([kind]) => kind === "permission").length, 2 * tabs.length + 2);
+  assert.deepEqual(s.calls.slice(-2), [["permission", pagePermissions], ["query", focusQuery]]);
+  assert.equal(s.session.watch.current, null);
+});
+
+test("credential-tabs never guesses from active tabs in other windows or a nonmatching current tab", async () => {
+  const tabs = [{ id: 7, windowId: 1, active: true, url: page },
+    { id: 8, windowId: 2, active: true, url: "https://second.test/" }];
+  for (const focused of [[], [{ id: 9, url: "https://other.test/" }], [{ id: 9, url: page }],
+    [{ id: 7, url: `${page}?other` }], [{ id: 7, url: page, pendingUrl: page }],
+    [{ id: 7, url: page, incognito: true }], [{ id: 9 }]]) {
+    const s = setup(tabs, focused);
+    await s.session.receive(command());
+    assert.deepEqual(result(s), { type: "credential_tabs", tabs: tabs.map((tab) => ({ tab_id: tab.id,
+      page_url: tab.url, selected: false })) });
+    assert.deepEqual(s.calls.filter(([kind]) => kind === "query"), [["query", {}], ["query", focusQuery], ["query", focusQuery]]);
+  }
+  for (const selected of [false, true]) {
+    const s = setup([tabs[0]], selected ? [tabs[0]] : [tabs[1]]);
+    await s.session.receive(command());
+    assert.deepEqual(result(s), { type: "credential_tabs", tabs: [{ tab_id: 7, page_url: page, selected }] });
+  }
+});
+
+test("credential-tabs rejects focus loss or navigation after the final page and permission checks", async () => {
+  const first = { id: 7, url: page }, second = { id: 8, url: "https://second.test/" };
+  const transitions = [[[first], [second]], [[first], []], [[], [first]],
+    [[first], [{ ...first, url: `${page}?next` }]], [[first], [{ ...first, pendingUrl: `${page}?next` }]],
+    [[first], [{ ...first, incognito: true }]],
+    [[{ id: 9, url: "https://other.test/" }], [{ id: 10, url: "https://other.test/" }]]];
+  for (const [before, after] of transitions) {
+    const s = setup([first, second], before), contains = s.api.permissions.contains;
+    let scopeChecks = 0;
+    s.api.permissions.contains = async (request) => {
+      const granted = await contains(request);
+      if (!request.permissions && ++scopeChecks === 2) {
+        assert.deepEqual(s.calls.filter(([kind]) => kind === "get"), [["get", 7], ["get", 8]]);
+        s.focus.tabs = after;
+      }
+      return granted;
+    };
+    await s.session.receive(command());
+    assert.deepEqual(result(s), { type: "error", code: "page_changed" });
+    assert.equal(s.frames.length, 1);
+    assert.deepEqual(s.calls.slice(-2), [["permission", pagePermissions], ["query", focusQuery]]);
+  }
+});
+
+test("credential-tabs preserves focus query errors and rejects an ambiguous or malformed focus response", async () => {
+  for (const checkpoint of [1, 2]) {
+    const s = setup(), query = s.api.tabs.query;
+    let focusQueries = 0;
+    s.api.tabs.query = async (request) => {
+      const tabs = await query(request);
+      if (request.active && ++focusQueries === checkpoint) throw new Error("private focus payload");
+      return tabs;
+    };
+    await s.session.receive(command());
+    assert.deepEqual(result(s), { type: "error", code: "capture_failed" });
+    assert.equal(s.session.lastFailure, "tab_query_api");
+    assert.equal(s.calls.filter(([kind]) => kind === "query").length, checkpoint + 1);
+    assert.doesNotMatch(JSON.stringify(s.frames), /private focus/);
+  }
+  for (const focused of [null, {}, [null], [{}], [{ id: -1 }], [{ id: 7, url: page }, { id: 8, url: page }]]) {
+    const s = setup(undefined, focused);
+    await s.session.receive(command());
+    assert.deepEqual(result(s), { type: "error", code: "capture_failed" });
+    assert.equal(s.session.lastFailure, "tab_inventory");
+  }
 });
 
 test("credential-tabs skips incognito, pending, non-HTTPS, malformed, noncanonical and undeclared metadata", async () => {
@@ -100,7 +190,8 @@ test("credential-tabs skips incognito, pending, non-HTTPS, malformed, noncanonic
   const s = setup(tabs);
   await s.session.receive(command());
   assert.deepEqual(result(s), { type: "credential_tabs", tabs: [] });
-  assert.deepEqual(s.calls, [["permission", pagePermissions], ["query", {}], ["permission", pagePermissions]]);
+  assert.deepEqual(s.calls, [["permission", pagePermissions], ["query", {}], ["query", focusQuery],
+    ["permission", pagePermissions], ["query", focusQuery]]);
 });
 
 test("credential-tabs rejects a missing second scope before a hidden-URL tab can appear as a unique match", async () => {
@@ -133,9 +224,9 @@ test("credential-tabs requires the HTTPS wildcard for subdomains and accepts all
   exactGrants.add("https://*.synthetic.test/*");
   s.calls.length = 0;
   await s.session.receive({ ...c, request_id: id(2) });
-  assert.deepEqual(result(s), { type: "credential_tabs", tabs: tabs.map((tab) => ({ tab_id: tab.id, page_url: tab.url })) });
+  assert.deepEqual(result(s), { type: "credential_tabs", tabs: tabs.map((tab) => ({ tab_id: tab.id, page_url: tab.url, selected: false })) });
   assert.deepEqual(s.calls[0], ["permission", { origins: ["https://*.synthetic.test/*"] }]);
-  assert.deepEqual(s.calls.at(-1), s.calls[0]);
+  assert.deepEqual(s.calls.slice(-2), [s.calls[0], ["query", focusQuery]]);
 });
 
 test("credential-tabs rechecks every scope after query-time revocation even when no visible candidate needs it", async () => {
@@ -181,7 +272,7 @@ test("credential-tabs uses declared header permissions without starting an obser
   c.collection.fields = [{ id: "authorization", source: { kind: "header", name: "authorization", transform: "none" },
     required: true, validation: { kind: "header", max_bytes: 1024 } }];
   await s.session.receive(c);
-  assert.deepEqual(result(s), { type: "credential_tabs", tabs: [{ tab_id: 7, page_url: page }] });
+  assert.deepEqual(result(s), { type: "credential_tabs", tabs: [{ tab_id: 7, page_url: page, selected: false }] });
   const required = { origins: ["https://login.synthetic.test/*", "https://api.synthetic.test/*"], permissions: ["cookies", "webRequest"] };
   assert.deepEqual(s.calls.filter(([kind]) => kind === "permission"), [["permission", pagePermissions],
     ["permission", required], ["permission", required], ["permission", pagePermissions]]);
@@ -195,11 +286,13 @@ test("credential-tabs rejects an entire changed, closed or permission-revoked in
     const query = s.api.tabs.query;
     s.api.tabs.query = async (request) => {
       const tabs = await query(request);
-      if (mutation === "navigation") s.current.get(8).url += "changed";
-      if (mutation === "pending") s.current.get(8).pendingUrl = "https://second.test/next";
-      if (mutation === "closed") s.current.delete(8);
-      if (mutation === "incognito") s.current.get(8).incognito = true;
-      if (mutation === "identity") s.current.get(8).id = 99;
+      if (Object.keys(request).length === 0) {
+        if (mutation === "navigation") s.current.get(8).url += "changed";
+        if (mutation === "pending") s.current.get(8).pendingUrl = "https://second.test/next";
+        if (mutation === "closed") s.current.delete(8);
+        if (mutation === "incognito") s.current.get(8).incognito = true;
+        if (mutation === "identity") s.current.get(8).id = 99;
+      }
       return tabs;
     };
     if (mutation === "permission") {
@@ -216,6 +309,7 @@ test("credential-tabs enforces 128 distinct candidates across all scopes without
   const good = setup([...tabs, ...tabs]);
   await good.session.receive(command());
   assert.equal(result(good).tabs.length, MAX_TABS);
+  assert.deepEqual(result(good).tabs, tabs.map((tab) => ({ tab_id: tab.id, page_url: tab.url, selected: false })));
   const overflow = setup([...tabs, { id: MAX_TABS, url: page }]);
   await overflow.session.receive(command());
   assert.deepEqual(result(overflow), { type: "error", code: "resource_exhausted" });
@@ -229,7 +323,7 @@ test("credential-tabs applies the 32 KiB bound to the full response envelope", a
   const prefix = "https://synthetic.test/";
   const tabs = [1, 2, 3].map((tabId) => ({ id: tabId, url: prefix + "x".repeat(10000) }));
   const envelope = { version: 1, type: "result", request_id: id(), result: { type: "credential_tabs",
-    tabs: tabs.map((tab) => ({ tab_id: tab.id, page_url: tab.url })) } };
+    tabs: tabs.map((tab) => ({ tab_id: tab.id, page_url: tab.url, selected: false })) } };
   tabs[2].url += "x".repeat(MAX_CONTROL_BYTES - byteLength(envelope));
   const exact = setup(tabs); await exact.session.receive(command());
   assert.equal(result(exact).type, "credential_tabs");
@@ -291,7 +385,7 @@ test("credential-tabs cancellation awaits either scope permission check without 
     assert.deepEqual(result(s), { type: "error", code: "cancelled" });
     assert.equal(s.session.active, undefined);
     assert.deepEqual(s.calls, before);
-    assert.equal(s.calls.filter(([kind]) => kind === "query").length, checkpoint === 1 ? 0 : 1);
+    assert.equal(s.calls.filter(([kind]) => kind === "query").length, checkpoint === 1 ? 0 : 2);
   }
 });
 
@@ -328,7 +422,7 @@ test("credential-tabs shares the original slot while an existing watch continues
   assert.ok(listeners > 0);
   s.api.cookies.getAllCookieStores = forbidden;
   await s.session.receive(command());
-  assert.deepEqual(result(s), { type: "credential_tabs", tabs: [{ tab_id: 7, page_url: page }] });
+  assert.deepEqual(result(s), { type: "credential_tabs", tabs: [{ tab_id: 7, page_url: page, selected: false }] });
   assert.equal(s.session.watch.requestId, watch.request_id);
   assert.equal(s.api.cookies.onChanged.listeners.size, listeners);
   // Probe retains its original exact-URL query and tab/window result shape.
