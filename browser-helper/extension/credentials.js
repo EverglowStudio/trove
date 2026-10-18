@@ -1,6 +1,7 @@
 import { bytes, exact, fail, headerText, immutable, time, uuid } from "./credential-values.js";
 import { credentialOrigin, validateCollection, validateRuleRef } from "./credential-rules.js";
 import { validateCollectedMaterials } from "./credential-collection.js";
+import { usesRequestWatch } from "./credential-requests.js";
 
 export { collectCredentialMaterials } from "./credential-collection.js";
 export { credentialErrorCode } from "./credential-values.js";
@@ -46,7 +47,7 @@ export function prepareSessionRefresh(target, origin, materials, requestId = cry
     captured_at_ms: now, expires_at_ms: Math.min(now + 300_000, target.expires_at_ms), rule_ref: structuredClone(target.rule_ref), materials };
   if (observationTime !== undefined) {
     const { observed_at_ms, expires_at_ms } = observationTime;
-    if (target.collection.collector.capability !== "request_headers_v1"
+    if (!usesRequestWatch(target.collection.collector.capability)
         || !exact(observationTime, ["observed_at_ms", "expires_at_ms"])
         || !time(observed_at_ms) || !time(expires_at_ms) || observed_at_ms > now || expires_at_ms <= now
         || expires_at_ms <= observed_at_ms || expires_at_ms - observed_at_ms > 300000) {

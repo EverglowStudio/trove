@@ -3,6 +3,7 @@ import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.j
 import { collectCredentialMaterials, credentialErrorCode, credentialStore, credentialTab, prepareSessionRefresh,
   validateCredentialTarget } from "./credentials.js";
 import { credentialPermissions } from "./credential-rules.js";
+import { usesRequestWatch } from "./credential-requests.js";
 import { CredentialWatch, validateWatchBindings } from "./credential-watch.js";
 
 export const NATIVE_HOST = "com.everglow.trove.browser";
@@ -224,10 +225,10 @@ export class NativeSession {
   async run(task) {
     if (task.command.type === "watch_credentials") return this.watchCredentials(task);
     const observationWatch = this.watch.current;
-    const requestHeaders = task.command.type === "credentials" && task.command.target.collection.collector.capability === "request_headers_v1";
-    if (requestHeaders && observationWatch?.active) task.observationReader = this.watch.credentialReader(task.command, observationWatch);
+    const requestObservation = task.command.type === "credentials" && usesRequestWatch(task.command.target.collection.collector.capability);
+    if (requestObservation && observationWatch?.active) task.observationReader = this.watch.credentialReader(task.command, observationWatch);
     await this.permission(task);
-    if (requestHeaders && !task.observationReader) {
+    if (requestObservation && !task.observationReader) {
       task.observationReader = this.watch.credentialReader(task.command, observationWatch);
     }
     const command = task.command;
@@ -304,6 +305,9 @@ export class NativeSession {
       bindings.push(admitted);
     }
     this.guard(task);
+    // Mixed subscriptions retain per-binding states, but a wholly unauthorized
+    // subscription must not install listeners or report that it is watching.
+    if (bindings.every((binding) => binding.admissionState === "permission_required")) throw new CaptureError("permission_required");
     this.watch.install(task.command.request_id, bindings);
     // Listeners are installed before the final check. Revocation/navigation in
     // that window suspends only that binding in the initial snapshot.
@@ -320,6 +324,7 @@ export class NativeSession {
         this.watch.rejectAdmission(binding.binding_id, this.watchBindingState(task, error));
       }
     }
+    if (this.watch.current.bindings.every((binding) => !binding.authorized)) throw new CaptureError("permission_required");
     return { type: "watching" };
   }
 

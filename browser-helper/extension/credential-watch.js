@@ -2,9 +2,16 @@ import { credentialOrigin, cookieRoot, validateCollection, validateRuleRef } fro
 import { exact, immutable, uuid } from "./credential-values.js";
 import { MAX_WATCH_BINDINGS, networkUrl } from "./protocol.js";
 import { CredentialRequestWatch, observationUnavailable } from "./credential-request-watch.js";
+import { usesRequestWatch } from "./credential-requests.js";
+import { observationDiagnostic } from "./credential-observation-diagnostics.js";
 
 const within = (host, root) => host === root || host.endsWith(`.${root}`);
 const admissionReasons = { dirty: "subscribed", page_not_found: "page_closed", page_changed: "page_changed", permission_required: "permission_changed" };
+const observationFailures = new Set([
+  "credential_observation_scope", "credential_observation_headers", "credential_observation_material", "credential_observation_budget",
+  "credential_observation_response_scope", "credential_observation_response_status", "credential_observation_response_order", "credential_observation_network",
+  "credential_observation_navigation"
+]);
 
 export function validateWatchBindings(bindings) {
   if (!Array.isArray(bindings) || !bindings.length || bindings.length > MAX_WATCH_BINDINGS) throw new Error();
@@ -25,8 +32,8 @@ export function validateWatchBindings(bindings) {
   return immutable(structuredClone(bindings));
 }
 
-// Cookie and specialized collectors retain metadata only. An admitted generic
-// request-header binding owns a bounded, expiring in-memory observation pool.
+// Admitted request-header and session-capture bindings share a bounded, expiring
+// in-memory observation pool. Other collectors retain metadata only.
 export class CredentialWatch {
   constructor(api, emit, {
     schedule = (...args) => globalThis.setTimeout(...args),
@@ -42,9 +49,25 @@ export class CredentialWatch {
     this.listeners = [];
     this.current = null;
     this.timer = undefined;
+    this.lastFailure = null;
   }
 
   get requestId() { return this.current?.request_id; }
+
+  get observationDiagnostics() {
+    return (this.current?.bindings ?? []).filter((binding) => binding.admitted && binding.authorized && binding.observationDiagnostic)
+      .map((binding) => structuredClone(binding.observationDiagnostic));
+  }
+
+  recordObservation(binding, phase, code, checks = {}) {
+    if (!this.current?.bindings.includes(binding) || !binding.admitted || !binding.authorized) return;
+    const value = observationDiagnostic(binding, this.now(), phase, code, checks);
+    if (value) binding.observationDiagnostic = value;
+  }
+
+  recordFailure(code) {
+    if (code === null || observationFailures.has(code)) this.lastFailure = code;
+  }
 
   listen(event, callback, ...args) {
     if (!event?.addListener || !event.removeListener) throw new Error("Watch event unavailable");
@@ -61,6 +84,7 @@ export class CredentialWatch {
     })) };
     this.current = current;
     current.requests = new CredentialRequestWatch(this, current);
+    for (const binding of current.bindings) this.recordObservation(binding, "watch", "observing");
     try {
       this.listen(this.api.cookies.onChanged, ({ cookie }) => {
         // Both overwrite removal and addition mean dirty. There is no Delete.
@@ -68,7 +92,7 @@ export class CredentialWatch {
           if (!binding.authorized || !binding.available || !cookie || cookie.storeId !== binding.storeId
               || Object.hasOwn(cookie, "partitionKey") || cookie.partitioned === true) continue;
           const { capability, parameters } = binding.collection.collector;
-          if (capability === "request_headers_v1") continue;
+          if (usesRequestWatch(capability)) continue;
           if (capability === "cookies_v1" && parameters.names !== null && !parameters.names.includes(cookie.name)) continue;
           const domain = typeof cookie.domain === "string" ? cookie.domain.replace(/^\./, "") : "";
           const page = new URL(binding.page_url), root = cookieRoot(binding.collection, page.origin);
@@ -81,7 +105,7 @@ export class CredentialWatch {
       });
       for (const binding of current.bindings) {
         if (!binding.admitted || binding.collection.collector.capability === "cookies_v1") continue;
-        if (binding.collection.collector.capability === "request_headers_v1") {
+        if (usesRequestWatch(binding.collection.collector.capability)) {
           current.requests.install(binding);
           continue;
         }
@@ -112,23 +136,31 @@ export class CredentialWatch {
           // An initially rejected binding has no admitted store/listeners.
           // Rust must rebind it through the full permission/tab/store checks.
           if (!binding.admitted || !binding.authorized) continue;
-          if (change.status === "loading" || tab?.pendingUrl || tab?.incognito || tab?.url !== binding.page_url) {
+          // Tab and webRequest events have no defined relative order. Pause
+          // same-page loads without guessing which document a request belongs
+          // to; the owned credential read verifies the current top document.
+          if (usesRequestWatch(binding.collection.collector.capability)
+              && !tab?.incognito && tab?.url === binding.page_url
+              && (change.url === undefined || change.url === binding.page_url)
+              && (!tab.pendingUrl || tab.pendingUrl === binding.page_url)
+              && (change.status === "loading" || tab.status === "loading" || tab.pendingUrl)) {
+            if (change.status === "loading" || !binding.loading) current.requests.suspend(binding);
+            binding.loading = true;
+            binding.available = true;
+            continue;
+          }
+          if (change.status === "loading" || tab?.pendingUrl || tab?.incognito || tab?.url !== binding.page_url
+              || change.url !== undefined && change.url !== binding.page_url) {
             binding.available = false;
-            current.requests.invalidate(binding);
+            current.requests.invalidate(binding, "credential_observation_navigation");
             this.mark(binding, "page_changed", "page_changed");
-            // A normal reload issues API requests before tabs reports complete.
-            // Clear the previous document's observations, then retain new ones
-            // only while both committed and pending URLs match this exact page.
             binding.loading = change.status === "loading" || tab?.status === "loading";
-            if (binding.loading && binding.collection.collector.capability === "request_headers_v1"
-                && !tab?.incognito && tab?.url === binding.page_url
-                && (!tab.pendingUrl || tab.pendingUrl === binding.page_url)) binding.available = true;
           } else if (change.status === "complete") {
             const becameAvailable = !binding.available || binding.loading;
             binding.loading = false;
             binding.available = true;
             if (!(becameAvailable && current.requests.pageReady(binding))
-                && (becameAvailable || binding.collection.collector.capability !== "request_headers_v1")) this.mark(binding, "dirty", "page_ready");
+                && (becameAvailable || !usesRequestWatch(binding.collection.collector.capability))) this.mark(binding, "dirty", "page_ready");
           }
         }
       });
@@ -174,11 +206,11 @@ export class CredentialWatch {
     const binding = this.current?.bindings.find((binding) => binding.account_id === command.target.account_id
       && binding.tab_id === command.tab_id && binding.page_url === command.page_url
       && sameDeclaration(binding.rule_ref, command.target.rule_ref) && sameDeclaration(binding.collection, command.target.collection));
-    if (!binding || binding.collection.collector.capability !== "request_headers_v1") observationUnavailable();
+    if (!binding || !usesRequestWatch(binding.collection.collector.capability)) observationUnavailable();
     return this.current.requests.reader(binding);
   }
 
-  read(command, storeId) { return this.credentialReader(command).read(storeId); }
+  read(command, storeId, document) { return this.credentialReader(command).read(storeId, document); }
 
   mark(binding, state, reason) {
     if (!this.current) return;
@@ -219,6 +251,7 @@ export class CredentialWatch {
   }
 
   clear() {
+    this.lastFailure = null;
     this.unschedule(this.timer);
     this.timer = undefined;
     this.current?.requests.clear();
