@@ -272,13 +272,22 @@ export class NativeSession {
       await this.permission(task);
       return value;
     };
+    const currentDocument = async () => {
+      const results = await this.checked(task, () => this.api.scripting.executeScript({
+        target: { tabId: tab.id, frameIds: [0] }, injectImmediately: true,
+        func: () => ({ href: location.href })
+      }), "page_script_api");
+      if (!Array.isArray(results) || results.length !== 1) throw new CaptureError("capture_failed", "credential_observation_unavailable");
+      return results[0];
+    };
     const { materials, storeId, observationTime } = await collectCredentialMaterials(this.api, tab, command.target.collection, this.userAgent(),
-      { checked, signal: task.controller.signal, readObservation: task.observationReader?.read,
+      { checked, signal: task.controller.signal, readObservation: task.observationReader
+          ? async (store) => task.observationReader.read(store, await currentDocument()) : undefined,
         requestId: command.request_id, expiresAt: command.expires_at_ms, now: this.now });
     await this.tab(task);
     await this.permission(task);
     const finalStore = credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id);
-    task.observationReader?.check(finalStore);
+    if (task.observationReader) task.observationReader.check(finalStore, await currentDocument());
     if (finalStore !== storeId) {
       throw new CaptureError("page_changed", "cookie_store");
     }
@@ -337,7 +346,7 @@ export class NativeSession {
   cancelActive() {
     if (this.active) {
       this.active.cancelled = true;
-      this.active.observationReader?.clear();
+      this.active.observationReader?.clear(true);
       this.active.controller.abort();
     }
   }

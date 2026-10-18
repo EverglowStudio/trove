@@ -149,11 +149,13 @@ remain in force. Dynamic-header scopes below remain exact `https://HOST/*` check
 Alternatives refer to the selected page, not simultaneous collection from every
 alias. Cookie collection scopes include only the exact ancestors described above.
 
-Response events remain bound to the admitted request ID, URL, tab, frame and
+Response events remain bound to the admitted request ID, document ID, URL, tab, frame and
 method. Chrome may omit their initiator; an initiator that is present must still
-match the admitted page. Unrelated same-page updates during loading preserve
-pending observations, while navigation, permission changes and cancellation
-discard them. The popup's existing connection diagnostic reports only a fixed
+match the admitted page. Chrome does not order tab updates against request events.
+Same-page loading pauses reads while preserving bounded document-specific
+observations; the owned read verifies the current top document before and after
+collection. Navigation away, permission changes and cancellation discard them.
+The popup's existing connection diagnostic reports only a fixed
 failure category for rejected observations. It retains no URL, request ID,
 header, query value or arbitrary Chrome error, and it does not mark an account
 saved, synchronized or authenticated.
@@ -260,21 +262,23 @@ The normal `cancel` for the subscription ID unregisters listeners and returns th
 matching `cancelled` terminal. Rust separates these snapshots from operation
 results before routing them; events cannot consume or complete the operation slot.
 
-The subscription shares a limit of 32 pending observations and 256 KiB of retained
-UTF-8 data across its at most sixteen bindings. Each binding retains at most one
-latest completed observation. Selected header/query values are limited to 32 KiB,
+The subscription shares a limit of 32 pending observation slots and 256 KiB of retained
+UTF-8 data across its at most sixteen bindings. Each binding retains the newest
+completed observation per document; additional documents consume those same pending
+slots beyond the binding's original one completed slot. Selected header/query values are limited to 32 KiB,
 each value to 16 KiB, each request URL to 16 KiB and each request ID to 256 bytes;
 the original final-material limits still apply. The shared byte budget accounts
-for selected values, pending request URL/ID and timestamps. Completion discards
+for selected values, pending request URL/ID, document ID and timestamps. Completion discards
 the pending URL/ID while conservatively retaining its budget charge until expiry
 or replacement. Overflow discards only the contributing binding's ready/pending
 material, and cannot fill a slot with a later response from that discarded batch.
 Expiry timers release pending and ready data even without a subsequent read.
 
 Observation TTL is exactly 300000 ms from the first accepted header event, never
-from completion or collection time. `CredentialWatch.read(command, storeId)`
+from completion or collection time. `CredentialWatch.read(command, storeId, document)`
 returns a copy of `{headers, query, observed_at_ms, expires_at_ms}` only for the
-matching authorized binding. Native collection injects that reader into
+matching authorized binding and the checked Chrome injection result's document.
+Native collection injects that reader into
 `collectCredentialMaterials`; its `observationTime` is passed to
 `prepareSessionRefresh`, which uses the existing wire `captured_at_ms` and
 `expires_at_ms` fields. The response expiry is also capped by target and command
