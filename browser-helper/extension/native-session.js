@@ -81,7 +81,7 @@ export class NativeSession {
   }
 
   // One local category, never an error object, request identity, URL or session value.
-  get lastFailure() { return this.#lastFailure; }
+  get lastFailure() { return this.#lastFailure ?? this.watch.lastFailure; }
 
   failProtocol() {
     this.closed = true;

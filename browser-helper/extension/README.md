@@ -149,6 +149,15 @@ remain in force. Dynamic-header scopes below remain exact `https://HOST/*` check
 Alternatives refer to the selected page, not simultaneous collection from every
 alias. Cookie collection scopes include only the exact ancestors described above.
 
+Response events remain bound to the admitted request ID, URL, tab, frame and
+method. Chrome may omit their initiator; an initiator that is present must still
+match the admitted page. Unrelated same-page updates during loading preserve
+pending observations, while navigation, permission changes and cancellation
+discard them. The popup's existing connection diagnostic reports only a fixed
+failure category for rejected observations. It retains no URL, request ID,
+header, query value or arbitrary Chrome error, and it does not mark an account
+saved, synchronized or authenticated.
+
 The optional loopback host API uses the same fields and provider validation. Its
 popup displays the fixed target before an explicit update. The receiver serves
 either media capture or one fixed credential target; a missing target endpoint
