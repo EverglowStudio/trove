@@ -152,13 +152,17 @@ alias. Cookie collection scopes include only the exact ancestors described above
 Response events remain bound to the admitted request ID, document ID, URL, tab, frame and
 method. Chrome may omit their initiator; an initiator that is present must still
 match the admitted page. Chrome does not order tab updates against request events.
+Chrome document IDs are nonzero 32-character hexadecimal tokens, not the
+36-character UUIDs used for Trove accounts and bindings. Request and injection
+results retain their original document ID strings and must match exactly.
 Same-page loading pauses reads while preserving bounded document-specific
 observations; the owned read verifies the current top document before and after
 collection. Navigation away, permission changes and cancellation discard them.
-The popup's existing connection diagnostic reports only a fixed
-failure category for rejected observations. It retains no URL, request ID,
-header, query value or arbitrary Chrome error, and it does not mark an account
-saved, synchronized or authenticated.
+The popup exposes bounded diagnostics for each admitted watch binding, including
+the collection phase and fixed identity/scope checks. A failure from another
+binding cannot replace that binding's diagnostic. Diagnostics retain no URL,
+request ID, document ID value, header, query value or arbitrary Chrome error;
+they do not mark an account saved, synchronized or authenticated.
 
 The optional loopback host API uses the same fields and provider validation. Its
 popup displays the fixed target before an explicit update. The receiver serves

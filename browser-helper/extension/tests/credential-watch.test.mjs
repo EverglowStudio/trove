@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import { NativeSession, validateNativeCommand } from "../native-session.js";
 
 const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const docId = (n) => `ABCDEF0123456789${n.toString(16).toUpperCase().padStart(16, "0")}`;
 const now = 1_800_000_000_000;
 const page = "https://login.synthetic.test/session";
 function event() {
@@ -46,7 +47,7 @@ function fixture({ defaultTimers = false, clock = () => now } = {}) {
       const result = runInNewContext(`(${request.func.toString()})()`, { location: Object.freeze({ href: page }) });
       assert.deepEqual(Object.keys(result), ["href"]);
       assert.equal(result.href, page);
-      return [{ frameId: 0, documentId: id(1007), result }];
+      return [{ frameId: 0, documentId: docId(1007), result }];
     } }
   };
   const session = new NativeSession(api, (frame) => frames.push(frame), { now: clock, userAgent: () => "Synthetic" });
@@ -111,7 +112,7 @@ function afterInstall(f, action) {
 function completeRequest(f, b) {
   const reads = { headers: 0, responses: 0 };
   const details = { requestId: `synthetic-${b.tab_id}`, tabId: b.tab_id, frameId: 0, method: "GET", type: "xmlhttprequest",
-    documentId: id(1000 + b.tab_id), documentLifecycle: "active",
+    documentId: docId(1000 + b.tab_id), documentLifecycle: "active",
     initiator: new URL(b.page_url).origin, url: "https://api.synthetic.test/session" };
   f.api.webRequest.onBeforeSendHeaders.emit({ ...details,
     get requestHeaders() { reads.headers++; return [{ name: "authorization", value: "synthetic-private-header" }]; } });
@@ -175,7 +176,7 @@ test("an admitted request-header watch reads bounded declared headers early and 
     assert.deepEqual(f.api.webRequest.onCompleted.filters, [[filter]]);
     let headerReads = 0, undeclaredReads = 0, unscopedReads = 0;
     const request = { requestId: "synthetic-get", tabId: 7, frameId: 0, method: "GET", type: "xmlhttprequest", initiator: new URL(page).origin,
-      documentId: id(1007), documentLifecycle: "active",
+      documentId: docId(1007), documentLifecycle: "active",
       url: "https://api.synthetic.test/session?secret=synthetic-private-query",
       requestHeaders: [
         { name: "authorization", get value() { headerReads++; return "synthetic-private-header"; } },
