@@ -171,11 +171,13 @@ impl Profile {
                                     if matches!(
                                         prepared.watch.collection.collector,
                                         Collector::RequestHeadersV1(_)
+                                            | Collector::TokenIdentityV1(_)
+                                            | Collector::SessionCaptureV1(_)
                                     ) && change.reason != CredentialWatchReason::RequestObserved
                                     {
-                                        // The authorized watch retains a validated observation.
-                                        // Initial/page/cookie events do not contain request headers;
-                                        // waiting for traffic here would block every other binding.
+                                        // These collectors consume completed requests retained by
+                                        // the watch. Initial/page/cookie events have none to read;
+                                        // collecting could block the profile or discard pending work.
                                         self.update(prepared, Collection::Observing);
                                     } else {
                                         self.collect(prepared, &capture_stop).await?;
