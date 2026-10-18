@@ -187,9 +187,38 @@ message BrowserWatchLiveBinding {
   // Absent with Unknown when no event has been observed in this connection.
   optional uint64 observation_age_ms = 10;
 }
+enum BrowserEnrollmentState {
+  BROWSER_ENROLLMENT_STATE_UNSPECIFIED = 0;
+  BROWSER_ENROLLMENT_STATE_PREPARING = 1;
+  BROWSER_ENROLLMENT_STATE_DISCOVERING = 2;
+  BROWSER_ENROLLMENT_STATE_NO_MATCHING_PAGE = 3;
+  BROWSER_ENROLLMENT_STATE_AMBIGUOUS_PAGES = 4;
+  BROWSER_ENROLLMENT_STATE_ENROLLED = 5;
+  BROWSER_ENROLLMENT_STATE_REJECTED = 6;
+  BROWSER_ENROLLMENT_STATE_CANCELLED = 7;
+}
+// One last enrollment attempt, not the current status of every Account. Only
+// public identity and bounded metadata are retained; no page, tab or material.
+message BrowserEnrollmentObservation {
+  string account_id = 1;
+  string provider = 2;
+  BrowserEnrollmentState state = 3;
+  optional BrowserCollectionError collection_error = 4;
+  // A fixed snake_case native::Error variant name, never diagnostic text.
+  optional string native_error = 5;
+  // Present only after a successful metadata-only discovery response.
+  optional uint32 matching_tab_count = 6;
+  // Monotonic age of this stage/result, not credential or page freshness.
+  uint64 observation_age_ms = 7;
+}
 message BrowserWatchLiveStatus {
   BrowserWatchAvailability availability = 1;
   repeated BrowserWatchLiveBinding bindings = 2;
+  // Absent until this Host session selects an enrollment candidate. Available
+  // during initial discovery even before bindings are initialized. No candidate,
+  // an incomplete candidate set or a deferred retry retains the last fact and
+  // its increasing age; this is not an all-Account eligibility/status report.
+  BrowserEnrollmentObservation last_enrollment = 3;
 }
 enum CredentialPhase {
   CREDENTIAL_PHASE_UNSPECIFIED = 0;

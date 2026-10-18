@@ -126,11 +126,25 @@ pub(crate) struct WatchObservation {
     pub received_at: std::time::Instant,
 }
 
+/// Only the last selected attempt; never a per-account eligibility cache.
+#[derive(Clone, Debug)]
+pub(crate) struct EnrollmentObservation {
+    pub account_id: String,
+    pub provider: String,
+    pub state: api::BrowserEnrollmentState,
+    pub collection_error: Option<CredentialRefreshCode>,
+    pub native_error: Option<NativeError>,
+    pub matching_tab_count: Option<u32>,
+    pub received_at: std::time::Instant,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AutomaticSnapshot {
     pub closed: bool,
     pub bindings: Vec<AutomaticBindingStatus>,
     pub failure: Option<AutomaticFailure>,
+    #[serde(skip)]
+    pub(crate) last_enrollment: Option<EnrollmentObservation>,
     #[serde(skip)]
     pub(crate) initialized: bool,
 }

@@ -2,7 +2,9 @@
 use std::time::Instant;
 
 use trove_browser_contract::CredentialRefreshCode;
-use trove_browser_helper::native::{CredentialWatchReason, CredentialWatchState};
+use trove_browser_helper::native::{
+    CredentialWatchReason, CredentialWatchState, Error as NativeError,
+};
 
 use super::{AutomaticCollection, AutomaticSnapshot};
 use crate::{Management, api};
@@ -87,7 +89,43 @@ fn project(
     api::BrowserWatchLiveStatus {
         availability: availability.into(),
         bindings,
+        last_enrollment: snapshot
+            .last_enrollment
+            .as_ref()
+            .map(|observed| api::BrowserEnrollmentObservation {
+                account_id: observed.account_id.clone(),
+                provider: observed.provider.clone(),
+                state: observed.state.into(),
+                collection_error: observed.collection_error.map(|code| error(code).into()),
+                native_error: observed.native_error.map(|code| native_error(code).into()),
+                matching_tab_count: observed.matching_tab_count,
+                observation_age_ms: u64::try_from(
+                    now.saturating_duration_since(observed.received_at)
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
+    }
+}
+
+fn native_error(value: NativeError) -> &'static str {
+    match value {
+        NativeError::InvalidRequest => "invalid_request",
+        NativeError::PermissionRequired => "permission_required",
+        NativeError::PageNotFound => "page_not_found",
+        NativeError::PageChanged => "page_changed",
+        NativeError::NoMedia => "no_media",
+        NativeError::UnsupportedPage => "unsupported_page",
+        NativeError::CaptureFailed => "capture_failed",
+        NativeError::ResourceExhausted => "resource_exhausted",
+        NativeError::Cancelled => "cancelled",
+        NativeError::Busy => "busy",
+        NativeError::Disconnected => "disconnected",
+        NativeError::Protocol => "protocol",
+        NativeError::Expired => "expired",
     }
 }
 
