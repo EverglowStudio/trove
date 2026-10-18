@@ -1,10 +1,11 @@
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     process::{Output, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_management::{Management, ManagementStore, api};
 use weft_core::{
     files::FileStore, managed_files::ManagedFiles, routes::RouteRuntime, service::Owner,
@@ -15,6 +16,92 @@ use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 use weft_plugin_sdk::*;
 use weft_storage::Store;
 pub const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
+pub const QUERY_TARGET: &str = "account-query-gated";
+pub const QUERY_CONTEXT: &[u8] =
+    br#"{"version":1,"credentials":{"token":"synthetic-account-query-secret"}}"#;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct QueryObservation {
+    pub invocation: Invocation,
+    pub route: weft_core::routes::RouteLease,
+    pub target: String,
+}
+
+struct QueryCall {
+    invocation: Invocation,
+    event: Arc<tokio::sync::Mutex<tokio::net::UnixStream>>,
+}
+
+// Each Harness starts its own SDK process. Only the query-specific target
+// registers a gate, keyed by the SDK's process-local invocation lease.
+static QUERY_CALLS: Mutex<BTreeMap<u64, QueryCall>> = Mutex::new(BTreeMap::new());
+
+pub fn query_target() -> Target {
+    Target {
+        id: QUERY_TARGET.into(),
+        display_name: "Account query result".into(),
+        version: "query-v1".into(),
+        size: Some(0),
+        directory: true,
+        metadata: br#"{"kind":"account-query","available":true}"#.to_vec(),
+        ..Default::default()
+    }
+}
+
+async fn query_resolve(
+    call: Call,
+    request: ResolveRequest,
+) -> Result<ResolveResponse, ConnectError> {
+    assert_eq!(request.invocation.as_option(), Some(&call.invocation));
+    let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
+    let route: weft_core::routes::RouteLease =
+        serde_json::from_value(context["route"].clone()).unwrap();
+    route.validate().unwrap();
+    assert_eq!(route.plugin_id, "management-fixture");
+    assert_eq!(route.request_id, call.invocation.request_id);
+    assert_eq!(route.attempt, call.invocation.attempt);
+    assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+    let mut expected: serde_json::Value = serde_json::from_slice(QUERY_CONTEXT).unwrap();
+    expected["route"] = serde_json::to_value(&route).unwrap();
+    assert_eq!(context, expected);
+
+    // Only public call/route identity crosses this observation socket. The
+    // synthetic secret is checked in the provider's request.context above.
+    let observation = serde_json::to_vec(&QueryObservation {
+        invocation: call.invocation.clone(),
+        route,
+        target: request.target,
+    })
+    .unwrap();
+    assert!(observation.len() <= 4096);
+    let event = Arc::new(tokio::sync::Mutex::new(
+        tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
+            .await
+            .unwrap(),
+    ));
+    assert!(
+        QUERY_CALLS
+            .lock()
+            .unwrap()
+            .insert(
+                call.invocation.lease_id,
+                QueryCall {
+                    invocation: call.invocation.clone(),
+                    event: event.clone(),
+                },
+            )
+            .is_none()
+    );
+    let mut event = event.lock().await;
+    event.write_u32(observation.len() as u32).await.unwrap();
+    event.write_all(&observation).await.unwrap();
+    assert_eq!(event.read_u8().await.unwrap(), b'r');
+    Ok(ResolveResponse {
+        invocation: Some(call.invocation).into(),
+        target: Some(query_target()).into(),
+        ..Default::default()
+    })
+}
 
 #[allow(dead_code)] // Shared by the targeted SQLite/PostgreSQL contracts.
 pub async fn lock_metadata(store: &Store) -> sea_orm::DatabaseTransaction {
@@ -91,6 +178,9 @@ impl Plugin for Fixture {
         call: Call,
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
+        if request.target == QUERY_TARGET {
+            return query_resolve(call, request).await;
+        }
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
         assert_eq!(context["route"]["kind"], "direct");
         if request.target == "progress-gated" {
@@ -122,6 +212,10 @@ impl Plugin for Fixture {
         Err(ConnectError::unimplemented("file fixture"))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
+        assert_ne!(
+            request.target.id, QUERY_TARGET,
+            "account query must not Read"
+        );
         if request.target.id == "blocked" {
             let _event =
                 tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
@@ -150,6 +244,23 @@ impl Plugin for Fixture {
                 complete:true, ..Default::default() };
         };
         Ok(Box::pin(stream))
+    }
+    async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
+        let query = QUERY_CALLS
+            .lock()
+            .unwrap()
+            .remove(&call.invocation.lease_id);
+        if let Some(query) = query {
+            assert_eq!(query.invocation, call.invocation);
+            assert!(call.cancelled.is_cancelled());
+            // The SDK has dropped Resolve and signalled cancellation. Hold its
+            // actual cleanup future until the contract explicitly releases it.
+            let mut event = query.event.lock().await;
+            event.write_all(b"c").await.unwrap();
+            assert_eq!(event.read_u8().await.unwrap(), b'd');
+            event.shutdown().await.unwrap();
+        }
+        Ok(())
     }
 }
 // A real provider gate, controlled by the contract over its existing private

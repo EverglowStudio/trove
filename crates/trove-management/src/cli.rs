@@ -25,6 +25,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(subcommand)]
+    Query(QueryCommand),
+    #[command(subcommand)]
     Session(SessionCommand),
     #[command(subcommand)]
     Operation(ExternalCommand),
@@ -62,6 +64,20 @@ enum Command {
     Logs(LogCommand),
     #[command(about = "stdin 读取 ResolveLocal JSON，调用真实本地插件固定来源身份")]
     ResolveLocal,
+}
+#[derive(Subcommand)]
+enum QueryCommand {
+    #[command(about = "stdin 读取 AccountResolve；用本地 Ready 账户只读解析目标")]
+    Resolve {
+        #[arg(
+            long,
+            required = true,
+            help = "从 stdin 读取类型化查询，不接受凭据或附加 context"
+        )]
+        stdin: bool,
+    },
+    #[command(about = "取消原账户查询并等待调用和线路收尾")]
+    Cancel { command_id: String },
 }
 #[derive(Subcommand)]
 enum SessionCommand {
@@ -487,6 +503,28 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         };
     }
     match cli.command {
+        Command::Query(QueryCommand::Resolve { stdin: _ }) => {
+            let request = stdin_json::<AccountResolve>()?;
+            let command_id = request.command_id.clone();
+            tokio::select! {
+                result = client.resolve_account(request) => output(&result?.into_owned()),
+                signal = tokio::signal::ctrl_c() => {
+                    signal.map_err(|_| Failure::Local("无法监听中断"))?;
+                    let _ = client.cancel_account_query(AccountQueryId {
+                        command_id,
+                        ..Default::default()
+                    }).await?;
+                    Err(Failure::Local("已取消并等待收尾"))
+                }
+            }
+        }
+        Command::Query(QueryCommand::Cancel { command_id }) => call!(
+            cancel_account_query,
+            AccountQueryId {
+                command_id,
+                ..Default::default()
+            }
+        ),
         Command::Session(SessionCommand::Inspect) => {
             call!(inspect_session, stdin_json::<SessionInspect>()?)
         }
@@ -1088,6 +1126,49 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
 #[cfg(test)]
 mod credential_arguments {
     use super::*;
+
+    #[test]
+    fn account_query_requires_typed_stdin_and_cancels_the_original_command() {
+        let args = ["trove", "--socket", "/fixture.sock", "query", "resolve"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--stdin"]))
+                .unwrap()
+                .command,
+            Command::Query(QueryCommand::Resolve { stdin: true })
+        ));
+        for forbidden in ["--context-json", "--credential", "--anonymous"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(["--stdin", forbidden])).is_err());
+        }
+        let id = "34ab8900-9d8b-48d2-b0cb-40b7b2173ac1";
+        assert!(matches!(
+            Cli::try_parse_from(["trove", "--socket", "/fixture.sock", "query", "cancel", id])
+                .unwrap()
+                .command,
+            Command::Query(QueryCommand::Cancel { command_id }) if command_id == id
+        ));
+        let json = serde_json::json!({
+            "commandId": id,
+            "accountId": "a6afbb6a-6d3b-497c-9f8a-01c421f70d3b",
+            "providerId": "trove.session",
+            "expectedArtifact": "fixture-artifact",
+            "target": "task:8827891",
+            "route": {"direct": true}
+        });
+        for (name, value) in [
+            ("contextJson", serde_json::json!("e30=")),
+            ("credentials", serde_json::json!({"token": "override"})),
+            ("anonymous", serde_json::json!(true)),
+        ] {
+            let mut rejected = json.clone();
+            rejected[name] = value;
+            assert!(serde_json::from_value::<AccountResolve>(rejected).is_err());
+        }
+        let input: AccountResolve = serde_json::from_value(json).unwrap();
+        let input = trove_management::query::ResolveAccount::try_from(input).unwrap();
+        assert_eq!(input.target, "task:8827891");
+        assert_eq!(input.command_id.to_string(), id);
+    }
 
     #[test]
     fn job_progress_requires_only_one_job_id() {

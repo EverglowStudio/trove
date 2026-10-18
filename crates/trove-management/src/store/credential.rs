@@ -185,13 +185,21 @@ impl ManagementStore {
     }
 
     pub(crate) async fn credentials(&self, account_id: &str, provider: &str) -> Result<Vec<u8>> {
+        Ok(self
+            .credential_snapshot(account_id, provider)
+            .await?
+            .payload)
+    }
+
+    pub(crate) async fn credential_snapshot(
+        &self,
+        account_id: &str,
+        provider: &str,
+    ) -> Result<CredentialSnapshot> {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            Ok(self
-                .credential_snapshot_in(&tx, account_id, provider)
-                .await?
-                .payload)
+            self.credential_snapshot_in(&tx, account_id, provider).await
         }
         .await;
         finish(tx, result).await

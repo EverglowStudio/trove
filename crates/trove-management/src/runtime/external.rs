@@ -1,5 +1,6 @@
 //! Capability-neutral work inside the original Management admission and owner.
 mod publication;
+mod query;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ use weft_plugin_host::Attempt;
 
 #[derive(Clone)]
 enum Reply {
+    AccountQuery(Box<crate::query::AccountQueryReceipt>),
     Session(Box<crate::session::SessionReceipt>),
     Operation(Box<OperationReceipt>),
     Operations(Operations),
@@ -21,6 +23,7 @@ enum Reply {
 
 #[derive(Clone)]
 struct Active {
+    account_query: bool,
     session: bool,
     operation: Option<Uuid>,
     digest: wire::Digest,
@@ -43,6 +46,7 @@ struct Worker {
 }
 
 enum Command {
+    ResolveAccount(Box<crate::query::ResolveAccount>),
     Session(Box<crate::session::InspectSession>),
     Select(Box<SelectOperation>),
     Quote(QuoteOperation),
@@ -75,11 +79,13 @@ impl Management {
             return Err(Error::Closed);
         }
         let active = &mut admission.external.active;
+        let account_query = matches!(&command, Command::ResolveAccount(_));
         let session = matches!(&command, Command::Session(_));
         if let Some(previous) = active.get(&id) {
             if previous.digest != digest
                 || previous.operation != operation
                 || previous.session != session
+                || previous.account_query != account_query
             {
                 return Err(Error::Conflict);
             }
@@ -120,6 +126,7 @@ impl Management {
         active.insert(
             id,
             Active {
+                account_query,
                 session,
                 operation,
                 digest,
@@ -348,6 +355,13 @@ fn control_digest(
 impl Worker {
     async fn run(self, command: Command, id: Uuid, input_digest: wire::Digest) -> Result<Reply> {
         let result = match command {
+            Command::ResolveAccount(input) => {
+                return self
+                    .resolve_account(*input)
+                    .await
+                    .map(Box::new)
+                    .map(Reply::AccountQuery);
+            }
             Command::Session(input) => {
                 return self
                     .inspect_session(*input)
@@ -600,18 +614,18 @@ impl Worker {
         }
     }
 
-    async fn call<T>(
+    async fn call<T, E: Into<Error>>(
         &self,
         attempt: &Attempt,
         permit: &RoutePermit,
-        future: impl Future<Output = std::result::Result<T, CallError>>,
+        future: impl Future<Output = std::result::Result<T, E>>,
     ) -> Result<T> {
         let revoked = permit.cancellation();
         tokio::pin!(future);
         tokio::select! { biased;
-            _ = self.cancel.cancelled() => { attempt.cancel(); future.await.map_err(call_error) }
-            _ = revoked.cancelled() => { attempt.cancel(); future.await.map_err(call_error) }
-            value = &mut future => value.map_err(call_error),
+            _ = self.cancel.cancelled() => { attempt.cancel(); future.await.map_err(Into::into) }
+            _ = revoked.cancelled() => { attempt.cancel(); future.await.map_err(Into::into) }
+            value = &mut future => value.map_err(Into::into),
         }
     }
 

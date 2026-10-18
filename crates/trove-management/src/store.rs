@@ -29,6 +29,7 @@ pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 
 /// Private execution material. Only revisions and a digest may be persisted.
+#[derive(PartialEq, Eq)]
 pub(crate) struct CredentialSnapshot {
     pub(crate) account_revision: u64,
     pub(crate) credential_revision: u64,

@@ -18,6 +18,8 @@ pub mod external;
 #[cfg(unix)]
 pub mod placement;
 #[cfg(unix)]
+pub mod query;
+#[cfg(unix)]
 pub mod rpc;
 #[cfg(unix)]
 mod runtime;

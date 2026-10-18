@@ -537,6 +537,8 @@ message IntegrationTarget {
 }
 
 service ManagementService {
+  rpc ResolveAccount(AccountResolve) returns (AccountQueryReceipt);
+  rpc CancelAccountQuery(AccountQueryId) returns (AccountQueryReceipt);
   rpc InspectSession(SessionInspect) returns (SessionReceipt);
   rpc CancelSession(SessionId) returns (SessionReceipt);
 // Insert only into the existing Management service.
@@ -601,6 +603,26 @@ service ManagementService {
   rpc ListSourceObjects(ScanSourceObjectPage) returns (ScanSourceObjects);
   // Explicitly acknowledge consumed terminal details. Does not cancel work.
   rpc ArchiveScan(ScanId) returns (ScanReceipt);
+}
+
+// Read-only Resolve using one local Ready account credential snapshot.
+// No caller-supplied credential/context and no durable operation or ingest job.
+message AccountResolve {
+  string command_id = 1;
+  string account_id = 2;
+  string provider_id = 3;
+  string expected_artifact = 4;
+  string target = 5;
+  RouteChoice route = 6;
+}
+message AccountQueryId { string command_id = 1; }
+message AccountQueryReceipt {
+  string command_id = 1;
+  uint64 account_revision = 2;
+  uint64 credential_revision = 3;
+  string provider_id = 4;
+  string artifact = 5;
+  IntegrationTarget target = 6;
 }
 
 // Inspect-only projections of the shared Integration Session DTOs.

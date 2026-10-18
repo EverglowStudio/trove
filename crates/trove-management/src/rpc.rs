@@ -108,6 +108,18 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    external_unary!(
+        resolve_account,
+        AccountResolve,
+        AccountQueryReceipt,
+        |r: AccountResolve| r.try_into()
+    );
+    external_unary!(
+        cancel_account_query,
+        AccountQueryId,
+        AccountQueryReceipt,
+        |r: AccountQueryId| crate::query::command_id(r)
+    );
     local_admin_unary!(
         get_browser_watch_live_status,
         Empty,
