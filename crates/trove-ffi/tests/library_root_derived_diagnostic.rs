@@ -159,6 +159,7 @@ fn host_error(error: &trove_host::Error, remaining: &mut usize) -> Value {
         }
         Error::Files(_) => json!({"kind": "Files"}),
         Error::Management(_) => json!({"kind": "Management"}),
+        Error::Automatic(_) => json!({"kind": "Automatic"}),
         Error::Execution(_) => json!({"kind": "Execution"}),
         #[cfg(target_os = "macos")]
         Error::MountCancelled => json!({"kind": "MountCancelled"}),
