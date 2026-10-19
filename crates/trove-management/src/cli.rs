@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use std::{
+    future::Future,
     io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
@@ -67,6 +68,15 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum QueryCommand {
+    #[command(about = "stdin 读取 PageMetadataQuery；按指定线路只读查询页面元数据")]
+    Page {
+        #[arg(
+            long,
+            required = true,
+            help = "从 stdin 读取类型化查询，不接受账户、凭据、headers 或 context"
+        )]
+        stdin: bool,
+    },
     #[command(about = "stdin 读取 AccountResolve；用本地 Ready 账户只读解析目标")]
     Resolve {
         #[arg(
@@ -439,6 +449,53 @@ fn stdin_json<T: serde::de::DeserializeOwned>() -> Result<T, Failure> {
     serde_json::from_slice(&stdin_bytes(1024 * 1024)?)
         .map_err(|_| Failure::Local("stdin 必须为对应命令的 JSON"))
 }
+
+fn decode_page_query(bytes: &[u8]) -> Result<PageMetadataQuery, Failure> {
+    // Generated protobuf JSON accepts unknown fields. Keep this stdin boundary
+    // strict, including the route, before constructing the typed wire request.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Input {
+        #[serde(alias = "command_id")]
+        command_id: String,
+        #[serde(alias = "provider_id")]
+        provider_id: String,
+        #[serde(alias = "expected_artifact")]
+        expected_artifact: String,
+        url: String,
+        route: Route,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    enum Route {
+        Direct(bool),
+        Node(String),
+        Pool(String),
+    }
+    let input: Input = serde_json::from_slice(bytes)
+        .map_err(|_| Failure::Local("stdin 必须为严格的 PageMetadataQuery JSON"))?;
+    let selection = match input.route {
+        Route::Direct(value) => route_choice::Selection::Direct(value),
+        Route::Node(value) => route_choice::Selection::Node(value),
+        Route::Pool(value) => route_choice::Selection::Pool(value),
+    };
+    let request = PageMetadataQuery {
+        command_id: input.command_id,
+        provider_id: input.provider_id,
+        expected_artifact: input.expected_artifact,
+        url: input.url,
+        route: Some(RouteChoice {
+            selection: Some(selection),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    trove_management::query::PageMetadataQuery::try_from(request.clone())
+        .map_err(|_| Failure::Local("页面查询的命令 ID、Provider、制品、URL 或线路无效"))?;
+    Ok(request)
+}
+
 fn declaration_file(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -503,6 +560,25 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         };
     }
     match cli.command {
+        Command::Query(QueryCommand::Page { stdin: _ }) => {
+            let request = decode_page_query(&stdin_bytes(1024 * 1024)?)?;
+            let command_id = request.command_id.clone();
+            let result = await_page_query(
+                client.query_page_metadata(request),
+                || async {
+                    client
+                        .cancel_page_metadata_query(PageMetadataQueryId {
+                            command_id: command_id.clone(),
+                            ..Default::default()
+                        })
+                        .await
+                        .map(|_| ())
+                },
+                tokio::signal::ctrl_c(),
+            )
+            .await?;
+            output(&result.into_owned())
+        }
         Command::Query(QueryCommand::Resolve { stdin: _ }) => {
             let request = stdin_json::<AccountResolve>()?;
             let command_id = request.command_id.clone();
@@ -1098,6 +1174,80 @@ async fn run(cli: Cli) -> Result<(), Failure> {
     }
 }
 
+async fn await_page_query<T, C>(
+    query: impl Future<Output = Result<T, connectrpc::ConnectError>>,
+    mut cancel: impl FnMut() -> C,
+    interrupted: impl Future<Output = io::Result<()>>,
+) -> Result<T, Failure>
+where
+    C: Future<Output = Result<(), connectrpc::ConnectError>>,
+{
+    tokio::pin!(query);
+    let signal = tokio::select! {
+        biased;
+        result = &mut query => return result.map_err(Failure::from),
+        signal = interrupted => signal,
+    };
+    let (finished, cancelled) = loop {
+        let cancelling = cancel();
+        tokio::pin!(cancelling);
+        tokio::select! {
+            biased;
+            result = &mut query => break (result, cancelling.await),
+            result = &mut cancelling => {
+                if matches!(&result, Err(error) if error.code == connectrpc::ErrorCode::NotFound) {
+                    // Unary send/admission is asynchronous. A cancel can arrive
+                    // first; keep polling the original request and retry only
+                    // this admission miss, never replaying the query itself.
+                    tokio::select! {
+                        biased;
+                        result = &mut query => break (result, Ok(())),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {},
+                    }
+                } else {
+                    break (query.as_mut().await, result);
+                }
+            }
+        }
+    };
+    // Neither RPC is abandoned, including when cancellation fails. NotFound is
+    // harmless only now that the original request has actually completed.
+    let cancelled = match cancelled {
+        Err(error) if error.code == connectrpc::ErrorCode::NotFound => Ok(()),
+        result => result,
+    };
+    match (finished, cancelled) {
+        // Cancel returns the original Completion, so its failure may be the
+        // same provider/cancellation error rather than a second cleanup error.
+        (Err(cause), Err(cancelled)) if same_query_failure(&cause, &cancelled) => {
+            Err(Failure::Remote(cause))
+        }
+        (Err(cause), Err(cleanup)) => Err(Failure::Cleanup {
+            cause: Box::new(Failure::Remote(cause)),
+            cleanup: Box::new(Failure::Remote(cleanup)),
+        }),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(Failure::Remote(error)),
+        (Ok(_), Ok(())) => {
+            signal.map_err(|_| Failure::Local("无法监听中断"))?;
+            Err(Failure::Local("已取消并等待原页面查询收尾"))
+        }
+    }
+}
+
+fn same_query_failure(
+    cause: &connectrpc::ConnectError,
+    cancelled: &connectrpc::ConnectError,
+) -> bool {
+    cause.code == cancelled.code
+        && cause.message == cancelled.message
+        && cause.details.len() == cancelled.details.len()
+        && cause
+            .details
+            .iter()
+            .zip(&cancelled.details)
+            .all(|(a, b)| a.type_url == b.type_url && a.value == b.value && a.debug == b.debug)
+}
+
 async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), Failure> {
     let command_id = request.command_id.clone();
     let running = client.start_job(request);
@@ -1120,6 +1270,338 @@ async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), F
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod page_query_tests {
+    use super::*;
+    use std::{cell::Cell, future, time::Duration};
+    use tokio::sync::oneshot;
+
+    fn payload() -> serde_json::Value {
+        serde_json::json!({
+            "commandId": "34ab8900-9d8b-48d2-b0cb-40b7b2173ac1",
+            "providerId": "trove.web",
+            "expectedArtifact": "fixture-artifact",
+            "url": "https://example.com/article",
+            "route": {"direct": true}
+        })
+    }
+
+    fn decode(value: &serde_json::Value) -> Result<PageMetadataQuery, Failure> {
+        decode_page_query(&serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn page_requires_typed_stdin_without_account_or_context_arguments() {
+        let args = ["trove", "--socket", "/fixture.sock", "query", "page"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--stdin"]))
+                .unwrap()
+                .command,
+            Command::Query(QueryCommand::Page { stdin: true })
+        ));
+        for forbidden in [
+            "--account",
+            "--account-id",
+            "--context",
+            "--context-json",
+            "--headers",
+            "--credential",
+            "--anonymous",
+            "https://example.com/article",
+        ] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(["--stdin", forbidden])).is_err());
+        }
+    }
+
+    #[test]
+    fn page_stdin_accepts_proto_field_names_and_explicit_network_routes() {
+        let request = decode(&payload()).unwrap();
+        assert_eq!(request.command_id, payload()["commandId"].as_str().unwrap());
+        assert_eq!(request.provider_id, "trove.web");
+        assert_eq!(request.expected_artifact, "fixture-artifact");
+        assert_eq!(request.url, "https://example.com/article");
+        assert!(matches!(
+            request.route.into_option().unwrap().selection,
+            Some(route_choice::Selection::Direct(true))
+        ));
+        let snake = serde_json::json!({
+            "command_id": "34ab8900-9d8b-48d2-b0cb-40b7b2173ac1",
+            "provider_id": "trove.web",
+            "expected_artifact": "fixture-artifact",
+            "url": "https://example.com/article",
+            "route": {"node": "node-1"}
+        });
+        assert!(matches!(
+            decode(&snake).unwrap().route.into_option().unwrap().selection,
+            Some(route_choice::Selection::Node(id)) if id == "node-1"
+        ));
+        let mut pool = payload();
+        pool["route"] = serde_json::json!({"pool": "pool-1"});
+        assert!(matches!(
+            decode(&pool).unwrap().route.into_option().unwrap().selection,
+            Some(route_choice::Selection::Pool(id)) if id == "pool-1"
+        ));
+    }
+
+    #[test]
+    fn actual_page_stdin_decoder_rejects_unknown_and_invalid_fields() {
+        for field in [
+            "context",
+            "contextJson",
+            "context_json",
+            "headers",
+            "account",
+            "accountId",
+            "account_id",
+            "credentials",
+            "unknown",
+        ] {
+            let mut input = payload();
+            input[field] = serde_json::json!({"fixture": "rejected"});
+            assert!(decode(&input).is_err(), "accepted top-level {field}");
+            let mut input = payload();
+            input["route"][field] = serde_json::json!({"fixture": "rejected"});
+            assert!(decode(&input).is_err(), "accepted route {field}");
+        }
+        for field in [
+            "commandId",
+            "providerId",
+            "expectedArtifact",
+            "url",
+            "route",
+        ] {
+            let mut input = payload();
+            input.as_object_mut().unwrap().remove(field);
+            assert!(decode(&input).is_err(), "accepted missing {field}");
+        }
+        for route in [
+            serde_json::json!({}),
+            serde_json::json!({"local": true}),
+            serde_json::json!({"direct": false}),
+            serde_json::json!({"direct": true, "node": "node-1"}),
+            serde_json::json!({"node": ""}),
+            serde_json::json!({"pool": 1}),
+        ] {
+            let mut input = payload();
+            input["route"] = route;
+            assert!(decode(&input).is_err());
+        }
+        for (field, value) in [("commandId", "invalid-id"), ("url", "file:///fixture")] {
+            let mut input = payload();
+            input[field] = serde_json::json!(value);
+            assert!(decode(&input).is_err());
+        }
+        let mut duplicate = payload();
+        duplicate["command_id"] = duplicate["commandId"].clone();
+        assert!(decode(&duplicate).is_err());
+        assert!(decode_page_query(b"{}").is_err());
+        assert!(decode_page_query(b"not json").is_err());
+    }
+
+    #[tokio::test]
+    async fn page_completion_wins_a_simultaneous_interrupt() {
+        let cancellations = Cell::new(0);
+        let result = await_page_query(
+            future::ready(Ok("receipt")),
+            || {
+                cancellations.set(cancellations.get() + 1);
+                future::ready(Ok(()))
+            },
+            future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "receipt");
+        assert_eq!(cancellations.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn page_interrupt_waits_for_original_query_and_in_flight_cancel() {
+        for query_finishes_first in [true, false] {
+            let (query_release, query_wait) = oneshot::channel();
+            let (cancel_release, cancel_wait) = oneshot::channel();
+            let mut cancel_wait = Some(cancel_wait);
+            let query_joined = Cell::new(false);
+            let cancel_joined = Cell::new(false);
+            let running = await_page_query(
+                async {
+                    query_wait.await.unwrap();
+                    query_joined.set(true);
+                    Ok(())
+                },
+                || {
+                    let wait = cancel_wait.take().expect("one cancellation");
+                    let joined = &cancel_joined;
+                    async move {
+                        wait.await.unwrap();
+                        joined.set(true);
+                        Ok(())
+                    }
+                },
+                future::ready(Ok(())),
+            );
+            tokio::pin!(running);
+            assert!(futures::poll!(&mut running).is_pending());
+            if query_finishes_first {
+                query_release.send(()).unwrap();
+                assert!(futures::poll!(&mut running).is_pending());
+                assert!(query_joined.get());
+                assert!(!cancel_joined.get());
+                cancel_release.send(()).unwrap();
+            } else {
+                cancel_release.send(()).unwrap();
+                assert!(futures::poll!(&mut running).is_pending());
+                assert!(cancel_joined.get());
+                assert!(!query_joined.get());
+                query_release.send(()).unwrap();
+            }
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), running)
+                    .await
+                    .unwrap(),
+                Err(Failure::Local("已取消并等待原页面查询收尾"))
+            ));
+            assert!(query_joined.get() && cancel_joined.get());
+        }
+    }
+
+    #[tokio::test]
+    async fn page_interrupt_before_admission_retries_only_cancel_and_joins_canceled_query() {
+        let (admit, admitted_wait) = oneshot::channel();
+        let (release, finished_wait) = oneshot::channel();
+        let (cancelled, cancelled_wait) = oneshot::channel();
+        let mut cancelled = Some(cancelled);
+        let admitted = Cell::new(false);
+        let joined = Cell::new(false);
+        let starts = Cell::new(0);
+        let attempts = Cell::new(0);
+        let running = await_page_query(
+            async {
+                starts.set(starts.get() + 1);
+                admitted_wait.await.unwrap();
+                admitted.set(true);
+                finished_wait.await.unwrap();
+                joined.set(true);
+                Err::<(), _>(connectrpc::ConnectError::canceled("original query"))
+            },
+            || {
+                attempts.set(attempts.get() + 1);
+                future::ready(if admitted.get() {
+                    cancelled.take().unwrap().send(()).unwrap();
+                    Err(connectrpc::ConnectError::canceled("original query"))
+                } else {
+                    Err(connectrpc::ConnectError::not_found("not admitted"))
+                })
+            },
+            future::ready(Ok(())),
+        );
+        tokio::pin!(running);
+        assert!(futures::poll!(&mut running).is_pending());
+        assert!(!admitted.get());
+        assert!(attempts.get() >= 1);
+        admit.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                result = &mut running => panic!("query completed before drain: {result:?}"),
+                result = cancelled_wait => result.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(attempts.get() >= 2);
+        assert_eq!(starts.get(), 1);
+        assert!(!joined.get());
+        release.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, Failure::Remote(error)
+            if error.code == connectrpc::ErrorCode::Canceled));
+        assert!(joined.get());
+    }
+
+    #[tokio::test]
+    async fn page_cancel_errors_wait_and_preserve_original_provider_details() {
+        for independent_cancel_failure in [false, true] {
+            let original: connectrpc::ConnectError = serde_json::from_value(serde_json::json!({
+                "code": "permission_denied",
+                "message": "HTTP403",
+                "details": [{"type": "fixture.ProviderError", "value": "CAc"}]
+            }))
+            .unwrap();
+            let expected = serde_json::to_value(&original).unwrap();
+            let mut cancel_error = original.clone();
+            if independent_cancel_failure {
+                // Even matching code/message cannot erase different details.
+                cancel_error.details[0].value = Some("CAg".into());
+            }
+            let expected_cancel = serde_json::to_value(&cancel_error).unwrap();
+            let (release, wait) = oneshot::channel();
+            let joined = Cell::new(false);
+            let running = await_page_query(
+                async {
+                    wait.await.unwrap();
+                    joined.set(true);
+                    Err::<(), _>(original)
+                },
+                || future::ready(Err(cancel_error.clone())),
+                future::ready(Ok(())),
+            );
+            tokio::pin!(running);
+            assert!(futures::poll!(&mut running).is_pending());
+            assert!(!joined.get());
+            release.send(()).unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(1), running)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(joined.get());
+            let original_error = match error {
+                Failure::Cleanup { cause, cleanup } if independent_cancel_failure => {
+                    let Failure::Remote(cleanup) = *cleanup else {
+                        panic!("lost cancellation failure");
+                    };
+                    assert_eq!(serde_json::to_value(cleanup).unwrap(), expected_cancel);
+                    *cause
+                }
+                error if !independent_cancel_failure => error,
+                error => panic!("lost independent cancellation failure: {error:?}"),
+            };
+            let Failure::Remote(original) = original_error else {
+                panic!("lost original provider failure");
+            };
+            assert_eq!(serde_json::to_value(original).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn page_not_found_cancel_finishes_when_original_query_is_rejected() {
+        let (release, wait) = oneshot::channel();
+        let mut release = Some(release);
+        let result = await_page_query(
+            async {
+                wait.await.unwrap();
+                Err::<(), _>(connectrpc::ConnectError::invalid_argument("rejected query"))
+            },
+            || {
+                release
+                    .take()
+                    .expect("no retry after completion")
+                    .send(())
+                    .unwrap();
+                future::ready(Err(connectrpc::ConnectError::not_found("not admitted")))
+            },
+            future::ready(Ok(())),
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), result).await.unwrap(),
+            Err(Failure::Remote(error)) if error.code == connectrpc::ErrorCode::InvalidArgument
+        ));
     }
 }
 

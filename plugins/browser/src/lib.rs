@@ -1,15 +1,16 @@
 //! Stateless browser provider. The host owns route leases, tasks and ingestion.
 
 pub mod context;
+pub mod metadata;
 mod read;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
 use trove_browser_contract::{Capture, CapturedMedia, media_id, page_id, text};
 use weft_plugin_sdk::{
-    Call, ConnectError, DiscoverRequest, DiscoverResponse, MAX_PAGE_RECORDS, Manifest,
-    PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, ResolveRequest, ResolveResponse, Target,
-    check_control, check_page,
+    ActionRequest, ActionResponse, Call, ConnectError, DiscoverRequest, DiscoverResponse,
+    MAX_PAGE_RECORDS, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest,
+    ResolveRequest, ResolveResponse, Target, check_control, check_page,
 };
 
 pub use context::BrowserContext;
@@ -81,13 +82,25 @@ impl BrowserPlugin {
 
 impl Plugin for BrowserPlugin {
     fn manifest(&self) -> Manifest {
+        let mut capabilities = vec!["discover".into(), "resolve".into(), "read".into()];
+        if self.provider == "browser" {
+            capabilities.push("action".into());
+        }
         Manifest {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: format!("trove.{}", self.provider),
             artifact: self.artifact.clone(),
-            capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
+            capabilities,
             ..Default::default()
         }
+    }
+
+    async fn action(
+        &self,
+        call: Call,
+        request: ActionRequest,
+    ) -> Result<ActionResponse, ConnectError> {
+        metadata::query(call, request, &self.provider, &|_| Ok(())).await
     }
 
     async fn discover(

@@ -1,8 +1,61 @@
-//! Account queries share the existing external admission, owned call and close.
+//! Read-only queries share the existing external admission, owned call and close.
 use super::*;
-use crate::query::{AccountQueryReceipt, ResolveAccount};
+use crate::query::{
+    AccountQueryReceipt, PageMetadataQuery, PageMetadataReceipt, ResolveAccount,
+    decode_page_metadata, page_metadata_error,
+};
+use tokio::time::{Instant, sleep_until, timeout_at};
+use trove_browser_contract::metadata::{ACTION, PageMetadataRequest};
 
 impl Management {
+    pub async fn query_page_metadata(
+        &self,
+        input: PageMetadataQuery,
+    ) -> std::result::Result<PageMetadataReceipt, Failure> {
+        let admit = || {
+            input.validate()?;
+            let fingerprint = digest(&(
+                "page_metadata_query",
+                input.command_id,
+                &input.provider_id,
+                &input.expected_artifact,
+                &input.url,
+                &input.route,
+            ))?;
+            self.external_admit(
+                input.command_id,
+                None,
+                fingerprint,
+                Command::PageMetadata(Box::new(input)),
+            )
+        };
+        page_metadata_reply(
+            admit().map_err(|e| Failure::record(e, "page_metadata_query_admission"))?,
+        )
+        .await
+    }
+
+    /// Cancel and await the original Completion, including SDK and route drain.
+    pub async fn cancel_page_metadata_query(
+        &self,
+        command_id: Uuid,
+    ) -> std::result::Result<PageMetadataReceipt, Failure> {
+        let done = {
+            let admission = self.admission.lock().expect("management admission");
+            admission
+                .external
+                .active
+                .get(&command_id)
+                .filter(|value| value.page_metadata_query)
+                .map(|value| {
+                    value.cancel.cancel();
+                    value.done.clone()
+                })
+        }
+        .ok_or_else(|| Failure::record(Error::NotFound, "page_metadata_query_cancel"))?;
+        page_metadata_reply(done).await
+    }
+
     pub async fn resolve_account(
         &self,
         input: ResolveAccount,
@@ -50,6 +103,15 @@ impl Management {
     }
 }
 
+async fn page_metadata_reply(
+    done: Completion<Reply>,
+) -> std::result::Result<PageMetadataReceipt, Failure> {
+    match done.await? {
+        Reply::PageMetadata(value) => Ok(*value),
+        _ => Err(Failure::record(Error::Schema, "page_metadata_query_reply")),
+    }
+}
+
 async fn query_reply(done: Completion<Reply>) -> std::result::Result<AccountQueryReceipt, Failure> {
     match done.await? {
         Reply::AccountQuery(value) => Ok(*value),
@@ -58,7 +120,12 @@ async fn query_reply(done: Completion<Reply>) -> std::result::Result<AccountQuer
 }
 
 impl Worker {
-    async fn query_plugin(&self, input: &ResolveAccount) -> Result<PluginHandle> {
+    async fn query_plugin(
+        &self,
+        provider_id: &str,
+        expected_artifact: &str,
+        capability: &str,
+    ) -> Result<PluginHandle> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -66,17 +133,156 @@ impl Worker {
             .plugins
             .lock()
             .await
-            .get(&input.provider_id)
+            .get(provider_id)
             .map(|value| value.handle.clone())
             .ok_or(Error::NotFound)?;
         let manifest = plugin.manifest();
-        if manifest.plugin_id != input.provider_id || manifest.artifact != input.expected_artifact {
+        if manifest.plugin_id != provider_id || manifest.artifact != expected_artifact {
             return Err(Error::Conflict);
         }
-        if !manifest.capabilities.iter().any(|value| value == "resolve") {
-            return Err(Error::Invalid("provider Resolve capability required"));
+        if !manifest
+            .capabilities
+            .iter()
+            .any(|value| value == capability)
+        {
+            return Err(if capability == "resolve" {
+                Error::Invalid("provider Resolve capability required")
+            } else {
+                Error::Plugin(
+                    connectrpc::ConnectError::unimplemented("provider Action capability required")
+                        .into(),
+                )
+            });
         }
         Ok(plugin)
+    }
+
+    async fn query_route(
+        &self,
+        provider_id: &str,
+        context: serde_json::Map<String, serde_json::Value>,
+        route: &RouteChoice,
+        attempt: &Attempt,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<u8>, RoutePermit)> {
+        // Cancel acquisition, then await that same future. An admitted permit
+        // must outlive the SDK's own Cancel/Observe/finish_call cleanup.
+        let route_stop = CancellationToken::new();
+        let acquiring = self.route_context(
+            provider_id,
+            context,
+            route,
+            attempt.invocation(),
+            route_stop.clone(),
+        );
+        tokio::pin!(acquiring);
+        let expired = async {
+            match deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! { biased;
+            _ = self.cancel.cancelled() => {
+                route_stop.cancel();
+                match acquiring.await {
+                    Ok((_, permit)) => Error::combine(
+                        Err(Error::Closed), permit.release().await.map_err(Error::from)),
+                    Err(error) => Err(error),
+                }
+            }
+            _ = expired => {
+                route_stop.cancel();
+                let timeout = Err(Error::Plugin(weft_plugin_host::Error::Timeout));
+                // Cancellation only signals the original acquisition. It may
+                // race a grant or a release failure, both of which must drain.
+                match acquiring.await {
+                    Ok((_, permit)) => Error::combine(
+                        timeout, permit.release().await.map_err(Error::from)),
+                    Err(Error::Route(weft_core::routes::RouteError::Cancelled)) => timeout,
+                    Err(error) => Error::combine(timeout, Err(error)),
+                }
+            }
+            result = &mut acquiring => result,
+        }
+    }
+
+    pub(super) async fn query_page_metadata(
+        &self,
+        input: PageMetadataQuery,
+    ) -> Result<PageMetadataReceipt> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        input.validate()?;
+        let plugin = timeout_at(
+            deadline,
+            self.query_plugin(&input.provider_id, &input.expected_artifact, "action"),
+        )
+        .await
+        .map_err(|_| Error::Plugin(weft_plugin_host::Error::Timeout))??;
+        let payload = PageMetadataRequest {
+            url: input.url.clone(),
+        }
+        .encode()
+        .map_err(page_metadata_error)?;
+        let attempt = Attempt::new(input.command_id.to_string(), 1)?;
+        let (context, permit) = self
+            .query_route(
+                &input.provider_id,
+                serde_json::Map::new(),
+                &input.route,
+                &attempt,
+                Some(deadline),
+            )
+            .await?;
+        let result = async {
+            timeout_at(
+                deadline,
+                self.query_plugin(&input.provider_id, &input.expected_artifact, "action"),
+            )
+            .await
+            .map_err(|_| Error::Plugin(weft_plugin_host::Error::Timeout))??;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Plugin(weft_plugin_host::Error::Timeout));
+            }
+            let response = self
+                .call(
+                    &attempt,
+                    &permit,
+                    plugin.action(
+                        &attempt,
+                        weft_plugin_sdk::ActionRequest {
+                            action: ACTION.into(),
+                            payload,
+                            context,
+                            ..Default::default()
+                        },
+                        // Route queueing and the SDK call consume one budget.
+                        // The owned SDK future still drains after its timeout.
+                        remaining,
+                    ),
+                )
+                .await?;
+            if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
+                return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));
+            }
+            let metadata = decode_page_metadata(&response.payload)?;
+            self.query_plugin(&input.provider_id, &input.expected_artifact, "action")
+                .await?;
+            if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
+                return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));
+            }
+            Ok(PageMetadataReceipt {
+                command_id: input.command_id,
+                provider_id: input.provider_id,
+                artifact: input.expected_artifact,
+                node_id: self.store.node_id.clone(),
+                route_node_id: permit.lease().node_id.clone(),
+                metadata,
+            })
+        }
+        .await;
+        Error::combine(result, permit.release().await.map_err(Error::from))
     }
 
     pub(super) async fn resolve_account(
@@ -84,7 +290,9 @@ impl Worker {
         input: ResolveAccount,
     ) -> Result<AccountQueryReceipt> {
         input.validate()?;
-        let plugin = self.query_plugin(&input).await?;
+        let plugin = self
+            .query_plugin(&input.provider_id, &input.expected_artifact, "resolve")
+            .await?;
         let account = input.account_id.to_string();
         let before = self
             .store
@@ -95,31 +303,15 @@ impl Worker {
             return Err(Error::Invalid("account query requires stored credentials"));
         }
         let attempt = Attempt::new(input.command_id.to_string(), 1)?;
-        // Acquisition can be cancelled, but an admitted route must outlive
-        // the SDK call's cancellation cleanup. Linking it to self.cancel would
-        // let RouteRuntime reap the route before Host finishes draining.
-        let (context, permit) = {
-            let route_stop = CancellationToken::new();
-            let acquiring = self.route_context(
+        let (context, permit) = self
+            .query_route(
                 &input.provider_id,
                 credentials,
                 &input.route,
-                attempt.invocation(),
-                route_stop.clone(),
-            );
-            tokio::pin!(acquiring);
-            tokio::select! { biased;
-                _ = self.cancel.cancelled() => {
-                    route_stop.cancel();
-                    return match acquiring.await {
-                        Ok((_, permit)) => Error::combine(
-                            Err(Error::Closed), permit.release().await.map_err(Error::from)),
-                        Err(error) => Err(error),
-                    };
-                }
-                result = &mut acquiring => result?,
-            }
-        };
+                &attempt,
+                None,
+            )
+            .await?;
         let result = async {
             // Waiting for a route cannot authorize a superseded generation.
             let ready = self
@@ -129,7 +321,8 @@ impl Worker {
             if before != ready {
                 return Err(Error::Conflict);
             }
-            self.query_plugin(&input).await?;
+            self.query_plugin(&input.provider_id, &input.expected_artifact, "resolve")
+                .await?;
             let response = self
                 .call(
                     &attempt,
@@ -155,7 +348,8 @@ impl Worker {
             if before != after {
                 return Err(Error::Conflict);
             }
-            self.query_plugin(&input).await?;
+            self.query_plugin(&input.provider_id, &input.expected_artifact, "resolve")
+                .await?;
             if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
                 return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));
             }

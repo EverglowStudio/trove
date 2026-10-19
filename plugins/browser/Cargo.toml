@@ -11,12 +11,14 @@ resolver = "3"
 
 [dependencies]
 trove-browser-contract = { path = "../../crates/trove-browser-contract" }
+trove-plugin-metadata = { path = "../../crates/trove-plugin-metadata" }
 weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "8c44a61b142313acea566773064422a68c173194" }
 weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "8c44a61b142313acea566773064422a68c173194" }
 async-stream = "0.3"
 blake3 = "1"
 bytes = "1"
 futures-util = "0.3"
+scraper = { version = "=0.22.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "net", "signal", "time"] }

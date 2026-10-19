@@ -32,6 +32,8 @@ mod store;
 #[cfg(unix)]
 pub use error::{Error, Failure, Result};
 #[cfg(unix)]
+pub use query::{PageMetadataQuery, PageMetadataReceipt};
+#[cfg(unix)]
 pub use runtime::ScanExecution;
 #[cfg(unix)]
 pub use runtime::{Execution, JobProgressStream, Management};

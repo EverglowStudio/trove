@@ -1,0 +1,17 @@
+[package]
+name = "trove-plugin-metadata"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+# Pure metadata helpers shared by independent provider executables.
+[workspace]
+resolver = "3"
+
+[features]
+html = ["dep:scraper"]
+
+[dependencies]
+scraper = { version = "0.22", default-features = false, optional = true }

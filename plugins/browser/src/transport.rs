@@ -1,7 +1,8 @@
 use std::{pin::Pin, time::Duration};
 
 use futures_util::StreamExt;
-use trove_browser_contract::{CapturedMedia, http_url, unix_ms};
+use serde::Deserialize;
+use trove_browser_contract::{CapturedMedia, ScopedHeaders, http_url, unix_ms};
 use url::Url;
 use weft_plugin_sdk::{Call, CancellationToken, ConnectError, MAX_CONTROL_BYTES};
 use weft_route_client::{RouteEndpoint, RouteLease};
@@ -10,16 +11,32 @@ use wreq::{Method, Response, StatusCode, header::HeaderMap};
 use crate::context::{BrowserContext, contract_error};
 
 pub const MAX_REDIRECTS: usize = 5;
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryContext {
+    route: RouteLease,
+}
 
 #[derive(Clone, Copy)]
 enum Expiry {
     Capture(u64),
     Media(u64),
+    Query(tokio::time::Instant),
 }
 
 impl Expiry {
     fn remaining(self) -> Result<Duration, ConnectError> {
-        let (Self::Capture(expires_at_ms) | Self::Media(expires_at_ms)) = self;
+        let expires_at_ms = match self {
+            Self::Query(deadline) => {
+                return deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or_else(|| self.error());
+            }
+            Self::Capture(expires_at_ms) | Self::Media(expires_at_ms) => expires_at_ms,
+        };
         let now = unix_ms().map_err(contract_error)?;
         if now >= expires_at_ms {
             return Err(self.error());
@@ -33,6 +50,9 @@ impl Expiry {
                 ConnectError::unauthenticated("browser capture expired; recapture explicitly")
             }
             Self::Media(_) => ConnectError::failed_precondition("file link expired; resolve again"),
+            Self::Query(_) => {
+                ConnectError::deadline_exceeded("page metadata query exceeded 30 seconds")
+            }
         }
     }
 }
@@ -54,7 +74,7 @@ impl BrowserHttp {
     ) -> Result<Self, ConnectError> {
         context.validate(call, provider)?;
         Self::build(
-            context,
+            &context.route,
             call,
             Expiry::Capture(context.capture.expires_at_ms),
         )
@@ -69,10 +89,45 @@ impl BrowserHttp {
         context.validate_stored(call, provider)?;
         let expiry = Expiry::Media(expires_at_ms);
         expiry.remaining()?;
-        Self::build(context, call, expiry)
+        Self::build(&context.route, call, expiry)
     }
 
-    fn build(context: &BrowserContext, call: &Call, expiry: Expiry) -> Result<Self, ConnectError> {
+    /// Public metadata has no capture or credentials. Only the host's actual
+    /// route lease is accepted, and its invocation owns the whole query deadline.
+    pub fn for_query(
+        context_bytes: &[u8],
+        call: &Call,
+        provider: &str,
+    ) -> Result<Self, ConnectError> {
+        let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
+        if context_bytes.len() > MAX_CONTROL_BYTES {
+            return Err(ConnectError::resource_exhausted(
+                "page query context exceeds 1 MiB",
+            ));
+        }
+        let context: QueryContext = serde_json::from_slice(context_bytes)
+            .map_err(|_| ConnectError::invalid_argument("invalid page query context"))?;
+        context
+            .route
+            .validate()
+            .map_err(|_| ConnectError::invalid_argument("invalid page query route lease"))?;
+        if context.route.plugin_id != format!("trove.{provider}")
+            || context.route.request_id != call.invocation.request_id
+            || context.route.attempt != call.invocation.attempt
+        {
+            return Err(ConnectError::permission_denied(
+                "page query route belongs to another invocation",
+            ));
+        }
+        if call.cancelled.is_cancelled() {
+            return Err(ConnectError::canceled("browser call cancelled"));
+        }
+        let http = Self::build(&context.route, call, Expiry::Query(deadline))?;
+        http.check()?;
+        Ok(http)
+    }
+
+    fn build(route: &RouteLease, call: &Call, expiry: Expiry) -> Result<Self, ConnectError> {
         let mut builder = wreq::Client::builder()
             .emulation(
                 wreq_util::Emulation::builder()
@@ -92,7 +147,7 @@ impl BrowserHttp {
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(0);
-        if let RouteEndpoint::Mixed { address } = context.route.endpoint {
+        if let RouteEndpoint::Mixed { address } = route.endpoint {
             let proxy = wreq::Proxy::all(format!("http://{address}"))
                 .map_err(|_| ConnectError::invalid_argument("invalid browser route endpoint"))?
                 .no_proxy(None);
@@ -101,7 +156,7 @@ impl BrowserHttp {
         let client = builder.build().map_err(transport_error)?;
         Ok(Self {
             client,
-            route: context.route.clone(),
+            route: route.clone(),
             cancelled: call.cancelled.clone(),
             expiry,
         })
@@ -141,18 +196,50 @@ impl BrowserHttp {
                 "invalid browser HTTP byte range",
             ));
         }
-        let mut url = http_url(&media.url).map_err(contract_error)?;
+        let url = http_url(&media.url).map_err(contract_error)?;
         media.headers.validate(&url).map_err(contract_error)?;
-        let mut captured_headers = true;
+        self.send_request(url, method, Some(&media.headers), range, &|_| Ok(()))
+            .await
+    }
+
+    /// Fetch one public page using the same redirect and body ownership as media.
+    /// A site adapter can constrain every hop, including the final page URL.
+    pub async fn get_page(
+        &self,
+        url: &Url,
+        validate_url: &(dyn Fn(&Url) -> Result<(), ConnectError> + Send + Sync),
+    ) -> Result<BrowserResponse, ConnectError> {
+        let url = http_url(url.as_str()).map_err(contract_error)?;
+        self.send_request(url, Method::GET, None, None, validate_url)
+            .await
+    }
+
+    async fn send_request(
+        &self,
+        mut url: Url,
+        method: Method,
+        headers: Option<&ScopedHeaders>,
+        range: Option<(u64, u64, &str)>,
+        validate_url: &(dyn Fn(&Url) -> Result<(), ConnectError> + Send + Sync),
+    ) -> Result<BrowserResponse, ConnectError> {
+        let mut captured_headers = headers.is_some();
         for hop in 0..=MAX_REDIRECTS {
             self.check()?;
+            validate_url(&url)?;
             let mut request = self
                 .client
                 .request(method.clone(), url.as_str())
-                .header("accept", "*/*")
+                .header(
+                    "accept",
+                    if headers.is_some() {
+                        "*/*"
+                    } else {
+                        "text/html, application/xhtml+xml"
+                    },
+                )
                 .header("accept-encoding", "identity");
-            if captured_headers {
-                for header in &media.headers.values {
+            if let Some(headers) = headers.filter(|_| captured_headers) {
+                for header in &headers.values {
                     request = request.header(header.name.as_str(), header.value.as_str());
                 }
             }
@@ -363,5 +450,31 @@ mod tests {
             weft_plugin_sdk::ErrorCode::PermissionDenied
         );
         check_redirect(&https, &Url::parse("https://cdn.invalid/media").unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_expiry_remains_a_deadline_in_the_response_body() {
+        let expiry = Expiry::Query(tokio::time::Instant::now());
+        assert_eq!(
+            expiry.remaining().unwrap_err().code,
+            weft_plugin_sdk::ErrorCode::DeadlineExceeded
+        );
+        let mut response = BrowserResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            resource_scope: "page".into(),
+            final_url: Url::parse("https://example.test/page").unwrap(),
+            captured_headers_retained: false,
+            body: Box::pin(futures_util::stream::pending()),
+            pending: bytes::Bytes::from_static(b"already buffered"),
+            failed: false,
+            cancelled: CancellationToken::new(),
+            expiry,
+        };
+        assert_eq!(
+            response.chunk().await.unwrap_err().code,
+            weft_plugin_sdk::ErrorCode::DeadlineExceeded
+        );
+        assert!(response.pending.is_empty());
     }
 }

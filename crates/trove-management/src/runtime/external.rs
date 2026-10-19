@@ -16,6 +16,7 @@ use weft_plugin_host::Attempt;
 #[derive(Clone)]
 enum Reply {
     AccountQuery(Box<crate::query::AccountQueryReceipt>),
+    PageMetadata(Box<crate::query::PageMetadataReceipt>),
     Session(Box<crate::session::SessionReceipt>),
     Operation(Box<OperationReceipt>),
     Operations(Operations),
@@ -24,6 +25,7 @@ enum Reply {
 #[derive(Clone)]
 struct Active {
     account_query: bool,
+    page_metadata_query: bool,
     session: bool,
     operation: Option<Uuid>,
     digest: wire::Digest,
@@ -47,6 +49,7 @@ struct Worker {
 
 enum Command {
     ResolveAccount(Box<crate::query::ResolveAccount>),
+    PageMetadata(Box<crate::query::PageMetadataQuery>),
     Session(Box<crate::session::InspectSession>),
     Select(Box<SelectOperation>),
     Quote(QuoteOperation),
@@ -80,12 +83,14 @@ impl Management {
         }
         let active = &mut admission.external.active;
         let account_query = matches!(&command, Command::ResolveAccount(_));
+        let page_metadata_query = matches!(&command, Command::PageMetadata(_));
         let session = matches!(&command, Command::Session(_));
         if let Some(previous) = active.get(&id) {
             if previous.digest != digest
                 || previous.operation != operation
                 || previous.session != session
                 || previous.account_query != account_query
+                || previous.page_metadata_query != page_metadata_query
             {
                 return Err(Error::Conflict);
             }
@@ -127,6 +132,7 @@ impl Management {
             id,
             Active {
                 account_query,
+                page_metadata_query,
                 session,
                 operation,
                 digest,
@@ -361,6 +367,13 @@ impl Worker {
                     .await
                     .map(Box::new)
                     .map(Reply::AccountQuery);
+            }
+            Command::PageMetadata(input) => {
+                return self
+                    .query_page_metadata(*input)
+                    .await
+                    .map(Box::new)
+                    .map(Reply::PageMetadata);
             }
             Command::Session(input) => {
                 return self

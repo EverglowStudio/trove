@@ -68,6 +68,38 @@ fn read_request(
 }
 
 #[tokio::test]
+async fn page_title_is_metadata_and_never_replaces_the_filename_or_content_pin() {
+    let fixture = Fixture::start(vec![Reply::head(4), Reply::head(4), Reply::head(4)]).await;
+    let mut context = context(&fixture.url(), RouteEndpoint::Direct);
+    context.capture.media[0].display_name = "original-file.mp4".into();
+    context.capture.page.title = "  A page title / with  spaces  ".into();
+    let named = resolve(&context, call()).await.unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&named.metadata).unwrap();
+    assert_eq!(metadata["page_title"], "A page title / with spaces");
+    assert_eq!(metadata["page_id"], page_id(&context.capture).unwrap());
+
+    context.capture.page.title = "Changed title".into();
+    let renamed = resolve(&context, call()).await.unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&renamed.metadata).unwrap();
+    assert_eq!(metadata["page_title"], "Changed title");
+
+    context.capture.page.title = "   ".into();
+    let untitled = resolve(&context, call()).await.unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&untitled.metadata).unwrap();
+    assert!(metadata["page_title"].is_null());
+    for target in [&named, &renamed, &untitled] {
+        assert_eq!(target.display_name, "original-file.mp4");
+        assert_eq!(target.id, named.id);
+        assert_eq!(target.version, named.version);
+        assert_eq!(target.size, Some(4));
+    }
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.starts_with("HEAD ")));
+    fixture.drained();
+}
+
+#[tokio::test]
 async fn real_head_range_and_bounded_frames_do_not_leak_context_into_targets() {
     let content = vec![0x5a; MAX_CHUNK_BYTES * 2 + 17];
     let size = content.len() as u64;

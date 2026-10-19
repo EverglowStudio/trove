@@ -90,6 +90,11 @@ macro_rules! local_admin_unary {
 // External commands enter the same authenticated service and original owner.
 macro_rules! external_unary {
     ($method:ident, $request:ty, $response:ty, $convert:expr) => {
+        external_unary!($method, $request, $response, $convert, |error: Failure| {
+            error.connect_error()
+        });
+    };
+    ($method:ident, $request:ty, $response:ty, $convert:expr, $error:expr) => {
         async fn $method<'a>(
             &'a self,
             context: RequestContext,
@@ -103,11 +108,25 @@ macro_rules! external_unary {
                 .with_subscriber(self.management.dispatch())
                 .await
                 .map(|result| Response::new(<$response>::from(result)))
-                .map_err(|error| error.connect_error())
+                .map_err($error)
         }
     };
 }
 impl ManagementService for Rpc {
+    external_unary!(
+        query_page_metadata,
+        PageMetadataQuery,
+        PageMetadataReceipt,
+        |r: PageMetadataQuery| r.try_into(),
+        crate::query::page_metadata_connect_error
+    );
+    external_unary!(
+        cancel_page_metadata_query,
+        PageMetadataQueryId,
+        PageMetadataReceipt,
+        |r: PageMetadataQueryId| crate::query::page_metadata_command_id(r),
+        crate::query::page_metadata_connect_error
+    );
     external_unary!(
         resolve_account,
         AccountResolve,

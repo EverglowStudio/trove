@@ -568,6 +568,8 @@ message IntegrationTarget {
 service ManagementService {
   rpc ResolveAccount(AccountResolve) returns (AccountQueryReceipt);
   rpc CancelAccountQuery(AccountQueryId) returns (AccountQueryReceipt);
+  rpc QueryPageMetadata(PageMetadataQuery) returns (PageMetadataReceipt);
+  rpc CancelPageMetadataQuery(PageMetadataQueryId) returns (PageMetadataReceipt);
   rpc InspectSession(SessionInspect) returns (SessionReceipt);
   rpc CancelSession(SessionId) returns (SessionReceipt);
 // Insert only into the existing Management service.
@@ -652,6 +654,36 @@ message AccountQueryReceipt {
   string provider_id = 4;
   string artifact = 5;
   IntegrationTarget target = 6;
+}
+
+// Read-only provider Action with no account, credentials, context or ingest job.
+// The explicit route is resolved and injected by the original Management owner.
+message PageMetadataQuery {
+  string command_id = 1;
+  string provider_id = 2;
+  string expected_artifact = 3;
+  string url = 4;
+  RouteChoice route = 5;
+}
+message PageMetadataQueryId { string command_id = 1; }
+message PageMetadata {
+  string url = 1;
+  string title = 2;
+  // Shared metadata contract: "open_graph" or "document".
+  string title_source = 3;
+  optional string source_key = 4;
+}
+// Unlike AccountQueryReceipt, this identifies execution and actual network
+// route nodes, not account/credential revisions or an ingest target.
+message PageMetadataReceipt {
+  string command_id = 1;
+  string provider_id = 2;
+  string artifact = 3;
+  // Persistent identity of the ManagementStore that executed the query.
+  string node_id = 4;
+  // Actual RoutePermit lease node, including the selected member of a pool.
+  string route_node_id = 5;
+  PageMetadata metadata = 6;
 }
 
 // Inspect-only projections of the shared Integration Session DTOs.

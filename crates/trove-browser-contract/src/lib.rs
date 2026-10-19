@@ -4,6 +4,7 @@ pub mod credential;
 mod identity;
 #[cfg(feature = "route-context")]
 mod ingest_context;
+pub mod metadata;
 pub mod rules;
 mod validation;
 

@@ -1,4 +1,5 @@
 use trove_browser_contract::{Capture, CapturedMedia, media_id, page_id};
+use trove_plugin_metadata::normalize_title;
 use weft_plugin_sdk::{
     Call, ConnectError, MAX_CHUNK_BYTES, PluginStream, ReadFrame, ReadRequest, Target,
     check_control,
@@ -50,7 +51,8 @@ pub(crate) async fn probe(
         blake3::hash(etag.as_bytes()).to_hex()
     );
     let metadata = serde_json::to_vec(
-        &serde_json::json!({"version": 1, "page_id": page_id(capture).map_err(contract_error)?}),
+        &serde_json::json!({"version": 1, "page_id": page_id(capture).map_err(contract_error)?,
+            "page_title": normalize_title(&capture.page.title)}),
     )
     .map_err(|_| ConnectError::internal("browser metadata encoding failed"))?;
     Ok(Probe {
