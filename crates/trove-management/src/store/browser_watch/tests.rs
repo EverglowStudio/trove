@@ -96,6 +96,142 @@ async fn enrollment_commits_configuration_only_and_rechecks_concurrent_account_o
     platform.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn rebinding_enrollment_preserves_identity_and_credentials_with_revision_cas() {
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("rebinding.db").display());
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let account_id = account(&store).await;
+    let old = store
+        .put_browser_watch_binding(binding(&account_id), 0)
+        .await
+        .unwrap();
+    let payload = br#"{"credentials":{"cookie":"synthetic-rebinding-secret"}}"#;
+    let credential = store
+        .put_credential(&account_id, 0, payload.to_vec(), &id())
+        .await
+        .unwrap();
+    let page = ChangesRequest {
+        limit: MAX_PAGE,
+        ..Default::default()
+    };
+    let changes = store.changes(page.clone()).await.unwrap();
+    let snapshot = store.browser_enrollment_snapshot().await.unwrap();
+    assert!(snapshot.candidates().is_empty());
+    assert_eq!(snapshot.rebind_candidates().len(), 1);
+    assert_eq!(snapshot.rebind_candidates()[0].id, account_id);
+    let mut new = old.binding.clone();
+    new.tab_id = 2;
+    new.page_url = "https://watch.example/current".into();
+    assert!(snapshot.admits(&new));
+    assert_eq!(snapshot.admission_revision(&new), Some(old.revision));
+    let rebound = store
+        .enroll_browser_watch(&snapshot, new.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        rebound,
+        BrowserWatchBindingRecord {
+            binding: new.clone(),
+            revision: old.revision + 1,
+        }
+    );
+    assert!(matches!(
+        store.enroll_browser_watch(&snapshot, new).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        store.credential_state(&account_id).await.unwrap(),
+        credential
+    );
+    assert_eq!(store.changes(page.clone()).await.unwrap(), changes);
+    drop(store);
+    platform.close().await.unwrap();
+
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    assert_eq!(
+        store.list_browser_watch_bindings().await.unwrap(),
+        vec![rebound]
+    );
+    assert_eq!(
+        store.credential_state(&account_id).await.unwrap(),
+        credential
+    );
+    assert_eq!(store.changes(page).await.unwrap(), changes);
+    let private = private_read_in(&store.connection, &crate::account_private::key(&account_id))
+        .await
+        .unwrap();
+    assert_eq!(private.ready_payload(), Some(payload.as_slice()));
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rebinding_enrollment_cannot_override_manual_edits_or_disabled_bindings() {
+    for disable in [false, true] {
+        let platform = Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let account_id = account(&store).await;
+        let old = store
+            .put_browser_watch_binding(binding(&account_id), 0)
+            .await
+            .unwrap();
+        let snapshot = store.browser_enrollment_snapshot().await.unwrap();
+        let credential = store.credential_state(&account_id).await.unwrap();
+        let page = ChangesRequest {
+            limit: MAX_PAGE,
+            ..Default::default()
+        };
+        let changes = store.changes(page.clone()).await.unwrap();
+        let mut discovered = old.binding.clone();
+        discovered.tab_id = 2;
+        discovered.page_url = "https://watch.example/discovered".into();
+        assert_eq!(snapshot.admission_revision(&discovered), Some(old.revision));
+        let mut manual = old.binding;
+        if disable {
+            manual.enabled = false;
+        } else {
+            manual.tab_id = 3;
+            manual.page_url = "https://watch.example/manual".into();
+        }
+        let edited = store
+            .put_browser_watch_binding(manual, old.revision)
+            .await
+            .unwrap();
+        assert_eq!(edited.revision, old.revision + 1);
+        assert!(matches!(
+            store
+                .enroll_browser_watch(&snapshot, discovered.clone())
+                .await,
+            Err(Error::Conflict)
+        ));
+        if disable {
+            let current = store.browser_enrollment_snapshot().await.unwrap();
+            assert!(current.candidates().is_empty());
+            assert!(current.rebind_candidates().is_empty());
+            assert!(!current.admits(&discovered));
+            assert_eq!(current.admission_revision(&discovered), None);
+            assert!(matches!(
+                store.enroll_browser_watch(&current, discovered).await,
+                Err(Error::Conflict)
+            ));
+        }
+        assert_eq!(
+            store.list_browser_watch_bindings().await.unwrap(),
+            vec![edited]
+        );
+        assert_eq!(
+            store.credential_state(&account_id).await.unwrap(),
+            credential
+        );
+        assert_eq!(store.changes(page).await.unwrap(), changes);
+        drop(store);
+        platform.close().await.unwrap();
+    }
+}
+
 fn binding(account_id: &str) -> BrowserWatchBinding {
     BrowserWatchBinding {
         binding_id: id(),

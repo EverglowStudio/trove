@@ -358,6 +358,9 @@ impl Worker {
     async fn publish(&mut self) -> Result<()> {
         use trove_browser_helper::native::{CredentialHostState, CredentialStatusSnapshot};
         let snapshot = self.publications_changed.borrow_and_update().clone();
+        // Reload can receive a lost-page event before publication consumes it.
+        // Every consumed snapshot must schedule recovery, not only display wakes.
+        self.schedule_rebinding();
         let mut latest = BTreeMap::<String, (String, CredentialStatusSnapshot)>::new();
         for binding in &snapshot.bindings {
             let config = &binding.binding.binding;

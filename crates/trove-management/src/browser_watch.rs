@@ -48,6 +48,34 @@ impl EnrollmentSnapshot {
         if self.bindings.len() >= MAX_BINDINGS || self.profile().is_none() {
             return Vec::new();
         }
+        self.unique_accounts()
+            .into_iter()
+            .filter(|account| {
+                !self
+                    .bindings
+                    .iter()
+                    .any(|r| r.binding.account_id == account.id)
+            })
+            .collect()
+    }
+
+    pub fn rebind_candidates(&self) -> Vec<&api::Account> {
+        if self.profile().is_none() {
+            return Vec::new();
+        }
+        self.unique_accounts()
+            .into_iter()
+            .filter(|account| {
+                let mut bindings = self
+                    .bindings
+                    .iter()
+                    .filter(|r| r.binding.account_id == account.id);
+                matches!((bindings.next(), bindings.next()), (Some(r), None) if r.binding.enabled)
+            })
+            .collect()
+    }
+
+    fn unique_accounts(&self) -> Vec<&api::Account> {
         let accounts: Vec<_> = self
             .accounts
             .iter()
@@ -60,23 +88,43 @@ impl EnrollmentSnapshot {
             .iter()
             .copied()
             .filter(|account| {
-                !self
-                    .bindings
+                accounts
                     .iter()
-                    .any(|r| r.binding.account_id == account.id)
-                    && accounts
-                        .iter()
-                        .filter(|a| a.provider == account.provider)
-                        .count()
-                        == 1
+                    .filter(|a| a.provider == account.provider)
+                    .count()
+                    == 1
             })
             .collect()
     }
 
     pub fn admits(&self, binding: &BrowserWatchBinding) -> bool {
-        binding.enabled
-            && self.profile() == Some((&binding.browser_id, &binding.extension_origin))
-            && self.candidates().iter().any(|a| a.id == binding.account_id)
+        self.admission_revision(binding).is_some()
+    }
+
+    pub fn admission_revision(&self, binding: &BrowserWatchBinding) -> Option<u64> {
+        if !binding.enabled
+            || self.profile() != Some((&binding.browser_id, &binding.extension_origin))
+        {
+            return None;
+        }
+        if self.candidates().iter().any(|a| a.id == binding.account_id) {
+            return Some(0);
+        }
+        if !self
+            .rebind_candidates()
+            .iter()
+            .any(|a| a.id == binding.account_id)
+        {
+            return None;
+        }
+        let old = self
+            .bindings
+            .iter()
+            .find(|r| r.binding.binding_id == binding.binding_id)?;
+        let mut expected = old.binding.clone();
+        expected.tab_id = binding.tab_id;
+        expected.page_url = binding.page_url.clone();
+        (expected == *binding).then_some(old.revision)
     }
 }
 

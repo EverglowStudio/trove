@@ -18,6 +18,7 @@ impl Management {
         let account = snapshot
             .candidates()
             .into_iter()
+            .chain(snapshot.rebind_candidates())
             .find(|a| a.id == binding.account_id)
             .ok_or(Error::Conflict)?;
         // Registration -> metadata is the same order as credential CAS. Hold

@@ -1,4 +1,4 @@
-//! First watches use an already selected profile and public tab metadata only.
+//! First and lost-page watches use the selected profile and public tab metadata only.
 //! Discovery never reads credentials or guesses an account, profile or page.
 
 use std::{
@@ -9,25 +9,61 @@ use std::{
 use trove_browser_contract::{CredentialRefreshCode, rules::CollectionRule, unix_ms};
 use trove_browser_helper::native;
 
-use super::{AutomaticError, EnrollmentObservation, Result, Worker};
+use super::{AutomaticCollection, AutomaticError, EnrollmentObservation, Result, Worker, joined};
 use crate::{
     Error,
     api::BrowserEnrollmentState as State,
     browser_credentials::{dto, receipt_code},
-    browser_watch::BrowserWatchBinding,
+    browser_watch::{BrowserWatchBinding, BrowserWatchBindingRecord},
 };
 
 const INTERVAL: Duration = Duration::from_secs(30);
 const DISCOVERY_MS: u64 = 5_000;
 
 impl Worker {
+    fn lost_page(&self, record: &BrowserWatchBindingRecord) -> bool {
+        self.state.borrow().bindings.iter().any(|status| {
+            status.binding == *record
+                && record.binding.enabled
+                && matches!(
+                    status.collection,
+                    AutomaticCollection::PageNotFound | AutomaticCollection::PageChanged
+                )
+                && !status.receipt.as_ref().is_some_and(|receipt| {
+                    matches!(
+                        receipt.outcome,
+                        trove_browser_contract::CredentialRefreshOutcome::Unconfirmed { .. }
+                    )
+                })
+        })
+    }
+
+    fn has_lost_page(&self) -> bool {
+        let records: Vec<_> = self
+            .state
+            .borrow()
+            .bindings
+            .iter()
+            .map(|s| s.binding.clone())
+            .collect();
+        records.iter().any(|record| self.lost_page(record))
+    }
+
+    pub(super) fn schedule_rebinding(&mut self) {
+        if self.enrollment_due.is_none() && self.has_lost_page() {
+            self.enrollment_due = Some(tokio::time::Instant::now());
+        }
+    }
+
     pub(super) async fn enroll(&mut self) -> Result<()> {
         let snapshot = match self.management.store.browser_enrollment_snapshot().await {
             Ok(snapshot) => snapshot,
             // An incomplete account set cannot establish uniqueness. Existing
             // explicit watches remain usable at the original configuration cap.
             Err(Error::Capacity) => {
-                self.enrollment_due = None;
+                self.enrollment_due = self
+                    .has_lost_page()
+                    .then(|| tokio::time::Instant::now() + INTERVAL);
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -40,15 +76,24 @@ impl Worker {
             .into_iter()
             .map(|plugin| plugin.plugin_id)
             .collect();
-        let candidates: Vec<_> = snapshot
+        let mut candidates: Vec<_> = snapshot
             .candidates()
             .into_iter()
+            .chain(snapshot.rebind_candidates().into_iter().filter(|account| {
+                snapshot
+                    .bindings
+                    .iter()
+                    .any(|record| record.binding.account_id == account.id && self.lost_page(record))
+            }))
             .filter(|account| registered.contains(&account.provider))
             .collect();
         if candidates.is_empty() || self.stop.is_cancelled() {
-            self.enrollment_due = None;
+            self.enrollment_due = self
+                .has_lost_page()
+                .then(|| tokio::time::Instant::now() + INTERVAL);
             return Ok(());
         }
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
         let now = tokio::time::Instant::now();
         if self.enrollment_due.is_some_and(|due| due > now) {
             return Ok(());
@@ -150,8 +195,15 @@ impl Worker {
             );
             return Ok(());
         }
+        let previous = snapshot
+            .bindings
+            .iter()
+            .find(|record| record.binding.account_id == account.id);
         let binding = BrowserWatchBinding {
-            binding_id: uuid::Uuid::new_v4().to_string(),
+            binding_id: previous.map_or_else(
+                || uuid::Uuid::new_v4().to_string(),
+                |r| r.binding.binding_id.clone(),
+            ),
             account_id: account.id.clone(),
             browser_id: browser_id.into(),
             tab_id: tab.tab_id,
@@ -159,6 +211,21 @@ impl Worker {
             extension_origin: extension_origin.into(),
             enabled: true,
         };
+        if let Some(previous) = previous {
+            // Discovery cannot authorize a stale replacement after the page recovers.
+            if !self.lost_page(previous) {
+                return Ok(());
+            }
+            // Drain the old listener and capture before changing its persisted binding.
+            // A concurrent manual/account edit is still rejected by the Store snapshot CAS.
+            if let Some(profile) = self.profiles.remove(browser_id) {
+                profile.stop.cancel();
+                joined(profile.task.await)?;
+            }
+            if self.stop.is_cancelled() || !self.lost_page(previous) {
+                return Ok(());
+            }
+        }
         match self
             .management
             .enroll_browser_watch(&snapshot, binding, &rule)

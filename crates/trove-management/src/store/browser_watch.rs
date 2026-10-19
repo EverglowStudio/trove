@@ -24,7 +24,10 @@ impl ManagementStore {
         snapshot: &EnrollmentSnapshot,
         binding: BrowserWatchBinding,
     ) -> Result<BrowserWatchBindingRecord> {
-        self.write_browser_watch_binding(binding, 0, Some(snapshot))
+        let revision = snapshot
+            .admission_revision(&binding)
+            .ok_or(Error::Conflict)?;
+        self.write_browser_watch_binding(binding, revision, Some(snapshot))
             .await
     }
 
