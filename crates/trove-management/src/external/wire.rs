@@ -287,6 +287,9 @@ impl From<DispatchDiagnostic> for a::ExternalDispatchDiagnostic {
             Some(DispatchReason::LostCompletion) => 12,
             Some(DispatchReason::InvalidCompletion) => 13,
             Some(DispatchReason::RecoveredFence) => 14,
+            Some(DispatchReason::InvalidJson) => 15,
+            Some(DispatchReason::InvalidTaskShape) => 16,
+            Some(DispatchReason::SourceMismatch) => 17,
         };
         Self {
             state: external_state(v.state).into(),

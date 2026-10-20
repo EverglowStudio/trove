@@ -155,6 +155,92 @@ fn diagnostic_projects_only_typed_outcomes_allowlisted_reasons_and_http_status()
     );
 }
 
+#[test]
+fn diagnostic_projects_complete_2xx_categories_without_provider_text() {
+    use persistence::diagnostic::project_outcome;
+    use wire::{DispatchOutcome as Outcome, ExternalState as State};
+    let hidden = DispatchDiagnostic {
+        state: State::Unknown,
+        reason: None,
+        http_status: None,
+    };
+    for (fact, reason) in [
+        ("invalid_json", DispatchReason::InvalidJson),
+        ("invalid_task_shape", DispatchReason::InvalidTaskShape),
+        ("source_mismatch", DispatchReason::SourceMismatch),
+    ] {
+        for status in [200, 201, 204, 299] {
+            let evidence = session_evidence(serde_json::json!({
+                "fact":fact, "status":status,
+                "request":{"body":"private-request-marker", "credentials":"private-credential-marker"},
+                "body":"private-response-marker", "title":"private-title-marker",
+                "url":"https://example.com/private-response-marker", "retry_after_ms":999
+            }));
+            let outcome = Outcome::Unknown {
+                evidence: Some(evidence.clone()),
+            };
+            let result = project_outcome("trove.session", &outcome);
+            assert_eq!(
+                result,
+                DispatchDiagnostic {
+                    state: State::Unknown,
+                    reason: Some(reason),
+                    http_status: Some(status)
+                }
+            );
+            let public: api::ExternalDispatchDiagnostic = result.into();
+            assert_eq!(
+                serde_json::to_value(public).unwrap(),
+                serde_json::json!({
+                    "state":"EXTERNAL_STATE_UNKNOWN",
+                    "reason":format!("EXTERNAL_DISPATCH_REASON_{}", fact.to_uppercase()),
+                    "httpStatus":status
+                })
+            );
+            assert_eq!(project_outcome("other-provider", &outcome), hidden);
+            for outcome in [
+                Outcome::Accepted {
+                    reference: wire::TypedRef {
+                        format: format(),
+                        key: "task:fixture".into(),
+                    },
+                    receipt: evidence.clone(),
+                },
+                Outcome::NeedConfirm {
+                    receipt: evidence.clone(),
+                },
+                Outcome::Rejected {
+                    receipt: evidence.clone(),
+                },
+                Outcome::NotSent {
+                    proof: wire::NotSentProof::ExecuteNotStarted {
+                        evidence: evidence.clone(),
+                    },
+                },
+            ] {
+                let result = project_outcome("trove.session", &outcome);
+                assert_eq!(result.reason, None);
+                assert_eq!(result.http_status, None);
+                assert_eq!(result.state, persistence::outcome_phase(&outcome));
+            }
+        }
+        for status in [None, Some(199), Some(300), Some(500), Some(600)] {
+            assert_eq!(
+                project_outcome(
+                    "trove.session",
+                    &Outcome::Unknown {
+                        evidence: Some(session_evidence(
+                            serde_json::json!({"fact":fact, "status":status})
+                        )),
+                    }
+                ),
+                hidden,
+                "complete 2xx categories require a successful HTTP status"
+            );
+        }
+    }
+}
+
 async fn stored_facts(
     store: &ManagementStore,
     operation_id: Uuid,

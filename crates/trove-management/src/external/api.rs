@@ -131,6 +131,9 @@ pub enum DispatchReason {
     LostCompletion,
     InvalidCompletion,
     RecoveredFence,
+    InvalidJson,
+    InvalidTaskShape,
+    SourceMismatch,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
