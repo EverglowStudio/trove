@@ -101,8 +101,8 @@ class RegistrationContracts(unittest.TestCase):
                 self.install(**changes)
             self.assertFalse(self.directory.exists())
 
-    def test_nonexecutables_unsafe_modes_and_binary_symlinks_are_rejected(self):
-        for mode in (0o600, 0o722, 0o4700):
+    def test_nonexecutables_set_id_and_binary_symlinks_are_rejected(self):
+        for mode in (0o600, 0o4700, 0o2700):
             self.binary.chmod(mode)
             with self.subTest(mode=mode), self.assertRaises(installer.RegistrationError):
                 self.install()
@@ -143,7 +143,7 @@ class RegistrationContracts(unittest.TestCase):
             self.assertEqual(self.manifest.read_bytes(), raw)
             self.assertEqual(len(list(self.directory.iterdir())), 1)
 
-    def test_existing_symlink_hardlink_and_writable_manifest_are_preserved(self):
+    def test_existing_symlink_and_hardlink_are_preserved(self):
         self.install()
         foreign = self.root / "foreign"
         foreign.write_bytes(b"do not modify")
@@ -158,13 +158,27 @@ class RegistrationContracts(unittest.TestCase):
         with self.assertRaises(installer.RegistrationError):
             self.install()
         self.assertEqual(foreign.read_bytes(), b"do not modify")
-        self.manifest.unlink()
-        self.install()
+
+    def test_access_modes_do_not_replace_content_or_identity_checks(self):
+        self.root.chmod(0o777)
+        self.binary.chmod(0o777)
+        first = self.install()
+        self.directory.chmod(0o777)
         self.manifest.chmod(0o666)
-        original = self.manifest.read_bytes()
+        before = installer.stamp(self.manifest.stat())
+        second = self.install()
+        self.assertTrue(second["same"])
+        self.assertFalse(second["updated"])
+        self.assertEqual(second["manifest"], first["manifest"])
+        self.assertEqual(installer.stamp(self.manifest.stat()), before)
+        self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o777)
+        self.assertEqual(stat.S_IMODE(self.binary.stat().st_mode), 0o777)
+        self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o777)
+        self.assert_receipt(second["binary"])
+        self.manifest.write_bytes(b"not a manifest")
         with self.assertRaises(installer.RegistrationError):
             self.install()
-        self.assertEqual(self.manifest.read_bytes(), original)
+        self.assertEqual(self.manifest.read_bytes(), b"not a manifest")
 
     def test_cli_only_reports_file_receipts_and_fixed_errors(self):
         stdout, stderr = io.StringIO(), io.StringIO()

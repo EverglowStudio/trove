@@ -50,12 +50,10 @@ def checked_directory(path, *, create=False):
                 raise RegistrationError("路径的父目录不存在") from None
             current.mkdir(mode=0o700)
             info = current.lstat()
-        trusted_sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
-                or info.st_mode & 0o022 and not trusted_sticky):
-            raise RegistrationError("目录必须为安全的非符号链接目录")
-    if create and (info.st_uid != os.getuid() or info.st_mode & 0o022):
-        raise RegistrationError("注册目录必须属于当前用户且不可由其他用户写入")
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+            raise RegistrationError("目录必须为归属明确的非符号链接目录")
+    if create and info.st_uid != os.getuid():
+        raise RegistrationError("注册目录必须属于当前用户")
 
 
 def stamp(info):
@@ -65,9 +63,11 @@ def stamp(info):
 
 def checked_file(info, *, binary=False):
     owners = (0, os.getuid()) if binary else (os.getuid(),)
+    # Numeric access modes are not publication identity. Retain ownership,
+    # file/link identity and reject execution with set-user/group-ID semantics.
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in owners
-            or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)):
-        raise RegistrationError("文件必须为归属明确、不可由其他用户写入的普通单链接文件")
+            or info.st_mode & (stat.S_ISUID | stat.S_ISGID)):
+        raise RegistrationError("文件必须为归属明确、无set-ID语义的普通单链接文件")
 
 
 def receipt(path, data):
@@ -173,7 +173,7 @@ def install(binary, extension_id, registration_directory=None):
     previous = read_manifest(path)
     if stamp(binary.lstat()) != binary_stamp:
         raise RegistrationError("native binary 在注册前发生变化")
-    if previous is not None and previous[0] == value and stat.S_IMODE(previous[2][4]) == 0o600:
+    if previous is not None and previous[0] == value:
         return dict(binary=binary_ref, manifest=receipt(path, previous[1]), preimage=None, same=True, updated=False)
     preimage = None
     if previous is not None:
