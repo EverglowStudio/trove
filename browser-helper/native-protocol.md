@@ -62,11 +62,25 @@ Trove's local client sends one of these requests through its selected native hos
 {"version":1,"type":"cancel","request_id":"<original uuid>"}
 ```
 
-The expiry is an actual future authorization deadline, at most five minutes away;
-zero above is only a shape placeholder. URLs prohibit credentials/fragments and are
-bounded by the existing 16 KiB locator limit. Capture selects all the bounded media
-entries from the explicitly requested page; the host still owns subsequent item
-selection and publication. A successful native reply is one of:
+The top-frame scan must supply Chrome's actual valid `InjectionResult.documentId`.
+Before header collection, before each page/media header item, after each Cookie
+read and before returning the Capture, the same owned chain checks the current
+top-frame href/document ID, exact tab/URL, permission and original unique cookie
+store (when session headers are enabled). A same-URL reload is not the same
+document; a missing/invalid document ID or an observed scope change fails without
+rescanning, choosing another candidate or reading the next item's material.
+These are checked observations across Chrome API awaits, not an atomic browser
+snapshot: an A→B→A transition entirely between observations cannot be ruled out.
+Once a mismatch is observed, a later return to A cannot revive the request.
+
+Selected Capture bodies are also limited to **64 KiB serialized JSON**, matching
+Management's CapturedFileInput ingress. Both Rust reply validators require the same
+provider, exactly one original media URL, full page, request ID, valid time, original
+deadline and existing header authorization/scope rules. The body is never trimmed
+or assigned fresh timestamps. This does not reserve space for a future route:
+Management rechecks its separate 64 KiB encoded context limit with the real lease.
+Unselected Capture bodies retain their original 512 KiB limit. A successful reply
+is one of:
 
 ```json
 {"version":1,"type":"result","request_id":"<uuid>","result":{"type":"tabs","tabs":[{"id":0,"window_id":0}]}}
@@ -102,6 +116,11 @@ awaits its in-flight calls, prevents subsequent reads/acceptance, and replies on
 after it settles. A native client disconnect requests cancellation but does not clear
 the host's busy slot before the matching terminal reply. Browser EOF shuts down and
 joins the bridge's local work. No non-cancellable background stdin reader is used.
+CLI selection pipe/socket input is reactor-backed and observes cancellation and
+the original deadline while awaiting bounded EOF. Regular-file input, including
+redirected regular stdin, is synchronous and size-bounded; open/read blocking time
+is not bounded by the reactor deadline. The Client rechecks expiry/cancellation
+before dispatch. There is no regular-file I/O cancellation guarantee.
 Trove receives only an in-memory Capture; a CLI output uses create-new, mode 0600 and
 prints only its sanitized receipt. No secret or pending Capture is written to Chrome
 storage. This protocol does not automatically update credentials, download, publish,

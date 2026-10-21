@@ -7,7 +7,10 @@ use trove_browser_contract::{
 };
 use uuid::Uuid;
 
-use super::{CredentialTab, CredentialWatchBinding, CredentialWatchSnapshot, credential_watch};
+use super::{
+    CredentialTab, CredentialWatchBinding, CredentialWatchSnapshot, MediaSelection,
+    credential_watch,
+};
 
 pub(super) const JS_MAX: u64 = (1_u64 << 53) - 1;
 
@@ -63,11 +66,20 @@ pub(super) fn deadline(expires: u64, now: u64) -> Result<(), Error> {
 }
 
 pub(super) fn page(value: &str) -> Result<(), Error> {
-    // http_url normalizes fragments for other consumers; this wire forbids them.
+    // Credential and network scopes retain their original fragment-free rule.
     if value.contains('#') {
         return Err(Error::InvalidRequest);
     }
     http_url(value).map_err(|_| Error::InvalidRequest)?;
+    Ok(())
+}
+
+pub(super) fn capture_page(value: &str) -> Result<(), Error> {
+    let mut url = http_url(value).map_err(|_| Error::InvalidRequest)?;
+    url.set_fragment(value.split_once('#').map(|(_, fragment)| fragment));
+    if url.as_str() != value {
+        return Err(Error::InvalidRequest);
+    }
     Ok(())
 }
 
@@ -118,6 +130,8 @@ pub(super) enum Request {
         tab_id: u64,
         #[serde(default)]
         include_session: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_selection: Option<MediaSelection>,
         expires_at_ms: u64,
     },
     Credentials {
@@ -205,16 +219,20 @@ impl Request {
                 expires_at_ms,
                 ..
             } => {
-                page(page_url)?;
+                capture_page(page_url)?;
                 deadline(*expires_at_ms, time)
             }
             Self::Capture {
                 page_url,
                 tab_id,
+                media_selection,
                 expires_at_ms,
                 ..
             } => {
-                page(page_url)?;
+                capture_page(page_url)?;
+                if let Some(selection) = media_selection {
+                    selection.validate()?;
+                }
                 if *tab_id > JS_MAX {
                     return Err(Error::InvalidRequest);
                 }
@@ -374,6 +392,7 @@ impl Reply {
                 Request::Capture {
                     page_url,
                     include_session,
+                    media_selection,
                     expires_at_ms,
                     ..
                 },
@@ -394,8 +413,12 @@ impl Reply {
                 {
                     return Err(Error::Protocol);
                 }
-                // encode also checks the original 512 KiB Capture-body bound.
-                capture.encode(time).map_err(|_| Error::Protocol)?;
+                if let Some(selection) = media_selection {
+                    selection.validate_capture(capture, time)?;
+                } else {
+                    // The unselected multi-media path keeps its original bound.
+                    capture.encode(time).map_err(|_| Error::Protocol)?;
+                }
                 Ok(())
             }
             (

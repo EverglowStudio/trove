@@ -99,6 +99,38 @@ fn stored_structure_preserves_capture_while_intake_checks_real_time() {
 }
 
 #[test]
+fn capture_roundtrip_retains_full_page_fragment_but_network_scope_and_identity_remain_normalized() {
+    let mut original = capture();
+    original.page.headers = Some(ScopedHeaders {
+        origin: "https://fixture.invalid".into(),
+        values: vec![CapturedHeader {
+            name: "cookie".into(),
+            value: "synthetic-only".into(),
+        }],
+    });
+    let bytes = original.encode(2_000).unwrap();
+    let decoded = Capture::parse(&bytes, 2_000).unwrap();
+    assert_eq!(
+        decoded.page.url,
+        "https://fixture.invalid/watch?id=1#player"
+    );
+    assert_eq!(decoded.encode(2_000).unwrap(), bytes);
+    assert_eq!(
+        http_url(&decoded.page.url).unwrap().as_str(),
+        "https://fixture.invalid/watch?id=1"
+    );
+    let mut other_fragment = decoded.clone();
+    other_fragment.page.url = "https://fixture.invalid/watch?id=1#show-related".into();
+    assert_eq!(
+        page_id(&decoded).unwrap(),
+        page_id(&other_fragment).unwrap()
+    );
+    assert_ne!(decoded.page.url, other_fragment.page.url);
+    other_fragment.page.headers.as_mut().unwrap().origin = "https://other.invalid".into();
+    assert_eq!(other_fragment.validate(2_000), Err(Error::HeaderScope));
+}
+
+#[test]
 fn meaningful_queries_and_source_keys_have_distinct_identity_rules() {
     let first = capture();
     let mut second = first.clone();

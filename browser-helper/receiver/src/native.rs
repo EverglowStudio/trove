@@ -9,9 +9,10 @@ mod credential_watch_client;
 mod framing;
 mod host;
 mod local;
+mod media_selection;
 mod wire;
 
-pub use client::{Client, CredentialTab, Selection, TabMatch};
+pub use client::{CaptureOptions, Client, CredentialTab, Selection, TabMatch};
 pub use credential_status::{
     CredentialAuthentication, CredentialBindingStatus, CredentialCollectionState,
     CredentialDelivery, CredentialHostState, CredentialMemberStatus, CredentialPhase,
@@ -24,6 +25,7 @@ pub use credential_watch::{
 };
 pub use framing::Pipe;
 pub use host::run_host;
+pub use media_selection::{MAX_SELECTED_CAPTURE_BYTES, MediaSelection};
 pub use wire::Error;
 
 use std::path::PathBuf;

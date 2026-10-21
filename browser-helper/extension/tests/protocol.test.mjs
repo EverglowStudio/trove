@@ -6,7 +6,8 @@ test("the extension passes facts without inventing durable site identity or a ro
   const snapshot = { url: "https://fixture.invalid/watch?id=7#player", title: "Fixture" };
   const capture = prepareCapture(snapshot, [{ url: "https://cdn.invalid/media?signature=synthetic", display_name: "Media" }],
     [[{ name: "cookie", value: "session=synthetic-only" }]], "fixture-id", 1000);
-  assert.equal(capture.page.url, "https://fixture.invalid/watch?id=7");
+  assert.equal(capture.page.url, snapshot.url);
+  assert.equal(networkUrl(snapshot.url).href, "https://fixture.invalid/watch?id=7");
   assert.equal(capture.media[0].source_key, null);
   assert.equal(capture.page.source_key, null);
   assert.equal(capture.media[0].headers.origin, "https://cdn.invalid");

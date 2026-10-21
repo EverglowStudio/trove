@@ -11,7 +11,7 @@ use trove_browser_contract::{Capture, CredentialRefresh, CredentialTarget};
 use uuid::Uuid;
 
 use super::{
-    Config, Error, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, framing, local,
+    Config, Error, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, MediaSelection, framing, local,
     wire::{self, Connected, Outcome, Reply, Request},
 };
 
@@ -39,6 +39,14 @@ pub struct Selection {
     pub tab_id: u64,
 }
 
+#[derive(Clone, Default)]
+pub struct CaptureOptions {
+    pub include_session: bool,
+    /// None retains the generic multi-media capture path. Some selects exactly
+    /// one original candidate before header collection and site preparation.
+    pub media_selection: Option<MediaSelection>,
+}
+
 pub struct Client {
     config: Config,
 }
@@ -57,7 +65,7 @@ impl Client {
         expires_at_ms: u64,
         browser_id: Option<&str>,
     ) -> Result<Vec<TabMatch>, Error> {
-        wire::page(page_url)?;
+        wire::capture_page(page_url)?;
         wire::deadline(expires_at_ms, wire::now()?)?;
         let mut matches = Vec::new();
         let profiles = match browser_id {
@@ -97,12 +105,15 @@ impl Client {
         request_id: &str,
         page_url: &str,
         expires_at_ms: u64,
-        include_session: bool,
+        options: CaptureOptions,
         selected: Option<&Selection>,
         stop: &CancellationToken,
     ) -> Result<Capture, Error> {
         wire::uuid(request_id)?;
-        wire::page(page_url)?;
+        wire::capture_page(page_url)?;
+        if let Some(selection) = &options.media_selection {
+            selection.validate()?;
+        }
         wire::deadline(expires_at_ms, wire::now()?)?;
         if stop.is_cancelled() {
             return Err(Error::Cancelled);
@@ -138,7 +149,8 @@ impl Client {
             request_id: request_id.to_owned(),
             page_url: page_url.to_owned(),
             tab_id: selected.tab_id,
-            include_session,
+            include_session: options.include_session,
+            media_selection: options.media_selection,
             expires_at_ms,
         };
         request.validate(wire::now()?)?;

@@ -184,10 +184,22 @@ trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID list --p
 trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID list --browser-id PROFILE_UUID --page-url https://example.test/page
 ```
 
+Both `list` and `capture` require exactly one of `--page-url URL` or
+`--page-url-file /private/page.json`. Use the file option for a private page: its
+bounded UTF-8 content is one strict JSON string, for example
+`"https://example.test/page#show-related"`, not an object or raw URL. The decoded
+string is not trimmed or stripped of its fragment; the original Client performs
+the same canonical HTTP(S) and deadline checks. It uses the same regular,
+same-user, no-follow file reader and 32 KiB input bound as media selection.
+Malformed input returns only the fixed native error code, without the URL.
+Page-file reads are subject to the synchronous I/O limitation below. There is no
+page-stdin option; media-selection stdin remains independently available.
+
 A single observed match can be captured without popup actions:
 
 ```sh
 trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID capture --page-url https://example.test/page --output /private/new-capture.json
+trove-browser-bridge --extension-origin chrome-extension://EXTENSION_ID capture --page-url-file /private/page.json --media-selection-file /private/selection.json --browser-id PROFILE_UUID --tab-id TAB_ID --output /private/new-capture.json
 ```
 
 Multiple matches fail instead of selecting another account. Supply the observed
@@ -199,12 +211,21 @@ Send, automatic download, account update, publication or retry. Output is
 create-new/0600 and contains the existing Capture; stdout contains its sanitized
 receipt. A failed output write does not repeat a browser capture.
 
+Probe/capture page URLs include their canonical fragment, such as `#show-related`;
+missing or changed fragments are rejected as a different page binding. Session
+headers still use exact network origins and fragment-free cookie locators.
+Extension 0.6.17 and its matching native/bridge binaries must be deployed together.
+
 The same-process entry is `native::Client::new(native::Config)`, then
 `list(page_url, expires_at_ms, optional_browser_id)` or
-`capture(request_id, page_url, expires_at_ms, include_session, optional_selection, stop)`.
+`capture(request_id, page_url, expires_at_ms, CaptureOptions, optional_selection, stop)`.
+`CaptureOptions { include_session, media_selection: Option<MediaSelection> }` keeps
+the media choice separate from the explicit profile/tab `Selection`. Use
+`CaptureOptions::default()` for the unselected, session-free path.
 Capture returns the original `trove_browser_contract::Capture`. Dropping a local
 client does not release the host's active slot before its admitted browser work
-has settled. Capture CLI SIGINT/SIGTERM requests cancellation and awaits the result;
+has settled. Once its runtime can process the signal (subject to the synchronous
+regular-file limitation above), Capture CLI SIGINT/SIGTERM requests cancellation and awaits the result;
 no new database, Provider or task owner is introduced.
 
 ## Native credential collection

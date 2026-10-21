@@ -1,10 +1,11 @@
-import { MAX_CAPTURE_BYTES, networkUrl } from "./protocol.js";
+import { MAX_CAPTURE_BYTES, networkUrl, pageUrl } from "./protocol.js";
 import { captureHeaders, preparePageCapture, scannerFor } from "./page-capture.js";
+import { MAX_SELECTED_CAPTURE_BYTES, selectNativeMedia, validateMediaSelection } from "./native-selection.js";
 import { collectCredentialMaterials, credentialErrorCode, credentialStore, credentialTab, prepareSessionRefresh,
   validateCredentialTarget } from "./credentials.js";
 import { credentialPermissions, validateCollection, validateRuleRef } from "./credential-rules.js";
 import { immutable } from "./credential-values.js";
-import { usesRequestWatch } from "./credential-requests.js";
+import { usesRequestWatch, validChromeDocumentId } from "./credential-requests.js";
 import { CredentialWatch, validateWatchBindings } from "./credential-watch.js";
 
 export const NATIVE_HOST = "com.everglow.trove.browser";
@@ -28,7 +29,8 @@ export function validateNativeCommand(value, now) {
   const common = ["version", "type", "request_id"];
   const fields = value?.type === "cancel" ? common
     : value?.type === "probe" ? [...common, "page_url", "expires_at_ms"]
-    : value?.type === "capture" ? [...common, "page_url", "tab_id", "include_session", "expires_at_ms"]
+    : value?.type === "capture" ? [...common, "page_url", "tab_id", "include_session", "expires_at_ms",
+      ...(Object.hasOwn(value, "media_selection") ? ["media_selection"] : [])]
     : value?.type === "credentials" ? [...common, "page_url", "tab_id", "target", "expires_at_ms"]
     : value?.type === "credential_tabs" ? [...common, "rule_ref", "collection", "expires_at_ms"]
     : value?.type === "watch_credentials" ? [...common, "bindings", "expires_at_ms"] : [];
@@ -49,11 +51,18 @@ export function validateNativeCommand(value, now) {
     catch { throw new CaptureError("invalid_request"); }
   }
   try {
+    const parsePage = value.type === "probe" || value.type === "capture" ? pageUrl : networkUrl;
     if (typeof value.page_url !== "string" || new TextEncoder().encode(value.page_url).length > 16 * 1024
-        || networkUrl(value.page_url).href !== value.page_url) throw new Error();
+        || parsePage(value.page_url).href !== value.page_url) throw new Error();
   } catch { throw new CaptureError("invalid_request"); }
   if (value.type === "capture" && (!Number.isSafeInteger(value.tab_id) || value.tab_id < 0
       || typeof value.include_session !== "boolean")) throw new CaptureError("invalid_request");
+  if (value.type === "capture") {
+    try {
+      return Object.freeze({ ...value, ...(value.media_selection == null ? {}
+        : { media_selection: validateMediaSelection(value.media_selection) }) });
+    } catch { throw new CaptureError("invalid_request"); }
+  }
   if (value.type === "credentials") {
     try {
       const target = validateCredentialTarget(value.target, now);
@@ -231,6 +240,27 @@ export class NativeSession {
     return tab;
   }
 
+  async captureScope(task, documentId, storeId) {
+    await this.tab(task);
+    await this.permission(task);
+    if (storeId !== undefined && credentialStore(
+      await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), task.command.tab_id
+    ) !== storeId) throw new CaptureError("page_changed", "cookie_store");
+    // Observe the current top frame, rather than targeting an old document that
+    // might no longer be active. This is a href-only check, never a second scan.
+    const results = await this.checked(task, () => this.api.scripting.executeScript({
+      target: { tabId: task.command.tab_id, frameIds: [0] }, injectImmediately: true,
+      func: () => ({ href: location.href })
+    }), "page_script_api");
+    if (!Array.isArray(results) || results.length !== 1 || results[0].frameId !== 0
+        || !validChromeDocumentId(results[0].documentId)) throw new CaptureError("capture_failed", "capture_result");
+    if (results[0].documentId !== documentId || results[0].result?.href !== task.command.page_url) {
+      throw new CaptureError("page_changed");
+    }
+    await this.tab(task);
+    await this.permission(task);
+  }
+
   async run(task) {
     if (task.command.type === "watch_credentials") return this.watchCredentials(task);
     if (task.command.type === "credential_tabs") return this.credentialTabs(task);
@@ -253,22 +283,38 @@ export class NativeSession {
     await this.tab(task);
     if (command.type === "credentials") return this.credentials(task);
     const results = await this.checked(task, () => this.api.scripting.executeScript({
-      target: { tabId: command.tab_id }, func: scannerFor(command.page_url)
+      target: { tabId: command.tab_id, frameIds: [0] }, func: scannerFor(command.page_url)
     }), "page_script_api");
-    if (results.length !== 1 || results[0].frameId !== 0 || !results[0].result) throw new CaptureError("capture_failed", "capture_result");
+    if (!Array.isArray(results) || results.length !== 1 || results[0].frameId !== 0 || !results[0].result
+        || !validChromeDocumentId(results[0].documentId)) throw new CaptureError("capture_failed", "capture_result");
+    const documentId = results[0].documentId;
     const snapshot = results[0].result;
     if (snapshot.url !== command.page_url) throw new CaptureError("page_changed");
     await this.tab(task);
     await this.permission(task);
     if (!Array.isArray(snapshot.media) || snapshot.media.length > 128) throw new CaptureError("capture_failed", "capture_result");
     if (!snapshot.media.length) throw new CaptureError("no_media");
-    const headers = await captureHeaders(this.api, snapshot, snapshot.media, command.tab_id, command.include_session,
-      (operation) => this.checked(task, operation, "capture_headers"));
-    await this.tab(task);
-    await this.permission(task);
-    const capture = preparePageCapture(snapshot, snapshot.media, headers, command.request_id, this.now());
+    let selected;
+    try { selected = selectNativeMedia(snapshot, command.media_selection); }
+    catch { throw new CaptureError("capture_failed", "capture_result"); }
+    const checkScope = (storeId) => this.captureScope(task, documentId, storeId);
+    await checkScope();
+    const headers = await captureHeaders(this.api, snapshot, selected, command.tab_id, command.include_session,
+      async (operation) => {
+        const value = await this.checked(task, operation, "capture_headers");
+        await this.tab(task);
+        await this.permission(task);
+        return value;
+      }, checkScope);
+    await checkScope(headers.storeId);
+    const capture = preparePageCapture(snapshot, selected, headers, command.request_id, this.now());
     capture.expires_at_ms = Math.min(capture.expires_at_ms, command.expires_at_ms);
     if (capture.page.url !== command.page_url || bytes(capture) > MAX_CAPTURE_BYTES) throw new CaptureError("capture_failed", "capture_result");
+    if (command.media_selection) {
+      if (capture.provider !== command.media_selection.provider || capture.media.length !== 1
+          || capture.media[0].url !== command.media_selection.url) throw new CaptureError("capture_failed", "capture_result");
+      if (bytes(capture) > MAX_SELECTED_CAPTURE_BYTES) throw new CaptureError("resource_exhausted");
+    }
     this.guard(task);
     return { type: "capture", capture };
   }

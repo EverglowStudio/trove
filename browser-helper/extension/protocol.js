@@ -3,12 +3,19 @@ export const MAX_MEDIA = 128;
 export const MAX_CAPTURE_BYTES = 512 * 1024;
 export const MAX_WATCH_BINDINGS = 16;
 
-export function networkUrl(value) {
-  if (typeof value !== "string" || value.length > 16 * 1024) throw new Error("Invalid media URL.");
+// Page identity retains the full browser URL. Network locators omit fragments.
+export function pageUrl(value) {
+  if (typeof value !== "string" || new TextEncoder().encode(value).length > 16 * 1024
+      || /[\u0000-\u001f\u007f-\u009f]/.test(value)) throw new Error("Invalid page URL.");
   const url = new URL(value);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new Error("Choose a complete HTTP media file.");
   }
+  return url;
+}
+
+export function networkUrl(value) {
+  const url = pageUrl(value);
   url.hash = "";
   return url;
 }
@@ -18,7 +25,7 @@ export function prepareCapture(snapshot, media, headers, id = crypto.randomUUID(
   if (media.length === 0 || media.length > MAX_MEDIA) throw new Error("Choose 1–128 files.");
   const capture = {
     version: 1, capture_id: id, provider: "browser", captured_at_ms: now, expires_at_ms: now + 300_000,
-    page: { url: networkUrl(snapshot.url).href, title: snapshot.title, source_key: null,
+    page: { url: pageUrl(snapshot.url).href, title: snapshot.title, source_key: null,
       headers: { origin: networkUrl(snapshot.url).origin, values: pageHeaders } },
     media: media.map((item, index) => ({
       url: networkUrl(item.url).href, display_name: item.display_name, source_key: null,
