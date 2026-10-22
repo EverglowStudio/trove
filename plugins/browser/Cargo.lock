@@ -2595,6 +2595,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "trove-browser-contract",
  "trove-browser-helper",
  "trove-plugin-metadata",
@@ -2603,6 +2604,7 @@ dependencies = [
  "weft-plugin-sdk",
  "weft-route-client",
  "wreq",
+ "wreq-proto",
  "wreq-util",
 ]
 

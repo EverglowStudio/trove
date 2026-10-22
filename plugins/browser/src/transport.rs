@@ -10,6 +10,10 @@ use wreq::{Method, Response, StatusCode, header::HeaderMap};
 
 use crate::context::{BrowserContext, contract_error};
 
+#[cfg(test)]
+mod pool_contract;
+mod tasks;
+
 pub const MAX_REDIRECTS: usize = 5;
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -64,6 +68,7 @@ pub struct BrowserHttp {
     route: RouteLease,
     cancelled: CancellationToken,
     expiry: Expiry,
+    tasks: Option<tasks::Tasks>,
 }
 
 impl BrowserHttp {
@@ -77,6 +82,24 @@ impl BrowserHttp {
             &context.route,
             call,
             Expiry::Capture(context.capture.expires_at_ms),
+            false,
+        )
+    }
+
+    /// Reuse a bounded connection pool inside this one capture and route call.
+    /// The site adapter must separately bound active requests and drain its work,
+    /// then await `close` before releasing the route. No client crosses calls.
+    pub fn new_pooled(
+        context: &BrowserContext,
+        call: &Call,
+        provider: &str,
+    ) -> Result<Self, ConnectError> {
+        context.validate(call, provider)?;
+        Self::build(
+            &context.route,
+            call,
+            Expiry::Capture(context.capture.expires_at_ms),
+            true,
         )
     }
 
@@ -89,7 +112,7 @@ impl BrowserHttp {
         context.validate_stored(call, provider)?;
         let expiry = Expiry::Media(expires_at_ms);
         expiry.remaining()?;
-        Self::build(&context.route, call, expiry)
+        Self::build(&context.route, call, expiry, false)
     }
 
     /// Public metadata has no capture or credentials. Only the host's actual
@@ -122,12 +145,28 @@ impl BrowserHttp {
         if call.cancelled.is_cancelled() {
             return Err(ConnectError::canceled("browser call cancelled"));
         }
-        let http = Self::build(&context.route, call, Expiry::Query(deadline))?;
+        let http = Self::build(&context.route, call, Expiry::Query(deadline), false)?;
         http.check()?;
         Ok(http)
     }
 
-    fn build(route: &RouteLease, call: &Call, expiry: Expiry) -> Result<Self, ConnectError> {
+    fn build(
+        route: &RouteLease,
+        call: &Call,
+        expiry: Expiry,
+        pooled: bool,
+    ) -> Result<Self, ConnectError> {
+        Self::build_with(route, call, expiry, pooled, |builder| builder)
+    }
+
+    fn build_with(
+        route: &RouteLease,
+        call: &Call,
+        expiry: Expiry,
+        pooled: bool,
+        configure: impl FnOnce(wreq::ClientBuilder) -> wreq::ClientBuilder,
+    ) -> Result<Self, ConnectError> {
+        let tasks = pooled.then(|| tasks::Tasks::new(&call.cancelled, expiry));
         let mut builder = wreq::Client::builder()
             .emulation(
                 wreq_util::Emulation::builder()
@@ -146,20 +185,37 @@ impl BrowserHttp {
             .no_zstd()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(0);
+            .pool_max_idle_per_host(if pooled { 2 } else { 0 })
+            // In pinned wreq this bounds LRU pool keys, not active requests.
+            .pool_max_size(8)
+            .pool_idle_timeout(Duration::from_secs(15));
         if let RouteEndpoint::Mixed { address } = route.endpoint {
             let proxy = wreq::Proxy::all(format!("http://{address}"))
                 .map_err(|_| ConnectError::invalid_argument("invalid browser route endpoint"))?
                 .no_proxy(None);
             builder = builder.proxy(proxy);
         }
-        let client = builder.build().map_err(transport_error)?;
+        if let Some(tasks) = &tasks {
+            builder = builder.executor(tasks.clone());
+        }
+        let client = configure(builder).build().map_err(transport_error)?;
         Ok(Self {
             client,
             route: route.clone(),
             cancelled: call.cancelled.clone(),
             expiry,
+            tasks,
         })
+    }
+
+    /// Stop pool work and await every accepted driver, dial and idle task's drop.
+    /// First drain this client's request/body users. Repeated close returns the
+    /// same task failure. This does not alter the host's Call cancellation token.
+    pub async fn close(&self) -> Result<(), ConnectError> {
+        if let Some(tasks) = &self.tasks {
+            tasks.close().await?;
+        }
+        Ok(())
     }
 
     pub fn lease(&self) -> &RouteLease {
@@ -225,6 +281,9 @@ impl BrowserHttp {
         let mut captured_headers = headers.is_some();
         for hop in 0..=MAX_REDIRECTS {
             self.check()?;
+            if let Some(tasks) = &self.tasks {
+                tasks.check_open()?;
+            }
             validate_url(&url)?;
             let mut request = self
                 .client
@@ -251,7 +310,9 @@ impl BrowserHttp {
             let response = tokio::select! { biased;
                 _ = self.cancelled.cancelled() => return Err(ConnectError::canceled("browser call cancelled")),
                 _ = tokio::time::sleep(self.remaining()?) => return Err(self.expiry.error()),
-                response = request.send() => response.map_err(transport_error)?,
+                response = request.send() => response.map_err(|error| {
+                    self.check().err().unwrap_or_else(|| transport_error(error))
+                })?,
             };
             if !response.status().is_redirection() {
                 return BrowserResponse::new(response, self, captured_headers);
@@ -288,6 +349,14 @@ impl BrowserHttp {
             // Drop the previous response before dialing the next hop on this lease.
         }
         Err(ConnectError::internal("browser redirect state exhausted"))
+    }
+}
+
+impl Drop for BrowserHttp {
+    fn drop(&mut self) {
+        if let Some(tasks) = &self.tasks {
+            tasks.stop();
+        }
     }
 }
 
@@ -380,7 +449,13 @@ impl BrowserResponse {
         let chunk = tokio::select! { biased;
             _ = self.cancelled.cancelled() => return Err(ConnectError::canceled("browser call cancelled")),
             _ = tokio::time::sleep(remaining) => return Err(self.expiry.error()),
-            chunk = self.body.next() => chunk.transpose().map_err(transport_error)?,
+            chunk = self.body.next() => chunk.transpose().map_err(|error| {
+                if self.cancelled.is_cancelled() {
+                    ConnectError::canceled("browser call cancelled")
+                } else {
+                    self.expiry.remaining().err().unwrap_or_else(|| transport_error(error))
+                }
+            })?,
         };
         if chunk
             .as_ref()

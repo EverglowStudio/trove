@@ -59,17 +59,34 @@ The HTTP implementation uses the actual `wreq = 6.0.0-rc.29` and
 sources and the old file-store browser transport. Emulation is TLS/HTTP2
 configuration, not a claim of browser parity or successful site authentication.
 Policy is set **after** emulation: no environment/system proxy, no automatic
-retry/redirect/referrer/decompression, 15-second connect and 30-second read wait,
-no retained idle connections. Direct is explicit; Mixed uses only the issued
+response retry/redirect/referrer/decompression, 15-second connect and 30-second read wait,
+no retained idle connections by default. Direct is explicit; Mixed uses only the issued
 loopback HTTP proxy. `NO_PROXY` cannot bypass it, and failure never falls back.
 Manual redirects have at most five hops, reject non-HTTP(S)/userinfo/TLS downgrade,
 and permanently strip all captured headers after the first origin change. Range
 and Rust-owned validators remain. Target TLS verification stays enabled.
 
-No provider producer task or queue is spawned. Dropping a call/body releases the
-wreq response and client; SDK Cancel awaits provider future/stream drop. The
-prepared real-socket cancellation tests check peer closure. This is not yet
-measured Engine cleanup evidence; only the host's P06 Release ACK provides that.
+Media providers can explicitly use `BrowserHttp::new_pooled` for one immutable
+Capture/RouteLease/Call. Its wreq pool retains at most two idle connections per
+pool key, eight keys and a 15-second idle timeout. These pool bounds do not limit
+active requests; each site's owned staging job separately limits concurrency.
+Responses and site workers must be drained, then `BrowserHttp::close().await`
+must finish before the host releases the route. A call-local wreq executor tracks
+the pool's losing background dials, protocol drivers and idle reaper. It observes
+Call cancellation and expiry; close stops admission, cancels this transport and
+waits for every accepted task's destructor. Background panic is retained as a
+typed close error. Drop requests cancellation but is not an awaited barrier.
+HTTP message EOF can keep a socket idle until that transport is closed;
+it does not prove TCP EOF or an Engine reap ACK. There is no cross-call client,
+credential cache, retry after a partial response, or change to Capture expiry.
+The dependency may acquire another connection for a request that has not begun
+serialization; this does not replay a response or append a second body.
+
+The generic file path has no provider producer task or queue. Dropping its
+call/body releases the wreq response and client; SDK Cancel awaits provider
+future/stream drop. Pooled site adapters additionally await the executor barrier
+above. Real-socket cancellation tests check peer closure. These local checks do
+not establish Engine cleanup; only the host's P06 Release ACK provides that.
 
 Supported: complete HTTP(S) files with HEAD, a strong ETag and exact byte ranges;
 bounded captured-file discovery; same-source recapture; site-validated stable
