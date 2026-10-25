@@ -348,7 +348,7 @@ async fn ensure(target: &RemoteRetentionTarget, request: &RetentionRequest) -> R
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only; fresh isolated P19_TEST_DATABASE_URL_FILE required"]
+#[ignore = "central queue only; fresh isolated TROVE_TEST_DATABASE_URL_FILE required"]
 async fn nas_pg_retention_is_opt_in_scoped_durable_and_reopens() {
     let f = Fixture::initialize(false).await;
     let mut absent = f.config.clone();
@@ -648,13 +648,13 @@ async fn cancel_or_close(explicit_cancel: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only; fresh isolated P19_TEST_DATABASE_URL_FILE required"]
+#[ignore = "central queue only; fresh isolated TROVE_TEST_DATABASE_URL_FILE required"]
 async fn nas_pg_explicit_cancel_preserves_typed_failure_and_drains() {
     cancel_or_close(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only; fresh isolated P19_TEST_DATABASE_URL_FILE required"]
+#[ignore = "central queue only; fresh isolated TROVE_TEST_DATABASE_URL_FILE required"]
 async fn nas_pg_close_joins_original_retention_after_close_observer_drop() {
     cancel_or_close(false).await;
 }

@@ -184,19 +184,19 @@ async fn current_page_uses_real_receipts_and_dropped_reads_drain_before_close() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires its own fresh P19_TEST_DATABASE_URL_FILE; central PG queue only"]
+#[ignore = "requires its own fresh TROVE_TEST_DATABASE_URL_FILE; central PG queue only"]
 async fn real_receipt_observations_survive_retirement_and_report_restart_generation() {
     real_receipts(2, false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires its own fresh P19_TEST_DATABASE_URL_FILE; central PG queue only"]
+#[ignore = "requires its own fresh TROVE_TEST_DATABASE_URL_FILE; central PG queue only"]
 async fn real_ack_codec_fault_reports_gap_without_failing_ack_or_retirement() {
     real_receipts(2, true).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires its own fresh P19_TEST_DATABASE_URL_FILE; central PG queue only"]
+#[ignore = "requires its own fresh TROVE_TEST_DATABASE_URL_FILE; central PG queue only"]
 async fn real_130_sessions_evict_old_observations_without_pausing_retirement() {
     real_receipts(130, false).await;
 }

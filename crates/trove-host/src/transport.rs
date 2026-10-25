@@ -92,6 +92,12 @@ impl TroveHost {
     }
     /// The daemon selects this result against SIGINT/SIGTERM, then always closes.
     pub async fn wait_stopped(&self) -> Result<()> {
+        let capture = self
+            .admission
+            .lock()
+            .expect("Trove host admission")
+            .capture
+            .clone();
         let automatic = self
             .admission
             .lock()
@@ -117,6 +123,12 @@ impl TroveHost {
             result = async move {
                 match automatic {
                     Some(automatic) => automatic.wait_stopped().await.map_err(Error::from),
+                    None => futures::future::pending::<Result<()>>().await,
+                }
+            } => result,
+            result = async move {
+                match capture {
+                    Some(capture) => capture.wait_stopped().await,
                     None => futures::future::pending::<Result<()>>().await,
                 }
             } => result,

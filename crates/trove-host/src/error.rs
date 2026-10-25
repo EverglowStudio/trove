@@ -19,6 +19,8 @@ pub enum Error {
     Management(#[from] trove_management::Error),
     #[error("automatic browser credentials failed")]
     Automatic(#[from] trove_management::browser_credentials::AutomaticError),
+    #[error("browser capture failed")]
+    BrowserCapture(#[source] Arc<trove_browser_helper::Error>),
     #[error(transparent)]
     Execution(#[from] trove_management::Failure),
     #[error("Trove transport failed")]

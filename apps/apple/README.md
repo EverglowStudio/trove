@@ -18,6 +18,23 @@ The app's `NSLocalNetworkUsageDescription` explains access to an existing paired
 Library on the local network. Pairing and operating-system permission remain
 separate; rebuilding the app does not reset or grant that permission.
 
+## Browser Capture
+
+The Capture controls are available only for an existing paired Library. The NAS
+must already have its Browser provider, download route and separate Management
+authorization configured. Pair access alone never grants Management permission;
+the app requires that additional authorization before enabling Capture.
+
+Local Library browsing and media remain available. The app does not configure a
+local Browser provider, so it displays Capture as unavailable and offers no Local
+enable control. Rust consumers can still use Local Capture with their existing
+configured `TroveHost` through `TroveLibrary::from_host`.
+
+Capture close retains the original Rust completion and its drain/error report,
+then ends and joins the local observer. A worker failure or incomplete local drain
+stays visible; ending observation does not cancel an already running NAS job or
+prove that it completed.
+
 ## Lifetimes
 
 Rust owns session state, generation, admission, cancellation, resources and close.

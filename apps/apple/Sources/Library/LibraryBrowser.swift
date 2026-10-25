@@ -54,6 +54,10 @@ struct LibraryBrowser: View {
                 DisclosureGroup("Browse Library", isExpanded: $browsing) {
                     LibraryDirectory(model: model, presentation: library) { browsing = false }
                 }
+                LibraryCaptureControls(model: model, presentation: library, capture: library.capture) {
+                    browsing = true
+                }
+                .id(ObjectIdentifier(library))
                 LibraryImageActions(model: model, presentation: library)
                 LibraryRemuxActions(model: model, presentation: library)
             }
@@ -256,8 +260,9 @@ private struct LibraryCloseDetails: View {
     let report: LibraryCloseReport
     var body: some View {
         DisclosureGroup("Library close result") {
-            Text((report.firstError ?? report.cleanupErrors.first).map { String(describing: $0) } ?? "Success")
+            Text(result)
                 .accessibilityIdentifier("trove.library-close-result")
+            if let capture = report.capture { LibraryCaptureCloseDetails(report: capture) }
             Text("Media drained: \(report.mediaDrained.description)")
             Text("Cache closed: \(report.cacheClosed.description)")
             Text("Client locally drained: \(report.clientLocalDrained.description)")
@@ -267,5 +272,14 @@ private struct LibraryCloseDetails: View {
                 Text(String(describing: error)).foregroundStyle(.red)
             }
         }
+    }
+
+    private var result: String {
+        if let error = report.firstError ?? report.cleanupErrors.first { return String(describing: error) }
+        if let capture = report.capture {
+            if capture.firstError != nil || !capture.cleanupErrors.isEmpty { return "Capture closed with errors" }
+            if !capture.localDrained { return "Capture drain incomplete" }
+        }
+        return "Success"
     }
 }

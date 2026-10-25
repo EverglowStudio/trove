@@ -1,6 +1,7 @@
 //! Trove's native lifetime owner. Product policy stays in trove-management.
 #![cfg(unix)]
 #![forbid(unsafe_code)]
+pub mod browser_capture;
 mod error;
 pub mod execution_placement;
 pub mod image_preview;
@@ -35,6 +36,7 @@ struct Admission {
     close: Option<Completion>,
     transport: Option<Completion>,
     automatic: Option<Arc<trove_management::browser_credentials::AutomaticSession>>,
+    capture: Option<Arc<browser_capture::BrowserCapture>>,
     preview: Option<Arc<image_preview::ImagePreview>>,
     remux: Option<Arc<remote_remux::RemoteRemux>>,
     #[cfg(target_os = "macos")]
@@ -358,6 +360,10 @@ impl TroveHost {
         if let Some(automatic) = &automatic {
             automatic.begin_close();
         }
+        let capture = admission.capture.clone();
+        if let Some(capture) = &capture {
+            capture.begin_close();
+        }
         let local_stop = self.local_stop.clone();
         let platform_stop = self.platform_stop.clone();
         let transport = admission.transport.clone();
@@ -376,6 +382,12 @@ impl TroveHost {
                 Some(automatic) => automatic.close().await.map_err(Error::from),
                 None => Ok(()),
             };
+            // Drain accepted captures while their Management and borrowed
+            // Library transports still belong to this open Host.
+            let capture = match capture {
+                Some(capture) => capture.close().await,
+                None => Ok(()),
+            };
             local_stop.cancel();
             platform_stop.cancel();
             // Management.close also closes ingest. media derivation's withdrawal, provider
@@ -388,7 +400,10 @@ impl TroveHost {
                 Some(remux) => remux.close().await.map_err(remote_remux::host_error),
                 None => Ok(()),
             };
-            let preview = Error::combine(automatic, Error::combine(preview, remux));
+            let preview = Error::combine(
+                automatic,
+                Error::combine(capture, Error::combine(preview, remux)),
+            );
             // Native Complete/Reclaim transport outlives unmount and every
             // accepted native reply. The shared Owner is still open here.
             #[cfg(target_os = "macos")]
@@ -437,6 +452,9 @@ impl Drop for TroveHost {
                 .automatic
             {
                 automatic.begin_close();
+            }
+            if let Some(capture) = &self.admission.lock().expect("Trove host admission").capture {
+                capture.begin_close();
             }
             if let Some(preview) = &self.admission.lock().expect("Trove host admission").preview {
                 preview.begin_close();

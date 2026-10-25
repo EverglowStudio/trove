@@ -129,7 +129,7 @@ impl NasHost {
         self.services
             .management
             .as_ref()
-            .expect("opened P17")
+            .expect("opened Management")
             .clone()
     }
     pub fn logging(&self) -> Arc<Logging> {
@@ -187,7 +187,7 @@ impl Services {
             ))
         })
         .await??;
-        // Invalid TLS material cannot create directories or touch PG.
+        // Invalid TLS or management secrets cannot create directories or touch PG.
         let root = config.data_root.clone();
         self.layout = Some(Arc::new(
             tokio::task::spawn_blocking(move || Layout::open(root, initialize)).await??,
@@ -359,7 +359,7 @@ impl Services {
                 pair.save(owner).await?;
                 Some(retention.control(
                     &config.workspace_id,
-                    self.management.as_ref().expect("opened P17").clone(),
+                    self.management.as_ref().expect("opened Management").clone(),
                     owner.clone(),
                     pair,
                     control_authorizer.clone(),
@@ -377,7 +377,7 @@ impl Services {
                     .await?;
                 self.execution = Some(execution.assemble(
                     &config.workspace_id,
-                    self.management.as_ref().expect("opened P17").clone(),
+                    self.management.as_ref().expect("opened Management").clone(),
                     owner.clone(),
                     self.ingest.as_ref().expect("opened ingest").clone(),
                     self.remux.clone(),
@@ -399,12 +399,13 @@ impl Services {
                 Transport::start(
                     layout,
                     owner.clone(),
-                    self.management.as_ref().expect("opened P17").clone(),
+                    self.management.as_ref().expect("opened Management").clone(),
                     logging,
                     config.listen,
                     super::transport::Lan {
                         workspace_id: config.workspace_id.clone(),
-                        config: lan.with_files(file_store),
+                        config: lan.config.with_files(file_store),
+                        management_authorizer: lan.management_authorizer,
                         account_private: control_authorizer,
                         retention,
                         execution,

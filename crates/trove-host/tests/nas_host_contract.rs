@@ -32,7 +32,7 @@ use weft_core::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires an empty isolated P19_TEST_DATABASE_URL_FILE and real prebuilt P09 executable/artifact; central runner only"]
+#[ignore = "requires an empty isolated TROVE_TEST_DATABASE_URL_FILE and real prebuilt local-import executable/artifact; central runner only"]
 async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_recovers() {
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let input = support::input(temporary.path());

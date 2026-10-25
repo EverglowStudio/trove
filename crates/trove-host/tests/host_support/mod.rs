@@ -30,7 +30,7 @@ pub struct Input {
 
 pub fn input(root: &Path) -> Input {
     let database_url_file = PathBuf::from(
-        std::env::var_os("P19_TEST_DATABASE_URL_FILE")
+        std::env::var_os("TROVE_TEST_DATABASE_URL_FILE")
             .expect("centrally provisioned empty isolated PostgreSQL URL file required"),
     );
     // Validate only this dedicated test input; no default or production DSN.
@@ -82,9 +82,9 @@ pub fn registration() -> trove_management::api::PluginRegistration {
     trove_management::api::PluginRegistration {
         plugin_id: weft_file_host::LOCAL_IMPORT_PLUGIN.into(),
         artifact: std::env::var("WEFT_LOCAL_IMPORT_ARTIFACT")
-            .expect("real P09 build artifact required"),
+            .expect("real local-import build artifact required"),
         executable: std::env::var("WEFT_LOCAL_IMPORT_EXECUTABLE")
-            .expect("centrally built real P09 executable required"),
+            .expect("centrally built real local-import executable required"),
         ..Default::default()
     }
 }

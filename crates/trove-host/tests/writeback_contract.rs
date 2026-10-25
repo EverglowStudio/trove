@@ -36,7 +36,7 @@ use writeback::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offline_continuous_versions_reopen_as_exact_unacknowledged_p15_receipts() {
+async fn offline_continuous_versions_reopen_as_exact_unacknowledged_writeback_receipts() {
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let (fixture, mac) = Fixture::new(&temporary.path().join("mac")).await;
     assert_ne!(fixture.receipts[0].file, fixture.receipts[1].file);
@@ -99,7 +99,7 @@ async fn offline_continuous_versions_reopen_as_exact_unacknowledged_p15_receipts
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires a fresh isolated P19_TEST_DATABASE_URL_FILE; central PG queue only"]
+#[ignore = "requires a fresh isolated TROVE_TEST_DATABASE_URL_FILE; central PG queue only"]
 async fn exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_survive_lost_observers()
 {
     let temporary = tempfile::tempdir_in("/tmp").unwrap();

@@ -19,12 +19,19 @@ pub struct Config {
     pub tls_cert_file: PathBuf,
     pub tls_key_file: PathBuf,
     pub token_file: PathBuf,
+    pub management_token_file: Option<PathBuf>,
     pub staging_bytes: u64,
     pub log_filter: String,
     pub routes: Option<Routes>,
     pub retention: Option<super::retention::Config>,
     pub execution: Option<execution::Config>,
     pub writeback: Option<crate::writeback::config::ReceiverConfig>,
+}
+
+/// TLS and optional Management authority validated from one Library token load.
+pub struct Lan {
+    pub config: weft_core::lan::LanConfig,
+    pub management_authorizer: Option<trove_management::rpc::Authorizer>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -58,6 +65,13 @@ impl Config {
             if !path.is_absolute() {
                 return Err(Error::Invalid("role paths must be absolute"));
             }
+        }
+        if let Some(path) = &self.management_token_file
+            && (!path.is_absolute() || path == &self.token_file)
+        {
+            return Err(Error::Invalid(
+                "management token requires a separate absolute file path",
+            ));
         }
         if self.staging_bytes == 0 || self.staging_bytes > i64::MAX as u64 {
             return Err(Error::Invalid("invalid staging budget"));
@@ -100,15 +114,29 @@ impl Config {
         Ok(url.to_owned())
     }
 
-    pub fn lan(&self) -> Result<(weft_core::lan::LanConfig, trove_management::rpc::Authorizer)> {
+    pub fn lan(&self) -> Result<(Lan, trove_management::rpc::Authorizer)> {
         let cert = private_file::read(&self.tls_cert_file, 64 * 1024, false)?;
         let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
         let token = private_file::text(&self.token_file, 514, true)?;
         let lan = weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?;
+        let management_authorizer = self
+            .management_token_file
+            .as_ref()
+            .map(|path| {
+                let secret = private_file::text(path, 514, true)?;
+                super::transport::management_authorizer(&secret, &token)
+            })
+            .transpose()?;
         // Private account RPCs and optional controls share this same token load.
         // A transport bearer alone does not grant access to account data.
         let authorize = super::retention::authorizer(&token);
-        Ok((lan, authorize))
+        Ok((
+            Lan {
+                config: lan,
+                management_authorizer,
+            },
+            authorize,
+        ))
     }
 
     pub fn ingest(&self) -> weft_ingest::Config {

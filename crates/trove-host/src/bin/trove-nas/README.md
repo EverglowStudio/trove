@@ -23,6 +23,7 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
   "tls_cert_file": "/srv/trove-p19/private/server.pem",
   "tls_key_file": "/srv/trove-p19/private/server-key.pem",
   "token_file": "/srv/trove-p19/private/token",
+  "management_token_file": null,
   "staging_bytes": 17179869184,
   "log_filter": "info",
   "writeback": null,
@@ -65,6 +66,48 @@ and contents are never changed. URL files are limited to 16 KiB; PEM files to
 64 KiB. Key, token and URL files must be regular nonsymlink owner-only files.
 The certificate may be readable by others. Input/parse errors never echo values.
 The role has no plaintext or unauthenticated public listener.
+
+## Optional remote management
+
+Set `management_token_file` to a separate absolute owner-only file path to
+register the existing `trove.management.v1.ManagementService` on this same TLS
+listener. Omission or `null` leaves that service unregistered remotely. The
+private `management.sock` remains available through its existing OS boundary.
+
+The management file uses the same 32–512 bearer-token character grammar and
+optional single LF/CRLF as the Library token file. It must contain a different
+token, including when different paths refer to the same contents. Startup reads
+it through the existing bounded, read-only secret reader and validates it against
+the same Library token load used by TLS, AccountPrivate and optional controls,
+before opening the root or database. Invalid, missing or nonprivate configured
+files fail startup. `init` does not read this optional secret. The token is held
+only in the authorization closure for the listener lifetime; changing the file
+requires closing and reopening the NAS host.
+
+Every remote Management call requires both the existing Library `Authorization:
+Bearer …` header and exactly one `x-trove-management` header containing the raw
+management token, without a `Bearer` prefix. Comparison is constant-time for
+equal-length inputs. Missing, wrong, duplicated or joined management metadata
+returns `PermissionDenied`. An absent/incorrect Library bearer still returns
+`Unauthenticated` at the shared TLS boundary. Library-only clients and saved
+Pairs do not acquire management permission; `x-weft-remote` and `x-weft-pair`
+forwarding remain forbidden even with a valid management proof.
+
+Native callers reuse the direct NAS `Client::connection()` transport and clone
+its `ClientConfig` for `ManagementServiceClient`. Add only to that cloned config
+a validated `HeaderValue` marked sensitive, using
+`with_default_header("x-trove-management", value)`. Preserve the existing TLS
+trust, Library bearer and forwarding restrictions. Never place the management
+token in Pair records, business DTOs, endpoint receipts, errors or logs. It is
+an operator-granted capability for the node's remotely available Management
+methods, with all current account and route checks retained. Local administrator
+methods, including account-private grant administration and browser-watch
+configuration, remain restricted to the private UDS. AccountPrivate still requires
+its own durable account grant; retention, execution, preview and remux keep their
+existing authorization. This entry point adds no workspace ACL or browser CORS
+permission, extension token handoff or FFI token handoff.
+
+## Runtime endpoints
 
 The root owns `cas/`, `staging/`, `logs/`, `routes/`, `management.sock` and
 `platform.sock`. PG persistence is outside the root. Keep it on private storage;
@@ -191,7 +234,7 @@ NAS source-side release remains disabled; this capability only receives saves.
 retention SDK/Host/weft-ingest source and TLS fixtures, and requires `trove-host/nas`. The two
 ordinary tests cover configuration and synthetic private-token loading. Each
 `nas_pg_*` test needs its **own fresh empty** isolated database from the central
-runner's `P19_TEST_DATABASE_URL_FILE`; run each with `--exact --ignored
+runner's `TROVE_TEST_DATABASE_URL_FILE`; run each with `--exact --ignored
 --test-threads=1`. They exercise absent service, scope/auth rejection, real
 PG/CAS receipt and reopen, startup failure after Pair save, exact cancellation,
 and original Management drainage after losing a close observer. Keep the
@@ -238,10 +281,28 @@ cargo test -p trove-host --features nas --test nas_host_contract \
   -- --ignored --test-threads=1
 ```
 
-The coordinator must provide `P19_TEST_DATABASE_URL_FILE` (temporary mode `0600`
+The coordinator must provide `TROVE_TEST_DATABASE_URL_FILE` (temporary mode `0600`
 file), `WEFT_LOCAL_IMPORT_EXECUTABLE` and `WEFT_LOCAL_IMPORT_ARTIFACT` taken from
 the actual local-import provider build receipt. No default DSN/artifact, silent skip, public account,
 existing CAS or live NAS is used. The test leaves PG fixture teardown to its
 creator. It intentionally creates and renames a Management table in that isolated DB to
 check strict reopen, then restores only that table name.
 
+`tests/nas_management_auth_contract.rs` and its independent support import the
+same NAS modules. The ordinary contracts cover the private optional file and
+exact metadata boundary. The ignored contract requires only a new empty isolated
+`TROVE_TEST_DATABASE_URL_FILE`; it starts the actual PG/CAS NAS host and TLS/Connect
+listener, uses a real SQLite Library Pair, rejects unauthorized reads/mutations,
+accepts explicit management, compares the same durable receipt through UDS, and
+verifies disabled registration after reopen and normal close. A valid management
+proof still cannot grant local administrator or AccountPrivate access. It does
+not require a provider executable or run capture, ingest or UI work. Run the
+targeted contracts centrally; source integration alone does not establish their
+execution result:
+
+```sh
+cargo test --locked -p trove-host --features nas --test nas_management_auth_contract
+cargo test --locked -p trove-host --features nas --test nas_management_auth_contract \
+  real_nas_tls_keeps_library_pair_and_management_authority_separate \
+  -- --exact --ignored --test-threads=1
+```

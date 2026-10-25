@@ -4,7 +4,7 @@ use weft_core::items::{ItemFile, ItemPeerVersion, ItemSpaceKey, ItemVersion};
 
 #[allow(clippy::all)]
 mod generated {
-    include!(concat!(env!("OUT_DIR"), "/writeback.rs"));
+    include!(concat!(env!("OUT_DIR"), "/writeback_modules.rs"));
 }
 pub use generated::trove::writeback::v1 as api;
 

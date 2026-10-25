@@ -1,5 +1,6 @@
 //! Bounded product Library state and fixed-version media selection.
 
+pub mod capture;
 pub mod error;
 pub mod image;
 #[cfg(unix)]
@@ -13,6 +14,7 @@ pub mod thumbnails;
 pub mod types;
 pub mod web;
 
+pub use capture::*;
 pub use error::LibraryError;
 pub use image::*;
 pub use remux::{LibraryVideoStream, LibraryVideoStreamKind, TroveLibraryVideoProbe};
@@ -31,6 +33,15 @@ pub struct TroveLibrary {
 
 #[uniffi::export]
 impl TroveLibrary {
+    /// Enable Capture on this existing Local or Pair connection. Authorization stays in Rust.
+    pub async fn enable_capture(
+        &self,
+        config: CaptureConfig,
+        management_token: Option<String>,
+    ) -> Result<Arc<TroveCaptureSession>, CaptureError> {
+        self.inner.enable_capture(config, management_token).await
+    }
+
     pub fn snapshot(&self) -> LibraryView {
         self.inner.snapshot()
     }

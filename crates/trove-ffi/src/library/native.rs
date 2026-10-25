@@ -42,6 +42,12 @@ pub(super) struct Native {
     pub location: LibraryLocation,
 }
 
+/// Private queued input, never a foreign DTO or Debug value.
+pub(super) enum PreparedCapture {
+    Local(trove_host::browser_capture::Config),
+    Remote(trove_host::browser_capture::RemoteConfig),
+}
+
 pub async fn open_existing(
     root: String,
     workspace: String,
@@ -156,6 +162,66 @@ async fn assemble(
 }
 
 impl Native {
+    pub(super) fn prepare_capture(
+        &self,
+        workspace_id: String,
+        config: super::CaptureConfig,
+        management_token: Option<String>,
+    ) -> std::result::Result<PreparedCapture, super::CaptureError> {
+        use super::{CaptureError, CaptureErrorKind, CaptureRoute};
+        use trove_host::browser_capture::{Config, Destination, RemoteConfig};
+        use trove_management::api::{RouteChoice, route_choice::Selection};
+        let config = Config {
+            destination: Destination {
+                workspace_id,
+                parent_item_id: config.parent_item_id,
+                route: RouteChoice {
+                    selection: Some(match config.route {
+                        CaptureRoute::Direct => Selection::Direct(true),
+                        CaptureRoute::Node { node_id } => Selection::Node(node_id),
+                        CaptureRoute::Pool { pool_id } => Selection::Pool(pool_id),
+                    }),
+                    ..Default::default()
+                },
+                max_file_bytes: config.max_file_bytes,
+            },
+            extension_origin: config.extension_origin,
+            listen: ([127, 0, 0, 1], config.listen_port).into(),
+        };
+        match (&self.location, management_token) {
+            (LibraryLocation::Local, None) => Ok(PreparedCapture::Local(config)),
+            (LibraryLocation::Local, Some(_)) => {
+                Err(CaptureError::kind(CaptureErrorKind::InvalidInput))
+            }
+            (LibraryLocation::Pair { .. }, None) => {
+                Err(CaptureError::kind(CaptureErrorKind::Unauthenticated))
+            }
+            (LibraryLocation::Pair { .. }, Some(token)) => {
+                // The original input drops here; only the validated sensitive HeaderValue is queued.
+                Ok(PreparedCapture::Remote(RemoteConfig::new(config, &token)?))
+            }
+        }
+    }
+
+    pub(super) async fn enable_capture(
+        &self,
+        client: &Client,
+        config: PreparedCapture,
+    ) -> std::result::Result<Arc<super::TroveCaptureSession>, super::CaptureError> {
+        let capture = match config {
+            PreparedCapture::Local(config) => {
+                self.host.get().enable_browser_capture(config).await?
+            }
+            PreparedCapture::Remote(config) => {
+                self.host
+                    .get()
+                    .enable_remote_browser_capture(client, config)
+                    .await?
+            }
+        };
+        Ok(super::TroveCaptureSession::new(capture))
+    }
+
     pub async fn open_item(
         &self,
         client: &Client,

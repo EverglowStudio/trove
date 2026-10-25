@@ -99,13 +99,13 @@ After central wiring and dependency integration, schedule these separately:
 
 ```sh
 cargo test -p trove-host --features nas --test writeback_contract \
-  offline_continuous_versions_reopen_as_exact_unacknowledged_p15_receipts -- --exact
+  offline_continuous_versions_reopen_as_exact_unacknowledged_writeback_receipts -- --exact
 cargo test -p trove-host --features nas --test writeback_contract \
   exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_survive_lost_observers \
   -- --exact --ignored --test-threads=1
 ```
 
-The PG invocation requires centrally supplied `P19_TEST_DATABASE_URL_FILE`, a
+The PG invocation requires centrally supplied `TROVE_TEST_DATABASE_URL_FILE`, a
 temporary mode-0600 file naming a fresh empty isolated database. Missing input
 fails explicitly. No default DSN, production credential, existing CAS or NAS is
 used. The fixture creator owns database teardown. local-import provider artifacts are not needed
@@ -199,7 +199,7 @@ codec failure after a real ACK, with the gap and continued retirement; and 130
 real writeback sessions, including identical CAS bytes with distinct receipts, forcing
 the 128-record window to evict without pausing retirement. They consume the
 typed observation API, not stdout watch or direct database queries. Each ignored
-test needs its own newly provisioned `P19_TEST_DATABASE_URL_FILE`; never run all
+test needs its own newly provisioned `TROVE_TEST_DATABASE_URL_FILE`; never run all
 three against the same database. The 130-session case has its own 180-second
 completion bound; original ACK-contract assertions/timeouts are unchanged.
 

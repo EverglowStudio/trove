@@ -14,6 +14,7 @@ struct LibraryConfiguration {
 final class LibraryPresentation: ObservableObject {
     let library: TroveLibrary
     let thumbnails: LibraryThumbnailPresentation
+    let capture: LibraryCapturePresentation
     @Published private(set) var state: LibraryView
     @Published private(set) var operationError: String?
     @Published private(set) var retiring = false
@@ -32,16 +33,18 @@ final class LibraryPresentation: ObservableObject {
         do {
             let library = try await TroveLibrary.openExisting(root: configuration.root.path,
                 workspaceId: configuration.workspaceID, location: configuration.location)
-            return LibraryPresentation(library: library, scopedRoot: scoped ? configuration.root : nil)
+            return LibraryPresentation(library: library, location: configuration.location,
+                scopedRoot: scoped ? configuration.root : nil)
         } catch {
             if scoped { configuration.root.stopAccessingSecurityScopedResource() }
             throw error
         }
     }
 
-    private init(library: TroveLibrary, scopedRoot: URL?) {
+    private init(library: TroveLibrary, location: LibraryLocation, scopedRoot: URL?) {
         self.library = library
         thumbnails = LibraryThumbnailPresentation(library: library)
+        capture = LibraryCapturePresentation(library: library, location: location)
         self.scopedRoot = scopedRoot
         state = library.snapshot()
         let updates = library.states()
@@ -80,6 +83,7 @@ final class LibraryPresentation: ObservableObject {
     func beginClose() {
         guard !retiring else { return }
         retiring = true
+        capture.beginClose()
         thumbnails.beginClose()
         library.beginClose()
     }
@@ -92,6 +96,8 @@ final class LibraryPresentation: ObservableObject {
         let task = Task { @MainActor in
             var thumbnailFailure: Error?
             do { try await self.thumbnails.close() } catch { thumbnailFailure = error }
+            var captureFailure: Error?
+            do { _ = try await self.capture.close() } catch { captureFailure = error }
             let result: Result<LibraryCloseReport, Error>
             do {
                 let report = try await self.library.close()
@@ -106,6 +112,8 @@ final class LibraryPresentation: ObservableObject {
             self.scopedRoot?.stopAccessingSecurityScopedResource()
             let report = try result.get()
             if let error = report.firstError ?? report.cleanupErrors.first { throw error }
+            if let capture = report.capture { try LibraryCapturePresentation.requireDrained(capture) }
+            if let captureFailure { throw captureFailure }
             if let thumbnailFailure { throw thumbnailFailure }
             if let observerError { throw observerError }
             // A false client cleanup acknowledgement is not a local drain failure.

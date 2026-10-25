@@ -6,6 +6,59 @@ The Rust library owns desired/observed state, admission, generations, cancellati
 and close. There is no decoder, invented playback event, JSON business protocol
 or second host state machine in this crate.
 
+## Library Capture
+
+`TroveLibrary.enable_capture(CaptureConfig, management_token: Option<String>)`
+uses the Library's existing native Host, workspace and Local/Pair Client. It does
+not open another Host, database or pool. Local requires no management token;
+Pair requires explicit NAS management authorization, converted immediately into
+the Rust `RemoteConfig`. Web and unsupported backings return a typed
+`CaptureErrorKind::Unsupported`. The config selects the parent, explicit route,
+maximum file size, extension origin and IPv4 loopback port (19281 for the helper).
+
+Local Capture requires a Host whose browser provider and route are already
+configured, such as the existing Rust `from_host` path. `open_existing` reopens
+Library storage; it does not restore executable registrations or configure
+Capture providers. The Apple app therefore exposes Capture only for an existing
+Pair with separate NAS management authorization. Its Local Library browsing and
+media remain available, but there is no Local Capture enable control or provider
+installation path. The NAS must already have its browser provider and route.
+
+The returned `TroveCaptureSession` exposes `connection`, `snapshot`, `states`,
+single-receipt `query`/`cancel`, `begin_close` and `close`. Only `connection`
+contains the short-lived capture token; management authorization never appears
+in this value or in snapshots, Debug output or logs. Do not log or persist the
+connection. `states` emits the current snapshot and coalesces later updates.
+Foreign object/stream drop detaches observation; the Library keeps the owner.
+An admitted enable remains owned through registration or cleanup even when its
+caller disappears. Only explicit `cancel` requests business cancellation;
+remote close drains local observation without canceling the NAS job or closing
+the borrowed Client. Local execution retains the existing Host contract.
+
+Public Job identity/status, mapping, receipt and compacted-publication fields are
+typed projections of the original Management/Host DTOs. Raw Job failure operation
+and detail strings stay in Management; the category and validated error ID remain
+available. `remote.ready` alone carries the Host's current NAS availability under
+that mapping. HTTP acceptance, completed jobs, detached
+observations and cancellation do not manufacture Ready. Provider `version` is
+not proof of a historical version-to-content-hash binding. The original Library
+page remains the authority for opening a file; a mapping is not a LibraryEntry.
+
+Capture uses its own typed error with a first cause and separate cleanup causes,
+including failures from progress observation. Current automatic-credential and
+account-private errors retain their public classifications; both local and
+remote deadline failures retain `DeadlineExceeded`.
+RPC messages/details are not exposed; only fixed categories and validated error
+IDs cross this boundary. `LibraryCloseReport.capture` independently records
+Capture completion before Client/Host closure. Inspect its `local_drained`,
+`first_error` and `cleanup_errors`; the original Library error fields do not
+summarize this additional domain. Repeated close observes the retained result.
+
+Capture integration requires centralized compilation, actual binding generation
+and lifecycle execution. The dedicated `library_capture` contract includes real
+Host lifecycle source and ignored production-browser and
+provisioned-Pair cases; their presence is not runtime verification.
+
 ## Frozen interface
 
 The authoritative declarations are `src/lib.rs`, `src/types.rs`, `src/source.rs`

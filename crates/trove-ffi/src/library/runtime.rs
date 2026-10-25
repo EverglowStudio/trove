@@ -89,6 +89,7 @@ pub(super) struct Runtime {
     backing: Arc<Backing>,
     tx: mpsc::Sender<Command>,
     done: watch::Receiver<Option<LibraryCloseReport>>,
+    capture: Arc<super::capture::Registry>,
 }
 
 pub(super) struct Shared {
@@ -161,6 +162,14 @@ impl Drop for Reservation {
     }
 }
 enum Command {
+    #[cfg(unix)]
+    Capture {
+        config: super::native::PreparedCapture,
+        registry: Arc<super::capture::Registry>,
+        reply: oneshot::Sender<
+            std::result::Result<Arc<super::TroveCaptureSession>, super::CaptureError>,
+        >,
+    },
     Page {
         revision: u64,
         after: String,
@@ -241,6 +250,7 @@ impl Runtime {
         let (complete, done) = watch::channel(None);
         let library = Library::new(client.clone(), workspace);
         let backing = Arc::new(backing);
+        let capture = Arc::new(super::capture::Registry::default());
         let runtime = Arc::new(Self {
             shared: shared.clone(),
             client: client.clone(),
@@ -248,13 +258,22 @@ impl Runtime {
             backing: backing.clone(),
             tx,
             done,
+            capture: capture.clone(),
         });
         // The owned worker holds Shared, never Runtime or a foreign object.
         // Detaching a method/close observer cannot cancel accepted resource work.
-        let worker = weft_core::spawn(run(shared, library, client, backing, rx));
+        let worker = weft_core::spawn(run(shared, library, client, backing, rx, capture));
         let final_state = runtime.shared.clone();
+        let final_capture = runtime.capture.clone();
         weft_core::spawn(async move {
-            let report = worker.wait().await.unwrap_or_else(|_| failed_close());
+            let report = match worker.wait().await {
+                Ok(report) => report,
+                Err(_) => {
+                    let mut report = failed_close();
+                    report.capture = final_capture.close().await;
+                    report
+                }
+            };
             let mut state = final_state.lock();
             if state.thumbnails.done.borrow().is_none() {
                 // An owner failure is a retained unknown completion, never a
@@ -284,6 +303,57 @@ impl Runtime {
 
     pub fn snapshot(&self) -> LibraryView {
         self.shared.snapshot()
+    }
+
+    pub async fn enable_capture(
+        &self,
+        config: super::CaptureConfig,
+        management_token: Option<String>,
+    ) -> std::result::Result<Arc<super::TroveCaptureSession>, super::CaptureError> {
+        use super::{CaptureError, CaptureErrorKind};
+        #[cfg(unix)]
+        {
+            let Backing::Native(native) = self.backing.as_ref() else {
+                return Err(CaptureError::kind(CaptureErrorKind::Unsupported));
+            };
+            let config = native.prepare_capture(
+                self.space.workspace_id.clone(),
+                config,
+                management_token,
+            )?;
+            let (reply, receive) = oneshot::channel();
+            {
+                let state = self.shared.lock();
+                if state.view.closing {
+                    return Err(CaptureError::kind(CaptureErrorKind::Closed));
+                }
+                let mut capture = self.capture.lock();
+                if capture.is_some() {
+                    return Err(CaptureError::kind(CaptureErrorKind::Busy));
+                }
+                self.tx
+                    .try_send(Command::Capture {
+                        config,
+                        registry: self.capture.clone(),
+                        reply,
+                    })
+                    .map_err(|error| {
+                        CaptureError::kind(match error {
+                            mpsc::error::TrySendError::Full(_) => CaptureErrorKind::Busy,
+                            mpsc::error::TrySendError::Closed(_) => CaptureErrorKind::Closed,
+                        })
+                    })?;
+                *capture = Some(super::capture::Slot::Starting);
+            }
+            receive
+                .await
+                .map_err(|_| CaptureError::kind(CaptureErrorKind::Worker))?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (config, management_token);
+            Err(CaptureError::kind(CaptureErrorKind::Unsupported))
+        }
     }
     pub fn states(&self) -> BoxStream<'static, Result<LibraryView>> {
         let receiver = self.shared.views.subscribe();
@@ -614,6 +684,15 @@ impl Runtime {
             media.media.begin_close();
         }
         self.shared.publish(&state);
+        drop(state);
+        let capture = self
+            .capture
+            .lock()
+            .as_ref()
+            .and_then(super::capture::Slot::session);
+        if let Some(capture) = capture {
+            capture.begin_close();
+        }
     }
     pub async fn close(&self) -> LibraryCloseReport {
         self.begin_close();
@@ -848,6 +927,7 @@ async fn run(
     client: Client,
     backing: Arc<Backing>,
     mut rx: mpsc::Receiver<Command>,
+    capture: Arc<super::capture::Registry>,
 ) -> LibraryCloseReport {
     let library = Arc::new(library);
     let mut changes = library.watch();
@@ -878,7 +958,12 @@ async fn run(
             .map(|slot| slot.media.clone())
             .collect();
         tokio::select! { biased;
-            _ = shared.stop.cancelled(), if !stopping => { stopping = true; rx.close(); },
+            _ = shared.stop.cancelled(), if !stopping => {
+                stopping = true;
+                rx.close();
+                let session = capture.lock().as_ref().and_then(super::capture::Slot::session);
+                if let Some(session) = session { session.begin_close(); }
+            },
             event = changes.next(), if !stopping => {
                 match event {
                     Some(Ok(value)) if last.as_ref() == Some(&value) => {},
@@ -922,6 +1007,18 @@ async fn run(
     drop(changes);
     while let Some(command) = rx.recv().await {
         match command {
+            #[cfg(unix)]
+            Command::Capture {
+                reply, registry, ..
+            } => {
+                // The queued input never entered Host admission; dropping it releases authorization.
+                *registry.lock() = Some(super::capture::Slot::Settled(
+                    super::CaptureCloseReport::settled(None, true),
+                ));
+                let _ = reply.send(Err(super::CaptureError::kind(
+                    super::CaptureErrorKind::Closed,
+                )));
+            }
             Command::Page { reply, .. } => {
                 let _ = reply.send(Err(LibraryError::Closed));
             }
@@ -939,6 +1036,9 @@ async fn run(
             }
         }
     }
+    // Start is an owned command, so this slot cannot be replaced while close awaits it.
+    // Drain Capture before any borrowed Client or Host close, also for embedded Libraries.
+    let capture = capture.close().await;
     let selection = shared.lock().selection.clone();
     if let Some(selection) = selection {
         selection.begin_close();
@@ -957,6 +1057,7 @@ async fn run(
         media.media.begin_close();
     }
     let mut report = LibraryCloseReport {
+        capture,
         first_error,
         cleanup_errors: Vec::new(),
         media_drained: !media_close_failed,
@@ -1003,6 +1104,61 @@ async fn dispatch(
     command: Command,
 ) {
     match command {
+        #[cfg(unix)]
+        Command::Capture {
+            config,
+            registry,
+            reply,
+        } => {
+            let result = match backing.as_ref() {
+                Backing::Native(native) => native.enable_capture(&client, config).await,
+                Backing::Web(_) => Err(super::CaptureError::kind(
+                    super::CaptureErrorKind::Unsupported,
+                )),
+            };
+            match result {
+                Ok(session) => {
+                    let closing = {
+                        let state = shared.lock();
+                        *registry.lock() = Some(super::capture::Slot::Active(session.clone()));
+                        state.view.closing
+                    };
+                    if closing || reply.is_closed() {
+                        let report = session.close().await;
+                        let mut cleanup_errors =
+                            report.first_error.iter().cloned().collect::<Vec<_>>();
+                        cleanup_errors.extend(report.cleanup_errors.iter().cloned());
+                        *registry.lock() = Some(super::capture::Slot::Settled(report));
+                        let _ = reply.send(Err(super::CaptureError::Failed {
+                            first_error: super::CaptureFailure {
+                                kind: super::CaptureErrorKind::Closed,
+                                error_id: None,
+                            },
+                            cleanup_errors,
+                        }));
+                    } else if reply.send(Ok(session.clone())).is_err() {
+                        let report = session.close().await;
+                        *registry.lock() = Some(super::capture::Slot::Settled(report));
+                    }
+                }
+                Err(error) => {
+                    // Both Host enable methods await failed-start cleanup before returning.
+                    // A worker failure does not prove its local resource teardown completed.
+                    let super::CaptureError::Failed {
+                        first_error,
+                        cleanup_errors,
+                    } = &error;
+                    let drained = first_error.kind != super::CaptureErrorKind::Worker
+                        && cleanup_errors
+                            .iter()
+                            .all(|failure| failure.kind != super::CaptureErrorKind::Worker);
+                    *registry.lock() = Some(super::capture::Slot::Settled(
+                        super::CaptureCloseReport::settled(Some(error.clone()), drained),
+                    ));
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
         Command::Page {
             revision,
             after,
@@ -1301,6 +1457,7 @@ pub(super) fn record(report: &mut LibraryCloseReport, error: LibraryError) {
 }
 fn failed_close() -> LibraryCloseReport {
     LibraryCloseReport {
+        capture: None,
         first_error: Some(LibraryError::Worker),
         cleanup_errors: Vec::new(),
         media_drained: false,

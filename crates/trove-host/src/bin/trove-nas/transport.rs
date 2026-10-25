@@ -2,7 +2,48 @@ use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::host_support::{Error, Result};
 use futures::FutureExt;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use subtle::ConstantTimeEq;
 use tracing::instrument::WithSubscriber;
+use trove_management::{api::ManagementServiceExt, rpc::Authorizer};
+
+pub(super) const MANAGEMENT_HEADER: &str = "x-trove-management";
+
+/// An additional node-management capability, independent of Library/Pair access.
+pub(super) fn management_authorizer(token: &str, library_token: &str) -> Result<Authorizer> {
+    // Reuse the platform's bearer-token grammar without exposing its opaque config.
+    weft_core::lan::AccessConfig::new(token).map_err(|_| {
+        Error::Invalid("management token must contain 32 to 512 bearer-token characters")
+    })?;
+    let token = token
+        .strip_suffix("\r\n")
+        .or_else(|| token.strip_suffix('\n'))
+        .unwrap_or(token);
+    let library_token = library_token
+        .strip_suffix("\r\n")
+        .or_else(|| library_token.strip_suffix('\n'))
+        .unwrap_or(library_token);
+    if bool::from(token.as_bytes().ct_eq(library_token.as_bytes())) {
+        return Err(Error::Invalid(
+            "management and Library tokens must be distinct",
+        ));
+    }
+    let token = token.as_bytes().to_owned();
+    Ok(Arc::new(move |context: &connectrpc::RequestContext| {
+        let headers = context.headers();
+        let mut values = headers.get_all(MANAGEMENT_HEADER).iter();
+        let supplied = values.next();
+        if headers.contains_key("x-weft-remote")
+            || headers.contains_key("x-weft-pair")
+            || values.next().is_some()
+            || !supplied.is_some_and(|value| bool::from(value.as_bytes().ct_eq(&token)))
+        {
+            return Err(connectrpc::ConnectError::permission_denied(
+                "NAS management authorization required",
+            ));
+        }
+        Ok(())
+    }))
+}
 
 #[derive(Clone, serde::Serialize)]
 pub struct Endpoints {
@@ -19,6 +60,7 @@ pub struct Transport {
 pub struct Lan {
     pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
+    pub management_authorizer: Option<Authorizer>,
     pub account_private: weft_core::account_private::Authorizer,
     pub receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     pub retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
@@ -64,6 +106,14 @@ impl Transport {
         };
         let router = match lan.retention {
             Some(retention) => retention.register(router),
+            None => router,
+        };
+        let router = match lan.management_authorizer {
+            Some(authorize) => Arc::new(trove_management::rpc::Rpc::new(
+                management.clone(),
+                authorize,
+            ))
+            .register(router),
             None => router,
         };
         let local_router = weft_core::rpc::router(weft_core::rpc::Handler::AccountPrivateOwner {

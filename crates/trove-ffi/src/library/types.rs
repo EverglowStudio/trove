@@ -60,6 +60,8 @@ pub struct LibraryMediaInfo {
 /// Completion facts, including cleanup errors, retained for every close observer.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LibraryCloseReport {
+    /// Independent Capture completion; None when no Capture start was admitted.
+    pub capture: Option<super::CaptureCloseReport>,
     pub first_error: Option<LibraryError>,
     pub cleanup_errors: Vec<LibraryError>,
     pub media_drained: bool,

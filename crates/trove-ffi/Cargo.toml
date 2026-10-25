@@ -23,6 +23,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 
 [target.'cfg(unix)'.dependencies]
+trove-management = { path = "../trove-management" }
+trove-browser-contract = { path = "../trove-browser-contract" }
+weft-plugin-host.workspace = true
 trove-host = { path = "../trove-host" }
 weft-file-host.workspace = true
 weft-file-cache.workspace = true
