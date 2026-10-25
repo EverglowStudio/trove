@@ -15,10 +15,10 @@ a separately prepared corpus, without requiring access to those reports.
 
 | Actual coverage | Weft source | Result / evidence |
 | --- | --- | --- |
-| Original Web host regression | `3433a170` | 18 passed in `browser-short-01/browser-report.json`; that diagnostic run then failed the first R1 case and left 20 cases unexecuted |
+| Original Web host regression | `3433a170` | 18 passed in `browser-short-01/browser-report.json`; that diagnostic run then failed the first renewal-body cancellation case and left 20 cases unexecuted |
 | Native frames, exact PTS seek, rates, MSE audio, WebVTT, fixed renewal, large source, typed errors and budgets | `35adb540` | 13/13, browser duration 26.389 s, `browser-video-02/browser-report.json` |
-| R1-01 body cancellation/Io/Integrity and R1-02 pre-allocation admission | `35adb540` | First five cases passed in `central-04/browser-report.json`; the later remove-observer failure did not make that entire run pass |
-| R1-03 native remove windows | `35adb540` | 3/3, command 14.747 s, `browser-remove-06/`; real completion/dispose timeline, no early lease loss or remove abort |
+| Body cancellation/Io/Integrity and pre-allocation admission | `35adb540` | First five cases passed in `central-04/browser-report.json`; the later remove-observer failure did not make that entire run pass |
+| Native remove windows | `35adb540` | 3/3, command 14.747 s, `browser-remove-06/`; real completion/dispose timeline, no early lease loss or remove abort |
 | Real pause and renewal | `35adb540` | 1/1, paused 301,207 ms, command 312.542 s, `browser-long-01/`; actual 401 → POST 200 → 206 and a presented renewed GOP |
 | EOF and removal regression | `8d30d715` | EOF 2/2 (command 28.231 s), remove 3/3 (10.744 s), `browser-eof-01/`; formal receipt check, typecheck, contract and production builds also passed |
 | Production Chrome and Safari | `8d30d715` | Real native file picker, MKV Finished, visible seek, replay to Finished, Closed / All clear; `cua-eof-01/observations.json` |
@@ -221,7 +221,7 @@ the original 18 assertions or timeout.
 No decoder/GPU heap bound, hardware decoding guarantee, 8K/high-bit-depth/B-frame
 matrix, professional subtitle rendering or production server integration is
 claimed. Safari evidence is limited to the production MKV sequence above. The
-sole R1 found no P0, three P1 issues and one P2 backlog item. The coordinator
+independent review found no P0, three P1 issues and one P2 backlog item. The coordinator
 selected all three P1 repairs and verified their eight focused contracts across
 the recorded runs; no second review was started.
 
@@ -231,12 +231,12 @@ timestamp/codec priming and reliable audio/video drift measurement are not cover
 by the tone-selection observer. The tests establish decoded track choice, not a
 general synchronization performance claim.
 
-## Selected R1 repairs and contracts
+## Selected repairs and contracts
 
 `e2e/video-review.spec.ts` adds eight focused real-browser contracts, without
 changing the original 18 Web host assertions or any existing timeout:
 
-- R1-01: renewal returns 200 headers plus one byte and hangs in a real body read.
+- Renewal-body cancellation: renewal returns 200 headers plus one byte and hangs in a real body read.
   Closing must disconnect HTTP, drain the reader and close without Integrity.
   A separately released socket interruption must retain Io; actual invalid UTF-8
   and invalid JSON bodies must retain Integrity, including after close. The
@@ -247,7 +247,7 @@ changing the original 18 Web host assertions or any existing timeout:
   calls and terminal backend reports are observed with their real errors and
   Rust state/generation/sequence, in a 64-event log with an explicit drop count;
   no return value, exception or backend report is fabricated.
-- R1-02: the hashed media fixture 1080p MP4 retains media offsets by replacing its original
+- Pre-allocation admission: the hashed media fixture 1080p MP4 retains media offsets by replacing its original
   `moov` with an equal-size `free` box. Its original movie children move to a tail
   `moov` with an extended-size header and a valid 64 MiB `free` child. The real
   range path must reach that header, return Busy before its payload, and never
@@ -255,7 +255,7 @@ changing the original 18 Web host assertions or any existing timeout:
   calls the actual constructors; it neither rejects nor changes allocation.
   This is a JS byte-allocation observation, not total browser/native/Wasm/GPU
   memory. The old large top-level `free` sample remains a separate lazy-read case.
-- R1-03: clear/evict invoke real `SourceBuffer.remove`, then issue a replacement
+- Native remove windows: clear/evict invoke real `SourceBuffer.remove`, then issue a replacement
   seek or close inside that call while native `updating` is true. The observer
   installs completion listeners before `addSourceBuffer` returns to production;
   a capture listener registered inside `remove` does not guarantee that ordering
@@ -288,7 +288,7 @@ unknown-size clusters are refused. Large ISO media payloads still use sparse
 header/range reads. See the actual Weft adapter README for the full admission and
 retention budget; parser object/GPU/decoder heap remains unknown.
 
-R1-B01's repeated-target seek oracle remains P2 backlog: it does not bind the
+The repeated-target seek oracle remains P2 backlog: it does not bind the
 cached lastSeek value to the newly requested generation/sequence. Existing rate
 tests cannot by themselves prove completion of every repeated target. This work
 does not change that helper or claim fresh evidence for a repeated target; the

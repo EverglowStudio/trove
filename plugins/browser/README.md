@@ -1,7 +1,7 @@
 # Browser file provider
 
 The standalone SDK, host and route dependencies are fixed to Weft
-`8c44a61b142313acea566773064422a68c173194` in the manifest and lockfile.
+`c6ddd64bac9f6a4a6b7d458f56971c1ef6865944` in the manifest and lockfile.
 Historical validation of `1509fae2c9aaaaea6d335ad0123052a4b4eea78c` passed
 1 unit, 2 real UDS and 10 HTTP contracts plus strict all-target
 Clippy on 2026-10-09. Existing Capture product evidence retains its original

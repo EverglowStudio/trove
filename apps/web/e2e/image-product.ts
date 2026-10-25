@@ -1,7 +1,7 @@
 import type { Page } from "playwright/test";
 import { expect } from "./fixtures.ts";
 
-/** Real M08 canvas, typed state and M02 quadrant pixels; no synthetic Opened. */
+/** Real image canvas, typed state and quadrant pixels; no synthetic Opened. */
 export async function visibleRgbImage(page: Page): Promise<void> {
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Submitted");
   const canvas = page.locator(".native-surface > canvas");

@@ -2,15 +2,13 @@
 //! The actual NAS modules, original Management joins and an explicit fresh PG fixture.
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
+#[path = "../src/bin/host_support/mod.rs"]
+mod host_support;
 #[path = "../src/bin/trove-nas/layout.rs"]
 mod layout;
-#[path = "p19_support/mod.rs"]
+#[path = "host_support/mod.rs"]
 #[allow(dead_code)]
 mod nas_fixture;
-#[path = "../src/bin/p19_support/mod.rs"]
-mod p19_support;
-#[path = "../src/bin/p19_writeback/mod.rs"]
-pub mod p19_writeback;
 #[path = "../src/bin/trove-nas-mount/pair.rs"]
 mod pair;
 #[allow(dead_code)]
@@ -25,6 +23,8 @@ mod runtime;
 mod schema;
 #[path = "../src/bin/trove-nas/transport.rs"]
 mod transport;
+#[path = "../src/bin/writeback/mod.rs"]
+pub mod writeback;
 
 use connectrpc::{RequestContext, client::CallOptions};
 use placement_support::{Harness, WAIT};
@@ -370,7 +370,7 @@ async fn nas_pg_retention_is_opt_in_scoped_durable_and_reopens() {
     same.retention.as_mut().unwrap().execution_node_id = f.request.target_node_id.clone();
     assert!(matches!(
         NasHost::open(same).await,
-        Err(p19_support::Error::Invalid(
+        Err(host_support::Error::Invalid(
             "NAS retention requires a distinct source node"
         ))
     ));
@@ -388,7 +388,7 @@ async fn nas_pg_retention_is_opt_in_scoped_durable_and_reopens() {
     wrong_pair.retention.as_mut().unwrap().source_pair_file = path;
     assert!(matches!(
         NasHost::open(wrong_pair).await,
-        Err(p19_support::Error::Invalid(_))
+        Err(host_support::Error::Invalid(_))
     ));
 
     // Fail after Pair.save, then reopen the same root to prove startup drains it.
@@ -397,7 +397,7 @@ async fn nas_pg_retention_is_opt_in_scoped_durable_and_reopens() {
     failed_bind.listen = occupied.local_addr().unwrap();
     assert!(matches!(
         NasHost::open(failed_bind).await,
-        Err(p19_support::Error::Io {
+        Err(host_support::Error::Io {
             operation: "bind TLS listener",
             ..
         })
@@ -553,10 +553,10 @@ async fn nas_pg_retention_is_opt_in_scoped_durable_and_reopens() {
     f.close().await;
 }
 
-fn management_failure(error: &p19_support::Error) -> &trove_management::Failure {
+fn management_failure(error: &host_support::Error) -> &trove_management::Failure {
     match error {
-        p19_support::Error::ManagementClose(failure) => failure,
-        p19_support::Error::Cleanup { cause, .. } => management_failure(cause),
+        host_support::Error::ManagementClose(failure) => failure,
+        host_support::Error::Cleanup { cause, .. } => management_failure(cause),
         _ => panic!("expected retained typed Management close failure"),
     }
 }

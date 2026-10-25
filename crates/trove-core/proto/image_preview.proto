@@ -39,7 +39,7 @@ message ThumbnailRequest {
   FileVersion expected = 3;
 }
 
-// Frame 0, recipe 1, existing M10 Tile; no arbitrary JobKey or tools.
+// Frame 0, recipe 1, existing Tile operation; no arbitrary JobKey or tools.
 message TileRequest {
   string workspace_id = 1;
   string source_item_id = 2;
@@ -61,7 +61,7 @@ message PreviewOperation {
 
 message ReadyPreview {
   string output_item_id = 1;
-  // Exact persisted P12 ItemFile; its MIME may be application/octet-stream.
+  // Exact persisted ItemFile; its MIME may be application/octet-stream.
   FileVersion published_file = 2;
   string recipe_key = 3;
   uint32 recipe_version = 4; // Exactly 1.
@@ -118,7 +118,7 @@ message PreviewFailure {
   repeated PreviewFailureCode cleanup = 2;
 }
 
-// Emitted only after owned M10/P12 cleanup and process reap have settled.
+// Emitted only after owned media derivation and ingest cleanup and process reap have settled.
 // Outcome kind must match operation.request; failed cleanup is never Ready.
 message PreviewFinished {
   PreviewOperation operation = 1;

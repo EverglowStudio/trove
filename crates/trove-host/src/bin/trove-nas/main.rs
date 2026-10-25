@@ -2,15 +2,12 @@
 #[cfg(unix)]
 mod config;
 #[cfg(unix)]
+#[path = "../host_support/mod.rs"]
+mod host_support;
+#[cfg(unix)]
 mod image_tools;
 #[cfg(unix)]
 mod layout;
-#[cfg(unix)]
-#[path = "../p19_support/mod.rs"]
-mod p19_support;
-#[cfg(unix)]
-#[path = "../p19_writeback/mod.rs"]
-pub mod p19_writeback;
 #[cfg(unix)]
 #[path = "../trove-nas-mount/pair.rs"]
 mod pair;
@@ -21,17 +18,20 @@ mod runtime;
 #[cfg(unix)]
 mod schema;
 #[cfg(unix)]
-#[path = "../p19_support/signals.rs"]
+#[path = "../host_support/signals.rs"]
 mod signals;
 #[cfg(unix)]
 mod transport;
 #[cfg(unix)]
 mod video_tools;
+#[cfg(unix)]
+#[path = "../writeback/mod.rs"]
+pub mod writeback;
 
 #[cfg(unix)]
 use {
     clap::{Parser, Subcommand},
-    p19_support::{Error, Result},
+    host_support::{Error, Result},
     runtime::NasHost,
     signals::Signals,
 };

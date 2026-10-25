@@ -4,7 +4,7 @@ fn main() {
         .files(&["proto/writeback.proto"])
         .includes(&["proto"])
         .generate_json(true)
-        .include_file("p19_writeback.rs")
+        .include_file("writeback.rs")
         .compile()
         .expect("generate Trove writeback receiver protocol");
     // Generate only retention; imported message modules reuse their original crates.

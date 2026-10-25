@@ -1,5 +1,5 @@
 //! Explicit fixed-scope retention on the original NAS Owner and LAN bearer.
-use crate::p19_support::{Error, Result};
+use crate::host_support::{Error, Result};
 use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;

@@ -1,4 +1,4 @@
-use crate::p19_support::{Error, Result, private_file};
+use crate::host_support::{Error, Result, private_file};
 #[path = "execution.rs"]
 pub mod execution;
 use serde::Deserialize;
@@ -24,7 +24,7 @@ pub struct Config {
     pub routes: Option<Routes>,
     pub retention: Option<super::retention::Config>,
     pub execution: Option<execution::Config>,
-    pub writeback: Option<crate::p19_writeback::config::ReceiverConfig>,
+    pub writeback: Option<crate::writeback::config::ReceiverConfig>,
 }
 
 #[derive(Clone, Deserialize)]

@@ -1,5 +1,5 @@
 use super::{config::execution, layout::Layout, runtime::Completion};
-use crate::p19_support::{Error, Result};
+use crate::host_support::{Error, Result};
 use futures::FutureExt;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tracing::instrument::WithSubscriber;
@@ -20,7 +20,7 @@ pub struct Lan {
     pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
     pub account_private: weft_core::account_private::Authorizer,
-    pub receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
+    pub receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     pub retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
     pub execution: Option<execution::Controls>,
     pub preview: Option<Arc<trove_host::image_preview::ImagePreview>>,

@@ -4,7 +4,7 @@ use super::{
     schema,
     transport::{Endpoints, Transport},
 };
-use crate::p19_support::{Error, Result};
+use crate::host_support::{Error, Result};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -47,7 +47,7 @@ struct Services {
     preview: Option<Arc<ImagePreview>>,
     remux: Option<Arc<RemoteRemux>>,
     transport: Option<Transport>,
-    receiver: Option<Arc<crate::p19_writeback::receiver::Receiver>>,
+    receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     mac_pair: Option<crate::pair::Pair>,
     retention_pair: Option<crate::pair::Pair>,
     execution_pairs: Vec<crate::pair::Pair>,
@@ -141,7 +141,7 @@ impl NasHost {
             .as_ref()
             .map(|t| t.endpoints.clone())
     }
-    pub fn receiver(&self) -> Option<Arc<crate::p19_writeback::receiver::Receiver>> {
+    pub fn receiver(&self) -> Option<Arc<crate::writeback::receiver::Receiver>> {
         self.services.receiver.clone()
     }
 
@@ -328,7 +328,7 @@ impl Services {
                 // Original Pair starts bidirectional metadata synchronization and restores on reopen.
                 // It is not a pre-sync expected-node identity gate.
                 pair.save(owner).await?;
-                self.receiver = Some(crate::p19_writeback::receiver::Receiver::start(
+                self.receiver = Some(crate::writeback::receiver::Receiver::start(
                     owner.clone(),
                     writeback.clone(),
                     pair.pairing_id().to_owned(),

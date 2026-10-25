@@ -57,7 +57,7 @@ call cancellation drops the lazy body; no provider producer task is detached.
 
 The optional `route-context` feature exposes
 `encode_ingest_context(&Capture, &weft_route_client::RouteLease, now_ms)`.
-It uses the exact ea4fd0bf333e62de5a5facf2d5cef42c34f5a93f route-client revision,
+It uses the exact route-client revision fixed in [Cargo.toml](Cargo.toml),
 validates the Capture envelope/lifetime and complete lease, checks the provider
 namespace, and serializes only `{version: 1, capture, route}`. It never acquires
 a permit or constructs an invocation. The owner supplies the lease from its

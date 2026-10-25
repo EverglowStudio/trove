@@ -138,7 +138,7 @@ Expected node and service generation are checked before receiving file bytes and
 before ACK. Existing metadata synchronization reopen may restore metadata synchronization before those
 checks. This is **not a metadata zero-traffic identity gate**. The Mac and NAS
 nodes, workspace and mount are fixed; another authenticated node is not an
-automatic substitute. See the [exact ACK protocol](../p19_writeback/README.md)
+automatic substitute. See the [exact ACK protocol](../writeback/README.md)
 and [Mac listener configuration](../trove-nas-mount/README.md).
 
 ## Explicit retention target (retention, source preparation)
@@ -230,11 +230,11 @@ integration must keep those increments and their exact verified dependency pin.
 
 ## Central contract
 
-`tests/p19_nas_contract.rs` and its direct support import the exact binary modules,
+`tests/nas_host_contract.rs` and its direct support import the exact binary modules,
 not a replacement service. Run only against a new empty local PostgreSQL fixture:
 
 ```sh
-cargo test -p trove-host --features nas --test p19_nas_contract \
+cargo test -p trove-host --features nas --test nas_host_contract \
   -- --ignored --test-threads=1
 ```
 

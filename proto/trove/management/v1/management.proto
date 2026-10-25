@@ -303,7 +303,7 @@ enum IngestState {
   INGEST_STATE_UNOBSERVED = 1;
   INGEST_STATE_RUNNING = 2;
   INGEST_STATE_DRAINING = 3;
-  INGEST_STATE_SUCCEEDED = 4; // P12 only, never outer execution success.
+  INGEST_STATE_SUCCEEDED = 4; // weft-ingest only, never outer execution success.
   INGEST_STATE_INTERRUPTED = 5;
   INGEST_STATE_FAILED = 6;
 }
@@ -363,7 +363,7 @@ message TaskStage {
   TaskUnit unit = 4;
   TaskTotalKind total_kind = 5;
   TaskStageState stage_state = 6;
-  // Provider: scoped to Invocation; P12: scoped to this admitted run.
+  // Provider: scoped to Invocation; weft-ingest: scoped to this admitted run.
   uint64 stage_instance = 7;
 }
 message ProgressInvocation {
@@ -379,7 +379,7 @@ message ProviderProgress {
   ProviderObservationState availability = 4;
   bool finished = 5; // Lease closure, never business success.
 }
-// The original Management Failure's Connect/gRPC code, not a P12 outcome.
+// The original Management Failure's Connect/gRPC code, not a weft-ingest outcome.
 enum TaskErrorCode {
   TASK_ERROR_CODE_UNSPECIFIED = 0;
   TASK_ERROR_CODE_CANCELED = 1;
@@ -508,7 +508,7 @@ message IntegrationMaterial { IntegrationFormat format = 1; IntegrationDigest sc
 message IntegrationExecution { IntegrationBinding binding = 1; IntegrationStatePart source = 2; IntegrationStatePart selection = 3; }
 
 // Invocation-local plugin context, the existing Start/Action context contract.
-// Never a ScanStep/Decision/P12 DTO, credential reference, durable result or log.
+// Never a ScanStep/Decision/weft-ingest DTO, credential reference, durable result or log.
 message ScanCallOptions { RouteChoice route = 1; bytes context_json = 2; }
 message ScanHeadPin { uint32 slot = 1; string scope_id = 2; uint64 old_revision = 3; }
 message ScanPrepare {
@@ -792,7 +792,7 @@ message ExternalReceipt {
 message ExternalOperations { repeated ExternalReceipt operations = 1; optional string next = 2; }
 message ExternalPublication { PublicationSubmitJob request = 1; ExternalReadyVersion ready = 2; PublicationJobRecord job = 3; PublicationTarget proof = 4; PublicationCompleted completed = 5; }
 
-// Exact P12/Item projections for public Management results; shared by consumers.
+// Exact weft-ingest/Item projections for public Management results; shared by consumers.
 // These do not implement another job state machine or publish API.
 message PublicationJobKey { string namespace = 1; string command_id = 2; }
 message PublicationItemSpace { string app_id = 1; string workspace_id = 2; }

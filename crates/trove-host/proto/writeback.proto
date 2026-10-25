@@ -44,7 +44,7 @@ service WritebackReceiver {
   rpc ReceivePublished(ReceivePublishedRequest) returns (ReceivePublishedReply);
 }
 
-// Mac-local observations. Neither method receives files or acknowledges P15.
+// Mac-local observations. Neither method receives files or acknowledges writeback.
 enum WritebackPhase {
   UNSPECIFIED = 0;
   INITIALIZING = 1;
@@ -83,7 +83,7 @@ message CurrentPage {
 }
 message AcknowledgedObservation {
   uint64 sequence = 1;
-  // Appended only after verification and the original exact P15 ACK succeed.
+  // Appended only after verification and the original exact writeback ACK succeed.
   ReceivedPublished received = 2;
 }
 message ObservationGap {

@@ -15,7 +15,7 @@ message VideoSourceRequest {
   FileVersion expected = 3;
 }
 
-// Same three fields as the portable projection of the actual M10 fingerprint.
+// Same three fields as the portable projection of the actual tool fingerprint.
 message ToolFingerprint {
   string version = 1;
   string executable_blake3 = 2;
@@ -74,7 +74,7 @@ message RemoteRemuxOperation {
 
 message ReadyRemux {
   string output_item_id = 1;
-  // Exact persisted P12 ItemFile, before the media layer applies video/mp4.
+  // Exact persisted ItemFile, before the media layer applies video/mp4.
   FileVersion published_file = 2;
   string recipe_key = 3;
   uint32 recipe_version = 4; // Exactly 1.

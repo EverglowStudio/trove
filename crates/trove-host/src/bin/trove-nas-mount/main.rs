@@ -2,20 +2,20 @@
 #[cfg(target_os = "macos")]
 mod config;
 #[cfg(target_os = "macos")]
-#[path = "../p19_support/mod.rs"]
-mod p19_support;
-#[cfg(target_os = "macos")]
-#[path = "../p19_writeback/mod.rs"]
-pub mod p19_writeback;
+#[path = "../host_support/mod.rs"]
+mod host_support;
 #[cfg(target_os = "macos")]
 mod pair;
 #[cfg(target_os = "macos")]
-#[path = "../p19_support/signals.rs"]
+#[path = "../host_support/signals.rs"]
 mod signals;
+#[cfg(target_os = "macos")]
+#[path = "../writeback/mod.rs"]
+pub mod writeback;
 #[cfg(target_os = "macos")]
 use {
     clap::{Parser, Subcommand},
-    p19_support::{Error, Result},
+    host_support::{Error, Result},
     signals::Signals,
     trove_host::TroveHost,
 };
@@ -92,7 +92,7 @@ async fn execute(args: Args) -> Result<()> {
             return Ok(());
         }
         if let Some(writeback) = &config.writeback {
-            writeback_role = Some(p19_writeback::mac::MacRole::listen(
+            writeback_role = Some(writeback::mac::MacRole::listen(
                 host.clone(), writeback.clone(), weft_core::items::ItemSpaceKey {
                     app_id: "trove".into(), workspace_id: config.workspace_id.clone(),
                 }, config.mount_id.clone(), peer.pairing_id().to_owned(),

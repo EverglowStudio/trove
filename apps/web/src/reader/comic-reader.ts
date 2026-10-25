@@ -8,7 +8,7 @@ import type { ComicViewState } from "@trove/media-ui";
 export type { ComicViewState } from "@trove/media-ui";
 interface PageSurface { page: TroveComicPage; media: TroveMediaSession; image: BrowserImageView; }
 
-/** Materializes only M09's visible window. It never extracts or caches a book. */
+/** Materializes only the visible page window. It never extracts or caches a book. */
 export class BrowserComicReader {
   private comic: TroveComicSession | null = null;
   private stream: ReturnType<TroveComicSession["states"]> | null = null;

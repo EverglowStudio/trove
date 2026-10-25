@@ -99,7 +99,7 @@ message PlacementSnapshot {
 message Snapshot {
   PlacementSnapshot placement = 1;
   trove.management.v1.Job job = 2;
-  // Optional live owned failure. It is not invented from P12 state after restart.
+  // Optional live owned failure. It is not invented from ingest state after restart.
   trove.retention.v1.Failure execution_failure = 3;
 }
 message Finished {

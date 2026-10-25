@@ -1,5 +1,5 @@
 //! Explicit execution grants over the original NAS services and Pair lifetimes.
-use crate::p19_support::{Error, Result};
+use crate::host_support::{Error, Result};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use trove_host::{

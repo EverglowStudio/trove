@@ -1,5 +1,5 @@
 //! One explicit HTTPS peer feeds both metadata synchronization and fixed-version read cache. No SelectFile/pre-download.
-use crate::p19_support::{Error, Result, private_file};
+use crate::host_support::{Error, Result, private_file};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use weft_core::{

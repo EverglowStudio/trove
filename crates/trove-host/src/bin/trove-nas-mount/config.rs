@@ -1,4 +1,4 @@
-use crate::p19_support::{Error, Result, private_file};
+use crate::host_support::{Error, Result, private_file};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -27,7 +27,7 @@ pub struct Config {
     pub staging_bytes: u64,
     pub root_wait_seconds: u64,
     pub log_filter: String,
-    pub writeback: Option<crate::p19_writeback::config::MacConfig>,
+    pub writeback: Option<crate::writeback::config::MacConfig>,
 }
 
 impl Config {

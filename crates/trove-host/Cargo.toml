@@ -23,13 +23,13 @@ name = "trove-nas-mount"
 path = "src/bin/trove-nas-mount/main.rs"
 
 [[test]]
-name = "p19_nas_contract"
-path = "tests/p19_nas_contract.rs"
+name = "nas_host_contract"
+path = "tests/nas_host_contract.rs"
 required-features = ["nas"]
 
 [[test]]
-name = "p19_writeback_contract"
-path = "tests/p19_writeback_contract.rs"
+name = "writeback_contract"
+path = "tests/writeback_contract.rs"
 required-features = ["nas"]
 
 [build-dependencies]
