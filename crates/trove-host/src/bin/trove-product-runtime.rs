@@ -12,7 +12,7 @@ fn main() -> std::process::ExitCode {
     };
 
     #[derive(Parser)]
-    #[command(about = "Run a fixed Trove artifact through the P20 request-FD contract")]
+    #[command(about = "Run a fixed Trove artifact through the product runtime request-FD contract")]
     struct Args {
         #[arg(long)]
         product_runtime_request_fd: i32,

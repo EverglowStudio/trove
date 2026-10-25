@@ -228,8 +228,8 @@ final class MediaUIContracts: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(15)
         while !predicate() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for real M11 source, decoder or drain")
-                throw NSError(domain: "M11", code: 1)
+                XCTFail("Timed out waiting for real media source, decoder or drain")
+                throw NSError(domain: "MediaUIContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))
         }

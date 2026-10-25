@@ -127,7 +127,7 @@ export async function libraryHttp(upstream: string) {
   });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   const address = server.address();
-  if (!address || typeof address === "string") throw new Error("M12 HTTP fault server has no TCP address.");
+  if (!address || typeof address === "string") throw new Error("Library media HTTP fault server has no TCP address.");
   return {
     url: `http://127.0.0.1:${address.port}`, rows,
     arm(fault: Fault, range: string) { armed = { fault, range }; },

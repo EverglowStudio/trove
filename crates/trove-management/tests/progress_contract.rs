@@ -11,7 +11,37 @@ use weft_plugin_sdk::{CancellationToken, Server};
 mod replacement;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_p12_completed_row_stays_nonterminal_until_completion_and_route_drain() {
+async fn job_progress_cli_reads_one_typed_snapshot_without_starting_job() {
+    let h = Harness::open().await;
+    let command = submit(&h, "file").await;
+    let before = h.management.job(&command).await.unwrap();
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let expected = client
+        .get_job_progress(JobKey {
+            command_id: command.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(expected.state, TaskState::Unobserved);
+    assert!(expected.result.is_none());
+    let output = h.cli(&["job", "progress", &command], &[]).await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let snapshot: JobProgress = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(snapshot, expected);
+    let mut expected_stdout = serde_json::to_vec(&expected).unwrap();
+    expected_stdout.push(b'\n');
+    assert_eq!(output.stdout, expected_stdout);
+    assert_eq!(h.management.job(&command).await.unwrap(), before);
+    route_counts(&h, 0, 0).await;
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_ingest_completed_row_stays_nonterminal_until_completion_and_route_drain() {
     use std::sync::Arc;
     for fail in [false, true] {
         let reached = Arc::new(tokio::sync::Semaphore::new(0));
@@ -183,7 +213,7 @@ async fn real_provider_resolve_stages_writer_receipts_connect_and_observer_drop(
         ..Default::default()
     };
     let mut remote = client.watch_job_progress(key.clone()).await.unwrap();
-    // P12 resolves the unbound root, then resolves the pinned file before Read.
+    // ingest resolves the unbound root, then resolves the pinned file before Read.
     // Each real invocation resets its stages and carries its own lease.
     let mut previous_lease = None;
     for expected_target in [false, true] {

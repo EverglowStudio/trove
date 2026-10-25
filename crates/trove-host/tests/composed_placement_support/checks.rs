@@ -122,7 +122,7 @@ pub(super) async fn publications(
         let record = jobs.query(&published.publication.key).await?;
         let weft_ingest::JobRecord::Full(job) = &record else {
             return Err(Box::new(Check(
-                "full original and derived P12 rows required",
+                "full original and derived ingest rows required",
             )));
         };
         assert_eq!(job.state, weft_ingest::JobState::Completed);
@@ -140,7 +140,7 @@ pub(super) async fn publications(
         logical(host, published).await?;
         records.push(record);
     }
-    Ok(records.try_into().expect("two actual P12 records"))
+    Ok(records.try_into().expect("two actual ingest records"))
 }
 
 impl Fixture {

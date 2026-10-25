@@ -31,7 +31,7 @@ fn check(condition: bool, message: &str) -> Result<()> {
 }
 
 #[derive(Parser)]
-#[command(about = "P21 real Trove metadata: one seed, probe or raw-audit process")]
+#[command(about = "Library scale real Trove metadata: one seed, probe or raw-audit process")]
 struct Args {
     #[arg(long)]
     library_root: PathBuf,
@@ -183,7 +183,7 @@ pub async fn main() -> ExitCode {
     match run(Args::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("P21: {error}");
+            eprintln!("Library scale: {error}");
             ExitCode::FAILURE
         }
     }

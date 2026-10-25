@@ -16,13 +16,13 @@ test.describe.configure({ mode: "serial" });
 test.use({ trace: "off", screenshot: "off", video: "off", deviceScaleFactor: 2, viewport: { width: 1800, height: 1500 } });
 test.afterEach(async ({ page }) => {
   await page.evaluate(async () => {
-    window.__m13ThumbnailGuard?.dispose(); window.__m13ThumbnailGuard = null;
-    window.__m13ThumbnailMedia?.dispose(); window.__m13ThumbnailMedia = null;
+    window.__libraryContractThumbnailGuard?.dispose(); window.__libraryContractThumbnailGuard = null;
+    window.__libraryContractThumbnailMedia?.dispose(); window.__libraryContractThumbnailMedia = null;
     await window.__troveLibrary?.close();
   });
 });
 
-test("M13 four visible Library thumbnails keep real pixels through self-publication and scroll", async ({ page, input }) => {
+test("four visible Library thumbnails keep real pixels through self-publication and scroll", async ({ page, input }) => {
   test.setTimeout(8 * 240_000 + 60_000);
   await bootLibrary(page, input.roi);
   await thumbnailFolder(page, input);
@@ -32,15 +32,15 @@ test("M13 four visible Library thumbnails keep real pixels through self-publicat
     const view = library.snapshot().thumbnails;
     const layer = window.__troveLibrary.inspect().thumbnails!.layers.find(layer => layer.visible)!;
     const index = view.rows.findIndex(row => JSON.stringify([row.source.itemId, row.source.entryId]) === layer.key);
-    window.__m13ThumbnailGuard = library.thumbnail(view.visibleEpoch, index);
-    window.__m13ThumbnailCanvas = document.querySelector<HTMLCanvasElement>(`[data-library-item="${view.rows[index]!.source.itemId}"] .library-thumbnail-layer canvas`);
+    window.__libraryContractThumbnailGuard = library.thumbnail(view.visibleEpoch, index);
+    window.__libraryContractThumbnailCanvas = document.querySelector<HTMLCanvasElement>(`[data-library-item="${view.rows[index]!.source.itemId}"] .library-thumbnail-layer canvas`);
     return { id: view.rows[index]!.source.itemId, hash: layer.info.file.hash, submissions: window.__troveLibrary.inspect().thumbnails!.counts.submissions };
   });
   const all = await readyThumbnails(page, 4);
   expect(all.counts.submissions).toBe(first.submissions);
   const retained = await page.evaluate(id => {
-    window.__m13ThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch);
-    return document.querySelector(`[data-library-item="${id}"] .library-thumbnail-layer canvas`) === window.__m13ThumbnailCanvas;
+    window.__libraryContractThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch);
+    return document.querySelector(`[data-library-item="${id}"] .library-thumbnail-layer canvas`) === window.__libraryContractThumbnailCanvas;
   }, first.id);
   expect(retained).toBe(true);
   for (const row of all.snapshot.rows) {
@@ -50,9 +50,9 @@ test("M13 four visible Library thumbnails keep real pixels through self-publicat
   await page.getByTestId("library-entries").evaluate(list => { list.scrollTop = list.scrollHeight; });
   const scrolled = await readyThumbnails(page, 1);
   expect(scrolled.snapshot.rows.some(row => row.source.itemId === first.id)).toBe(false);
-  expect(await page.evaluate(() => window.__m13ThumbnailCanvas!.isConnected)).toBe(false);
+  expect(await page.evaluate(() => window.__libraryContractThumbnailCanvas!.isConnected)).toBe(false);
   const oldGuard = await page.evaluate(() => {
-    try { window.__m13ThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch); return null; }
+    try { window.__libraryContractThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch); return null; }
     catch (error) { return error && typeof error === "object" && "variant" in error ? error.variant : "Unexpected"; }
   });
   expect(oldGuard).toBe("Cancelled");
@@ -62,7 +62,7 @@ test("M13 four visible Library thumbnails keep real pixels through self-publicat
   await assertThumbnailDrain(page);
 });
 
-test("M13 real ROI foreground yields a thumbnail while its renderer and lease pump drain", async ({ page, input }) => {
+test("real ROI foreground yields a thumbnail while its renderer and lease pump drain", async ({ page, input }) => {
   test.setTimeout(8 * 240_000 + 60_000);
   await bootLibrary(page, input.roi);
   await thumbnailFolder(page, input);
@@ -90,7 +90,7 @@ test("M13 real ROI foreground yields a thumbnail while its renderer and lease pu
   await assertThumbnailDrain(page);
 });
 
-test("M13 held real thumbnail bytes detach and drain on Library close", async ({ page, input, http }) => {
+test("held real thumbnail bytes detach and drain on Library close", async ({ page, input, http }) => {
   test.setTimeout(7 * 240_000 + 60_000);
   await bootLibrary(page, input.roi, http.url);
   await thumbnailFolder(page, input);
@@ -115,7 +115,7 @@ test("M13 held real thumbnail bytes detach and drain on Library close", async ({
   await expect.poll(() => http.inspect()).toMatchObject({ held: false, active: 0 });
 });
 
-test("M13 thumbnail full-file watch guard retains VersionChanged without automatic retry", async ({ page, input }) => {
+test("thumbnail full-file watch guard retains VersionChanged without automatic retry", async ({ page, input }) => {
   test.setTimeout(7 * 240_000 + 60_000);
   await bootLibrary(page, input.roi);
   await thumbnailFolder(page, input);
@@ -124,14 +124,14 @@ test("M13 thumbnail full-file watch guard retains VersionChanged without automat
     const library = window.__troveLibrary.library()!;
     const view = library.snapshot();
     const index = view.thumbnails.rows.findIndex(row => row.source.itemId === id);
-    window.__m13ThumbnailGuard = library.thumbnail(view.thumbnails.visibleEpoch, index);
+    window.__libraryContractThumbnailGuard = library.thumbnail(view.thumbnails.visibleEpoch, index);
     return { file: view.thumbnails.rows[index]!.source.file!, submissions: window.__troveLibrary.inspect().thumbnails!.counts.submissions };
   }, input.roi.giant.itemId);
   try {
     await changeRoiSource(input.roi, true);
     await expect.poll(() => page.evaluate(id => window.__troveLibrary.library()!.snapshot().thumbnails.rows.find(row => row.source.itemId === id)?.error?.variant, input.roi.giant.itemId), { timeout: 240_000 }).toBe("VersionChanged");
     const observed = await page.evaluate(() => {
-      try { window.__m13ThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch); return null; }
+      try { window.__libraryContractThumbnailGuard!.ensureCurrent(window.__troveLibrary.library()!.snapshot().thumbnails.visibleEpoch); return null; }
       catch (error) { return error && typeof error === "object" && "variant" in error ? error.variant : "Unexpected"; }
     });
     expect(observed).toBe("VersionChanged");

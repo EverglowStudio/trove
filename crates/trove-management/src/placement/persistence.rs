@@ -193,7 +193,7 @@ async fn check_publication(
         JobStore::query_connection(connection, &file.publication.key).await?
     else {
         return Err(Error::Evidence(
-            "placement requires retained detailed P12 publication",
+            "placement requires retained detailed ingest publication",
         ));
     };
     if job.request != file.publication
@@ -214,7 +214,7 @@ async fn check_publication(
     let published = target
         .publication
         .as_ref()
-        .ok_or(Error::Evidence("P12 publication receipt missing"))?;
+        .ok_or(Error::Evidence("ingest publication receipt missing"))?;
     if target.source != file.target
         || target.item_id.as_ref() != Some(&file.item_id)
         || target
@@ -228,7 +228,7 @@ async fn check_publication(
         || published.object.file.as_ref() != Some(&file.file)
     {
         return Err(Error::Evidence(
-            "P12 publication receipt conflicts with artifact",
+            "ingest publication receipt conflicts with artifact",
         ));
     }
     Ok(())

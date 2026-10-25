@@ -15,7 +15,7 @@ test.describe.configure({ mode: "serial" });
 test.use({ trace: "off", screenshot: "off", video: "off", deviceScaleFactor: 2, viewport: { width: 1800, height: 1500 } });
 test.afterEach(async ({ page }) => { await page.evaluate(async () => { await window.__troveLibrary?.close(); }); });
 
-test("M13 real giant TIFF Preview, two native ROI outputs, reuse and return to original", async ({ page, input }) => {
+test("real giant TIFF Preview, two native ROI outputs, reuse and return to original", async ({ page, input }) => {
   // Six real control operations plus startup/owned cleanup; product deadlines stay unchanged.
   test.setTimeout(6 * 240_000 + 60_000);
   await bootLibrary(page, input);
@@ -46,7 +46,7 @@ test("M13 real giant TIFF Preview, two native ROI outputs, reuse and return to o
   await closeLibrary(page);
 });
 
-test("M13 actual oriented sources 5–8 place full PNG outputs at DPR2", async ({ page, input }) => {
+test("actual oriented sources 5–8 place full PNG outputs at DPR2", async ({ page, input }) => {
   // Four independently provisioned images, each Preview plus two real ROI operations.
   test.setTimeout(12 * 240_000 + 120_000);
   await bootLibrary(page, input);
@@ -62,7 +62,7 @@ test("M13 actual oriented sources 5–8 place full PNG outputs at DPR2", async (
   await closeLibrary(page);
 });
 
-test("M13 stale actual HTTP output never attaches and owned close drains the held body", async ({ page, input, http }) => {
+test("stale actual HTTP output never attaches and owned close drains the held body", async ({ page, input, http }) => {
   test.setTimeout(4 * 240_000 + 60_000);
   await bootLibrary(page, input, http.url);
   await openRoiOriginal(page, input.giant, true);
@@ -96,7 +96,7 @@ test("M13 stale actual HTTP output never attaches and owned close drains the hel
   await closeLibrary(page);
 });
 
-test("M13 full ItemFile watch invalidation retains the exact first close cause", async ({ page, input }) => {
+test("full ItemFile watch invalidation retains the exact first close cause", async ({ page, input }) => {
   test.setTimeout(3 * 240_000 + 60_000);
   await bootLibrary(page, input);
   await openRoiOriginal(page, input.giant, true);

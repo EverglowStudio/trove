@@ -8,20 +8,20 @@ import type { Page } from "playwright/test";
 import type {} from "../src/contracts.ts";
 
 const corpus = process.env.TROVE_MEDIA_CORPUS;
-if (!corpus) throw new Error("Set TROVE_MEDIA_CORPUS to the prepared M02 corpus directory; contracts never generate media.");
+if (!corpus) throw new Error("Set TROVE_MEDIA_CORPUS to the prepared media fixture corpus directory; contracts never generate media.");
 const directory = resolve(corpus);
 const manifest = JSON.parse(readFileSync(resolve(directory, "manifest.json"), "utf8")) as {
   schema: number; status: string; samples: { identity: string; path: string; bytes: number; sha256: string }[];
 };
-if (manifest.schema !== 1 || manifest.status !== "inputs_prepared_formats_checked_not_product_validated") throw new Error("A completed M02 manifest is required.");
+if (manifest.schema !== 1 || manifest.status !== "inputs_prepared_formats_checked_not_product_validated") throw new Error("A completed media fixture manifest is required.");
 
 export function sample(identity: string) {
   const entry = manifest.samples.find(value => value.identity === identity);
-  if (!entry) throw new Error(`M02 sample is required: ${identity}`);
+  if (!entry) throw new Error(`media fixture sample is required: ${identity}`);
   const path = resolve(directory, entry.path);
   if (!path.startsWith(directory + sep)) throw new Error("Sample path escapes the corpus.");
   const bytes = readFileSync(path);
-  if (bytes.length !== entry.bytes || createHash("sha256").update(bytes).digest("hex") !== entry.sha256) throw new Error(`M02 sample hash/size mismatch: ${identity}`);
+  if (bytes.length !== entry.bytes || createHash("sha256").update(bytes).digest("hex") !== entry.sha256) throw new Error(`media fixture sample hash/size mismatch: ${identity}`);
   return { ...entry, path, data: bytes, etag: `"${entry.sha256}"` };
 }
 

@@ -76,7 +76,7 @@ pub async fn original(host: &TroveHost, key: &PlacementKey) -> PublishedFile {
     let weft_ingest::JobRecord::Full(job) =
         host.files().ingest().jobs().query(&key.job).await.unwrap()
     else {
-        panic!("full P12 required");
+        panic!("full ingest required");
     };
     assert_eq!(job.state, weft_ingest::JobState::Completed);
     let targets = host

@@ -198,8 +198,8 @@ From this directory, using an existing assigned cache (never concurrently
 with another worktree compiling this package):
 
 ```sh
-: "${V17_TARGET_DIR:?set the centrally assigned existing absolute target directory}"
-export CARGO_TARGET_DIR="$V17_TARGET_DIR"
+: "${EXTERNAL_EXAMPLE_TARGET_DIR:?set the centrally assigned existing absolute target directory}"
+export CARGO_TARGET_DIR="$EXTERNAL_EXAMPLE_TARGET_DIR"
 export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_NET_GIT_FETCH_WITH_CLI=true
 export WEFT_EXTERNAL_EXAMPLE_ARTIFACT=v17-http-uds-fixture
 cargo generate-lockfile --manifest-path Cargo.toml

@@ -35,7 +35,8 @@ fn placement_fixture() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn internal_initialize_and_open_release_after_fresh_ensure_with_absent_or_present_p15() {
+async fn internal_initialize_and_open_release_after_fresh_ensure_with_absent_or_present_writeback()
+{
     for (reopen, journal) in [(false, false), (true, false), (false, true), (true, true)] {
         let f = Fixture::new(false, reopen, None).await;
         let files = f.e.host.files();
@@ -149,7 +150,7 @@ async fn internal_initialize_and_open_release_after_fresh_ensure_with_absent_or_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn absent_p15_does_not_bypass_local_retention_or_live_file_use() {
+async fn absent_writeback_does_not_bypass_local_retention_or_live_file_use() {
     let f = Fixture::new(true, false, None).await;
     let control = f.control();
     let execution = control.release(&f.request.artifact.key).await.unwrap();
@@ -206,7 +207,7 @@ async fn absent_p15_does_not_bypass_local_retention_or_live_file_use() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_p15_layout_and_sql_failure_keep_typed_causes_and_local_bytes() {
+async fn invalid_writeback_layout_and_sql_failure_keep_typed_causes_and_local_bytes() {
     for malformed_tables in [false, true] {
         let f = Fixture::new(false, false, None).await;
         let files = f.e.host.files();
@@ -240,7 +241,7 @@ async fn invalid_p15_layout_and_sql_failure_keep_typed_causes_and_local_bytes() 
             .unwrap_err();
         let Error::Io(error) = &failure.cause else {
             panic!(
-                "expected the original typed P15 error, got {:?}",
+                "expected the original typed writeback error, got {:?}",
                 failure.cause
             );
         };
@@ -270,7 +271,7 @@ async fn invalid_p15_layout_and_sql_failure_keep_typed_causes_and_local_bytes() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn present_p15_still_decodes_an_indexed_unknown_recovery_payload() {
+async fn present_writeback_still_decodes_an_indexed_unknown_recovery_payload() {
     let f = Fixture::new(false, false, None).await;
     let files = f.e.host.files();
     let platform = files.platform();

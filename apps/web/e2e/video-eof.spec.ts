@@ -30,15 +30,15 @@ interface EofEvidence {
 }
 declare global {
   interface Window {
-    __m07Eof: EofEvidence;
-    __m07EofSession: TroveMediaSession;
+    __videoContractEof: EofEvidence;
+    __videoContractEofSession: TroveMediaSession;
   }
 }
 
 /** Observe real native calls/events; never dispatch, delay or replace completion. */
 async function observeEof(page: Page) {
   await page.evaluate(() => {
-    const evidence: EofEvidence = window.__m07Eof = { samples: [], dropped: 0, nativeEnded: 0,
+    const evidence: EofEvidence = window.__videoContractEof = { samples: [], dropped: 0, nativeEnded: 0,
       nativeAppends: 0, frames: 0, lastPts: null, frameCallback: null };
     const sources = new WeakMap<SourceBuffer, MediaSource>();
     const operations = new WeakMap<SourceBuffer, string>();
@@ -107,7 +107,7 @@ async function observeEof(page: Page) {
       document.addEventListener(name, event => {
         if (!(event.target instanceof HTMLVideoElement)) return;
         if (name === "ended" && event.isTrusted) evidence.nativeEnded++;
-        record(`native-${name}`, window.__m07Objects.media[0] ?? null, null, event);
+        record(`native-${name}`, window.__videoContractObjects.media[0] ?? null, null, event);
       }, { capture: true });
     }
   });
@@ -115,26 +115,26 @@ async function observeEof(page: Page) {
 
 async function stopFrames(page: Page) {
   await page.evaluate(() => {
-    const evidence = window.__m07Eof;
-    if (evidence.frameCallback !== null) window.__m07Element?.cancelVideoFrameCallback(evidence.frameCallback);
+    const evidence = window.__videoContractEof;
+    if (evidence.frameCallback !== null) window.__videoContractElement?.cancelVideoFrameCallback(evidence.frameCallback);
     evidence.frameCallback = null;
   });
 }
 
 async function endedPlayback(page: Page, identity: string, count: number) {
-  await expect.poll(() => page.evaluate(() => ({ native: window.__m07Eof.nativeEnded,
-    ended: window.__m07Element.ended, phase: window.__troveMedia.session()!.snapshot().phase })))
+  await expect.poll(() => page.evaluate(() => ({ native: window.__videoContractEof.nativeEnded,
+    ended: window.__videoContractElement.ended, phase: window.__troveMedia.session()!.snapshot().phase })))
     .toEqual({ native: count, ended: true, phase: "Ended" });
   // Drain any fill triggered by the browser's final timeupdate before counting
   // appends. The observer does not synthesize another timeupdate or fill call.
   await expect.poll(() => page.evaluate(() => window.__troveMedia.inspect().surface.video?.activeAppends)).toBe(0);
   const finalPts = videoSample(identity).actual.pts_seconds.at(-1)!;
-  await expect.poll(() => page.evaluate(pts => Math.abs((window.__m07Eof.lastPts ?? -1) - pts), finalPts)).toBeLessThanOrEqual(0.002);
-  const result = await page.evaluate(() => ({ native: window.__m07Eof.nativeEnded,
-    ended: window.__m07Element.ended, phase: window.__troveMedia.session()!.snapshot().phase,
-    media: window.__m07Objects.media.map(source => source.readyState),
-    nativeAppends: window.__m07Eof.nativeAppends, frames: window.__m07Eof.frames, pts: window.__m07Eof.lastPts,
-    sameSession: window.__troveMedia.session() === window.__m07EofSession,
+  await expect.poll(() => page.evaluate(pts => Math.abs((window.__videoContractEof.lastPts ?? -1) - pts), finalPts)).toBeLessThanOrEqual(0.002);
+  const result = await page.evaluate(() => ({ native: window.__videoContractEof.nativeEnded,
+    ended: window.__videoContractElement.ended, phase: window.__troveMedia.session()!.snapshot().phase,
+    media: window.__videoContractObjects.media.map(source => source.readyState),
+    nativeAppends: window.__videoContractEof.nativeAppends, frames: window.__videoContractEof.frames, pts: window.__videoContractEof.lastPts,
+    sameSession: window.__troveMedia.session() === window.__videoContractEofSession,
     state: window.__troveMedia.session()!.snapshot(), surface: window.__troveMedia.inspect().surface }));
   expect(result.native).toBe(count);
   expect(result.ended).toBe(true);
@@ -148,7 +148,7 @@ async function endedPlayback(page: Page, identity: string, count: number) {
 }
 
 for (const route of ["file-mkv", "channel-mp4"]) {
-  test(`M07 EOF: ${route} restores EOS after eviction, ends natively, seeks and closes`, async ({ page, videoServer }, info) => {
+  test(`EOF: ${route} restores EOS after eviction, ends natively, seeks and closes`, async ({ page, videoServer }, info) => {
     const identity = route === "file-mkv" ? "video-tracks" : "video-1080p";
     const entry = videoSample(identity);
     const errors: string[] = [];
@@ -165,15 +165,15 @@ for (const route of ["file-mkv", "channel-mp4"]) {
       } else await openChannel(page, videoServer.select(identity));
       expect(await page.evaluate(() => window.__troveMedia.session()!.snapshot().capabilities!.backend)).toBe("mediabunny-mse");
       await page.evaluate(() => {
-        window.__m07Element = document.querySelector("video")!;
-        window.__m07Url = window.__m07Element.currentSrc;
-        window.__m07EofSession = window.__troveMedia.session()!;
+        window.__videoContractElement = document.querySelector("video")!;
+        window.__videoContractUrl = window.__videoContractElement.currentSrc;
+        window.__videoContractEofSession = window.__troveMedia.session()!;
         const frame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
-          window.__m07Eof.frames++;
-          window.__m07Eof.lastPts = metadata.mediaTime;
-          window.__m07Eof.frameCallback = window.__m07Element.requestVideoFrameCallback(frame);
+          window.__videoContractEof.frames++;
+          window.__videoContractEof.lastPts = metadata.mediaTime;
+          window.__videoContractEof.frameCallback = window.__videoContractElement.requestVideoFrameCallback(frame);
         };
-        window.__m07Eof.frameCallback = window.__m07Element.requestVideoFrameCallback(frame);
+        window.__videoContractEof.frameCallback = window.__videoContractElement.requestVideoFrameCallback(frame);
       });
       await page.getByRole("button", { name: "Play", exact: true }).click();
       const first = await endedPlayback(page, identity, 1);
@@ -183,7 +183,7 @@ for (const route of ["file-mkv", "channel-mp4"]) {
       expect(first.nativeAppends).toBe(2);
       expect(first.surface.video?.appended).toBe(2);
       expect(first.surface.video?.evicted).toBeGreaterThan(0);
-      const samples = await page.evaluate(() => window.__m07Eof.samples);
+      const samples = await page.evaluate(() => window.__videoContractEof.samples);
       const evict = samples.findIndex(row => row.stage === "remove-before" && row.mediaState === "ended"
         && row.range !== null && row.currentTime !== null && row.range.end < row.currentTime);
       expect(evict).toBeGreaterThanOrEqual(0);
@@ -202,15 +202,15 @@ for (const route of ["file-mkv", "channel-mp4"]) {
       expect(samples.slice(reopened, ended).some(row => row.stage === "append-return")).toBe(false);
       await page.evaluate(() => window.__troveMedia.session()!.command({ tag: "Pause" }));
       await seekFrame(page, identity, 1);
-      expect(await page.evaluate(() => window.__m07Element.paused)).toBe(true);
-      const frames = await page.evaluate(() => { window.__m07Eof.lastPts = null; return window.__m07Eof.frames; });
+      expect(await page.evaluate(() => window.__videoContractElement.paused)).toBe(true);
+      const frames = await page.evaluate(() => { window.__videoContractEof.lastPts = null; return window.__videoContractEof.frames; });
       await page.getByRole("button", { name: "Play", exact: true }).click();
       const second = await endedPlayback(page, identity, 2);
       passes.push(second);
       expect(second.frames).toBeGreaterThan(frames + 2);
       expect(second.nativeAppends).toBe(4);
       expect(second.surface.video?.appended).toBe(4);
-      expect(await page.evaluate(() => window.__m07Eof.dropped)).toBe(0);
+      expect(await page.evaluate(() => window.__videoContractEof.dropped)).toBe(0);
       await stopFrames(page);
       await closeVideo(page);
       expect(await page.evaluate(() => window.__troveMedia.inspect().closeError)).toBeNull();
@@ -218,10 +218,10 @@ for (const route of ["file-mkv", "channel-mp4"]) {
     } finally {
       await stopFrames(page);
       await info.attach("native-eof.json", { body: JSON.stringify({ route, source: entry.sha256, passes, errors,
-        rows: videoServer.rows.slice(firstRow), browser: await page.evaluate(() => ({ evidence: window.__m07Eof,
+        rows: videoServer.rows.slice(firstRow), browser: await page.evaluate(() => ({ evidence: window.__videoContractEof,
           state: window.__troveMedia.session()?.snapshot() ?? null, inspect: window.__troveMedia.inspect(),
-          objects: { urls: window.__m07Objects.urls.size,
-            media: window.__m07Objects.media.map(source => ({ state: source.readyState, buffers: source.sourceBuffers.length })) },
+          objects: { urls: window.__videoContractObjects.urls.size,
+            media: window.__videoContractObjects.media.map(source => ({ state: source.readyState, buffers: source.sourceBuffers.length })) },
         })) }, (_, value) => typeof value === "bigint" ? value.toString() : value, 2), contentType: "application/json" });
     }
   });

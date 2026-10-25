@@ -5,7 +5,7 @@ import type {} from "../src/reader/evidence.ts";
 const colors = [[220, 32, 32, 255], [32, 200, 32, 255], [32, 64, 220, 255], [230, 210, 32, 255]];
 
 for (const identity of ["image-rgb", "image-orientation", "image-alpha", "image-icc"]) {
-  test(`M11 ${identity}: real canvas pixels, source-only image, viewport and close`, async ({ page }, info) => {
+  test(`${identity}: real canvas pixels, source-only image, viewport and close`, async ({ page }, info) => {
     await boot(page);
     await page.getByLabel("Choose media files").setInputFiles(sample(identity).path);
     await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Submitted");
@@ -36,7 +36,7 @@ for (const identity of ["image-rgb", "image-orientation", "image-alpha", "image-
   });
 }
 
-test.describe("M11 high-DPI image presentation", () => {
+test.describe("high-DPI image presentation", () => {
   test.use({ deviceScaleFactor: 2, viewport: { width: 1820, height: 960 } });
 
   test("DPR2 maps real backing pixels to CSS, pans only overflowing content and drains", async ({ page }, info) => {
@@ -134,7 +134,7 @@ test.describe("M11 high-DPI image presentation", () => {
   });
 });
 
-test("M11 GIF clock draws frame-specific pixels and direct replacement drains old pixels", async ({ page }, info) => {
+test("GIF clock draws frame-specific pixels and direct replacement drains old pixels", async ({ page }, info) => {
   await boot(page);
   await page.getByLabel("Choose media files").setInputFiles(sample("image-animation").path);
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Submitted");
@@ -171,7 +171,7 @@ test("M11 GIF clock draws frame-specific pixels and direct replacement drains ol
   await closed(page);
 });
 
-test("M11 selected files paginate with at most four real thumbnail surfaces", async ({ page }) => {
+test("selected files paginate with at most four real thumbnail surfaces", async ({ page }) => {
   await boot(page);
   await page.getByLabel("Choose media files").setInputFiles(["image-rgb", "image-orientation", "image-alpha", "image-icc", "image-animation"].map(id => sample(id).path));
   await expect(page.getByRole("navigation", { name: "Media files", exact: true }).getByRole("button")).toHaveCount(4);
@@ -190,7 +190,7 @@ test("M11 selected files paginate with at most four real thumbnail surfaces", as
   }
 });
 
-test("M11 CBZ: natural index, real oriented pages, double/RTL/strip, broken page and drain", async ({ page }, info) => {
+test("CBZ: natural index, real oriented pages, double/RTL/strip, broken page and drain", async ({ page }, info) => {
   await boot(page);
   await page.getByLabel("Choose media files").setInputFiles(sample("comic-cbz").path);
   await expect.poll(() => page.evaluate(() => window.__troveMedia.inspect().comic?.pages[0]?.image?.phase)).toBe("Submitted");
@@ -220,7 +220,7 @@ for (const fixture of [
   { file: "rar5.rar", sha: "93fd366be38f8d06aaf245b820150a01c450ae706f8cf714aa1c58d269c6aede" },
   { file: "7zip.7z", sha: "2e3d18828cbcdda1891f8ca287d4ec93cddc0051d2bfb1f9dbe19d92582a6200" },
 ]) {
-  test(`M11 Web reports genuine ${fixture.file} as typed Unsupported before video attachment`, async ({ page }) => {
+  test(`Web reports genuine ${fixture.file} as typed Unsupported before video attachment`, async ({ page }) => {
     const { readFileSync } = await import("node:fs");
     const { join } = await import("node:path");
     const { createHash } = await import("node:crypto");
@@ -243,7 +243,7 @@ for (const fixture of [
   });
 }
 
-test("M11 video controls consume real audio/subtitle/rate/seek observations", async ({ page }, info) => {
+test("video controls consume real audio/subtitle/rate/seek observations", async ({ page }, info) => {
   const { webVtt } = await import("./video-fixtures.ts");
   await boot(page);
   const movie = sample("video-tracks");

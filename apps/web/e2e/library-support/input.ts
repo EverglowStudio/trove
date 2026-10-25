@@ -17,9 +17,9 @@ export interface LibraryInput {
 export function libraryInput(): LibraryInput {
   const path = process.env.TROVE_LIBRARY_INPUT;
   const token = process.env.TROVE_LIBRARY_TOKEN;
-  if (!path || !token) throw new Error("M12 requires TROVE_LIBRARY_INPUT and TROVE_LIBRARY_TOKEN for a prepared authenticated production Library; no synthetic directory is available.");
+  if (!path || !token) throw new Error("Library media requires TROVE_LIBRARY_INPUT and TROVE_LIBRARY_TOKEN for a prepared authenticated production Library; no synthetic directory is available.");
   const input: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (!input || typeof input !== "object") throw new Error("Invalid M12 input receipt.");
+  if (!input || typeof input !== "object") throw new Error("Invalid Library media input receipt.");
   const row = input as Record<string, unknown>;
   const media = row.media as Record<string, unknown> | undefined;
   const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -29,9 +29,9 @@ export function libraryInput(): LibraryInput {
     || !text(media.size) || !/^\d+$/.test(media.size) || BigInt(media.size) <= 8_388_608n || BigInt(media.size) > BigInt(Number.MAX_SAFE_INTEGER)
     || !text(media.seekUs) || !/^\d+$/.test(media.seekUs) || BigInt(media.seekUs) <= 0n
     || !text(row.replacementHash) || !/^[a-f0-9]{64}$/.test(row.replacementHash) || row.replacementHash === media.hash
-    || !command(row.replaceCommand) || !command(row.restoreCommand)) throw new Error("M12 input must identify real large media, a different ingested version, and explicit replace/restore commands.");
+    || !command(row.replaceCommand) || !command(row.restoreCommand)) throw new Error("Library media input must identify real large media, a different ingested version, and explicit replace/restore commands.");
   const url = new URL(row.url);
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("M12 requires a direct HTTP(S) production server origin.");
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("Library media requires a direct HTTP(S) production server origin.");
   return { url: row.url, workspaceId: row.workspaceId, token, folderItemId: row.folderItemId,
     media: { itemId: media.itemId, parentItemId: media.parentItemId, hash: media.hash, size: media.size, seekUs: media.seekUs },
     replacementHash: row.replacementHash, replaceCommand: row.replaceCommand, restoreCommand: row.restoreCommand };

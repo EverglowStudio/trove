@@ -260,7 +260,7 @@ fn assert_receipt(receipt: &AccountQueryReceipt, input: &ResolveAccount) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ready_account_resolve_uses_full_route_and_private_context_without_p12() {
+async fn ready_account_resolve_uses_full_route_and_private_context_without_ingest() {
     let h = Harness::open().await;
     let account = ready_account(&h, "management-fixture").await;
     let input = input(&account);

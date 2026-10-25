@@ -63,7 +63,7 @@ def native_dependencies(facts: dict, action: str = "verify", bundle: Path | None
     shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
     tool = shared / "tools/dependencies.py"
     if not tool.is_file():
-        raise RuntimeError("实际 Cargo Weft 来源缺少固定 MPV 依赖入口；请先发布并固定 MPV-02 来源")
+        raise RuntimeError("实际 Cargo Weft 来源缺少固定 MPV 依赖入口；请先发布并固定 libmpv 依赖来源")
     command = [sys.executable, "-B", str(tool), action]
     if bundle is not None:
         command += ["--bundle", str(bundle.absolute())]
@@ -73,7 +73,7 @@ def native_dependencies(facts: dict, action: str = "verify", bundle: Path | None
 def apple_inputs(facts: dict, artifacts: dict) -> dict:
     shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
     if not (shared / "Package.swift").is_file():
-        raise RuntimeError("实际 Cargo Weft 来源缺少 apple/WeftMedia；请先发布并固定 M06 来源")
+        raise RuntimeError("实际 Cargo Weft 来源缺少 apple/WeftMedia；请先发布并固定 Apple media 组件来源")
     return {"rust": rust_inputs(facts), "package": artifacts["sha256"],
             "platform_apple": {"root": str(shared), "manifest": digest(shared / "Package.swift"),
                                "sources": hashes(shared / "Sources"),

@@ -164,7 +164,7 @@ fn label(code: Code) -> &'static str {
 }
 
 #[cfg(test)]
-mod p26_error_consumer_tests {
+mod error_consumer_tests {
     use super::*;
     use std::sync::Arc;
     use weft_media_derive::Error as DerivationError;

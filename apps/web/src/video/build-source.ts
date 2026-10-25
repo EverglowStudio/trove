@@ -16,7 +16,7 @@ export function videoBuildSources() {
   const platform = realpathSync(join(root, "crates/weft-media/web/video"));
   if (!platform.startsWith(root + "/")) throw new Error("Video platform escapes the verified Weft source");
   const entry = join(platform, "index.ts");
-  if (!existsSync(entry)) throw new Error("The pinned Weft source has no Web video backend; publish and pin M07 first");
+  if (!existsSync(entry)) throw new Error("The pinned Weft source has no Web video backend; publish and pin Web video first");
   const require = createRequire(join(repository, "apps/web/package.json"));
   let dependency = dirname(require.resolve("mediabunny"));
   while (!existsSync(join(dependency, "package.json"))) {

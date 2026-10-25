@@ -141,7 +141,7 @@ async fn actual_indices_opaque_probe_five_slots_original_identity_and_output_ran
     );
     assert!(
         remuxed.derivation().is_none(),
-        "remote receipt is not a local M10 proof"
+        "remote receipt is not a local media derivation proof"
     );
     assert_eq!(original.media().snapshot().phase, MediaPhase::Closed);
     let request = control
@@ -900,7 +900,7 @@ async fn moving_source_out_of_admitted_root_window_cancels_without_changing_its_
 
 #[cfg(not(target_os = "ios"))]
 #[tokio::test]
-#[ignore = "central queue only: fixed M02 corpus, pinned M10 worker, real tools and Host P12"]
+#[ignore = "central queue only: fixed media fixture corpus, pinned media derivation worker, real tools and Host ingest"]
 async fn actual_host_probe_remux_library_range_and_full_completed_reuse() {
     let h = Harness::open().await;
     let (item, file) = h.import_path(&support::actual::sample(), "video/mp4").await;

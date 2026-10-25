@@ -294,7 +294,7 @@ pub(crate) async fn publish(
                     exact_job(&request, &job)?;
                 }
                 if job.state() != JobState::Completed {
-                    return Err(Error::Evidence("P12 is not completed"));
+                    return Err(Error::Evidence("ingest is not completed"));
                 }
                 let outcome = outcome::Entity::find_by_id((id.to_string(), record.ordinal))
                     .one(&store.connection)
@@ -302,7 +302,7 @@ pub(crate) async fn publish(
                 if outcome.is_none() {
                     let JobRecord::Full(snapshot) = job else {
                         return Err(Error::Evidence(
-                            "P12 compacted before scan saved exact proofs",
+                            "ingest compacted before scan saved exact proofs",
                         ));
                     };
                     let root_key = snapshot.root_target.as_deref().ok_or(Error::Schema)?;
@@ -365,7 +365,7 @@ pub(crate) async fn publish(
 
 fn exact_job(request: &SubmitJob, record: &JobRecord) -> Result<()> {
     if record.key() != &request.key || record.request_digest() != request.digest()? {
-        return Err(Error::Evidence("P12 original command differs"));
+        return Err(Error::Evidence("ingest original command differs"));
     }
     Ok(())
 }

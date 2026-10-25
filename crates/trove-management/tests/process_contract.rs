@@ -1086,7 +1086,7 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn file_job_projects_full_compacting_and_compacted_from_real_p12_rows() {
+async fn file_job_projects_full_compacting_and_compacted_from_real_ingest_rows() {
     use sea_orm::{
         ConnectionTrait, TransactionTrait,
         sea_query::{Alias, Expr, ExprTrait, Query},
@@ -1180,7 +1180,7 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_p12_rows() {
     assert_eq!(changed.rows_affected(), 1);
     tx.commit().await.unwrap();
     let JobRecord::Compacting(original) = h.ingest.jobs().query(&key).await.unwrap() else {
-        panic!("actual P12 row must remain compacting");
+        panic!("actual ingest row must remain compacting");
     };
     assert_eq!(original.request_digest, frozen.request.digest().unwrap());
     for compacted in [false, true] {

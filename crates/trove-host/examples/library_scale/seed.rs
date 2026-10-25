@@ -101,7 +101,7 @@ impl Writer {
                     self.counts.files += 1;
                     self.counts.descriptor_bytes += file.as_ref().ok_or("file descriptor")?.size;
                 }
-                ItemKind::Message => return Err("unexpected message in P02".into()),
+                ItemKind::Message => return Err("unexpected message in rooted-library".into()),
             }
             if self.first_query.is_none() {
                 let at = Instant::now();
@@ -424,7 +424,7 @@ pub async fn run(
             "timings":{"streamed_items_wall_ms":items_phase_ms,"streamed_edges_wall_ms":edges_phase_ms,"item_apply_ms":writer.item_ms,"edge_apply_ms":writer.edge_ms,
                 "descriptor_hash_ms":descriptor_ms,"root_map_and_sidecar_sync_ms":root_map_and_sync_ms,"sidecar_hash_ms":observe::ms(hashes_at),"seed_wall_ms":observe::ms(started)},
             "first_query":writer.first_query,"cache":stats,
-            "count_boundary":"counts describe successfully created metadata/empty bodies; raw-audit independently enumerates canonical Items, Entries and body headers. No P02 text generated or CAS imported."
+            "count_boundary":"counts describe successfully created metadata/empty bodies; raw-audit independently enumerates canonical Items, Entries and body headers. No rooted-library text generated or CAS imported."
         }),
     )
 }

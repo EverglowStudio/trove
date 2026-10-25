@@ -480,7 +480,7 @@ async fn verify_png(h: &Harness, output: &TroveLibraryThumbnail, original: &Item
 }
 
 #[tokio::test]
-#[ignore = "central queue: actual M13 input and trusted M10 worker/vips/vipsheader"]
+#[ignore = "central queue: actual Library derivation input and trusted media derivation worker/vips/vipsheader"]
 async fn actual_second_page_thumbnail_reuses_same_output_and_full_source_guard_rejects_mime_change()
 {
     let h = Harness::open().await;
@@ -612,7 +612,7 @@ async fn image_idle(image: &trove_ffi::TroveLibraryImage) {
 }
 
 #[tokio::test]
-#[ignore = "central queue: actual M13 input and trusted M10 worker/vips/vipsheader"]
+#[ignore = "central queue: actual Library derivation input and trusted media derivation worker/vips/vipsheader"]
 async fn actual_roi_yields_visible_tail_before_real_lease_drain_and_keeps_total_five_slots() {
     use trove_ffi::{ImageViewport, ResourceKind, WorkPriority};
     assert_eq!(trove_ffi::LIBRARY_MAX_MEDIA, 5);
@@ -783,7 +783,7 @@ async fn actual_roi_yields_visible_tail_before_real_lease_drain_and_keeps_total_
 }
 
 #[tokio::test]
-#[ignore = "central queue: actual M13 input and trusted M10 worker/vips/vipsheader"]
+#[ignore = "central queue: actual Library derivation input and trusted media derivation worker/vips/vipsheader"]
 async fn actual_remote_thumbnail_uses_typed_ready_and_one_shared_range_owner() {
     let h = Harness::open().await;
     h.host.enable_image_preview(tools()).await.unwrap();

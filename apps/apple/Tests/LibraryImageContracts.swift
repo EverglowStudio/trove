@@ -481,7 +481,7 @@ final class LibraryImageContracts: XCTestCase {
                     + "originalDerivative=\(state?.derivative != nil) originalPixels=\(original?.pipeline.imageView.image != nil) "
                     + "originalMounted=\(original?.pipeline.imageView.window != nil) roiViewport=\(roi?.selection.snapshot().viewport != nil) "
                     + "roiValidating=\(roi?.selection.snapshot().sourceValidationPending == true)", file: file, line: line)
-                throw NSError(domain: "M13.LibraryImage", code: 1)
+                throw NSError(domain: "LibraryImageContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))
         }

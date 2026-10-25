@@ -36,7 +36,7 @@ pub async fn require_management(store: &weft_storage::Store) -> Result<()> {
         .to_owned();
     if store.connection().query_one(&query).await?.is_none() {
         return Err(Error::Invalid(
-            "existing P17 management schema required; run never initializes it",
+            "existing Management management schema required; run never initializes it",
         ));
     }
     Ok(())

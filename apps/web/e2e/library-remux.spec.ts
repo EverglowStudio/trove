@@ -15,13 +15,13 @@ interface Input {
 function input(): Input {
   const path = process.env.TROVE_M13_REMUX_INPUT;
   const token = process.env.TROVE_LIBRARY_TOKEN;
-  if (!path || !token) throw new Error("M13 remux requires a prepared authenticated Host input and its token.");
+  if (!path || !token) throw new Error("Library derivation remux requires a prepared authenticated Host input and its token.");
   const value = JSON.parse(readFileSync(path, "utf8")) as Omit<Input, "token">;
   if (!value.url || !value.workspaceId || !value.itemId || !value.original
     || !/^[a-f0-9]{64}$/.test(value.original.hash) || !/^\d+$/.test(value.original.size) || BigInt(value.original.size) <= 0n
     || !/^\d+$/.test(value.seekUs) || BigInt(value.seekUs) <= 0n || !Array.isArray(value.streams)
     || value.streams.length === 0 || value.streams.some(stream => !Number.isSafeInteger(stream.index) || stream.index < 0 || !stream.kind || !stream.codec)
-    || new Set(value.streams.map(stream => stream.index)).size !== value.streams.length) throw new Error("Invalid M13 remux input receipt.");
+    || new Set(value.streams.map(stream => stream.index)).size !== value.streams.length) throw new Error("Invalid Library derivation remux input receipt.");
   return { ...value, token };
 }
 
@@ -45,7 +45,7 @@ async function choose(page: Parameters<typeof bootLibrary>[0], value: Input) {
   return tracks;
 }
 
-test("M13 explicit actual tracks create MP4, play and seek with immutable original and owned close", async ({ page }, info) => {
+test("explicit actual tracks create MP4, play and seek with immutable original and owned close", async ({ page }, info) => {
   const value = input();
   const ranges: { status: number; hash: string; range: string; length: string | null; contentRange: string | null }[] = [];
   const pending: Promise<void>[] = [];
@@ -72,13 +72,13 @@ test("M13 explicit actual tracks create MP4, play and seek with immutable origin
     const result = await page.evaluate(() => {
       const inspected = window.__troveLibrary.inspect();
       const media = inspected.video!.output!;
-      window.__m12Session = window.__troveMedia.session()!;
-      window.__m12Video = document.querySelector("video")!;
-      window.__m12Url = window.__m12Video.currentSrc;
+      window.__libraryContractSession = window.__troveMedia.session()!;
+      window.__libraryContractVideo = document.querySelector("video")!;
+      window.__libraryContractUrl = window.__libraryContractVideo.currentSrc;
       return { original: inspected.snapshot!.entries.find(entry => entry.itemId === media.itemId)!.file,
         file: { hash: media.file.hash, size: media.file.size.toString(), mediaType: media.file.mediaType },
         item: media.itemId, representation: media.representation,
-        probeClose: inspected.video, backend: window.__m12Session.snapshot().capabilities?.backend };
+        probeClose: inspected.video, backend: window.__libraryContractSession.snapshot().capabilities?.backend };
     });
     expect(result.item).toBe(value.itemId);
     expect(result.file.hash).not.toBe(value.original.hash);
@@ -90,9 +90,9 @@ test("M13 explicit actual tracks create MP4, play and seek with immutable origin
     expect(result.backend).toBe("mediabunny-mse");
     await presentFrames(page);
     const seek = await page.evaluate(position => {
-      const before = window.__m12Session.snapshot().generation;
-      window.__m12Session.command({ tag: "Seek", positionUs: BigInt(position) });
-      return { before, after: window.__m12Session.snapshot().generation };
+      const before = window.__libraryContractSession.snapshot().generation;
+      window.__libraryContractSession.command({ tag: "Seek", positionUs: BigInt(position) });
+      return { before, after: window.__libraryContractSession.snapshot().generation };
     }, value.seekUs);
     expect(seek.after).toBe(seek.before + 1n);
     await expect.poll(() => page.evaluate(() => window.__troveMedia.inspect().surface.video?.seekFrames ?? 0)).toBeGreaterThan(0);
@@ -116,7 +116,7 @@ test("M13 explicit actual tracks create MP4, play and seek with immutable origin
   }
 });
 
-test("M13 closing an inspected source drains its real handles without creating a media renderer", async ({ page }) => {
+test("closing an inspected source drains its real handles without creating a media renderer", async ({ page }) => {
   const value = input();
   try {
     await choose(page, value);

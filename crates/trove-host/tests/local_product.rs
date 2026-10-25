@@ -22,8 +22,9 @@ fn provider() -> weft_plugin_host::Registration {
     weft_plugin_host::Registration::executable(
         weft_file_host::LOCAL_IMPORT_PLUGIN,
         std::env::var("WEFT_LOCAL_IMPORT_ARTIFACT")
-            .expect("artifact of the centrally built real P09 executable"),
-        std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE").expect("prebuilt real P09 executable"),
+            .expect("artifact of the centrally built real local-import executable"),
+        std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE")
+            .expect("prebuilt real local-import executable"),
     )
 }
 fn id() -> String {

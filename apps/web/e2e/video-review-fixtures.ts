@@ -66,17 +66,17 @@ interface RemoveEvidence {
 }
 declare global {
   interface Window {
-    __m07RenewBody: { headers: number; bytes: number; pending: number; errors: RenewalBodyError[] };
-    __m07RenewSession: { events: RenewalSessionEvent[]; dropped: number };
-    __m07Allocations: { enabled: boolean; uint8: number; arrayBuffer: number; calls: number };
-    __m07Remove: RemoveEvidence;
+    __videoContractRenewBody: { headers: number; bytes: number; pending: number; errors: RenewalBodyError[] };
+    __videoContractRenewSession: { events: RenewalSessionEvent[]; dropped: number };
+    __videoContractAllocations: { enabled: boolean; uint8: number; arrayBuffer: number; calls: number };
+    __videoContractRemove: RemoveEvidence;
   }
 }
 
 /** Observe the real returned body/reader; no fabricated fetch response or read. */
 export async function observeRenewBody(page: Page) {
   await page.addInitScript(() => {
-    const evidence = window.__m07RenewBody = { headers: 0, bytes: 0, pending: 0,
+    const evidence = window.__videoContractRenewBody = { headers: 0, bytes: 0, pending: 0,
       errors: [] as RenewalBodyError[] };
     const fetch = window.fetch.bind(window);
     window.fetch = async (input, init) => {
@@ -121,7 +121,7 @@ export async function observeRenewBody(page: Page) {
 export async function observeRenewalSession(page: Page) {
   await page.evaluate(() => {
     const session = window.__troveMedia.session()!;
-    const evidence = window.__m07RenewSession = { events: [] as RenewalSessionEvent[], dropped: 0 };
+    const evidence = window.__videoContractRenewSession = { events: [] as RenewalSessionEvent[], dropped: 0 };
     const errorName = (error: unknown): string => error && typeof error === "object" && "variant" in error
       ? String(error.variant) : error instanceof Error ? error.name : typeof error;
     const record = (stage: RenewalSessionEvent["stage"], report: BackendReport | null = null, thrown: string | null = null) => {
@@ -153,7 +153,7 @@ export async function observeRenewalSession(page: Page) {
 /** Numeric constructors allocate storage. Views over existing buffers do not. */
 export async function observeByteAllocations(page: Page) {
   await page.addInitScript(() => {
-    const evidence = window.__m07Allocations = { enabled: false, uint8: 0, arrayBuffer: 0, calls: 0 };
+    const evidence = window.__videoContractAllocations = { enabled: false, uint8: 0, arrayBuffer: 0, calls: 0 };
     window.Uint8Array = new Proxy(Uint8Array, { construct(target, args, newTarget) {
       if (evidence.enabled && typeof args[0] === "number") {
         evidence.uint8 = Math.max(evidence.uint8, args[0]); evidence.calls++;
@@ -176,7 +176,7 @@ export async function observeByteAllocations(page: Page) {
 export async function observeRemoveWindow(page: Page) {
   await page.evaluate(async () => {
     const api = (await window.__troveMedia.ready).trove_ffi;
-    const evidence: RemoveEvidence = window.__m07Remove = { armed: false, mode: "seek", triggered: false,
+    const evidence: RemoveEvidence = window.__videoContractRemove = { armed: false, mode: "seek", triggered: false,
       generation: "", commandGeneration: "", retained: 0, updatingAtRequest: false, cancellationWhileRemoving: false,
       leaseLostWhileRemoving: false, abortsDuringRemove: 0, trustedUpdateend: false, trustedSourceclose: false,
       appendBeforeDrain: false, closeComplete: false, samples: [], dropped: 0 };
@@ -249,7 +249,7 @@ export async function observeRemoveWindow(page: Page) {
     SourceBuffer.prototype.remove = function(start, end) {
       if (!evidence.armed) return remove.call(this, start, end);
       evidence.armed = false;
-      media = window.__m07Objects.media.find(source => Array.from(source.sourceBuffers).includes(this)) ?? null;
+      media = window.__videoContractObjects.media.find(source => Array.from(source.sourceBuffers).includes(this)) ?? null;
       removing = this;
       evidence.retained = window.__troveMedia.inspect().surface.video?.retainedBytes ?? 0;
       evidence.generation = window.__troveMedia.session()!.snapshot().generation.toString();

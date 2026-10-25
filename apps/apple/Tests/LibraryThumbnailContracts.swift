@@ -352,7 +352,7 @@ final class LibraryThumbnailContracts: XCTestCase {
         let entries = page.filter { entry in entry.entryId.map { ids.contains($0) } ?? false }
         XCTAssertEqual(entries.count, 4)
         for entry in entries { XCTAssertEqual(entry.itemId, fixture.imageItemId); XCTAssertTrue(LibraryThumbnailPresentation.isImage(entry)) }
-        guard entries.count == 4 else { throw NSError(domain: "M13.LibraryThumbnailFixture", code: 1) }
+        guard entries.count == 4 else { throw NSError(domain: "LibraryThumbnailContracts.Fixture", code: 1) }
         return entries
     }
 
@@ -441,7 +441,7 @@ final class LibraryThumbnailContracts: XCTestCase {
                     + "platformOwners=\(presentation?.thumbnails.surfaces.count ?? 0) "
                     + "validating=\(presentation?.thumbnails.state.validationPending == true) "
                     + "closing=\(presentation?.thumbnails.state.closing == true)", file: file, line: line)
-                throw NSError(domain: "M13.LibraryThumbnail", code: 1)
+                throw NSError(domain: "LibraryThumbnailContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))
         }

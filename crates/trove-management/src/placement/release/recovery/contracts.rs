@@ -143,7 +143,7 @@ async fn stale_exact_record_is_rejected_before_partial_finish() {
 }
 
 #[tokio::test]
-async fn selected_other_hash_reference_and_compacted_p12_refuse_without_emptying() {
+async fn selected_other_hash_reference_and_compacted_ingest_refuse_without_emptying() {
     for case in 0..3 {
         let f = Fixture::new(RecoveryState::BlobMissing).await;
         let file = &f.placement.artifact().unwrap().output;
@@ -195,7 +195,7 @@ async fn selected_other_hash_reference_and_compacted_p12_refuse_without_emptying
         let reason = match case {
             0 => "release file is locally selected",
             1 => "release hash has another reference",
-            2 => "placement requires retained detailed P12 publication",
+            2 => "placement requires retained detailed ingest publication",
             _ => unreachable!(),
         };
         assert!(matches!(result, Err(Error::Evidence(actual)) if actual == reason));
@@ -520,7 +520,7 @@ async fn complete_retention_still_requires_exact_row_proof_epoch_and_real_sql() 
             2 => assert!(matches!(
                 result,
                 Err(Error::Evidence(
-                    "placement requires retained detailed P12 publication"
+                    "placement requires retained detailed ingest publication"
                 ))
             )),
             4 => assert!(matches!(

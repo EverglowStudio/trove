@@ -363,7 +363,7 @@ async fn lost_accepted_transport_retains_unconfirmed_cleanup_and_never_delivers_
 }
 
 #[tokio::test]
-#[ignore = "central queue: actual M13 image, libvips and fixed M10 executable required"]
+#[ignore = "central queue: actual Library derivation image, libvips and fixed media derivation executable required"]
 async fn local_actual_thumbnail_waits_for_original_lease_and_reuses_real_ready() {
     let h = Harness::open().await;
     h.host.enable_image_preview(tools()).await.unwrap();
@@ -402,7 +402,7 @@ async fn local_actual_thumbnail_waits_for_original_lease_and_reuses_real_ready()
     assert_eq!(original.media().snapshot().phase, MediaPhase::Closed);
     let ready = preview
         .derivation()
-        .expect("Local retains the real M10 ReadyDerivation");
+        .expect("Local retains the real media derivation ReadyDerivation");
     assert_eq!(ready.job.state, weft_ingest::JobState::Completed);
     assert_eq!(ready.request.source.hash, file.hash);
     assert_eq!(ready.request.source.version, file.hash);
@@ -477,7 +477,7 @@ async fn local_actual_thumbnail_waits_for_original_lease_and_reuses_real_ready()
 }
 
 #[tokio::test]
-#[ignore = "central queue: actual M13 image, libvips and fixed M10 executable required"]
+#[ignore = "central queue: actual Library derivation image, libvips and fixed media derivation executable required"]
 async fn web_actual_typed_preview_uses_shared_file_service_and_preserves_original_lineage() {
     let h = Harness::open().await;
     h.host.enable_image_preview(tools()).await.unwrap();

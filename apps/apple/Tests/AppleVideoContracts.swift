@@ -134,7 +134,7 @@ final class AppleVideoContracts: XCTestCase {
         try FileManager.default.moveItem(at: written, to: mp4)
         try await assertContainer(url: mp4, expected: ["mov,mp4,m4a,3gp,3g2,mj2"])
         let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_EBML_CONTRACT_FILE"],
-            "Central execution must supply the original pinned M02 tracks.mkv; missing input is not a PASS.")
+            "Central execution must supply the original pinned media fixture tracks.mkv; missing input is not a PASS.")
         let ebml = mp4.deletingLastPathComponent().appendingPathComponent("actual-matroska.mp4")
         try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: ebml)
         // mpv's native Matroska demuxer and its libavformat demuxer use different

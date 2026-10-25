@@ -11,12 +11,12 @@ import type {} from "../../src/library/evidence.ts";
 
 declare global {
   interface Window {
-    __m12Session: TroveMediaSession;
-    __m12Video: HTMLVideoElement;
-    __m12Url: string;
-    __m12Read: TroveMediaReadTask;
-    __m12ReadObserver: AbortController;
-    __m12ReadDone: Promise<boolean>;
+    __libraryContractSession: TroveMediaSession;
+    __libraryContractVideo: HTMLVideoElement;
+    __libraryContractUrl: string;
+    __libraryContractRead: TroveMediaReadTask;
+    __libraryContractReadObserver: AbortController;
+    __libraryContractReadDone: Promise<boolean>;
   }
 }
 
@@ -90,10 +90,10 @@ export async function openVideo(page: Page, input: LibraryInput): Promise<void> 
   await page.getByTestId(`library-item-${input.media.itemId}`).getByRole("button").click();
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
   const source = await page.evaluate(() => {
-    window.__m12Session = window.__troveMedia.session()!;
-    window.__m12Video = document.querySelector("video")!;
-    window.__m12Url = window.__m12Video.currentSrc;
-    const state = window.__m12Session.snapshot();
+    window.__libraryContractSession = window.__troveMedia.session()!;
+    window.__libraryContractVideo = document.querySelector("video")!;
+    window.__libraryContractUrl = window.__libraryContractVideo.currentSrc;
+    const state = window.__libraryContractSession.snapshot();
     return { identity: state.source.identity, size: state.source.size.toString(), channel: state.source.channel.tag,
       backend: state.capabilities?.backend, io: window.__troveMedia.inspect().source };
   });
@@ -102,16 +102,16 @@ export async function openVideo(page: Page, input: LibraryInput): Promise<void> 
 }
 
 export async function presentFrames(page: Page): Promise<void> {
-  const before = await page.evaluate(() => Number(window.__m12Session.snapshot().presentedReports));
+  const before = await page.evaluate(() => Number(window.__libraryContractSession.snapshot().presentedReports));
   await page.getByRole("button", { name: "Play", exact: true }).click();
-  await expect.poll(() => page.evaluate(() => Number(window.__m12Session.snapshot().presentedReports))).toBeGreaterThan(before + 2);
+  await expect.poll(() => page.evaluate(() => Number(window.__libraryContractSession.snapshot().presentedReports))).toBeGreaterThan(before + 2);
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Paused");
 }
 
 export async function sameMedia(page: Page): Promise<void> {
-  expect(await page.evaluate(() => window.__troveMedia.session() === window.__m12Session
-    && document.querySelector("video") === window.__m12Video && window.__m12Video.currentSrc === window.__m12Url)).toBe(true);
+  expect(await page.evaluate(() => window.__troveMedia.session() === window.__libraryContractSession
+    && document.querySelector("video") === window.__libraryContractVideo && window.__libraryContractVideo.currentSrc === window.__libraryContractUrl)).toBe(true);
 }
 
 export function tailRange(input: LibraryInput): { offset: string; length: number; range: string } {
@@ -123,7 +123,7 @@ export function tailRange(input: LibraryInput): { offset: string; length: number
 export async function readTail(page: Page, input: LibraryInput) {
   return page.evaluate(async ({ offset, length }) => {
     const api = (await window.__troveMedia.ready).trove_ffi;
-    const session = window.__m12Session;
+    const session = window.__libraryContractSession;
     const task = session.readAt(session.snapshot().generation, BigInt(offset), length, "Visible");
     try {
       const buffer = await task.wait();

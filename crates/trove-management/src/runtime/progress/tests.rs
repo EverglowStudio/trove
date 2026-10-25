@@ -72,7 +72,7 @@ fn binding_attempt_sequence_and_target_are_isolated_without_history() {
 }
 
 #[tokio::test]
-async fn p12_success_waits_for_original_owned_completion_and_retains_outer_failure() {
+async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_failure() {
     let root = tempfile::tempdir().unwrap();
     let logging = Logging::open(root.path(), "info").unwrap();
     let first_failure = Arc::new(Mutex::new(None));

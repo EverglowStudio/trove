@@ -100,7 +100,7 @@ async fn ordinary_account_job_binds_route_to_claim_and_waits_for_release() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_close_and_revocation_join_provider_cleanup_and_p12_before_release() {
+async fn cancel_close_and_revocation_join_provider_cleanup_and_ingest_before_release() {
     for action in ["cancel", "close", "revoke"] {
         let gate = CompletionGate::new(false);
         let h = Harness::database_with_completion(None, Some(gate.observer())).await;

@@ -464,7 +464,7 @@ impl Fault {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("P18 selected Detach response Body failure")]
+#[error("mount lifecycle selected Detach response Body failure")]
 struct ResponseLost {
     request: RequestId,
 }
@@ -1027,6 +1027,7 @@ fn error_record(error: &Error) -> serde_json::Value {
         Error::Files(_) => serde_json::json!({"variant": "Files"}),
         Error::Management(_) => serde_json::json!({"variant": "Management"}),
         Error::Automatic(_) => serde_json::json!({"variant": "Automatic"}),
+        Error::BrowserCapture(_) => serde_json::json!({"variant": "BrowserCapture"}),
         Error::Execution(_) => serde_json::json!({"variant": "Execution"}),
         Error::Core(_) => serde_json::json!({"variant": "Core"}),
     }

@@ -68,7 +68,7 @@ struct ResponseBody {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("P18 selected Reclaim response Body failure")]
+#[error("mount lifecycle selected Reclaim response Body failure")]
 struct ResponseLost;
 
 fn injected_connection_error(mut error: &(dyn std::error::Error + 'static)) -> bool {

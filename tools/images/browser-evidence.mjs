@@ -11,14 +11,14 @@ import { execFile } from "node:child_process";
 
 const [url, fixtureArgument, outputArgument] = process.argv.slice(2);
 if (!url || !fixtureArgument || !outputArgument) {
-  throw new Error("用法：node tools/images/browser-evidence.mjs <已集成宿主URL> <M02目录> <证据输出目录>；不会启动构建、安装或复制输入。");
+  throw new Error("用法：node tools/images/browser-evidence.mjs <已集成宿主URL> <media fixture目录> <证据输出目录>；不会启动构建、安装或复制输入。");
 }
 const fixtures = resolve(fixtureArgument);
 const output = resolve(outputArgument);
 const manifestBytes = await readFile(resolve(fixtures, "manifest.json"));
 const manifest = JSON.parse(manifestBytes);
 const samples = manifest.samples.filter(sample => sample.category === "image");
-assert.equal(samples.length, 7, "The seven prepared M02 image inputs are required");
+assert.equal(samples.length, 7, "The seven prepared media fixture image inputs are required");
 for (const sample of samples) {
   sample.absolute = resolve(fixtures, sample.path);
   assert(sample.absolute.startsWith(fixtures + sep));
@@ -75,7 +75,7 @@ function checkBudget(snapshot) {
 }
 function closeTo(actual, expected, tolerance) {
   for (let i = 0; i < expected.length; i++) assert(Math.abs(actual[i] - expected[i]) <= tolerance,
-    `Actual ${actual} differs from M02 oracle ${expected}`);
+    `Actual ${actual} differs from media fixture oracle ${expected}`);
 }
 
 try {

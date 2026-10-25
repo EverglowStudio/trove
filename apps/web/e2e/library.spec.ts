@@ -16,7 +16,7 @@ const test = base.extend<{ input: LibraryInput; http: Awaited<ReturnType<typeof 
 // deliberately contains only hashes, ranges, counts and generated close facts.
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-test("M12 production authentication rejects an invalid token", async ({ page, input }) => {
+test("production authentication rejects an invalid token", async ({ page, input }) => {
   // Keep the valid token syntax so rejection comes from server authentication.
   const deniedToken = `${input.token[0] === "a" ? "b" : "a"}${input.token.slice(1)}`;
   await bootLibrary(page, input, input.url, deniedToken);
@@ -28,7 +28,7 @@ test("M12 production authentication rejects an invalid token", async ({ page, in
   });
 });
 
-test("M12 real Rust directory replaces its 64-row page and opens a child folder", async ({ page, input }) => {
+test("real Rust directory replaces its 64-row page and opens a child folder", async ({ page, input }) => {
   await bootLibrary(page, input);
   await libraryOpened(page);
   const first = await page.evaluate(() => window.__troveLibrary.library()!.snapshot());
@@ -51,7 +51,7 @@ test("M12 real Rust directory replaces its 64-row page and opens a child folder"
   await closeLibrary(page);
 });
 
-test("M12 media larger than 8 MiB uses real bounded Range and presents MSE frames", async ({ page, input }, info) => {
+test("media larger than 8 MiB uses real bounded Range and presents MSE frames", async ({ page, input }, info) => {
   const ranges: { status: number; range: string; etag: string | null; contentRange: string | null; length: string | null }[] = [];
   const observations: Promise<void>[] = [];
   page.on("response", response => {
@@ -65,7 +65,7 @@ test("M12 media larger than 8 MiB uses real bounded Range and presents MSE frame
   await openVideo(page, input);
   await presentFrames(page);
   const seek = await page.evaluate(position => {
-    const session = window.__m12Session;
+    const session = window.__libraryContractSession;
     const previousGeneration = session.snapshot().generation;
     session.command({ tag: "Seek", positionUs: BigInt(position) });
     // Seek resets Rust's Presented counter; only compare within its generation.
@@ -74,7 +74,7 @@ test("M12 media larger than 8 MiB uses real bounded Range and presents MSE frame
   }, input.media.seekUs);
   expect(seek.generation).toBe(seek.previousGeneration + 1n);
   await expect.poll(() => page.evaluate(generation => {
-    const state = window.__m12Session.snapshot();
+    const state = window.__libraryContractSession.snapshot();
     return state.generation === generation ? Number(state.presentedReports) : -1;
   }, seek.generation)).toBeGreaterThan(seek.reports);
   await expect.poll(() => page.evaluate(() => window.__troveMedia.inspect().surface.video?.seekFrames ?? 0)).toBeGreaterThan(0);
@@ -96,7 +96,7 @@ test("M12 media larger than 8 MiB uses real bounded Range and presents MSE frame
   await info.attach("production-library-ranges.json", { body: JSON.stringify(ranges), contentType: "application/json" });
 });
 
-test("M12 an HTTP 403 renews once for the fixed hash and preserves the MSE session", async ({ page, input, http }, info) => {
+test("an HTTP 403 renews once for the fixed hash and preserves the MSE session", async ({ page, input, http }, info) => {
   await bootLibrary(page, input, http.url);
   await openVideo(page, input);
   const start = http.rows.length;
@@ -108,14 +108,14 @@ test("M12 an HTTP 403 renews once for the fixed hash and preserves the MSE sessi
   expect(rows.every(row => row.hash === input.media.hash && row.ifMatch === `"${input.media.hash}"`)).toBe(true);
   expect(rows[1]!.ticket).not.toBe(rows[0]!.ticket);
   expect(http.inspect().openReads - tickets).toBe(1);
-  expect(await page.evaluate(() => window.__m12Session.snapshot().sourceRenewals)).toBe(0n);
+  expect(await page.evaluate(() => window.__libraryContractSession.snapshot().sourceRenewals)).toBe(0n);
   await presentFrames(page);
   await sameMedia(page);
   await closeLibrary(page);
   await info.attach("controlled-403-renewal.json", { body: JSON.stringify(rows), contentType: "application/json" });
 });
 
-test("M12 a real pause beyond 300 seconds receives server expiry and resumes frames", async ({ page, input, http }, info) => {
+test("a real pause beyond 300 seconds receives server expiry and resumes frames", async ({ page, input, http }, info) => {
   test.setTimeout(390_000);
   await bootLibrary(page, input, http.url);
   await openVideo(page, input);
@@ -123,7 +123,7 @@ test("M12 a real pause beyond 300 seconds receives server expiry and resumes fra
   const tickets = http.inspect().openReads;
   const paused = Date.now();
   while (Date.now() - paused < 301_000) await page.waitForTimeout(1_000);
-  expect(await page.evaluate(() => window.__m12Video.paused)).toBe(true);
+  expect(await page.evaluate(() => window.__libraryContractVideo.paused)).toBe(true);
   expect(await readTail(page, input)).toEqual({ bytes: 32_768, error: null });
   const rows = http.rows.slice(start).filter(row => row.range === tailRange(input).range);
   expect(rows.map(row => row.status)).toEqual([403, 206]);
@@ -135,7 +135,7 @@ test("M12 a real pause beyond 300 seconds receives server expiry and resumes fra
   await info.attach("real-server-expiry.json", { body: JSON.stringify({ pausedMs: Date.now() - paused, rows }), contentType: "application/json" });
 });
 
-test("M12 a stale page selection reports VersionChanged after real Item replacement", async ({ page, input }) => {
+test("a stale page selection reports VersionChanged after real Item replacement", async ({ page, input }) => {
   await bootLibrary(page, input);
   await libraryOpened(page);
   await page.evaluate(parent => window.__troveLibrary.library()!.showDirectory(parent), input.media.parentItemId);
@@ -165,7 +165,7 @@ test("M12 a stale page selection reports VersionChanged after real Item replacem
   } finally { await replaceVersion(input, false); }
 });
 
-test("M12 an opened version stays fixed through Item replacement and ticket renewal", async ({ page, input, http }) => {
+test("an opened version stays fixed through Item replacement and ticket renewal", async ({ page, input, http }) => {
   await bootLibrary(page, input, http.url);
   await openVideo(page, input);
   try {
@@ -174,7 +174,7 @@ test("M12 an opened version stays fixed through Item replacement and ticket rene
     http.arm("expiry", tailRange(input).range);
     expect(await readTail(page, input)).toEqual({ bytes: 32_768, error: null });
     expect(http.rows.slice(start).filter(row => row.range === tailRange(input).range).map(row => row.hash)).toEqual([input.media.hash, input.media.hash]);
-    expect(await page.evaluate(() => window.__m12Session.snapshot().source.identity)).toEqual({ tag: "Cas", hash: input.media.hash });
+    expect(await page.evaluate(() => window.__libraryContractSession.snapshot().source.identity)).toEqual({ tag: "Cas", hash: input.media.hash });
     await presentFrames(page);
     await sameMedia(page);
     await expect.poll(() => page.evaluate(id => window.__troveLibrary.library()!.snapshot().entries.find(entry => entry.itemId === id)?.file?.hash, input.media.itemId)).toBe(input.replacementHash);
@@ -194,7 +194,7 @@ for (const [fault, expected] of [
   ["precondition", "SourceChanged"], ["whole", "Integrity"], ["etag", "Integrity"], ["range", "Integrity"],
   ["overflow", "Integrity"], ["disconnect", "Io"], ["denied", "Io"],
 ] satisfies [Fault, string][]) {
-  test(`M12 production source classifies controlled HTTP ${fault} and drains`, async ({ page, input, http }) => {
+  test(`production source classifies controlled HTTP ${fault} and drains`, async ({ page, input, http }) => {
     await bootLibrary(page, input, http.url);
     await openVideo(page, input);
     const start = http.rows.length;
@@ -220,15 +220,15 @@ for (const [fault, expected] of [
   });
 }
 
-test("M12 dropping read and close observers still drains the real held response body", async ({ page, input, http }) => {
+test("dropping read and close observers still drains the real held response body", async ({ page, input, http }) => {
   await bootLibrary(page, input, http.url);
   await openVideo(page, input);
   http.arm("hold-body", tailRange(input).range);
   await page.evaluate(async ({ offset, length }) => {
     const api = (await window.__troveMedia.ready).trove_ffi;
-    window.__m12ReadObserver = new AbortController();
-    window.__m12Read = window.__m12Session.readAt(window.__m12Session.snapshot().generation, BigInt(offset), length, "Visible");
-    window.__m12ReadDone = window.__m12Read.wait({ signal: window.__m12ReadObserver.signal }).then(buffer => { buffer.dispose(); return false; },
+    window.__libraryContractReadObserver = new AbortController();
+    window.__libraryContractRead = window.__libraryContractSession.readAt(window.__libraryContractSession.snapshot().generation, BigInt(offset), length, "Visible");
+    window.__libraryContractReadDone = window.__libraryContractRead.wait({ signal: window.__libraryContractReadObserver.signal }).then(buffer => { buffer.dispose(); return false; },
       error => error instanceof api.UniffiError && error.errorName === "UniffiCancelled");
   }, tailRange(input));
   await expect.poll(() => http.inspect().held).toBe(true);
@@ -236,8 +236,8 @@ test("M12 dropping read and close observers still drains the real held response 
   const observers = await page.evaluate(async () => {
     const api = (await window.__troveMedia.ready).trove_ffi;
     const library = window.__troveLibrary.library()!;
-    window.__m12ReadObserver.abort();
-    window.__m12Read.dispose();
+    window.__libraryContractReadObserver.abort();
+    window.__libraryContractRead.dispose();
     library.beginClose();
     const abort = new AbortController();
     const detached = library.close({ signal: abort.signal }).then(() => false,
@@ -248,7 +248,7 @@ test("M12 dropping read and close observers still drains the real held response 
     const finished = window.__troveLibrary.close();
     const reports = await Promise.all([first, second]);
     await finished;
-    return { readDropped: await window.__m12ReadDone, closeDropped: await detached,
+    return { readDropped: await window.__libraryContractReadDone, closeDropped: await detached,
       reports: reports.map(report => ({ error: report.firstError?.variant ?? null, drained: report.mediaDrained, client: report.clientLocalDrained })) };
   });
   expect(observers.readDropped).toBe(true);

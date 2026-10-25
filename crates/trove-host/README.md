@@ -398,7 +398,7 @@ Four additional contracts cover candidate init and exact bindings, real existing
 two-level gates, inherited FD rejection, external CAS reads/reopen, observer
 process death and startup cleanup. These source changes have not been built or
 executed in this slice; historical v1 passes are not v2 acceptance.
-The ignored `p20_same_format_switch_uses_real_product_receipts` contract needs
+The ignored `same_format_switch_uses_real_product_receipts` contract needs
 `P22_WORKSPACE` and each of `P22_PREVIOUS_{BUNDLE,RECEIPT,SHA256}` and
 `P22_CANDIDATE_{BUNDLE,RECEIPT,SHA256}` from two actual central product builds.
 It creates a fresh v2 generation with `init_generation`, preserves the real

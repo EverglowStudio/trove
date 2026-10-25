@@ -413,7 +413,7 @@ async fn original_failure_primary_and_all_cleanup_survive_wire_and_reopen_query(
     let snapshot = server.control.get(&intent.key).await.unwrap();
     assert_eq!(
         snapshot.job.state, "completed",
-        "P12 completion is distinct from failed retention/owned completion"
+        "ingest completion is distinct from failed retention/owned completion"
     );
     assert_eq!(snapshot.job.error_id.as_deref(), Some(original.id.as_str()));
     assert_eq!(snapshot.placement.saves[0].state, SaveState::Failed);

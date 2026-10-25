@@ -7,7 +7,7 @@ use trove_management::{
 };
 
 #[test]
-fn original_nested_provider_observation_and_p12_cleanup_keep_all_typed_causes() {
+fn original_nested_provider_observation_and_ingest_cleanup_keep_all_typed_causes() {
     let original = Failure {
         id: uuid::Uuid::new_v4().to_string(),
         cause: Error::Cleanup {

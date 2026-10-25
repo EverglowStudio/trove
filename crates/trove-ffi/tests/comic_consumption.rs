@@ -8,15 +8,17 @@ use trove_ffi::{
 };
 
 fn fixture() -> String {
-    PathBuf::from(std::env::var_os("TROVE_MEDIA_CORPUS").expect("original M02 corpus is required"))
-        .join("comic/pages.cbz")
-        .to_str()
-        .expect("fixture path must be UTF-8")
-        .to_owned()
+    PathBuf::from(
+        std::env::var_os("TROVE_MEDIA_CORPUS").expect("original media fixture corpus is required"),
+    )
+    .join("comic/pages.cbz")
+    .to_str()
+    .expect("fixture path must be UTF-8")
+    .to_owned()
 }
 
 #[tokio::test]
-#[ignore = "central queue: requires original M02 corpus"]
+#[ignore = "central queue: requires original media fixture corpus"]
 async fn real_cbz_typed_navigation_page_image_and_drain() {
     let media = TroveMediaSession::open_file(fixture()).await.unwrap();
     let comic = TroveComicSession::open(media.clone(), ComicFormat::Zip)
@@ -85,7 +87,7 @@ async fn real_cbz_typed_navigation_page_image_and_drain() {
 }
 
 #[tokio::test]
-#[ignore = "central queue: requires original M02 corpus"]
+#[ignore = "central queue: requires original media fixture corpus"]
 async fn close_waits_for_real_page_source_release_through_ffi() {
     let media = TroveMediaSession::open_file(fixture()).await.unwrap();
     let comic = TroveComicSession::open(media.clone(), ComicFormat::Zip)

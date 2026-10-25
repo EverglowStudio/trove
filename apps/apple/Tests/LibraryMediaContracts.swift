@@ -270,7 +270,7 @@ final class LibraryMediaContracts: XCTestCase {
         while !predicate() {
             guard ContinuousClock.now < deadline else {
                 XCTFail("Timed out waiting for the actual Library, renderer or resource drain")
-                throw NSError(domain: "M12.Library", code: 1)
+                throw NSError(domain: "LibraryMediaContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))
         }

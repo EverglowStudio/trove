@@ -37,7 +37,7 @@ async fn actual_single_input_remux_publishes_one_output_preserves_original_and_r
         .run(&intent.key, start(&intent.key))
         .await
         .unwrap();
-    drop(run); // The original Management join still owns probe, worker and P12.
+    drop(run); // The original Management join still owns probe, worker and ingest.
     let job = tokio::time::timeout(
         CONTROL_TIMEOUT * 2,
         h.host.management().wait(&intent.key.job.command_id),

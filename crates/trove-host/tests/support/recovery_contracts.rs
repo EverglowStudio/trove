@@ -121,7 +121,7 @@ async fn recover_exact_response_sessions_and_three_real_gates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_explicit_recover_drains_more_than_one_p12_page_without_new_intents() {
+async fn only_explicit_recover_drains_more_than_one_ingest_page_without_new_intents() {
     let fixture = Fixture::external();
     fixture.populated().await;
     let before = claims(&fixture, 129).await;

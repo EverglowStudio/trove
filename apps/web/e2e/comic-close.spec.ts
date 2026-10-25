@@ -58,11 +58,11 @@ interface BodyError {
 }
 declare global {
   interface Window {
-    __m11ComicClose: { receipt: ClosedReceipt | null; disposed: boolean };
-    __m11ComicBody: { bytes: number; pending: number; aborted: boolean; sameAbortReason: boolean };
-    __m11ComicBodyErrors: { read: BodyError | null; cancel: BodyError | null; cancelStarted: boolean; cancelSettled: boolean; sameReadError: boolean };
-    __m11ComicFile: { armed: boolean; entered: boolean; release(): void };
-    __m14ComicWindow: { peak: number; wheels: number; scrolls: number; stop(): void };
+    __comicContractClose: { receipt: ClosedReceipt | null; disposed: boolean };
+    __comicContractBody: { bytes: number; pending: number; aborted: boolean; sameAbortReason: boolean };
+    __comicContractBodyErrors: { read: BodyError | null; cancel: BodyError | null; cancelStarted: boolean; cancelSettled: boolean; sameReadError: boolean };
+    __comicContractFile: { armed: boolean; entered: boolean; release(): void };
+    __comicContractWindow: { peak: number; wheels: number; scrolls: number; stop(): void };
   }
 }
 
@@ -71,7 +71,7 @@ const stripObservation = { timeout: 20_000, intervals: [50] };
 async function observeComicWindow(page: Page) {
   await page.evaluate(() => {
     const viewport = document.querySelector<HTMLElement>('.comic-viewport')!;
-    const evidence = window.__m14ComicWindow = { peak: 0, wheels: 0, scrolls: 0, stop() {} };
+    const evidence = window.__comicContractWindow = { peak: 0, wheels: 0, scrolls: 0, stop() {} };
     const sample = () => { evidence.peak = Math.max(evidence.peak, viewport.querySelectorAll('.comic-page').length); };
     const wheel = (event: WheelEvent) => { if (event.isTrusted) evidence.wheels++; };
     const scroll = () => { evidence.scrolls++; };
@@ -120,7 +120,7 @@ async function stripClosed(page: Page) {
   await retire(page, "Close");
   await retired(page, "Close", null);
   expect(await page.evaluate(() => window.__troveMedia.inspect().comic?.reader?.closed)).toBe(true);
-  const peak = await page.evaluate(() => { window.__m14ComicWindow.stop(); return window.__m14ComicWindow.peak; });
+  const peak = await page.evaluate(() => { window.__comicContractWindow.stop(); return window.__comicContractWindow.peak; });
   expect(peak).toBeLessThanOrEqual(3);
 }
 
@@ -132,7 +132,7 @@ async function finishComic(page: Page) {
 }
 
 for (const mode of ["Paged", "DoublePage"] as const) {
-  base(`M14 strip anchor: nonzero ${mode} to strip retains the current page`, async ({ page }) => {
+  base(`strip anchor: nonzero ${mode} to strip retains the current page`, async ({ page }) => {
     await boot(page);
     await page.getByLabel("Choose media files").setInputFiles(sample("comic-cbz").path);
     await firstPage(page); await observeComicWindow(page);
@@ -155,7 +155,7 @@ for (const mode of ["Paged", "DoublePage"] as const) {
   });
 }
 
-base("M14 strip anchor: Go positions its target and real wheel still measures the visible window", async ({ page }) => {
+base("strip anchor: Go positions its target and real wheel still measures the visible window", async ({ page }) => {
   await boot(page);
   await page.getByLabel("Choose media files").setInputFiles(sample("comic-cbz").path);
   await firstPage(page); await observeComicWindow(page);
@@ -165,7 +165,7 @@ base("M14 strip anchor: Go positions its target and real wheel still measures th
     await goRank(page, 3); await stripAnchor(page, 3);
     await goRank(page, 1); await stripAnchor(page, 1);
     const viewport = page.getByLabel("Comic pages", { exact: true });
-    const before = await viewport.evaluate(node => ({ top: node.scrollTop, height: node.clientHeight, scrolls: window.__m14ComicWindow.scrolls }));
+    const before = await viewport.evaluate(node => ({ top: node.scrollTop, height: node.clientHeight, scrolls: window.__comicContractWindow.scrolls }));
     await viewport.hover();
     await page.mouse.wheel(0, -Math.floor(before.height / 2));
     await expect.poll(() => page.evaluate(before => {
@@ -174,7 +174,7 @@ base("M14 strip anchor: Go positions its target and real wheel still measures th
       const bounds = viewport.getBoundingClientRect();
       const cells = Array.from(viewport.querySelectorAll<HTMLElement>('.comic-page'));
       const visible = cells.filter(cell => { const rect = cell.getBoundingClientRect(); return rect.bottom > bounds.top && rect.top < bounds.bottom; });
-      return window.__m14ComicWindow.wheels > 0 && window.__m14ComicWindow.scrolls > before.scrolls
+      return window.__comicContractWindow.wheels > 0 && window.__comicContractWindow.scrolls > before.scrolls
         && viewport.scrollTop > 0 && viewport.scrollTop < before.top
         && comic.reader?.first === 0 && comic.reader.visible.join() === "0,1"
         && cells.map(cell => Number(cell.dataset.rank)).join() === "0,1" && visible.length === 2;
@@ -191,11 +191,11 @@ base("M14 strip anchor: Go positions its target and real wheel still measures th
   } finally { await finishComic(page); }
 });
 
-base("M14 strip anchor: latest layout and Go cannot revive pages after Close during a retained File read", async ({ page }) => {
+base("strip anchor: latest layout and Go cannot revive pages after Close during a retained File read", async ({ page }) => {
   await page.addInitScript(() => {
     let release = () => {};
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const observation: Window["__m11ComicFile"] = window.__m11ComicFile = { armed: false, entered: false, release };
+    const observation: Window["__comicContractFile"] = window.__comicContractFile = { armed: false, entered: false, release };
     const slice = File.prototype.slice;
     File.prototype.slice = function (this: File, start?: number, end?: number, type?: string) {
       const blob = slice.call(this, start, end, type);
@@ -217,16 +217,16 @@ base("M14 strip anchor: latest layout and Go cannot revive pages after Close dur
   const oldCanvas = await page.locator('.comic-page[data-rank="0"] canvas').elementHandle();
   if (!oldCanvas) throw new Error("Initial page surface missing");
   try {
-    await page.evaluate(() => { window.__m11ComicFile.armed = true; });
+    await page.evaluate(() => { window.__comicContractFile.armed = true; });
     await goRank(page, 1);
-    await expect.poll(() => page.evaluate(() => window.__m11ComicFile.entered), stripObservation).toBe(true);
+    await expect.poll(() => page.evaluate(() => window.__comicContractFile.entered), stripObservation).toBe(true);
     await page.getByLabel("Reading layout").selectOption("DoublePage");
     await goRank(page, 3);
     await page.getByLabel("Reading layout").selectOption("VerticalStrip");
     await retire(page, "Close");
     await expect.poll(() => page.evaluate(() => window.__troveMedia.session()!.snapshot().phase), stripObservation).toBe("Closing");
     const retained = await page.evaluate(() => ({ state: window.__troveMedia.session()!.snapshot(),
-      source: window.__troveMedia.inspect().source, close: window.__m11ComicClose }));
+      source: window.__troveMedia.inspect().source, close: window.__comicContractClose }));
     expect(retained.state.closeResult).toBeNull();
     expect(retained.state.budget.compressedBytes).toBeGreaterThan(0n);
     expect(retained.state.budget.resources).toBeGreaterThan(0);
@@ -234,14 +234,14 @@ base("M14 strip anchor: latest layout and Go cannot revive pages after Close dur
     expect(retained.close).toEqual({ receipt: null, disposed: false });
     expect(await oldCanvas.evaluate((node: HTMLCanvasElement) => ({ connected: node.isConnected, width: node.width, height: node.height })))
       .toEqual({ connected: false, width: 0, height: 0 });
-    await page.evaluate(() => window.__m11ComicFile.release());
+    await page.evaluate(() => window.__comicContractFile.release());
     await retired(page, "Close", null);
     expect(await page.evaluate(() => window.__troveMedia.inspect().comic?.reader))
       .toMatchObject({ closed: true, first: 3, mode: "VerticalStrip" });
-    const peak = await page.evaluate(() => { window.__m14ComicWindow.stop(); return window.__m14ComicWindow.peak; });
+    const peak = await page.evaluate(() => { window.__comicContractWindow.stop(); return window.__comicContractWindow.peak; });
     expect(peak).toBeLessThanOrEqual(3);
   } finally {
-    await page.evaluate(() => window.__m11ComicFile.release());
+    await page.evaluate(() => window.__comicContractFile.release());
     await finishComic(page);
     await oldCanvas.dispose();
   }
@@ -251,7 +251,7 @@ async function observeRootClose(page: Page) {
   await page.evaluate(async () => {
     const api = (await window.__troveMedia.ready).trove_ffi;
     const session = window.__troveMedia.session()!;
-    const evidence: Window["__m11ComicClose"] = window.__m11ComicClose = { receipt: null as ClosedReceipt | null, disposed: false };
+    const evidence: Window["__comicContractClose"] = window.__comicContractClose = { receipt: null as ClosedReceipt | null, disposed: false };
     const close = session.close.bind(session);
     session.close = async options => {
       let failure: unknown = null;
@@ -281,8 +281,8 @@ async function observeRootClose(page: Page) {
 
 async function observeBody(page: Page) {
   await page.addInitScript(() => {
-    const evidence: Window["__m11ComicBody"] = window.__m11ComicBody = { bytes: 0, pending: 0, aborted: false, sameAbortReason: false };
-    const errors: Window["__m11ComicBodyErrors"] = window.__m11ComicBodyErrors = {
+    const evidence: Window["__comicContractBody"] = window.__comicContractBody = { bytes: 0, pending: 0, aborted: false, sameAbortReason: false };
+    const errors: Window["__comicContractBodyErrors"] = window.__comicContractBodyErrors = {
       read: null, cancel: null, cancelStarted: false, cancelSettled: false, sameReadError: false,
     };
     const fetch = window.fetch.bind(window);
@@ -355,7 +355,7 @@ async function retired(page: Page, action: "Close" | "replace", error: string | 
     await visibleRgbImage(page);
     if (error) await expect(page.getByRole("alert")).toContainText("The previous media closed with an error.");
   }
-  await expect.poll(() => page.evaluate(() => window.__m11ComicClose)).toEqual({ disposed: true, receipt: {
+  await expect.poll(() => page.evaluate(() => window.__comicContractClose)).toEqual({ disposed: true, receipt: {
     phase: "Closed", error, declared: true, compressed: "0", decoded: "0", resources: 0, inFlight: 0,
     cleanupErrors: [], omittedCleanupErrors: 0, returnedMatchesSnapshot: true,
   } });
@@ -364,7 +364,7 @@ async function retired(page: Page, action: "Close" | "replace", error: string | 
 }
 
 for (const action of ["Close", "replace"] as const) {
-  test(`M11 R1-01 ${action}: indexed CBZ cancels a blocked real page payload`, async ({ page, comicServer }, info) => {
+  test(`${action}: indexed CBZ cancels a blocked real page payload`, async ({ page, comicServer }, info) => {
     await observeBody(page); await boot(page);
     const archive = sample("comic-cbz");
     await page.getByRole("button", { name: "Open channel", exact: true }).click();
@@ -377,7 +377,7 @@ for (const action of ["Close", "replace"] as const) {
     await firstPage(page);
     comicServer.arm(); // Index and first page have already completed on real bytes.
     await page.getByLabel("Reading layout").selectOption("DoublePage");
-    await expect.poll(() => page.evaluate(() => window.__m11ComicBody)).toMatchObject({ bytes: 1, pending: 1, aborted: false });
+    await expect.poll(() => page.evaluate(() => window.__comicContractBody)).toMatchObject({ bytes: 1, pending: 1, aborted: false });
     await rgbPage(page); // A returned page's pixels coexist with the blocked read.
     const oldCanvas = await page.locator('.comic-page[data-rank="0"] canvas').elementHandle();
     if (!oldCanvas) throw new Error("Actual first page surface missing");
@@ -385,10 +385,10 @@ for (const action of ["Close", "replace"] as const) {
       expect(await page.evaluate(() => window.__troveMedia.inspect().comic?.pages[1]?.image)).toBeNull();
       await retire(page, action);
       await retired(page, action, null);
-      await expect.poll(() => page.evaluate(() => window.__m11ComicBody)).toMatchObject({ bytes: 1, pending: 0, aborted: true });
+      await expect.poll(() => page.evaluate(() => window.__comicContractBody)).toMatchObject({ bytes: 1, pending: 0, aborted: true });
       // The native body error need not be signal.reason. Keep that identity in
       // diagnostics and require the real body abort and completed reader drain.
-      await expect.poll(() => page.evaluate(() => window.__m11ComicBodyErrors)).toMatchObject({
+      await expect.poll(() => page.evaluate(() => window.__comicContractBodyErrors)).toMatchObject({
         read: { name: "AbortError", domException: true, signalAborted: true },
         cancel: { name: "AbortError", domException: true, signalAborted: true },
         cancelStarted: true, cancelSettled: true,
@@ -401,18 +401,18 @@ for (const action of ["Close", "replace"] as const) {
       await oldCanvas.dispose();
       await info.attach("comic-payload-ranges.json", { body: JSON.stringify(comicServer.rows), contentType: "application/json" });
       await info.attach("comic-payload-close.json", { body: JSON.stringify(await page.evaluate(() => ({
-        body: window.__m11ComicBody, errors: window.__m11ComicBodyErrors, close: window.__m11ComicClose,
+        body: window.__comicContractBody, errors: window.__comicContractBodyErrors, close: window.__comicContractClose,
       }))), contentType: "application/json" });
       comicServer.release(); // Never releases the blocked body to make Close pass.
     }
   });
 
-  base(`M11 R1-01 ${action}: cancelled page File drain retains its budget and real typed failure`, async ({ page }) => {
+  base(`${action}: cancelled page File drain retains its budget and real typed failure`, async ({ page }) => {
     await boot(page);
     await page.evaluate(async bytes => {
       let release = () => {};
       const gate = new Promise<void>(resolve => { release = resolve; });
-      const observation: Window["__m11ComicFile"] = window.__m11ComicFile = { armed: false, entered: false, release };
+      const observation: Window["__comicContractFile"] = window.__comicContractFile = { armed: false, entered: false, release };
       class PageBlob extends Blob {
         override async arrayBuffer(): Promise<ArrayBuffer> {
           if (observation.armed) {
@@ -433,9 +433,9 @@ for (const action of ["Close", "replace"] as const) {
     }, Array.from(sample("comic-cbz").data));
     try {
       await firstPage(page);
-      await page.evaluate(() => { window.__m11ComicFile.armed = true; });
+      await page.evaluate(() => { window.__comicContractFile.armed = true; });
       await page.getByLabel("Reading layout").selectOption("DoublePage");
-      await expect.poll(() => page.evaluate(() => window.__m11ComicFile.entered)).toBe(true);
+      await expect.poll(() => page.evaluate(() => window.__comicContractFile.entered)).toBe(true);
       await rgbPage(page);
       const oldCanvas = await page.locator('.comic-page[data-rank="0"] canvas').elementHandle();
       if (!oldCanvas) throw new Error("Actual first page surface missing");
@@ -444,7 +444,7 @@ for (const action of ["Close", "replace"] as const) {
         // The old bug remains Opening here: cancellation was behind rendering.
         await expect.poll(() => page.evaluate(() => window.__troveMedia.session()!.snapshot().phase)).toBe("Closing");
         const retained = await page.evaluate(() => ({ state: window.__troveMedia.session()!.snapshot(),
-          source: window.__troveMedia.inspect().source, receipt: window.__m11ComicClose }));
+          source: window.__troveMedia.inspect().source, receipt: window.__comicContractClose }));
         expect(retained.state.closeResult).toBeNull();
         expect(retained.state.budget.resources).toBeGreaterThan(0);
         expect(retained.state.budget.compressedBytes).toBeGreaterThan(0n);
@@ -455,11 +455,11 @@ for (const action of ["Close", "replace"] as const) {
         await expect.poll(() => oldCanvas.evaluate((node: HTMLCanvasElement) => ({ connected: node.isConnected, width: node.width, height: node.height })))
           .toEqual({ connected: false, width: 0, height: 0 });
         expect(await page.evaluate(() => window.__troveMedia.session()!.snapshot().budget.resources)).toBeGreaterThan(0);
-        await page.evaluate(() => window.__m11ComicFile.release());
+        await page.evaluate(() => window.__comicContractFile.release());
         await retired(page, action, "Io");
         expect(await oldCanvas.evaluate((node: HTMLCanvasElement) => ({ connected: node.isConnected, width: node.width, height: node.height })))
           .toEqual({ connected: false, width: 0, height: 0 });
       } finally { await oldCanvas.dispose(); }
-    } finally { await page.evaluate(() => window.__m11ComicFile.release()); await page.evaluate(() => window.__troveMedia.close()); }
+    } finally { await page.evaluate(() => window.__comicContractFile.release()); await page.evaluate(() => window.__troveMedia.close()); }
   });
 }

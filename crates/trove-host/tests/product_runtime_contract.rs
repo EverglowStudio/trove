@@ -590,11 +590,11 @@ fn actual_listener_start_failure_closes_host_and_releases_writer_without_ack() {
 // The receipt must come from central before/after source capture and the actual
 // build. Tests do not invent a successful product build or substitute a fixture.
 #[test]
-#[ignore = "requires two centrally built product bundles and their actual P20 receipts"]
-fn p20_same_format_switch_uses_real_product_receipts() {
+#[ignore = "requires two centrally built product bundles and their actual product runtime receipts"]
+fn same_format_switch_uses_real_product_receipts() {
     let workspace = std::env::var_os("P22_WORKSPACE").expect("P22_WORKSPACE");
     let output = Command::new("python3")
-        .args(["-B", "-c", P20_CASE])
+        .args(["-B", "-c", SAME_FORMAT_SWITCH_CASE])
         .arg(workspace)
         .output()
         .unwrap();
@@ -778,7 +778,7 @@ with (root/'writer.lock').open('r+b') as writer, tempfile.TemporaryFile() as fd:
 else: raise AssertionError(case)
 "#;
 
-const P20_CASE: &str = r#"
+const SAME_FORMAT_SWITCH_CASE: &str = r#"
 import hashlib,json,os,pathlib,subprocess,sys,tempfile,time
 workspace = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(workspace/'tools'))
@@ -812,7 +812,7 @@ with tempfile.TemporaryDirectory(prefix='p22-',dir='/tmp') as temporary:
         while time.monotonic()<end:
             try: runtime.health('dev'); break
             except Exception: time.sleep(.05)
-        else: raise AssertionError('P20 real product startup failed')
+        else: raise AssertionError('product runtime real product startup failed')
         observer.kill(); observer.communicate(timeout=10)
         runtime.health('dev')
         runtime.stop('dev')

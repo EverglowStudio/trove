@@ -114,7 +114,7 @@ async fn auth(server: &Server, probe: &VideoProbeReceipt) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only: fixed M02 corpus, rebuilt M10 worker, real tools, TLS and SQLite/P12"]
+#[ignore = "central queue only: fixed media fixture corpus, rebuilt media derivation worker, real tools, TLS and SQLite/ingest"]
 async fn authenticated_probe_explicit_mp4_whole_ready_reuse_and_compaction() {
     let h = Harness::open().await;
     let before = cas_paths(h.host.files().cas_root());
@@ -358,7 +358,7 @@ async fn authenticated_probe_explicit_mp4_whole_ready_reuse_and_compaction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only: real worker/process gates and fixed M02 source"]
+#[ignore = "central queue only: real worker/process gates and fixed media fixture source"]
 async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
     let h = Harness::open().await;
     let probe = h.probe().await;
@@ -583,7 +583,7 @@ async fn source_changed_during_probe_preserves_primary_and_postcheck_cleanup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue only: fixed M02 source, real worker/P12/TLS, two original remux publications"]
+#[ignore = "central queue only: fixed media fixture source, real worker/ingest/TLS, two original remux publications"]
 async fn authenticated_equal_content_remux_publishes_distinct_item_and_job() {
     use std::panic::AssertUnwindSafe;
 

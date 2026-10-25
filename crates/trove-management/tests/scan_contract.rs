@@ -206,7 +206,8 @@ async fn assert_full_publication_queries(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn original_management_uds_prepare_has_no_p12_and_commit_saves_complete_tree_before_head() {
+async fn original_management_uds_prepare_has_no_ingest_and_commit_saves_complete_tree_before_head()
+{
     let h = Harness::open().await;
     let request = h.request().await;
     let id = request.command_id;
@@ -446,7 +447,7 @@ async fn original_action_owned_finish_keeps_one_first_failure_for_wait_cancel_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_close_joins_p12_read_and_releases_route_without_advancing_head() {
+async fn product_close_joins_ingest_read_and_releases_route_without_advancing_head() {
     let h = Harness::open().await;
     let request = h.request().await;
     let id = request.command_id;
@@ -711,7 +712,7 @@ async fn published_before_product_commit(database: Option<String>) {
         let result = publishing.wait().await;
         let routes_after = h.routes.status().borrow().clone();
         eprintln!(
-            "P12 completion state={:?}, failure={:?}; execution={result:?}; routes_before={routes_before:?}; routes_after={routes_after:?}",
+            "ingest completion state={:?}, failure={:?}; execution={result:?}; routes_before={routes_before:?}; routes_after={routes_after:?}",
             full.state, full.failure,
         );
     }
@@ -724,7 +725,7 @@ async fn published_before_product_commit(database: Option<String>) {
     assert_eq!(h.management.get_scan(id).await.unwrap().outcomes, 0);
     assert!(
         h.routes.status().borrow().active_leases > 0,
-        "route must survive the P12 completion observer"
+        "route must survive the ingest completion observer"
     );
     let original_publication = assert_full_publication_queries(&h, &client, &request, full).await;
     let mut source = h
@@ -831,13 +832,13 @@ async fn published_before_product_commit(database: Option<String>) {
     assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sqlite_p12_completed_before_product_cas_saves_proofs_and_reuses_stable_objects() {
+async fn sqlite_ingest_completed_before_product_cas_saves_proofs_and_reuses_stable_objects() {
     published_before_product_commit(None).await;
 }
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a new isolated PostgreSQL database from the central queue"]
-async fn postgres_p12_completed_before_product_cas_saves_proofs_and_reuses_stable_objects() {
+async fn postgres_ingest_completed_before_product_cas_saves_proofs_and_reuses_stable_objects() {
     let url = std::env::var("TROVE_TEST_DATABASE_URL").expect("isolated database URL");
     weft_storage::Store::migrate(&url).await.unwrap();
     published_before_product_commit(Some(url)).await;

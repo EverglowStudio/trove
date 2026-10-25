@@ -615,7 +615,7 @@ async fn verify_png(
 }
 
 #[tokio::test]
-#[ignore = "central queue only: actual M13 input and trusted M10 executable/vips/vipsheader"]
+#[ignore = "central queue only: actual Library derivation input and trusted media derivation executable/vips/vipsheader"]
 async fn actual_thumbnail_two_regions_reuse_source_watch_and_owned_close() {
     fn path(name: &str) -> PathBuf {
         std::env::var_os(name)

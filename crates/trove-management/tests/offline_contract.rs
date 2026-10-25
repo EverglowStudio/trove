@@ -3,7 +3,7 @@
 
 #[allow(dead_code)] // Reuse the frozen generic process fixture without its other contracts.
 mod scan_support;
-#[allow(dead_code)] // Shared process harness also serves the broader P17 contracts.
+#[allow(dead_code)] // Shared process harness also serves the broader Management contracts.
 mod support;
 
 use scan_support::{Harness, Provider, options};

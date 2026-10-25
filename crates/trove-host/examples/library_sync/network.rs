@@ -275,7 +275,7 @@ async fn forward(
         }
         metrics.blocked.fetch_add(1, Ordering::SeqCst);
         exchange.finish(1);
-        return Err(io::Error::other("P21 finite fragment gate"));
+        return Err(io::Error::other("Library scale finite fragment gate"));
     }
     parts.uri = format!(
         "{upstream}{}",
@@ -297,7 +297,7 @@ async fn forward(
             .map_err(io::Error::other)?,
     );
     let request_body = body
-        .map_err(|_| connectrpc::ConnectError::unavailable("P21 request body"))
+        .map_err(|_| connectrpc::ConnectError::unavailable("Library scale request body"))
         .boxed();
     let response = match transport
         .send(http::Request::from_parts(parts, request_body))
@@ -306,7 +306,7 @@ async fn forward(
         Ok(response) => response,
         Err(_) => {
             exchange.finish(1);
-            return Err(io::Error::other("P21 upstream transport"));
+            return Err(io::Error::other("Library scale upstream transport"));
         }
     };
     let failed_status = !response.status().is_success();
@@ -323,7 +323,7 @@ async fn forward(
         metrics.dropped_ack.fetch_add(1, Ordering::SeqCst);
         exchange.finish(1);
         return Err(io::Error::other(
-            "P21 withholds one real post-commit response",
+            "Library scale withholds one real post-commit response",
         ));
     }
     Ok(response.map(|body| body.map_err(io::Error::other).boxed_unsync()))

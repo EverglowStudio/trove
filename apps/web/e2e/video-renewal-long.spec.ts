@@ -1,6 +1,6 @@
 import { boot, closeVideo, expect, observeObjects, openChannel, sameVideo, test } from "./video-fixtures.ts";
 
-test("M07 long pause over 300 real seconds renews and presents the following GOP", async ({ page, videoServer }, info) => {
+test("long pause over 300 real seconds renews and presents the following GOP", async ({ page, videoServer }, info) => {
   // This is a separate long-running contract. The Web host's 18 timeouts are unchanged.
   test.setTimeout(380_000);
   await observeObjects(page);
@@ -12,10 +12,10 @@ test("M07 long pause over 300 real seconds renews and presents the following GOP
   while (Date.now() - paused < 301_000) await page.waitForTimeout(1_000);
   const elapsed = Date.now() - paused;
   expect(elapsed).toBeGreaterThan(300_000);
-  expect(await page.evaluate(() => window.__m07Element.paused)).toBe(true);
+  expect(await page.evaluate(() => window.__videoContractElement.paused)).toBe(true);
   await page.getByRole("button", { name: "Play", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__troveMedia.session()!.snapshot().capabilities!.seamlessRenewal)).toBe("Supported");
-  await expect.poll(() => page.evaluate(() => window.__m07Element.currentTime)).toBeGreaterThan(2.5);
+  await expect.poll(() => page.evaluate(() => window.__videoContractElement.currentTime)).toBeGreaterThan(2.5);
   await sameVideo(page);
   expect(videoServer.rows.slice(first).some(row => row.status === 401)).toBe(true);
   await info.attach("real-pause-renewal.json", { body: JSON.stringify({ pausedMs: elapsed, requests: videoServer.rows.slice(first) }, null, 2), contentType: "application/json" });

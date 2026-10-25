@@ -54,7 +54,7 @@ impl Processor {
             || receipt.object.source_version != target.source.version
         {
             return Err(Error::Evidence(
-                "P12 target publication conflicts with artifact",
+                "ingest target publication conflicts with artifact",
             ));
         }
         let state = self

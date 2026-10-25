@@ -188,16 +188,16 @@ pub fn database_bytes(root: &Path) -> Result<Value> {
 
 pub fn limitations() -> Value {
     json!({
-        "scope":"P21 metadata slice via real TroveHost / fixed trove Library / Owner; not P21 acceptance",
+        "scope":"Library scale metadata slice via real TroveHost / fixed trove Library / Owner; not Library scale acceptance",
         "sql_plan":null,"sql_scanned_rows":null,"sql_loaded_row_bytes":null,
         "sql_gap":"No public query-plan/row-byte counter. Cache counters are not SQL scans or total RSS.",
         "history_storage_gap":"SQLite total file bytes are available; per-table/checkpoint/body physical allocation has no public meter. Audit separately measures actual organization fragment payloads and reserialized manifests.",
         "cas_ingested_bytes":0,"file_ready_published":0,"body_text_read_or_edited":0,
-        "body_boundary":"Document creation initializes an empty body. Header audit does not load text; P02 text_seed/text_bytes are deferred to the sync/body workset.",
-        "dedup_ratio":null,"dedup_boundary":"Descriptors hash P10 synthetic bytes; content_group count is not an observed CAS dedup ratio.",
+        "body_boundary":"Document creation initializes an empty body. Header audit does not load text; rooted-library text_seed/text_bytes are deferred to the sync/body workset.",
+        "dedup_ratio":null,"dedup_boundary":"Descriptors hash Item storage synthetic bytes; content_group count is not an observed CAS dedup ratio.",
         "cpu_rss":"External wait4 per driver process; not a process tree, SQLite cache, mmap, OS cache or whole-product RSS",
         "os_cache":"New process / empty application CRDT cache does not establish OS-cold storage",
         "tails":"Individual samples only; no p95 from insufficient samples",
-        "remaining":"P11 million sync/body/backlog; P17I/P12/NAS/CAS; mounted video; mixed load; full logging/lifecycle; SQL plan evidence; central build and sole R1"
+        "remaining":"synchronization million sync/body/backlog; provider integration/ingest/NAS/CAS; mounted video; mixed load; full logging/lifecycle; SQL plan evidence; central build and sole R1"
     })
 }

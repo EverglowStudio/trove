@@ -121,7 +121,7 @@ export const test = base.extend<{}, { videoServer: VideoServer }>({
           let position = 0;
           while (data.toString("ascii", position + 4, position + 8) !== "moov") {
             const size = data.readUInt32BE(position);
-            if (size < 8 || position + size >= data.length) throw new Error("M02 MP4 has no ordinary moov box");
+            if (size < 8 || position + size >= data.length) throw new Error("media fixture MP4 has no ordinary moov box");
             position += size;
           }
           const originalSize = data.readUInt32BE(position);
@@ -156,20 +156,20 @@ interface ErrorEvidence { variant: string | null; name: string; message: string;
 interface CloseEvidence { firstError: ErrorEvidence | null; cleanupErrors: (ErrorEvidence | null)[]; omittedCleanupErrors: number }
 declare global {
   interface Window {
-    __m07Element: HTMLVideoElement;
-    __m07Url: string;
-    __m07Lease: TroveMediaLease | null;
-    __m07Closed: boolean;
-    __m07CloseResult: MediaCloseResult | null;
-    __m07CloseWaitError: string | null;
-    __m07Objects: { urls: Set<string>; media: MediaSource[] };
-    __m07Failures: {
+    __videoContractElement: HTMLVideoElement;
+    __videoContractUrl: string;
+    __videoContractLease: TroveMediaLease | null;
+    __videoContractClosed: boolean;
+    __videoContractCloseResult: MediaCloseResult | null;
+    __videoContractCloseWaitError: string | null;
+    __videoContractObjects: { urls: Set<string>; media: MediaSource[] };
+    __videoContractFailures: {
       reports: { generation: string; sequence: string; event: string; phaseBefore: string;
         error: ErrorEvidence | null; result: CloseEvidence | null }[];
       native: { trusted: boolean; code: number | null; message: string | null }[];
       dropped: number;
     };
-    __m07Audio: { context: AudioContext; source: MediaElementAudioSourceNode; analyser: AnalyserNode };
+    __videoContractAudio: { context: AudioContext; source: MediaElementAudioSourceNode; analyser: AnalyserNode };
   }
 }
 
@@ -177,7 +177,7 @@ declare global {
 export async function observeVideoFailures(page: Page) {
   await page.evaluate(async () => {
     const api = (await window.__troveMedia.ready).trove_ffi;
-    const evidence: Window["__m07Failures"] = window.__m07Failures = { reports: [], native: [], dropped: 0 };
+    const evidence: Window["__videoContractFailures"] = window.__videoContractFailures = { reports: [], native: [], dropped: 0 };
     const describe = (error: InstanceType<typeof api.MediaError> | null): ErrorEvidence | null => error
       ? { variant: error.variant ?? null, name: error.name, message: error.message.slice(0, 512), stack: error.stack?.slice(0, 4096) ?? null } : null;
     const reportBackend = api.TroveMediaSession.prototype.reportBackend;
@@ -205,17 +205,17 @@ export async function observeVideoFailures(page: Page) {
 export async function audioProbe(page: Page) {
   await page.evaluate(async () => {
     const context = new AudioContext();
-    const source = context.createMediaElementSource(window.__m07Element);
+    const source = context.createMediaElementSource(window.__videoContractElement);
     const analyser = context.createAnalyser();
     analyser.fftSize = 4096;
     source.connect(analyser); analyser.connect(context.destination);
-    window.__m07Audio = { context, source, analyser };
+    window.__videoContractAudio = { context, source, analyser };
     await context.resume();
   });
 }
 export async function tone(page: Page): Promise<number> {
   return page.evaluate(async () => {
-    const { analyser, context } = window.__m07Audio;
+    const { analyser, context } = window.__videoContractAudio;
     const bins = new Float32Array(analyser.frequencyBinCount);
     const started = performance.now();
     while (performance.now() - started < 2000) {
@@ -230,7 +230,7 @@ export async function tone(page: Page): Promise<number> {
 }
 export async function closeAudio(page: Page) {
   await page.evaluate(async () => {
-    const audio = window.__m07Audio;
+    const audio = window.__videoContractAudio;
     audio.source.disconnect(); audio.analyser.disconnect();
     await audio.context.close();
   });
@@ -239,7 +239,7 @@ export async function observeObjects(page: Page) {
   await page.addInitScript(() => {
     const urls = new Set<string>();
     const media: MediaSource[] = [];
-    window.__m07Objects = { urls, media };
+    window.__videoContractObjects = { urls, media };
     const create = URL.createObjectURL.bind(URL);
     const revoke = URL.revokeObjectURL.bind(URL);
     URL.createObjectURL = object => {
@@ -254,18 +254,18 @@ export async function openChannel(page: Page, channel: VideoChannelInput, subtit
   await page.evaluate(async ({ channel, subtitles }) => {
     const mount = document.querySelector<HTMLElement>(".native-surface")!;
     await window.__troveMedia.open({ videoChannel: channel,
-      ...(subtitles ? { videoSubtitles: [{ file: new File([subtitles], "m02.vtt", { type: "text/vtt" }), label: "M02 captions", language: "en" }] } : {}),
+      ...(subtitles ? { videoSubtitles: [{ file: new File([subtitles], "m02.vtt", { type: "text/vtt" }), label: "media fixture captions", language: "en" }] } : {}),
     }, "m07-channel", mount);
   }, { channel, subtitles });
   await expect(page.getByTestId("media-phase")).toHaveAttribute("data-phase", "Ready");
   await page.evaluate(() => {
-    window.__m07Element = document.querySelector("video")!;
-    window.__m07Url = window.__m07Element.currentSrc;
+    window.__videoContractElement = document.querySelector("video")!;
+    window.__videoContractUrl = window.__videoContractElement.currentSrc;
   });
 }
 export async function sameVideo(page: Page) {
-  expect(await page.evaluate(() => document.querySelector("video") === window.__m07Element
-    && window.__m07Element.currentSrc === window.__m07Url)).toBe(true);
+  expect(await page.evaluate(() => document.querySelector("video") === window.__videoContractElement
+    && window.__videoContractElement.currentSrc === window.__videoContractUrl)).toBe(true);
 }
 export async function seekFrame(page: Page, identity: string, target: number) {
   const pts = videoSample(identity).actual.pts_seconds.filter(value => value <= target + 0.000001).at(-1)!;
@@ -279,9 +279,9 @@ export async function seekFrame(page: Page, identity: string, target: number) {
 export async function closeVideo(page: Page) {
   await page.evaluate(() => window.__troveMedia.close());
   await closed(page);
-  await expect.poll(() => page.evaluate(() => ({ urls: window.__m07Objects.urls.size,
-    media: window.__m07Objects.media.map(source => ({ state: source.readyState, buffers: source.sourceBuffers.length })),
-    connected: window.__m07Element?.isConnected ?? false, src: window.__m07Element?.getAttribute("src") ?? null,
+  await expect.poll(() => page.evaluate(() => ({ urls: window.__videoContractObjects.urls.size,
+    media: window.__videoContractObjects.media.map(source => ({ state: source.readyState, buffers: source.sourceBuffers.length })),
+    connected: window.__videoContractElement?.isConnected ?? false, src: window.__videoContractElement?.getAttribute("src") ?? null,
   }))).toMatchObject({ urls: 0, connected: false, src: null });
-  expect(await page.evaluate(() => window.__m07Objects.media.every(source => source.readyState === "closed" && source.sourceBuffers.length === 0))).toBe(true);
+  expect(await page.evaluate(() => window.__videoContractObjects.media.every(source => source.readyState === "closed" && source.sourceBuffers.length === 0))).toBe(true);
 }

@@ -160,6 +160,7 @@ fn host_error(error: &trove_host::Error, remaining: &mut usize) -> Value {
         Error::Files(_) => json!({"kind": "Files"}),
         Error::Management(_) => json!({"kind": "Management"}),
         Error::Automatic(_) => json!({"kind": "Automatic"}),
+        Error::BrowserCapture(_) => json!({"kind": "BrowserCapture"}),
         Error::Execution(_) => json!({"kind": "Execution"}),
         #[cfg(target_os = "macos")]
         Error::MountCancelled => json!({"kind": "MountCancelled"}),
@@ -372,7 +373,7 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
     let mut mutations = vec![ItemMutation::Create {
         temp_id: "media".into(),
         kind: ItemKind::Folder,
-        title: "M13 ROI sources".into(),
+        title: "Library derivation ROI sources".into(),
         properties: Default::default(),
         file: None,
     }];
@@ -650,7 +651,7 @@ async fn library_thumbnails(
 }
 
 #[tokio::test]
-#[ignore = "central queue only: fresh PNG/TIFF inputs and trusted M10 worker/vips/vipsheader"]
+#[ignore = "central queue only: fresh PNG/TIFF inputs and trusted media derivation worker/vips/vipsheader"]
 async fn actual_root_derived_thumbnails_report_typed_boundaries() {
     let trusted = tools();
     // No host exists if required fresh-input variables are absent.
@@ -717,7 +718,7 @@ async fn actual_root_derived_thumbnails_report_typed_boundaries() {
 mod feedback;
 
 #[tokio::test]
-#[ignore = "central queue only: fresh PNG/TIFF inputs and trusted M10 worker/vips/vipsheader"]
+#[ignore = "central queue only: fresh PNG/TIFF inputs and trusted media derivation worker/vips/vipsheader"]
 async fn actual_published_thumbnail_roots_reenter_public_and_library() {
     feedback::run().await;
 }

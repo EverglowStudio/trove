@@ -67,7 +67,7 @@ pub async fn initialize(
             .map(|index| ItemMutation::Create {
                 temp_id: format!("root-{index}"),
                 kind: ItemKind::Folder,
-                title: format!("M12 folder {index:02}"),
+                title: format!("Library media folder {index:02}"),
                 properties: Default::default(),
                 file: None,
             })
@@ -102,7 +102,7 @@ pub async fn initialize(
                     ItemMutation::Create {
                         temp_id: "media".into(),
                         kind: ItemKind::File,
-                        title: "M12 original video".into(),
+                        title: "Library media original video".into(),
                         properties: Default::default(),
                         file: Some(original.clone()),
                     },
@@ -110,7 +110,7 @@ pub async fn initialize(
                         temp_id: "media-entry".into(),
                         parent: ItemRef::Id(folder.clone()),
                         child: ItemRef::Temp("media".into()),
-                        name: "M12 original video".into(),
+                        name: "Library media original video".into(),
                         properties: Default::default(),
                         order: ItemOrderTarget::End,
                     },

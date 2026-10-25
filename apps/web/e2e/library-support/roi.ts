@@ -27,13 +27,13 @@ export interface RoiInput {
   giant: RoiImage; oriented: RoiImage[];
   replaceCommand: string[]; restoreCommand: string[];
 }
-declare global { interface Window { __m13HashMedia: TroveMediaSession | null } }
+declare global { interface Window { __libraryContractHashMedia: TroveMediaSession | null } }
 
 /** Coordinator-provisioned production Items and independently measured PNG/pixel oracles. */
 export function roiInput(): RoiInput {
   const path = process.env.TROVE_LIBRARY_ROI_INPUT;
   const token = process.env.TROVE_LIBRARY_TOKEN;
-  if (!path || !token) throw new Error("M13 ROI requires a prepared production image receipt and private Library token.");
+  if (!path || !token) throw new Error("Library derivation ROI requires a prepared production image receipt and private Library token.");
   const input = JSON.parse(readFileSync(path, "utf8")) as Omit<RoiInput, "token">;
   const hash = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const positive = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value > 0;
@@ -71,7 +71,7 @@ export function roiInput(): RoiInput {
   if (!Array.isArray(input.oriented) || input.oriented.length !== 4) throw new Error("Provide actual EXIF orientations 5, 6, 7 and 8.");
   for (const value of input.oriented) image(value);
   if (input.oriented.map(x => x.metadata.exifOrientation).sort().join() !== "5,6,7,8") throw new Error("The orientation cases must cover 5 through 8 exactly.");
-  if (!input.giant.views.some(view => Math.max(view.pixels.width, view.pixels.height) > 1024)) throw new Error("A real output above 1024 pixels is required to cover M08 Fit then Detail.");
+  if (!input.giant.views.some(view => Math.max(view.pixels.width, view.pixels.height) > 1024)) throw new Error("A real output above 1024 pixels is required to cover image session Fit then Detail.");
   return { ...input, token };
 }
 
@@ -166,13 +166,13 @@ export async function requestRoi(page: Page, view: RoiView) {
 }
 
 async function hashRoiOutput(page: Page, expected: Pick<RoiView, "sha256" | "size" | "pixels">, kind: "Preview" | "Detail" = "Detail"): Promise<void> {
-  await page.evaluate(kind => { window.__m13HashMedia = window.__troveLibrary.image()!.layer(kind)!.output.media(); }, kind);
+  await page.evaluate(kind => { window.__libraryContractHashMedia = window.__troveLibrary.image()!.layer(kind)!.output.media(); }, kind);
   const hash = createHash("sha256");
   let header: Buffer | null = null;
   try {
     for (let offset = 0; offset < Number(expected.size); offset += 65_536) {
       const bytes = await page.evaluate(async ({ offset, length }) => {
-        const media = window.__m13HashMedia!;
+        const media = window.__libraryContractHashMedia!;
         const task = media.readAt(media.snapshot().generation, BigInt(offset), length, "Visible");
         try { const buffer = await task.wait(); try { return Array.from(buffer.copyBytes()); } finally { buffer.dispose(); } }
         finally { task.dispose(); }
@@ -183,7 +183,7 @@ async function hashRoiOutput(page: Page, expected: Pick<RoiView, "sha256" | "siz
     }
   } finally {
     // This is another handle to the SAME Media. Its renderer owns close.
-    await page.evaluate(() => { window.__m13HashMedia?.dispose(); window.__m13HashMedia = null; });
+    await page.evaluate(() => { window.__libraryContractHashMedia?.dispose(); window.__libraryContractHashMedia = null; });
   }
   expect(hash.digest("hex")).toBe(expected.sha256);
   expect(header!.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
@@ -194,5 +194,5 @@ async function hashRoiOutput(page: Page, expected: Pick<RoiView, "sha256" | "siz
 export async function changeRoiSource(input: RoiInput, replacement: boolean): Promise<void> {
   const [command, ...args] = replacement ? input.replaceCommand : input.restoreCommand;
   try { await promisify(execFile)(command!, args, { timeout: 30_000, maxBuffer: 64 * 1024 }); }
-  catch { throw new Error("The real M13 Item metadata update failed; inspect the coordinator's private receipt."); }
+  catch { throw new Error("The real Library derivation Item metadata update failed; inspect the coordinator's private receipt."); }
 }

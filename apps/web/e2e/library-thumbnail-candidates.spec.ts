@@ -8,7 +8,7 @@ const entry = (displayName: string, mediaType = "application/octet-stream"): Can
 });
 
 // Pure admission contracts: no browser, fixture, media owner or fabricated Ready.
-test("M13 generic P09 image names remain thumbnail candidates with their exact ItemFile", () => {
+test("generic local-import image names remain thumbnail candidates with their exact ItemFile", () => {
   const names = ["rgb.png", "orientation-6.jpg", "alpha.png", "srgb-icc.png", "animation.gif", "large-strip.tif", "large-tile.tif"];
   const entries = names.map(name => {
     const value = entry(name);
@@ -24,7 +24,7 @@ test("M13 generic P09 image names remain thumbnail candidates with their exact I
   });
 });
 
-test("M13 known image extensions are case insensitive and require a filename suffix", () => {
+test("known image extensions are case insensitive and require a filename suffix", () => {
   for (const extension of ["PNG", "JPG", "JpEg", "GIF", "TIF", "TiFf"]) {
     expect(isImageExtension(extension)).toBe(true);
     expect(isImageFileName(`source.${extension}`)).toBe(true);
@@ -34,7 +34,7 @@ test("M13 known image extensions are case insensitive and require a filename suf
   expect(isImageFileName("source.png.txt")).toBe(false);
 });
 
-test("M13 unknown generic files and non-file rows are not thumbnail candidates", () => {
+test("unknown generic files and non-file rows are not thumbnail candidates", () => {
   for (const name of ["unknown", "png", "source.bin", "long-gop.mp4", "archive.cbz", "source.webp", "source.png.txt"]) {
     expect(isLibraryThumbnailImage(entry(name)), name).toBe(false);
   }
@@ -42,7 +42,7 @@ test("M13 unknown generic files and non-file rows are not thumbnail candidates",
   expect(isLibraryThumbnailImage({ ...entry("source.png"), file: null })).toBe(false);
 });
 
-test("M13 explicit image MIME remains a thumbnail hint without a known extension", () => {
+test("explicit image MIME remains a thumbnail hint without a known extension", () => {
   expect(isLibraryThumbnailImage(entry("source.bin", "image/png"))).toBe(true);
   expect(isLibraryThumbnailImage(entry("source", "image/tiff"))).toBe(true);
 });

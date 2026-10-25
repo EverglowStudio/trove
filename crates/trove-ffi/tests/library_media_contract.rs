@@ -438,8 +438,8 @@ async fn dropped_product_starts_shutdown_and_a_completion_observer_can_still_joi
 }
 
 #[tokio::test]
-#[ignore = "central queue: real M02 image, libvips and prebuilt M10 worker required"]
-async fn actual_m08_to_m10_ready_becomes_preview_and_completed_reuse_keeps_lineage() {
+#[ignore = "central queue: real media fixture image, libvips and prebuilt media derivation worker required"]
+async fn actual_derived_image_ready_becomes_preview_and_completed_reuse_keeps_lineage() {
     let h = Harness::open().await;
     let image_path = env_path("WEFT_M12_IMAGE");
     let tools = weft_media_derive::ToolPaths {
@@ -460,7 +460,7 @@ async fn actual_m08_to_m10_ready_becomes_preview_and_completed_reuse_keeps_linea
     assert_eq!(state.phase, ImagePhase::DerivativeRequired);
     let demand = state
         .derivative
-        .expect("use an actual large/tiled M02 image");
+        .expect("use an actual large/tiled media fixture image");
     let demand = rust_demand(demand);
     image.close().await.unwrap();
     drop(image);
@@ -480,7 +480,9 @@ async fn actual_m08_to_m10_ready_becomes_preview_and_completed_reuse_keeps_linea
             }
         }
     );
-    let ready = preview.derivation().expect("actual retained M10 result");
+    let ready = preview
+        .derivation()
+        .expect("actual retained media derivation result");
     assert_eq!(ready.job.state, weft_ingest::JobState::Completed);
     assert_eq!(ready.request.source.version, file.hash);
     assert_eq!(preview.info().file.hash, ready.file.hash);
@@ -580,7 +582,7 @@ async fn actual_m08_to_m10_ready_becomes_preview_and_completed_reuse_keeps_linea
 }
 
 #[tokio::test]
-#[ignore = "central queue: real M02 image, libvips and prebuilt M10 worker required"]
+#[ignore = "central queue: real media fixture image, libvips and prebuilt media derivation worker required"]
 async fn actual_external_cas_derivation_uses_selected_root_and_survives_reopen() {
     let h = Harness::open_external().await;
     let root = h.host.files().root().to_owned();

@@ -141,16 +141,16 @@ toolchain, lock and binary hashes. The main process embeds driver source,
 workspace/package manifest and lock hashes; that does not identify arbitrary
 Cargo dependency path overrides by itself.
 
-Given the exact built executable in `P21_BIN`, an existing canonical parent
-`P21_SAMPLE`, and the original fixture directory in `P21_FIXTURES`:
+Given the exact built executable in `LIBRARY_SCALE_BIN`, an existing canonical parent
+`LIBRARY_SCALE_SAMPLE`, and the original fixture directory in `LIBRARY_SCALE_FIXTURES`:
 
 ```sh
-"$P21_BIN" --library-root "$P21_SAMPLE/library" \
-  --evidence-root "$P21_SAMPLE/evidence" seed --fixtures "$P21_FIXTURES" --smoke
-"$P21_BIN" --library-root "$P21_SAMPLE/library" \
-  --evidence-root "$P21_SAMPLE/evidence" probe
-"$P21_BIN" --library-root "$P21_SAMPLE/library" \
-  --evidence-root "$P21_SAMPLE/evidence" raw-audit
+"$LIBRARY_SCALE_BIN" --library-root "$LIBRARY_SCALE_SAMPLE/library" \
+  --evidence-root "$LIBRARY_SCALE_SAMPLE/evidence" seed --fixtures "$LIBRARY_SCALE_FIXTURES" --smoke
+"$LIBRARY_SCALE_BIN" --library-root "$LIBRARY_SCALE_SAMPLE/library" \
+  --evidence-root "$LIBRARY_SCALE_SAMPLE/evidence" probe
+"$LIBRARY_SCALE_BIN" --library-root "$LIBRARY_SCALE_SAMPLE/library" \
+  --evidence-root "$LIBRARY_SCALE_SAMPLE/evidence" raw-audit
 ```
 
 Use a new sample parent for each formal `--limit 10000`, `--limit 100000` and

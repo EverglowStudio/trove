@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sample the actual Apple app process while the host executes the M02 scenarios."""
+"""Sample the actual Apple app process while the host executes the media fixture scenarios."""
 import argparse
 import csv
 import subprocess

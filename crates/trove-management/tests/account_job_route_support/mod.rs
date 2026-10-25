@@ -247,7 +247,9 @@ impl CompletionGate {
                 reached.add_permits(1);
                 released.cancelled().await;
                 if fail {
-                    Err(ConnectError::internal("synthetic P12 completion failure"))
+                    Err(ConnectError::internal(
+                        "synthetic ingest completion failure",
+                    ))
                 } else {
                     Ok(())
                 }

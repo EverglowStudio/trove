@@ -26,7 +26,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
 
     func testActualAudioAndSubtitleSelectionsCompleteGenerationsAndDrain() async throws {
         let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_EBML_CONTRACT_FILE"],
-            "Central execution must supply the original pinned M02 tracks.mkv; missing input is not a PASS.")
+            "Central execution must supply the original pinned media fixture tracks.mkv; missing input is not a PASS.")
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let model = MediaModel()
         self.model = model

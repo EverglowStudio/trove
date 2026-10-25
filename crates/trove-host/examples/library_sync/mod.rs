@@ -56,7 +56,7 @@ impl Role {
 }
 
 #[derive(Parser)]
-#[command(about = "P21 原百万库的生产 P11 driver；仅由中央队列运行")]
+#[command(about = "Library scale 原百万库的生产 synchronization driver；仅由中央队列运行")]
 struct Args {
     #[arg(long, value_enum)]
     role: Role,
@@ -313,7 +313,7 @@ pub async fn main() -> ExitCode {
     match run(Args::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("P21 P11: {error}");
+            eprintln!("Library scale synchronization: {error}");
             ExitCode::FAILURE
         }
     }
@@ -487,7 +487,7 @@ async fn run(args: Args) -> Result<()> {
         "close_ms":close_ms,"repeated_close_ms":repeated_close_ms,
         "first_error":errors.first(),"errors_in_order":errors,"active_watches_after_close":active_watches,
         "network_after_owned_join":metrics.map(|m|m.snapshot()),
-        "boundary":"P21 P11 finite body/organization workset only. No NAS/P12/CAS ingest, mixed load or full P21 acceptance. External wait4 reports this process alone. No S18 deadline or inferred p95."});
+        "boundary":"Library scale synchronization finite body/organization workset only. No NAS/ingest/CAS ingest, mixed load or full Library scale acceptance. External wait4 reports this process alone. No cloud product deadline or inferred p95."});
     if let Err(report_error) = io::write(&session.path(&format!("{label}.json")), &report) {
         return Err(format!(
             "ordered operation/cleanup errors: {errors:?}; report write: {report_error}"

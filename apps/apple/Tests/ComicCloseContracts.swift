@@ -50,7 +50,7 @@ private final class ComicFileSource: MediaByteSource {
         let bytes = try Data(contentsOf: url)
         let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         guard hash == "0fda8da4a0a75021bf2b42a602f0cf9248eb7d71a283c54d25b08b729d177cd5" else {
-            throw NSError(domain: "M11.OriginalCBZ", code: 1)
+            throw NSError(domain: "ComicCloseContracts.OriginalCBZ", code: 1)
         }
         descriptorValue = SourceDescriptor(identity: .versioned(sourceId: "m11-comic-file", version: hash),
             size: UInt64(bytes.count), representation: .original, channel: .pinned)
@@ -184,8 +184,8 @@ final class ComicCloseContracts: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(15)
         while !(await predicate()) {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for real M09 payload cancellation/drain")
-                throw NSError(domain: "M11.ComicClose", code: 1)
+                XCTFail("Timed out waiting for real payload cancellation/drain")
+                throw NSError(domain: "ComicCloseContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))
         }

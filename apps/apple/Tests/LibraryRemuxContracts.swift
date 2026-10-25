@@ -406,7 +406,7 @@ final class LibraryRemuxContracts: XCTestCase {
         while !predicate() {
             guard ContinuousClock.now < deadline else {
                 XCTFail("Timed out waiting for \(stage); no completion or drain is inferred")
-                throw NSError(domain: "M13.LibraryRemux", code: 1,
+                throw NSError(domain: "LibraryRemuxContracts", code: 1,
                     userInfo: [NSLocalizedDescriptionKey: stage])
             }
             try await Task.sleep(for: .milliseconds(10))

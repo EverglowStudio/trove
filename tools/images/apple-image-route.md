@@ -1,24 +1,20 @@
 # Apple image routing reference
 
-The media UI owns the integrated image route and its lifecycle.
-`apple-image-route.patch` preserves a historical, source-only handoff against
-snapshot SHA-256 `744d80ef8d1ad52ae5af4d39fb66be5926a23a6507f6d1b08de7b29ded07324e`.
-Do not apply that old patch to the current host. The patch itself was not built
-or run; current host validation is described in
-[the Apple instructions](../../apps/apple/README.md).
+The media UI owns the integrated image route and its lifecycle. The implementation
+lives in [MediaModel](../../apps/apple/Sources/MediaModel.swift); build and validation
+instructions are in [the Apple guide](../../apps/apple/README.md).
 
 The shared `Weft/apple/WeftMedia` / `WeftMediaApple` product remains independent
 of Trove. The image pipeline and ImageIO adapter stay in Trove's `Sources/Images`.
-The earlier handoff required registering the image FFI module and regenerating
-the real Apple/Web bindings. Apple's `native-file-bindings` feature exposes
+The image FFI module is included in the generated Apple/Web bindings. Apple's `native-file-bindings` feature exposes
 `openFile`; the image module needs no additional platform feature. The following
-notes retain the routing and close constraints from that handoff.
+notes describe the routing and close constraints.
 
 ## Open and dispatch
 
 After `TroveMediaSession.openFile`, assign `session` and start its existing state
 stream. Reuse Apple video's `MediaSelectionKind(url:)` routing hint **before** any
-`attachBackend`. The patch adds the image branch before the existing video branch:
+`attachBackend`. The image branch runs before the video branch:
 
 ```swift
 if selectionKind == .image {
@@ -39,7 +35,7 @@ error stays on the image failure/close path and must not fall through to video.
 Apple does not need a second classifier read. The additive `isImageSource`
 helper remains available for the browser's source-byte routing.
 
-The patch stores the pipeline before awaiting load so the owning lifecycle can
+The model stores the pipeline before awaiting load so the owning lifecycle can
 close partially opened resources. `load` reads/probes/opens the real decoder;
 it does not fabricate a frame or `Playing`. The first real render waits for the
 mounted surface's measured viewport. Use `imagePipeline != nil` as the product
@@ -48,8 +44,7 @@ must not select the image UI for a later ordinary source.
 
 ## MediaView / surface insertion points
 
-Apple video owns `MediaView.swift`; the patch intentionally does not edit it. In its
-surface section, before the video surface branch:
+`MediaView.swift` mounts the image surface before the video surface branch:
 
 - If `model.imagePipeline` exists, mount that pipeline's existing `imageView`
   through the host's UIViewRepresentable/container. Do not allocate another
@@ -67,7 +62,7 @@ surface section, before the video surface branch:
   when `DerivativeRequired`. An image `Submitted` receipt is a UIKit assignment,
   not a video event or proof that the display has painted.
 
-The model patch adds just `imagePipeline`, `imageState`, and an independent
+The model stores `imagePipeline`, `imageState`, and an independent
 coalescing image stream consumer, using the existing observation identity.
 It does not add a second Swift image business state machine.
 

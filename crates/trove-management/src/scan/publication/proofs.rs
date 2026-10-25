@@ -1,7 +1,7 @@
 use super::*;
 use weft_storage::{
     items::ItemKind,
-    jobs::{PublicationEffect as P12Effect, TargetSnapshot},
+    jobs::{PublicationEffect as IngestPublicationEffect, TargetSnapshot},
 };
 
 impl ManagementStore {
@@ -68,7 +68,7 @@ impl ManagementStore {
                 .count(&tx)
                 .await?;
             if count != terminal.targets || count == 0 {
-                return Err(Error::Evidence("not all P12 targets have saved proofs"));
+                return Err(Error::Evidence("not all ingest targets have saved proofs"));
             }
             let saved = target_proof::Entity::find_by_id((
                 run.command_id.clone(),
@@ -84,7 +84,7 @@ impl ManagementStore {
                 || proof.publication.object.item_id != terminal.root_item_id
                 || proof.publication.object.revision != terminal.root_object_revision
             {
-                return Err(Error::Evidence("P12 root and terminal receipt differ"));
+                return Err(Error::Evidence("ingest root and terminal receipt differ"));
             }
             let expected = request.expected_root.as_ref().ok_or(Error::Schema)?;
             if !same_target(expected, &proof.source) {
@@ -183,11 +183,11 @@ fn proof(
     let publication = target
         .publication
         .clone()
-        .ok_or(Error::Evidence("P12 target has no publication"))?;
+        .ok_or(Error::Evidence("ingest target has no publication"))?;
     let intent = target
         .intent
         .clone()
-        .ok_or(Error::Evidence("P12 target has no content intent"))?;
+        .ok_or(Error::Evidence("ingest target has no content intent"))?;
     if terminal.key != request.key
         || terminal.request_digest != request.digest()?
         || target.key != target.source.key()
@@ -201,7 +201,7 @@ fn proof(
         || target.source.directory != (publication.object.kind == ItemKind::Folder)
         || target.source.directory && !target.enumerated
     {
-        return Err(Error::Evidence("invalid original P12 target proof"));
+        return Err(Error::Evidence("invalid original ingest target proof"));
     }
     if !target.source.directory {
         let file = intent
@@ -217,7 +217,8 @@ fn proof(
             ));
         }
     }
-    if publication.effect == P12Effect::Created && publication.item_receipt.is_none() {
+    if publication.effect == IngestPublicationEffect::Created && publication.item_receipt.is_none()
+    {
         return Err(Error::Evidence("publication effect has no Item receipt"));
     }
     if let Some(receipt) = &publication.item_receipt
@@ -248,9 +249,9 @@ fn proof(
             media_type: f.media_type.clone(),
         }),
         effect: match publication.effect {
-            P12Effect::Created => protocol::PublicationEffect::Created,
-            P12Effect::Updated => protocol::PublicationEffect::Updated,
-            P12Effect::Unchanged => protocol::PublicationEffect::Unchanged,
+            IngestPublicationEffect::Created => protocol::PublicationEffect::Created,
+            IngestPublicationEffect::Updated => protocol::PublicationEffect::Updated,
+            IngestPublicationEffect::Unchanged => protocol::PublicationEffect::Unchanged,
         },
         item_receipt: publication.item_receipt.as_ref().map(|r| ItemReceiptProof {
             durable: r.durable,

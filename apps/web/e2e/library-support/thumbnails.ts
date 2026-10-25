@@ -12,9 +12,9 @@ import type {} from "../../src/library/evidence.ts";
 export interface ThumbnailInput { roi: RoiInput; images: RoiImage[]; pngs: Map<string, Buffer> }
 declare global {
   interface Window {
-    __m13ThumbnailMedia: TroveMediaSession | null;
-    __m13ThumbnailGuard: TroveLibraryThumbnail | null;
-    __m13ThumbnailCanvas: HTMLCanvasElement | null;
+    __libraryContractThumbnailMedia: TroveMediaSession | null;
+    __libraryContractThumbnailGuard: TroveLibraryThumbnail | null;
+    __libraryContractThumbnailCanvas: HTMLCanvasElement | null;
   }
 }
 
@@ -93,8 +93,8 @@ export async function verifyThumbnail(page: Page, image: RoiImage, oracle: Buffe
     const output = library.thumbnail(windowView.visibleEpoch, index);
     try {
       output.ensureCurrent(windowView.visibleEpoch);
-      window.__m13ThumbnailMedia = output.media();
-      return { info: output.info(), source: window.__m13ThumbnailMedia.snapshot().source,
+      window.__libraryContractThumbnailMedia = output.media();
+      return { info: output.info(), source: window.__libraryContractThumbnailMedia.snapshot().source,
         row: windowView.rows[index]!.source };
     } finally { output.dispose(); }
   }, image.itemId);
@@ -108,7 +108,7 @@ export async function verifyThumbnail(page: Page, image: RoiImage, oracle: Buffe
   try {
     for (let offset = 0; offset < Number(image.preview.size); offset += 65_536) {
       const values = await page.evaluate(async ({ offset, length }) => {
-        const media = window.__m13ThumbnailMedia!;
+        const media = window.__libraryContractThumbnailMedia!;
         const task = media.readAt(media.snapshot().generation, BigInt(offset), length, "Visible");
         try {
           const buffer = await task.wait();
@@ -122,7 +122,7 @@ export async function verifyThumbnail(page: Page, image: RoiImage, oracle: Buffe
     }
   } finally {
     // Borrowed handle to the same Media: the real thumbnail renderer owns close.
-    await page.evaluate(() => { window.__m13ThumbnailMedia?.dispose(); window.__m13ThumbnailMedia = null; });
+    await page.evaluate(() => { window.__libraryContractThumbnailMedia?.dispose(); window.__libraryContractThumbnailMedia = null; });
   }
   expect(digest.digest("hex")).toBe(image.preview.sha256);
   expect(header!.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
