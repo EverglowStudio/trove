@@ -49,9 +49,12 @@ The helper receiver listens at `http://127.0.0.1:19281`. Supply its capture toke
 as the connection code. The extension keeps it only in
 [storage.session](https://developer.chrome.com/docs/extensions/reference/api/storage),
 restricted to trusted extension contexts, for up to an hour or browser shutdown.
-It never receives the consumer token or route engine route endpoint. Captured URLs/cookies
-stay in popup memory only. Closing the popup discards unsent or uncertain media
-payloads; check host status before capturing again after an unknown media outcome.
+It never receives the consumer token or route engine route endpoint. Unsent
+selections stay in popup memory. Sending first saves the frozen media
+request in trusted `storage.session` so reopening the popup can recover it with
+the same IDs and bytes. The queue holds at most 32 requests and 64 KiB per request.
+Expired request bodies are cleared; an uncertain delete must be resolved before
+resending. Browser shutdown clears this session-only queue.
 The independent sign-in flow below saves only a request reference for receipt lookup.
 
 Scan reads at most 4,096 DOM elements, selecting up to 128 unique direct image,

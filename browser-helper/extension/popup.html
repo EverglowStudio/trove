@@ -54,10 +54,16 @@
     <p id="pending-summary"></p>
     <ul id="pending-media"></ul>
     <p id="pending-auth"></p>
-    <p class="detail">Choices stay locked until the original result is confirmed. Check Trove before closing this popup after an unknown result.</p>
+    <p class="detail">Original handoffs remain in protected browser-session memory across popup reopen. Retry keeps their original IDs, bytes and five-minute deadlines; unknown results still require checking Trove.</p>
   </section>
   <div class="row"><button id="send" type="button" disabled>Send selected files</button><button id="cancel" type="button" disabled>Stop sending</button></div>
   <button id="revoke" type="button" disabled>Remove pending handoff</button>
+  <section id="queue" hidden aria-label="Saved media handoffs">
+    <p id="queue-summary" role="status" aria-live="polite"></p>
+    <ul id="handoffs"></ul>
+    <button id="clear-expired" type="button" disabled>Clear expired records</button>
+    <p class="detail">Up to 32 handoffs, including live claimed and removed entries. Acceptance is not a completed download. Removing a handoff does not cancel an already claimed task. Original URLs and sign-in material are cleared after a confirmed result or when expiry is observed here or on reopen.</p>
+  </section>
   <section id="receipt" hidden aria-label="Latest handoff receipt">
     <label for="receipt-details">Latest handoff receipt</label>
     <textarea id="receipt-details" readonly rows="8" spellcheck="false"></textarea>
