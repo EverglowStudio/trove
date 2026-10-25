@@ -1,14 +1,14 @@
-# P19 exact published-version acknowledgement
+# Exact published-version acknowledgement
 
-This product composition reuses P15 publication/receipt/ACK/retire, FileHost's
-owned public gates, Owner Pair/P11/PeerService, ManagedFiles and authenticated
+This product composition reuses writeback publication/receipt/ACK/retire, FileHost's
+owned public gates, Owner Pair/metadata synchronization/PeerService, ManagedFiles and authenticated
 FileService/FileHttp. It has no SQL, business publisher, second transfer protocol,
 shared database file or persisted receiver receipt. The NAS role never opens the
-Mac's P15 schema. Source is prepared; compilation and all execution are central.
+Mac's writeback schema. Source is prepared; compilation and all execution are central.
 
 ## Evidence flow
 
-1. Mac FileHost reads a raw P15 page, then reads its same-database Owner state.
+1. Mac FileHost reads a raw writeback page, then reads its same-database Owner state.
    The complete FileReceipt (operation, canonical Item, file hash/size/media type,
    catalog revision), session, source epoch and applied vector remain intact.
    This post-page vector is a conservative barrier, not the original commit vector.
@@ -19,7 +19,7 @@ Mac's P15 schema. Source is prepared; compilation and all execution are central.
 3. NAS verifies its own target identity and fixed Mac source, resolves its saved
    reverse Pair, probes Mac PeerService and checks the source epoch/vector. It
    waits for its local applied vector to cover the supplied barrier. Original
-   P11 owns logical synchronization; NAS does not copy databases or replay Items.
+   metadata synchronization owns logical synchronization; NAS does not copy databases or replay Items.
 4. For both current and superseded versions, NAS uses the public fixed remote for
    the original receipt's hash and size through the SAME ManagedFiles/CAS. It
    never persists SelectFile(true): that worker can otherwise resume downloads on
@@ -56,7 +56,7 @@ awaited; an explicit transfer cancellation is followed by its real join.
 
 Wrong identities, source epochs, receipt data or incomplete vectors never ACK.
 Missing/corrupt bytes and network/unknown outcomes preserve Mac pending records.
-P15 ACK and retire errors retain their FileHost types; local fatal failures and
+writeback ACK and retire errors retain their FileHost types; local fatal failures and
 server/join failures reach the role supervisor. Cleanup preserves first and
 cleanup causes. Diagnostics use finite descriptions rather than secrets or raw
 remote errors. Token/key files are read-only and private; no token enters stdout.
@@ -70,7 +70,7 @@ retained. A stopped observer cannot revoke an already committed ACK. These async
 guarantees require the runtime to remain alive; forced termination is recovery.
 
 **Identity boundary:** expected node and generation guard Receive/byte/ACK work.
-Existing Owner reopen can restore P11 metadata synchronization before these
+Existing Owner reopen can restore metadata synchronization metadata synchronization before these
 probes. This slice adds no strict-open metadata identity gate and cannot claim
 zero metadata traffic to a saved Pair before expected-node verification.
 
@@ -78,19 +78,19 @@ zero metadata traffic to a saved Pair before expected-node verification.
 
 `tests/p19_writeback_contract.rs` uses the same source modules as both roles.
 The ordinary SQLite test initializes a real FileHost mount domain, closes it,
-then exclusively opens that same closed root through public P15/Store/CAS APIs
+then exclusively opens that same closed root through public writeback/Store/CAS APIs
 to publish consecutive V1 and V2. Reopened FileHost gates must return both exact
 receipts still pending, reject the wrong version and every changed receipt field,
-and refuse premature retirement. This directly exercises P15 persistence; it
+and refuse premature retirement. This directly exercises writeback persistence; it
 does not fabricate a native mount or FSKit callbacks.
 
 The ignored PG test uses a new dedicated PostgreSQL database and private temporary
-TLS files. Actual Pair/P11 carries the metadata, and product ReceivePublished
+TLS files. Actual Pair/metadata synchronization carries the metadata, and product ReceivePublished
 pulls bytes through the real Mac listener. It checks wrong node/generation,
 single active admission, dropped RPC/close observers, historical V1 with latest
 V2, missing source CAS, same-size NAS CAS corruption, exact-size cache checks,
 loss of the NAS before ACK, both-role reopen/generation changes, fresh fact checks,
-and individual V1/V2 acknowledgements. Its final assertions read the real P15
+and individual V1/V2 acknowledgements. Its final assertions read the real writeback
 gate and full NAS content, not status or RPC counters. Filesystem fault injection
 only renames/corrupts/restores this test's temporary blobs; it is explicit and
 does not simulate an imaginary natural driver failure.
@@ -108,9 +108,9 @@ cargo test -p trove-host --features nas --test p19_writeback_contract \
 The PG invocation requires centrally supplied `P19_TEST_DATABASE_URL_FILE`, a
 temporary mode-0600 file naming a fresh empty isolated database. Missing input
 fails explicitly. No default DSN, production credential, existing CAS or NAS is
-used. The fixture creator owns database teardown. P09 artifacts are not needed
-by this direct P15 test; the first-slice ingest contract still requires actual
-P09 build receipts. Neither test has been run by this worker.
+used. The fixture creator owns database teardown. local-import provider artifacts are not needed
+by this direct writeback test; the first-slice ingest contract still requires actual
+local-import provider build receipts. Neither test has been run by this worker.
 
 ## Read-only Mac observations
 
@@ -139,7 +139,7 @@ snapshot. An empty page or missing retired session does not prove an ACK.
 `ReadAcknowledgements { expected_mac, after_sequence, limit }` returns either
 an `AcknowledgementsPage` or `GenerationChanged { actual_source }`. Only the
 original coordinator appends records, synchronously after its verified exact
-P15 ACK await succeeds. Each record has a sequence and the original complete
+writeback ACK await succeeds. Each record has a sequence and the original complete
 `ReceivedPublished`: both peer identities/generations, scope/mount/session,
 operation/canonical Item/file hash-size-media-type/catalog revision, source
 epoch/post-page fence, NAS applied vector and full verified hash/size/bytes.
@@ -166,13 +166,13 @@ Wrong fixed node and current-page generation yield FailedPrecondition. A window
 generation change must be handled by rechecking the original fixed Mac node
 through PeerIdentify and starting a new observation generation; it does not
 repair the previous gap. Sequences use checked addition and never wrap. Sequence
-exhaustion disables that window with ResourceExhausted; current P15 queries and
+exhaustion disables that window with ResourceExhausted; current writeback queries and
 the business coordinator remain available.
 
 Encoding/size failure after a successful ACK clears the observation window and
-advances its floor, preserving an explicit gap. It cannot undo the P15 commit,
+advances its floor, preserving an explicit gap. It cannot undo the writeback commit,
 return a business failure or suppress normal retirement. If a process dies
-between ACK commit and append, the observation may be absent: a surviving P15
+between ACK commit and append, the observation may be absent: a surviving writeback
 row can still show its durable bit, but a retired row and its remote identity
 cannot be reconstructed. The window is volatile, not a persistent audit log.
 
@@ -193,10 +193,10 @@ ordinary SQLite/TLS contract checks exact current-page receipts/raw cursors,
 identity/generation/limit rejection, single read admission, observer drop and
 the original admitted read's result after role/listener drain. Two codec/sequence
 boundary checks do not construct ACK evidence. Three **separate ignored fresh-PG
-contracts** run actual Pair/P11/TLS/CAS and the product coordinator: two exact
+contracts** run actual Pair/metadata synchronization/TLS/CAS and the product coordinator: two exact
 offline receipts through retirement/reopen; an explicitly injected observation
 codec failure after a real ACK, with the gap and continued retirement; and 130
-real P15 sessions, including identical CAS bytes with distinct receipts, forcing
+real writeback sessions, including identical CAS bytes with distinct receipts, forcing
 the 128-record window to evict without pausing retirement. They consume the
 typed observation API, not stdout watch or direct database queries. Each ignored
 test needs its own newly provisioned `P19_TEST_DATABASE_URL_FILE`; never run all

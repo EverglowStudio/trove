@@ -1,6 +1,6 @@
 # Browser handoff v1
 
-This is the early frozen V11 interface for V12–V16 and P17. The Rust crate has no
+This is the shared Browser provider interface for site adapters and Management. The Rust crate has no
 product storage, SDK transport or browser runtime. Its default features have no route dependency. Secret-bearing
 values intentionally have no `Debug`; `Serialize` is for authenticated transport,
 never durable settings, logs or stable Target metadata.
@@ -38,15 +38,15 @@ different content under that ID conflicts. Claim/revoke leave a bounded tombston
 until expiry. Restart discards the inbox and all credentials. Lost claim responses
 require reconciling the host operation; never blindly repeat a business command.
 
-P17 consumes `Receiver::claim` or the consumer-authenticated claim endpoint and
-forwards Capture through its authenticated product transport. It acquires a P06
+Management consumes `Receiver::claim` or the consumer-authenticated claim endpoint and
+forwards Capture through its authenticated product transport. It acquires a route engine
 lease on the machine/network namespace executing the provider, then supplies
 `trove_plugin_browser::BrowserContext { version: 1, capture, route: RouteLease }`
 as SDK context bytes. The extension never chooses routes or receives RouteLease.
 `DiscoverRequest.target` is `page_id`; resolve/read IDs are `media_id`.
 
-P06 requires `route.validate()` and equality of plugin ID, request ID and attempt
-with SDK Call. P05's numeric invocation lease is unrelated to P06's string lease.
+The route engine requires `route.validate()` and equality of plugin ID, request ID and attempt
+with SDK Call. The plugin SDK's numeric invocation lease is unrelated to the route engine's string lease.
 The host holds Acquire until every provider operation/body has closed, cancels
 the invocation on Acquire revoked/EOF/error, then explicitly Releases and waits
 for ACK (Engine reap). The plugin fixes the same full route for every hop, disables

@@ -120,7 +120,9 @@ enum ExternalCommand {
     Cancel,
     #[command(about = "Read typed ExternalInspect from stdin for the original reference")]
     Inspect,
-    #[command(about = "Read typed ExternalPublish from stdin; pin the Ready version in P12")]
+    #[command(
+        about = "Read typed ExternalPublish from stdin; pin the Ready version for durable ingest"
+    )]
     Publish,
 }
 #[derive(Args)]
@@ -349,7 +351,7 @@ enum LogCommand {
 enum ScanCommand {
     #[command(about = "stdin 读取 ScanPrepare；仅观察到 Prepared")]
     Prepare,
-    #[command(about = "stdin 读取 ScanCommit；完成原 P12 发布后提交 head")]
+    #[command(about = "stdin 读取 ScanCommit；完成持久导入发布后提交 head")]
     Commit,
     Get {
         command_id: String,

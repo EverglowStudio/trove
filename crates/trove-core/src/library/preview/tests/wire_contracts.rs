@@ -230,7 +230,7 @@ fn identity_recipe_file_and_explicit_message_budgets_are_strict() {
     assert!(PreviewFailure::try_from(wire).is_err());
 }
 
-// Structural input only; the real Host contract supplies the P12/Ready/CAS proof.
+// Structural input only; the real Host contract supplies the weft-ingest/Ready/CAS proof.
 fn same_item_thumbnail() -> PreviewFinished {
     let mut value = finished();
     let PreviewReady::Thumbnail(receipt) = value.outcome.as_mut().unwrap() else {

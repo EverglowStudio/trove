@@ -8,7 +8,7 @@ sample is 384 KiB and contains Unicode text; Choose File opens an actual selecte
 file under a retained security scope. A filesystem path is never a CAS hash.
 
 Generic sources remain source-only and show Rust `Opening`. Images are routed
-before backend attachment for M08's exclusive ImageSession ownership. Video
+before backend attachment for image pipeline's exclusive ImageSession ownership. Video
 attaches Weft's sole `MPVVideoBackend` and its ANGLE Metal `CAMetalLayer`, with
 play/pause/seek/rate and track controls. Only actual backend observations advance
 Rust playback state. See [video contracts, executed scope and central commands](VIDEO.md).
@@ -62,7 +62,7 @@ must use that one full revision and the fixed native binary/header closure.
 Source-only retirement changes require central build and runtime validation.
 
 ```sh
-export CARGO_TARGET_DIR='<coordinator-assigned shared Cargo target>'
+export CARGO_TARGET_DIR="$PWD/target"
 export CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=2
 cargo test --locked -p trove-ffi -j 2
@@ -72,12 +72,12 @@ python3 tools/apple.py --offline build --platform simulator
 python3 tools/apple.py --offline build --platform catalyst
 ```
 
-Only the coordinator runs these commands, serialized with other heavy work.
+Run these from the Trove root, serialized with other builds using this cache.
 `bindings` builds the actual Weft `tools/weft-bindgen`, then invokes `artifacts
 build --target apple --release --cargo-feature native-file-bindings --managed-layout` for `aarch64-apple-ios-sim` and
 `aarch64-apple-ios-macabi`. Optional `bindings --device-slice` adds physical iOS.
 Offline mode uses only cached dependencies; it never installs a missing target.
-The generator is not copied or replaced by a prebuilt probe. M05 Web generation
+The generator is not copied or replaced by a prebuilt probe. Web host Web generation
 imports the same `tools/apple_sources.py` resolver.
 
 Apple bindings explicitly select the Rust release profile for all generated
@@ -106,7 +106,7 @@ Evidence is `.artifacts/apple/evidence/`; generated artifacts never enter Git.
 Catalyst relies on its `generic/platform=macOS,variant=Mac Catalyst` destination
 to select the SDK variant. It does not add a global `-sdk macosx` override: that
 combination produced inconsistent `Release`/`Release-maccatalyst` SwiftPM object
-references during S01's actual build with the same orchestration. This follows
+references during an earlier actual build with the same orchestration. This follows
 [Apple's destination guidance](https://developer.apple.com/documentation/xcode/creating-a-multi-platform-binary-framework-bundle),
 without copying object files or overriding product directories. The coordinator records actual compilation and runtime separately from these
 reproducible build instructions.
@@ -241,7 +241,7 @@ in for Client local drain or owned Host close.
 Local derivation remains `Unsupported` on iOS, including Mac Catalyst. There is no
 Local fallback for a Pair request. Positive ROI contracts require the independent
 `TROVE_M13_ROI_PAIR_MANIFEST`, supplied by the coordinator after creating a real
-Pair and recording actual Host/M10 output. Required fields are `root`,
+Pair and recording actual Host/media derivation output. Required fields are `root`,
 `workspaceId`, `mediaFolderId`, `imageItemId`, `imageWidth`, `imageHeight`,
 `pairingId`, `storedWidth`, `storedHeight`, `exifOrientation` and
 `previewQuadrantRgba`. Dimensions/orientation come from actual image facts;
@@ -257,13 +257,13 @@ dimensions/layer/placement, a stale visible commit after actual decoding, normal
 pan and background close. It does not claim screen painting or an observed remote
 operation in flight. Its Preview may reuse the fixture's output: Apple does not
 expose the derivation report, so `report=None` and fresh/reuse facts belong to the
-coordinator's fixture and Host/M10 contract evidence. Reuse must still validate
+coordinator's fixture and Host/media derivation contract evidence. Reuse must still validate
 actual source/output headers and typed facts in Rust.
 
 The Local negative and owned-close tests use `TROVE_M12_LIBRARY_MANIFEST`; this does
-not relabel the old Local M12 positive as paired ROI evidence. Missing manifests
+not relabel the old Local Library media positive as paired ROI evidence. Missing manifests
 fail the relevant tests rather than skipping them. New Library waits remain 20
-seconds; existing M11 waits remain 15 seconds and its renderer/decode contracts
+seconds; existing media UI waits remain 15 seconds and its renderer/decode contracts
 are unchanged. These are contract sources for centralized execution, not an
 implementation-worker build, test or UI result.
 
@@ -273,7 +273,7 @@ implementation-worker build, test or UI result.
 The sole video backend is `MPVVideoBackend` with the existing typed Rust source and
 read budgets. The native surface is an ANGLE-backed `CAMetalLayer`. The fixed
 mpv/FFmpeg/ANGLE closure and its target slices are assembled by the coordinator;
-the build does not resolve floating binary versions. MPV-01 passed its Catalyst
+the build does not resolve floating binary versions. The libmpv backend passed its Catalyst
 and Simulator minimum loops; the AVPlayer implementation is retired and its
 effective contracts migrate to MPV. AVAssetWriter still creates the real H.264
 test input, and platform AVFoundation/AudioToolbox/VideoToolbox linkage remains.
@@ -292,8 +292,8 @@ and seek state, and checks actual typed close reports and released budgets.
 Audible sound and visible screen output require separate observations; track
 metadata, render submissions, and passing test assertions do not prove them.
 `SourceCloseContracts` also checks typed errors, bounded accumulation, and real
-Rust backend ACK acceptance. MPV-01 evidence remains tied to its tested source;
-it does not mark the MPV-02 replacement and migrated contracts as already run.
+Rust backend ACK acceptance. The initial libmpv evidence remains tied to its tested source;
+it does not mark the backend retirement and migrated contracts as already run.
 The original nine Apple contracts retain real Rust reads, sequence/generation
 checks and complete close, with the same 15-second predicates. Weft's former
 container-signature contract now uses the real product bridge with deliberately

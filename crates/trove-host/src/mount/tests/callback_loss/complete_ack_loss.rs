@@ -107,7 +107,7 @@ async fn inject(
             && !observed.changed_payload.load(Ordering::SeqCst),
         "successful Complete escaped the pre-response boundary",
     )?;
-    // Complete Ok proves the P16 callback Task returned. The durable cursor is
+    // Complete Ok proves the mount publisher callback Task returned. The durable cursor is
     // separate evidence that the publisher also joined the syscall/reply gate
     // and finished this graph pass while its TCP response remains withheld.
     let cursor = tokio::time::timeout(WAIT, async {

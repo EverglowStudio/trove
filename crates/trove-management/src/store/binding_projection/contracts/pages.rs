@@ -1,5 +1,5 @@
 //! Complete bounded hash results on real temporary SQLite metadata. These
-//! fixtures do not authorize a release or claim P12/CAS publication success.
+//! fixtures do not authorize a release or claim weft-ingest/CAS publication success.
 use super::*;
 use crate::placement::PlacementFileObligation;
 

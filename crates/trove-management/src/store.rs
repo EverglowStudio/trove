@@ -57,7 +57,7 @@ impl ManagementStore {
     }
 
     /// Read-only recovery admission under caller-owned writer/source/host gates.
-    /// The persistent node comes from P12's checked metadata, never the caller.
+    /// The persistent node comes from weft-ingest's checked metadata, never the caller.
     pub async fn check_recoverable(connection: &impl ConnectionTrait) -> Result<()> {
         Self::recovery_node(connection).await.map(|_| ())
     }
@@ -65,7 +65,7 @@ impl ManagementStore {
     async fn recovery_node(connection: &impl ConnectionTrait) -> Result<String> {
         let checked = weft_storage::Store::check_offline_for_job_recovery(connection).await?;
         schema::validate_connection(connection).await?;
-        // P17I schema::check_offline validates common product facts only;
+        // Integration schema::check_offline validates common product facts only;
         // scan/external state admission belongs to their respective modules.
         schema::check_offline(connection).await?;
         crate::scan::check_recoverable(connection, &checked.node_id).await?;

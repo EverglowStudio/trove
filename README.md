@@ -1,12 +1,12 @@
 # Trove
 
-File application, developed through [Weft Workspace](https://github.com/EverglowStudio/weft-workspace).
+A file application built on the [Weft Rust platform](https://github.com/EverglowStudio/weft).
 
 Trove implements Rust document sessions and a typed Item library in `crates/trove-core`. The library exposes folder/document/file metadata, direct parent/child queries, graph mutations and native directory import. `crates/trove-ffi` provides shared typed media bindings. The React Web host and Tuist iPhone/iPad/Mac Catalyst host display images, video and archive pages, observe Rust state, read bounded bytes and drain resources on close.
 
 Images support fit, zoom, pan, animation where the platform decoder supports it, and four selected-file thumbnails at a time. Archive controls expose paged, double-page, right-to-left and bounded vertical-strip reading. Web supports CBZ; native libarchive also supplies RAR/7z pages. Unsupported formats and oversized decode plans remain explicit. Selected files are not a directory page source. Safari GIF decoding is unsupported in the recorded production run.
 
-`TroveLibrary` adds paged browsing and fixed-version reads; native hosts open provisioned stores and resolve existing NAS pairings in Rust. The accepted [M12–M15 media scope](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/M15-acceptance.md) includes NAS playback, mounted-file reads and explicit image preview/video remux through enabled host services, preserving the original. P23's per-provider account, ingest, recovery and product playback acceptance remains incomplete.
+`TroveLibrary` adds paged browsing and fixed-version reads; native hosts open provisioned stores and resolve existing NAS pairings in Rust. Validated media scenarios include NAS playback, mounted-file reads and explicit image preview/video remux through enabled host services, preserving the original. Representative account, ingest and recovery scenarios have been validated. Coverage is scoped per provider, input and host; it does not establish every account, content type or playback case.
 
 Apple video uses Weft's libmpv/ANGLE adapter over the existing Rust byte source. Its minimum H.264/High10 product loop has been validated on Catalyst and Simulator; the remaining original-container and video matrix checks are recorded in the [Apple video notes](apps/apple/VIDEO.md). Web video uses the native element or bounded MSE remux path, including tested MKV audio-track selection. The actual supported inputs, pixel, cancellation and close evidence are recorded separately for Chrome, Safari, Simulator and Catalyst; these results do not establish every format or total process/GPU memory usage.
 
@@ -36,7 +36,7 @@ Every import creates a root folder using the selected directory's name, preserve
 
 Imported edges explicitly use the source entry's filename as `name` and `ItemOrderTarget::End`, preserving their committed scan order under each directory. Filesystem enumeration is not a locale-aware name sort. Users can reorder the imported edges through the same Library operations; the positions persist and synchronize with the graph.
 
-The importer opens and inspects directories on blocking workers. It retains one directory iterator and rejects repeated directory identities. `MAX_DIRECTORY_IMPORT_ITEMS = 100_000` bounds this legacy Scanner's single import, including its root, and bounds the BFS queue, visited identities and accumulated report by that input. This is a product-level per-call limit; P10's sharded library has no corresponding total Item limit. P12 durable ingest is the separate path for larger directory imports. Each source entry must have a UTF-8 name and be a regular file or directory. Symlinks, special files, inaccessible entries, detected directory changes and sizes outside SQL's signed 64-bit representation fail explicitly. There is no 8 MiB file quota. The import is a live, bounded traversal, not an atomic filesystem snapshot, and actual file capacity depends on the host filesystem and available space.
+The importer opens and inspects directories on blocking workers. It retains one directory iterator and rejects repeated directory identities. `MAX_DIRECTORY_IMPORT_ITEMS = 100_000` bounds this legacy Scanner's single import, including its root, and bounds the BFS queue, visited identities and accumulated report by that input. This is a product-level per-call limit; the sharded Item library has no corresponding total Item limit. Durable ingest through `weft-ingest` is the separate path for larger directory imports. Each source entry must have a UTF-8 name and be a regular file or directory. Symlinks, special files, inaccessible entries, detected directory changes and sizes outside SQL's signed 64-bit representation fail explicitly. There is no 8 MiB file quota. The import is a live, bounded traversal, not an atomic filesystem snapshot, and actual file capacity depends on the host filesystem and available space.
 
 File bytes go through `Owner::files()` and `ManagedFiles::import_file`. The root is committed first, followed by batches of at most 64 nodes and their parent edges. Requests are checked against Weft's 1,024-mutation and 4 MiB organization command limits. After each successful metadata batch, `Owner::item_mark_local_ready` rechecks each file's CAS content and persists this node's availability. New files remain unselected by default; import does not start downloads.
 
@@ -78,15 +78,13 @@ Document integration tests use real SQLite to cover explicit and idempotent crea
 
 Organization test replication carries the source's persistent space `epoch` through manifest pages, persists each manifest, and transfers its actual fragments in chunks of at most 256 KiB before checking durable receipts. Its logical writer prefix is separate from each body's native version vector. The tests retain the independent body initialization, edit, receipt and recovery assertions; organization receipt durability does not assert body availability.
 
-The non-UTF-8 filesystem fixture is Linux-specific; Unix name validation is separately tested without creating an invalid filename. Actual cross-repository, platform and browser verification results are recorded in the workspace Item implementation. The committed lockfile pins the standalone dependency graph. Run:
+The non-UTF-8 filesystem fixture is Linux-specific; Unix name validation is separately tested without creating an invalid filename. The committed lockfile pins the standalone dependency graph. From this repository's root, run the native tests and the shared core's WebAssembly check (the latter requires the `wasm32-unknown-unknown` target):
 
 ```sh
 cargo test --locked
-cargo check --locked --target wasm32-unknown-unknown
+cargo check --locked -p trove-core --target wasm32-unknown-unknown
 ```
 
-Cargo configuration limits builds to two jobs, disables incremental compilation, and fetches Git dependencies through the Git CLI. Cross-repository validation and build-cache coordination belong to the workspace.
+Cargo configuration limits builds to two jobs, disables incremental compilation, and fetches Git dependencies through the Git CLI. Provider packages, the Browser contract and the receiver are separate Cargo workspaces; their README files contain their own validation commands.
 
-Development conventions, architecture, plans, validation records, and cross-repository scripts are maintained in the workspace [documentation](https://github.com/EverglowStudio/weft-workspace/tree/main/docs) and [contribution instructions](https://github.com/EverglowStudio/weft-workspace/blob/main/AGENTS.md).
-
-Commit and push changes here before updating the workspace submodule pointer. The workspace pins exact commits; a branch name alone is not a version lock.
+Use the checked-in manifests and lockfiles. Follow the linked Apple and Web instructions for bindings and host validation; native tests alone do not validate browser, device, mounted-filesystem or live-provider behavior. Keep generated artifacts, account data, databases, CAS content and credentials out of Git. Use English Conventional Commits and linear history for contributions.

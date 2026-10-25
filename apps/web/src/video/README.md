@@ -1,26 +1,21 @@
-# M07 Web video backend
+# Web video backend
 
-The coordinator completed the scoped M07 browser acceptance on 2026-09-20,
-including actual Chrome and Safari production MKV EOF/replay/close. The final
-published Weft source is `e96120c25ba3d074054125420251f6c73ae14b93`; its checked
-binding receipt SHA256 is
+Scoped browser validation on 2026-09-20 included actual Chrome and Safari
+production MKV EOF/replay/close. The final published Weft source for that run was
+`e96120c25ba3d074054125420251f6c73ae14b93`; its checked binding receipt SHA-256 was
 `323bf53753d7a0233a68044688246c7daef7165fff01010486ecc676bd27810d`.
-The final Trove publication commit is recorded in the workspace acceptance document.
-The worker prepared source and documentation without running builds, typecheck,
-tests, installation, generators, commit or push. The original M05 18 browser
-assertions and their timeouts are unchanged.
+The original 18 Web-host browser assertions and their timeouts were retained.
 
-## Central results and source boundaries
+## Historical results and source boundaries
 
-Evidence paths below are relative to the workspace `.artifacts/trove-m07/`.
-They combine valid scoped runs; they are not a claim that every contract was
-rerun against the final revision. Full scope, source receipts, the sole R1 and
-backlog are recorded in workspace
-`docs/implementations/weft-platform/2026-09-20-provider-fskit-library/M07-acceptance.md`.
+Evidence filenames below identify privately retained reports from those runs.
+They combine valid scoped runs; they do not claim every contract was rerun
+against the final revision. Reproduction uses the repository commands below and
+a separately prepared corpus, without requiring access to those reports.
 
 | Actual coverage | Weft source | Result / evidence |
 | --- | --- | --- |
-| Original M05 host regression | `3433a170` | 18 passed in `browser-short-01/browser-report.json`; that diagnostic run then failed the first R1 case and left 20 cases unexecuted |
+| Original Web host regression | `3433a170` | 18 passed in `browser-short-01/browser-report.json`; that diagnostic run then failed the first R1 case and left 20 cases unexecuted |
 | Native frames, exact PTS seek, rates, MSE audio, WebVTT, fixed renewal, large source, typed errors and budgets | `35adb540` | 13/13, browser duration 26.389 s, `browser-video-02/browser-report.json` |
 | R1-01 body cancellation/Io/Integrity and R1-02 pre-allocation admission | `35adb540` | First five cases passed in `central-04/browser-report.json`; the later remove-observer failure did not make that entire run pass |
 | R1-03 native remove windows | `35adb540` | 3/3, command 14.747 s, `browser-remove-06/`; real completion/dispose timeline, no early lease loss or remove abort |
@@ -78,15 +73,15 @@ The same optional `videoSubtitles` is accepted alongside `file`. Files are retai
 immutable snapshots. Channel objects and the subtitle list are copied at creation.
 The existing `remote` branch keeps its original 8 MiB preview policy; large video
 channels use bounded Rust reads and MSE, never the old whole-source Blob path.
-These are backend inputs for the M11 product controls; this change does not add a
+These are backend inputs for the media UI product controls; this change does not add a
 channel/track settings UI to the shared MediaPage.
 
 `createVideoChannel(api, input)` returns `PlatformSource` with
 `bindSession?(session: TroveMediaSession): void`. Host open calls this immediately
 after `TroveMediaSession.openSource(source.callback)`. It attaches no backend.
-M08 can still call `isImageSource` at this point, before constructing HtmlSurface
+image pipeline can still call `isImageSource` at this point, before constructing HtmlSurface
 or calling attachBackend. ImageSession owns a separate close/drain branch and
-must not enter video's Closed fallback. This seam was coordinated with M08.
+must not enter video's Closed fallback. This seam was coordinated with image pipeline.
 
 `HtmlSurface.closeSurface(): Promise<SurfaceDisposal>` retains the local
 `{ result: MediaCloseResult, drained: boolean }` receipt after video drain;
@@ -103,7 +98,7 @@ MSE's re-observation of that exact retained failure is not a new cleanup error.
 The media error stays in Rust's final report. These local receipts do not recover
 errors already collapsed inside the existing Weft MSE/input scalar close APIs,
 and do not establish total browser/GPU drain or a new Web playback backend.
-MPV-01 changes here are source-only until the central regenerated-WASM checks.
+The libmpv integration changes here are source-only until the central regenerated-WASM checks.
 
 `VideoSurface` delegates to the Weft platform adapter and executes full requests
 from Rust. No business state, command queue, codec decoder or playback clock is
@@ -149,7 +144,7 @@ close by destroying its downstream response. This is necessary fixture wiring:
 Node's `pipe()` alone leaves the browser response open after an upstream failure.
 Without that propagation, a pending body read has not delivered an I/O error to
 Rust, and remaining in Seeking is not evidence of a Rust state/generation bug.
-The M05 proxy and product surface/FFI remain unchanged.
+The Web host proxy and product surface/FFI remain unchanged.
 
 ## Build sources and central commands
 
@@ -171,13 +166,15 @@ From the integrated Trove root, after source publication/pinning:
 
 ```sh
 # Rebuild formal bindings when the pinned source changes; use the central cache.
-python3 tools/web-bindings.py build --target-dir $WORKSPACE/weft-demo/target
+: "${TROVE_MEDIA_CORPUS:?Set the prepared media corpus directory}"
+export TROVE_MEDIA_CORPUS
+python3 tools/web-bindings.py build --target-dir "$PWD/target"
 python3 tools/web-bindings.py --offline check
 bun run web:typecheck
 bun run --cwd apps/web build:contract
-TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/error-fields.spec.ts e2e/media.spec.ts e2e/source-errors.spec.ts e2e/switching.spec.ts e2e/video.spec.ts e2e/video-review.spec.ts
-TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/video-renewal-long.spec.ts
-TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/video-eof.spec.ts
+bun run --cwd apps/web test:browser e2e/error-fields.spec.ts e2e/media.spec.ts e2e/source-errors.spec.ts e2e/switching.spec.ts e2e/video.spec.ts e2e/video-review.spec.ts
+bun run --cwd apps/web test:browser e2e/video-renewal-long.spec.ts
+bun run --cwd apps/web test:browser e2e/video-eof.spec.ts
 bun run --cwd apps/web build
 ```
 
@@ -197,24 +194,24 @@ the original 18 assertions or timeout.
 
 ## Verified coverage and limits
 
-- Four actual M02 originals: native 1080p, 4K, long-GOP and VFR playback; frame
-  count growth, exact M02 PTS seek and unchanged media object/URL.
+- Four actual media fixture originals: native 1080p, 4K, long-GOP and VFR playback; frame
+  count growth, exact media fixture PTS seek and unchanged media object/URL.
 - 1x/2x/4x native clock observation and frame growth.
 - Actual tracks.mkv audio packets remuxed to MSE; decoded audio output is measured
   with an AudioContext analyser against the fixture's 440/660 Hz tracks. The
   analyser is a test observer and is explicitly closed. Embedded SRT is
   **Unsupported** and absent from selectable tracks. This is partial audio/video
-  evidence, not complete support for that MKV sample; M10/M12 remains a dependency.
+  evidence, not complete support for that MKV sample; media derivation/Library media remains a dependency.
 - Fixed WebVTT File sidecar, actual TextTrack active cues after two exact seeks,
   subtitle screenshots, disable and close. The test fixture deterministically
-  converts M02's hashed SRT to WebVTT; the product does not claim an SRT converter.
+  converts media fixture's hashed SRT to WebVTT; the product does not claim an SRT converter.
 - Real 401/POST/206 renewal and post-renewed-GOP frame, unchanged source/generation,
   URL and session; the separate long test pauses over 300 real seconds.
 - Changed renewal and wrong Content-Range remain typed close failures. Actual
   blocked renewal is cancelled/disconnected and all pending I/O is drained.
 - A deliberately retained Rust lease causes Busy and keeps close pending until
   explicit disposal; opaque decoder/GPU memory is still unknown.
-- A real HTTP source over 8 MiB adds one valid 16 MiB `free` box to the hashed M02
+- A real HTTP source over 8 MiB adds one valid 16 MiB `free` box to the hashed media fixture
   1080p MP4. Its distinct resulting hash and ranges are recorded. It tests lazy
   source-size handling, not a long-duration/high-throughput result.
 - Tests wrap actual URL creation/revocation and inspect actual MediaSources,
@@ -229,7 +226,7 @@ selected all three P1 repairs and verified their eight focused contracts across
 the recorded runs; no second review was started.
 
 A browser without requestVideoFrameCallback is explicitly Unsupported by this
-backend: it cannot provide M07's presentation/precise-seek evidence. Negative
+backend: it cannot provide Web video's presentation/precise-seek evidence. Negative
 timestamp/codec priming and reliable audio/video drift measurement are not covered
 by the tone-selection observer. The tests establish decoded track choice, not a
 general synchronization performance claim.
@@ -237,7 +234,7 @@ general synchronization performance claim.
 ## Selected R1 repairs and contracts
 
 `e2e/video-review.spec.ts` adds eight focused real-browser contracts, without
-changing the original 18 M05 assertions or any existing timeout:
+changing the original 18 Web host assertions or any existing timeout:
 
 - R1-01: renewal returns 200 headers plus one byte and hangs in a real body read.
   Closing must disconnect HTTP, drain the reader and close without Integrity.
@@ -250,7 +247,7 @@ changing the original 18 M05 assertions or any existing timeout:
   calls and terminal backend reports are observed with their real errors and
   Rust state/generation/sequence, in a 64-event log with an explicit drop count;
   no return value, exception or backend report is fabricated.
-- R1-02: the hashed M02 1080p MP4 retains media offsets by replacing its original
+- R1-02: the hashed media fixture 1080p MP4 retains media offsets by replacing its original
   `moov` with an equal-size `free` box. Its original movie children move to a tail
   `moov` with an extended-size header and a valid 64 MiB `free` child. The real
   range path must reach that header, return Busy before its payload, and never
@@ -284,7 +281,7 @@ changing the original 18 M05 assertions or any existing timeout:
 
 The Weft public size gate now admits index/cluster bounds before Mediabunny can
 allocate a parser slice. Rust read/FFI limits, the 32 MiB total compressed cap and
-native File route remain. Matroska's real 1.3 MiB M02 clusters use the mature
+native File route remain. Matroska's real 1.3 MiB media fixture clusters use the mature
 streaming CustomSource form and a prior `6 * largestClusterBytes` reservation;
 each cluster is capped at 2 MiB, metadata at 1 MiB, and multiple segments or
 unknown-size clusters are refused. Large ISO media payloads still use sparse

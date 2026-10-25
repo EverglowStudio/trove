@@ -1,5 +1,5 @@
 #![cfg(all(unix, not(target_os = "ios")))]
-//! Source-only delivery. Real central tools/P12/TLS are mandatory when selected.
+//! Source-only delivery. Real central tools/weft-ingest/TLS are mandatory when selected.
 mod remux_support;
 use futures::{FutureExt, StreamExt};
 use remux_support::*;
@@ -152,7 +152,7 @@ async fn authenticated_probe_explicit_mp4_whole_ready_reuse_and_compaction() {
             None,
         )
         .unwrap();
-    // Probe has no P12 submit and no output publication.
+    // Probe has no weft-ingest submit and no output publication.
     assert!(
         h.host
             .files()
@@ -736,7 +736,7 @@ async fn authenticated_equal_content_remux_publishes_distinct_item_and_job() {
                     "remux changed actual bytes"
                 );
             } else {
-                // Preserve the fixed M02 distinct-content premise for the first publication.
+                // Preserve the fixed media corpus distinct-content premise for the first publication.
                 assert_ne!(published.expected.hash, source.expected.hash);
             }
             for original in [&source, &h.source] {
@@ -761,7 +761,7 @@ async fn authenticated_equal_content_remux_publishes_distinct_item_and_job() {
             h.reaped();
             previous_key = Some(submitted.key.clone());
             previous_bytes = Some(bytes);
-            // The next source is exactly the first actual P12 publication; never re-import it.
+            // The next source is exactly the first actual weft-ingest publication; never re-import it.
             source = published;
         }
     })

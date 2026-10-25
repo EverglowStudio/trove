@@ -1,5 +1,5 @@
 //! Source-only real SQLite/CAS contracts for the Management recovery boundary.
-//! P15 classification and the original Services observer/close belong to Host.
+//! The writeback classification and the original Services observer/close belong to Host.
 use super::{fixture::*, *};
 use crate::store::{binding_projection, entities::binding};
 use sea_orm::{

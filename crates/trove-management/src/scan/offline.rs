@@ -41,7 +41,7 @@ pub(crate) async fn recover_in_transaction(tx: &DatabaseTransaction, node_id: &s
             }
             .into());
             active.revision = Set(row.revision.checked_add(1).ok_or(Error::Capacity)?);
-            // Publishing -> Prepared retains original P12 command identities,
+            // Publishing -> Prepared retains original weft-ingest command identities,
             // expected roots and already saved proofs for an explicit Commit.
             active.update(tx).await?;
             recovered += 1;

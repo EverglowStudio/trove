@@ -200,7 +200,7 @@ async fn scan(state: &str) -> tempfile::TempDir {
         assert_eq!(prepared.pages, 1);
         assert_eq!(prepared.records, 1);
         // Prepare persists the original publication intent without submitting
-        // P12. The read-only checker must accept this real no-job reference.
+        // weft-ingest. The read-only checker must accept this real no-job reference.
         assert!(
             h.ingest
                 .jobs()

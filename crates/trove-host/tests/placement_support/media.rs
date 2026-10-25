@@ -70,7 +70,7 @@ pub fn recipe(request: &RemuxRequest) -> DerivationRequest {
     }
 }
 
-/// Direct actual P12/Owner evidence for the test-owned response-loss boundary.
+/// Direct actual weft-ingest/Owner evidence for the test-owned response-loss boundary.
 /// No job state, target, Item or Ready fact is fabricated or written with SQL.
 pub async fn original(host: &TroveHost, key: &PlacementKey) -> PublishedFile {
     let weft_ingest::JobRecord::Full(job) =

@@ -175,7 +175,7 @@ impl RemoteRemuxOperation {
 }
 
 impl ReadyRemux {
-    /// Structural validation only. Host and Library must verify P12, CAS and both Items.
+    /// Structural validation only. Host and Library must verify weft-ingest, CAS and both Items.
     pub fn validate(&self) -> Result<(), ConnectError> {
         file(&self.published_file)?;
         if !uuid(&self.output_item_id)

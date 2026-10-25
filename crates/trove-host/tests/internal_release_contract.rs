@@ -42,7 +42,7 @@ async fn internal_initialize_and_open_release_after_fresh_ensure_with_absent_or_
         let platform = files.platform();
         if journal {
             let file_use = files.files().acquire_use().await.unwrap();
-            // Dormant test layout only; no P15 runtime or additional owner.
+            // Dormant test layout only; no writeback runtime or additional owner.
             weft_writeback::create_schema(platform.connection())
                 .await
                 .unwrap();

@@ -273,7 +273,7 @@ async fn ready_account_resolve_uses_full_route_and_private_context_without_p12()
         })
         .await
         .unwrap();
-    // A read-only query must work when P12 no longer admits any work.
+    // A read-only query must work when weft-ingest no longer admits any work.
     h.ingest.close().await.unwrap();
     let mut query = spawn_query(&h, input.clone());
     let mut gate = QueryGate::accept(&h, &input).await;

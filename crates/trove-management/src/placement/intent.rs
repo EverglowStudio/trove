@@ -7,7 +7,7 @@ use weft_storage::{
 
 pub const MAX_SAVE_NODES: usize = 8;
 
-/// A node-qualified reference to the existing P12 file job, not a new task ID.
+/// A node-qualified reference to the existing weft-ingest file job, not a new task ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementKey {
@@ -37,7 +37,7 @@ pub struct PlacementIntent {
     pub processing: Processing,
 }
 
-/// Exact P12 publication facts. Provider version belongs to `target`, never to
+/// Exact weft-ingest publication facts. Provider version belongs to `target`, never to
 /// ItemFile. `required_applied` is the published Item causal fence, not a cursor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +57,7 @@ impl PublishedFile {
 }
 
 /// One final artifact per intent. Original is retained independently from the
-/// derived output; all identities come from actual published P12/Item facts.
+/// derived output; all identities come from actual published weft-ingest/Item facts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixedArtifact {

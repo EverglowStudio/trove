@@ -1,5 +1,5 @@
 //! Two host-lifetime operations on the existing Connect/HTTP2 Unix transport.
-//! P17 and the platform keep their original business services and sockets.
+//! Management and the platform keep their original business services and sockets.
 use super::{Action, JSON_LIMIT, Request, hex};
 use crate::{Completion, Error, Result, TroveHost};
 use connectrpc::{ConnectError, RequestContext, Response, ServiceResult};

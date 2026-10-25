@@ -90,7 +90,7 @@ test("real HTTP ranges keep their version and image reservations until surface d
     expect(row.bytes).toBeLessThanOrEqual(262_144);
   }
   const retained = await page.evaluate(() => window.__troveMedia.inspect().budget!);
-  // The real M08 input owner retains assembly/decoder copies and transient FFI
+  // The real image pipeline input owner retains assembly/decoder copies and transient FFI
   // headroom. No additional compressed read buffer survives a submitted still.
   expect(BigInt(retained.compressed)).toBe(3n * BigInt(image.bytes) + 2n * 1024n * 1024n);
   expect(BigInt(retained.decoded)).toBeGreaterThan(0n);

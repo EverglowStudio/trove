@@ -5,7 +5,7 @@ use weft_core::items::ItemFile;
 mod connect_contracts;
 mod wire_contracts;
 
-// Serialization/control input only, not evidence of a real probe or P12 publication.
+// Serialization/control input only, not evidence of a real probe or weft-ingest publication.
 fn source() -> VideoSourceRequest {
     VideoSourceRequest {
         workspace_id: "library".into(),

@@ -5,7 +5,7 @@ use weft_core::files::FileUse;
 
 impl Management {
     /// Explicit continuation of the same command after its previous owned join.
-    /// No P12 submit, provider retry, route, remux, new queue or task ID is made.
+    /// No weft-ingest submit, provider retry, route, remux, new queue or task ID is made.
     pub async fn start_release(
         &self,
         key: &PlacementKey,

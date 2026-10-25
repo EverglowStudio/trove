@@ -1,5 +1,5 @@
 //! Controlled protocol peer with real Connect framing. Receipts reference real test CAS Items;
-//! this peer does not run M10, publish P12 jobs or prove packet/media validity.
+//! this peer does not run media derivation, publish weft-ingest jobs or prove packet/media validity.
 use connectrpc::{
     Encodable, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
 };

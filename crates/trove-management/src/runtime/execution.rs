@@ -213,7 +213,7 @@ impl Management {
                 async move {
                     let binding = store.binding(&command_id).await?;
                     // A file binding may have only a product intent. Persist its
-                    // P12 identity before withdrawal, without starting a provider.
+                    // weft-ingest identity before withdrawal, without starting a provider.
                     let snapshot = ingest.submit(binding.request.clone()).await?;
                     retained_progress.durable(&snapshot);
                     retained_progress.draining();

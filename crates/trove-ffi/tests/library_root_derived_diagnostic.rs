@@ -1,5 +1,5 @@
 #![cfg(all(unix, not(target_os = "ios")))]
-//! Central-only diagnostic: real M10 products as root Thumbnail inputs.
+//! Central-only diagnostic: real media derivation products as root Thumbnail inputs.
 //! No fabricated Ready, MIME policy, SQL, UI geometry, or legacy fixture reuse.
 
 #[path = "library_preview_support/mod.rs"]
@@ -426,7 +426,7 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
     owners.original = Some(original.clone());
     let image = trace.library("seed.select_image", product.select_image(original))?;
     owners.image = Some(image.clone());
-    // A fixed real ROI demand produces two distinct M10 products. This is not an
+    // A fixed real ROI demand produces two distinct media derivation products. This is not an
     // assertion about the historical Apple viewport or historical output hashes.
     trace.library(
         "seed.set_view",

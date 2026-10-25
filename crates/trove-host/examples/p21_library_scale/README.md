@@ -1,14 +1,13 @@
-# P21 product metadata scale driver
+# Product metadata scale driver
 
-This is the first P21 metadata slice, using a real `TroveHost`, its file Owner,
-and `trove_core::library::Library` in the fixed `trove` namespace. It does not
-register providers, listen on sockets, mount a filesystem, or publish file
-availability. It is not P21 acceptance.
+This driver uses a real `TroveHost`, its file Owner and
+`trove_core::library::Library` in the fixed `trove` namespace. It does not register
+providers, listen on sockets, mount a filesystem or publish file availability.
+Its metadata results alone do not establish full product scale acceptance.
 
-The worker prepared source only. No compiler, test, fixture, database, CAS,
-network, generation, review, commit or push was run. The central owner must
-compose the current root/P17I formats and formal dependency/lock sources before
-building. The worker base's old dependency pin is not an approved runtime.
+Use the checked-in formats, dependency pins and lockfile. The source-only
+preparation did not include compilation or runtime validation; reproduce a
+specific scenario before reporting its result.
 
 ## Input and persistent identity
 
@@ -25,7 +24,7 @@ exercises document/file metadata, multiple parents and parallel Entries. It
 is explicitly classified as `correctness_only`, never a fourth scale sample.
 The formal 10k prefix contains only folders. Neither mode generates fixtures.
 
-UUIDs come exclusively from real durable mutation receipts. Like P10, the
+UUIDs come exclusively from real durable mutation receipts. Like Item graph, the
 driver stores Item UUIDs in fixed-width 36-byte disk slots. Entry slots are
 indexed by the original NDJSON row, with zero holes for excluded edges.
 Separate little-endian 8-byte maps identify each original command number;
@@ -34,7 +33,7 @@ count map discovers roots from actual edges rather than inferring topology.
 All sidecars are synced and hashed. The evidence directory is outside the
 product root. Existing paths are never overwritten or automatically repaired.
 
-File descriptors use the exact P10 deterministic BLAKE3 recipe and declared
+File descriptors use the exact Item graph deterministic BLAKE3 recipe and declared
 size, with each 8192-byte block restarting the content-group sequence. This
 hashing cost is timed separately. No bytes are imported into CAS and no file
 is marked Ready. `content_group` is not an observed deduplication ratio.
@@ -46,8 +45,8 @@ text. These distinctions are present in every report.
 
 ## Three independent processes
 
-Each executable invocation performs exactly one phase. The optional Python
-runner is a workspace artifact, not a Trove product dependency.
+Each executable invocation performs exactly one phase. Use the executable
+commands below directly; no external Python runner is required.
 
 1. `seed` requires a nonexistent library root and a new evidence directory.
    It calls `TroveHost::initialize`, then typed `Library::apply` batches under
@@ -87,7 +86,7 @@ there is no automatic resume path.
 
 ## Measurement boundaries
 
-The original P03/P10 limits are checked against compiled public constants:
+The original resource-budget/Item graph limits are checked against compiled public constants:
 4096 allocated records per shard, 8 documents / 64 MiB encoded cache,
 8 candidate documents / 64 MiB assembly, 8 MiB fragment/checkpoint,
 1024 mutations, 128 page/tie records, and the original transport bounds.
@@ -127,16 +126,16 @@ After central source composition and locking, with the existing shared target:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 \
-CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target \
+CARGO_TARGET_DIR="$PWD/target" \
 cargo test --locked --offline -p trove-host --example p21_library_scale -- --test-threads=1
 
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 \
-CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target \
+CARGO_TARGET_DIR="$PWD/target" \
 cargo build --locked --offline --release -p trove-host \
   --example p21_library_scale --message-format=json
 ```
 
-Run these only in the central Trove checkout, never this source worktree.
+Run these from the Trove repository root.
 Keep Cargo's actual executable field and the complete source closure, features,
 toolchain, lock and binary hashes. The main process embeds driver source,
 workspace/package manifest and lock hashes; that does not identify arbitrary
@@ -157,14 +156,13 @@ Given the exact built executable in `P21_BIN`, an existing canonical parent
 Use a new sample parent for each formal `--limit 10000`, `--limit 100000` and
 `--limit 1000000` seed. Keep processes serial. Absolute paths must have existing
 canonical parents (for example `/private/tmp`, not the macOS `/tmp` symlink).
-The workspace handoff includes the serial Python runner and exact central
-record-build/sampling commands. The small direct contracts exercise actual
+The small direct contracts exercise actual
 host/receipt/graph/body-header/reopen/rebuild behavior plus streaming and disk
 mapping failure paths; they are not million-scale evidence.
 
-The remaining P21 worksets still require production P11 initial sync, selected
-real bodies and offline backlog; P17I/provider/P12/NAS/CAS; actual mounted long
-video; concurrent mixed load; full process/logging lifecycle observations;
-missing SQL evidence; central validation and the single P21 review. M12 UI and
-Route remain owned by the central path. M13/M14 retain their independent media
-acceptance, and P21 does not wait backward on M15.
+Metadata-only measurements do not establish initial synchronization, selected
+real bodies and offline backlog; Integration/provider/ingest/NAS/CAS behavior;
+mounted long-video playback; concurrent mixed load; full process/logging
+lifecycle or SQL performance. Library UI, routes, remote media derivation and
+media performance require separate validation. The source-only driver does not
+claim those results.

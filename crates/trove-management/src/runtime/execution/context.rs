@@ -1,4 +1,4 @@
-//! Transient ordinary Job context, owned by the existing execution and P12 claim.
+//! Transient ordinary Job context, owned by the existing execution and weft-ingest claim.
 use super::*;
 use tokio::sync::watch;
 use weft_core::routes::{AcquireRoute, RouteEndpoint, RoutePermit, RouteSelection};
@@ -99,7 +99,7 @@ impl Preparation {
                     .as_ref()
                     .ok_or(Error::Invalid("route runtime is not attached"))?;
                 // Cancel acquisition without linking an admitted permit to
-                // P12's writer stop: SDK cleanup and P12 completion still need
+                // weft-ingest's writer stop: SDK cleanup and weft-ingest completion still need
                 // the route until the execution's explicit Release ACK.
                 let acquisition_stop = CancellationToken::new();
                 let acquiring = routes.acquire(
@@ -136,7 +136,7 @@ impl Preparation {
                 })?;
                 let lease = permit.lease().clone();
                 let cancellation = permit.cancellation();
-                // Retain before encoding: failure still joins P12, then awaits
+                // Retain before encoding: failure still joins weft-ingest, then awaits
                 // explicit Release ACK through this same execution owner.
                 self.state.lock().expect("job context").permit = Some(permit);
                 self.ready.send_replace(Some(cancellation));
@@ -240,7 +240,7 @@ fn current(attempt: &Attempt, stopped: &CancellationToken) -> Result<()> {
         .map_err(|error| Error::Ingest(error.into()))
 }
 
-// Restore only the callback envelope, retaining P12/SQL completion errors on
+// Restore only the callback envelope, retaining weft-ingest/SQL completion errors on
 // their own cleanup branch, as in the existing Capture preparation path.
 fn restore_cause(error: Error, cause: &Error) -> Error {
     match error {

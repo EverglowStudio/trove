@@ -7,19 +7,17 @@ errors and source close. The public native `stream_cb` API reads opaque tokens,
 not local paths or remote URLs. OpenGL render calls use ANGLE Metal and a
 `CAMetalLayer`. There is no AVPlayer/resource-loader fallback.
 
-MPV-01 passed the actual Catalyst and Simulator minimum loop with Rust reads,
-H.264/High10, visible output, digital application audio, seek and complete close.
-The [MPV-01 acceptance](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/MPV-01-acceptance.md)
-records its exact source and limits, including the unexplained first Catalyst
-audio gap. MPV-02's source retirement and migrated contracts require separate
-central execution. MPV-03 covers the original video matrix and performance
-changes; no historical result is relabeled as a new-backend PASS.
+The libmpv backend passed the actual Catalyst and Simulator minimum loop with
+Rust reads, H.264/High10, visible output, digital application audio, seek and
+complete close. The first Catalyst run had an unexplained audio gap; later
+success does not erase that observation. Source retirement, migrated contracts,
+the original video matrix and performance changes require their own validation;
+historical results are not relabeled as new-backend passes.
 
-The archived [M06 acceptance](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/M06-acceptance.md)
-remains the record for the old AVFoundation backend, including Unsupported for
-original MKV and the separately derived Apple-compatible track sample. That
-historical restriction is not a claim about MPV. The original MP4/MKV bytes remain
-the acceptance inputs; no renamed or converted derivative substitutes for them.
+The retired AVFoundation backend rejected the original MKV and used a separately
+derived Apple-compatible track sample. That historical restriction is not a
+claim about libmpv. The original MP4/MKV bytes remain the acceptance inputs; no
+renamed or converted derivative substitutes for them.
 
 `MediaSelectionKind` routes images before backend attachment, leaving their
 source-only sessions to ImageSession. Generic data uses the read page. Only the
@@ -99,7 +97,7 @@ signed negative length or AVFoundation all-data-to-end flag exists in this API.
 
 The third range behavior moved to the real product bridge as
 `AppleVideoContracts.testContainerObservationUsesBytesNotFilename`: the unchanged
-writer's MP4 is renamed to MKV, and the existing original M02 Matroska sample
+writer's MP4 is renamed to MKV, and the existing original media fixture Matroska sample
 is copied byte-for-byte under an MP4 name. The test requires native container
 capabilities, never a local signature-parser answer. Central execution
 must provide `TROVE_MPV_EBML_CONTRACT_FILE` pointing to the pinned original
@@ -136,7 +134,7 @@ on Simulator and Catalyst. For Simulator, retain the existing process allowance:
 
 ```sh
 export TROVE_SIMULATOR='<installed simulator UDID>'
-export TROVE_MPV_EBML_CONTRACT_FILE='<pinned original M02 tracks.mkv>'
+export TROVE_MPV_EBML_CONTRACT_FILE='<pinned original tracks.mkv>'
 xcodebuild -workspace apps/apple/Trove.xcworkspace -scheme TroveVideoContracts \
   -configuration Debug -destination "platform=iOS Simulator,id=$TROVE_SIMULATOR" \
   -derivedDataPath apps/apple/.build/DerivedData-video-tests -jobs 2 \
@@ -155,12 +153,12 @@ do not establish passing runtime or close evidence.
 
 ## Original samples and actual UI
 
-Use the immutable workspace corpus
+Use the immutable prepared media corpus
 `.artifacts/media-fixtures/m02-synthetic-v1/video/`: `1080p.mp4`, `4k.mp4`,
 `long-gop.mp4`, `vfr.mp4` and `tracks.mkv`, checking actual manifest paths before
 staging. Preserve manifest SHA-256
 `13c00a851e0c8b1dbf2787051d0a31098a74d28cd797d5f571c45897e2ac11f7`.
-MPV-03 evaluates these originals without substituting the old converted track
+The full libmpv video matrix evaluates these originals without substituting the old converted track
 fixture or assuming support from a filename.
 
 Install and launch the separately signed App using [the host commands](README.md).

@@ -38,7 +38,7 @@ async fn ordinary_account_job_binds_route_to_claim_and_waits_for_release() {
     let command = submit(&h, PROVIDER, TARGET).await;
     // Dropping the caller leaves the original accepted execution owned.
     drop(h.management.start(start(&command, &account)).await.unwrap());
-    // P12 resolves the uninspected root, then revalidates it before download.
+    // weft-ingest resolves the uninspected root, then revalidates it before download.
     let (root, _) = observe(&h, &command, "resolve", 1).await;
     let (resolve, _) = observe(&h, &command, "resolve", 1).await;
     let (read, _) = observe(&h, &command, "read", 1).await;

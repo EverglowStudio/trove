@@ -1,5 +1,5 @@
 #![cfg(all(target_os = "macos", feature = "nas"))]
-//! Real FileHost/P15 and Pair/TLS/CAS observation contracts. No synthetic ACKs.
+//! Real FileHost/writeback and Pair/TLS/CAS observation contracts. No synthetic ACKs.
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
 #[path = "p19_writeback_support/mod.rs"]
@@ -131,7 +131,7 @@ async fn current_page_uses_real_receipts_and_dropped_reads_drain_before_close() 
             .code,
         ErrorCode::InvalidArgument
     );
-    // A rejected P15 mutation must not create an observation or acknowledge V1.
+    // A rejected writeback mutation must not create an observation or acknowledge V1.
     assert!(
         mac.files()
             .acknowledge_writeback(fixture.sessions[0].clone(), fixture.receipts[1].clone())

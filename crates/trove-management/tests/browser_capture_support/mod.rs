@@ -1,5 +1,5 @@
 //! Only the upstream HTTP peer is synthetic. The browser executable, Host,
-//! Management, durable claim, Route runtime, P12, CAS and Item are real.
+//! Management, durable claim, Route runtime, weft-ingest, CAS and Item are real.
 use super::support::{self, Harness};
 use sha2::{Digest, Sha256};
 use std::{

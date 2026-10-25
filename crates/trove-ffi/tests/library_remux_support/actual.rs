@@ -35,7 +35,7 @@ fn digest(path: &Path) -> String {
 }
 
 pub fn sample() -> PathBuf {
-    // Same immutable M02 row/hash used by the frozen Host remux contract.
+    // Same immutable media corpus row/hash used by the frozen Host remux contract.
     let root = path("WEFT_M10_CORPUS");
     let manifest = root.join("manifest.json");
     assert_eq!(

@@ -3,7 +3,7 @@
 Source candidate for a same-machine browser helper. A bounded authenticated HTTP
 inbox hands a typed [Capture](../../crates/trove-browser-contract/README.md) to the
 Trove host. It performs no download, shell command, DB write, CAS write, remote
-submission or automatic retry. P17 can embed `Receiver`, observe `next_pending`
+submission or automatic retry. Management can embed `Receiver`, observe `next_pending`
 and consume `claim`.
 
 The standalone binary binds `127.0.0.1:19281`. Its launch environment requires:
@@ -67,10 +67,10 @@ eight active TCP connections, 16 KiB HTTP parsing buffer, one request per connec
 cancels and joins connections and clears the inbox. Resource limits are logical
 budgets, not measured total RSS claims.
 
-The API binds loopback only. On Mac, the local P17 consumer forwards the typed
+The API binds loopback only. On Mac, the local Management consumer forwards the typed
 Capture over the authenticated product connection to NAS. The NAS host supplies
-its own P06 lease and owns task/ingest state. An extension cannot use an Engine's
-loopback address from another machine. That product forwarding and P12 execution
+its own route engine lease and owns task/ingest state. An extension cannot use an Engine's
+loopback address from another machine. That product forwarding and weft-ingest execution
 belong to the host and are not performed by this receiver.
 
 Central queue: build and run `cargo test --manifest-path browser-helper/receiver/Cargo.toml`.

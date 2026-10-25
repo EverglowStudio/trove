@@ -378,7 +378,7 @@ impl TroveHost {
             };
             local_stop.cancel();
             platform_stop.cancel();
-            // Management.close also closes ingest. M10's withdrawal, provider
+            // Management.close also closes ingest. media derivation's withdrawal, provider
             // shutdown and process reap must settle before that boundary.
             let preview = match preview {
                 Some(preview) => preview.close().await.map_err(image_preview::host_error),
@@ -397,7 +397,7 @@ impl TroveHost {
                 None => Ok(()),
             };
             files.ingest().begin_close();
-            // Stop P17 admission while existing transport requests drain.
+            // Stop Management admission while existing transport requests drain.
             // Both joins complete before the shared Owner/CAS can close.
             let (transport, management) = tokio::join!(
                 async move {

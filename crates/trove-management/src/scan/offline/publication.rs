@@ -1,5 +1,5 @@
 //! Cross-schema checks borrow the caller's connection or metadata transaction.
-//! Only original P12 command/target records are consulted, never latest objects.
+//! Only original weft-ingest command/target records are consulted, never latest objects.
 use super::*;
 use weft_storage::jobs::{JobError, JobRecord, JobState, JobStore, SubmitJob};
 

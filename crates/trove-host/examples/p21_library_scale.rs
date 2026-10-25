@@ -1,4 +1,4 @@
-//! P21 metadata slice. Build and run only through the central verification queue.
+//! Product metadata scale driver. Build and run only through the central verification queue.
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]

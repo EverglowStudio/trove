@@ -136,7 +136,7 @@ impl ManagementStore {
             if row.owner.is_some() {
                 return Err(Error::Conflict);
             }
-            // Pending P12 work remains explicitly recoverable, never erased by
+            // Pending weft-ingest work remains explicitly recoverable, never erased by
             // merely withdrawing a local observer.
             row.cancel_requested = true;
             row.state = "cancelled".into();

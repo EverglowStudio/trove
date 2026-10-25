@@ -8,7 +8,7 @@ pub struct PeerInstance {
     pub service_generation: String,
 }
 
-/// Lossless transport projection of P15's FileReceipt. No publication rules.
+/// Lossless transport projection of writeback's FileReceipt. No publication rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub operation_id: String,

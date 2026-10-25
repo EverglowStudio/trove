@@ -273,7 +273,7 @@ impl From<archive::ReaderState> for ComicReaderState {
     }
 }
 
-/// Flat, typed failures preserve M09 limits and underlying M01 error categories.
+/// Flat, typed failures preserve archive reader limits and underlying shared media runtime error categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ComicError {
     #[error("archive structure is invalid")]

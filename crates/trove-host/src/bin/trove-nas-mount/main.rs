@@ -85,7 +85,7 @@ async fn execute(args: Args) -> Result<()> {
             return Ok(());
         }
         let peer = peer.as_ref().expect("configured peer");
-        // Persist and start formal P11 synchronization; never select file bytes.
+        // Persist and start formal metadata synchronization; never select file bytes.
         peer.save(&host.files().owner()).await?;
         if matches!(args.command, Command::Pair) {
             println!("{{\"pair_saved\":true}}");

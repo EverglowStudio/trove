@@ -66,7 +66,7 @@ pub(super) async fn execute(
     if stop.is_cancelled() {
         return Err(failure(Code::Cancelled));
     }
-    // Borrow the already attached CAS, including an external P22 binding. M10
+    // Borrow the already attached CAS, including an external product runtime binding. media derivation
     // independently copies and verifies original bytes through its read-only CAS.
     let files = owner.files().map_err(|_| failure(Code::Storage))?;
     let reader = files
@@ -112,8 +112,8 @@ pub(super) async fn execute(
         config,
         executable,
         stop.clone(),
-        // M10 owns this guard; the original operation retains its outer guard
-        // after M10 joins, through all publication/source verification below.
+        // media derivation owns this guard; the original operation retains its outer guard
+        // after media derivation joins, through all publication/source verification below.
         acquire_use(&owner).await?,
     )
     .await
@@ -124,7 +124,7 @@ pub(super) async fn execute(
             return Err(failure(Code::NotReady));
         }
     };
-    // An idempotent Thumbnail may name its source as the actual P12 target.
+    // An idempotent Thumbnail may name its source as the actual weft-ingest target.
     // The complete publication proofs below still apply to that same Item.
     if ready.request != recipe
         || ready.job.request != submitted
@@ -136,7 +136,7 @@ pub(super) async fn execute(
     {
         return Err(failure(Code::NotReady));
     }
-    // Re-read the actual P12 target, rather than treating a computed key or a
+    // Re-read the actual weft-ingest target, rather than treating a computed key or a
     // historical compacted receipt as a durable Ready proof.
     let mut targets = ingest
         .jobs()

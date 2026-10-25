@@ -1,4 +1,4 @@
-//! Exact published-version receipt coordination; P15 and CAS own all mutations.
+//! Exact published-version receipt coordination; writeback and CAS own all mutations.
 pub mod config;
 #[cfg(target_os = "macos")]
 pub mod coordinator;

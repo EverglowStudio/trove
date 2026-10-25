@@ -204,7 +204,7 @@ impl ManagementStore {
 }
 
 /// Only CommitScan invokes this driver. Every original job is queried before
-/// submit/start, and every accepted P12 operation is awaited through cleanup.
+/// submit/start, and every accepted weft-ingest operation is awaited through cleanup.
 pub(crate) async fn publish(
     store: &ManagementStore,
     ingest: &Arc<IngestRuntime>,
@@ -282,7 +282,7 @@ pub(crate) async fn publish(
                             Error::combine(Error::combine(joined, withdrawn), Err(Error::Route(weft_core::routes::RouteError::Cancelled)))
                         }
                         _ = stop.cancelled() => {
-                            // begin_close only signals the existing P12 owner.
+                            // begin_close only signals the existing weft-ingest owner.
                             // The product calls close after scan/external drain.
                             ingest.begin_close();
                             handle.wait().await.map(|_| ()).map_err(Error::from).and(Err(Error::Closed))
@@ -346,7 +346,7 @@ pub(crate) async fn publish(
                         )
                         .await?;
                 }
-                // SQL proof publication precedes every explicit P12 compact.
+                // SQL proof publication precedes every explicit weft-ingest compact.
                 ingest.compact_completed(&request.key).await?;
             } else {
                 store.save_scan_nonfile_outcome(id, owner, &record).await?;

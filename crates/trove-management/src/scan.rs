@@ -1,6 +1,6 @@
 //! Durable, provider-independent observation and checkpoint publication.
 //!
-//! Prepare only freezes verified materials. Commit owns P12 publication, saves
+//! Prepare only freezes verified materials. Commit owns weft-ingest publication, saves
 //! the original target proofs, then atomically advances the selected heads.
 mod archive;
 mod context;

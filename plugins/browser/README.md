@@ -7,22 +7,22 @@ Historical validation of `1509fae2c9aaaaea6d335ad0123052a4b4eea78c` passed
 Clippy on 2026-10-09. Existing Capture product evidence retains its original
 binary and runtime scope; this dependency update does not repeat that run.
 
-`trove-plugin-browser` is a real standalone P05 Unix Connect process implementing
+`trove-plugin-browser` is a standalone Unix Connect process using the plugin SDK implementing
 discover, resolve and read. It depends on the public SDK and route DTO, never a
 product DB, CAS, read model, shell runner or ingest implementation. A successful
-stream is transport success; P12/P17/P18 publication is a separate integration.
+stream is transport success; weft-ingest/Management/FileHost publication is a separate integration.
 
 The frozen [handoff contract](../../crates/trove-browser-contract/README.md) defines
 Capture, identities, ephemeral headers, receiver semantics and host responsibilities.
 `BrowserContext { version: 1, capture, route: weft_route_client::RouteLease }` is
 serialized into per-call SDK `context`. Each call validates route structure,
-plugin/request/attempt binding and capture expiry. P06's string lease ID and
-P05's numeric invocation lease ID are different. The host must cancel the SDK
-invocation on task cancellation or P06 Acquire revoked/EOF/error, retain Acquire
+plugin/request/attempt binding and capture expiry. The route engine's string lease ID and
+plugin SDK's numeric invocation lease ID are different. The host must cancel the SDK
+invocation on task cancellation or route engine Acquire revoked/EOF/error, retain Acquire
 until transport closes, then Release and await the Engine reap ACK.
 
 `BrowserPlugin::new(artifact)` has plugin ID `trove.browser`.
-`BrowserPlugin::for_provider(namespace, artifact)` lets V12–V16 Rust adapters reuse
+`BrowserPlugin::for_provider(namespace, artifact)` lets Rust site adapters reuse
 the file transfer path once they have validated their own canonical source keys.
 The generic extension does not supply those keys. The public `BrowserHttp` keeps
 one immutable route per call and offers bounded GET/HEAD. `BrowserResponse::chunk`
@@ -86,7 +86,7 @@ The generic file path has no provider producer task or queue. Dropping its
 call/body releases the wreq response and client; SDK Cancel awaits provider
 future/stream drop. Pooled site adapters additionally await the executor barrier
 above. Real-socket cancellation tests check peer closure. These local checks do
-not establish Engine cleanup; only the host's P06 Release ACK provides that.
+not establish Engine cleanup; only the host's route engine Release ACK provides that.
 
 Supported: complete HTTP(S) files with HEAD, a strong ETag and exact byte ranges;
 bounded captured-file discovery; same-source recapture; site-validated stable
@@ -98,8 +98,8 @@ site adapters must resolve their stable keys and verify versions.
 
 ## Central validation and integration
 
-Central queue only, with the coordinator's shared target, two jobs and incremental
-disabled. Set `TROVE_BROWSER_ARTIFACT` to the immutable candidate identity for both
+Run from the Trove repository root with `CARGO_BUILD_JOBS=2` and
+`CARGO_INCREMENTAL=0`; do not share a target cache with a concurrent build. Set `TROVE_BROWSER_ARTIFACT` to the immutable candidate identity for both
 the binary and process tests:
 
 ```sh
@@ -116,8 +116,8 @@ and the clean terminator, restarts it and rejects the stale route attempt. Anoth
 UDS contract cancels a stalled HTTP body and checks closure before host shutdown.
 There are no account credentials and no mock completion path.
 
-The sole static review selected V11-R1/R2 for correction. No repeat review is
-requested. After dependency assembly, the coordinator's focused R1 entries are:
+The selected resource-scope and helper-interaction repairs have focused
+regression entries:
 
 ```sh
 cargo test --manifest-path plugins/browser/Cargo.toml --test http_contract final_resource_scope_

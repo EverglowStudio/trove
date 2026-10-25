@@ -11,7 +11,7 @@ host's normal authorization. The fixed service paths are
 `remux(RemuxRequest)` requests MP4 stream copy of explicitly selected source indices.
 There is no path, argv, arbitrary operation, job key, tool execution instruction or
 fallback transcoder in this API. `ToolFingerprint` is a portable DTO with the same
-version and two BLAKE3 fields as M10; no Unix-only worker dependency is introduced.
+version and two BLAKE3 fields as media derivation; no Unix-only worker dependency is introduced.
 `PreviewFailure` and its finite cause codes are the existing public preview types.
 
 Every protobuf record has a checked `TryFrom` conversion in both directions.
@@ -19,8 +19,8 @@ Every protobuf record has a checked `TryFrom` conversion in both directions.
 additionally verifies the complete source/producer and selected actual indices,
 rejecting absent or `Other` streams. It does not sort, deduplicate or guess tracks.
 Probe preserves actual index/order, including indices that cannot be selected by
-M10. The host must recheck the actual source and trusted producer, and validate
-selection against fresh facts before invoking the original M10/P12 path.
+media derivation. The host must recheck the actual source and trusted producer, and validate
+selection against fresh facts before invoking the original media derivation/weft-ingest path.
 
 Control messages remain at most 16 KiB, frames at most 32 KiB, and the complete
 control uses one 240-second deadline. Sources are at most 512 MiB and outputs at
@@ -40,7 +40,7 @@ messages and failed trailers cannot deliver a successful receipt. `Probed` only
 answers its exact Probe source. `Ready` only answers Remux with the exact producer
 and selection. Its output Item ID must differ from the original; equal CAS hashes
 require equal sizes, and actual publication verification remains the host's responsibility.
-`published_file` retains the exact P12 MIME, including `application/octet-stream`;
+`published_file` retains the exact weft-ingest MIME, including `application/octet-stream`;
 the consuming media layer may apply `video/mp4` only after comparing metadata.
 
 Keep both the in-flight start future and returned stream owned during detachment
@@ -51,7 +51,7 @@ drop and HTTP `Client::close` are not remote cleanup acknowledgements. This modu
 does not claim TCP disconnection proves worker drain.
 
 These DTOs are authenticated host receipts, not local `ReadyDerivation` proofs.
-Actual CAS/P12/Item verification and process cleanup belong to the host; Library
+Actual CAS/weft-ingest/Item verification and process cleanup belong to the host; Library
 must reread both source and output and retain its normal media/close ownership.
 The source contracts exercise real Connect routing over the existing byte bridge
 without sockets or media. They do not establish product playback, worker drain,

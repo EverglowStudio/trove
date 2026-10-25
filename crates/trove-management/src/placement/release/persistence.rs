@@ -69,7 +69,7 @@ impl ManagementStore {
 
     /// Trusted same-Owner boundary. The live gate has already fully checked the
     /// current two names before any SQL lock. No actor, network or hash scan may
-    /// run after this entry; only borrowed-tx P15 classification remains to do.
+    /// run after this entry; only borrowed-tx writeback classification remains to do.
     pub async fn begin_exact_release(
         &self,
         platform: Arc<Store>,
@@ -152,7 +152,7 @@ pub struct ReleaseTransaction {
 }
 
 impl ReleaseTransaction {
-    /// For the existing P15 reader only; caller must not start another SQL
+    /// For the existing writeback reader only; caller must not start another SQL
     /// transaction, Owner operation, file acquisition, or network call here.
     pub fn connection(&self) -> &DatabaseTransaction {
         &self.tx
@@ -164,7 +164,7 @@ impl ReleaseTransaction {
         result
     }
 
-    /// Host has checked P15 on this same transaction. Once removal starts,
+    /// Host has checked writeback on this same transaction. Once removal starts,
     /// cancellation cannot drop its join or pretend it reversed the removal.
     pub async fn remove_and_settle(
         self,

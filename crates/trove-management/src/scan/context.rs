@@ -171,7 +171,7 @@ impl InvocationContext {
         }
     }
 
-    /// Call only after the original provider/P12 completion has been joined.
+    /// Call only after the original provider/weft-ingest completion has been joined.
     pub(crate) async fn finish<T>(&self, result: Result<T>) -> Result<T> {
         let (permit, primary) = {
             let mut state = self.state.lock().expect("scan context");

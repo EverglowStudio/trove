@@ -1,23 +1,23 @@
 # Trove native file host
 
 `trove-host` composes `weft-file-host` and `trove-management`. The
-`trove-daemon` executable owns their native lifetime. P17 keeps all account,
+`trove-daemon` executable owns their native lifetime. Management keeps all account,
 this crate adds no alternate management API or persistent facts.
 
-`TroveHost::initialize(Config)` creates a fresh library and initializes P17's
+`TroveHost::initialize(Config)` creates a fresh library and initializes Management's
 schema through `ManagementStore::open`. `TroveHost::open(Config)` first uses
-the shared strict existing open, requires P17's metadata table, and lets P17
+the shared strict existing open, requires Management's metadata table, and lets Management
 validate all its tables/version. An existing shared-only library is rejected,
 not silently converted into a Trove library. Config contains the shared file
-host config and an optional verified P06 `RouteEngineConfig`. None uses the
+host config and an optional verified route engine `RouteEngineConfig`. None uses the
 existing direct runtime; proxy routes require the pinned engine. No provider,
 account, fallback route or recovery attempt is chosen automatically.
 
 `files()` and `management()` return the same service instances. Register the
 real local-import plugin on `files()` and attach its handle to management.
-`listen()` starts `management.sock` with P17's typed Connect server and
+`listen()` starts `management.sock` with Management's typed Connect server and
 `platform.sock` with the existing core UDS server, in the private 0700 data
-root. The local OS boundary authorizes these endpoints. P17 rejects forwarded
+root. The local OS boundary authorizes these endpoints. Management rejects forwarded
 remote/pair headers. The ordinary `run` command adds no TCP listener.
 Same-instance callers use Rust; IPC callers use the existing typed
 Connect API and `trove --socket …` CLI.
@@ -41,18 +41,18 @@ the current plan, and the old listener is joined before a replacement starts.
 
 `read_file(workspace_id, item_id, offset, length)` fixes app_id to `trove`,
 checks Item/Ready and uses the shared verified CAS reader (maximum 256 KiB).
-The P12 completion observer wakes the same Owner after SQL and cleanup,
+The weft-ingest completion observer wakes the same Owner after SQL and cleanup,
 including partial-publication failure and dropped waiters. Notification is
-not a commit acknowledgment. Sidecar fields remain P09 observations; JSON
+not a commit acknowledgment. Sidecar fields remain local-import provider observations; JSON
 sidecars encountered in a directory are imported as ordinary immutable files.
-Names are real provider names or the explicit P17 source entry name.
+Names are real provider names or the explicit Management source entry name.
 
 `close()` first signals and joins automatic collection, accepted credential
 writes and browser listener removal while Management is still available. It then
 stops ordinary UDS admission. If a mount is active, it drains
 publisher syscalls and releases the publisher's mounted root descriptor, then
 requests that exact OS unmount, drains the shared mount host and joins its
-separate loopback listener. It then drains the UDS listeners, P17 executions
+separate loopback listener. It then drains the UDS listeners, Management executions
 and ingest, and closes the shared host with its logging last. The owned shared
 join survives an abandoned close observer and returns the same typed errors
 on repetition.
@@ -72,17 +72,17 @@ are unchanged. iOS rejects this capability before inspecting or starting tools.
 `image_thumbnail(ThumbnailRequest, CancellationToken)` uses the same FileHost
 Owner, ingest runtime and actual CAS root, including an external CAS binding.
 The request names the workspace, original Item and exact `(hash, size, media_type)`.
-It only executes M10's whole-image Thumbnail(1024), frame zero, recipe one. A result
-requires the real completed P12 request/target, exact persisted output ItemFile and
+It only executes media derivation's whole-image Thumbnail(1024), frame zero, recipe one. A result
+requires the real completed weft-ingest request/target, exact persisted output ItemFile and
 local Ready bytes. Compacting/Compacted receipts remain NotReady. The original Item
 and CAS are unchanged; the persisted output MIME is not rewritten for display.
 
 The host keeps one admitted operation, with no waiting queue or retry loop. An
-observer's Drop signals cancellation; only the owned completion confirms M10
+observer's Drop signals cancellation; only the owned completion confirms media derivation
 withdrawal, provider cleanup and process reap. Close seals admission and joins this
 barrier before Management closes the borrowed ingest, then follows the existing
 transport/Owner/CAS/logging shutdown. Cleanup causes remain separate from the
-primary failure, including nested M10, ingest, job and plugin cleanup failures.
+primary failure, including nested media derivation, ingest, job and plugin cleanup failures.
 Close records each terminal once by operation identity; independent failures with
 the same classification remain separate causes.
 A cleanup or worker failure seals preview admission and remains in close's report;
@@ -96,7 +96,7 @@ transient operation identity includes its node, workspace, source and complete
 expected file. It is retained until completion and the last observer's release;
 unknown/released operations return NotFound, never a drainage acknowledgment.
 Metadata preflight runs before the slot is registered. Its VersionChanged/NotReady
-business result uses a typed Finished failure without starting M10; Accepted only
+business result uses a typed Finished failure without starting media derivation; Accepted only
 confirms the slot identity. Structural, authorization and capacity rejection use
 Connect errors before Accepted. The first accepted failure remains in close's
 report after the transient slot is released.
@@ -149,8 +149,8 @@ trove --socket /private/path/new-library/management.sock plugins
 ```
 
 Run prints one JSON object with the two socket paths to stdout; diagnostics
-go to the single P07 log owner and stderr. Credentials and root context are
-supplied through P17's existing stdin interface, never daemon arguments or
+go to the single host logging log owner and stderr. Credentials and root context are
+supplied through Management's existing stdin interface, never daemon arguments or
 logs. Its CLI documents `resolve-local`, `job submit`, `job start --anonymous
 --local --context-stdin`, `job wait`, `job cancel` and `job mappings`. Reopen
 preserves state. Provider registration can be restored from the explicit startup
@@ -197,10 +197,10 @@ the OS without a numeric mode gate. The manifest is limited to the existing
 declaration to 32 KiB. Unknown fields, duplicate plugin/environment keys, invalid
 environment strings and relative paths are rejected. The original registry cap
 is 64 plugins including a configured local-import; it is independent of the
-unchanged eight-watch limit. The local-import ID is reserved for the original
+unchanged sixteen-watch limit. The local-import ID is reserved for the original
 `--local-import` / `--local-import-artifact` pair and cannot be overridden here.
 
-Startup registers entries in order through the same Management and P05 Host,
+Startup registers entries in order through the same Management and plugin SDK Host,
 then starts listeners and the existing automatic credential session. A failure
 stops startup without retry or fallback and awaits the original Host close,
 including previously registered providers, before returning failure. Existing
@@ -223,15 +223,15 @@ then checks that a later registration failure closes an earlier provider before
 the daemon exits and releases the library. Its SDK fixture entrypoint is an
 ignored test launched only as an owned child by those contracts.
 
-After integrating P17/P18 and the parent's fixed Weft dependency, set both
+After integrating Management/FileHost and the parent's fixed Weft dependency, set both
 `WEFT_LOCAL_IMPORT_EXECUTABLE` and `WEFT_LOCAL_IMPORT_ARTIFACT` to the same
-centrally built P09 binary/manifest. From Trove:
+centrally built local-import provider binary/manifest. From Trove:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p trove-host --test local_product
 ```
 
-The source contracts use real local-import, P17 Connect and core Connect,
+The source contracts use real local-import, Management Connect and core Connect,
 then read imported bytes through the Trove host. They check nested directories,
 sidecar files, UUIDs, hashes, scope, Owner refresh, cancel and reopen. A second
 contract starts the actual `trove-daemon` test artifact, verifies explicit
@@ -240,13 +240,13 @@ reopening the database. Tests do not compile providers or install tools.
 These import/read contracts do not establish FSKit or Finder/TextEdit/IINA
 acceptance. The mount contracts below must be verified separately.
 
-## P22 product runtime adapter
+## Product runtime product runtime adapter
 
-`trove-product-runtime --product-runtime-request-fd FD` consumes P20's
+`trove-product-runtime --product-runtime-request-fd FD` consumes product converter's
 `weft-product-runtime-v2` request from one inherited regular descriptor, with a
 64 KiB input/output limit. It supports `check`, `init`, `recover`, `run`, `health`
 and `drain` for the exact format `trove-p22-v2-root5-items6-body2-jobs2-management2-cas02`.
-P20 owns artifact receipts, source/build provenance, instance metadata and
+product converter owns artifact receipts, source/build provenance, instance metadata and
 same-format switching; this executable does not mint build receipts.
 
 This adapter only accepts new v2 instances. It does not open or migrate a v1
@@ -255,7 +255,7 @@ instance, and historical v1 artifacts and evidence remain separate. The stable
 `active.json` selects the complete artifact/format/generation/generation_sha256
 tuple. The generation is 32 lowercase hex; its immutable `generation.json`
 original bytes must match the selected SHA-256. Unknown keys and mixed tuples
-are rejected. This format requires P17I's jobs2 and Management2 together. The
+are rejected. This format requires Integration's jobs2 and Management2 together. The
 previous Management1 v2 artifacts and historical root2 conversion capsules
 retain their original formats and evidence; they are not aliases for this build.
 
@@ -281,7 +281,7 @@ contain a second `library/cas`. Objects remain at the external root's original
 `TroveHost::initialize_with_cas(Config, PathBuf)` and
 `TroveHost::open_with_cas(Config, PathBuf)` forward through the same Trove
 launch/management/close path to FileHost's explicit CAS methods. FileHost owns
-one FileStore shared by Owner, P15 and ingest. These methods do not themselves
+one FileStore shared by Owner, writeback and ingest. These methods do not themselves
 claim the legacy gates: their caller must hold the generation's source authority
 through actual host close. They are not a preparation-time legacy CAS opener.
 
@@ -319,7 +319,7 @@ resumed, repaired or cancelled by a check. These checks do not reconstruct
 CRDTs or audit unreferenced CAS.
 
 `recover` is an explicit finite write operation, separate from normal
-`check`/`run` and from P20's conversion-log recovery. It requires the selected
+`check`/`run` and from the product converter's conversion-log recovery. It requires the selected
 tuple and `session_id:"offline"`. An existing session must match that tuple,
 have a valid v2 identity and be starting/running/drained/stopped; it need not
 already be stopped. An absent session is allowed. Empty or partial generations
@@ -331,16 +331,16 @@ the final ordinary read-only check and reply flush. Admission retains the same
 schema/reference/CAS and no-pending-WAL/journal rules. Only recoverable business
 states of the database's own node are allowed; no caller supplies a node identity.
 `Store::open_existing` opens one writable pool without bootstrap or a Host,
-Owner, listener, route or plugin. P12's business method reclaims local abandoned
+Owner, listener, route or plugin. weft-ingest's business method reclaims local abandoned
 claims in keyset pages of at most 128. The single
 `ManagementStore::recover_offline` wrapper uses that pool and one metadata-locked
 transaction for scan/external maintenance, retaining primary/rollback errors.
 These are separate business transactions, not an atomic transaction over all
-P12 and Management work. Failure can leave already committed P12 pages to be
+weft-ingest and Management work. Failure can leave already committed weft-ingest pages to be
 checked on a later explicit attempt; no new intent or dispatch is created.
 
 Local abandoned observation becomes Interrupted; abandoned Publishing returns
-to Prepared with the original P12 commands/proofs intact. Explicit commit must
+to Prepared with the original weft-ingest commands/proofs intact. Explicit commit must
 query those original commands. An abandoned dispatch fence becomes Unknown,
 with no new send authority. Foreign owners are rejected. After maintenance,
 the Store's consuming close is awaited even on failure. A successful close is
@@ -349,7 +349,7 @@ Success has exactly twelve identity echoes plus `ok:true`, `healthy:true`,
 `closed:true`, `pending:0`, `recovered:true`, `checked:true`, `read_only:false`.
 `checked` is set only after final validation; recovery itself is never described
 as read-only. No initialized/empty/drained fields are added to that response.
-An observer drop cannot cancel the owned operation. P20 must not signal the
+An observer drop cannot cancel the owned operation. product converter must not signal the
 maintenance child on observation timeout or claim success without its reply.
 
 `run` owns the inherited writer and source descriptors through the original
@@ -366,18 +366,18 @@ All source files remain owned during validation and host cleanup. Finite
 responses retain them through serialization and stdout flush. Health/drain
 requests carry no source FDs because the actual host already owns the gates.
 No gate is created, chmodded, replaced, explicitly unlocked or unlinked.
-Abandoning an async observer or killing P20's observing process does not release
+Abandoning an async observer or killing product converter's observing process does not release
 the child's locks. Stopping the target permits a separately started legacy
 program to acquire them again; these locks are not a permanent retirement mark.
 
 Two host-only typed Connect methods, `trove.host.v1.ProductRuntime/Health`
 and `/Drain`, use the existing Rust Connect Unix HTTP/2 transport and protobuf
-`Empty` messages. Request/response metadata matches the full P20 identity,
+`Empty` messages. Request/response metadata matches the full product converter identity,
 including instance_root, generation and generation_sha256 in all twelve echoed
 identity strings. Neither FD field is echoed. Health checks the original listener/Owner failure signal and queries the actual
 platform identity. Drain awaits the owned, repeatable Trove close result;
 disconnected callers cannot cancel it. A real failure is retained and never
-becomes a successful drain ACK. JSON is only the P20 process boundary.
+becomes a successful drain ACK. JSON is only the product converter process boundary.
 
 This first slice uses the existing direct runtime and business sockets. It
 does not register provider artifacts, select accounts/routes, mount a volume,
@@ -405,9 +405,9 @@ It creates a fresh v2 generation with `init_generation`, preserves the real
 observer-death/stop/read-only assertions, and uses two actual v2 product builds.
 It never substitutes a fixture receipt or relabels the old v1 switch evidence.
 
-P17I recovery contract sources additionally cover exact finite replies, retained
+Integration recovery contract sources additionally cover exact finite replies, retained
 session/selection bytes, old-format and foreign-owner rejection, unchanged CAS
-and existing gates, more than one real P12 recovery page, ordinary Check/run
+and existing gates, more than one real weft-ingest recovery page, ordinary Check/run
 refusal, and a dropped observer while a real SQLite transaction blocks writes.
 They require the centrally combined jobs2/Management2 business APIs and wiring;
 this source-only successor has not been built or executed. The earlier
@@ -434,8 +434,8 @@ Rust connection. CLI mounts currently use local versions; they do not invent
 remote pairing or select a network source.
 
 The same `FileHost`, Owner and CAS are used by management, reads and the mount.
-`FileHost::initialize_mount` / `open_mount` compose the shared P13 catalog, P14
-fixed-version cache, P15 writeback and P16 publisher. Product code contains no
+`FileHost::initialize_mount` / `open_mount` compose the shared mount catalog catalog, fixed-version read cache
+fixed-version cache, writeback writeback and mount publisher publisher. Product code contains no
 parallel catalog, writeback or file-byte implementation.
 
 Each attempt owns a fresh `127.0.0.1:0` TCP listener and a private random bearer
@@ -467,10 +467,10 @@ Call `TroveHost::close` for shutdown. The order is:
    does not query mounted metadata, which can fail after a service error; all
    startup identity checks still apply. Keep mount HTTP alive throughout the
    OS unmount, verify the table afterward, and retain any command/check failure.
-3. Await `MountHost::close`: native detach or proven process exit, P16,
-   retained replies, handles/leases, P15 and P14 must really drain.
+3. Await `MountHost::close`: native detach or proven process exit, mount publisher,
+   retained replies, handles/leases, writeback and fixed-version read cache must really drain.
 4. Stop and join the dedicated mount listener.
-5. Join ordinary UDS/P17 work and run the existing `FileHost::close`, including
+5. Join ordinary UDS/Management work and run the existing `FileHost::close`, including
    same-instance read tasks, ingest/plugins, Owner, CAS, Store and logging.
 
 The early UDS cancellation is independent of mount HTTP. The later repeated
@@ -552,7 +552,7 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p trove-host --lib \
 
 Run these only through the central queue. No build, test, generation, signing
 or mount has been run in this candidate worktree. Finder/TextEdit/IINA and
-reply-loss/process-exit acceptance remain part of the existing P18 acceptance;
+reply-loss/process-exit acceptance remain part of the existing FileHost acceptance;
 the prepared contracts do not claim those results.
 
 ## Remote MP4 Remux
@@ -568,20 +568,20 @@ JSON object with those three absolute paths; it can coexist with
 CAS and ingest. All three methods reject forwarding headers. iOS rejects
 producer startup and can use the existing portable remote consumer.
 
-Probe calls the controlled M10 `start_video_probe`, returning the actual indices
-and complete stream facts without P12 submission. Remux requires the exact
+Probe calls the controlled media derivation `start_video_probe`, returning the actual indices
+and complete stream facts without weft-ingest submission. Remux requires the exact
 source ItemFile, expected producer and one to eight explicitly selected, sorted
-indices from a fresh probe. It calls the original M10 `start` with fixed MP4
-stream-copy and publishes through P12. Completed reuse is accepted only after
+indices from a fresh probe. It calls the original media derivation `start` with fixed MP4
+stream-copy and publishes through weft-ingest. Completed reuse is accepted only after
 the unique target, exact Item metadata, local Ready and whole CAS bytes pass;
 Compacting/Compacted are not Ready. The original source and trusted tools/worker
-are checked before and after work. Published MIME stays exactly as P12 stored it.
+are checked before and after work. Published MIME stays exactly as weft-ingest stored it.
 There is no automatic fallback, original Item replacement or media budget change.
 
 One active operation and the latest terminal are retained, with no pending queue.
 `RemoteRemuxRun` is a cloneable observer: dropping it or a wait future detaches
 without cancellation. Dropping an RPC event stream signals cancellation; the
-owned completion still joins M10/P12 cleanup. CancelAndWait matches the entire
+owned completion still joins media derivation/weft-ingest cleanup. CancelAndWait matches the entire
 operation, and unknown/evicted identities return NotFound rather than an ACK.
 Close seals admission, signals, then joins startup and actual work before the
 host closes ingest/CAS. Repeated waits and close share the retained result.
@@ -589,11 +589,11 @@ The original 16 KiB control, 32 KiB frame, two events, 240 second deadline and
 32 wire causes remain; oversize errors are rejected, never truncated into a
 false completion. Deadline expiry signals cancellation and still drains.
 
-`remux_contract` contains centrally selected real TLS, fixed M02 video, P12,
+`remux_contract` contains centrally selected real TLS, fixed media fixture video, weft-ingest,
 whole-CAS corruption/reuse, source/tool change and process drainage contracts.
 It requires `WEFT_M10_CORPUS`, `WEFT_M10_FFMPEG`, `WEFT_M10_FFPROBE`,
 `WEFT_M10_PYTHON`, and `WEFT_M12_DERIVE_EXECUTABLE` pointing to the rebuilt
-worker matching the linked M10 artifact. Its test-owned gates exec the real
+worker matching the linked media derivation artifact. Its test-owned gates exec the real
 programs. Unit lifecycle gates and stream projection assertions are not media
 validation. This slice was delivered source-only; compilation and these runtime
 contracts require central verification after guarded Host/NAS wiring integration.
@@ -603,14 +603,14 @@ contracts require central verification after guarded Host/NAS wiring integration
 The initially source-only ignored `callback_loss::obsolete::desired_content_obsolete_negative_reply_completes_and_recovers_on_same_mount`
 contract requires `TROVE_P18_OBSOLETE_CONTRACT=1` and the centrally prepared real
 FSKit extension. It holds the first actual Rename Begin of a name-only ordinary
-Single File Put before B, then uses P10 SetFile to change only desired content.
+Single File Put before B, then uses Item graph SetFile to change only desired content.
 The unchanged Reserved intent/operands must produce the actual DesiredFileChanged
 Failed DTO, native Replied and Complete Ok. The same mount must settle the exact
 successor with new bytes/path/incarnation, the original FileId, full receipt,
 cursor and no temporary/pending work, then close twice and strictly reopen the
 same library. This pre-materialization window supersedes Reserved without a
 physical reverse. Raw syscall errno is private: the observable boundary is real
-successor settlement plus normal drainage; P16 permits that rejected path only
+successor settlement plus normal drainage; mount publisher permits that rejected path only
 after EAGAIN, all replies and unchanged namespace checks. The initial freeze
 claimed no compilation or mounted result. Direct errno sampling and physical
 reversal remain outside this Reserved-window contract.
@@ -719,7 +719,7 @@ abrupt filesystem-process death.
 The ignored `callback_loss::obsolete::terminal::materialized_terminal_content_rejection_reverses_and_recovers_on_same_mount`
 requires `TROVE_P18_OBSOLETE_TERMINAL_CONTRACT=1`. It lets an ordinary name-only
 Single File Put actually materialize, holds its terminal Rename before B, then
-changes only desired content through P10 SetFile. Exact Materialized operands,
+changes only desired content through Item graph SetFile. Exact Materialized operands,
 real Failed Conflict, native Replied and Complete Ok are required alongside a
 directly observed Revert Begin and Applied reply. An existing owned Complete hold
 permits checking Reverted, restored old bytes/path/native identity and no temporary

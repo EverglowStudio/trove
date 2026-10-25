@@ -93,7 +93,7 @@ impl Config {
     }
 
     /// Services owns each partial Pair before save or another fallible await.
-    /// Saving starts the existing P11 sync; it is not a target identity probe.
+    /// Saving starts the existing metadata synchronization sync; it is not a target identity probe.
     pub async fn open_pairs(
         &self,
         owner: &Arc<Owner>,

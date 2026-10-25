@@ -1,4 +1,4 @@
-//! P20's process boundary around the existing Trove lifetime owner.
+//! The product converter's process boundary around the existing Trove lifetime owner.
 //! JSON ends at this boundary; host control uses typed Rust Connect calls.
 
 mod control;
@@ -54,7 +54,7 @@ fn required_option<'de, D: serde::Deserializer<'de>>(
     Option::<i32>::deserialize(deserializer)
 }
 
-/// Strict P20 input. Paths and credentials are deliberately not Debug output.
+/// Strict product converter input. Paths and credentials are deliberately not Debug output.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {

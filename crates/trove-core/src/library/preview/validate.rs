@@ -166,7 +166,7 @@ fn publication(
 }
 
 impl ReadyPreview {
-    /// Structural validation only; the Host verifies P12 and the Library re-reads both Items.
+    /// Structural validation only; the Host verifies weft-ingest and the Library re-reads both Items.
     pub fn validate(&self) -> Result<(), ConnectError> {
         publication(
             &self.output_item_id,

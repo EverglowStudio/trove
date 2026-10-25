@@ -2,7 +2,7 @@
 import Foundation
 
 /// A real, changing H.264 MP4 produced during the central test run. This small
-/// lifecycle fixture does not replace the separately pinned M02 format matrix.
+/// lifecycle fixture does not replace the separately pinned media corpus format matrix.
 enum VideoFixture {
     @MainActor
     static func write(to url: URL) async throws {

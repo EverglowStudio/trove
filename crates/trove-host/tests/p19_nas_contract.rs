@@ -1,5 +1,5 @@
 #![cfg(all(unix, feature = "nas"))]
-//! Real PG/CAS, P09 process, P17 UDS, TLS/P11, SQLite and P14 contract.
+//! Real PG/CAS, local-import provider process, Management UDS, TLS/metadata synchronization, SQLite and fixed-version read cache contract.
 //! Explicitly scheduled by the central runner; never silently skip missing inputs.
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
@@ -136,7 +136,7 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
         weft_core::ErrorCode::Unauthenticated
     );
     wrong.close().await;
-    // P11 is already connected when P12 publishes genuinely new Items.
+    // metadata synchronization is already connected when weft-ingest publishes genuinely new Items.
     let command = id();
     rpc.submit_job(Submit {
         command_id: command.clone(),
@@ -363,7 +363,7 @@ async fn reopen_rejects_missing_management(config: &config::Config) {
         .unwrap();
     assert!(NasHost::open(config.clone()).await.is_err());
     assert!(schema::require_management(&store).await.is_err());
-    // Restore only this test's renamed table; never call P17's create branch.
+    // Restore only this test's renamed table; never call Management's create branch.
     store
         .connection()
         .execute(

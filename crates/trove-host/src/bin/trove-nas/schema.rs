@@ -1,4 +1,4 @@
-//! Guards only. Platform and P17 exclusively own their DDL and format checks.
+//! Guards only. Platform and Management exclusively own their DDL and format checks.
 use crate::p19_support::{Error, Result};
 use weft_storage::sea_orm::{
     ConnectOptions, ConnectionTrait, Database,

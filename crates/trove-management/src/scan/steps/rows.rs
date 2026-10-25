@@ -289,7 +289,7 @@ pub(super) async fn decision(
                     return Err(Error::Conflict);
                 }
             } else {
-                // Stable source identity exists before the frozen P12 intent.
+                // Stable source identity exists before the frozen weft-ingest intent.
                 object::Entity::insert(object::ActiveModel {
                     publication_scope: Set(scope.clone()),
                     key: Set(key),

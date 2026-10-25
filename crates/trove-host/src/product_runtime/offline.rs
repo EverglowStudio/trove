@@ -71,7 +71,7 @@ pub(super) fn writer_lock(request: &Request, writer: &File) -> Result<()> {
     Ok(())
 }
 
-/// Returns true only for P20's wholly empty, never-initialized data directory.
+/// Returns true only for product converter's wholly empty, never-initialized data directory.
 pub(super) async fn check(request: &Request, binding: &Binding) -> Result<bool> {
     let Some(library) = LockedLibrary::open(request, binding)? else {
         return Ok(true);
@@ -131,7 +131,7 @@ impl LockedLibrary {
                 return Err(Error::Invalid("current CAS directories required"));
             }
         }
-        // Also exclude an ordinary TroveHost that does not use P20's outer lock.
+        // Also exclude an ordinary TroveHost that does not use product converter's outer lock.
         let host_lock = regular(&library.join("host.lock"))?;
         host_lock
             .try_lock()

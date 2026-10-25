@@ -90,7 +90,7 @@ impl Harness {
     }
 
     pub async fn output(&self) -> (String, ItemFile, Vec<u8>) {
-        // Deliberately not playable media: tests prove control/identity/Range, not M10 output.
+        // Deliberately not playable media: tests prove control/identity/Range, not media derivation output.
         let bytes: Vec<_> = (0..3 * weft_media::READ_BLOCK_BYTES + 17)
             .map(|i| (i % 251) as u8)
             .collect();

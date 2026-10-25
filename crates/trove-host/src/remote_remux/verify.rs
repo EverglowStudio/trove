@@ -124,7 +124,7 @@ pub(super) async fn publication(
         space: space.clone(),
         item_id: ready.item_id.clone(),
     };
-    // Keep the exact P12 MIME; media presentation is a consumer decision.
+    // Keep the exact weft-ingest MIME; media presentation is a consumer decision.
     if owner
         .item_get_file_meta(get.clone())
         .await

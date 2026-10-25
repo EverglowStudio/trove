@@ -41,7 +41,7 @@ for SQL, a plugin, or a route. Dropping a caller does not drop the owned worker.
 The shared close hunk stops admission, drains Scan and External, then closes Ingest
 and normal executions. The original first Failure survives cleanup failures.
 
-Inspect uses only the stored AcceptedReference. Publish persists a P12 SubmitJob
+Inspect uses only the stored AcceptedReference. Publish persists a weft-ingest SubmitJob
 with expected_root=Some(exact ReadyVersion id/kind/version/size), then uses the
 original job key and request digest. Ingest prepares context after its real claim;
 RoutePermit remains retained through RunHandle::wait and owned cleanup. The original
@@ -50,14 +50,14 @@ compaction. Latest publication-object state is never substituted for that proof.
 
 ## Offline maintenance and bounds
 
-`check_offline(&impl ConnectionTrait)` derives the local node from P12 metadata and
+`check_offline(&impl ConnectionTrait)` derives the local node from weft-ingest metadata and
 rejects DispatchFenced. `check_recoverable(db,node)` accepts only legal local fences.
 `recover_in_transaction(&DatabaseTransaction,node)` consumes the caller's metadata
 lock/transaction and writes those fences to Unknown without HTTP or plugin work.
 It does not open, commit, or close a connection. The sole ManagementStore wrapper
 and the host's writer/source/host exclusion remain required.
 
-P12 borrowed point readers verify original job identity/digest and retained proofs
+weft-ingest borrowed point readers verify original job identity/digest and retained proofs
 on the same connection/transaction. A plan saved before Submit may be NotFound only
 when it has no saved job/proof/completion. Full jobs retain exact target proof;
 Compacting/Compacted use the original bounded completed receipt plus locally saved

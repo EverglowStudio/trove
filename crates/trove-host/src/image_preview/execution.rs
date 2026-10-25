@@ -3,7 +3,7 @@ use weft_core::{CancellationToken, files::FileUse};
 use weft_ingest::{IngestRuntime, SubmitJob};
 use weft_media_derive::{DerivationOutcome, Error, Result, WorkerConfig};
 
-/// Shared image execution barrier for M08, Thumbnail and Tile, including actual image facts.
+/// Shared image execution barrier for image pipeline, Thumbnail and Tile, including actual image facts.
 /// The caller owns this future until it settles, including after cancellation.
 /// Resources and the publication request come from the existing host.
 #[cfg(not(target_os = "ios"))]

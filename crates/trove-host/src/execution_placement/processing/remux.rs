@@ -80,7 +80,7 @@ impl Processor {
                     return Err(Error::Conflict);
                 }
                 let output = self.publication(&prepared.publication, false).await?;
-                // Recovery uses the actual original recipe/P12/Item/CAS. No new
+                // Recovery uses the actual original recipe/weft-ingest/Item/CAS. No new
                 // probe, worker admission or provider call is needed here.
                 recovered(prepared, &output)
             }

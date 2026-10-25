@@ -1,5 +1,5 @@
 #![cfg(all(unix, not(target_os = "ios")))]
-//! Run only in the central queue with the existing real image and M10 artifacts.
+//! Run only in the central queue with the existing real image and media derivation artifacts.
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -327,7 +327,7 @@ async fn exact_original_external_cas_real_png_and_durable_reuse_share_host_resou
     );
     assert!(client.close().await);
     // The accepted wrong-MIME operation retains its typed primary failure even
-    // though no M10 worker started for it. Cleanup still completes before return.
+    // though no media derivation worker started for it. Cleanup still completes before return.
     assert!(matches!(
         host.close().await.unwrap_err(),
         trove_host::Error::Invalid("image preview: version changed")

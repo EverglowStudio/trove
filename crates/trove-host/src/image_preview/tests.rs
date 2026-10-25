@@ -447,7 +447,7 @@ mod receipt_contracts {
         ReadyDerivation, Region, ToolFingerprint, ToolIdentity,
     };
 
-    // Receipt projection input only, never a substitute P12/Ready/CAS proof.
+    // Receipt projection input only, never a substitute weft-ingest/Ready/CAS proof.
     // The fresh root feedback integration contract supplies that real proof.
     fn ready_for(operation: &PreviewOperation) -> ReadyDerivation {
         let request = &operation.request;

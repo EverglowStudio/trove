@@ -149,7 +149,7 @@ test("M11 GIF clock draws frame-specific pixels and direct replacement drains ol
         if (!state || state.phase !== "Submitted" || state.submitted?.generation !== state.generation || !canvas) return null;
         const frame = state.submitted.frameIndex;
         if (!frame || frame === previous) return null;
-        // M02 draws a white 24px marker at x=frame*16, y=108 in the 384x216 GIF.
+        // The media corpus draws a white 24px marker at x=frame*16, y=108 in the 384x216 GIF.
         // State and actual pixel are read synchronously within the same browser task.
         const pixel = Array.from(canvas.getContext("2d")!.getImageData(
           Math.floor((frame * 16 + 12) / 384 * canvas.width), Math.floor(120 / 216 * canvas.height), 1, 1).data);

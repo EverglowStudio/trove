@@ -73,7 +73,7 @@ export class BrowserComicReader {
     if (this.closed || state.closed || (this.current.reader && state.generation <= this.current.reader.generation)) return;
     if (this.stripAnchorGeneration !== null && this.stripAnchorGeneration < state.generation) this.stripAnchorGeneration = null;
     this.publish({ reader: state });
-    // M09 fences encoded reads; also fence pixels already copied into M08.
+    // The archive reader fences encoded reads; also fence pixels already copied into the image pipeline.
     for (const page of this.pages) page.image.beginClose();
     this.pending = state;
     this.rendering = this.rendering.then(() => this.renderLatest()).catch(error => this.report(error));
@@ -249,7 +249,7 @@ export class BrowserComicReader {
   }
   private async drain(): Promise<void> {
     try { await this.opening; } catch (error) { this.report(error); }
-    // M09 close first requests cooperative cancellation. Keep its waiter alive
+    // The archive reader first requests cooperative cancellation. Keep its waiter alive
     // while page/image owners drain; it cannot complete with their leases held.
     const archiveClose = this.comic?.close().catch(error => { this.failure ??= error; });
     await this.rendering;

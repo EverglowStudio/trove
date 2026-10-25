@@ -1,7 +1,7 @@
 # Production Library consumer
 
 This module consumes the generated `TroveLibrary` API. Its source contract is
-the M12 Rust `library.rs` / `library/web.rs` first slice. It does not define FFI
+the Library media Rust `library.rs` / `library/web.rs` first slice. It does not define FFI
 types, a Client, directory data, source descriptors, or a Ready result.
 
 The application's authenticated bootstrap sets `window.__troveLibraryBootstrap`
@@ -46,7 +46,7 @@ The central integrator must regenerate the real WASM bindings and add the
 generated re-exports listed in the source-only handoff's `wiring.patch` before
 type checking or running this consumer. This module has only static syntax
 validation in the worker handoff. It does not claim Web/NAS playback, remote
-derived Ready, thumbnails, FSKit, Apple parity, or M12 acceptance. The actual
+derived Ready, thumbnails, FSKit, Apple parity, or Library media acceptance. The actual
 production contracts and required external input are in
 `../../e2e/library-support/README.md`.
 
@@ -68,7 +68,7 @@ all PNG layers, then reopens the captured row's original hash and size explicitl
 
 Each returned PNG has one `BrowserImagePipeline` and private staging mount.
 Decoding uses the PNG's complete output size at zoom 1; original-region geometry
-is never fed into that decoder. The existing M08 admission, input/frame leases,
+is never fed into that decoder. The existing image pipeline admission, input/frame leases,
 Fit then Detail sequence, and accounting are unchanged. Synchronous submission
 hooks check actual Rust placement before drawing and again immediately before
 attaching the completed layer. A source-validation deferral exits the render
@@ -113,7 +113,7 @@ proof. No previous pages, Original byte sources, recipes or UI epochs accumulate
 A file row is an image candidate when its MIME starts with `image/` or its
 display name has an existing Web image extension (PNG, JPEG, GIF or TIFF,
 case insensitive). The host and both thumbnail paths share that private routing
-hint. This admits P09 originals with `application/octet-stream`; unknown names
+hint. This admits local-import provider originals with `application/octet-stream`; unknown names
 without image MIME remain excluded. The complete original ItemFile is forwarded
 unchanged. Rust still owns byte sniffing, source identity, errors and admission.
 The pure `library-thumbnail-candidates.spec.ts` contracts cover this selection
@@ -147,6 +147,6 @@ categories plus an omitted count, and fixed cumulative counters. These are
 resource observations, not a global reservation census or process-memory bound.
 
 The new direct browser contracts reuse the real five-image fixture and its
-independent PNGs; see `../../e2e/library-support/README.md`. Existing ROI/M12
+independent PNGs; see `../../e2e/library-support/README.md`. Existing ROI/Library media
 contracts and the prior fixture source packages remain intact. This source
 slice has not been typechecked, built, tested or run in a browser by its worker.

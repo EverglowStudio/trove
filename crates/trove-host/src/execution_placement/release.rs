@@ -149,7 +149,7 @@ impl Worker {
         let tx = store
             .begin_exact_release(platform, &placement, gate)
             .await?;
-        // P15's existing dependency is macOS-only. Unsupported/unknown coverage
+        // The writeback's existing dependency is macOS-only. Unsupported/unknown coverage
         // is a refusal, never an empty obligation set on another platform.
         #[cfg(not(target_os = "macos"))]
         {
@@ -159,7 +159,7 @@ impl Worker {
         }
         #[cfg(target_os = "macos")]
         {
-            // Absent classifies only P15 in this same final transaction. Fresh
+            // Absent classifies only writeback in this same final transaction. Fresh
             // Ensure, live EX and every other obligation have already passed.
             let obligation = match weft_writeback::schema_state(tx.connection()).await {
                 Ok(weft_writeback::SchemaState::Absent) => Ok(None),

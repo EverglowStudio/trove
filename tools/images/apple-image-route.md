@@ -1,35 +1,23 @@
-# M06 / M08 Apple route handoff
+# Apple image routing reference
 
-M11 now owns the integrated image route and its lifecycle. The patch below is a
-historical handoff against the stated source snapshot, not a patch to apply to the
-current host. Real Apple generation, pixels and close evidence are recorded in
-the workspace M08/M11 acceptance documents.
+The media UI owns the integrated image route and its lifecycle.
+`apple-image-route.patch` preserves a historical, source-only handoff against
+snapshot SHA-256 `744d80ef8d1ad52ae5af4d39fb66be5926a23a6507f6d1b08de7b29ded07324e`.
+Do not apply that old patch to the current host. The patch itself was not built
+or run; current host validation is described in
+[the Apple instructions](../../apps/apple/README.md).
 
-`apple-image-route.patch` is a source-only routing patch for the M06 owner to
-merge. It adds image insertion points to the existing `MediaModel.swift` while
-preserving M06's video branch; it has **not** been applied, compiled or run.
-The read-only source snapshot SHA-256 was `744d80ef8d1ad52ae5af4d39fb66be5926a23a6507f6d1b08de7b29ded07324e`.
-If M06 has already edited the same method, use these insertion points rather
-than replacing its current implementation with the older snapshot.
-
-Apply only after the main agent integrates M08's additive image FFI module and
-regenerates the real bindings. Existing M04/M05 FFI signatures do not change.
-There is no compatibility shim, mock declaration, or second binding crate.
-M06's shared `Weft/apple/WeftMedia` / `WeftMediaApple` product remains independent
-of Trove. M08's image pipeline and ImageIO adapter stay in Trove's `Sources/Images`.
-
-As checked on 2026-09-20, the central Trove FFI root does not yet register
-`images`, and its real WASM declarations contain no `TroveImageSession`,
-`TroveImageWork`, `ImageState` or `isImageSource`. The current generated media
-surface therefore cannot compile this connection yet. The main agent must
-merge the Weft image module, register the additive Trove FFI module, and generate
-the real Apple/Web bindings. Apple's `native-file-bindings` feature exposes the
-existing `openFile`; the image module needs no additional platform feature.
+The shared `Weft/apple/WeftMedia` / `WeftMediaApple` product remains independent
+of Trove. The image pipeline and ImageIO adapter stay in Trove's `Sources/Images`.
+The earlier handoff required registering the image FFI module and regenerating
+the real Apple/Web bindings. Apple's `native-file-bindings` feature exposes
+`openFile`; the image module needs no additional platform feature. The following
+notes retain the routing and close constraints from that handoff.
 
 ## Open and dispatch
 
 After `TroveMediaSession.openFile`, assign `session` and start its existing state
-stream. Reuse M06's `MediaSelectionKind(url:)` routing hint **before** any
+stream. Reuse Apple video's `MediaSelectionKind(url:)` routing hint **before** any
 `attachBackend`. The patch adds the image branch before the existing video branch:
 
 ```swift
@@ -40,7 +28,7 @@ if selectionKind == .image {
     // Consume pipeline.image.states() into the published ImageState.
     try await pipeline.load()
 } else if selectionKind == .video {
-    // M06's existing video branch and its single attachBackend stay here.
+    // The existing video branch and its single attachBackend stay here.
 }
 ```
 
@@ -60,7 +48,7 @@ must not select the image UI for a later ordinary source.
 
 ## MediaView / surface insertion points
 
-M06 owns `MediaView.swift`; the patch intentionally does not edit it. In its
+Apple video owns `MediaView.swift`; the patch intentionally does not edit it. In its
 surface section, before the video surface branch:
 
 - If `model.imagePipeline` exists, mount that pipeline's existing `imageView`
@@ -94,17 +82,17 @@ The ordering in `closeRuntime` is deliberate:
 3. Await `pipeline.close()`: real ImageIO work drains, source/UIImage/Data are
    released, then Rust's image/source close finishes. Drain/close the image
    state stream and release its pipeline reference. Retain the first error.
-4. M06 drains its video adapter at this same boundary for the video branch.
+4. Apple video drains its video adapter at this same boundary for the video branch.
    Then await the existing source close and media stream cleanup.
 5. Only then end the security-scoped URL lifetime.
 
-M06 already guards the open-error catch with `session == nil`. Preserve that
+Apple video already guards the open-error catch with `session == nil`. Preserve that
 guard: decoder open can throw **after** the Rust source exists. The enclosing
 transition calls `closeRuntime`; `releaseSecurityScope()` must not run early in
 that case. A failure before a session was created still releases the scope in
 the open catch.
 
-M06's generated Data + Rust buffer/lease retained by a `bytesNoCopy` deallocator
+Apple video's generated Data + Rust buffer/lease retained by a `bytesNoCopy` deallocator
 matches the same ownership contract: `finish()` releases only an in-flight slot;
 resident accounting survives until AVFoundation's actual final ownership is
 released. The image path separately retains its bounded assembled input and

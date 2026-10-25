@@ -1,4 +1,4 @@
-//! Product consumption of M09. Navigation, indexing and page leases stay in Rust.
+//! Product consumption of archive reader. Navigation, indexing and page leases stay in Rust.
 pub mod types;
 pub use types::*;
 
@@ -75,7 +75,7 @@ impl TroveComicSession {
         Ok(self.inner.set_strip_window(first, count as usize)?.into())
     }
 
-    /// No encoded bytes or pixels cross FFI. The page source retains its M09 lease.
+    /// No encoded bytes or pixels cross FFI. The page source retains its archive reader lease.
     pub async fn open_page(&self, rank: u32) -> Result<Arc<TroveComicPage>, ComicError> {
         let info = self.inner.page_info(rank)?;
         let buffer = self
@@ -101,7 +101,7 @@ impl TroveComicSession {
     }
 
     /// Start to cancel archive work, then drain page/image owners before awaiting
-    /// completion. M09 keeps this pending until the actual retained leases drain.
+    /// completion. archive reader keeps this pending until the actual retained leases drain.
     pub async fn close(&self) -> Result<(), ComicError> {
         self.inner.close().await.map_err(Into::into)
     }

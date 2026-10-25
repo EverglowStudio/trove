@@ -31,10 +31,10 @@ the transient producer/operation/request identity for the unary `CancelAndWait`.
 This is not a durable job key or a resume token. Missing operations and transport
 errors cannot acknowledge cleanup.
 
-Accepted confirms registration of the owned host slot, not that M10 has started.
+Accepted confirms registration of the owned host slot, not that media derivation has started.
 The host reads source metadata before admission. A VersionChanged or NotReady
 preflight result can settle that slot as a typed failed Finished without starting
-M10. Structural validation, authorization and capacity rejection remain Connect
+media derivation. Structural validation, authorization and capacity rejection remain Connect
 errors. The client does not guess a business category from FailedPrecondition.
 
 The client validates every message and compares the complete accepted request,
@@ -61,7 +61,7 @@ overflow is rejected, never silently truncated. Paths, tool output, credentials
 and arbitrary diagnostics have no wire fields.
 
 `ReadyPreview` is an authenticated host publication receipt, not a
-`weft_media_derive::ReadyDerivation`. The host must verify the actual M10/P12
+`weft_media_derive::ReadyDerivation`. The host must verify the actual media derivation/weft-ingest
 completion, publication Item and local verified bytes. The Library must re-read
 the source and output metadata, compare complete files, and check its current
 selection before opening preview bytes. `published_file` retains the exact
@@ -72,7 +72,7 @@ No conversion here claims durable Ready, changes Item metadata or reads CAS.
 
 A Thumbnail receipt may identify its source Item as output only when its complete
 `published_file` equals the request's expected `ItemFile`, including the persisted
-MIME. An idempotent thumbnail of a published thumbnail can reuse that same P12
+MIME. An idempotent thumbnail of a published thumbnail can reuse that same weft-ingest
 target; the host still verifies the Completed job/request/recipe, target intent,
 metadata, local Ready/CAS and original again. The receipt keeps the actual Item
 and file; the Library keeps Preview lineage. `reused` telemetry grants no exception.
@@ -100,7 +100,7 @@ Contract source covers actual protobuf encode/decode and the generated Connect
 client/server through Weft's byte bridge, with no database or network service.
 It checks ordering, identity, missing/unknown messages, budgets, cancellation,
 EOF, cleanup categories, parent Client lifetime and control deadlines. Its
-synthetic publication fields exercise serialization only; host M10 publication,
+synthetic publication fields exercise serialization only; host media derivation publication,
 Library metadata validation, browser behavior and visible previews require their
 separate product contracts. This source-only handoff has not run generation,
 compilation or these contracts.

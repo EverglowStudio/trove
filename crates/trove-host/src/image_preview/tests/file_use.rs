@@ -1,5 +1,5 @@
 //! Real temp-CAS admission/cleanup contracts. Completion gates are synthetic;
-//! these are not claims of running M10, image tools, or a publication pipeline.
+//! these are not claims of running media derivation, image tools, or a publication pipeline.
 use super::{identity, operation};
 use crate::image_preview::{ImagePreview, failure, tools::CheckedTools};
 use futures::{FutureExt, poll};
@@ -92,7 +92,7 @@ async fn accepted_use_precedes_first_poll_and_survives_inner_join_observer_drop_
         drop(inner);
         joined.send(()).unwrap();
         stop.cancelled().await;
-        // Represents post-M10 verification/cleanup waiting, not a fake worker.
+        // Represents post-media derivation verification/cleanup waiting, not a fake worker.
         settled.await.unwrap();
         Err(result)
     })
@@ -192,7 +192,7 @@ impl PreviewFixture {
             .await
             .unwrap(),
         );
-        // Missing metadata must stop before M10. Only startup's typed result is
+        // Missing metadata must stop before media derivation. Only startup's typed result is
         // supplied; these paths must never be inspected/spawned by this fixture.
         let unavailable = cas.directory.path().join("must-not-spawn");
         let fingerprint = ToolFingerprint {

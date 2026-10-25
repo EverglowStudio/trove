@@ -25,7 +25,7 @@ actor ImageIODecoder {
             let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
             throw MediaError.Integrity
         }
-        // M08's explicit output contract is SDR RGBA8 sRGB, not HDR fidelity.
+        // The image pipeline's explicit output contract is SDR RGBA8 sRGB, not HDR fidelity.
         if let depth = properties[kCGImagePropertyDepth] as? NSNumber, depth.intValue > 8 {
             throw MediaError.Unsupported
         }

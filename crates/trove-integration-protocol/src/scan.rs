@@ -185,7 +185,7 @@ pub struct Decision {
     pub outcome: PreparedOutcome,
 }
 
-/// Host-only projection of an exact durable P12 result, saved before compact.
+/// Host-only projection of an exact durable weft-ingest result, saved before compact.
 /// The storage adapter must check the original request/terminal receipt. This
 /// DTO is not an authority to mint receipts and never occurs in ScanStep output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

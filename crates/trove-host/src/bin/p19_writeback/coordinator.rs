@@ -1,4 +1,4 @@
-//! Mac P15 remains the durable queue. This task only coordinates existing APIs.
+//! Mac writeback remains the durable queue. This task only coordinates existing APIs.
 use super::{
     Completion, POLL, cancelled, completion, mismatch,
     observation::Observation,
@@ -278,7 +278,7 @@ impl Worker {
                         .await?;
                     self.observations.acknowledged(&ready);
                     self.publish("nas_confirmed", Some(session), None);
-                    // Retirement is a separate next-sweep P15 operation with its own pin gate.
+                    // Retirement is a separate next-sweep writeback operation with its own pin gate.
                     return Ok(());
                 }
             }

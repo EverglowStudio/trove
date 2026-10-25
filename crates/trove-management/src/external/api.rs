@@ -143,7 +143,7 @@ pub struct Operations {
     pub next: Option<Uuid>,
 }
 
-/// Original P12 request and per-target proof, retained before compaction.
+/// Original weft-ingest request and per-target proof, retained before compaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationPublication {

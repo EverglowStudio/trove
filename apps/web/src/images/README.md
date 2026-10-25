@@ -1,27 +1,16 @@
-# M08 image integration handoff
+# Image pipeline and validation
 
-The image module is now registered and consumed by the M11 Web and Apple hosts.
-Real generated declarations, pixel/close contracts and production UI observations
-are recorded in the workspace M08/M11 acceptance documents. The handoff below
-preserves the implementation boundary and the pre-integration evidence; statements
-about pending host wiring describe that earlier checkpoint.
+The image module is registered and consumed by the Web and Apple media hosts.
+The interfaces below describe its ownership and capacity limits. Historical
+pre-integration evidence is distinct from current generated artifacts and
+platform runtime validation; follow the host instructions for a new build.
 
-These files are independent candidates. They are **not connected to the M05
-host/page yet** and have not been built or run by the M08 worker. M04/M05 are
-published; M06 owns Apple video, M07 owns Web video, and M11 consumes these image
-interfaces for UI assembly. M08 does not modify their existing host/model/page
-or the FFI root and binding facade. The main agent registers the new module,
-generates bindings, integrates hosts and runs acceptance.
+## Shared and FFI boundary
 
-## Additive shared/FFI boundary
-
-Merge `weft-media/src/images/` plus its `lib.rs` module declaration and the
-`imagesize`/metadata-only `tiff` manifest dependencies. M01's public API and
-32 MiB compressed / 128 MiB decoded / 8 in-flight / 512 resident budgets stay
-unchanged. Generate the lock centrally; the worker did not touch a lock/target.
-
-Merge the new `trove-ffi/src/images.rs` and `images/types.rs`. The only existing
-FFI root wiring, to be made by its owner, is:
+Weft owns `weft-media/src/images/`, including the `imagesize` and metadata-only
+`tiff` dependencies. Its 32 MiB compressed / 128 MiB decoded / 8 in-flight /
+512 resident budgets remain unchanged. Trove exposes the image API through
+`crates/trove-ffi/src/images.rs` and `images/types.rs`:
 
 ```rust
 pub mod images;
@@ -29,25 +18,14 @@ pub use images::*;
 ```
 
 This adds `is_image_source`, `TroveImageSession`, `TroveImageWork` and the typed
-`Image*` records/enums. It reuses the real `TroveMediaSession`, `TroveMediaLease`,
-`MediaReadCancellation` and error conversions. No separate FFI crate, state RPC,
-handwritten generated declarations or existing FFI signature change is needed.
-The browser `bindings.ts` directly imports the generated module. The Apple
-project's existing `Sources/**` glob includes `Sources/Images` after merge.
+`Image*` records/enums. It reuses `TroveMediaSession`, `TroveMediaLease`,
+`MediaReadCancellation` and error conversions. The browser imports actual
+generated declarations; the Apple project's `Sources/**` glob includes
+`Sources/Images`. Keep Apple's `native-file-bindings` flag for `openFile`;
+the shared image exports do not need that feature. Regenerate bindings from
+the pinned Cargo source before testing a changed interface.
 
-The main agent's 2026-09-20 WASM generation was inspected read-only. Its
-`browser/index.d.ts` exposes `ready: Promise<ReadyApi>` with `trove_ffi`; the
-component declarations preserve synchronous `openSource`, `readAt`,
-`buffer.copyBytes`, `lease.finish`/`dispose`, and asynchronous read-task `wait`,
-source read/renew/close and cancellation wait. They do not export `openFile`
-or any M08 image type yet. The receipt's component declaration SHA-256 is
-`f79ac24d5552a21cd845e2dbd291e2eefcdf5c38d7e4e7089166dc70d90d7e18`;
-its successful generation covers the existing media surface, not M08.
-M08's actual generated image imports remain pending central integration and
-regeneration. Keep Apple's existing `native-file-bindings` flag for `openFile`;
-the additive image exports are shared and do not need that feature.
-
-## Frozen M11 consumption interface
+## Media UI consumption interface
 
 The public definitions already exist in `crates/trove-ffi/src/images.rs` and
 `images/types.rs`; there is no pending interface design or extra abstraction.
@@ -77,7 +55,7 @@ alone. Existing source routing and close assembly are the remaining host work.
 ## Dispatch before attaching a backend
 
 Keep the existing `createSource(api, input)` and its immutable File / bounded
-same-origin strong-ETag Range adapter. M07 also supplies an explicit video
+same-origin strong-ETag Range adapter. Web video also supplies an explicit video
 channel and an optional `bindSession` hook. Open a source-only media session,
 bind it, then use the new Rust byte classifier before constructing `HtmlSurface`
 or calling `attachBackend`:
@@ -97,10 +75,10 @@ if (await api.isImageSource(media)) {
 }
 ```
 
-PNG/JPEG/GIF/TIFF are M08's present classification set. TIFF is recognized even
+PNG/JPEG/GIF/TIFF are image pipeline's present classification set. TIFF is recognized even
 when the browser cannot decode it, so giant TIFF reaches an explicit image
 derivative decision. Other containers remain the existing host's responsibility;
-they are not claimed as supported by M08. `ImageSession` requires exclusive
+they are not claimed as supported by image pipeline. `ImageSession` requires exclusive
 source ownership; do not call `attachBackend`, synthesize an `Opened` report,
 or issue video commands on its media session. A classifier read error follows
 the normal source failure/close path; it must not fall through to video.
@@ -109,7 +87,7 @@ video stream-failure path that drains `closeSurface` and reports `Worker Closed`
 That path remains owned by the video attachment; image cleanup uses the
 pipeline's own close result.
 
-For Apple, reuse M06's `MediaSelectionKind(url:)` routing hint: the `.image`
+For Apple, reuse Apple video's `MediaSelectionKind(url:)` routing hint: the `.image`
 branch constructs and stores `AppleImagePipeline(media:)`, consumes
 `pipeline.image.states()` and awaits `load()`. Its Rust probe and ImageIO open
 establish actual format support; the URL hint alone makes no capability claim.
@@ -119,25 +97,25 @@ a suspension between generation validation and UIImage assignment. The minimal
 owner-merged patch and lifecycle order are in
 [`tools/images/apple-image-route.md`](../../../../tools/images/apple-image-route.md).
 
-## M06 ownership boundary
+## Apple video ownership boundary
 
-M08 owns only `weft-media/src/images/`, its tests, and the required media-crate
+The image pipeline owns only `weft-media/src/images/`, its tests, and the required media-crate
 manifest/module additions in the Weft worktree. It adds no shared Apple package
-and has no reverse Weft-to-Trove dependency. M06's shared AVFoundation adapter
+and has no reverse Weft-to-Trove dependency. Apple video's shared AVFoundation adapter
 can stay independent of Trove; product FFI mapping belongs in its Trove adapter.
 
-In Trove, M08 owns the new `crates/trove-ffi/src/images.rs` and `images/types.rs`,
+In Trove, image pipeline owns the new `crates/trove-ffi/src/images.rs` and `images/types.rs`,
 `apps/apple/Sources/Images/{AppleImagePipeline,ImageIODecoder,AppleImageEvidence}.swift`,
 `apps/web/src/images/`, and `tools/images/`. It leaves existing `MediaModel.swift`,
 `MediaView.swift`, `TroveApp.swift`, web host/page/surface, FFI `lib.rs`/existing
 types/resources, Cargo manifests/lock and generated bindings to their owners.
-The Images files are a product-side decoder/pipeline, not the shared M06 module.
+The Images files are a product-side decoder/pipeline, not the shared Apple video module.
 
 Both branches start with the existing source-only `TroveMediaSession`. Apple
 uses `if selectionKind == .image` followed by `else if selectionKind == .video`;
 the image branch never attaches a media backend and the video branch attaches
 exactly one. Ordinary sources stay source-only. Image probe/open failures do
-not select another backend. Existing M01/M04/M05 signatures remain stable.
+not select another backend. Existing shared media runtime/shared media bindings/Web host signatures remain stable.
 
 ## Image UI and lifecycle
 
@@ -150,14 +128,14 @@ not select another backend. Existing M01/M04/M05 signatures remain stable.
   `WholeDecodeLimit` means the current whole-image path is too costly;
   `EncodedInputLimit` means input exceeds 8 MiB;
   `MetadataOutsideProbe` means metadata exceeded the 256 KiB read allowance.
-  Display an explicit derivation requirement; M10 produces the actual output.
+  Display an explicit derivation requirement; media derivation produces the actual output.
   Never start derivation, flatten an original, or advertise ROI from this receipt.
 - Current derivative requests contain a full stored-image rectangle or no
-  region, before orientation is known. Both map only to M10's frame-zero
+  region, before orientation is known. Both map only to media derivation's frame-zero
   `Thumbnail { max_edge: 1024 }` recipe; they are not local oriented tile ROIs.
-  A real P12 Ready result and verified original CAS are prerequisites for that
+  A real weft-ingest Ready result and verified original CAS are prerequisites for that
   product connection. The existing image path does not submit jobs, replace
-  sources automatically, or assemble tiles. M09 Versioned page sources are not
+  sources automatically, or assemble tiles. The archive reader Versioned page sources are not
   already CAS inputs.
 - Physical output dimensions come from ResizeObserver size times device pixel
   ratio (UIKit points times scale), within 1...4096. Pass the user's zoom and
@@ -197,23 +175,29 @@ the requested frame's source cache after decoding. Decoder-internal temporary
 buffers and GPU allocations remain unknown and require actual process evidence.
 Dropping JS references cannot guarantee immediate GC reclamation; budgets
 describe explicit owned buffers/handles, while actual browser RSS is separate.
-Neither large M02 TIFF is passed to a whole-image decoder. Inputs are referenced
+Neither large media fixture TIFF is passed to a whole-image decoder. Inputs are referenced
 at their original paths, never copied into this worktree.
 
 ## Central acceptance commands (prepared, not executed here)
 
 From the **integrated Weft source**, after the main agent has updated the lock
-for the two new metadata dependencies, using the existing central cache:
+for the two new metadata dependencies, using an explicit checkout of the same public Weft revision selected by Trove.
+From the Trove root, set `WEFT_CHECKOUT` to that checkout and
+`WEFT_IMAGE_FIXTURE_ROOT` to the prepared corpus containing `manifest.json`.
+These shared-runtime targets belong to Weft, not to the Trove Cargo workspace:
 
 ```sh
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p weft-media --test images_contract
-WEFT_IMAGE_FIXTURE_ROOT=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p weft-media --test images_fixtures m02_real_image_headers_and_large_layouts -- --exact --ignored --nocapture
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo check --locked -p weft-media --target wasm32-unknown-unknown --tests
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked -p weft-media --all-targets --no-deps -- -D warnings
+: "${WEFT_CHECKOUT:?Set the matching public Weft checkout}"
+: "${WEFT_IMAGE_FIXTURE_ROOT:?Set the prepared image corpus}"
+export WEFT_IMAGE_FIXTURE_ROOT
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path "$WEFT_CHECKOUT/Cargo.toml" --locked -p weft-media --test images_contract
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path "$WEFT_CHECKOUT/Cargo.toml" --locked -p weft-media --test images_fixtures m02_real_image_headers_and_large_layouts -- --exact --ignored --nocapture
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo check --manifest-path "$WEFT_CHECKOUT/Cargo.toml" --locked -p weft-media --target wasm32-unknown-unknown --tests
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --manifest-path "$WEFT_CHECKOUT/Cargo.toml" --locked -p weft-media --all-targets --no-deps -- -D warnings
 ```
 
 The first file contains eleven planning/lifetime contracts, not simulated image
-playback. The second is one explicitly selected real M02 source/header test for
+playback. The second is one explicitly selected real media fixture source/header test for
 all seven image inputs, including the **tail IFD** in the tiled TIFF. It performs
 no image decoding. Those two test files are native-only; the WASM command checks
 module compatibility and does not run their contracts in a browser.
@@ -261,7 +245,8 @@ After that preview is listening, run the actual image scenarios in another
 terminal, also from Trove:
 
 ```sh
-node tools/images/browser-evidence.mjs http://127.0.0.1:4195 $WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 $WORKSPACE/.artifacts/m08/browser
+: "${TROVE_MEDIA_CORPUS:?Set the prepared media corpus directory}"
+node tools/images/browser-evidence.mjs http://127.0.0.1:4195 "$TROVE_MEDIA_CORPUS" "$PWD/.artifacts/images/browser"
 ```
 
 The runner requires the existing `Choose media files` control and real RAF
@@ -283,10 +268,11 @@ existing simulator tooling to capture the actual visible screen as a distinct
 artifact. CPU readback is not a substitute for that screen inspection.
 
 ```sh
-python3 tools/images/sample-process-rss.py --pid <real-app-pid> --seconds 30 --output $WORKSPACE/.artifacts/m08/apple/rss.csv
+: "${TROVE_APP_PID:?Set the running Apple host PID}"
+python3 tools/images/sample-process-rss.py --pid "$TROVE_APP_PID" --seconds 30 --output "$PWD/.artifacts/images/apple/rss.csv"
 ```
 
-M02 quadrant oracle: TL red (220,32,32), TR green (32,200,32), BL blue (32,64,220),
+media fixture quadrant oracle: TL red (220,32,32), TR green (32,200,32), BL blue (32,64,220),
 BR yellow (230,210,32). Orientation-6 displays blue/red/yellow/green with metadata
 360x640; allow JPEG rounding. Alpha quadrants are 0/64/128/255; Apple readbacks
 are premultiplied, browser getImageData is unpremultiplied. GIF is 8 frames at

@@ -1,4 +1,4 @@
-//! Coordinator-run, authenticated M12 Library fixture; never fabricates media or Ready.
+//! Coordinator-run, authenticated Library media Library fixture; never fabricates media or Ready.
 
 #[cfg(unix)]
 #[path = "m12_web_fixture/app.rs"]

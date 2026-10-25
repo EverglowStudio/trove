@@ -27,7 +27,7 @@ mod execution_tests;
 
 pub type Completion = Shared<BoxFuture<'static, Result<()>>>;
 
-/// One PG Owner, platform pool and CAS feed ingest, P17 and authenticated bytes.
+/// One PG Owner, platform pool and CAS feed ingest, Management and authenticated bytes.
 pub struct NasHost {
     services: Arc<Services>,
     stop: CancellationToken,
@@ -60,7 +60,7 @@ impl NasHost {
         Self::launch(config, true, None, None).await
     }
 
-    /// Validate existing PG/P17 and root identity, then bind UDS and TLS listeners.
+    /// Validate existing PG/Management and root identity, then bind UDS and TLS listeners.
     pub async fn open(config: Config) -> Result<Arc<Self>> {
         Self::launch(config, false, None, None).await
     }
@@ -325,7 +325,7 @@ impl Services {
                         .await??,
                 );
                 let pair = self.mac_pair.as_ref().expect("configured Mac pair");
-                // Original Pair starts bidirectional P11 and restores on reopen.
+                // Original Pair starts bidirectional metadata synchronization and restores on reopen.
                 // It is not a pre-sync expected-node identity gate.
                 pair.save(owner).await?;
                 self.receiver = Some(crate::p19_writeback::receiver::Receiver::start(
@@ -462,7 +462,7 @@ impl Services {
             receiver.begin_close();
         }
         // Transport may already have aborted a LAN handler after its two-second
-        // grace period. The adapter owns M10 independently and must still join
+        // grace period. The adapter owns media derivation independently and must still join
         // its withdrawal/reap before Management.close or ingest.begin_close.
         let preview = match &self.preview {
             Some(preview) => preview

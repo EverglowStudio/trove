@@ -1,7 +1,7 @@
 import { boot, closeVideo, expect, observeObjects, openChannel, sameVideo, test } from "./video-fixtures.ts";
 
 test("M07 long pause over 300 real seconds renews and presents the following GOP", async ({ page, videoServer }, info) => {
-  // This is a separate long-running contract. M05's 18 timeouts are unchanged.
+  // This is a separate long-running contract. The Web host's 18 timeouts are unchanged.
   test.setTimeout(380_000);
   await observeObjects(page);
   await boot(page);

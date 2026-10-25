@@ -1,5 +1,5 @@
 #![cfg(all(unix, not(target_os = "ios")))]
-//! Requires the same actual M02/M10 tools and corpus as remux_contract.
+//! Requires the same actual media corpus/media derivation tools and corpus as remux_contract.
 #[path = "placement_support/media.rs"]
 mod media;
 #[allow(dead_code)]
@@ -109,7 +109,7 @@ async fn actual_single_input_remux_publishes_one_output_preserves_original_and_r
 }
 
 /// The test stops after real remux publication and before the placement final
-/// checkpoint, leaving only genuine OriginalReady/Prepared/P12 evidence. This
+/// checkpoint, leaving only genuine OriginalReady/Prepared/weft-ingest evidence. This
 /// injects response loss without a production switch or synthetic success row.
 struct LosePublishedResponse {
     host: Arc<trove_host::TroveHost>,

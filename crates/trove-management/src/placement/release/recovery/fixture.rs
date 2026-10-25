@@ -1,4 +1,4 @@
-//! Real local fixture: original binding, P12 publication and Item SQL APIs.
+//! Real local fixture: original binding, weft-ingest publication and Item SQL APIs.
 //! Remote receipts model only an old Prepared journal, never a fresh Ensure.
 use super::super::*;
 use crate::api::{Mutation, Record, Source, record};

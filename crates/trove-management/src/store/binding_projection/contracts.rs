@@ -1,5 +1,5 @@
 //! Real SQLite metadata contracts. Seeded publication envelopes exercise only
-//! projection persistence/decoding; they never stand in for a P12 or CAS proof.
+//! projection persistence/decoding; they never stand in for a weft-ingest or CAS proof.
 mod pages;
 
 use super::*;
@@ -400,7 +400,7 @@ async fn sqlite_processing_failure_preserves_pending_and_save_preserves_both_rol
     let (_root, platform, management) = database().await;
     let pending = pending(&management, Processing::Original).await;
     let fixed = original_fixed(&pending);
-    // No detailed P12 publication exists. The real writer must roll back rather
+    // No detailed weft-ingest publication exists. The real writer must roll back rather
     // than accept the structurally valid test envelope as publication evidence.
     assert!(matches!(
         management

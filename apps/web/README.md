@@ -10,7 +10,7 @@ no TypeScript business RPC, mock media runtime or handwritten binding declaratio
 The host imports `target/bindings/wasm/src/ffi/browser/index.js`. Its `ready`
 promise initializes the generated WASM host; the `trove_ffi` namespace is the
 actual generated API. Missing or stale artifacts fail the build. The generator
-comes from the Weft checkout selected by Cargo, through M04's shared
+comes from the Weft checkout selected by Cargo, through the shared
 `tools/apple_sources.py`; no sibling worktree or separately cloned fork is used.
 
 ## Explicit Library MP4 creation
@@ -19,7 +19,7 @@ comes from the Weft checkout selected by Cargo, through M04's shared
 `probeVideo`. The user selects actual reported stream indices and explicitly
 starts `remoteRemux`; no track is selected by default. Rust retains the opaque
 probe, validates the original and producer, and owns the remote command and
-P12 publication. The resulting `Remux` media uses the existing pinned Range
+weft-ingest publication. The resulting `Remux` media uses the existing pinned Range
 reader and video renderer. The original Item and bytes remain unchanged.
 
 The browser retains the pending promise and all handles through navigation,
@@ -74,9 +74,9 @@ in-flight cancellation.
   limit. This is not a browser RSS bound.
 - Native image/video decoding and GPU allocations are browser-owned and opaque.
   Their memory is **unknown**, not reported as zero, and is not covered by a
-  decoded-memory guarantee. M05 does not predecode large photos or implement
-  image tiling, full video backends, track selection, hardware-decode detection
-  or long remote playback. Those remain M07–M09 work. Local native video is
+  decoded-memory guarantee. The base host does not predecode large photos or
+  implement image tiling or hardware-decode detection. Video, image and archive
+  support uses the separate backends described below. Local native video is
   read on demand and is not assembled into a whole-file JS buffer.
 - Format signatures only select a candidate browser surface. `load` or
   `loadeddata` supplies the actual opened evidence; `playing`, `pause`,
@@ -100,55 +100,46 @@ in-flight cancellation.
   starts the same cleanup but cannot promise async completion after the browser
   destroys the page. No worker/OPFS state machine has been added.
 
-## Central integration commands
+## Build and validation
 
-M04 owns `crates/trove-ffi`, root Cargo configuration and `tools/apple_sources.py`.
-Integrate M04 and M05 into the same Trove checkout first. The coordinator pins
-all four Weft/UniFFI dependencies to one published Weft revision containing M01
-and the UniFFI ordinary-error-value fix, then generates Cargo.lock centrally.
-The M01 baseline `23403182c0c4c73dd988b16af4527af4856bdcb1` predates that runtime
-fix. Publish the fork, update Weft's gitlink, and pin Trove to the resulting
-complete Weft revision before generating the M05 validation artifact.
-Do not run this application against the old V05-only Cargo graph. M01 source
-reference is the official `weft/crates/weft-media` checkout; its development
-worktree is no longer an integration dependency.
-
-The following commands are for the coordinating agent, from that integrated
-Trove checkout. The central run passed all 18 real Chrome contracts on 2026-09-20, including
-active-file replacement, plus type checking and contract/production builds. Set `TROVE_WEB_TARGET` to the
-coordinator's assigned Cargo cache and `TROVE_MEDIA_CORPUS` to the existing M02
-corpus directory containing `manifest.json`; neither is discovered by guessing a
-neighboring worktree. Cargo caches must not be written by concurrent builds.
+Run from the Trove repository root with the checked-in Cargo and Bun lockfiles.
+The source resolver uses the exact Weft revision selected by Cargo, including
+the matching UniFFI runtime, macros and generator. Required Rust/WASM tools,
+Bun and Chrome must already be installed. Set `TROVE_WEB_TARGET` to an absolute
+Cargo target directory and `TROVE_MEDIA_CORPUS` to a prepared media corpus
+containing `manifest.json`. The corpus is not included in this repository;
+its required identities and checks are described in
+[`e2e/fixtures.ts`](e2e/fixtures.ts). Tests reject missing or mismatched inputs.
+Do not write to the same Cargo cache from concurrent builds.
 
 ```sh
 export CARGO_BUILD_JOBS=2
 export CARGO_INCREMENTAL=0
-: "${TROVE_WEB_TARGET:?Set the centrally assigned Cargo cache}"
-: "${TROVE_MEDIA_CORPUS:?Set the existing M02 corpus directory}"
+export TROVE_WEB_TARGET="$PWD/target"
+: "${TROVE_MEDIA_CORPUS:?Set the prepared media corpus directory}"
 python3 tools/web-bindings.py sources
 python3 tools/web-bindings.py build --target-dir "$TROVE_WEB_TARGET"
-bun install
+bun install --frozen-lockfile
 python3 tools/web-bindings.py --offline check
 bun run web:typecheck
 bun run --cwd apps/web build:contract
 bun run web:test
 ```
 
-The first `bun install` creates the lock centrally. Subsequent installs should
-use `bun install --frozen-lockfile`. The preparation command neither installs
-Rust targets nor invokes browser installers: required Rust/WASM toolchain tools
-and installed Chrome must already be prepared by the coordinator. It limits
-Cargo to two jobs and disables incremental builds. `--offline` can precede
-`build` when every dependency is already cached.
+The build script neither installs Rust targets nor invokes browser installers.
+`--offline` can precede `build` when every dependency is already cached.
+The initial host validation passed 18 Chrome contracts on 2026-09-20, including
+active-file replacement, type checking and contract/production builds. That
+historical run does not establish the current full media matrix.
 
 `tools/web-bindings.py build` explicitly passes `--release` to the artifact
 generator. This builds both the native library used for UniFFI metadata and the
 generated WASM host with Rust's release profile. The generator executable's own
 debug profile and Vite's development/production mode do not select the Rust
-profile. Regenerate the real bindings before optimized P21/M14 measurements;
-earlier M13 Web results retain their original debug provenance.
+profile. Regenerate the real bindings before optimized scale and media-performance measurements;
+earlier remote-derivation Web results retain their original debug provenance.
 
-After those central preparation steps, the selected P1 contracts and existing
+After those preparation steps, the selected P1 contracts and existing
 media/HTTP regression entry are:
 
 ```sh
@@ -161,7 +152,7 @@ checks generated classes in snapshots, state streams and retained close
 results, including empty and repeated close, ordered errors across backend and
 source cleanup, equal error variants at independent boundaries and overflow.
 `host-close.spec.ts` checks the real host's fulfilled-error projection and a
-rejected final ACK with a retained incomplete owner. These MPV-01 sources require
+rejected final ACK with a retained incomplete owner. These close-report sources require
 centrally regenerated bindings; they have not been run by the source worker.
 The host keeps the generated class contract; no cast, string substitute or
 alternative business DTO is used.
@@ -190,7 +181,7 @@ it does not substitute Rust or synthesize successful backend observations.
 The default build excludes this diagnostic entry. Both builds use the identical
 WASM artifact and platform host code.
 
-Contracts check the downloaded WASM bytes against the receipt, M02 input
+Contracts check the downloaded WASM bytes against the receipt, media fixture input
 hashes/sizes, native image load, actual video playback and seek, stale generation
 and sequence rejection, corrupt input, repeated close/reopen and released
 resources. A negative test deliberately injects a stale event; it is not

@@ -49,7 +49,7 @@ The helper receiver listens at `http://127.0.0.1:19281`. Supply its capture toke
 as the connection code. The extension keeps it only in
 [storage.session](https://developer.chrome.com/docs/extensions/reference/api/storage),
 restricted to trusted extension contexts, for up to an hour or browser shutdown.
-It never receives the consumer token or P06 route endpoint. Captured URLs/cookies
+It never receives the consumer token or route engine route endpoint. Captured URLs/cookies
 stay in popup memory only. Closing the popup discards unsent or uncertain media
 payloads; check host status before capturing again after an unknown media outcome.
 The independent sign-in flow below saves only a request reference for receipt lookup.
@@ -333,15 +333,15 @@ and host-only claim with synthetic loopback URLs. It does not automate Chrome,
 collect cookies, prove extension permissions or download a fixture. The separate
 Rust helper/UDS contract covers actual bytes. No dependency installation is needed.
 
-The coordinator's focused V11-R2 interaction contract is separate from the default
+The focused pending-popup interaction contract is separate from the default
 Node contract glob, so it cannot launch Chrome during the non-browser checks:
 
 ```sh
-TROVE_BROWSER_TEST_PACKAGE=$WORKSPACE/trove/apps/web/package.json node --test browser-helper/extension/tests/popup-pending.browser.mjs
+TROVE_BROWSER_TEST_PACKAGE="$PWD/apps/web/package.json" node --test browser-helper/extension/tests/popup-pending.browser.mjs
 ```
 
-Run from the V11 worktree after browser execution is authorized. The package path
-selects the coordinator's existing Playwright dependency; use the corresponding
+Run from the Trove repository root. The package path selects the existing
+Playwright dependency from `apps/web`; use the corresponding
 absolute path on another host. The test requires already installed Chrome and
 creates a fresh temporary automation profile. It serves the actual popup HTML and
 modules on loopback and drives real DOM controls with synthetic Chrome API and

@@ -237,7 +237,7 @@ fn terminal(value: &JobProgress) -> bool {
 }
 
 // The Shared completion includes the original task join and every RoutePermit
-// release. Neither P12 Succeeded nor its Completed row can enter this function.
+// release. Neither weft-ingest Succeeded nor its Completed row can enter this function.
 fn completion(value: &mut JobProgress, result: std::result::Result<Job, Failure>) {
     value.sequence += 1;
     match result {

@@ -573,7 +573,7 @@ async fn http_titles_and_connect_receipts_need_no_account_ready_or_job() {
         let h = Harness::open().await;
         let before = changes(&h).await;
         unchanged(&h, &before).await;
-        // The read-only Action must still work after P12 closes admission.
+        // The read-only Action must still work after weft-ingest closes admission.
         h.ingest.close().await.unwrap();
         let http = Http::open(200, html).await;
         let input = input(&http.url);

@@ -4,20 +4,20 @@
 Finder, TextEdit and IINA acceptance. It is an opt-in verification example,
 separate from the product CLI. It does not run GUI actions or report GUI PASS.
 The production FSKit extension must already be built, signed, installed and
-enabled through the central queue.
+enabled on the target Mac.
 
-Build only in the central Trove checkout with its formal Weft pin and existing
-shared target. From `$WORKSPACE/trove`:
+Build from the Trove repository root with its checked-in dependency pin and
+lockfile. Use an absolute target directory and do not share it with another build:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 \
-CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target \
+CARGO_TARGET_DIR="$PWD/target" \
 cargo build --locked --offline -p trove-host --example native_mount_fixture
 ```
 
 Prepare a fresh external parent `/private/tmp/p18-gui`, an empty owned mount
 directory `/private/tmp/p18-gui/mounted`, and an evidence directory
-`$WORKSPACE/.artifacts/p18-mount-central/gui-fixture`.
+`/private/tmp/p18-gui/evidence`.
 The library path must not yet exist. These paths are examples for the central
 operator to prepare explicitly; the fixture never creates the mount directory
 or evidence parent. All paths must be absolute UTF-8 with canonical parents.
@@ -26,10 +26,10 @@ The info file must be new and outside the mount and library.
 Start initialization and keep this process alive while using the GUI:
 
 ```sh
-$WORKSPACE/weft-demo/target/debug/examples/native_mount_fixture \
+"$PWD/target/debug/examples/native_mount_fixture" \
   --library-root /private/tmp/p18-gui/library \
   --mount-path /private/tmp/p18-gui/mounted \
-  --info-output $WORKSPACE/.artifacts/p18-mount-central/gui-fixture/initialize.json \
+  --info-output /private/tmp/p18-gui/evidence/initialize.json \
   initialize --workspace-id p18-gui
 ```
 
@@ -61,12 +61,12 @@ After that process has completed, strictly reopen the persisted domain with
 the original info file and a fresh output file:
 
 ```sh
-$WORKSPACE/weft-demo/target/debug/examples/native_mount_fixture \
+"$PWD/target/debug/examples/native_mount_fixture" \
   --library-root /private/tmp/p18-gui/library \
   --mount-path /private/tmp/p18-gui/mounted \
-  --info-output $WORKSPACE/.artifacts/p18-mount-central/gui-fixture/reopen.json \
+  --info-output /private/tmp/p18-gui/evidence/reopen.json \
   reopen \
-  --info-input $WORKSPACE/.artifacts/p18-mount-central/gui-fixture/initialize.json
+  --info-input /private/tmp/p18-gui/evidence/initialize.json
 ```
 
 Reopen requires the same library path, mount path, `trove` namespace and uid/gid.

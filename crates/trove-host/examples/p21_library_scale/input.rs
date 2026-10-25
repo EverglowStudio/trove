@@ -1,4 +1,4 @@
-//! The P10 byte recipe and fixed corpus prefix, consumed without retaining the graph.
+//! The Item graph byte recipe and fixed corpus prefix, consumed without retaining the graph.
 use super::{Result, check};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,7 +91,7 @@ impl InputItem {
             !group.is_empty() && (4096..=266240).contains(&size),
             "frozen file recipe bounds",
         )?;
-        // Exactly the P10 recipe: each 8192-byte block starts again at group[0].
+        // Exactly the Item graph recipe: each 8192-byte block starts again at group[0].
         // Only its hash/size descriptor is published. No bytes enter CAS here.
         let mut block = [0u8; 8192];
         for (i, byte) in block.iter_mut().enumerate() {

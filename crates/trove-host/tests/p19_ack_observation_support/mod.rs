@@ -1,4 +1,4 @@
-//! Helpers use only the original real P15/FileHost and authenticated TLS path.
+//! Helpers use only the original real writeback/FileHost and authenticated TLS path.
 use crate::{
     fixture::{self, Fixture},
     p19_writeback::{config::MacConfig, mac::MacRole, observation::api, types::PeerInstance},
@@ -175,7 +175,7 @@ pub async fn prepare(
     drop(mac);
     fixture.options.writeback.max_sessions = 144;
     // Exclusively use this CLOSED fixture's existing Store/CAS, just as the
-    // original P15 fixture does. Never query a live host database or copy it.
+    // original writeback fixture does. Never query a live host database or copy it.
     let store = Arc::new(
         weft_storage::Store::open_existing(&format!(
             "sqlite:{}",

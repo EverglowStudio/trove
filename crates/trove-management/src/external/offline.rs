@@ -524,7 +524,7 @@ async fn validate_dispatch(
     Ok(())
 }
 
-/// Read the original P12 command through its public borrowed readers. A plan
+/// Read the original weft-ingest command through its public borrowed readers. A plan
 /// may precede Submit; a saved job/proof may never outlive the referenced job.
 async fn check_publication(
     db: &impl ConnectionTrait,

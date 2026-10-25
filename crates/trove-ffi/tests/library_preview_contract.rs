@@ -1,6 +1,6 @@
 #![cfg(all(unix, not(target_os = "ios")))]
 //! Source-only contracts for the central queue. Only the ignored real-tool cases
-//! claim an M10 result; fault peers below never emit a Ready publication.
+//! claim an media derivation result; fault peers below never emit a Ready publication.
 
 #[path = "library_preview_support/mod.rs"]
 mod support;

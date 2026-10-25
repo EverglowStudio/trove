@@ -128,7 +128,7 @@ async fn invalidate(
     let old = input::await_seed(mounted, &catalog, config, input).await?;
     let gate = observed.sql_gate.as_ref().expect("obsolete Begin gate");
     observed.armed.store(true, Ordering::SeqCst);
-    // A name-only P10 mutation first creates the ordinary Single File Put.
+    // A name-only Item graph mutation first creates the ordinary Single File Put.
     input::apply(
         host,
         config,

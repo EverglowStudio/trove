@@ -99,7 +99,7 @@ impl Management {
             {
                 return Ok(previous.done.clone());
             }
-            // Explicit Publish may resume the same original P12 command after
+            // Explicit Publish may resume the same original weft-ingest command after
             // an interrupted local attempt. Paid Dispatch never uses this path.
         }
         active.retain(|_, value| value.done.clone().now_or_never().is_none());

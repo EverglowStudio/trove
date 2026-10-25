@@ -35,7 +35,7 @@ capability is fabricated for a scan-only provider.
 `digest` uses compact declaration-order JSON and BLAKE3; byte fields are canonical
 standard base64. This closed schema has no map or floating-point fields. Generic
 Serialize callers must supply deterministic types, not arbitrary HashMaps.
-`digest_bytes` hashes exact bytes. `Digest::from_hex` projects an existing P12
+`digest_bytes` hashes exact bytes. `Digest::from_hex` projects an existing weft-ingest
 hex digest without rehashing it. These are content/correlation digests, not
 signatures, authenticated upstream facts or proof of durable effects.
 
@@ -84,7 +84,7 @@ sets/header seals, pending-request equality, total provider budgets and complete
 outcomes in its accepting transaction. Prepared is not Committed. The protocol
 does not provide a second workflow interpreter or publisher.
 
-PublishedProof is host-only evidence read from an original P12 job target before
+PublishedProof is host-only evidence read from an original weft-ingest job target before
 compaction. It preserves original JobKey/request digest, canonical identity,
 intent_digest, publication revision/file/effect and optional real Item receipt.
 Pure reuse permits no Item receipt. It is checked against the persisted Publish
@@ -104,7 +104,7 @@ durable fence; a structurally valid DTO does not grant dispatch authority.
 Only typed ExecuteNotStarted evidence can produce NotSent. Outer RPC errors,
 timeouts and cancellation cannot establish it. InspectExternal uses the exact
 AcceptedReference; ReadyVersion carries a pinned file Target for a subsequent
-P12 import, not a CAS or publication receipt. Persistence, reconciliation,
+weft-ingest import, not a CAS or publication receipt. Persistence, reconciliation,
 Unknown retention and node ownership belong to Management.
 
 Contract sources are in `tests/contracts.rs`. They were prepared source-only;

@@ -1,6 +1,6 @@
 #![cfg(all(unix, not(target_os = "ios")))]
-//! Real P12 publication before Complete, original cancellation/join, then recovery.
-//! The boundary is driven through public P12 APIs, never synthetic SQL states.
+//! Real weft-ingest publication before Complete, original cancellation/join, then recovery.
+//! The boundary is driven through public weft-ingest APIs, never synthetic SQL states.
 #[allow(dead_code)]
 mod placement_support;
 

@@ -128,7 +128,7 @@ fn worker_hash(path: &std::path::Path) -> Result<[u8; 32]> {
     if !before.is_file() || before.mode() & 0o111 == 0 {
         return Err(failure(Code::InvalidInput));
     }
-    // Reuse M10's executable inspection cap; no media budget is introduced.
+    // Reuse media derivation's executable inspection cap; no media budget is introduced.
     if before.len() > weft_media_derive::MAX_SOURCE_BYTES {
         return Err(failure(Code::Busy));
     }

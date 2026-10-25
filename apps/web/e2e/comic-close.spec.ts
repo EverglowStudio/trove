@@ -7,7 +7,7 @@ interface RangeRow { range: string; ifMatch: string; status: number; bytes: numb
 interface ComicServer { rows: RangeRow[]; arm(): void; release(): void }
 const path = "/__video-contract__/m11-pages.cbz";
 
-// Reuse the existing contract proxy's real transport, without changing M07 files.
+// Reuse the existing contract proxy's real transport, without changing Web video files.
 const test = base.extend<{ comicServer: ComicServer }>({
   comicServer: async ({}, use) => {
     const archive = sample("comic-cbz");

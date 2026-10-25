@@ -1,4 +1,4 @@
-# M12 production Library contracts
+# Production Library contracts
 
 These are source-only contract preparations. They have not been executed.
 Run `e2e/library.spec.ts` centrally after integrating the Rust Web source,
@@ -79,10 +79,10 @@ unsupported deployment policy. This worker has not started a fixture, process,
 network listener, database, or browser.
 
 
-## M13 ROI production image contracts
+## ROI production image contracts
 
-`library-roi.spec.ts` uses the actual generated WASM, production Library/Host/M10,
-P12 outputs and the existing HTTP byte boundary. It requires a contract build,
+`library-roi.spec.ts` uses the actual generated WASM, production Library/Host/media derivation,
+weft-ingest outputs and the existing HTTP byte boundary. It requires a contract build,
 `TROVE_LIBRARY_ROI_INPUT` pointing to a private JSON receipt, and the existing
 `TROVE_LIBRARY_TOKEN`. No fallback fixture, mock Ready or skipped case is provided.
 The browser downloads and hashes its real WASM using `bootLibrary`; the coordinator
@@ -104,7 +104,7 @@ Each view fixes CSS content viewport (tested at DPR2), supported
 slider values, oriented source region, actual output dimensions, PNG CAS hash/SHA256/size,
 first HTTP Range to hold, bounded exact RGBA sample points and corresponding
 Preview/Detail marker positions whose RGB difference is at least 32. At least one
-giant output exceeds 1024 pixels so the actual M08 Fit-to-Detail pass is asserted.
+giant output exceeds 1024 pixels so the actual image pipeline Fit-to-Detail pass is asserted.
 Use independently derived marker/oracle evidence; a uniformly coloured source is
 not enough to prove native ROI detail. The UI computes no oracle geometry.
 
@@ -113,7 +113,7 @@ and operates public sliders/buttons. It checks actual DOM placement/clipping and
 frontmost canvas, real canvas pixels, whole-body SHA256 in bounded 64 KiB chunks,
 PNG header dimensions, immutable original lineage, two regions, repeat content
 at a new Rust epoch, and explicit return to Original. Same output bytes do not by
-themselves establish M10 reuse/report=None; retain the coordinator Host receipt.
+themselves establish media derivation reuse/report=None; retain the coordinator Host receipt.
 The held-body contract forwards genuine bytes, rejects stale attachment and closes
 while an actual read is pending. It does not replace Rust APIs or backend events.
 
@@ -122,13 +122,13 @@ only the giant ItemFile MIME and restore it, keeping the original hash/size. The
 watch contract requires exact `VersionChanged`, repeated-close first cause and
 owned settlement/drain. Commands never print private output. The test harness has
 explicit outer deadlines proportional to its real control operations; product
-240-second bounds and all existing M12 assertions/timeouts remain unchanged.
+240-second bounds and all existing Library media assertions/timeouts remain unchanged.
 
 These are unexecuted contract sources. Preparing the real image/pixel input receipt,
 build/typecheck, runtime scheduling and Chrome/Safari observation belong to the
 coordinator. Never fabricate receipt values merely to start the suite.
 
-## M13 visible Library thumbnail contracts
+## Visible Library thumbnail contracts
 
 `library-thumbnails.spec.ts` is a separate four-contract suite. It consumes the
 same `TROVE_LIBRARY_ROI_INPUT` and private `TROVE_LIBRARY_TOKEN`, plus the fixture's
@@ -172,7 +172,7 @@ The suite does not claim the additional 65-row anchored-page/alias runtime cases
 Only the coordinator runs `bun run --cwd apps/web test:browser
 e2e/library-thumbnails.spec.ts` against the final assembled source and binding
 receipt. There is one browser worker, no retries, no trace/video/automatic
-screenshot, no private command output, and no relaxation of M08, product
+screenshot, no private command output, and no relaxation of image pipeline, product
 240-second control deadlines, four visible targets, Library five or Host one.
 This worker prepared source and static hashes/patches only; no execution result
 is implied by this README.

@@ -80,7 +80,7 @@ async fn metadata_admission_waits_for_real_pair_sync_before_the_only_ensure() {
     let wait = target.ensure(f.request.clone(), cancel, shutdown);
     let pair = async {
         metadata_observer_active(&f).await;
-        // The real P11 Pair supplies metadata only after Ensure is waiting.
+        // The real metadata synchronization Pair supplies metadata only after Ensure is waiting.
         // No Item or completion is manufactured, and Ensure is never retried.
         f.lan
             .pair(&f.target.files().owner(), retention_support::TOKEN)

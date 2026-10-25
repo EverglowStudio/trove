@@ -87,7 +87,7 @@ impl Fixture {
             volume_name: "P19 writeback contract".into(),
             remote: None,
         };
-        // Real FileHost layout/catalog/P15 startup, without claiming an OS mount.
+        // Real FileHost layout/catalog/writeback startup, without claiming an OS mount.
         host.files()
             .initialize_mount(options.clone())
             .await
@@ -96,7 +96,7 @@ impl Fixture {
         drop(host);
 
         // Exclusively reopen this CLOSED host's own SQLite/CAS. This is a direct
-        // P15 fixture, not an FSKit syscall simulation or copying between nodes.
+        // The writeback fixture, not an FSKit syscall simulation or copying between nodes.
         let store = Arc::new(
             weft_storage::Store::open_existing(&format!(
                 "sqlite:{}",

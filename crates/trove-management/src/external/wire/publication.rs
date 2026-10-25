@@ -1,4 +1,4 @@
-//! Output-only projection of the original P12 facts. No client-provided proof
+//! Output-only projection of the original weft-ingest facts. No client-provided proof
 //! is accepted as an ACK or permission to compact a job.
 use super::*;
 use weft_storage::{items as i, jobs as j};

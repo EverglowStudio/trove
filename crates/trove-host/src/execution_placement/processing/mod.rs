@@ -90,7 +90,7 @@ impl Processor {
             ProcessingState::Fixed { artifact } => &artifact.original,
             ProcessingState::Pending => return Err(Error::Schema),
         };
-        // Keep this shared-store pin through all child probe/remux work, P12
+        // Keep this shared-store pin through all child probe/remux work, weft-ingest
         // verification and durable recording, including cancellation and join.
         let original_pin = self.verify_file(original).await?;
         check_stop(&cancel, &shutdown)?;

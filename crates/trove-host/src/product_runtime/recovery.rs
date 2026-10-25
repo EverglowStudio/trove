@@ -55,7 +55,7 @@ async fn maintain(store: &Store) -> Result<()> {
         }
         after = page.through;
     }
-    // P12's bounded transactions and this product transaction are separate.
+    // weft-ingest's bounded transactions and this product transaction are separate.
     // The same external gates span both; partial failure is safe to re-enter.
     ManagementStore::recover_offline(store.connection()).await?;
     Ok(())

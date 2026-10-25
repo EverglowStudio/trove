@@ -16,7 +16,7 @@ impl Management {
         self.cancel(&key.job.command_id).await
     }
     /// Freeze the original file binding and placement in one transaction, then
-    /// idempotently submit exactly that pinned P12 request. No provider is run.
+    /// idempotently submit exactly that pinned weft-ingest request. No provider is run.
     pub async fn submit_placement(&self, intent: PlacementIntent) -> Result<PlacementSnapshot> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -92,7 +92,7 @@ impl ManagementStore {
     }
 
     /// Trusted same-host processor boundary. The metadata lock serializes the
-    /// bounded state transition with the original binding; P12 proof is reread
+    /// bounded state transition with the original binding; weft-ingest proof is reread
     /// on this transaction. No provider, CAS or network work runs under the lock.
     pub async fn record_processing(
         &self,
@@ -165,7 +165,7 @@ pub(crate) async fn check_processing(
     connection: &impl ConnectionTrait,
     placement: &PlacementSnapshot,
 ) -> Result<()> {
-    // Original recovery consumes a real publication without changing its P12
+    // Original recovery consumes a real publication without changing its weft-ingest
     // cancellation. Remux still requires Completed at every publication boundary.
     let cancelled_original = placement.intent.processing == Processing::Original;
     match &placement.processing {

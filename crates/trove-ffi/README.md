@@ -30,7 +30,7 @@ handwriting declarations; the Unix-only `open_file` is absent from WASM.
   `cancellation() -> Result<Arc<MediaReadCancellation>, MediaError>`, `ensure_current()`, `finish()`
 - `MediaReadCancellation.is_cancelled() -> bool`, `cancelled().await -> ()`
 
-DTOs mirror M01, including source representation/channel, actual observed state,
+DTOs mirror the shared media runtime, including source representation/channel, actual observed state,
 capabilities, work priority, budgets and typed errors. `MediaState.close_result`
 is absent while pending, otherwise it contains the same retained
 `MediaCloseResult { first_error: Option<MediaError>, cleanup_errors: Vec<MediaError>,
@@ -65,7 +65,7 @@ fn close(&self) -> BoxFuture<'_, Result<(), MediaError>>;
 
 Each callback reads at most **256 KiB**, although a session read may request up to
 **1 MiB**. Return exactly the requested bytes and the original pinned descriptor.
-M01 checks both, including source identity/version/size. A host must finish or
+shared media runtime checks both, including source identity/version/size. A host must finish or
 abort and drain its actual I/O before returning, including after cancellation.
 Dropping a JS promise is not evidence that `File.arrayBuffer()` or fetch stopped.
 An immutable File snapshot gets a unique controlled snapshot identity; a mutable
@@ -126,20 +126,19 @@ session close, inspect and retain its report, drain/close streams and dispose th
 session. Only all required owner/stream acknowledgements establish full host
 cleanup; the media report alone does not cover those additional owners. Do not await close
 while retaining an allocation it must wait for. An unattached backend requires
-no synthetic acknowledgment. No backend means no Ready/Playing report: M04's
-native source-only host honestly remains Opening until close; M06 owns playback.
+no synthetic acknowledgment. No backend means no Ready/Playing report: an unattached native source remains
+Opening until close; the Apple video backend owns playback.
 
 ## Generation and validation
 
 Apple orchestration lives in `tools/apple.py`; shared actual Cargo/source resolver
-is `tools/apple_sources.py`. M05 owns `tools/web-bindings.py` and consumes the same
-resolver after integration. Both invoke `tools/weft-bindgen` from the Weft checkout
+is `tools/apple_sources.py`. `tools/web-bindings.py` consumes the same resolver for Web generation. Both invoke `tools/weft-bindgen` from the Weft checkout
 actually selected by Cargo and verify the matching UniFFI gitlink/runtime/macros.
 No fork checkout, generator copy or temporary probe is shipped in Trove.
 
 Native, WASM, generated bindings and actual platform checks are run centrally by
 the coordinating agent. Source preparation is not a passed compilation or runtime
-claim. The root Cargo manifest pins the published M01-containing Weft revision; source receipts record its exact resolved runtime, macros and generator.
+claim. The root Cargo manifest pins the published Weft revision containing the shared media runtime; source receipts record its exact resolved runtime, macros and generator.
 
 ## Target-specific exports
 
@@ -170,7 +169,7 @@ Libraries use the portable typed preview client on their existing authenticated
 connection. The NAS or paired host must actually enable and register that service;
 an unsupported route is an error, with no fallback to local processing.
 
-The old M08 `derive_image` and the Host preview service delegate actual M10
+The old image pipeline `derive_image` and the Host preview service delegate actual media derivation
 start/wait/cancel-and-wait to one Rust helper. The Local path retains a real
 `ReadyDerivation`; a remote receipt never constructs one. Remote Ready is usable
 only after operation identity, fixed recipe and normal stream EOF validation, then
@@ -178,7 +177,7 @@ fresh original and output Item metadata reads. Published MIME is compared before
 the fixed thumbnail recipe presents the output as `image/png`. Item/Entry/name
 continue to identify the selected original, while the byte source is the output
 CAS hash and `Representation::Preview` retains the original CAS hash. Native Pair
-reads use the existing P14 cache. Web reads use the existing bounded RangeIO,
+reads use the existing fixed-version read cache. Web reads use the existing bounded RangeIO,
 strict HTTP checks, pinned-hash ticket renewal and single shared I/O close.
 
 Preview work uses the Library's existing 16-command queue and five-media budget.
@@ -206,7 +205,7 @@ control peer for deterministic cancellation barriers; it never emits Ready. The
 NotFound race cases hold EOF after Finished and distinguish a normal terminal
 from a failed trailer, preserving unconfirmed cleanup in the latter case.
 Ignored cases require explicit `WEFT_M13_IMAGE`, `WEFT_M13_DERIVE_EXECUTABLE`,
-`WEFT_M13_VIPS` and `WEFT_M13_VIPSHEADER` paths and execute the real M10/Host service
+`WEFT_M13_VIPS` and `WEFT_M13_VIPSHEADER` paths and execute the real media derivation/Host service
 for Local and portable Web backing. They check PNG bounds, fixed bytes, original
 lineage, durable reuse and lease drain. They do not establish browser rendering,
 NAS deployment, Apple display, source-resolution ROI or tile support. Central
@@ -220,7 +219,7 @@ receipts never become local derivation proofs. See
 [the owned video control contract](src/library/remux/README.md) for cancellation,
 actual track selection and presentation identity requirements.
 
-## MPV-01 close-report source contract
+## Media close-report contract
 
 The direct Rust contracts in `tests/media.rs` use the generated UniFFI Record/Enum
 lower/lift path around real session/backend/source cleanup. They cover ordered
@@ -230,7 +229,7 @@ detail. Existing resource-held timeouts remain unchanged. The Library contracts
 exercise both close observer orders, pruning, terminal aggregation, selection
 ownership and thumbnail reaping without importing one report twice.
 
-These MPV-01 source changes have only installed-rustfmt and source/hash guards at
+These close-report source changes have only installed-rustfmt and source/hash guards at
 worker handoff. Native/WASM compilation, generated Apple/Web bindings, contract
 execution and platform playback/cleanup remain central validation tasks. Image
 and archive public scalar close APIs remain unchanged; their shared MediaSession

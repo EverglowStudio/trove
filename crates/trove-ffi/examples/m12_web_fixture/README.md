@@ -1,9 +1,9 @@
-# M12 Web Library input fixture
+# Web Library input fixture
 
 This Unix example provisions real Item and CAS data for the frozen Web Library
 contracts. It uses one `FileStore`, `Owner::attach_files`, Trove `Library::apply`,
 and the existing authenticated LAN Item/FileService/FileHttp implementation.
-It does not create media, synthesize Ready, or represent remote native M10.
+It does not create media, synthesize Ready, or represent remote native media derivation.
 The source-only handoff has not been built or run.
 
 The same executable accepts these modes and one absolute private JSON path:

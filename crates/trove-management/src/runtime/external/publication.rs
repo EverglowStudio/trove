@@ -134,7 +134,7 @@ impl Worker {
                 let target = self.ingest.jobs().target(&key, root).await?;
                 plan.proof = Some(target);
                 // Save the original target's receipt/source/intent/edge before
-                // compacting any P12 details. Latest object state is not proof.
+                // compacting any weft-ingest details. Latest object state is not proof.
                 self.store
                     .external_publication_saved(input.operation_id, &plan, false)
                     .await?;

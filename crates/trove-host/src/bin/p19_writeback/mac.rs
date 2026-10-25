@@ -129,7 +129,7 @@ impl MacRole {
         }).await?
     }
 
-    /// Call only after the original FileHost mount has opened and recovered P15.
+    /// Call only after the original FileHost mount has opened and recovered writeback.
     pub fn start_coordinator(&self) -> Result<tokio::sync::watch::Receiver<coordinator::Status>> {
         let mut admission = self.services.admission.lock().expect("Mac role admission");
         if admission.closing || self.stop.is_cancelled() {

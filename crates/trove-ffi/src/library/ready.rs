@@ -1,4 +1,4 @@
-//! Consume M10's actual durable result without making its foreign DTO constructible.
+//! Consume media derivation's actual durable result without making its foreign DTO constructible.
 use super::{
     LibraryEntry, LibraryError, LibraryFile, LibraryItemKind, LibraryLocation, TroveLibraryMedia,
     native::Native,
@@ -27,7 +27,7 @@ pub(super) async fn derive(
     work: ImageWork,
     observer: &mut tokio::sync::oneshot::Sender<Result<Arc<TroveLibraryMedia>, LibraryError>>,
 ) -> Result<Arc<Media>, LibraryError> {
-    // iOS cannot launch the native M10 worker or inspect external image tools.
+    // iOS cannot launch the native media derivation worker or inspect external image tools.
     if cfg!(target_os = "ios") {
         return Err(LibraryError::Unsupported);
     }
@@ -62,7 +62,7 @@ pub(super) async fn derive(
         return Err(LibraryError::Cancelled);
     }
     let files = native.host.get().files();
-    // This original command keeps use through M10 join and prepare/open_fixed.
+    // This original command keeps use through media derivation join and prepare/open_fixed.
     let _file_use = files
         .files()
         .acquire_use()
@@ -89,7 +89,7 @@ pub(super) async fn derive(
             .map_err(|error| remember_file_use_error(shared, error))?,
     );
     tokio::pin!(run);
-    // M10 owns the process and P12 joins. This accepted product command keeps the
+    // media derivation owns the process and weft-ingest joins. This accepted product command keeps the
     // actual run until successful completion or cancel_and_wait has drained it.
     let result = tokio::select! { biased;
         _ = stop.cancelled() => { cancel.cancel(); run.await },

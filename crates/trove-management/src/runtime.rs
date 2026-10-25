@@ -105,7 +105,7 @@ struct RegisteredPlugin {
 }
 
 /// The native product coordinator borrows shared services. `close` pauses and
-/// joins ingest and releases every route; P18 then closes Host/routes/files/DB
+/// joins ingest and releases every route; host then closes Host/routes/files/DB
 /// and finally its single logging owner.
 pub struct Management {
     pub store: ManagementStore,
@@ -180,7 +180,7 @@ impl Management {
         self.store.notify_storage_changed().await?;
         Ok(result)
     }
-    /// Attach a handle already registered by P18 without owning another host.
+    /// Attach a handle already registered by host without owning another host.
     pub async fn attach_plugin(
         &self,
         plugin: PluginHandle,
@@ -286,7 +286,7 @@ impl Management {
             let binding = self.store.binding(&id).await?;
             let record = match self.ingest.jobs().query(&binding.request.key).await {
                 Ok(record) => record,
-                // Persisted intent may precede P12 submission. Advance the
+                // Persisted intent may precede weft-ingest submission. Advance the
                 // intent cursor without inventing a job or a successful result.
                 Err(weft_storage::jobs::JobError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
@@ -299,7 +299,7 @@ impl Management {
             ..Default::default()
         })
     }
-    /// The mapping is the P12 transaction's durable result, not a second catalog
+    /// The mapping is the weft-ingest transaction's durable result, not a second catalog
     /// populated after a successful-looking provider response.
     pub async fn mappings(&self, page: MappingPage) -> Result<Mappings> {
         let binding = self.store.binding(&page.command_id).await?;
@@ -440,7 +440,7 @@ impl Management {
             self.stop.cancel();
             admission.executions.values().cloned().collect::<Vec<_>>()
         };
-        // Accepted integration workers first drain their original Action/P12
+        // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
         self.close_scans().await;
         self.close_external().await;

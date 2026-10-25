@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Real Management, registry, SQLite CAS, route and P12 contracts. Synthetic material only.
+//! Real Management, registry, SQLite CAS, route and weft-ingest contracts. Synthetic material only.
 #[path = "browser_rule_support/provider.rs"]
 mod provider;
 mod support;

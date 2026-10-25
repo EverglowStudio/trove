@@ -176,7 +176,7 @@ async fn get_error(
         .expect("rejected request")
 }
 
-/// Real SQLite/CAS/P12/Management resources placed in the original Services.
+/// Real SQLite/CAS/weft-ingest/Management resources placed in the original Services.
 /// This does not call NasHost::open, whose production storage remains PG-only.
 async fn sqlite_services(root: &Path) -> Services {
     let url = format!("sqlite:{}", root.join("nas-unit.db").display());

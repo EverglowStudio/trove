@@ -1,4 +1,4 @@
-//! Fault-only typed control peer. It never emits Ready or pretends to execute M10.
+//! Fault-only typed control peer. It never emits Ready or pretends to execute media derivation.
 use connectrpc::{
     Encodable, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
 };

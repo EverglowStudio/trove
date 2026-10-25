@@ -127,7 +127,7 @@ impl Observation {
     }
 
     /// Explicit codec fault injection; the next record must still originate at
-    /// the production coordinator's successful real Ready/P15 ACK boundary.
+    /// the production coordinator's successful real Ready/writeback ACK boundary.
     #[cfg(test)]
     pub fn fail_next_encoding_for_contract(&self) {
         self.window
@@ -229,7 +229,7 @@ impl Observation {
     }
 
     /// The coordinator calls this synchronously ONLY after its exact ACK await.
-    /// Observation encoding/size failure never changes the successful P15 result.
+    /// Observation encoding/size failure never changes the successful writeback result.
     pub(in crate::p19_writeback) fn acknowledged(&self, ready: &super::types::Ready) {
         let mut window = match self.window.lock() {
             Ok(window) => window,

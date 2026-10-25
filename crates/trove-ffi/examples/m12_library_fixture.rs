@@ -1,4 +1,4 @@
-//! Creates a fresh, closed Library for the prepared M12 Apple consumer contracts.
+//! Creates a fresh, closed Library for the prepared Library media Apple consumer contracts.
 //! Input paths and manifest contents are never emitted to stdout or stderr.
 
 #[cfg(unix)]

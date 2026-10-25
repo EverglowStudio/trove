@@ -1,9 +1,9 @@
 # Apple Library consumer
 
-This M12-C source-only change adds an existing Library entry to the current media
-host. It has not been generated, compiled, tested or run. Its clean Trove base is
-`4bf0a4a7eedc437420e62668a58a197f40b9f168`; the coordinator must integrate the M12
-Rust Library module and produce real bindings before validating this consumer.
+The Library consumer opens existing stores in the media host. The initial
+source-only integration used Trove `4bf0a4a7eedc437420e62668a58a197f40b9f168`;
+that preparation was not build or runtime evidence. Generate real bindings from
+the current checked-in dependency graph before validating this consumer.
 No binding shim or fake Library object is included.
 
 ## Entry and selection
@@ -61,7 +61,7 @@ app scene and cooperative Quit hooks need no additional App or Host.
 
 ## Required generated surface
 
-The source consumes the actual M12 declarations in `trove-ffi/src/library.rs` and
+The source consumes the actual Library media declarations in `trove-ffi/src/library.rs` and
 `library/types.rs`. Spellings below follow the existing generated `openFile`,
 stream and record conventions and the real Swift generator templates. The existing
 Apple package inspected for this work did **not** contain Library declarations.
@@ -143,7 +143,7 @@ each target. Retain the existing media/picker tests for the touched lifecycle pa
 Generation, compilation, contract execution and visible product interaction are
 distinct evidence; this handoff supplies none of those runtime results.
 
-## Explicit remote Remux (M13 source-only addition)
+## Explicit remote Remux (remote media derivation source-only addition)
 
 **Probe tracks for MP4** is available for any file row with file metadata,
 including an extensionless name or generic MIME. Rust Probe determines the actual

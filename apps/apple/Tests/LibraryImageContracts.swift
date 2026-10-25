@@ -257,7 +257,7 @@ final class LibraryImageContracts: XCTestCase {
         for (actual, oracle) in zip(pixels, expected) {
             XCTAssertEqual(actual.count, 4)
             for (value, expectedValue) in zip(actual.prefix(3), oracle.prefix(3)) {
-                // Same JPEG/orientation tolerance as the original M11 contract.
+                // Same JPEG/orientation tolerance as the original media UI contract.
                 XCTAssertLessThanOrEqual(abs(value - expectedValue), 18)
             }
             if let alpha = actual.last, let expectedAlpha = oracle.last {

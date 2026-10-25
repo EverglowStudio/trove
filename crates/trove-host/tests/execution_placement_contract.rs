@@ -149,7 +149,7 @@ async fn cancelled_download_joins_original_provider_and_releases_route_without_f
     let route_status = routes.status().borrow().clone();
     assert_eq!(route_status.active_leases, 0);
     assert_eq!(route_status.queued_leases, 0);
-    // Replaying a terminal cancelled P12 never resurrects a download.
+    // Replaying a terminal cancelled weft-ingest never resurrects a download.
     assert_eq!(
         placement
             .run(&intent.key, start(&intent.key))

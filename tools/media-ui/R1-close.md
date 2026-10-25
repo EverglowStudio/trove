@@ -1,6 +1,6 @@
-# M11 R1-01: cancel an admitted archive before awaiting its page reader
+# Archive close: cancel an admitted archive before awaiting its page reader
 
-This is the coordinator-selected P1-01 fix after the sole M11 R1. P2-01 (Web
+This is the coordinator-selected P1-01 fix after the sole media UI R1. P2-01 (Web
 non-first-page strip positioning) remains backlog and is not changed. No new
 review, FFI method, backend behavior, dependency, pin or timeout is introduced.
 This addendum updates the close ordering described in the original candidate
@@ -10,9 +10,9 @@ README; the original 27-file/53-frozen-file manifest remains immutable.
 
 After archive admission, both `BrowserComicReader` and `ComicPresentation` now
 start and retain the existing `TroveComicSession.close()` operation **before**
-awaiting the pending render/page reader. M09's actual `ArchiveSession.close()`
+awaiting the pending render/page reader. The archive reader's actual `ArchiveSession.close()`
 first runs its private `begin_close`, cancelling page jobs and their source reads,
-then waits for real media cleanup. There is no public M09 `begin_close` to export
+then waits for real media cleanup. There is no public archive reader `begin_close` to export
 and no additional FFI abstraction is needed. The only Rust delta is the existing
 close method's ownership documentation.
 
@@ -30,10 +30,10 @@ No resource refund or handle disposal substitutes for either kind of drain.
 
 ## Focused contracts prepared, not executed
 
-`apps/web/e2e/comic-close.spec.ts` adds four cases using the unchanged, hashed M02
+`apps/web/e2e/comic-close.spec.ts` adds four cases using the unchanged, hashed media fixture
 `comic/pages.cbz`. Each first completes the real natural index and displays the
 first page's actual RGB quadrant pixels, then arms a gate and selects double-page
-mode. Page zero returns from the actual M09 cache and displays real pixels again;
+mode. Page zero returns from the actual archive reader cache and displays real pixels again;
 the second page's source read is the only blocked payload. This is independent
 of the previous slow-Range classifier test.
 
@@ -43,9 +43,9 @@ of the previous slow-Range classifier test.
 | Product Close and picker replacement during uninterruptible File read (2) | Source remains active and parent reaches Closing while the File gate is held, with nonzero I/O budget and no close result/disposal; returned image really clears its canvas; injected File-boundary NotReadableError after gate release becomes actual generated MediaError.Io through the unchanged source adapter and remains in the old close receipt; replacement preserves the previous-close error banner and final drain |
 
 The File fault is explicitly a negative boundary injection, following the frozen
-M05 source-error pattern; it is not a fabricated archive, decode or success event.
+Web host source-error pattern; it is not a fabricated archive, decode or success event.
 HTTP cases use the existing contract-only proxy at `__video-contract__` / port
-4197. No M07 fixture, spec or proxy configuration changes. The observer forwards
+4197. No Web video fixture, spec or proxy configuration changes. The observer forwards
 actual fetch/reader/session calls and records their real results; it does not
 replace returned bytes or manufacture backend events.
 
@@ -80,7 +80,7 @@ timeout/failure into a passed close.
 Run from the integrated Trove root, after the coordinator applies this delta to
 the initial candidate and completes the already required root registration and
 formal generation. The current published Weft supplied by the coordinator is
-`160c6c19d3bf4cf313ad2ba36ac645c8fa93784a`; M08/M09 Rust source is unchanged from
+`160c6c19d3bf4cf313ad2ba36ac645c8fa93784a`; image pipeline/archive reader Rust source is unchanged from
 the original candidate's `86f3d2204c1cb97570a6793ebf5bd7c46d514ea5`. The worker
 does not change the revision or lock. Keep the same centrally assigned shared
 Cargo target and installed dependencies, with no concurrent heavy work.
@@ -88,7 +88,8 @@ Cargo target and installed dependencies, with no concurrent heavy work.
 ```sh
 export CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=2
-export TROVE_MEDIA_CORPUS="$WEFT_WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1"
+: "${TROVE_MEDIA_CORPUS:?Set the prepared media corpus directory}"
+export TROVE_MEDIA_CORPUS
 python3 tools/web-bindings.py --offline build --target-dir "$CARGO_TARGET_DIR"
 bun run web:typecheck
 bun run --cwd apps/web build:contract
@@ -97,8 +98,8 @@ bun run --cwd apps/web test:browser comic-close.spec.ts
 
 The last command runs exactly the four new Chrome cases. If bindings for these
 exact integrated source hashes were already generated centrally, reuse their
-valid receipt; no FFI declaration changed in this fix. The original ten new M11,
-eighteen M05 and selected M06/M07 regressions remain covered by the original
+valid receipt; no FFI declaration changed in this fix. The original ten new media UI,
+eighteen Web host and selected Apple video/Web video regressions remain covered by the original
 README's commands and queue decisions; this focused invocation does not replace
 them or reopen their review.
 

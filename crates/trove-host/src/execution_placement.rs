@@ -1,4 +1,4 @@
-//! Bounded placement processing over the existing Management/P12/RemoteRemux owner.
+//! Bounded placement processing over the existing Management/weft-ingest/RemoteRemux owner.
 pub mod control;
 mod processing;
 pub mod release;

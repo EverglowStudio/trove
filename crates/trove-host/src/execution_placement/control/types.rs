@@ -81,7 +81,7 @@ impl RunOptions {
     }
 }
 
-/// Durable placement/P12 facts. This is not an execution join acknowledgement.
+/// Durable placement/weft-ingest facts. This is not an execution join acknowledgement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub placement: PlacementSnapshot,

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
-/// P18 supplies its existing authenticated management authorization boundary.
+/// The host supplies its existing authenticated management authorization boundary.
 /// This callback is mandatory when adding the service to a remote router.
 pub type Authorizer =
     Arc<dyn Fn(&RequestContext) -> std::result::Result<(), ConnectError> + Send + Sync>;
@@ -784,7 +784,7 @@ pub async fn connect(path: impl AsRef<Path>) -> std::result::Result<UnixClient, 
     ))
 }
 
-/// Serve a caller-owned listener in a private directory. P18 must join this
+/// Serve a caller-owned listener in a private directory. host must join this
 /// transport and `Management::close` before closing shared services or logging.
 pub async fn serve_local(
     management: Arc<Management>,

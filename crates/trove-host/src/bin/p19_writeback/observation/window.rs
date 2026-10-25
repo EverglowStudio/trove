@@ -47,7 +47,7 @@ impl Window {
         let Some(size) =
             wire::frame_size(&entry).filter(|size| *size <= CONTROL_BYTES - ENVELOPE_RESERVE)
         else {
-            // P15 already committed. Do not propagate an observation codec/size
+            // The writeback already committed. Do not propagate an observation codec/size
             // failure into business retry or fabricate a partial receipt.
             self.forget();
             return;
@@ -178,7 +178,7 @@ fn reply(page: api::AcknowledgementsPage) -> api::ReadAcknowledgementsReply {
 mod tests {
     use super::*;
 
-    // Arithmetic boundary only: no Ready, P15 publication or ACK is fabricated.
+    // Arithmetic boundary only: no Ready, writeback publication or ACK is fabricated.
     #[test]
     fn observation_sequence_never_wraps_or_reopens() {
         let mut window = Window {

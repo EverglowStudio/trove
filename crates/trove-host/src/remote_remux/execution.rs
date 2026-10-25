@@ -31,7 +31,7 @@ impl Input {
         verify::original(&self.owner, self.request.source()).await?;
         self.tools.revalidate().await?;
         check_cancel(&stop)?;
-        // No P12 submission is allowed before fresh, joined M10 probe validation.
+        // No weft-ingest submission is allowed before fresh, joined media derivation probe validation.
         let probe = self.probe(&stop).await;
         let probe = self.after(probe).await?;
         check_cancel(&stop)?;
@@ -58,7 +58,7 @@ impl Input {
             )
             .map_err(failure::derivation)?;
         check_cancel(&stop)?;
-        // Ordinary start preserves real Full(Completed) reuse and original P12.
+        // Ordinary start preserves real Full(Completed) reuse and original weft-ingest.
         let outcome = self.derive(submitted.clone(), &stop).await;
         let result = match outcome {
             Ok(outcome) => verify::publication(

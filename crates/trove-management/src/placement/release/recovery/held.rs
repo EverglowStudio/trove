@@ -107,7 +107,7 @@ impl ManagementStore {
 }
 
 impl PreparedRecoveryTransaction {
-    /// Borrow only for the existing P15 obligation reader. No nested BEGIN,
+    /// Borrow only for the existing writeback obligation reader. No nested BEGIN,
     /// file acquisition, actor, network or full-byte scan is allowed here.
     pub fn connection(&self) -> &DatabaseTransaction {
         &self.tx
@@ -119,7 +119,7 @@ impl PreparedRecoveryTransaction {
         result
     }
 
-    /// Host has checked P15 on this same fenced transaction. Complete can only
+    /// Host has checked writeback on this same fenced transaction. Complete can only
     /// be retained; the only finish call is for an already missing blob.
     pub async fn recover_and_settle(self, stop: CancellationToken) -> Result<PreparedRecovery> {
         let core_stop = weft_core::CancellationToken::new();

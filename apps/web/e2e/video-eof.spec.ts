@@ -179,7 +179,7 @@ for (const route of ["file-mkv", "channel-mp4"]) {
       const first = await endedPlayback(page, identity, 1);
       passes.push(first);
       expect(first.frames).toBeGreaterThan(2);
-      // Both fixed M02 inputs contain exactly two GOPs, starting at 0s and 2s.
+      // Both fixed media corpus inputs contain exactly two GOPs, starting at 0s and 2s.
       expect(first.nativeAppends).toBe(2);
       expect(first.surface.video?.appended).toBe(2);
       expect(first.surface.video?.evicted).toBeGreaterThan(0);

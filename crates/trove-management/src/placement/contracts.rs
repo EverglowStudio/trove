@@ -153,7 +153,7 @@ async fn original_binding_transaction_freezes_pin_and_both_digests_on_reopen() {
         management.bind_job(input.submit()).await,
         Err(Error::Conflict)
     ));
-    // No P12 success is manufactured by an accepted unsubmitted intent.
+    // No weft-ingest success is manufactured by an accepted unsubmitted intent.
     assert!(matches!(
         weft_storage::jobs::JobStore::new(&platform)
             .query(&input.key.job)

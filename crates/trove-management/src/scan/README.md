@@ -19,7 +19,7 @@ credential revision. `ScanCall` is ephemeral: its route and existing private
 Action context are not stored in the scan request or returned by queries. A
 provider may declare Scan without Session; no remote account identity is invented.
 
-Preparation ends at `Prepared`. It neither submits P12 jobs nor advances a head.
+Preparation ends at `Prepared`. It neither submits weft-ingest jobs nor advances a head.
 Only explicit `CommitScan` publishes and commits. Repeating the same command
 returns its retained state/result; a different request digest conflicts.
 `Interrupted` observation is never resumed from its previous cursor. A new command
@@ -55,18 +55,18 @@ previously accepted header. Candidates may be a pinned subset or empty. Commit
 CAS-checks **all** original pins. Omitted candidates preserve the old revision,
 header and uninitialized state.
 
-## P12 publication
+## weft-ingest publication
 
 Each Publish decision first creates or references a stable source-object identity
 and freezes an original `SubmitJob` in the same product transaction. The stable
 scope includes workspace, provider, source, account and identity format; placement,
-selection, artifact, credentials and run identity do not create new objects. P12
+selection, artifact, credentials and run identity do not create new objects. weft-ingest
 binds this scope to namespace/plugin/space/node on first use.
 
 Commit queries the original `JobKey` and request digest before submit or resume.
 `expected_root` comes from the persisted Decision target (id, kind, version, size).
 A feed observation's `source_version` is never substituted for the detail target
-version. A directory root must reach recursive P12 Completed, including every
+version. A directory root must reach recursive weft-ingest Completed, including every
 child, before its record can succeed.
 
 Every original `TargetSnapshot` and its fixed publication receipt is retained in
@@ -75,11 +75,11 @@ item/edge references, terminal counts and per-target results are checked. Pure
 reuse keeps the original Unchanged receipt and does not fabricate an item command.
 Only then can the metadata transaction verify complete outcomes, recheck current
 configuration/credentials and all old heads, and atomically commit the selected
-heads plus the scan result. P12 success is not rolled back by a later product CAS
+heads plus the scan result. weft-ingest success is not rolled back by a later product CAS
 conflict. Retrying reads the original command; it never uses the latest object
 ledger as a historical proof.
 
-P12 context uses `start_with_context` and the actual claimed `Attempt.invocation()`.
+weft-ingest context uses `start_with_context` and the actual claimed `Attempt.invocation()`.
 The route permit lives through `RunHandle::wait` and owned cleanup. Returning
 context bytes does not release it. SDK and SQL work accepted by an owned worker
 is joined before cancellation/close completes. A dropped waiter is only a dropped
@@ -99,7 +99,7 @@ identity; later cleanup is retained without replacing that primary cause.
 | scan_step | Scan/number, request/response/previous digests |
 | scan_page | Scan/page key, lane/number, part and record counts, first record, seal and bounded fold |
 | scan_page_part | Scan/page/index, format/length/digest and immutable typed part |
-| scan_record | Scan/ordinal, page/position, canonical object-key index, observation version/material, decision, original P12 request/key/digest and durable submission marker |
+| scan_record | Scan/ordinal, page/position, canonical object-key index, observation version/material, decision, original weft-ingest request/key/digest and durable submission marker |
 | scan_outcome | Scan/ordinal, typed outcome kind, original job/target/request references, proof and digest |
 | source_object | Publication scope and canonical key, source, stable item/revision, original publication reference |
 | scan_target_proof | Scan/record/target, original job key and exact retained target proof/digest |
@@ -125,7 +125,7 @@ unresolved publication. It deletes at most 128 detail rows per metadata
 transaction, preserving current/referenced state sets, stable objects and the
 original command digest/result. Interrupted archival remains resumable. Only its
 final transaction changes Full/Archiving to Archived and releases the full-scan
-quota. Failed/cancelled publication does not erase recoverable P12 intent to free
+quota. Failed/cancelled publication does not erase recoverable weft-ingest intent to free
 capacity. Old unreachable sets are reclaimed when their last retained run is
 archived; current sets remain long-lived.
 
@@ -140,17 +140,17 @@ async fn recover_in_transaction(tx: &DatabaseTransaction, node_id: &str) -> Resu
 
 They never open a pool, create an owner, start/commit/rollback a transaction, run
 DDL or contact a plugin. The single ManagementStore maintenance wrapper obtains
-the actual metadata node identity through the P12 precheck, takes the metadata
+the actual metadata node identity through the weft-ingest precheck, takes the metadata
 lock, calls scan/external recovery in that same transaction, and owns its finish.
 Normal Check rejects live states. Recovery permits only the verified local node:
 Observing becomes Interrupted; Publishing becomes Prepared without losing its
-original P12 intent, prepared seal or saved proofs. Prepared has no owner.
+original weft-ingest intent, prepared seal or saved proofs. Prepared has no owner.
 
-`offline/publication.rs` calls P12's borrowed `query_connection` and
+`offline/publication.rs` calls weft-ingest's borrowed `query_connection` and
 `target_connection`. NotFound is allowed only for an unsubmitted intent with neither a saved
 proof nor an outcome; a durable submission marker makes a missing job invalid. Full records must match the original request/targets;
 Compacting/Compacted uses the original bounded receipt and complete saved proofs,
-checking any targets still retained. No P12 private SQL is duplicated.
+checking any targets still retained. No weft-ingest private SQL is duplicated.
 
 ## Contract source and validation status
 
@@ -158,9 +158,9 @@ checking any targets still retained. No P12 private SQL is duplicated.
 contracts for replay, evidence, seals, candidate keysets, version separation,
 credential ABA, ownership recovery, old-head locking and archival.
 `tests/scan_contract.rs` plus `tests/scan_support/mod.rs` uses the original
-Management UDS, SDK Action/finish path and real P12 tree publication. It covers
+Management UDS, SDK Action/finish path and real weft-ingest tree publication. It covers
 dropped observers, close/join, route lifetime, stable objects, and the window
-between durable P12 completion and rejected product head CAS.
+between durable weft-ingest completion and rejected product head CAS.
 
 This delivery is source-only. Direct installed rustfmt and static patch/hash
 checks are the available evidence; none of these contracts has been compiled or

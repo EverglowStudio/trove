@@ -128,7 +128,7 @@ pub(super) async fn finish_close(
     active: Option<Arc<Work>>,
 ) -> Result<()> {
     let terminal = match &active {
-        // No timeout/abort: M10 withdraw, provider cleanup and reap must finish
+        // No timeout/abort: media derivation withdraw, provider cleanup and reap must finish
         // before Management can close the borrowed ingest.
         Some(work) => match work.done.clone().await {
             Ok(_) => Ok(()),

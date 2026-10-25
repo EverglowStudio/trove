@@ -106,7 +106,7 @@ async fn execute(args: Args) -> Result<()> {
         match args.command {
             Command::Init => { println!("{}", serde_json::json!({"initialized": true, "node_id": host.owner().identity()})); Ok(()) },
             Command::Run { .. } => {
-                // A real PG/P17 query must work before announcing readiness.
+                // A real PG/Management query must work before announcing readiness.
                 host.management().routes().await?;
                 let endpoints = host.endpoints().ok_or(Error::Invalid("NAS listeners missing"))?;
                 println!("{}", serde_json::json!({

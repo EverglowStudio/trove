@@ -1,5 +1,5 @@
 //! One admitted exact receipt and one replaceable in-memory terminal result.
-//! The source P15 journal is the durable queue; this receiver owns no SQL tables.
+//! The source writeback journal is the durable queue; this receiver owns no SQL tables.
 use super::{
     Completion, OBSERVE, POLL, cancelled, completion,
     config::ReceiverConfig,

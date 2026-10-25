@@ -42,12 +42,12 @@ struct RunArgs {
     /// Restore explicit provider registrations from a local JSON manifest.
     #[arg(long, value_name = "FILE")]
     plugins: Option<PathBuf>,
-    /// An already built local-import executable, checked by P05's handshake.
+    /// An already built local-import executable, checked by the plugin handshake.
     #[arg(long, requires = "local_import_artifact")]
     local_import: Option<PathBuf>,
     #[arg(long, requires = "local_import")]
     local_import_artifact: Option<String>,
-    /// P06's pinned archive; required for proxy routes, never downloaded here.
+    /// The route engine's pinned archive; required for proxy routes, never downloaded here.
     #[arg(long)]
     mihomo_archive: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:19090")]

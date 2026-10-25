@@ -62,7 +62,7 @@ impl Expiry {
 }
 
 /// A single immutable route and Chrome136 TLS/HTTP2 profile for the entire call.
-/// P06 Acquire revocation/EOF must cancel Call.cancelled in the controlling host.
+/// The route engine Acquire revocation/EOF must cancel Call.cancelled in the controlling host.
 pub struct BrowserHttp {
     client: wreq::Client,
     route: RouteLease,

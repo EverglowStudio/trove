@@ -240,7 +240,7 @@ impl Fixture {
         let publications = checks::publications(&e, &artifact).await?;
         let counts = self.provider_counts();
         assert_eq!(counts[1], 1);
-        // Closing the real original M10 service proves that fixed continuations
+        // Closing the real original media derivation service proves that fixed continuations
         // do not need a new probe/remux. The Host retains its same closed handle.
         bounded("remux_close", async {
             self.remux

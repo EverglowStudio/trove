@@ -53,7 +53,7 @@ fn digest(path: &Path) -> String {
 }
 
 fn sample() -> PathBuf {
-    // Existing fixed M02 corpus, unchanged; this contract never generates media.
+    // Existing fixed media corpus corpus, unchanged; this contract never generates media.
     let root = path("WEFT_M10_CORPUS");
     let manifest = root.join("manifest.json");
     assert_eq!(

@@ -217,7 +217,7 @@ impl ProcessingState {
 
 impl FixedArtifact {
     /// Structural identity checks for consumers. This does not replace an
-    /// authenticated owner, P12 proof, local full-byte verification or retention.
+    /// authenticated owner, weft-ingest proof, local full-byte verification or retention.
     pub fn validate(&self) -> Result<()> {
         self.key.validate()?;
         self.original.validate()?;

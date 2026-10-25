@@ -1119,7 +1119,7 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_p12_rows() {
         .into_full()
         .unwrap();
     // The namespace also holds jobs without an ordinary file Binding. They
-    // remain real P12 records but cannot poison or appear in ListJobs.
+    // remain real weft-ingest records but cannot poison or appear in ListJobs.
     let mut unbound = frozen.request.clone();
     unbound.key.command_id = id();
     h.ingest.jobs().submit(unbound).await.unwrap();
@@ -1163,7 +1163,7 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_p12_rows() {
     assert!(completed.compacted_result.is_none());
 
     // Persist precisely the public compactor's first durable boundary using
-    // SeaQuery. Keep P12's real completed result/targets; do not fabricate a
+    // SeaQuery. Keep weft-ingest's real completed result/targets; do not fabricate a
     // receipt or change quota. This represents loss of owner before retirement.
     let tx = h.platform.connection().begin().await.unwrap();
     let changed = tx

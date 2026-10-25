@@ -14,7 +14,7 @@ struct LibraryImageLayout: Equatable {
         guard size.width.isFinite, size.height.isFinite, scale.isFinite,
             size.width > 0, size.height > 0, scale > 0 else { return nil }
         self.scale = scale
-        // Cap before multiplication and conversion; never widen M08's viewport.
+        // Cap before multiplication and conversion; never widen the image pipeline's viewport.
         width = UInt32(max(1, min(4096, (min(size.width, 4096 / scale) * scale).rounded())))
         height = UInt32(max(1, min(4096, (min(size.height, 4096 / scale) * scale).rounded())))
     }

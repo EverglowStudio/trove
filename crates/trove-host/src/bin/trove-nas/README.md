@@ -1,7 +1,7 @@
-# Trove NAS role (P19)
+# Trove NAS role
 
 `trove-nas` composes the existing PostgreSQL Owner/Store, shared CAS,
-ManagedFiles, plugin Host, durable ingest, P17 management, routes and authenticated
+ManagedFiles, plugin Host, durable ingest, Management management, routes and authenticated
 TLS Connect/FileHttp services. It contains no provider or download implementation.
 The independent `trove-nas-mount` consumer uses the existing TroveHost/FSKit path.
 
@@ -36,7 +36,7 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
 The parent directory must already exist. `init` requires a nonexistent data root
 and a dedicated empty PostgreSQL schema/database provisioned by the operator.
 It migrates through `Owner::migrate`, opens the existing shared schema, creates
-P17 through `ManagementStore`, then records the PG node identity in `nas.json`.
+Management through `ManagementStore`, then records the PG node identity in `nas.json`.
 It does not listen, read TLS/token files or create Mac catalog/writeback schemas.
 The database URL must use `postgres://` or `postgresql://`; it is read from the
 private file, never from argv or a fallback environment variable.
@@ -53,8 +53,8 @@ trove-nas --config /srv/trove-p19/private/nas.json run
 ```
 
 `run` requires the existing private root/lock, current CAS directories, root
-identity, valid platform schema and P17 metadata table. It never initializes a
-missing P17 schema or adopts a failed partial init. Owner and ingest Store must
+identity, valid platform schema and Management metadata table. It never initializes a
+missing Management schema or adopts a failed partial init. Owner and ingest Store must
 have the same identity; it must also match this CAS root. Missing/corrupt state
 is an error, not an automatic repair or migration. A partial root is retained
 on init failure for inspection; retry uses explicitly provisioned fresh resources.
@@ -74,31 +74,26 @@ owns both OpenRead's ticket registry and its GET/HEAD/Range endpoint.
 
 The initial stdout JSON receipt lists the actual bound address (including a
 kernel-assigned port when configured as `0`), both UDS paths and `writeback_enabled`. It follows
-successful service initialization and a real P17/PG route query. It contains no
+successful service initialization and a real Management/PG route query. It contains no
 token, certificate, database URL or resource URL. There is no static `/healthz`
 success route. Service, logging, route, file-worker and PG change-stream failures
 stop the role and are retained for `close`/process exit.
 
-`routes: null` enables the existing route runtime without a proxy engine, useful
-for the real local-import contract. It cannot execute a proxy route. The live
-V05 path must configure the pinned, verified Linux Mihomo archive and select an
-explicit P17 node/pool. There is no implicit host-proxy or direct fallback.
-
-## Existing P17 operations
+## Existing Management operations
 
 ```sh
 trove --socket /srv/trove-p19/nas/management.sock plugin register \
 ```
 
-Read the [P17 API/CLI contract](../../../../trove-management/README.md) for exact
+Read the [Management API/CLI contract](../../../../trove-management/README.md) for exact
 typed inputs. The Source has the explicitly resolved remote video/directory ID,
-workspace and existing P10 mount-root Item as `parent_item_id`. Submit a bounded
+workspace and existing Item graph mount-root Item as `parent_item_id`. Submit a bounded
 `max_file_bytes`; first run one video, not an account-wide crawl. Credentials and
-route/account policy remain in P17. Plugin registration is process-local: repeat
+route/account policy remain in Management. Plugin registration is process-local: repeat
 it after host restart and explicitly resume/start durable jobs. This role does
 not add an unattended scheduler or auto-import.
 
-P12 completes controlled CAS publication before its completion callback wakes
+weft-ingest completes controlled CAS publication before its completion callback wakes
 the Owner's formal organization sync using `storage_write`. File hash/size and
 local Ready state, not callback arrival, are the publication evidence. Mac cold
 reads leave SelectFile disabled and do not pre-download the video into Mac CAS.
@@ -132,7 +127,7 @@ The reverse Pair file uses the existing Pair shape:
 ```
 
 `run` saves this Pair through the original Owner API and starts its existing
-bidirectional P11 synchronization. The authenticated NAS listener also exposes
+bidirectional metadata synchronization. The authenticated NAS listener also exposes
 `trove.writeback.v1.WritebackReceiver/ReceivePublished` and scoped PeerService.
 The service accepts one active exact request and one replaceable terminal result.
 Other requests receive ResourceExhausted; the same request polls the existing
@@ -140,13 +135,13 @@ work. There is no server receipt table. Reopening requires fresh identity probes
 the applied fence and full CAS checks, even for already local historical blobs.
 
 Expected node and service generation are checked before receiving file bytes and
-before ACK. Existing P11 reopen may restore metadata synchronization before those
+before ACK. Existing metadata synchronization reopen may restore metadata synchronization before those
 checks. This is **not a metadata zero-traffic identity gate**. The Mac and NAS
 nodes, workspace and mount are fixed; another authenticated node is not an
 automatic substitute. See the [exact ACK protocol](../p19_writeback/README.md)
 and [Mac listener configuration](../trove-nas-mount/README.md).
 
-## Explicit retention target (P25, source preparation)
+## Explicit retention target (retention, source preparation)
 
 An omitted or null `retention` installs no retention control service. For a new,
 centrally provisioned isolated NAS target, the only additional configuration is:
@@ -193,21 +188,21 @@ The original typed primary/cleanup errors remain observable on repeated close.
 NAS source-side release remains disabled; this capability only receives saves.
 
 `tests/nas_retention_contract.rs` imports these exact binary modules, reuses the
-P25 SDK/Host/P12 source and TLS fixtures, and requires `trove-host/nas`. The two
+retention SDK/Host/weft-ingest source and TLS fixtures, and requires `trove-host/nas`. The two
 ordinary tests cover configuration and synthetic private-token loading. Each
 `nas_pg_*` test needs its **own fresh empty** isolated database from the central
 runner's `P19_TEST_DATABASE_URL_FILE`; run each with `--exact --ignored
 --test-threads=1`. They exercise absent service, scope/auth rejection, real
 PG/CAS receipt and reopen, startup failure after Pair save, exact cancellation,
 and original Management drainage after losing a close observer. Keep the
-existing 30-second P25 WAIT and all prior NAS/control contract assertions.
-No P09 external executable is needed for these new tests: `placement_fixture`
+existing 30-second retention WAIT and all prior NAS/control contract assertions.
+No local-import provider external executable is needed for these new tests: `placement_fixture`
 is the existing controlled SDK child entry point, not a fabricated NAS runtime.
 
 This source slice has not been compiled or executed. Central integration must
 make the existing `subtle` dependency available to Unix/Linux (it is currently
 macOS-only), apply the sparse module wiring, then run its source guard, targeted
-contracts and strict checks before producing a new isolated Linux M5 artifact.
+contracts and strict checks before producing a new isolated Linux artifact.
 It does not establish deployment readiness, real NAS acceptance, remote release,
 old-CAS adoption, FSKit behavior, throughput or third-party provider acceptance.
 
@@ -245,8 +240,8 @@ cargo test -p trove-host --features nas --test p19_nas_contract \
 
 The coordinator must provide `P19_TEST_DATABASE_URL_FILE` (temporary mode `0600`
 file), `WEFT_LOCAL_IMPORT_EXECUTABLE` and `WEFT_LOCAL_IMPORT_ARTIFACT` taken from
-the actual P09 build receipt. No default DSN/artifact, silent skip, public account,
+the actual local-import provider build receipt. No default DSN/artifact, silent skip, public account,
 existing CAS or live NAS is used. The test leaves PG fixture teardown to its
-creator. It intentionally creates and renames a P17 table in that isolated DB to
+creator. It intentionally creates and renames a Management table in that isolated DB to
 check strict reopen, then restores only that table name.
 

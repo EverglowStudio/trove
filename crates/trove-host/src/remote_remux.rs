@@ -1,4 +1,4 @@
-//! Explicit remote MP4 stream-copy over the existing Owner, CAS and P12 ingest.
+//! Explicit remote MP4 stream-copy over the existing Owner, CAS and durable ingest.
 //! The adapter borrows these resources and owns every accepted completion.
 mod execution;
 mod failure;
@@ -155,7 +155,7 @@ impl RemoteRemux {
         Ok(finished)
     }
 
-    /// Signal only. close() is the actual startup/worker/P12 completion barrier.
+    /// Signal only. close() is the actual startup/worker/weft-ingest completion barrier.
     pub fn begin_close(&self) {
         let mut state = self.state.lock().expect("remux admission");
         state.closing = true;

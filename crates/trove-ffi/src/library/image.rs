@@ -513,7 +513,7 @@ fn same_view(a: &ImageViewport, b: &ImageViewport) -> bool {
 }
 
 fn validate_view(view: &ImageViewport) -> Result<()> {
-    // The same finite M08 admission limits also apply before metadata is known.
+    // The same finite image pipeline admission limits also apply before metadata is known.
     if view.width == 0
         || view.height == 0
         || view.width > 4096

@@ -1,13 +1,13 @@
 # Trove management
 
-P17's native product crate is `trove-management`; its CLI binary is `trove`.
+Management's native product crate is `trove-management`; its CLI binary is `trove`.
 The typed wire API is `trove_management::api` (package
 `trove.management.v1`), generated from
 [`management.proto`](../../proto/trove/management/v1/management.proto).
 There is no product FFI or management UI. Unknown credential writes are never
 automatically replayed, and account selection is explicit.
 The native implementation is Unix-only; non-Unix targets retain the generated
-protocol types. Weft, Connect and UniFFI dependencies use the workspace's fixed
+protocol types. Weft, Connect and UniFFI dependencies use the repository's fixed
 Weft source; central assembly owns the pin and lockfile.
 
 ## Explicit plugin environment
@@ -42,9 +42,9 @@ The exact original namespace, command, execution node, attempt, target key and
 provider invocation are carried separately. `TaskStage` gives phase, unit,
 completed, optional total, unknown/exact/estimated total kind, running/finished/
 reused state and stage instance. Provider counters never include writer
-`received_bytes`. Provider lease `finished`, P12 `Succeeded` and durable
+`received_bytes`. Provider lease `finished`, weft-ingest `Succeeded` and durable
 `Completed` are independent facts. Product `Succeeded` requires the original
-P12 wait, RoutePermit release and owned completion; cancellation stays
+weft-ingest wait, RoutePermit release and owned completion; cancellation stays
 `Draining` through cleanup. Failure retains the original error ID and typed
 cause, including distinct observation and cleanup errors.
 
@@ -186,7 +186,9 @@ trove --socket SOCKET credential watch status
 ```
 
 The same database stores only this non-secret configuration and its revision:
-at most eight bindings in total, including disabled ones. Binding/account/profile
+at most sixteen bindings in total, including disabled ones. The native per-profile
+watch and display status use the same cap; their 32 KiB control-frame budget still
+applies to the complete snapshot. Binding/account/profile
 IDs are canonical UUIDs; the selected page is canonical HTTPS without userinfo,
 fragment or port, and the extension origin is exact. Each profile/account pair
 is unique and all bindings in a profile use one extension origin. An enabled
@@ -224,7 +226,7 @@ Capture may still contain authorized upstream headers.
 Submit the normal immutable single-file Source/command first. Admission checks
 the frozen binding and current Source revision, enabled state, execution node,
 provider, remote ID, workspace, parent and entry name, plus the registered
-artifact. This path preserves `expected_root=None`: original P12 Resolve fixes
+artifact. This path preserves `expected_root=None`: original weft-ingest Resolve fixes
 the file version. The complete Capture stays in execution memory and is never
 written to a credential record, job binding, Target or log.
 
@@ -285,7 +287,7 @@ by the original provider/helper/CLI/NAS/PG shutdown. A consumer exit or helper
 receipt proves none of those later steps.
 
 `browser_capture_product_contract` contains the directly affected contracts:
-actual browser ELF through original Host/P12, retained-permit completion barriers,
+actual browser ELF through original Host/weft-ingest, retained-permit completion barriers,
 encoder/cleanup dual failure, cancellation/revocation/close/body EOF, queued
 cancellation, Source revision fencing, ordinary Start, typed CLI refusal and the
 real helper receiver/consumer pipe. The actual-provider cases are opt-in and
@@ -295,7 +297,7 @@ loopback port 19281 only if it is already free. These new contracts were added
 as source only; central lock resolution, generation, compilation and execution
 remain required. They do not establish actual MV3 permission or NAS acceptance.
 
-## P18 composition
+## FileHost composition
 
 Create the existing platform services once. Pass the **same database and node**
 to every service; the product store borrows the platform pool and does not close
@@ -310,12 +312,12 @@ the platform's private tables.
 caller's existing read-only connection. Common validation checks records,
 receipts, private Account bindings, watch configuration and file bindings;
 strict scan/external checks then reject live ownership. All checks page bounded rows and validate typed
-payloads and references. Original P12 job keys/digests and historical target proofs
-use the borrowed P12 point readers. A valid unsubmitted intent may have no P12 row.
+payloads and references. Original weft-ingest job keys/digests and historical target proofs
+use the borrowed weft-ingest point readers. A valid unsubmitted intent may have no weft-ingest row.
 Credentials are not returned, and reads do not initialize tables or start workers.
 
 `check_recoverable(&impl ConnectionTrait)` obtains the real metadata node from
-P12's recovery precheck. `recover_offline(&DatabaseConnection)` is the sole
+weft-ingest's recovery precheck. `recover_offline(&DatabaseConnection)` is the sole
 Management maintenance wrapper: it takes the existing metadata lock and invokes
 scan then external recovery in the same transaction, with one commit or rollback.
 It never calls `open`, performs DDL, starts a Host or contacts a provider. The
@@ -360,11 +362,11 @@ changes wake that owner's observers without starting another worker or pool.
 | `put_credential`, `resolve_credential`, `restore_credential`, `delete_credential`, `credential_state` | Same-database private projection with exact local revision and command UUID. Content changes advance revision; canonical no-ops do not. Public status contains phase/sync metadata, never the bounded 64 KiB payload. |
 | `submit(api::Submit)` | Atomically freezes the product source/association intent, then explicitly dispatches to real `IngestRuntime::submit`. An interrupted dispatch leaves a replayable intent, not a successful ingest result. |
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
-| `Execution::wait`, `wait`, `job`, `jobs`, `cancel` | Real P12 attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed P12 submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
-| `mappings(api::MappingPage)` | Pages P12's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
+| `Execution::wait`, `wait`, `job`, `jobs`, `cancel` | Real weft-ingest attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed weft-ingest submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
+| `mappings(api::MappingPage)` | Pages weft-ingest's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
 | `resolve_local_source(api::ResolveLocal)` | Calls real `weft.local-import` resolve with an empty target and `{"root":"/absolute/path"}` to persist the plugin's stable target ID. |
 | `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
-| `log_status`, `set_log_filter` | The existing P07 logger's bounded output/status and dynamic filter. |
+| `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. |
 
 Records contain business identities only. The change journal replays typed
 business commands through `mutate`; a consumer advances its own change cursor
@@ -381,9 +383,9 @@ state use revisioned updates. There is no author/tag/EAV or old-store migration.
 Use `rpc::Rpc::new(management, authorizer)` with
 `api::ManagementService::register` to compose into the host's existing Connect
 router. The mandatory `rpc::Authorizer` callback receives `RequestContext`;
-P18 supplies its actual authenticated management authorization. For a private
+FileHost supplies its actual authenticated management authorization. For a private
 Unix socket, `rpc::serve_local(management, listener, stop)` consumes a listener
-owned by P18 in a private directory; it rejects remote/pair headers. It admits
+owned by FileHost in a private directory; it rejects remote/pair headers. It admits
 at most 8 connections with 16 streams each, a 1 MiB request body and bounded
 Connect element/message memory. `rpc::connect(path)` returns the real generated
 Unix client. There is no additional JSON-over-IPC business protocol.
@@ -391,13 +393,13 @@ Unix client. There is no additional JSON-over-IPC business protocol.
 On shutdown, stop admission at the hosting transport, call
 `management.close().await`, and join the transport. Management stops
 new admission, cancels its owned workers and drains scan then external work,
-including their original P12 handles and retained route permits. It then closes
+including their original weft-ingest handles and retained route permits. It then closes
 ingest and joins the ordinary file executions. Then close the
 shared plugin host, route runtime/Owner, files and database; close the one
 logging owner last. Management does not own those shared services' final close.
 Drop signals cancellation; explicit close is required to observe cleanup.
 The first finalized worker error survives close and repeated observers with
-one `Failure.id`. RPC exposes the ErrorId/code; the P07 output retains actual
+one `Failure.id`. RPC exposes the ErrorId/code; the host logging output retains actual
 typed causes within its existing bounds. Actual SeaORM driver codes are
 preserved where available. Current Weft `RouteError` and some `StoreError`
 variants discard underlying causes; this product does not invent SQLSTATEs.
@@ -405,10 +407,10 @@ variants discard underlying causes; this product does not invent SQLSTATEs.
 ## Generic scans and external operations
 
 The public scan module owns typed scope/head/state sets, immutable page/record
-observations, candidate headers/entries, decisions, outcomes and original P12
+observations, candidate headers/entries, decisions, outcomes and original weft-ingest
 proofs. `PrepareScan` ends at Prepared. Explicit `CommitScan` queries each original
 job key/digest, waits for recursive Completed, persists every target proof, compacts
-the completed P12 detail and CAS-checks every old head pin before committing the
+the completed weft-ingest detail and CAS-checks every old head pin before committing the
 selected candidates. Empty candidates preserve all old revisions, including an
 uninitialized head. Single pending evidence, folds and scope rules come from the
 shared protocol. Detailed contracts and SQL fields are in [scan/README.md](src/scan/README.md).
@@ -421,18 +423,18 @@ stable objects and original command results; it does not discard unresolved work
 The same service exposes Select/Quote/Confirm/Dispatch/Get/List/Cancel/Inspect/
 PublishOperation. Selection is not payment consent. The external actor retains its
 fence and exact confirmation, uses the accepted reference for inspection, and pins
-the inspected Ready target for P12 publication. See [external/README.md](src/external/README.md).
+the inspected Ready target for weft-ingest publication. See [external/README.md](src/external/README.md).
 
 Scan and external use one common set of typed Integration messages and the same
 PublicationReference/PublicationCompleted projections. Only provider material and
-original P05 metadata remain opaque bytes; business DTOs are field-by-field typed.
+original plugin SDK metadata remain opaque bytes; business DTOs are field-by-field typed.
 
 Ordinary file bindings use a stable source scope independent of command, placement,
 artifact and credentials. Uninspected roots have `expected_root=None`. Job queries
 preserve Full, Compacting and Compacted: Full carries the actual optional attempt
 and revision; summaries omit both and return the original bounded typed receipt
 and counts. No object revision or invented zero stands in for a removed job detail.
-`ListJobs` pages file Binding IDs and then reads their real P12 results; its cursor
+`ListJobs` pages file Binding IDs and then reads their real weft-ingest results; its cursor
 advances over unsubmitted intents without inventing a job. Scan/external jobs in
 the shared namespace remain accessible through their own typed Management methods.
 
@@ -478,7 +480,7 @@ Use `--node ID` or `--pool ID` for a selected proxy route. Local routing is
 restricted to anonymous `weft.local-import`; its per-call context contains the
 same root used to resolve the source. `job start` and `scan prepare` translate
 Ctrl-C into the typed cancel call and await cleanup. There is no embedded daemon
-or installer in the CLI; P18 owns the host and its startup protocol.
+or installer in the CLI; FileHost owns the host and its startup protocol.
 
 ## Prepared validation
 
@@ -488,7 +490,7 @@ Cargo/pin/lock, generated protobufs and the serial verification queue.
 
 The original storage, process, route cancellation and credential contracts remain;
 the optional Job fields keep their original numerical assertions. The additional
-process contract prepares real P12/SQLite/UDS Full, Compacting and Compacted
+process contract prepares real weft-ingest/SQLite/UDS Full, Compacting and Compacted
 projections and command replay. Generic scan and external contracts live with
 those modules and include real SQLite, isolated PostgreSQL and original transport
 sources; see their READMEs for exact boundaries. No test or database was run here.
@@ -637,7 +639,7 @@ helper native and credential loopback tests, and Management
 `browser_credential_contract`, `credential_arguments`,
 `--test browser_credentials_contract`, `--test declarative_credentials_contract`
 and the related `process_contract` cases. The new-provider contract uses a real
-SDK development socket, the original Account/CAS and Direct Start/P12 path,
+SDK development socket, the original Account/CAS and Direct Start/weft-ingest path,
 publication and readback of synthetic fixture bytes. Rule mismatch, replacement,
 withdrawal, malformed materials and expiry after a metadata-lock wait retain
 their rejection assertions. This Management change was checked with rustfmt and

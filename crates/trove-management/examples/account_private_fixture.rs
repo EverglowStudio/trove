@@ -1,4 +1,4 @@
-//! Synthetic credential consumer through the original SDK and Management/P12.
+//! Synthetic credential consumer through the original SDK and Management/weft-ingest.
 #![forbid(unsafe_code)]
 #[cfg(not(unix))]
 compile_error!("The account-private fixture requires a native Unix host.");

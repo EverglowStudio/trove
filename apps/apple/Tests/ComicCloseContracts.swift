@@ -24,7 +24,7 @@ private actor ComicPayloadGate {
         guard armed else { return false }
         armed = false
         observation.entered = true
-        // This proves Rust/M09 was actually polled and signalled cancellation;
+        // This proves the Rust archive reader was actually polled and signalled cancellation;
         // creating the caller's close Task is not considered evidence.
         try await cancellation.cancelled()
         observation.cancelled = cancellation.isCancelled()

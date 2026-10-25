@@ -167,7 +167,7 @@ impl TroveLibrary {
         native::from_host(host, workspace_id, location).await
     }
 
-    /// Rust-only: consume the actual M10 result; foreign callers cannot manufacture Ready.
+    /// Rust-only: consume the actual media derivation result; foreign callers cannot manufacture Ready.
     pub async fn open_ready(
         &self,
         original: Arc<TroveLibraryMedia>,
@@ -176,7 +176,7 @@ impl TroveLibrary {
         ready::open(self.inner.clone(), original, ready).await
     }
 
-    /// Rust-only local M08/M10 composition. Tool identities come from actual executable inspection.
+    /// Rust-only local image pipeline/media derivation composition. Tool identities come from actual executable inspection.
     pub async fn derive_image(
         &self,
         original: Arc<TroveLibraryMedia>,
@@ -232,7 +232,7 @@ impl Drop for TroveLibraryMedia {
 
 #[cfg(unix)]
 impl TroveLibraryMedia {
-    /// The actual M10 completion retained by this selection, never a foreign Ready flag.
+    /// The actual media derivation completion retained by this selection, never a foreign Ready flag.
     pub fn derivation(&self) -> Option<weft_media_derive::ReadyDerivation> {
         self.inner.derivation.clone()
     }

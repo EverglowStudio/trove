@@ -1,4 +1,4 @@
-//! Owned, fixed-source thumbnail control. Wire receipts never become local M10 proofs.
+//! Owned, fixed-source thumbnail control. Wire receipts never become local media derivation proofs.
 
 pub(super) mod remote;
 #[cfg(all(test, unix))]

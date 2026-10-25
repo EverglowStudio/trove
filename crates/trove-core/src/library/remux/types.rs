@@ -31,7 +31,7 @@ pub struct VideoSourceRequest {
     pub expected: ItemFile,
 }
 
-/// Portable M10 fingerprint fields. No executable path or tool output crosses the wire.
+/// Portable media derivation fingerprint fields. No executable path or tool output crosses the wire.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFingerprint {
@@ -106,7 +106,7 @@ impl RemoteRemuxRequest {
     }
 }
 
-/// Host-issued transient cancellation identity, never a P12 job key.
+/// Host-issued transient cancellation identity, never a weft-ingest job key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteRemuxOperation {
     pub producer_node_id: String,

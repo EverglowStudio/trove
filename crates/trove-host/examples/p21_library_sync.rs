@@ -1,4 +1,4 @@
-//! P21 production pairing on the existing post-audit million-item Trove library.
+//! Production pairing on the existing post-audit million-item Trove library.
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]

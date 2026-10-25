@@ -119,7 +119,7 @@ impl ImagePreview {
         }
         let tools = self.startup.clone().await?;
         // Read metadata before admission, then deliver its business result through
-        // the typed terminal. Accepted identifies the owned slot, not M10 startup.
+        // the typed terminal. Accepted identifies the owned slot, not media derivation startup.
         // Failed preflight never starts a worker or submits a durable job.
         let preflight = verify::original(&self.owner, &request).await;
         let owner = self.owner.clone();
@@ -154,7 +154,7 @@ impl ImagePreview {
     }
 
     /// Same-instance observer. Dropping it signals cancellation, while the slot
-    /// continues to own the actual M10 join independently of this call.
+    /// continues to own the actual media derivation join independently of this call.
     pub async fn image_thumbnail(
         &self,
         request: ThumbnailRequest,

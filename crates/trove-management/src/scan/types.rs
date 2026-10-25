@@ -94,7 +94,7 @@ pub struct Scan {
     pub committed_heads: Vec<CommittedHead>,
 }
 
-/// Original frozen intent and actual P12 record, independent of the submit marker.
+/// Original frozen intent and actual weft-ingest record, independent of the submit marker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanPublication {
@@ -117,7 +117,7 @@ pub struct ScanPublicationTargetPage {
 impl ScanPublicationTargetPage {
     pub(crate) fn validate(&self) -> Result<()> {
         page_limit(self.limit)?;
-        // Match the existing P12 target keyset bound.
+        // Match the existing weft-ingest target keyset bound.
         if self.after.len() > 64 || self.after.contains('\0') {
             return Err(Error::Invalid("scan publication target cursor"));
         }
@@ -125,7 +125,7 @@ impl ScanPublicationTargetPage {
     }
 }
 
-/// Bounded facts only; P12 targets have no independent state enum.
+/// Bounded facts only; weft-ingest targets have no independent state enum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanPublicationTarget {
@@ -175,7 +175,7 @@ pub struct SourceObject {
     pub publication_ref: Option<weft_storage::jobs::PublicationRef>,
 }
 
-/// The original exact P12 target result, independent of its later compaction.
+/// The original exact weft-ingest target result, independent of its later compaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublicationProof {

@@ -9,7 +9,7 @@ use std::{
 use trove_host::{Error, Result};
 use weft_plugin_host::{Endpoint, Registration};
 
-// These are the existing P05 registry and browser declaration limits.
+// These are the existing plugin SDK registry and browser declaration limits.
 const MAX_PLUGINS: usize = 64;
 const MAX_DECLARATION_BYTES: usize = 32 * 1024;
 const MAX_ENVIRONMENT_BYTES: usize = 64 * 1024;

@@ -1,6 +1,6 @@
 #![cfg(all(unix, not(target_os = "ios")))]
 //! Real Library/SQLite/CAS and typed fault-control contracts. Only explicit
-//! ignored tests below use real M10 outputs; no peer fabricates a Ready value.
+//! ignored tests below use real media derivation outputs; no peer fabricates a Ready value.
 
 #[path = "library_preview_support/mod.rs"]
 pub mod support;

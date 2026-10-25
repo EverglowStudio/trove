@@ -119,7 +119,7 @@ pub(super) async fn observe(
         "reverse advanced the cursor before restored namespace observation",
     )?;
     // Swift's real reply block and its captures have finished before Replied.
-    // B released its mutation lock before the DTO; P16 still awaits this exact
+    // B released its mutation lock before the DTO; mount publisher still awaits this exact
     // Complete, so ordinary reads can inspect the restored path without racing
     // the successor or issuing a publication callback from the test.
     let path = config.path.clone();

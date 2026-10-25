@@ -53,7 +53,7 @@ errors do not cause retry polling.
 
 Preparation uses the real Host Thumbnail or the existing remote Accepted /
 Finished / normal-EOF / CancelAndWait control. `Publication` validates the same
-actual M10/P12 receipt and facts used by ROI. The source and raw published
+actual media derivation/weft-ingest receipt and facts used by ROI. The source and raw published
 ItemFile are compared before the recipe MIME becomes `image/png`. The existing
 native/Web `open_fixed` readers expose actual PNG bytes with Preview lineage to
 the Original CAS identity. A directory output never fabricates an ROI selection
@@ -98,7 +98,7 @@ are not modified by this worktree. The narrow S1 remote-settlement notification
 is supplied separately for central integration.
 
 `tests/library_thumbnail_contract.rs` adds ordinary real storage/typed-control
-contracts and three ignored real M10 contracts. The latter require the unchanged
+contracts and three ignored real media derivation contracts. The latter require the unchanged
 `WEFT_M13_IMAGE`, `WEFT_M13_DERIVE_EXECUTABLE`, `WEFT_M13_VIPS` and
 `WEFT_M13_VIPSHEADER` inputs. They cover actual PNG/CAS bytes, second-page
 self-publication, retained wrapper reuse, source and output MIME changes, and
@@ -112,7 +112,7 @@ checks are the only verification. The original pagination contract requiring a
 watch to restart at the first page remains unchanged; it conflicts with the new
 accepted anchored-window behavior and is explicitly identified in the handoff.
 
-MPV-01 media close consumption maps the retained media first error and ordered
+Media close consumption maps the retained media first error and ordered
 cleanup errors into the existing window summary and parent MediaSlot accounting.
 A nonzero media omitted count marks failure with `LibraryError::Media`; its exact
 value remains available from the output's MediaSession. Public thumbnail
@@ -122,5 +122,5 @@ observation cannot import the same media report into the parent twice.
 The window summary retains its pre-existing 32-cleanup cap without an omitted
 field. It cannot claim a lossless multi-media error list; the parent Library
 retains the full mapped groups and each MediaSession retains its exact bounded
-report. The MPV-01 reaping contracts are prepared source only, pending the central
+report. The close-report reaping contracts are prepared source only, pending the central
 native test queue.

@@ -1,4 +1,4 @@
-//! A real Host/Management/P12/RetentionReceiver behind the actual Connect router.
+//! A real Host/Management/weft-ingest/RetentionReceiver behind the actual Connect router.
 //! Gates delay original work or inject typed errors; they never fabricate receipts.
 use crate::placement_support::{WAIT, config};
 use futures::{FutureExt, future::BoxFuture};

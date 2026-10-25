@@ -54,7 +54,7 @@ async fn recover_one(
     let tx = management
         .begin_prepared_recovery(platform, &placement, gate)
         .await?;
-    // This is the same P15 borrowed reader and platform boundary as sealed D.
+    // This is the same writeback borrowed reader and platform boundary as sealed D.
     #[cfg(not(target_os = "macos"))]
     {
         tx.abort(Refusal::CoverageUnproven.error()).await

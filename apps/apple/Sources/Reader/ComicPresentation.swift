@@ -21,7 +21,7 @@ final class ComicPagePresentation: Identifiable {
     }
 }
 
-/// M09 owns reading state. This owner retains only the current platform surfaces.
+/// The archive reader owns reading state. This owner retains only the current platform surfaces.
 @MainActor
 final class ComicPresentation: ObservableObject {
     @Published private(set) var state: ComicReaderState?
@@ -158,7 +158,7 @@ final class ComicPresentation: ObservableObject {
         if comic == nil { do { _ = try media.command(command: .close) } catch { record(error) } }
         let task = Task { @MainActor in
             _ = await self.opening?.result
-            // Start M09's cooperative cancellation before waiting for a page
+            // Start the archive reader's cooperative cancellation before waiting for a page
             // read. Keep the close task and all page owners until actual drain.
             let archiveClose = Task { @MainActor in
                 do { try await self.comic?.close() } catch { self.record(error) }

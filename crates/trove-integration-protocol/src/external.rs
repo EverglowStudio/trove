@@ -151,7 +151,7 @@ pub struct InspectExternalRequest {
     pub accepted: AcceptedReference,
 }
 
-/// Immutable input to a subsequent P12 import, never a CAS/publication receipt.
+/// Immutable input to a subsequent weft-ingest import, never a CAS/publication receipt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadyVersion {

@@ -1,4 +1,4 @@
-//! Real SQL/P12 results enter the same proof validator used before head CAS.
+//! Real SQL/weft-ingest results enter the same proof validator used before head CAS.
 use super::{check_saved, proof};
 use crate::Error;
 use uuid::Uuid;

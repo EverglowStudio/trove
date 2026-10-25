@@ -4,7 +4,7 @@ This module owns one bounded Trove directory page, a product Client, at most fiv
 media selections (one viewer and four visible thumbnails), and one concrete native
 or Web backing. Native owns a media cache; Web owns a byte-only Range callback.
 Both use the same directory, watch, admission and shutdown worker and the existing
-TroveMediaSession. Native also uses Host, ManagedFiles, P14 and CacheSource. There
+TroveMediaSession. Native also uses Host, ManagedFiles, the fixed-version read cache and CacheSource. There
 is no second index, downloader, player or job publisher.
 
 ## Native entry points
@@ -13,15 +13,15 @@ is no second index, downloader, player or job publisher.
 provisioned `TroveHost`. Initialization remains the explicit `TroveHost::initialize`
 operation. `LibraryLocation::Local` uses that Host's Owner and ManagedFiles.
 `LibraryLocation::Pair { pairing_id }` resolves the saved pairing through that
-Owner; the same authenticated remote Client serves metadata and P14. Missing
-pairings fail. P14 requires the existing HTTP(S) transport.
+Owner; the same authenticated remote Client serves metadata and the fixed-version read cache. Missing
+pairings fail. The fixed-version read cache requires the existing HTTP(S) transport.
 
 Embedded Rust hosts use `from_host(host, workspace_id, location)`. This opens no
 second Owner or CAS and leaves the supplied Host open after product close. The
 outer owner must close the product before closing the Host. A second live Library
 for the same root cannot reopen its exclusive media cache.
 
-The cache uses P14's unchanged default limits and the private `media-cache` child
+The cache uses the read cache's unchanged default limits and the private `media-cache` child
 of the Host root. CAS, ingest staging, mount caches and `media-derive-scratch`
 remain separate. Media sources borrow this cache; an individual source never
 closes the cache, product Client or Host.
@@ -100,7 +100,7 @@ Opening checks the real `Client::item_get_file_meta` against the selected hash a
 size. Local opening additionally checks the Item's Ready fact and verified byte
 count, opens that exact hash through the same ManagedFiles, and checks its
 manifest. It never implicitly downloads an unready local file. Pair opening pins
-the exact remote manifest and lets P14 perform bounded reads and ticket renewal.
+the exact remote manifest and lets the read cache perform bounded reads and ticket renewal.
 Subsequent reads never re-resolve the Item, even after `SetFile`.
 
 `TroveLibraryMedia::media()` returns the existing `TroveMediaSession`; `info()`
@@ -109,38 +109,38 @@ comic and video consumers keep their existing budgets and backend protocol.
 Original sources have CAS identity and Pinned channel. This module does not
 change any production media budget.
 
-## Real M10 results (Rust only)
+## Real media derivation results (Rust only)
 
-`derive_image(original, demand, tools, executable)` accepts the existing M08 Rust
-request. Actual tool identities come from M10 `inspect_tools`; request conversion
-calls the M12 `weft_media_derive::image_request` entry point after central wiring. The selected
-Item's immutable content version is its hash. The existing M10 `start/wait`
+`derive_image(original, demand, tools, executable)` accepts the existing image pipeline Rust
+request. Actual tool identities come from media derivation `inspect_tools`; request conversion
+calls the `weft_media_derive::image_request` entry point. The selected
+Item's immutable content version is its hash. The existing media derivation `start/wait`
 uses this Host's ingest runtime, CAS, and a separate scratch directory. The
 product worker keeps the run until it completes or `cancel_and_wait` drains it.
 Dropping the derive observer or closing the product requests cancellation.
 Normal cancellation stays `Cancelled`; a combined cleanup failure is also kept
 in the product's final close report.
 
-`open_ready(original, ready)` accepts an actual `ReadyDerivation` from that M10
+`open_ready(original, ready)` accepts an actual `ReadyDerivation` from that media derivation
 path. It checks publication identity, original hash/size, completed state and
 output Item metadata. It preserves the entire result; the Rust-only
 `TroveLibraryMedia::derivation()` returns that retained record. No foreign
 constructor accepts a Ready flag or arbitrary derived hash. Completed reuse may
-have `report=None`. P17 job lists are not consulted or duplicated.
+have `report=None`. Management job lists are not consulted or duplicated.
 
 The original is closed and drained before opening the derived reader from the
 same cache. Source identity is the output CAS hash; representation retains the
 original CAS hash. Thumbnail/Tile map to Preview, Remux to Remux, and H264Proxy to
-Proxy. MIME comes from M10's operation because P12 currently labels output files
+Proxy. MIME comes from media derivation's operation because weft-ingest currently labels output files
 as `application/octet-stream`. The original Item is never overwritten.
 
-The first M08 recipe is a whole-image 1024-edge Thumbnail, including a
+The first image pipeline recipe is a whole-image 1024-edge Thumbnail, including a
 `TileReaderRequired` reason. It is a Preview, not an original-resolution tile
 viewer. Local derivation requires a real worker executable and inspected tools;
 the native foreign constructor does not discover or install them. Remote derive
 Connect methods and typed remote Ready consumption remain unimplemented here.
 The portable Web backing only opens originals and rejects native Ready/derive
-commands; original media success does not establish remote M10 consumption.
+commands; original media success does not establish remote media derivation consumption.
 
 ## Owned close and host ordering
 
@@ -179,7 +179,7 @@ cannot promise successful cleanup.
 
 Root exports and manifest changes are supplied in the independent `wiring.patch`;
 this module's worker does not edit them. Central integration must use one Weft
-revision containing both CacheSource and the M12 `image_request` export. Unix
+revision containing both CacheSource and the `image_request` export. Unix
 Host/cache/derive dependencies must stay target-gated. The common DTO shape is
 unchanged. Portable metadata/Original composition and a WASM constructor are
 implemented in Rust source; this alone is not a passed native/WASM compilation,
@@ -189,11 +189,11 @@ generated binding, browser, Apple, NAS, FSKit, decoding or playback result.
 contracts for paging/watch, fixed versions, Ready admission, sibling isolation,
 media capacity, detached close, typed backend failure, strict reopen and Drop.
 The backend acknowledgement test models the typed protocol; it is not playback
-evidence. The explicit central M10 test requires `WEFT_M12_IMAGE` (an actual large
-or tiled M02 image), `WEFT_M10_VIPS`, `WEFT_M10_VIPSHEADER` and
+evidence. The explicit central media derivation test requires `WEFT_M12_IMAGE` (an actual large
+or tiled media fixture image), `WEFT_M10_VIPS`, `WEFT_M10_VIPSHEADER` and
 `WEFT_M12_DERIVE_EXECUTABLE`. It fails when these are missing; it does not install
 tools or substitute fake outputs. Run that opt-in test with `--ignored --exact`.
-It checks actual M08 demand, M10 Ready/P12 publication, Preview bytes and header,
+It checks actual image pipeline demand, media derivation Ready/weft-ingest publication, Preview bytes and header,
 unchanged original, reuse with no report, lineage and owned close. It does not
 decode pixels or report a visible platform frame.
 
@@ -236,7 +236,7 @@ An observer failure does not mark an undelivered terminal media report reported.
 The parent Library retains the complete mapped groups. The thumbnail window's
 existing separate summary still has a 32-cleanup cap and no omitted field; it is
 not a lossless media report. Neither this summary nor scalar projections add
-image/thumbnail functionality or alter their public DTOs. MPV-01 code and new
+image/thumbnail functionality or alter their public DTOs. The close-report code and new
 contracts are source-only at handoff; central compilation and execution are
 still required.
 
@@ -244,5 +244,5 @@ The Web backing no longer reimports its shared source-cleanup slot after Runtime
 has merged each media report. That slot only retains the existing scalar I/O
 callback replay check; a distinct I/O close classification still enters Library
 cleanup. The unchanged `LibraryRangeIo.close` scalar cannot distinguish an
-independent error with the same classification from its retained replay; MPV-01
+independent error with the same classification from its retained replay; the close-report change
 does not claim new lossless detail at that leaf boundary.

@@ -678,7 +678,7 @@ async fn actual_external_cas_derivation_uses_selected_root_and_survives_reopen()
 
 fn rust_demand(value: ImageDerivativeRequest) -> weft_media::images::ImageDerivativeRequest {
     use weft_media::images as rust;
-    // Convert the actual M08 FFI snapshot, without inventing a demand or a Ready DTO.
+    // Convert the actual image pipeline FFI snapshot, without inventing a demand or a Ready DTO.
     assert!(matches!(value.original, SourceIdentity::Cas { .. }));
     rust::ImageDerivativeRequest {
         original: value.original.into(),

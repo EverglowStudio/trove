@@ -1,5 +1,5 @@
-//! Additive M08 bindings. Register `mod images; pub use images::*;` in lib.rs.
-//! Existing M04 media bindings remain the byte source and budget owner.
+//! Additive image pipeline bindings. Register `mod images; pub use images::*;` in lib.rs.
+//! Existing shared media bindings media bindings remain the byte source and budget owner.
 pub mod types;
 pub use types::*;
 

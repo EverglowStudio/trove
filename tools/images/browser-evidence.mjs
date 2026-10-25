@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run against the integrated real M05 host; never generates fixtures or pixels.
+// Run against the integrated real Web host; never generates fixtures or pixels.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";

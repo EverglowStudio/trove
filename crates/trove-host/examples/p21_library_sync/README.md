@@ -1,6 +1,6 @@
-# P21 production pairing on the original million-item library
+# Production pairing on the original million-item library
 
-This independent native example is the finite P11 successor to the completed
+This independent native example is the finite metadata synchronization successor to the completed
 metadata sample. It uses `TroveHost`, `Library` and the production `item_pair`
 loop. It does not seed a replacement source, copy the database, rebuild a
 projection or manually call Page/Receive/Import to synchronize it. The old
@@ -10,7 +10,7 @@ The source preparation was based on Trove `42284fece951fb7277a4c1584aabe62e04f43
 and the existing public API documented by `p21-p11-driver-shape-01/facts.md`.
 It has not been compiled or executed in the worker. The central queue owns
 dependency wiring, resolution, builds, the five direct contracts and the real
-million-library run. No P21 review or phase acceptance is implied.
+million-library run. No scale validation review or phase acceptance is implied.
 
 ## Input and execution identity
 
@@ -129,7 +129,7 @@ totals are inferred from logical payloads.
 The operator supplies `--max-wait-seconds` as a cancellation bound. It is not a
 performance pass threshold, and neither the small contracts' waits nor S18's
 40-second bound applies. A run is one sample, with no cold OS cache or p95 claim.
-NAS, P12/CAS ingest, video, mixed load, the other original P21 worksets and P21's
+NAS, weft-ingest/CAS ingest, video, mixed load, the other original scale validation worksets and scale validation's
 single R1 remain outside this source slice.
 
 ## Central invocation

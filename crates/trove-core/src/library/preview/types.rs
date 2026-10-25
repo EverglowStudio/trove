@@ -112,7 +112,7 @@ pub struct ReadyPreview {
     pub output_pixels: ImagePixelSize,
 }
 
-/// A verified Tile publication from the authenticated source host, not a local M10 proof.
+/// A verified Tile publication from the authenticated source host, not a local media derivation proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyTile {
     pub output_item_id: String,

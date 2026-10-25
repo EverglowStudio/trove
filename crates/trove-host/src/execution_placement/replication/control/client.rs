@@ -65,7 +65,7 @@ impl RemoteRetentionTarget {
         shutdown: &CancellationToken,
         lifetime: &weft_core::CancellationToken,
     ) -> Result<()> {
-        // P11 applies metadata independently of processing. Observe its actual
+        // metadata synchronization applies metadata independently of processing. Observe its actual
         // target fence before Ensure, within the original control deadline.
         // This read-only stream admits no retention work and owns no task.
         let file = &request.artifact.output;

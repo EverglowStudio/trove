@@ -152,7 +152,7 @@ impl Fixture {
             closed: false,
             expected_close: None,
         });
-        // The original SDK child, P12 registration, budgets and Host ownership.
+        // The original SDK child, weft-ingest registration, budgets and Host ownership.
         let mut executable = Executable::new(std::env::current_exe()?);
         executable.args = vec![
             "--exact".into(),

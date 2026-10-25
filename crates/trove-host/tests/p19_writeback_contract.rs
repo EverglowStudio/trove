@@ -1,5 +1,5 @@
 #![cfg(all(target_os = "macos", feature = "nas"))]
-//! Direct real P15/FileHost and PostgreSQL/P11/TLS/CAS contracts, not FSKit evidence.
+//! Direct real writeback/FileHost and PostgreSQL/metadata synchronization/TLS/CAS contracts, not FSKit evidence.
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
 #[path = "p19_writeback_support/mod.rs"]
@@ -133,7 +133,7 @@ async fn exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_surv
     nas_config.listen = nas.endpoints().unwrap().listen;
     let pair = fixture::connect_mac(&mac, temporary.path(), nas_config.listen).await;
     let rpc = ReceiverClient::new(pair.client()).unwrap();
-    // The real Pair starts P11 before expected-node probes. This contract does
+    // The real Pair starts metadata synchronization before expected-node probes. This contract does
     // not promise a metadata zero-traffic gate or use metadata arrival as ACK.
     wait_latest(&nas, &fixture).await;
     let local = nas
@@ -343,7 +343,7 @@ async fn exact_offline_versions_cross_real_pair_tls_cas_before_each_ack_and_surv
     fixture.pending(&mac, 1).await;
 
     // The product coordinator must independently receive V2 and pass the
-    // original P15 gate. A status message alone is not the test assertion.
+    // original writeback gate. A status message alone is not the test assertion.
     let mut status = role.start_coordinator().unwrap();
     tokio::time::timeout(WAIT, async {
         loop {

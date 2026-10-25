@@ -11,7 +11,7 @@ pub struct Endpoints {
 
 impl TroveHost {
     /// Local OS access to the private directory authorizes these UDS listeners.
-    /// Credentials/account/route choices remain explicit P17 requests.
+    /// Credentials/account/route choices remain explicit Management requests.
     pub fn listen(&self) -> Result<Endpoints> {
         let mut admission = self.admission.lock().expect("Trove host admission");
         if admission.close.is_some() || admission.transport.is_some() {
