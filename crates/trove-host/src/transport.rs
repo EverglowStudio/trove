@@ -1,6 +1,6 @@
 use crate::{Error, Result, TroveHost};
 use futures::FutureExt;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tracing::instrument::WithSubscriber;
 
 #[derive(Clone, Debug)]
@@ -68,6 +68,7 @@ impl TroveHost {
             )
             .with_subscriber(self.files.logging().dispatch()),
         );
+        let diagnostics = self.management.clone();
         let task = tokio::spawn(async move {
             let local = async move { local.await?.map_err(Error::from) }
                 .boxed()
@@ -75,7 +76,17 @@ impl TroveHost {
             let core = async move { core.await?.map_err(Error::from) }
                 .boxed()
                 .shared();
-            tokio::select! { _ = local.clone() => {}, _ = core.clone() => {} }
+            let period = Duration::from_secs(60);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = local.clone() => break,
+                    _ = core.clone() => break,
+                    _ = interval.tick() => { diagnostics.log_status(); }
+                }
+            }
             local_stop.cancel();
             platform_stop.cancel();
             Error::combine(local.await, core.await)

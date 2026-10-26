@@ -366,7 +366,7 @@ changes wake that owner's observers without starting another worker or pool.
 | `mappings(api::MappingPage)` | Pages weft-ingest's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
 | `resolve_local_source(api::ResolveLocal)` | Calls real `weft.local-import` resolve with an empty target and `{"root":"/absolute/path"}` to persist the plugin's stable target ID. |
 | `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
-| `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. |
+| `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. While running, the returned status also requests a shared diagnostic snapshot through this logger's dispatch. |
 
 Records contain business identities only. The change journal replays typed
 business commands through `mutate`; a consumer advances its own change cursor
@@ -398,6 +398,17 @@ ingest and joins the ordinary file executions. Then close the
 shared plugin host, route runtime/Owner, files and database; close the one
 logging owner last. Management does not own those shared services' final close.
 Drop signals cancellation; explicit close is required to observe cleanup.
+
+`log_status` (Connect `GetLogStatus`, CLI `logs status`) exports
+`weft_core::diagnostics::emit_snapshot` synchronously while the logger is running,
+including bounded `file_io.active` and `file_io.active_phase` events with phase
+and wait reason. Counts are sampled after export so any admission losses are
+visible in the response. The host filter still applies; filtered records are
+not output losses, and status is not a flush or durable-task receipt. Closing,
+closed and failed logger queries only read status and counters. Changing the
+filter returns the same status path under the new filter. Management creates no
+timer; native host supervision supplies periodic exports.
+
 The first finalized worker error survives close and repeated observers with
 one `Failure.id`. RPC exposes the ErrorId/code; the host logging output retains actual
 typed causes within its existing bounds. Actual SeaORM driver codes are

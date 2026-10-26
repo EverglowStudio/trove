@@ -59,6 +59,19 @@ on repetition.
 The daemon selects listener/Owner/logging failure alongside SIGINT/SIGTERM
 and follows that close path before returning an exit status.
 
+Management's `GetLogStatus` exports the shared bounded diagnostic snapshot into
+this host's existing logging dispatch, including active file-task phase and wait
+reason. After `listen()`, the existing listener supervisor also exports every
+60 seconds, starting after the first full interval. It uses Tokio's
+`MissedTickBehavior::Skip`; repeated queries, `wait_stopped()` observers and
+rejected repeated `listen()` calls create no additional timers or tasks.
+The snapshot is process-wide, follows the host's current filter and queue/loss
+bounds, and is not a durable receipt or a claim that a task has drained.
+After transport and Management joins, close exports once more before handing
+shutdown to FileHost and its logger drain. This final export also runs for a
+host that never listened. Repeated close observes the same owned completion;
+terminal log-status queries do not enqueue records.
+
 ## Running
 
 ### Explicit image previews
@@ -209,6 +222,20 @@ The session remains active for the daemon's lifetime and closes with it. This
 does not install an OS service or claim a deployed, permanently running receiver.
 
 ## Prepared verification
+
+`tests/diagnostics_contract.rs` uses an actual SQLite TroveHost, the real
+Management UDS client and a Task suspended on an owned completion gate. It reads
+the host JSONL output to check active phase/wait, dispatch selection, filtering,
+loss counters and the final export before logger drain. The separate ignored
+contract waits for the production 60-second supervisor interval without issuing
+status queries; it also checks repeated listener/wait/close calls. No provider
+executable, live browser or PostgreSQL fixture is required for these contracts.
+Central verification commands from Trove are:
+
+```sh
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p trove-host --test diagnostics_contract -- --test-threads=1
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p trove-host --test diagnostics_contract sqlite_supervisor_exports_waiting_task_without_status_queries -- --exact --ignored --test-threads=1
+```
 
 The central queue can check startup configuration and the actual daemon/SDK
 subprocess lifecycle with these targets (no live browser or provider account):

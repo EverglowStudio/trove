@@ -2,6 +2,7 @@
 use super::Error;
 use std::{fmt, fmt::Write, io};
 use weft_host_logging::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
+use weft_storage::{DatabaseCategory, DatabaseCode, DatabaseError};
 
 pub(super) struct Diagnostic {
     pub primary: String,
@@ -32,6 +33,7 @@ struct Cause {
     code: Option<&'static str>,
     io: Option<(io::ErrorKind, Option<i32>)>,
     http_status: Option<u16>,
+    database: Option<(DatabaseCategory, Option<DatabaseCode>)>,
 }
 
 impl Cause {
@@ -41,6 +43,7 @@ impl Cause {
             code: None,
             io: None,
             http_status: None,
+            database: None,
         }
     }
 
@@ -50,6 +53,7 @@ impl Cause {
             code: Some(code.as_str()),
             io: None,
             http_status: None,
+            database: None,
         }
     }
 
@@ -63,6 +67,14 @@ impl Cause {
             code: None,
             io: Some((error.kind(), error.raw_os_error())),
             http_status: None,
+            database: None,
+        }
+    }
+
+    fn database(kind: &'static str, error: &DatabaseError) -> Self {
+        Self {
+            database: Some((error.category(), error.code().cloned())),
+            ..Self::plain(kind)
         }
     }
 
@@ -79,6 +91,7 @@ impl Cause {
             code: Some(code),
             io: None,
             http_status: None,
+            database: None,
         }
     }
 }
@@ -91,6 +104,12 @@ impl fmt::Display for Cause {
         }
         if let Some(code) = self.code {
             write!(f, "/{code}")?;
+        }
+        if let Some((category, code)) = &self.database {
+            write!(f, "/{}", category.as_str())?;
+            if let Some(code) = code {
+                write!(f, "/{}={}", code.backend().as_str(), code.value())?;
+            }
         }
         if let Some((kind, errno)) = self.io {
             write!(f, "/{kind:?}")?;
@@ -195,7 +214,7 @@ impl<'a> Node<'a> {
                 Error::Schema => Leaf(Cause::plain("management.schema")),
                 Error::Capacity => Leaf(Cause::plain("management.capacity")),
                 Error::Closed => Leaf(Cause::plain("management.closed")),
-                Error::Database(_) => Leaf(Cause::plain("management.database")),
+                Error::Database(error) => Leaf(Cause::database("management.database", error)),
                 Error::Job(error) => Next(Self::Job(error)),
                 Error::Ingest(error) => Next(Self::Ingest(error)),
                 Error::Plugin(error) => Next(Self::Plugin(error)),
@@ -293,7 +312,7 @@ impl<'a> Node<'a> {
                     E::Cleanup { primary, cleanup } => {
                         Pair(Self::Job(primary), "job.cleanup", Self::Job(cleanup))
                     }
-                    E::Database(_) => Leaf(Cause::plain("job.database")),
+                    E::Database(error) => Leaf(Cause::database("job.database", error)),
                 }
             }
             Self::Store(error) => {
@@ -301,7 +320,7 @@ impl<'a> Node<'a> {
                 match error {
                     E::InvalidDatabase => Leaf(Cause::plain("store.invalid_database")),
                     E::Schema => Leaf(Cause::plain("store.schema")),
-                    E::Database => Leaf(Cause::plain("store.database")),
+                    E::Database(error) => Leaf(Cause::database("store.database", error)),
                     E::BrowserStorage => Leaf(Cause::plain("store.browser_storage")),
                     E::Cleanup { primary, cleanup } => {
                         Pair(Self::Store(primary), "store.cleanup", Self::Store(cleanup))
@@ -323,7 +342,7 @@ impl<'a> Node<'a> {
                     E::Capacity => "item.capacity",
                     E::Schema => "item.schema",
                     E::Crdt => "item.crdt",
-                    E::Database => "item.database",
+                    E::Database(error) => return Leaf(Cause::database("item.database", error)),
                 }))
             }
             Self::ManagedFile(error) => {
@@ -560,6 +579,143 @@ mod tests {
             Some(format!("operation failed; error_id={}", failure.id))
         );
         (failure, record)
+    }
+
+    fn assert_safe_database_chain(error: &(dyn std::error::Error + 'static)) {
+        let mut current = Some(error);
+        let mut found = false;
+        while let Some(error) = current {
+            assert!(error.downcast_ref::<sea_orm::DbErr>().is_none());
+            assert!(!error.to_string().contains(SECRET));
+            assert!(!format!("{error:?}").contains(SECRET));
+            if error.downcast_ref::<DatabaseError>().is_some() {
+                found = true;
+                assert!(error.source().is_none());
+            }
+            current = error.source();
+        }
+        assert!(found, "the safe database source must survive wrapping");
+    }
+
+    #[tokio::test]
+    async fn sqlite_database_errors_keep_safe_codes_and_separate_cleanup() {
+        use sea_orm::{
+            ConnectOptions, ConnectionTrait, Database,
+            sea_query::{Alias, ColumnDef, Query, Table},
+        };
+        use weft_storage::{StoreError, items::ItemError, jobs::JobError};
+
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).sqlx_logging(false);
+        let connection = Database::connect(options).await.unwrap();
+        connection
+            .execute(
+                Table::create()
+                    .table(Alias::new(SECRET))
+                    .col(ColumnDef::new(Alias::new("id")).integer().primary_key()),
+            )
+            .await
+            .unwrap();
+        let mut insert = Query::insert();
+        insert
+            .into_table(Alias::new(SECRET))
+            .columns([Alias::new("id")])
+            .values_panic([7.into()]);
+        connection.execute(&insert).await.unwrap();
+        let raw = connection.execute(&insert).await.unwrap_err();
+        let database = DatabaseError::from(raw.clone());
+        connection.clone().close().await.unwrap();
+        let closed = DatabaseError::from(connection.execute(&insert).await.unwrap_err());
+        assert_eq!(closed.category(), DatabaseCategory::PoolClosed);
+
+        for (error, origin) in [
+            (Error::from(raw), "management.database"),
+            (Error::from(database.clone()), "management.database"),
+            (Error::Job(JobError::from(database.clone())), "job.database"),
+            (
+                Error::Ingest(weft_ingest::Error::Job(JobError::from(database.clone()))),
+                "job.database",
+            ),
+            (
+                Error::Store(StoreError::from(database.clone())),
+                "store.database",
+            ),
+            (
+                Error::Ingest(weft_ingest::Error::Storage(StoreError::from(
+                    database.clone(),
+                ))),
+                "store.database",
+            ),
+            (
+                Error::Ingest(weft_ingest::Error::Item(ItemError::from(database.clone()))),
+                "item.database",
+            ),
+            (
+                Error::Job(JobError::Item(ItemError::from(database.clone()))),
+                "item.database",
+            ),
+        ] {
+            assert_safe_database_chain(&error);
+            assert_eq!(error.database_code().as_deref(), Some("1555"));
+            let (failure, record) = emit(error).await;
+            assert_eq!(
+                record["fields"]["error"],
+                format!("{origin}/execution/sqlite=1555")
+            );
+            assert_eq!(record["fields"]["cleanup_error"], "");
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+            assert_eq!(
+                failure.connect_error().code,
+                connectrpc::ErrorCode::Internal
+            );
+            assert_safe_database_chain(&failure);
+        }
+
+        let primary = Arc::new(JobError::from(database.clone()));
+        let cleanup = Arc::new(JobError::from(closed));
+        let error = Error::Ingest(weft_ingest::Error::Job(JobError::Cleanup {
+            primary: primary.clone(),
+            cleanup: cleanup.clone(),
+        }));
+        assert_eq!(error.database_code().as_deref(), Some("1555"));
+        let (failure, record) = emit(error).await;
+        assert_eq!(
+            record["fields"]["error"],
+            "job.database/execution/sqlite=1555"
+        );
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "job.cleanup=job.database/pool_closed"
+        );
+        let Error::Ingest(weft_ingest::Error::Job(JobError::Cleanup {
+            primary: retained,
+            cleanup: retained_cleanup,
+        })) = &failure.cause
+        else {
+            panic!("both original database branches must survive");
+        };
+        assert!(Arc::ptr_eq(retained, &primary));
+        assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
+        let cleanup_only = Error::Cleanup {
+            cause: Arc::new(Error::Conflict),
+            cleanup: Arc::new(Error::from(database)),
+        };
+        assert_eq!(cleanup_only.database_code(), None);
+        assert_eq!(cleanup_only.code(), connectrpc::ErrorCode::Aborted);
+    }
+
+    #[tokio::test]
+    async fn database_classification_never_formats_private_conversion_causes() {
+        let error = Error::from(sea_orm::DbErr::TryIntoErr {
+            from: SECRET,
+            into: SECRET,
+            source: Arc::new(MustNotFormat),
+        });
+        assert_safe_database_chain(&error);
+        assert_eq!(error.database_code(), None);
+        let (_, record) = emit(error).await;
+        assert_eq!(record["fields"]["error"], "management.database/conversion");
+        assert_eq!(record["fields"]["cleanup_error"], "");
     }
 
     fn release_diagnostic_error(error: weft_core::files::FileError) -> Error {
@@ -886,18 +1042,22 @@ mod tests {
         let (_, record) = emit(Error::Cleanup {
             cause: Arc::new(Error::Job(JobError::Cleanup {
                 primary: Arc::new(JobError::LeaseLost),
-                cleanup: Arc::new(JobError::Item(ItemError::Database)),
+                cleanup: Arc::new(JobError::Item(ItemError::from(sea_orm::DbErr::Custom(
+                    SECRET.into(),
+                )))),
             })),
             cleanup: Arc::new(Error::Store(StoreError::Cleanup {
                 primary: Box::new(StoreError::Schema),
-                cleanup: Box::new(StoreError::Database),
+                cleanup: Box::new(StoreError::from(sea_orm::DbErr::ConnectionAcquire(
+                    sea_orm::ConnAcquireErr::ConnectionClosed,
+                ))),
             })),
         })
         .await;
         assert_eq!(record["fields"]["error"], "job.lease_lost");
         assert_eq!(
             record["fields"]["cleanup_error"],
-            "job.cleanup=item.database;management.cleanup=store.schema;store.cleanup=store.database"
+            "job.cleanup=item.database/internal;management.cleanup=store.schema;store.cleanup=store.database/pool_closed"
         );
         assert_eq!(record["fields"]["diagnostic_truncated"], false);
     }
@@ -989,8 +1149,8 @@ mod tests {
         let cases = [
             (Error::Invalid(SECRET), "management.invalid"),
             (
-                Error::Database(Arc::new(sea_orm::DbErr::Custom(SECRET.into()))),
-                "management.database",
+                Error::from(sea_orm::DbErr::Custom(SECRET.into())),
+                "management.database/internal",
             ),
             (
                 Error::IntegrationProtocol(Arc::new(trove_integration_protocol::Error::Invalid(

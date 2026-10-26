@@ -414,7 +414,7 @@ impl TroveHost {
             files.ingest().begin_close();
             // Stop Management admission while existing transport requests drain.
             // Both joins complete before the shared Owner/CAS can close.
-            let (transport, management) = tokio::join!(
+            let (transport, management_close) = tokio::join!(
                 async move {
                     match transport {
                         Some(done) => done.await,
@@ -425,10 +425,13 @@ impl TroveHost {
             );
             let result = Error::combine(
                 preview,
-                Error::combine(transport, management.map_err(Error::from)),
+                Error::combine(transport, management_close.map_err(Error::from)),
             );
             #[cfg(target_os = "macos")]
             let result = Error::combine(mounted, result);
+            // The transport's diagnostic timer has joined. Export once more
+            // through this host's dispatch before FileHost drains logging.
+            management.log_status();
             Error::combine(result, files.close().await.map_err(Error::from))
         });
         let done = async move { task.await? }.boxed().shared();

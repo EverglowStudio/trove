@@ -9,7 +9,7 @@ use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 use trove_host::image_preview::{ImagePreview, TrustedImageTools, host_error};
@@ -104,11 +104,24 @@ impl NasHost {
             let owned = services.clone();
             let cancelled = stop.clone();
             let task = tokio::spawn(async move {
-                let result = tokio::select! {
-                    // A transport may cancel admission before reporting its
-                    // failure. close still joins it and preserves that result.
-                    _ = cancelled.cancelled() => Ok(()),
-                    result = owned.wait_stopped() => result,
+                let result = {
+                    let period = Duration::from_secs(60);
+                    let mut interval =
+                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let stopped = owned.wait_stopped();
+                    tokio::pin!(stopped);
+                    loop {
+                        tokio::select! {
+                            // A transport may cancel admission before reporting its
+                            // failure. close still joins it and preserves that result.
+                            _ = cancelled.cancelled() => break Ok(()),
+                            result = &mut stopped => break result,
+                            _ = interval.tick() => {
+                                owned.management.as_ref().expect("opened Management").log_status();
+                            }
+                        }
+                    }
                 };
                 cancelled.cancel();
                 Error::combine(result, owned.close().await)
@@ -543,6 +556,10 @@ impl Services {
             );
         }
         if let Some(logging) = &self.logging {
+            tracing::dispatcher::with_default(
+                &logging.dispatch(),
+                weft_core::diagnostics::emit_snapshot,
+            );
             if let Err(error) = &result {
                 tracing::dispatcher::with_default(&logging.dispatch(), || {
                     tracing::error!(target: "trove::nas", operation = "close", error = %error, "NAS cleanup failed");

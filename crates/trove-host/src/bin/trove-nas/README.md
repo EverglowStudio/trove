@@ -257,6 +257,14 @@ host requests close. One independent supervisor owns listener termination and
 resource drainage, and repeated close callers observe the same final result.
 Dropping a close observer cannot drop the cleanup work.
 
+That same supervisor exports shared diagnostics through Management's existing
+logging dispatch every 60 seconds, starting after the first full interval, with
+Tokio `MissedTickBehavior::Skip`. Status queries can request an immediate export;
+they do not create a timer. Active file-task phases and wait reasons follow the
+current host filter and bounded logging queue. These process-wide observations
+are not durable receipts. The supervision wait and timer end before cleanup;
+after resource drainage, close exports a final snapshot before draining logging.
+
 SIGINT/SIGTERM are installed before startup. Shutdown stops receiver admission,
 cancels and awaits any owned receipt transfer, joins all three servers and
 management, drains ingest/plugins, then closes Owner,

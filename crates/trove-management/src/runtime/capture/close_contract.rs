@@ -178,7 +178,8 @@ fn close_and_revocation_preserve_preparation_completion_and_release_errors() {
 
 #[test]
 fn close_and_revocation_preserve_provider_cleanup_sql_and_release_errors() {
-    let sql = Arc::new(sea_orm::DbErr::Custom("contract SQL cause".into()));
+    let sql =
+        weft_storage::DatabaseError::from(sea_orm::DbErr::Custom("contract SQL cause".into()));
     let joined = Error::Ingest(weft_ingest::Error::Cleanup {
         cause: Arc::new(weft_ingest::Error::Provider(
             weft_plugin_host::Error::CallCleanup {
@@ -212,7 +213,14 @@ fn close_and_revocation_preserve_provider_cleanup_sql_and_release_errors() {
         else {
             panic!("SQL cause must retain its type");
         };
-        assert!(Arc::ptr_eq(actual, &sql));
+        assert!(matches!(
+            actual.private_cause(),
+            Some(sea_orm::DbErr::Custom(_))
+        ));
+        assert!(std::ptr::eq(
+            actual.private_cause().unwrap(),
+            sql.private_cause().unwrap(),
+        ));
         let weft_ingest::Error::Provider(weft_plugin_host::Error::CallCleanup { cause, cleanup }) =
             cause.as_ref()
         else {

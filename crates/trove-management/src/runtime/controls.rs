@@ -72,8 +72,17 @@ impl Management {
         Ok(())
     }
     pub fn log_status(&self) -> LogStatus {
+        let status = self.logging.observer().status();
+        if matches!(status, weft_host_logging::Status::Running) {
+            tracing::dispatcher::with_default(
+                &self.logging.dispatch(),
+                weft_core::diagnostics::emit_snapshot,
+            );
+        }
+        // Include losses from this export. A terminal status query must not
+        // enqueue more records after the host has drained its logger.
         let counts = self.logging.counts();
-        let state = match self.logging.observer().status() {
+        let state = match status {
             weft_host_logging::Status::Running => "running",
             weft_host_logging::Status::Closing => "closing",
             weft_host_logging::Status::Closed(_) => "closed",

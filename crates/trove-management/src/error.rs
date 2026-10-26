@@ -29,7 +29,7 @@ pub enum Error {
     #[error("management is closing")]
     Closed,
     #[error("management database operation failed")]
-    Database(#[source] Arc<sea_orm::DbErr>),
+    Database(#[from] weft_storage::DatabaseError),
     #[error(transparent)]
     Job(#[from] weft_storage::jobs::JobError),
     #[error(transparent)]
@@ -76,7 +76,7 @@ impl From<trove_integration_sdk::CallError> for Error {
 }
 impl From<sea_orm::DbErr> for Error {
     fn from(value: sea_orm::DbErr) -> Self {
-        Self::Database(Arc::new(value))
+        Self::Database(value.into())
     }
 }
 impl From<std::io::Error> for Error {
@@ -95,26 +95,17 @@ impl From<tokio::task::JoinError> for Error {
     }
 }
 impl Error {
-    /// Extract the actual driver code where SeaORM's source chain stops. The
-    /// code is not relabelled as SQLSTATE without knowing the backend.
+    /// Read the validated driver code from the primary safe source chain.
+    /// Cleanup causes remain independent and are not substituted for it.
     pub fn database_code(&self) -> Option<String> {
-        let error = match self {
-            Self::Database(error)
-            | Self::Job(weft_storage::jobs::JobError::Database(error))
-            | Self::Ingest(weft_ingest::Error::Job(weft_storage::jobs::JobError::Database(
-                error,
-            ))) => error,
-            Self::Cleanup { cause, .. } => return cause.database_code(),
-            _ => return None,
-        };
-        use sea_orm::{DbErr, RuntimeErr};
-        let driver = match error.as_ref() {
-            DbErr::Conn(RuntimeErr::SqlxError(e))
-            | DbErr::Exec(RuntimeErr::SqlxError(e))
-            | DbErr::Query(RuntimeErr::SqlxError(e)) => e.as_database_error()?,
-            _ => return None,
-        };
-        driver.code().map(|code| code.into_owned())
+        let mut error: &(dyn std::error::Error + 'static) = self;
+        for _ in 0..weft_host_logging::MAX_ERROR_DEPTH {
+            if let Some(database) = error.downcast_ref::<weft_storage::DatabaseError>() {
+                return database.code().map(|code| code.value().to_owned());
+            }
+            error = error.source()?;
+        }
+        None
     }
     pub(crate) fn combine<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
         match (result, cleanup) {

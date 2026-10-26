@@ -451,3 +451,28 @@ fn current_management_variants_keep_public_categories() {
         assert!(cleanup_errors.is_empty());
     }
 }
+
+#[test]
+fn safe_database_diagnostics_keep_capture_storage_and_cleanup_categories() {
+    use trove_management::Error as E;
+    let database = serde_json::from_value(serde_json::json!({
+        "category": "execution",
+        "code": {"backend": "sqlite", "value": "1555"}
+    }))
+    .unwrap();
+    let error = E::Cleanup {
+        cause: Arc::new(E::Database(database)),
+        cleanup: Arc::new(E::Closed),
+    };
+    let projected: CaptureError = trove_host::Error::Management(error).into();
+    assert!(!format!("{projected:?}").contains("1555"));
+    let CaptureError::Failed {
+        first_error,
+        cleanup_errors,
+    } = projected;
+    assert_eq!(first_error.kind, CaptureErrorKind::Storage);
+    assert_eq!(first_error.error_id, None);
+    assert_eq!(cleanup_errors.len(), 1);
+    assert_eq!(cleanup_errors[0].kind, CaptureErrorKind::Closed);
+    assert_eq!(cleanup_errors[0].error_id, None);
+}
