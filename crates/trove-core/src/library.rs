@@ -16,21 +16,11 @@ pub use weft_core::items::{
     ItemSpaceState, ItemSummary, ItemVersion,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-mod import;
-#[cfg(not(target_arch = "wasm32"))]
-pub use import::{
-    DirectoryImport, IMPORT_BATCH_NODES, ImportBatch, ImportError, ImportPhase, ImportProgress,
-    ImportReport, ImportedItem, MAX_DIRECTORY_IMPORT_ITEMS,
-};
-
-/// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect; native
-/// directory import additionally requires the local Owner supplied to Library::local.
+/// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
+/// Durable file imports belong to Management and the shared ingest runtime.
 pub struct Library {
     client: Client,
     space: ItemSpaceKey,
-    #[cfg(not(target_arch = "wasm32"))]
-    owner: Option<std::sync::Arc<weft_core::service::Owner>>,
 }
 
 impl Library {
@@ -41,19 +31,16 @@ impl Library {
                 app_id: "trove".into(),
                 workspace_id: workspace_id.into(),
             },
-            #[cfg(not(target_arch = "wasm32"))]
-            owner: None,
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Use an existing local Owner for direct metadata calls without owning its shutdown.
     pub fn local(
         owner: std::sync::Arc<weft_core::service::Owner>,
         workspace_id: impl Into<String>,
     ) -> Self {
-        let mut library = Self::new(Client::direct(owner.clone()), workspace_id);
-        library.owner = Some(owner);
-        library
+        Self::new(Client::direct(owner), workspace_id)
     }
 
     pub fn space(&self) -> ItemSpaceKey {

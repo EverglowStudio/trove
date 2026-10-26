@@ -1,0 +1,814 @@
+//! Real local-import process -> Management -> durable ingest -> SQLite/verified CAS.
+//! Central validation supplies the matching executable; this test never builds it.
+//! Run these cases explicitly with `--ignored` after supplying the provider inputs.
+#![cfg(unix)]
+
+use futures::{FutureExt, future::BoxFuture};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Read, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Notify;
+use trove_management::{Execution, Management, ManagementStore, api::*};
+use weft_core::{
+    diagnostics::{Outcome, file_io},
+    files::{FileError, FileRemote, FileResult, FileStore, Manifest, ManifestPage, TransferPhase},
+    managed_files::{ManagedFileError, ManagedFiles},
+};
+use weft_host_logging::Logging;
+use weft_ingest::{Config, IngestRuntime};
+use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
+use weft_plugin_sdk::{MAX_CHUNK_BYTES, PLUGIN_SLOTS, ReadRequest, ResolveRequest};
+use weft_storage::{
+    Store,
+    items::{ItemKind, ItemMutation, ItemSpaceKey, LocalFileStatus},
+    jobs::JobStore,
+};
+
+const WAIT: Duration = Duration::from_secs(60);
+const SHARED_BYTES: &[u8] = b"shared immutable bytes";
+const LARGE_BYTES: usize = 32 * 1024 * 1024 + 13;
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn space() -> ItemSpaceKey {
+    ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: "local-contract".into(),
+    }
+}
+
+struct Harness {
+    platform: Arc<Store>,
+    files: Arc<ManagedFiles>,
+    host: Arc<Host>,
+    plugin: PluginHandle,
+    logging: Arc<Logging>,
+    management: Management,
+}
+
+impl Harness {
+    async fn open(root: &Path) -> Self {
+        let platform = Arc::new(
+            Store::open(&format!("sqlite:{}", root.join("store.db").display()))
+                .await
+                .unwrap(),
+        );
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let cas = root.join("cas");
+        let files = Arc::new(ManagedFiles::new(
+            tokio::task::spawn_blocking(move || FileStore::open(cas))
+                .await
+                .unwrap()
+                .unwrap(),
+        ));
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.join("staging"),
+                Config {
+                    lease_ms: 3_000,
+                    call_timeout: WAIT,
+                    max_staging_bytes: 64 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let host = Arc::new(Host::new());
+        let plugin = host
+            .register(Registration::executable(
+                "weft.local-import",
+                std::env::var("WEFT_LOCAL_IMPORT_ARTIFACT")
+                    .expect("centrally built local-import artifact"),
+                std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE")
+                    .expect("centrally built local-import executable"),
+            ))
+            .await
+            .unwrap();
+        let logging = Arc::new(Logging::open(root.join("logs"), "info").unwrap());
+        let management = Management::new(
+            store,
+            platform.clone(),
+            ingest,
+            host.clone(),
+            None,
+            logging.clone(),
+        );
+        management
+            .attach_plugin(plugin.clone(), None)
+            .await
+            .unwrap();
+        Self {
+            platform,
+            files,
+            host,
+            plugin,
+            logging,
+            management,
+        }
+    }
+
+    async fn source(&self, root: &Path, parent: Option<String>) -> Source {
+        let receipt = self
+            .management
+            .resolve_local_source(ResolveLocal {
+                root: root.to_str().unwrap().into(),
+                source_id: id(),
+                command_id: id(),
+                workspace_id: space().workspace_id,
+                entry_name: "Imported photos".into(),
+                parent_item_id: parent,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        match receipt.record.into_option().unwrap().value.unwrap() {
+            record::Value::Source(source) => *source,
+            _ => panic!("local source receipt"),
+        }
+    }
+
+    async fn submit(&self, source: &Source) -> String {
+        let command = id();
+        let job = self
+            .management
+            .submit(Submit {
+                command_id: command.clone(),
+                source_id: source.id.clone(),
+                artifact: self.plugin.manifest().artifact.clone(),
+                max_file_bytes: 64 * 1024 * 1024,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(job.state, "pending");
+        command
+    }
+
+    async fn finish(self) {
+        tokio::time::timeout(WAIT, self.management.close())
+            .await
+            .unwrap()
+            .unwrap();
+        self.management.close().await.unwrap();
+        self.host.close().await.unwrap();
+        let exit = self.plugin.wait_exit().await.unwrap();
+        assert!(!exit.forced);
+        assert!(exit.status.unwrap().success());
+        self.files.close().await.unwrap();
+        self.logging.close().await.unwrap();
+        drop(self.management);
+        Arc::try_unwrap(self.platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+}
+
+fn check_large(path: &Path) {
+    let mut file = fs::File::open(path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), LARGE_BYTES as u64);
+    let mut buffer = vec![0; 256 * 1024];
+    let mut remaining = LARGE_BYTES;
+    while remaining > 0 {
+        let count = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..count]).unwrap();
+        assert!(buffer[..count].iter().all(|byte| *byte == 173));
+        remaining -= count;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central supplies the real local-import executable and matching artifact; no nested build"]
+async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct_items() {
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let source = temporary.path().join("photos");
+    fs::create_dir_all(source.join("sub/empty")).unwrap();
+    fs::create_dir(source.join("other-empty")).unwrap();
+    fs::create_dir(source.join("many")).unwrap();
+    for index in 0..130 {
+        fs::create_dir(source.join(format!("many/folder-{index:03}"))).unwrap();
+    }
+    fs::write(source.join("a.bin"), SHARED_BYTES).unwrap();
+    fs::write(source.join("sub/b.bin"), SHARED_BYTES).unwrap();
+    let mut large = fs::File::create(source.join("large.bin")).unwrap();
+    let block = vec![173; 256 * 1024];
+    let mut remaining = LARGE_BYTES;
+    while remaining > 0 {
+        let count = remaining.min(block.len());
+        large.write_all(&block[..count]).unwrap();
+        remaining -= count;
+    }
+    large.sync_all().unwrap();
+    drop(large);
+
+    let h = Harness::open(temporary.path()).await;
+    let parent = h
+        .platform
+        .item_mutate(
+            &space(),
+            &id(),
+            None,
+            &[ItemMutation::Create {
+                temp_id: "parent".into(),
+                kind: ItemKind::Folder,
+                title: "Container".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["parent"]
+        .clone();
+    let resolved = h.source(&source, Some(parent.clone())).await;
+    let command = h.submit(&resolved).await;
+    let execution = h
+        .management
+        .start(Start {
+            command_id: command.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            context_json: serde_json::to_vec(&serde_json::json!({"root": source})).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Losing an observer must not abandon the accepted durable operation.
+    drop(execution);
+    let completed = tokio::time::timeout(WAIT, h.management.wait(&command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.published_files, 3);
+    assert_eq!(
+        completed.published_bytes,
+        (LARGE_BYTES + 2 * SHARED_BYTES.len()) as u64
+    );
+
+    let mut mappings = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = h
+            .management
+            .mappings(MappingPage {
+                command_id: command.clone(),
+                after,
+                limit: 17,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        mappings.extend(page.mappings);
+        if page.next.is_empty() {
+            break;
+        }
+        after = page.next;
+    }
+    assert_eq!(mappings.len(), 138);
+    assert_eq!(
+        mappings
+            .iter()
+            .map(|mapping| &mapping.item_id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        138
+    );
+    let root = &mappings
+        .iter()
+        .find(|mapping| mapping.remote_id == resolved.remote_id)
+        .unwrap()
+        .item_id;
+    let parents = h
+        .platform
+        .item_parents(&space(), root, "", 128)
+        .await
+        .unwrap();
+    assert_eq!(parents.entries.len(), 1);
+    assert_eq!(parents.entries[0].item.id, parent);
+    assert_eq!(
+        parents.entries[0].edge.as_ref().unwrap().name,
+        "Imported photos"
+    );
+    let mut by_name = BTreeMap::new();
+    for mapping in &mappings {
+        let item = h
+            .platform
+            .item_get(&space(), &mapping.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            by_name
+                .insert(item.summary.title.clone(), item.summary)
+                .is_none()
+        );
+    }
+    let children = h
+        .platform
+        .item_children(&space(), Some(root), "", 128)
+        .await
+        .unwrap();
+    assert_eq!(
+        children
+            .entries
+            .iter()
+            .map(|entry| entry.item.title.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["a.bin", "large.bin", "many", "other-empty", "sub"])
+    );
+    assert!(
+        children
+            .entries
+            .iter()
+            .all(|entry| entry.edge.as_ref().unwrap().name == entry.item.title)
+    );
+    let sub = &by_name["sub"].id;
+    let children = h
+        .platform
+        .item_children(&space(), Some(sub), "", 128)
+        .await
+        .unwrap();
+    assert_eq!(
+        children
+            .entries
+            .iter()
+            .map(|entry| entry.item.title.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["b.bin", "empty"])
+    );
+    for name in ["empty", "other-empty"] {
+        let item = &by_name[name];
+        assert_eq!(item.kind, ItemKind::Folder);
+        assert!(
+            h.platform
+                .item_children(&space(), Some(&item.id), "", 128)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+    let mut after = String::new();
+    let mut children = BTreeSet::new();
+    loop {
+        let page = h
+            .platform
+            .item_children(&space(), Some(&by_name["many"].id), &after, 17)
+            .await
+            .unwrap();
+        for entry in &page.entries {
+            assert!(children.insert(entry.item.title.clone()));
+            assert_eq!(entry.item.kind, ItemKind::Folder);
+        }
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+    assert_eq!(
+        children,
+        (0..130).map(|index| format!("folder-{index:03}")).collect()
+    );
+    assert_ne!(by_name["a.bin"].id, by_name["b.bin"].id);
+    assert_eq!(by_name["a.bin"].file, by_name["b.bin"].file);
+    for name in ["a.bin", "b.bin", "large.bin"] {
+        let item = &by_name[name];
+        let file = item.file.as_ref().unwrap();
+        // Query the persisted Ready fact without marking it in the test.
+        let ready = h
+            .platform
+            .item_local_file(&space(), &item.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.status, LocalFileStatus::Ready);
+        assert!(!ready.selected);
+        assert!(ready.source_pairing_id.is_none());
+        assert_eq!(ready.hash, file.hash);
+        assert_eq!(ready.verified_bytes, file.size);
+        let path = h.files.ready_path(&file.hash).await.unwrap();
+        if name == "large.bin" {
+            assert_eq!(file.size, LARGE_BYTES as u64);
+            check_large(&path);
+        } else {
+            assert_eq!(fs::read(path).unwrap(), SHARED_BYTES);
+        }
+    }
+    // Pending withdrawal uses the same durable control path and leaves source data alone.
+    let cancelled = h.submit(&resolved).await;
+    assert_eq!(
+        h.management.cancel(&cancelled).await.unwrap().state,
+        "cancelled"
+    );
+    assert!(
+        h.management
+            .mappings(MappingPage {
+                command_id: cancelled,
+                limit: 128,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .mappings
+            .is_empty()
+    );
+    h.finish().await;
+    assert_eq!(fs::read(source.join("a.bin")).unwrap(), SHARED_BYTES);
+    assert_eq!(fs::read(source.join("sub/b.bin")).unwrap(), SHARED_BYTES);
+    check_large(&source.join("large.bin"));
+    assert!(source.join("sub/empty").is_dir());
+    assert!(source.join("other-empty").is_dir());
+    assert_eq!(fs::read_dir(source.join("many")).unwrap().count(), 130);
+    temporary.close().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central supplies the real local-import executable and matching artifact; no nested build"]
+async fn rejected_local_source_and_parent_do_not_create_library_items() {
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let h = Harness::open(temporary.path()).await;
+    let valid = temporary.path().join("empty");
+    fs::create_dir(&valid).unwrap();
+    for (root, parent) in [
+        (temporary.path().join("missing"), None),
+        (valid.clone(), Some("invalid-parent-id".into())),
+    ] {
+        assert!(
+            h.management
+                .resolve_local_source(ResolveLocal {
+                    root: root.to_str().unwrap().into(),
+                    source_id: id(),
+                    command_id: id(),
+                    workspace_id: space().workspace_id,
+                    entry_name: "Rejected".into(),
+                    parent_item_id: parent,
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(h.platform.item_state(&space()).await.unwrap().item_count, 0);
+    h.finish().await;
+    assert!(valid.is_dir());
+    temporary.close().unwrap();
+}
+
+// Reuse the original Library cancellation contract's occupied file-queue boundary.
+// This unrelated transfer never supplies imported bytes; local-import does that.
+struct PausedCas {
+    entered: Notify,
+}
+
+impl FileRemote for PausedCas {
+    fn manifest<'a>(&'a self, _: &'a str) -> BoxFuture<'a, FileResult<Manifest>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            futures::future::pending().await
+        })
+    }
+
+    fn manifest_page<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async { panic!("paused manifest must not request a page") })
+    }
+
+    fn chunk<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+        Box::pin(async { panic!("paused manifest must not request chunks") })
+    }
+}
+
+async fn running_stage(execution: &Execution, phase: TaskPhase) -> JobProgress {
+    let mut progress = execution.progress();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                result = execution.wait() => panic!("execution ended before {phase:?}: {result:?}"),
+                update = progress.message() => {
+                    let update = update.expect("owned execution progress");
+                    if update.stage.as_option().is_some_and(|stage| {
+                        stage.phase == phase && stage.stage_state == TaskStageState::Running
+                    }) {
+                        assert_eq!(update.p12_state, IngestState::Running);
+                        return update;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central supplies the real local-import executable and matching artifact; no nested build"]
+async fn running_local_import_cancel_preserves_published_root_and_drains_owned_work() {
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let source = temporary.path().join("cancelled");
+    fs::create_dir(&source).unwrap();
+    let path = source.join("pending.bin");
+    // More than the SDK's eight-frame credit keeps each unpolled Read admitted.
+    let bytes = vec![173; 16 * MAX_CHUNK_BYTES];
+    fs::write(&path, &bytes).unwrap();
+    let h = Harness::open(temporary.path()).await;
+    let resolved = h.source(&source, None).await;
+    let command = h.submit(&resolved).await;
+    let file_context = serde_json::to_vec(&serde_json::json!({"root": path})).unwrap();
+    let file = h
+        .plugin
+        .resolve(
+            &Attempt::new(id(), 1).unwrap(),
+            ResolveRequest {
+                context: file_context.clone(),
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .await
+        .unwrap()
+        .target
+        .into_option()
+        .unwrap();
+    let mut held_reads = Vec::new();
+    for _ in 0..PLUGIN_SLOTS {
+        let mut read = h
+            .plugin
+            .read(
+                &Attempt::new(id(), 1).unwrap(),
+                ReadRequest {
+                    target: Some(file.clone()).into(),
+                    context: file_context.clone(),
+                    ..Default::default()
+                },
+                WAIT,
+            )
+            .unwrap();
+        assert!(!read.message().await.unwrap().unwrap().data.is_empty());
+        held_reads.push(read);
+    }
+    let previous_runs: BTreeSet<_> = file_io::snapshot()
+        .active
+        .iter()
+        .map(|run| run.run_id)
+        .collect();
+    let execution = h
+        .management
+        .start(Start {
+            command_id: command.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            context_json: serde_json::to_vec(&serde_json::json!({"root": source})).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Resolve is queued behind real provider Reads. Ingest has already acquired
+    // its FileUse, so occupying the file queue now cannot block run admission.
+    running_stage(&execution, TaskPhase::Resolve).await;
+    let runs: Vec<_> = file_io::snapshot()
+        .active
+        .into_iter()
+        .filter(|run| run.kind == file_io::TaskKind::Ingest && !previous_runs.contains(&run.run_id))
+        .collect();
+    assert_eq!(runs.len(), 1, "run this process contract serially");
+    let run_id = runs[0].run_id;
+    let task_id = runs[0].task_id;
+    let remote = Arc::new(PausedCas {
+        entered: Notify::new(),
+    });
+    let blocker = h
+        .files
+        .download(remote.clone(), &"a".repeat(64))
+        .await
+        .unwrap();
+    let blocker_states = blocker.states();
+    tokio::time::timeout(WAIT, remote.entered.notified())
+        .await
+        .unwrap();
+    for read in &mut held_reads {
+        read.cancel_and_wait().await.unwrap();
+    }
+    drop(held_reads);
+
+    let sealing = running_stage(&execution, TaskPhase::Seal).await;
+    assert_eq!(sealing.received_bytes, bytes.len() as u64);
+    let running = h.management.job(&command).await.unwrap();
+    assert_eq!(running.state, "running");
+    assert_eq!(running.attempt, Some(1));
+    assert_eq!(running.published_files, 0);
+    let page = MappingPage {
+        command_id: command.clone(),
+        limit: 128,
+        ..Default::default()
+    };
+    let published = h.management.mappings(page.clone()).await.unwrap();
+    assert_eq!(published.mappings.len(), 1);
+    assert_eq!(published.mappings[0].remote_id, resolved.remote_id);
+    let root = &published.mappings[0].item_id;
+    let root_item = h.platform.item_get(&space(), root).await.unwrap().unwrap();
+    assert_eq!(root_item.summary.kind, ItemKind::Folder);
+    let items = h.platform.item_state(&space()).await.unwrap();
+    assert_eq!(items.item_count, 1);
+    let jobs = JobStore::new(&h.platform);
+    let key = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: command.clone(),
+    };
+    let pending = jobs
+        .target(&key, sealing.target_key.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert!(pending.item_id.is_none() && !pending.sealed);
+    assert_eq!(pending.staged_bytes, bytes.len() as u64);
+    let candidate = pending.intent.as_ref().unwrap().file.as_ref().unwrap();
+    assert_eq!(candidate.hash, blake3::hash(&bytes).to_hex().as_str());
+    let scratch = temporary
+        .path()
+        .join("staging")
+        .join(pending.stage_name.as_ref().unwrap());
+    assert!(scratch.is_file());
+
+    let mut cancelling = Box::pin(h.management.cancel(&command));
+    assert!(futures::poll!(cancelling.as_mut()).is_pending());
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if h.management.job(&command).await.unwrap().state == "cancelled" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // A durable withdrawal is not a drain receipt: the original CAS operation
+    // is still owned, and both Management observers must keep waiting for it.
+    assert!(futures::poll!(cancelling.as_mut()).is_pending());
+    assert!(execution.wait().now_or_never().is_none());
+    let active = file_io::snapshot()
+        .active
+        .into_iter()
+        .find(|run| run.run_id == run_id)
+        .unwrap();
+    assert!(!active.drained && active.outcome.is_none() && !active.active.is_empty());
+    assert!(scratch.is_file());
+    assert_eq!(
+        h.management.mappings(page.clone()).await.unwrap(),
+        published
+    );
+
+    blocker.cancel();
+    assert!(matches!(
+        tokio::time::timeout(WAIT, blocker.wait()).await.unwrap(),
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert_eq!(blocker_states.borrow().phase, TransferPhase::Cancelled);
+    let cancelled = tokio::time::timeout(WAIT, cancelling)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(
+        (
+            cancelled.attempt,
+            cancelled.published_files,
+            cancelled.published_bytes
+        ),
+        (Some(1), 0, 0)
+    );
+    assert_eq!(execution.wait().await.unwrap(), cancelled);
+    assert_eq!(h.management.wait(&command).await.unwrap(), cancelled);
+    assert_eq!(h.management.cancel(&command).await.unwrap(), cancelled);
+
+    let drained = file_io::snapshot();
+    assert!(drained.active.iter().all(|run| run.task_id != task_id));
+    let original = drained
+        .completed
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .unwrap();
+    assert!(original.drained && original.active.is_empty());
+    assert_eq!(original.outcome, Some(Outcome::Interrupted));
+    assert_eq!(
+        original.count(file_io::Counter::ReceivedBytes),
+        bytes.len() as u64
+    );
+    for phase in [file_io::Phase::RpcDrain, file_io::Phase::DiskDrain] {
+        assert_eq!(original.phases[phase as usize].started, 1);
+        assert_eq!(original.phases[phase as usize].succeeded, 1);
+    }
+    let withdrawal = drained
+        .completed
+        .iter()
+        .find(|run| run.task_id == task_id && run.kind == file_io::TaskKind::Withdraw)
+        .unwrap();
+    assert!(withdrawal.drained && withdrawal.active.is_empty());
+    assert_eq!(withdrawal.outcome, Some(Outcome::Succeeded));
+    assert_eq!(
+        h.management.mappings(page.clone()).await.unwrap(),
+        published
+    );
+    assert_eq!(h.platform.item_state(&space()).await.unwrap(), items);
+    assert_eq!(
+        h.platform.item_get(&space(), root).await.unwrap().unwrap(),
+        root_item
+    );
+    assert!(
+        h.platform
+            .item_children(&space(), Some(root), "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        h.platform
+            .item_local_files(&space(), "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let pending = jobs.target(&key, &pending.key).await.unwrap();
+    assert!(pending.item_id.is_none() && !pending.sealed && pending.publication.is_none());
+    assert!(matches!(
+        h.files.ready_path(&candidate.hash).await,
+        Err(ManagedFileError::File(FileError::Io(error)))
+            if error.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert!(!scratch.exists());
+    assert!(
+        fs::read_dir(temporary.path().join("staging"))
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "writer.lock")
+    );
+    assert_eq!(
+        fs::read_dir(temporary.path().join("cas/staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // A fresh real RPC succeeds after Cancel/Release ACKs; cancellation has not
+    // killed the provider or stranded its admission. Closing below joins it.
+    let after = h
+        .plugin
+        .resolve(
+            &Attempt::new(id(), 1).unwrap(),
+            ResolveRequest {
+                context: file_context,
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .await
+        .unwrap()
+        .target
+        .into_option()
+        .unwrap();
+    assert_eq!(after, file);
+    tokio::time::timeout(WAIT, h.management.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.management.mappings(page).await.unwrap(), published);
+    assert_eq!(h.platform.item_state(&space()).await.unwrap(), items);
+    assert!(
+        file_io::snapshot()
+            .active
+            .iter()
+            .all(|run| run.task_id != task_id)
+    );
+    drop(jobs);
+    h.finish().await;
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temporary.path().join("staging/writer.lock"))
+        .unwrap();
+    lock.try_lock()
+        .expect("closed ingest must release the staging owner");
+    lock.unlock().unwrap();
+    drop(lock);
+    temporary.close().unwrap();
+}
