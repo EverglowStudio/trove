@@ -80,7 +80,7 @@ async fn seal_before_publication(h: &Harness, intent: &PlacementIntent) -> Seale
                 })
                 .into(),
                 length: pin.size,
-                context: br#"{"route":{"kind":"direct"}}"#.to_vec(),
+                context: route_context(&attempt),
                 ..Default::default()
             },
             WAIT,

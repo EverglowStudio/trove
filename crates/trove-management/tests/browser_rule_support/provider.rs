@@ -23,6 +23,18 @@ struct Provider {
     artifact: String,
     contexts: Arc<Mutex<Vec<Value>>>,
 }
+impl Provider {
+    fn context(&self, bytes: &[u8], call: &Call) -> Value {
+        let context: Value = serde_json::from_slice(bytes).unwrap();
+        let route: weft_core::routes::RouteLease =
+            serde_json::from_value(context["route"].clone()).unwrap();
+        route.validate().unwrap();
+        assert_eq!(route.plugin_id, self.id);
+        assert_eq!(route.request_id, call.invocation.request_id);
+        assert_eq!(route.attempt, call.invocation.attempt);
+        context
+    }
+}
 impl Plugin for Provider {
     fn manifest(&self) -> Manifest {
         Manifest {
@@ -41,7 +53,7 @@ impl Plugin for Provider {
         self.contexts
             .lock()
             .unwrap()
-            .push(serde_json::from_slice(&request.context).unwrap());
+            .push(self.context(&request.context, &call));
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
             target: Some(Target {
@@ -66,6 +78,7 @@ impl Plugin for Provider {
         })
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
+        self.context(&request.context, &call);
         assert_eq!(request.target.version, "v1");
         Ok(Box::pin(async_stream::try_stream! {
             yield ReadFrame {

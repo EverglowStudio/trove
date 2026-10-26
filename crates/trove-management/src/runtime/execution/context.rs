@@ -1,7 +1,7 @@
 //! Transient ordinary Job context, owned by the existing execution and weft-ingest claim.
 use super::*;
 use tokio::sync::watch;
-use weft_core::routes::{AcquireRoute, RouteEndpoint, RoutePermit, RouteSelection};
+use weft_core::routes::{AcquireRoute, RoutePermit, RouteSelection};
 use weft_plugin_host::Attempt;
 
 pub(super) struct Preparation {
@@ -140,16 +140,8 @@ impl Preparation {
                 // explicit Release ACK through this same execution owner.
                 self.state.lock().expect("job context").permit = Some(permit);
                 self.ready.send_replace(Some(cancellation));
-                // These are the current provider contracts. The fixed SDK has
-                // no route-context capability; do not probe or retry formats.
-                let route = {
-                    match lease.endpoint {
-                        RouteEndpoint::Direct => serde_json::json!({"kind":"direct"}),
-                        RouteEndpoint::Mixed { address } => {
-                            serde_json::json!({"kind":"proxy","url":format!("http://{address}")})
-                        }
-                    }
-                };
+                let route =
+                    serde_json::to_value(&lease).map_err(|_| Error::Invalid("route JSON"))?;
                 context.insert("route".into(), route);
             }
         }

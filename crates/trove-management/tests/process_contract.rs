@@ -787,6 +787,13 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
         .await
         .unwrap();
     route_counts(&h, 2, 1).await;
+    // Route preparation uses the durable ingest claim before any provider call.
+    let queued = h.management.job(&request.command_id).await.unwrap();
+    assert_eq!(queued.state, "running");
+    assert_eq!(
+        (queued.attempt, queued.targets, queued.published_files),
+        (Some(1), 0, 0)
+    );
     let client = rpc::connect(&h.socket).await.unwrap();
     let cancelled = tokio::time::timeout(
         Duration::from_secs(5),
@@ -800,7 +807,14 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
     .unwrap()
     .into_owned();
     assert_eq!(cancelled.state, "cancelled");
-    assert_eq!((cancelled.attempt, cancelled.published_files), (Some(0), 0));
+    assert_eq!(
+        (
+            cancelled.attempt,
+            cancelled.targets,
+            cancelled.published_files
+        ),
+        (queued.attempt, 0, 0)
+    );
     assert_eq!(cancelled, execution.wait().await.unwrap());
     assert_eq!(
         cancelled,

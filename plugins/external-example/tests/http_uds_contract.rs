@@ -1,5 +1,12 @@
 #![cfg(unix)]
 
+#[path = "support/route_host.rs"]
+mod route_calls;
+#[path = "support/route.rs"]
+mod route_fixture;
+
+use crate::route_calls::RoutedHost as _;
+
 mod support;
 
 use std::{collections::HashSet, process::Stdio, time::Duration};
@@ -41,7 +48,7 @@ impl Process {
 
     async fn resolve(&self, fixture: &Fixture, id: &str) -> Target {
         self.plugin
-            .resolve(
+            .resolve_routed(
                 &attempt("resolve"),
                 ResolveRequest {
                     target: id.into(),
@@ -144,7 +151,7 @@ async fn consume(
 ) -> usize {
     let mut stream = process
         .plugin
-        .read(
+        .read_routed(
             &attempt("read"),
             ReadRequest {
                 target: target.into(),
@@ -207,7 +214,7 @@ async fn public_host_reads_real_pages_pinned_ranges_and_empty_files_from_an_unre
     loop {
         let page = process
             .plugin
-            .discover(
+            .discover_routed(
                 &attempt("walk"),
                 discover(fixture.context(), cursor, 128),
                 TIMEOUT,
@@ -271,7 +278,7 @@ async fn public_host_reads_real_pages_pinned_ranges_and_empty_files_from_an_unre
     assert!(folder.directory && folder.size.is_none());
     let page = process
         .plugin
-        .discover(
+        .discover_routed(
             &attempt("empty-directory"),
             DiscoverRequest {
                 target: folder.id,
@@ -322,7 +329,7 @@ async fn malformed_pages_and_http_statuses_remain_typed_failures() {
         let process = Process::start().await;
         let error = process
             .plugin
-            .discover(
+            .discover_routed(
                 &attempt("bad-page"),
                 discover(fixture.context(), Vec::new(), 2),
                 TIMEOUT,
@@ -341,7 +348,7 @@ async fn cursors_are_query_scoped_and_repeated_tokens_are_rejected() {
     let process = Process::start().await;
     let page = process
         .plugin
-        .discover(
+        .discover_routed(
             &attempt("first"),
             discover(fixture.context(), Vec::new(), 2),
             TIMEOUT,
@@ -350,7 +357,7 @@ async fn cursors_are_query_scoped_and_repeated_tokens_are_rejected() {
         .unwrap();
     let error = process
         .plugin
-        .discover(
+        .discover_routed(
             &attempt("wrong-query"),
             discover(fixture.context(), page.next_cursor.clone(), 3),
             TIMEOUT,
@@ -362,7 +369,7 @@ async fn cursors_are_query_scoped_and_repeated_tokens_are_rejected() {
     fixture.fault(Fault::RepeatedCursor);
     let error = process
         .plugin
-        .discover(
+        .discover_routed(
             &attempt("repeat"),
             discover(fixture.context(), page.next_cursor, 2),
             TIMEOUT,
@@ -395,7 +402,7 @@ async fn range_failures_never_emit_completion_or_retry_another_version() {
         fixture.fault(fault);
         let mut stream = process
             .plugin
-            .read(
+            .read_routed(
                 &attempt("bad-range"),
                 ReadRequest {
                     target: target.into(),
@@ -434,7 +441,7 @@ async fn invalid_inputs_do_not_send_http_and_empty_reads_still_validate_the_pin(
         (MEDIA_SIZE, Some(1), ErrorCode::OutOfRange),
         (u64::MAX, Some(1), ErrorCode::InvalidArgument),
     ] {
-        let error = match process.plugin.read(
+        let error = match process.plugin.read_routed(
             &attempt("invalid-range"),
             ReadRequest {
                 target: target.clone().into(),
@@ -454,11 +461,11 @@ async fn invalid_inputs_do_not_send_http_and_empty_reads_still_validate_the_pin(
     for context in [
         json!({"version":1, "base_url":fixture.base()}),
         json!({"version":1, "base_url":fixture.base(), "route":{"kind":"automatic"}}),
-        json!({"version":1, "base_url":"http://example.test/", "route":{"kind":"direct"}}),
+        json!({"version":1, "base_url":"http://example.test/", "route":crate::route_fixture::direct("example.http-directory")}),
     ] {
         let error = process
             .plugin
-            .resolve(
+            .resolve_routed(
                 &attempt("invalid-context"),
                 ResolveRequest {
                     target: "media".into(),
@@ -476,7 +483,7 @@ async fn invalid_inputs_do_not_send_http_and_empty_reads_still_validate_the_pin(
     fixture.fault(Fault::ChangedVersion);
     let mut empty = process
         .plugin
-        .read(
+        .read_routed(
             &attempt("empty-stale"),
             ReadRequest {
                 target: target.into(),
@@ -497,7 +504,7 @@ async fn invalid_inputs_do_not_send_http_and_empty_reads_still_validate_the_pin(
     let process = Process::start().await;
     let error = process
         .plugin
-        .resolve(
+        .resolve_routed(
             &attempt("wrong-id"),
             ResolveRequest {
                 target: "media".into(),
@@ -519,10 +526,13 @@ async fn explicit_proxy_forwards_http_and_failure_or_redirect_never_falls_back()
     let proxy = Fixture::proxy(fixture.address).await;
     let sink = Fixture::start().await;
     let process = Process::start_with_no_proxy("*").await;
-    let context = fixture.routed_context(json!({"kind":"proxy", "url":proxy.base()}));
+    let context = fixture.routed_context(json!(crate::route_fixture::mixed(
+        "example.http-directory",
+        &(proxy.base())
+    )));
     let response = process
         .plugin
-        .resolve(
+        .resolve_routed(
             &attempt("proxy-resolve"),
             ResolveRequest {
                 target: "media".into(),
@@ -553,7 +563,7 @@ async fn explicit_proxy_forwards_http_and_failure_or_redirect_never_falls_back()
     let before = fixture.requests().len();
     let error = process
         .plugin
-        .resolve(
+        .resolve_routed(
             &attempt("proxy-offline"),
             ResolveRequest {
                 target: "media".into(),
@@ -576,7 +586,7 @@ async fn explicit_proxy_forwards_http_and_failure_or_redirect_never_falls_back()
     )));
     let error = process
         .plugin
-        .resolve(
+        .resolve_routed(
             &attempt("redirect"),
             ResolveRequest {
                 target: "media".into(),
@@ -608,7 +618,7 @@ async fn cancellation_drop_and_close_release_http_and_restart_assigns_a_new_inst
         let disconnected = fixture.disconnected();
         let mut stream = process
             .plugin
-            .read(
+            .read_routed(
                 &attempt("cancel"),
                 ReadRequest {
                     target: target.clone().into(),
@@ -627,7 +637,7 @@ async fn cancellation_drop_and_close_release_http_and_restart_assigns_a_new_inst
     }
     let mut stale = process
         .plugin
-        .read(
+        .read_routed(
             &attempt("close-pending"),
             ReadRequest {
                 target: target.clone().into(),
@@ -652,7 +662,7 @@ async fn cancellation_drop_and_close_release_http_and_restart_assigns_a_new_inst
     assert_ne!(old_instance, replacement.manifest().instance_id);
     let error = process
         .plugin
-        .resolve(
+        .resolve_routed(
             &attempt("old-handle"),
             ResolveRequest {
                 target: "media".into(),
@@ -665,7 +675,7 @@ async fn cancellation_drop_and_close_release_http_and_restart_assigns_a_new_inst
         .unwrap_err();
     assert!(matches!(error, Error::Closed));
     let fresh = replacement
-        .resolve(
+        .resolve_routed(
             &attempt("after-restart"),
             ResolveRequest {
                 target: "media".into(),
@@ -733,12 +743,12 @@ async fn sdk_credit_window_stops_the_ninth_real_http_range_until_ack() {
         .unwrap()
         .into_owned();
     let resolved = client
-        .resolve(ResolveRequest {
+        .resolve(crate::route_fixture::wire_resolve(ResolveRequest {
             invocation: resolve_lease.clone().into(),
             target: "media".into(),
             context: fixture.context(),
             ..Default::default()
-        })
+        }))
         .await
         .unwrap()
         .into_owned();
@@ -760,7 +770,10 @@ async fn sdk_credit_window_stops_the_ninth_real_http_range_until_ack() {
         context: fixture.context(),
         ..Default::default()
     };
-    let mut stream = client.read(request.clone()).await.unwrap();
+    let mut stream = client
+        .read(crate::route_fixture::wire_read(request.clone()))
+        .await
+        .unwrap();
     for sequence in 1..=MAX_IN_FLIGHT as u64 {
         let frame = tokio::time::timeout(TIMEOUT, stream.message())
             .await
@@ -823,7 +836,7 @@ async fn sdk_credit_window_stops_the_ninth_real_http_range_until_ack() {
         stream.message().await.unwrap_err().code,
         ErrorCode::Canceled
     );
-    let error = match client.read(request).await {
+    let error = match client.read(crate::route_fixture::wire_read(request)).await {
         Err(error) => error,
         Ok(mut stream) => stream.message().await.unwrap_err(),
     };

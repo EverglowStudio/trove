@@ -70,7 +70,13 @@ impl Integration for Provider {
         context: Vec<u8>,
     ) -> Result<p::ScanStepResponse, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&context).unwrap();
-        assert_eq!(context["route"]["kind"], "direct");
+        let route: weft_core::routes::RouteLease =
+            serde_json::from_value(context["route"].clone()).unwrap();
+        route.validate().unwrap();
+        assert_eq!(route.plugin_id, "scan-contract");
+        assert_eq!(route.request_id, call.invocation.request_id);
+        assert_eq!(route.attempt, call.invocation.attempt);
+        assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
         if context["mode"] == "owned_error" {
             self.failing
                 .lock()

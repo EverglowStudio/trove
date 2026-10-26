@@ -9,6 +9,7 @@ use std::{
 use weft_external_example::{ARTIFACT, PLUGIN_ID};
 use weft_plugin_host::{Attempt, Host, Registration};
 use weft_plugin_sdk::{DiscoverRequest, ReadRequest, ResolveRequest};
+use weft_route_client::RouteLease;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,10 +45,16 @@ async fn consume(
     context: Vec<u8>,
     target: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let value: serde_json::Value = serde_json::from_slice(&context)?;
+    let route: RouteLease = serde_json::from_value(value["route"].clone())?;
+    route.validate()?;
+    if route.plugin_id != PLUGIN_ID {
+        return Err(io::Error::other("route lease belongs to another provider").into());
+    }
+    let attempt = Attempt::new(route.request_id, route.attempt)?;
     let plugin = host
         .register(Registration::executable(PLUGIN_ID, ARTIFACT, executable))
         .await?;
-    let attempt = Attempt::new("external-example", 1)?;
     let page = plugin
         .discover(
             &attempt,

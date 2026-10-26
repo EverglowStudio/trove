@@ -48,7 +48,7 @@ impl Plugin for HttpDirectory {
                 "page size must be in 1..=128",
             ));
         }
-        let session = Session::new(&request.context, call.cancelled)?;
+        let session = Session::new(&request.context, &call)?;
         let previous = Cursor::decode(&request, session.base.as_str())?;
         let mut url = session.url(&["directories", &request.target, "entries"])?;
         {
@@ -92,7 +92,7 @@ impl Plugin for HttpDirectory {
     ) -> Result<ResolveResponse, ConnectError> {
         check_control(&request)?;
         validate_id(&request.target)?;
-        let session = Session::new(&request.context, call.cancelled)?;
+        let session = Session::new(&request.context, &call)?;
         let entry: Entry = session
             .json(session.url(&["entries", &request.target])?)
             .await?;
@@ -114,3 +114,7 @@ impl Plugin for HttpDirectory {
         read::read(call, request)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/route.rs"]
+mod route_fixture;

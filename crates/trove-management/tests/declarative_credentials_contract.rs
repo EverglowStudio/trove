@@ -244,7 +244,12 @@ async fn new_json_provider_account_cas_flows_into_original_start_and_preserves_s
     let mut expected = context;
     expected["credentials"] =
         json!({"kind":"session","cookie":"sid=synthetic","user_agent":"fixture-agent"});
-    expected["route"] = json!({"kind":"direct"});
+    let route: weft_core::routes::RouteLease =
+        serde_json::from_value(contexts[0]["route"].clone()).unwrap();
+    route.validate().unwrap();
+    assert_eq!(route.plugin_id, PROVIDER);
+    assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+    expected["route"] = serde_json::to_value(route).unwrap();
     assert!(contexts.iter().all(|context| context == &expected));
     assert_eq!(h.routes.status().borrow().active_leases, 0);
     let visible = serde_json::to_string(&(binding, saved, result)).unwrap();

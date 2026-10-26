@@ -235,7 +235,7 @@ async fn completed_e1_failure_survives_e2_success_before_old_cli_eof() {
         let closed_peer = std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<std::io::Error>())
             .is_some_and(|source| source.kind() == std::io::ErrorKind::NotConnected);
-        assert!(closed_peer);
+        assert!(closed_peer, "unexpected fixture HTTP/2 shutdown: {error:?}");
     }
     drop(remote);
     drop(client);

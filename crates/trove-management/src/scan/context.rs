@@ -3,7 +3,7 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use weft_core::routes::{AcquireRoute, RouteEndpoint, RoutePermit, RouteRuntime, RouteSelection};
+use weft_core::routes::{AcquireRoute, RoutePermit, RouteRuntime, RouteSelection};
 use weft_plugin_host::Attempt;
 
 /// Caller settings and cancellation handles for the original owned scan.
@@ -103,14 +103,10 @@ impl InvocationContext {
                 stop.clone(),
             )
             .await?;
-        let route = match permit.lease().endpoint {
-            RouteEndpoint::Direct => serde_json::json!({"kind":"direct"}),
-            RouteEndpoint::Mixed { address } => {
-                serde_json::json!({"kind":"proxy","url":format!("http://{address}")})
-            }
-        };
+        let lease = permit.lease().clone();
         self.ready.send_replace(Some(permit.cancellation()));
         self.state.lock().expect("scan context").permit = Some(permit);
+        let route = serde_json::to_value(&lease).map_err(|_| Error::Invalid("route JSON"))?;
         // Route acquisition may wait. Recheck the same frozen revisions under
         // the metadata lock immediately before the provider obtains any bytes.
         self.credentials(stop).await?;

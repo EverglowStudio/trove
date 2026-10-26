@@ -26,14 +26,8 @@ enum Snapshot {
 
 #[derive(Deserialize)]
 struct Context {
-    route: Route,
+    route: weft_core::routes::RouteLease,
     credentials: Credentials,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Route {
-    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -46,12 +40,17 @@ fn unauthenticated() -> ConnectError {
     ConnectError::unauthenticated("synthetic private credential and direct route required")
 }
 
-fn context(bytes: &[u8]) -> Result<Snapshot, ConnectError> {
+fn context(bytes: &[u8], call: &Call) -> Result<Snapshot, ConnectError> {
     if bytes.len() > MAX_CONTEXT_BYTES {
         return Err(unauthenticated());
     }
     let value: Context = serde_json::from_slice(bytes).map_err(|_| unauthenticated())?;
-    if value.route.kind != "direct" {
+    value.route.validate().map_err(|_| unauthenticated())?;
+    if value.route.plugin_id != PLUGIN_ID
+        || value.route.request_id != call.invocation.request_id
+        || value.route.attempt != call.invocation.attempt
+        || value.route.endpoint != weft_core::routes::RouteEndpoint::Direct
+    {
         return Err(unauthenticated());
     }
     Ok(value.credentials.session)
@@ -147,7 +146,7 @@ impl Plugin for Fixture {
         call: Call,
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
-        let snapshot = context(&request.context)?;
+        let snapshot = context(&request.context, &call)?;
         if request.target != TARGET_ID {
             return Err(ConnectError::not_found("synthetic target not found"));
         }
@@ -159,7 +158,7 @@ impl Plugin for Fixture {
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
-        let snapshot = context(&request.context)?;
+        let snapshot = context(&request.context, &call)?;
         let range = snapshot.range(&request)?;
         // SDK selects cancellation around this future and every stream poll,
         // validates frames and owns credit, clean EOF and finish_call drain.
@@ -193,16 +192,56 @@ mod tests {
     use super::*;
     use weft_plugin_sdk::{ErrorCode, ReadValidator};
 
+    fn call() -> Call {
+        let invocation = Invocation {
+            request_id: "private-fixture".into(),
+            attempt: 1,
+            instance_id: "fixture-instance".into(),
+            lease_id: 1,
+            ..Default::default()
+        };
+        Call {
+            progress: weft_plugin_sdk::ProgressReporter::new(invocation.clone()).unwrap(),
+            invocation,
+            cancelled: CancellationToken::new(),
+        }
+    }
+    fn route() -> serde_json::Value {
+        serde_json::to_value(weft_core::routes::RouteLease {
+            plugin_id: PLUGIN_ID.into(),
+            request_id: call().invocation.request_id,
+            attempt: 1,
+            lease_id: "fixture-route".into(),
+            node_id: "direct".into(),
+            node_revision: "direct-v1".into(),
+            engine_generation: 1,
+            endpoint: weft_core::routes::RouteEndpoint::Direct,
+        })
+        .unwrap()
+    }
     #[test]
     fn context_accepts_only_exact_synthetic_sessions_with_direct_route() {
         for (session, snapshot) in [
             ("synthetic-private-a", Snapshot::A),
             ("synthetic-private-b", Snapshot::B),
         ] {
-            let value = serde_json::json!({"route":{"kind":"direct"},"credentials":{"session":session},"setting":"preserved"});
+            let value = serde_json::json!({"route":route(),"credentials":{"session":session},"setting":"preserved"});
             assert_eq!(
-                context(&serde_json::to_vec(&value).unwrap()).unwrap(),
+                context(&serde_json::to_vec(&value).unwrap(), &call()).unwrap(),
                 snapshot
+            );
+        }
+        for credentials in [
+            serde_json::json!({}),
+            serde_json::json!({"session":"unknown-private-value"}),
+            serde_json::json!({"session":null}),
+        ] {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"route":route(),"credentials":credentials}))
+                    .unwrap();
+            assert_eq!(
+                context(&bytes, &call()).unwrap_err().code,
+                ErrorCode::Unauthenticated
             );
         }
         for bytes in [
@@ -214,7 +253,7 @@ mod tests {
             br#"{"route":{"kind":"direct"},"credentials":{"session":null}}"#,
             br#"{"route":{"kind":"direct"},"credentials":{"session":"synthetic-private-a","session":"synthetic-private-b"}}"#,
         ] {
-            let error = context(bytes).unwrap_err();
+            let error = context(bytes, &call()).unwrap_err();
             assert_eq!(error.code, ErrorCode::Unauthenticated);
             assert_eq!(error.message, unauthenticated().message);
         }

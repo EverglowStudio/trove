@@ -471,21 +471,18 @@ pub fn serve(plugin: impl Plugin) {
         });
 }
 
-pub struct LegacyProvider;
-#[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum CurrentRoute {
-    Direct,
-    Proxy { url: String },
-}
-fn current_route(bytes: &[u8]) {
+pub struct TypedProvider;
+fn current_route(bytes: &[u8], call: &Call) {
     let context: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    match serde_json::from_value::<CurrentRoute>(context["route"].clone()).unwrap() {
-        CurrentRoute::Direct => {}
-        CurrentRoute::Proxy { url } => panic!("unexpected proxy {url}"),
-    }
+    let route: weft_core::routes::RouteLease =
+        serde_json::from_value(context["route"].clone()).unwrap();
+    route.validate().unwrap();
+    assert_eq!(route.plugin_id, "management-fixture");
+    assert_eq!(route.request_id, call.invocation.request_id);
+    assert_eq!(route.attempt, call.invocation.attempt);
+    assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
 }
-impl Plugin for LegacyProvider {
+impl Plugin for TypedProvider {
     fn manifest(&self) -> Manifest {
         support::Fixture.manifest()
     }
@@ -494,7 +491,7 @@ impl Plugin for LegacyProvider {
         call: Call,
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
-        current_route(&request.context);
+        current_route(&request.context, &call);
         support::Fixture.resolve(call, request).await
     }
     async fn discover(
@@ -505,7 +502,7 @@ impl Plugin for LegacyProvider {
         panic!("single file")
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
-        current_route(&request.context);
+        current_route(&request.context, &call);
         support::Fixture.read(call, request).await
     }
 }

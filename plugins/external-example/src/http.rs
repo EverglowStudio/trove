@@ -1,11 +1,12 @@
 use std::{net::IpAddr, time::Duration};
+use weft_route_client::RouteLease;
 
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode, Url,
     header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use weft_plugin_sdk::{CancellationToken, ConnectError};
+use weft_plugin_sdk::{Call, CancellationToken, ConnectError};
 
 pub(crate) const MAX_JSON_BYTES: usize = 256 * 1024;
 
@@ -15,15 +16,8 @@ pub(crate) const MAX_JSON_BYTES: usize = 256 * 1024;
 struct Context {
     version: u32,
     base_url: String,
-    route: Route,
+    route: RouteLease,
     bearer_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Route {
-    Direct,
-    Proxy { url: String },
 }
 
 pub(crate) struct Session {
@@ -33,7 +27,8 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new(bytes: &[u8], cancelled: CancellationToken) -> Result<Self, ConnectError> {
+    pub fn new(bytes: &[u8], call: &Call) -> Result<Self, ConnectError> {
+        let cancelled = call.cancelled.clone();
         check_cancel(&cancelled)?;
         if bytes.len() > 16 * 1024 {
             return Err(ConnectError::resource_exhausted("context exceeds 16 KiB"));
@@ -41,12 +36,27 @@ impl Session {
         let context: Context = serde_json::from_slice(bytes).map_err(|_| {
             ConnectError::invalid_argument("context requires a base URL and explicit route")
         })?;
+        context
+            .route
+            .validate()
+            .map_err(|_| ConnectError::invalid_argument("invalid route lease"))?;
+        if context.route.plugin_id != crate::PLUGIN_ID
+            || context.route.request_id != call.invocation.request_id
+            || context.route.attempt != call.invocation.attempt
+        {
+            return Err(ConnectError::permission_denied(
+                "route lease belongs to another invocation",
+            ));
+        }
+        if call.cancelled.is_cancelled() {
+            return Err(ConnectError::canceled("provider call cancelled"));
+        }
         if context.version != 1 {
             return Err(ConnectError::failed_precondition(
                 "unsupported context version",
             ));
         }
-        let base = endpoint(&context.base_url, false)?;
+        let base = endpoint(&context.base_url)?;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Some(token) = context.bearer_token {
@@ -73,11 +83,12 @@ impl Session {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(0);
-        if let Route::Proxy { url } = context.route {
-            let proxy = reqwest::Proxy::all(endpoint(&url, true)?)
-                .map_err(|_| ConnectError::invalid_argument("invalid proxy URL"))?
-                .no_proxy(None);
-            builder = builder.proxy(proxy);
+        if let weft_route_client::RouteEndpoint::Mixed { address } = context.route.endpoint {
+            builder = builder.proxy(
+                reqwest::Proxy::all(format!("http://{address}"))
+                    .map_err(|_| ConnectError::invalid_argument("invalid route endpoint"))?
+                    .no_proxy(None),
+            );
         }
         let client = builder
             .build()
@@ -162,7 +173,7 @@ impl Session {
     }
 }
 
-fn endpoint(value: &str, proxy: bool) -> Result<Url, ConnectError> {
+fn endpoint(value: &str) -> Result<Url, ConnectError> {
     let url =
         Url::parse(value).map_err(|_| ConnectError::invalid_argument("invalid endpoint URL"))?;
     let loopback = url.host_str().is_some_and(|host| {
@@ -172,21 +183,18 @@ fn endpoint(value: &str, proxy: bool) -> Result<Url, ConnectError> {
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
-    let scheme_ok = if proxy {
-        matches!(url.scheme(), "http" | "https" | "socks5h")
-    } else {
-        url.scheme() == "https" || (url.scheme() == "http" && loopback)
-    };
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
     if value.len() > 2048
         || !scheme_ok
         || url.host_str().is_none()
         || !matches!(url.path(), "" | "/")
         || url.query().is_some()
         || url.fragment().is_some()
-        || (!proxy && (!url.username().is_empty() || url.password().is_some()))
+        || !url.username().is_empty()
+        || url.password().is_some()
     {
         return Err(ConnectError::invalid_argument(
-            "endpoint must be an origin; directory HTTP is limited to loopback, proxy supports HTTP/HTTPS/SOCKS5h",
+            "endpoint must be an origin; directory HTTP is limited to loopback",
         ));
     }
     Ok(url)
@@ -225,4 +233,14 @@ pub(crate) fn status_error(status: StatusCode) -> ConnectError {
         429 | 500..=599 => ConnectError::unavailable("directory service unavailable"),
         _ => ConnectError::failed_precondition("unexpected HTTP status; redirects are unsupported"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typed_route_lease_admission() {
+    crate::route_fixture::assert_admission(
+        crate::PLUGIN_ID,
+        serde_json::json!({"version":1,"base_url":"http://127.0.0.1:1/"}),
+        |bytes, call| Session::new(bytes, call).map(|_| ()),
+    );
 }

@@ -38,7 +38,7 @@ pub(crate) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, Con
     if start > end || end > size {
         return Err(ConnectError::out_of_range("read exceeds pinned size"));
     }
-    let session = Session::new(&request.context, call.cancelled.clone())?;
+    let session = Session::new(&request.context, &call)?;
     // No producer task: each SDK poll performs at most one bounded Range GET.
     Ok(Box::pin(async_stream::try_stream! {
         let mut offset = start;

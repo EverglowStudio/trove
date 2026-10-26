@@ -117,6 +117,21 @@ impl Drop for CancelledRead {
     }
 }
 
+pub fn route_context(attempt: &weft_plugin_host::Attempt) -> Vec<u8> {
+    let invocation = attempt.invocation();
+    let route = weft_core::routes::RouteLease {
+        plugin_id: "p25-fixture".into(),
+        request_id: invocation.request_id,
+        attempt: invocation.attempt,
+        lease_id: "placement-fixture".into(),
+        node_id: "direct".into(),
+        node_revision: "direct-v1".into(),
+        engine_generation: 1,
+        endpoint: weft_core::routes::RouteEndpoint::Direct,
+    };
+    serde_json::to_vec(&serde_json::json!({"route":route})).unwrap()
+}
+
 pub struct Fixture;
 impl weft_plugin_sdk::Plugin for Fixture {
     fn manifest(&self) -> Manifest {
@@ -134,7 +149,13 @@ impl weft_plugin_sdk::Plugin for Fixture {
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
-        assert_eq!(context["route"]["kind"], "direct");
+        let route: weft_core::routes::RouteLease =
+            serde_json::from_value(context["route"].clone()).unwrap();
+        route.validate().unwrap();
+        assert_eq!(route.plugin_id, "p25-fixture");
+        assert_eq!(route.request_id, call.invocation.request_id);
+        assert_eq!(route.attempt, call.invocation.attempt);
+        assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
         event("resolve");
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
@@ -290,13 +311,14 @@ impl Harness {
     }
 
     pub async fn intent(&self, remote: &str, processing: Processing) -> PlacementIntent {
+        let attempt = weft_plugin_host::Attempt::new(id(), 1).unwrap();
         let resolved = self
             .plugin
             .resolve(
-                &weft_plugin_host::Attempt::new(id(), 1).unwrap(),
+                &attempt,
                 ResolveRequest {
                     target: remote.into(),
-                    context: br#"{"route":{"kind":"direct"}}"#.to_vec(),
+                    context: route_context(&attempt),
                     ..Default::default()
                 },
                 WAIT,

@@ -125,7 +125,7 @@ impl Fixture {
     }
 
     pub fn context(&self) -> Vec<u8> {
-        self.routed_context(json!({"kind": "direct"}))
+        self.routed_context(crate::route_fixture::direct("example.http-directory"))
     }
 
     pub fn routed_context(&self, route: Value) -> Vec<u8> {

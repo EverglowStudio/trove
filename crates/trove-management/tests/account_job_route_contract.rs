@@ -14,7 +14,7 @@ use weft_core::routes::RouteError;
 #[test]
 #[ignore = "SDK fixture subprocess entrypoint"]
 fn fixture_plugin() {
-    serve(LegacyProvider);
+    serve(TypedProvider);
 }
 
 #[test]
@@ -216,9 +216,9 @@ async fn preparation_capacity_keeps_typed_primary_completion_failure_and_release
 async fn current_provider_dto_and_anonymous_local_root_dispatch_remain_intact() {
     let h = Harness::open().await;
     let command = submit(&h, "management-fixture", "ordinary").await;
-    let legacy = h.management.start(support::start(&command)).await.unwrap();
+    let ordinary = h.management.start(support::start(&command)).await.unwrap();
     assert_eq!(
-        bounded(legacy.wait()).await.unwrap().published_bytes,
+        bounded(ordinary.wait()).await.unwrap().published_bytes,
         support::CONTENT.len() as u64
     );
     route_counts(&h, 0, 0).await;

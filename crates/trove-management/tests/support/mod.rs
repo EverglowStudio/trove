@@ -182,7 +182,13 @@ impl Plugin for Fixture {
             return query_resolve(call, request).await;
         }
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
-        assert_eq!(context["route"]["kind"], "direct");
+        let route: weft_core::routes::RouteLease =
+            serde_json::from_value(context["route"].clone()).unwrap();
+        route.validate().unwrap();
+        assert_eq!(route.plugin_id, "management-fixture");
+        assert_eq!(route.request_id, call.invocation.request_id);
+        assert_eq!(route.attempt, call.invocation.attempt);
+        assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
         if request.target == "progress-gated" {
             progress_stages(&call).await?;
         }

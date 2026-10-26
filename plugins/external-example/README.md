@@ -6,10 +6,10 @@ entries and streams version-pinned bytes through the public Weft Unix Connect
 transport. All content comes from actual HTTP requests; the provider contains
 no synthetic success frames or embedded media fixture.
 
-The executable depends on `weft-plugin-sdk` and general HTTP/serialization
-libraries. Its host example and process tests use `weft-plugin-host`. Both
-Weft crates are pinned to the complete published revision
-`d992327e95aba28a88370f9789765c4274625a96` of
+The executable depends on `weft-plugin-sdk`, `weft-route-client` and general
+HTTP/serialization libraries. Its host example and process tests use
+`weft-plugin-host`. All three Weft crates are pinned to the complete published revision
+`f29909f00e1594471e3e1bb0d594e14b6572f67d` of
 `https://github.com/EverglowStudio/weft.git`. There are no relative dependency
 paths, Trove crates, core/storage/Loro dependencies, product DTOs, database
 snapshots or CAS paths. The crate owns its `[workspace]` and lockfile.
@@ -55,22 +55,34 @@ Each discover, resolve and read supplies its own UTF-8 JSON `context`:
 {
   "version": 1,
   "base_url": "https://directory.example/",
-  "route": { "kind": "direct" },
+  "route": {
+    "plugin_id": "example.http-directory",
+    "request_id": "request-id",
+    "attempt": 1,
+    "lease_id": "route-lease-id",
+    "node_id": "direct",
+    "node_revision": "direct-v1",
+    "engine_generation": 1,
+    "endpoint": {
+      "kind": "direct"
+    }
+  },
   "bearer_token": "synthetic-example-token"
 }
 ```
 
-`bearer_token` is optional; omission means anonymous access. `route` is
-mandatory. To use a proxy, replace it with:
+`bearer_token` is optional; omission means anonymous access.
 
-```json
-{ "kind": "proxy", "url": "http://127.0.0.1:7890/" }
-```
+`route` is the serialized `weft-route-client::RouteLease` acquired by the host
+for this invocation. The plugin validates the lease and matches `plugin_id`,
+`request_id` and `attempt` to the SDK call before using it. A direct endpoint
+requires `node_id="direct"` and `node_revision="direct-v1"`; a mixed endpoint
+requires a nonzero literal loopback socket address. The host supplies all lease
+identity and generation fields and owns cancellation, revocation and Release ACK.
 
-Proxy URLs support HTTP, HTTPS and SOCKS5h, including explicit URL credentials.
-HTTP origin URLs are allowed only for loopback fixtures; other origins require
-HTTPS. Both origin and proxy URLs must have a root path, no query and no
-fragment. Origin URLs cannot contain user information. The client ignores
+Mixed endpoints use the host bridge's HTTP proxy interface. HTTP origin URLs are
+limited to loopback fixtures; other origins require HTTPS. Origins must have a
+root path, no query, fragment or user information. The client ignores
 environment proxy configuration and `NO_PROXY`, disables all redirects and
 automatic retries, and never switches routes or credentials after an error.
 Directory and content requests use the same explicitly selected route and
@@ -256,7 +268,8 @@ cargo build --locked --release --manifest-path Cargo.toml --bin weft-external-ex
 Provide an HTTP directory service matching the contract above. The checked-in
 `examples/context.json` is an anonymous loopback configuration template, not a
 running service. Keep credentials outside Git. The host example reads at most
-16 KiB of context, registers `Registration::executable(PLUGIN_ID, ARTIFACT,
+16 KiB of context, validates the supplied typed lease and creates the matching
+request/attempt, registers `Registration::executable(PLUGIN_ID, ARTIFACT,
 executable)`, fetches the first root page, resolves the requested ID, consumes
 the read through EOS and awaits host close even on failure. It prints only
 counts and discards the bytes; replace the consumption point with your own

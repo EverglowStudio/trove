@@ -55,7 +55,13 @@ impl Integration for OfflineScanFixture {
     ) -> Result<protocol::ScanStepResponse, ConnectError> {
         let value: serde_json::Value = serde_json::from_slice(&context).unwrap();
         if value["mode"] == "blocked_observe" {
-            assert_eq!(value["route"]["kind"], "direct");
+            let route: weft_core::routes::RouteLease =
+                serde_json::from_value(value["route"].clone()).unwrap();
+            route.validate().unwrap();
+            assert_eq!(route.plugin_id, "scan-contract");
+            assert_eq!(route.request_id, call.invocation.request_id);
+            assert_eq!(route.attempt, call.invocation.attempt);
+            assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
             let mut event =
                 tokio::net::UnixStream::connect(std::env::var_os("TROVE_SCAN_EVENTS").unwrap())
                     .await
