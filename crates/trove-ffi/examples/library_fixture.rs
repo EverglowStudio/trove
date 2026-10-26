@@ -14,7 +14,7 @@ mod native {
         time::Duration,
     };
     use trove_core::library::{
-        ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef, Library,
+        ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef, Library,
     };
     use trove_host::{Config, TroveHost};
     use weft_core::{client::Client, items::LocalFileStatus};
@@ -110,10 +110,21 @@ mod native {
         }
     }
 
-    fn create(temp: &str, kind: ItemKind, title: &str, file: Option<ItemFile>) -> ItemMutation {
+    fn create(
+        temp: &str,
+        kind: ItemContentKind,
+        title: &str,
+        file: Option<ItemFile>,
+    ) -> ItemMutation {
         ItemMutation::Create {
             temp_id: temp.into(),
             kind,
+            types: match kind {
+                ItemContentKind::Metadata => vec![weft_core::items::DIRECTORY_TYPE.into()],
+                ItemContentKind::Text => vec!["trove:document".into()],
+                ItemContentKind::Structured => vec!["trove:message".into()],
+                ItemContentKind::File => Vec::new(),
+            },
             title: title.into(),
             properties: Default::default(),
             file,
@@ -122,6 +133,8 @@ mod native {
 
     fn link(temp: &str, parent: &str, name: &str) -> ItemMutation {
         ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: format!("edge-{temp}"),
             parent: ItemRef::Id(parent.into()),
             child: ItemRef::Temp(temp.into()),
@@ -136,7 +149,7 @@ mod native {
         for index in 0..65 {
             let temp = format!("page-{index:02}");
             let title = format!("分页-{index:02}");
-            mutations.push(create(&temp, ItemKind::Document, &title, None));
+            mutations.push(create(&temp, ItemContentKind::Text, &title, None));
             mutations.push(link(&temp, folder, &title));
         }
         let added = library
@@ -193,7 +206,7 @@ mod native {
                 format!("m12-media-{role}"),
                 None,
                 vec![
-                    create(role, ItemKind::File, name, Some(file.clone())),
+                    create(role, ItemContentKind::File, name, Some(file.clone())),
                     link(role, folder, name),
                 ],
             )
@@ -294,8 +307,8 @@ mod native {
                 "m12-folders".into(),
                 None,
                 vec![
-                    create("pages", ItemKind::Folder, "分页目录", None),
-                    create("media", ItemKind::Folder, "媒体目录", None),
+                    create("pages", ItemContentKind::Metadata, "分页目录", None),
+                    create("media", ItemContentKind::Metadata, "媒体目录", None),
                 ],
             )
             .await

@@ -16,7 +16,7 @@ mod terminal;
 use super::*;
 use service::{Captured, Observed};
 use std::sync::atomic::Ordering;
-use weft_core::items::{ApplyItems, ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
+use weft_core::items::{ApplyItems, ItemContentKind, ItemMutation, ItemOrderTarget, ItemRef};
 use weft_file_host::mount::{MountHost, extension_process_identity};
 use weft_mount_bridge::{CallbackDelivery, ExtensionProcess};
 use weft_mount_catalog::{CatalogCursor, CatalogStore, PublicationStagePhase, StagedPublication};
@@ -163,12 +163,15 @@ async fn apply_directory(host: &TroveHost, config: &Config) -> Result<()> {
             mutations: vec![
                 ItemMutation::Create {
                     temp_id: "child".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                     title: "Callback loss".into(),
                     properties: Default::default(),
                     file: None,
                 },
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "edge".into(),
                     parent: ItemRef::Id(config.root_item_id.clone()),
                     child: ItemRef::Temp("child".into()),

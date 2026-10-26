@@ -122,7 +122,8 @@ async fn direct_nas_capture_keeps_one_command_ready_authority_and_detached_execu
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "parent".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Remote captures".into(),
                 properties: Default::default(),
                 file: None,

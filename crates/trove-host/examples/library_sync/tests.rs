@@ -207,9 +207,14 @@ async fn actual_pair_gap_selected_bodies_disabled_reopen_and_owned_cleanup() {
             .map(|id| ItemMutation::Create {
                 temp_id: id.into(),
                 kind: if id == "root" || id == "other" {
-                    ItemKind::Folder
+                    ItemContentKind::Metadata
                 } else {
-                    ItemKind::Document
+                    ItemContentKind::Text
+                },
+                types: if id == "root" || id == "other" {
+                    vec![weft_core::items::DIRECTORY_TYPE.into()]
+                } else {
+                    vec!["trove:document".into()]
                 },
                 title: id.into(),
                 properties: Default::default(),
@@ -221,6 +226,8 @@ async fn actual_pair_gap_selected_bodies_disabled_reopen_and_owned_cleanup() {
         let mut links = Vec::new();
         for id in ["one", "two", "never"] {
             links.push(ItemMutation::Link {
+                relation: weft_core::items::DIRECTORY_RELATION.into(),
+                types: Vec::new(),
                 temp_id: id.into(),
                 parent: ItemRef::Id(root.clone()),
                 child: ItemRef::Id(made.created_items[id].clone()),

@@ -812,10 +812,10 @@ message PublicationSnapshot {
 message PublicationReference { string namespace = 1; string publication_scope = 2; string target_key = 3; }
 message PublicationCompleted { PublicationJobKey key = 1; string request_digest = 2; PublicationReference root = 3; string root_item_id = 4; uint64 root_object_revision = 5; uint64 targets = 6; uint64 placements = 7; uint64 published_files = 8; uint64 published_bytes = 9; }
 message PublicationJobRecord { oneof record { PublicationSnapshot full = 1; PublicationCompleted compacting = 2; PublicationCompleted compacted = 3; } }
-enum PublicationItemKind { PUBLICATION_ITEM_KIND_UNSPECIFIED = 0; PUBLICATION_ITEM_KIND_FOLDER = 1; PUBLICATION_ITEM_KIND_DOCUMENT = 2; PUBLICATION_ITEM_KIND_MESSAGE = 3; PUBLICATION_ITEM_KIND_FILE = 4; }
+enum PublicationContentKind { PUBLICATION_CONTENT_KIND_UNSPECIFIED = 0; PUBLICATION_CONTENT_KIND_METADATA = 1; PUBLICATION_CONTENT_KIND_TEXT = 2; PUBLICATION_CONTENT_KIND_STRUCTURED = 3; PUBLICATION_CONTENT_KIND_FILE = 4; }
 message PublicationFile { string hash = 1; uint64 size = 2; string media_type = 3; }
 message PublicationIntent { PublicationFile file = 1; string digest = 2; }
-message PublicationObject { PublicationReference reference = 1; uint64 revision = 2; string item_id = 3; string source_version = 4; PublicationItemKind kind = 5; PublicationFile file = 6; }
+message PublicationObject { PublicationReference reference = 1; uint64 revision = 2; string item_id = 3; string source_version = 4; PublicationContentKind kind = 5; PublicationFile file = 6; }
 enum PublicationEffect { PUBLICATION_EFFECT_UNSPECIFIED = 0; PUBLICATION_EFFECT_CREATED = 1; PUBLICATION_EFFECT_UPDATED = 2; PUBLICATION_EFFECT_UNCHANGED = 3; }
 message PublicationItemReceipt { bool durable = 1; bool applied = 2; bool duplicate = 3; string batch_id = 4; uint64 sequence = 5; }
 message PublicationReceipt { PublicationObject object = 1; PublicationEffect effect = 2; PublicationItemReceipt item_receipt = 3; }

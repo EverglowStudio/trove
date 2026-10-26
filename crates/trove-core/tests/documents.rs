@@ -12,8 +12,8 @@ use trove_core::{
 use weft_core::{
     client::Client,
     items::{
-        ApplyItems, EditItemBody, GetItem, ImportItemBody, ItemBodyImport, ItemKind, ItemMutation,
-        ItemRef, PageItemBody,
+        ApplyItems, EditItemBody, GetItem, ImportItemBody, ItemBodyImport, ItemContentKind,
+        ItemMutation, ItemRef, PageItemBody,
     },
     service::Owner,
 };
@@ -126,7 +126,7 @@ async fn creation_is_explicit_idempotent_and_keeps_same_titles_distinct() {
     assert!(!created.receipt.duplicate);
     let item = metadata(&client, &created.key).await;
     assert_eq!(item.item.summary.id, created.key.item_id);
-    assert_eq!(item.item.summary.kind, ItemKind::Document);
+    assert_eq!(item.item.summary.kind, ItemContentKind::Text);
     assert_eq!(item.item.summary.title, "shared.md");
     assert_eq!(item.item.body_ref.as_ref(), Some(&created.key.item_id));
     assert_eq!(item.state.item_count, 1);
@@ -296,7 +296,8 @@ async fn fixed_app_isolates_same_title_and_command_ids() {
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "document".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec!["trove:document".into()],
                 title: "shared.md".into(),
                 properties: Default::default(),
                 file: None,

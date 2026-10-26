@@ -22,7 +22,7 @@ fn library(root: &Path) -> crate::Config {
 }
 
 async fn config(host: &TroveHost, path: PathBuf) -> Config {
-    use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+    use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
     let space = ItemSpaceKey {
         app_id: "trove".into(),
         workspace_id: "mount-contract".into(),
@@ -36,7 +36,8 @@ async fn config(host: &TroveHost, path: PathBuf) -> Config {
             None,
             &[ItemMutation::Create {
                 temp_id: "root".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Root".into(),
                 properties: Default::default(),
                 file: None,

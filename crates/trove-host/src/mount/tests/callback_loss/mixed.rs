@@ -60,19 +60,23 @@ async fn seed(host: &TroveHost, config: &Config, base: &Path) -> Result<Input> {
             mutations: vec![
                 ItemMutation::Create {
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "Mixed file".into(),
                     properties: Default::default(),
                     file: Some(old_file),
                 },
                 ItemMutation::Create {
                     temp_id: "destination".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                     title: "Destination".into(),
                     properties: Default::default(),
                     file: None,
                 },
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "file-edge".into(),
                     parent: ItemRef::Id(config.root_item_id.clone()),
                     child: ItemRef::Temp("file".into()),
@@ -81,6 +85,8 @@ async fn seed(host: &TroveHost, config: &Config, base: &Path) -> Result<Input> {
                     order: ItemOrderTarget::End,
                 },
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "destination-edge".into(),
                     parent: ItemRef::Id(config.root_item_id.clone()),
                     child: ItemRef::Temp("destination".into()),

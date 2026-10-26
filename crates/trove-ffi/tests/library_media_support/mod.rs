@@ -7,7 +7,7 @@ use std::{
     },
     time::Duration,
 };
-use trove_core::library::{ItemFile, ItemKind, ItemMutation, ItemRef, Library};
+use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, ItemRef, Library};
 use trove_ffi::{
     LibraryCloseReport, LibraryLocation, LibraryView, TroveLibrary, TroveLibraryMedia, WorkPriority,
 };
@@ -111,7 +111,8 @@ impl Harness {
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: title.into(),
                     properties: Default::default(),
                     file: Some(file),
@@ -156,10 +157,16 @@ impl Harness {
     }
 }
 
-pub fn create(temp: &str, kind: ItemKind, title: &str) -> ItemMutation {
+pub fn create(temp: &str, kind: ItemContentKind, title: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
         kind,
+        types: match kind {
+            ItemContentKind::Metadata => vec![weft_core::items::DIRECTORY_TYPE.into()],
+            ItemContentKind::Text => vec!["trove:document".into()],
+            ItemContentKind::Structured => vec!["trove:message".into()],
+            ItemContentKind::File => Vec::new(),
+        },
         title: title.into(),
         properties: Default::default(),
         file: None,

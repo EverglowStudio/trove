@@ -1,5 +1,5 @@
 use super::*;
-use weft_core::items::{GetItem, ItemChildrenAnchor, ItemKind, LocalFileStatus};
+use weft_core::items::{GetItem, ItemChildrenAnchor, ItemContentKind, LocalFileStatus};
 
 impl Remote {
     pub(super) async fn observe(&self, id: &str) -> Result<()> {
@@ -193,7 +193,7 @@ impl Remote {
             .ok_or(Error::Invalid("capture placement is no longer visible"))?;
         if entry.item.id != mapping.item_id
             || !entry.item.alive
-            || entry.item.kind != ItemKind::File
+            || entry.item.kind != ItemContentKind::File
             || entry.item.file.as_ref() != Some(&before)
             || entry.edge.as_ref().map(|e| &e.id) != mapping.entry_id.as_ref()
             || entry.edge.as_ref().is_some_and(|e| {

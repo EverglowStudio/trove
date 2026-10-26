@@ -27,7 +27,7 @@ mod fixture {
         time::Duration,
     };
     use trove_host::{Config, Error, Result, TroveHost};
-    use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+    use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
     const VOLUME_NAME: &str = "Trove P18 GUI";
     const RAW_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -211,7 +211,8 @@ mod fixture {
                 None,
                 &[ItemMutation::Create {
                     temp_id: "root".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                     title: VOLUME_NAME.into(),
                     properties: Default::default(),
                     file: None,

@@ -4,7 +4,7 @@ use super::{
 };
 use std::sync::Arc;
 use trove_core::library::{
-    ItemFile, ItemKind, ItemMutation, ItemMutationResult, ItemOrderTarget, ItemRef, Library,
+    ItemContentKind, ItemFile, ItemMutation, ItemMutationResult, ItemOrderTarget, ItemRef, Library,
 };
 use weft_core::{CancellationToken, client::Client, items::GetItem, service::Owner};
 
@@ -66,7 +66,8 @@ pub async fn initialize(
         let roots = (0..65)
             .map(|index| ItemMutation::Create {
                 temp_id: format!("root-{index}"),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: format!("Library media folder {index:02}"),
                 properties: Default::default(),
                 file: None,
@@ -90,7 +91,14 @@ pub async fn initialize(
         let folder = page
             .entries
             .first()
-            .filter(|entry| entry.item.kind == ItemKind::Folder)
+            .filter(|entry| {
+                entry.item.kind == ItemContentKind::Metadata
+                    && entry
+                        .item
+                        .types
+                        .iter()
+                        .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            })
             .map(|entry| entry.item.id.clone())
             .ok_or_else(|| Error::new("第一页没有真实 Folder"))?;
         check_stop(stop)?;
@@ -101,12 +109,15 @@ pub async fn initialize(
                 vec![
                     ItemMutation::Create {
                         temp_id: "media".into(),
-                        kind: ItemKind::File,
+                        kind: ItemContentKind::File,
+                        types: Vec::new(),
                         title: "Library media original video".into(),
                         properties: Default::default(),
                         file: Some(original.clone()),
                     },
                     ItemMutation::Link {
+                        relation: weft_core::items::DIRECTORY_RELATION.into(),
+                        types: Vec::new(),
                         temp_id: "media-entry".into(),
                         parent: ItemRef::Id(folder.clone()),
                         child: ItemRef::Temp("media".into()),

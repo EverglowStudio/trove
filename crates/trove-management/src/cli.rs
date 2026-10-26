@@ -8,6 +8,8 @@ use std::{
 use trove_management::{api::*, rpc};
 #[path = "cli/browser_credentials.rs"]
 mod browser_credentials;
+#[path = "cli/catalog.rs"]
+mod catalog;
 #[path = "cli/progress.rs"]
 mod progress;
 
@@ -17,7 +19,10 @@ mod progress;
     about = "通过类型化 Connect 管理 Trove；JSON 结果写 stdout"
 )]
 struct Cli {
-    #[arg(long, help = "宿主私有 Unix socket；凭据仅通过 stdin 输入")]
+    #[arg(
+        long,
+        help = "宿主私有 Unix socket；catalog 使用 platform.sock，管理命令使用 management.sock"
+    )]
     socket: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -25,6 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
+    Catalog(catalog::CatalogArgs),
     #[command(subcommand)]
     Query(QueryCommand),
     #[command(subcommand)]
@@ -555,6 +562,9 @@ fn report_failure(error: &Failure) {
     }
 }
 async fn run(cli: Cli) -> Result<(), Failure> {
+    if let Command::Catalog(args) = cli.command {
+        return catalog::run(cli.socket, args).await;
+    }
     let client = rpc::connect(cli.socket).await?;
     macro_rules! call {
         ($method:ident, $request:expr) => {
@@ -562,6 +572,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         };
     }
     match cli.command {
+        Command::Catalog(_) => unreachable!("catalog dispatched through the platform Client"),
         Command::Query(QueryCommand::Page { stdin: _ }) => {
             let request = decode_page_query(&stdin_bytes(1024 * 1024)?)?;
             let command_id = request.command_id.clone();

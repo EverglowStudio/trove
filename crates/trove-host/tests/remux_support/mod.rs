@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use trove_core::library::{ItemFile, ItemKind, ItemMutation, Library, remux::*};
+use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, Library, remux::*};
 use trove_host::{
     Config, TroveHost,
     remote_remux::{RemoteRemux, TrustedVideoTools},
@@ -180,7 +180,8 @@ os.execv(real,[real]+args)
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "original".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "Original video".into(),
                     properties: Default::default(),
                     file: Some(expected.clone()),

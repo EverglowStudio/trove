@@ -160,7 +160,7 @@ impl Fixture {
         })
     }
     async fn populated(&self) -> PathBuf {
-        use weft_core::items::{ApplyItems, ItemFile, ItemKind, ItemMutation, ItemSpaceKey};
+        use weft_core::items::{ApplyItems, ItemContentKind, ItemFile, ItemMutation, ItemSpaceKey};
         let _sources = self.source_guards();
         let host = self.host().await;
         let input = self.instance.join("input");
@@ -179,7 +179,8 @@ impl Fixture {
                 expected_version: None,
                 mutations: vec![ItemMutation::Create {
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "contract".into(),
                     properties: Default::default(),
                     file: Some(ItemFile {

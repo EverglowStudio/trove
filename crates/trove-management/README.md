@@ -657,3 +657,9 @@ their rejection assertions. This Management change was checked with rustfmt and
 source inspection only. Generated DTO compilation, Rust contracts, installed
 native host, real Chrome authorization and upstream login/entitlement checks
 remain separate central evidence.
+
+## Public catalog CLI
+
+The existing `trove` executable also exposes `catalog --workspace ID` through `trove-core::library::Library`. For these commands, `--socket` selects the host's `platform.sock`; existing management commands still use `management.sock`. `catalog init`, `create`, `link`, `get`, `lookup`, `author-works`, `tag-works`, `query`, `issues`, `delete`, `restore`, `unlink` and `restore-edge` use the shared Item API and typed query/schema contracts. No catalog protocol or SQL store is added to Management. See the repository README's public metadata catalog section for inputs and pagination.
+
+People are optional identity groups. Public site identities can author works directly, with role, source and confirmation stored on each independent relation. Private Management Account records and credential material are not catalog records.

@@ -10,8 +10,11 @@ pub enum LibraryLocation {
     Pair { pairing_id: String },
 }
 
+/// Directory UI projection of content kind and business types. Only Metadata carrying
+/// DIRECTORY_TYPE is a Folder; other Metadata cannot be navigated as a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LibraryItemKind {
+    Metadata,
     Folder,
     Document,
     Message,

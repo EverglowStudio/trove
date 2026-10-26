@@ -185,12 +185,14 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
         .into_owned();
     let file = mappings.mappings.iter().find(|m| !m.directory).unwrap();
     let root = mappings.mappings.iter().find(|m| m.directory).unwrap();
-    assert_eq!(
-        support::wait_item(&mac.files().owner(), &root.item_id)
-            .await
+    let root_item = support::wait_item(&mac.files().owner(), &root.item_id).await;
+    assert_eq!(root_item.summary.kind, ItemContentKind::Metadata);
+    assert!(
+        root_item
             .summary
-            .kind,
-        ItemKind::Folder
+            .types
+            .iter()
+            .any(|type_id| type_id == weft_core::items::DIRECTORY_TYPE)
     );
     let item = support::wait_item(&mac.files().owner(), &file.item_id).await;
     let metadata = item.summary.file.unwrap();
@@ -288,7 +290,8 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "after-reopen".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Created after both processes reopened".into(),
                 properties: Default::default(),
                 file: None,

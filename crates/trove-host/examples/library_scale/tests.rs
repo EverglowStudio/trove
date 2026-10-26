@@ -69,21 +69,24 @@ async fn real_host_typed_receipt_graph_close_strict_reopen_and_raw_rebuild() -> 
     let mutations = vec![
         ItemMutation::Create {
             temp_id: "root".into(),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![weft_core::items::DIRECTORY_TYPE.into()],
             title: "root".into(),
             properties: BTreeMap::new(),
             file: None,
         },
         ItemMutation::Create {
             temp_id: "doc".into(),
-            kind: ItemKind::Document,
+            kind: ItemContentKind::Text,
+            types: vec!["trove:document".into()],
             title: "doc".into(),
             properties: BTreeMap::new(),
             file: None,
         },
         ItemMutation::Create {
             temp_id: "file".into(),
-            kind: ItemKind::File,
+            kind: ItemContentKind::File,
+            types: Vec::new(),
             title: "file".into(),
             properties: BTreeMap::new(),
             file: Some(ItemFile {
@@ -93,6 +96,8 @@ async fn real_host_typed_receipt_graph_close_strict_reopen_and_raw_rebuild() -> 
             }),
         },
         ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: "a".into(),
             parent: ItemRef::Temp("root".into()),
             child: ItemRef::Temp("doc".into()),
@@ -101,6 +106,8 @@ async fn real_host_typed_receipt_graph_close_strict_reopen_and_raw_rebuild() -> 
             order: ItemOrderTarget::End,
         },
         ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: "b".into(),
             parent: ItemRef::Temp("root".into()),
             child: ItemRef::Temp("doc".into()),
@@ -109,6 +116,8 @@ async fn real_host_typed_receipt_graph_close_strict_reopen_and_raw_rebuild() -> 
             order: ItemOrderTarget::End,
         },
         ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: "self".into(),
             parent: ItemRef::Temp("root".into()),
             child: ItemRef::Temp("root".into()),

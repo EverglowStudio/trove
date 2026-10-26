@@ -40,19 +40,23 @@ impl Fixture {
                 mutations: vec![
                     ItemMutation::Create {
                         temp_id: "root".into(),
-                        kind: ItemKind::Folder,
+                        kind: ItemContentKind::Metadata,
+                        types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                         title: "root".into(),
                         properties: Default::default(),
                         file: None,
                     },
                     ItemMutation::Create {
                         temp_id: "file".into(),
-                        kind: ItemKind::File,
+                        kind: ItemContentKind::File,
+                        types: Vec::new(),
                         title: "offline versions".into(),
                         properties: Default::default(),
                         file: Some(initial.clone()),
                     },
                     ItemMutation::Link {
+                        relation: weft_core::items::DIRECTORY_RELATION.into(),
+                        types: Vec::new(),
                         temp_id: "link".into(),
                         parent: ItemRef::Temp("root".into()),
                         child: ItemRef::Temp("file".into()),

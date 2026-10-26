@@ -1,5 +1,5 @@
 use super::*;
-use trove_core::library::{ItemKind, ItemMutation, Library};
+use trove_core::library::{ItemContentKind, ItemMutation, Library};
 use weft_core::{files::FileStore, service::Owner};
 
 #[tokio::test]
@@ -29,7 +29,8 @@ async fn real_source_metadata_requires_the_entire_expected_item_file() {
             None,
             vec![ItemMutation::Create {
                 temp_id: "source".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: Vec::new(),
                 title: "Original".into(),
                 properties: Default::default(),
                 file: Some(expected.clone()),

@@ -2,7 +2,7 @@
 
 use futures::StreamExt;
 use std::{collections::BTreeSet, time::Duration};
-use trove_core::library::{ItemKind, ItemMutation, ItemOrderTarget, ItemRef, Library};
+use trove_core::library::{ItemContentKind, ItemMutation, ItemOrderTarget, ItemRef, Library};
 use weft_core::{
     ErrorCode,
     client::Client,
@@ -12,10 +12,16 @@ use weft_core::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
-fn create(temp: &str, kind: ItemKind, title: &str) -> ItemMutation {
+fn create(temp: &str, kind: ItemContentKind, title: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
         kind,
+        types: match kind {
+            ItemContentKind::Metadata => vec![weft_core::items::DIRECTORY_TYPE.into()],
+            ItemContentKind::Text => vec!["trove:document".into()],
+            ItemContentKind::Structured => vec!["trove:message".into()],
+            ItemContentKind::File => Vec::new(),
+        },
         title: title.into(),
         properties: Default::default(),
         file: None,
@@ -44,9 +50,11 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
             "same-command".into(),
             None,
             vec![
-                create("root", ItemKind::Folder, "Root"),
-                create("doc", ItemKind::Document, "Notes"),
+                create("root", ItemContentKind::Metadata, "Root"),
+                create("doc", ItemContentKind::Text, "Notes"),
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     order: weft_core::items::ItemOrderTarget::End,
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("root".into()),
@@ -121,7 +129,7 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
         .apply(
             "same-command".into(),
             None,
-            vec![create("doc", ItemKind::Document, "Other workspace")],
+            vec![create("doc", ItemContentKind::Text, "Other workspace")],
         )
         .await
         .unwrap();
@@ -133,7 +141,7 @@ async fn fixed_namespace_metadata_watch_and_workspace_isolation() {
             },
             command_id: "same-command".into(),
             expected_version: None,
-            mutations: vec![create("doc", ItemKind::Document, "Other application")],
+            mutations: vec![create("doc", ItemContentKind::Text, "Other application")],
         })
         .await
         .unwrap();
@@ -181,12 +189,14 @@ async fn local_metadata_preserves_entry_order_and_multiple_parents() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let library = Library::local(owner.clone(), "library-space");
     let mut mutations = vec![
-        create("root", ItemKind::Folder, "Root"),
-        create("first", ItemKind::Document, "First"),
-        create("last", ItemKind::Document, "Last"),
+        create("root", ItemContentKind::Metadata, "Root"),
+        create("first", ItemContentKind::Text, "First"),
+        create("last", ItemContentKind::Text, "Last"),
     ];
     for child in ["first", "last"] {
         mutations.push(ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: format!("{child}-edge"),
             parent: ItemRef::Temp("root".into()),
             child: ItemRef::Temp(child.into()),
@@ -238,8 +248,10 @@ async fn local_metadata_preserves_entry_order_and_multiple_parents() {
             "another-parent".into(),
             None,
             vec![
-                create("folder", ItemKind::Folder, "Favorites"),
+                create("folder", ItemContentKind::Metadata, "Favorites"),
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("folder".into()),
                     child: ItemRef::Id(first.clone()),

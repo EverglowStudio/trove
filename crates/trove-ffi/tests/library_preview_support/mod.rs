@@ -8,7 +8,7 @@ pub use range_io::RangeIo;
 
 use futures::StreamExt;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use trove_core::library::{ItemFile, ItemKind, ItemMutation, Library};
+use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, Library};
 use trove_ffi::{LibraryLocation, TroveLibrary, TroveLibraryMedia, WorkPriority};
 use trove_host::{Config, TroveHost, image_preview::TrustedImageTools};
 use weft_core::{CancellationToken, client::Client};
@@ -65,7 +65,8 @@ impl Harness {
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "source".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "Original image".into(),
                     properties: Default::default(),
                     file: Some(file.clone()),

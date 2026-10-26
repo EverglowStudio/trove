@@ -70,6 +70,7 @@ impl Writer {
             let ItemMutation::Create {
                 temp_id,
                 kind,
+                types,
                 title,
                 properties,
                 file,
@@ -86,6 +87,7 @@ impl Writer {
                 summary: ItemSummary {
                     id: id.clone(),
                     kind: *kind,
+                    types: types.clone(),
                     title: title.clone(),
                     file: file.clone(),
                     alive: true,
@@ -95,13 +97,22 @@ impl Writer {
             };
             self.item_bag.add(&expected)?;
             match kind {
-                ItemKind::Folder => self.counts.folders += 1,
-                ItemKind::Document => self.counts.documents += 1,
-                ItemKind::File => {
+                ItemContentKind::Metadata
+                    if types.iter().any(|t| t == weft_core::items::DIRECTORY_TYPE) =>
+                {
+                    self.counts.folders += 1
+                }
+                ItemContentKind::Metadata => {
+                    return Err("unexpected non-directory metadata in rooted-library".into());
+                }
+                ItemContentKind::Text => self.counts.documents += 1,
+                ItemContentKind::File => {
                     self.counts.files += 1;
                     self.counts.descriptor_bytes += file.as_ref().ok_or("file descriptor")?.size;
                 }
-                ItemKind::Message => return Err("unexpected message in rooted-library".into()),
+                ItemContentKind::Structured => {
+                    return Err("unexpected message in rooted-library".into());
+                }
             }
             if self.first_query.is_none() {
                 let at = Instant::now();
@@ -160,6 +171,8 @@ impl Writer {
                 temp_id,
                 parent: ItemRef::Id(parent),
                 child: ItemRef::Id(child),
+                relation,
+                types,
                 name,
                 properties,
                 ..
@@ -167,6 +180,10 @@ impl Writer {
             else {
                 return Err("seed link batch".into());
             };
+            check(
+                relation == weft_core::items::DIRECTORY_RELATION && types.is_empty(),
+                "seed directory relation/types",
+            )?;
             let id = result
                 .created_edges
                 .get(temp_id)
@@ -177,6 +194,8 @@ impl Writer {
                 id: id.clone(),
                 parent: parent.clone(),
                 child: child.clone(),
+                relation: relation.clone(),
+                types: types.clone(),
                 name: name.clone(),
                 properties: properties.clone(),
                 alive: true,
@@ -316,6 +335,8 @@ pub async fn run(
             batch.push((
                 index,
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: format!("entry-{index}"),
                     parent: ItemRef::Id(writer.items.get(parent)?.0),
                     child: ItemRef::Id(writer.items.get(child)?.0),

@@ -9,7 +9,9 @@ use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use std::{panic::AssertUnwindSafe, sync::Arc, sync::atomic::Ordering};
 use support::{Harness, RangeIo, Server, TOKEN, WAIT, WORKSPACE, env_path, tools};
-use trove_core::library::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef, preview::*};
+use trove_core::library::{
+    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef, preview::*,
+};
 use trove_ffi::{
     ImageViewport, LibraryCloseReport, LibraryEntry, LibraryError, LibraryFile, LibraryImagePhase,
     LibraryItemKind, LibraryThumbnailPhase as Phase, LibraryView, TroveLibrary, TroveLibraryImage,
@@ -372,7 +374,8 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
     // The same folder/alias shape as thumbnail-ui-host-01, through public Items.
     let mut mutations = vec![ItemMutation::Create {
         temp_id: "media".into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
+        types: vec![weft_core::items::DIRECTORY_TYPE.into()],
         title: "Library derivation ROI sources".into(),
         properties: Default::default(),
         file: None,
@@ -382,6 +385,8 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
         .enumerate()
     {
         mutations.push(ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: format!("small-{index}"),
             parent: ItemRef::Temp("media".into()),
             child: ItemRef::Id(small.clone()),
@@ -391,6 +396,8 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
         });
     }
     mutations.push(ItemMutation::Link {
+        relation: weft_core::items::DIRECTORY_RELATION.into(),
+        types: Vec::new(),
         temp_id: "large".into(),
         parent: ItemRef::Temp("media".into()),
         child: ItemRef::Id(large),

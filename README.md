@@ -22,11 +22,34 @@ See [the media binding contract](crates/trove-ffi/README.md), [media UI contract
 
 `trove_core::library::Library::new(client, workspace_id)` uses the fixed `trove` application namespace. `apply(command_id, expected_version, mutations)` accepts Weft's typed `ItemMutation` values, including titles, JSON properties and `Link`/`Unlink`; document body text uses the independent Item body API. `get`, `children`, `parents`, `state` and `watch` delegate to the typed Client API over the existing direct, IPC or Connect transport. There is no application namespace override or second business protocol.
 
-`children(None, after, limit)` lists graph roots. Supplying a parent lists its direct children; `parents` queries the reverse direction. Cursors are opaque and scoped to the original query. These queries never recursively expand all graph paths. Adding a `Link` gives an existing Item another parent without changing its identity or deleting its previous links. Metadata synchronization alone does not imply that this node has the file bytes.
+`children(None, after, limit)` lists directory roots. Supplying a parent lists its direct directory children; `parents` queries the reverse directory direction. These views use `weft:directory_entry`; Metadata appears in them only when it carries `weft:directory`. Other catalog relations cannot hide a directory root or appear as file parents. Cursors are opaque and scoped to the original query. These queries never recursively expand all graph paths. Adding a `Link` gives an existing Item another relation without changing its identity or deleting its previous links. Metadata synchronization alone does not imply that this node has the file bytes.
 
 `watch()` is an owned Rust stream of `Result<ItemSpaceState, ConnectError>`. It follows the borrowed Client's lifetime. Dropping a Library does not close the Client or Owner.
 
-Item and Entry IDs are canonical UUID strings. `Link` requires an explicit Entry `name` and an `ItemOrderTarget`: `Start`, `End`, `Before { edge_id }`, or `After { edge_id }`. The Entry name is independent of the Item title. `SetEdgeName` changes that name, `MoveEdge` changes its parent, and `ReorderEdge { edge_id, order }` changes only its position within its parent. The same Item can have a different name and order under another parent. `children(Some(parent), ...)` returns the replicated order from SQL and exposes each edge's canonical uppercase hex `position`. Roots have no manual sequence, and `parents` remains an identity listing. Cursors are live keysets; restart pagination on a watch change rather than assuming a snapshot survives reordering.
+Item and Edge IDs are canonical UUID strings. Content capabilities are `ItemContentKind::{Metadata, Text, Structured, File}`; business types are independent `types` on Items and Edges. `Link` requires a `relation`, `types`, Entry `name` and an `ItemOrderTarget`: `Start`, `End`, `Before { edge_id }`, or `After { edge_id }`. Use `DIRECTORY_RELATION` for file entries. The Entry name is independent of the Item title. `SetEdgeName` changes that name, `MoveEdge` changes its parent, and `ReorderEdge { edge_id, order }` changes only its position within its parent and relation. The same Item can have a different name and order under another parent. `children(Some(parent), ...)` returns the replicated order from SQL and exposes each edge's canonical uppercase hex `position`. Roots have no manual sequence, and `parents` remains an identity listing. Cursors are live keysets; restart pagination on a watch change rather than assuming a snapshot survives reordering.
+
+## Public metadata catalog
+
+`Library::catalog()` exposes people, public site identities, works and tags over the same Client and Item graph. Call `initialize().await` once to install its idempotent schema Items. These are ordinary Metadata with the data types `trove:person`, `trove:public_identity`, `trove:work` and `trove:tag`; there are no catalog SQL tables or separate transport. A person and a public site identity both carry `trove:author`, so an account can author works without an inferred person. Private Management accounts and credentials are outside this API.
+
+`create(command_id, Record { type_id, title, external_id, properties })` returns the shared mutation receipt and a canonical UUID under `created_items["record"]`. `ExternalId { namespace, value }` is stored as one scalar JSON tuple to preserve the pair atomically; `lookup(type_id, external_id, after, limit)` queries that exact identity. Lookup returns a page and does not silently merge multiple matches. Stable command IDs and identical payloads make creation retries idempotent.
+
+`link(command_id, relation, source_id, target_id, Assertion { source, confirmed, role, properties })` creates an independent assertion Edge and returns its UUID under `created_edges["assertion"]`. `trove:identity` links a person to a public identity; `trove:authored` links either author type to a work and requires a role. `trove:file` links a work to an existing File Item; `trove:tagged` links a work to a tag. `trove:tag_parent` points from child tag to parent tag, and `trove:tag_alias` from alias tag to canonical tag. Sources, confirmation and roles are Edge properties, so disagreeing sources retain their own assertions and can be edited or unlinked separately.
+
+`works_by_author(author_id, role, after, limit)` and `works_by_tag(tag_id, after, limit)` use SQL filtering before pagination. The result retains each assertion Edge; two sources can therefore return the same work twice with different Edge IDs. `Library::query(ItemQuery, after, limit)` also supports reverse relations, type intersections and typed Item/Edge property filters. `schema_issues(after, limit)` provides bounded repair information after concurrent merges; ordinary queries continue to show the retained facts. Delete/restore and unlink/restore-edge use the existing `Library::apply` mutations and receipts. `record_mutation` and `assertion_mutation` build the same mutations for bounded batches with temporary references, including import jobs.
+
+The existing `trove` CLI exposes this API on the host's **platform socket**. Management commands use their existing management socket:
+
+```sh
+trove --socket /path/to/library/platform.sock catalog --workspace library init
+printf '%s\n' '{"type_id":"trove:public_identity","title":"Public author","external_id":{"namespace":"example.org","value":"author-42"}}' | \
+  trove --socket /path/to/library/platform.sock catalog --workspace library create --command-id author-42
+trove --socket /path/to/library/platform.sock catalog --workspace library lookup example.org author-42
+trove --socket /path/to/library/platform.sock catalog --workspace library author-works AUTHOR_UUID --role author --limit 64
+trove --socket /path/to/library/platform.sock catalog --workspace library tag-works TAG_UUID --limit 64
+```
+
+`catalog link --command-id ID` reads strict JSON with `relation`, `source`, `target` and `assertion` fields from stdin. `catalog query` accepts the shared typed `ItemQuery` JSON; `catalog issues` reads schema repair hints. Page commands accept `--after` and `--limit` in `1..=128`. `catalog get`, `delete`, `restore`, `unlink` and `restore-edge` use canonical IDs. Writes never infer an external retry after an unknown result; repeat the original command and payload explicitly.
 
 ## Native file and directory import
 
@@ -73,6 +96,14 @@ Additional cancellation and cleanup after observer loss reuse Weft's [durable in
 ```sh
 cargo test --locked
 cargo check --locked -p trove-core --target wasm32-unknown-unknown
+```
+
+Catalog product contracts use real SQLite, the existing host platform socket, and the actual `trove` CLI binary. They cover schema installation, public identities without people, person/identity/work/file/tag relations, separate sources, pre-pagination role filtering, reverse queries, directory isolation, deletion/restoration and reopening:
+
+```sh
+cargo test --locked -p trove-core --test catalog
+cargo test --locked -p trove-host --test catalog_product
+cargo test --locked -p trove-management --test catalog_cli
 ```
 
 The Management local import cases are ignored in ordinary test runs. After exporting both provider inputs, run them explicitly and serially; missing inputs fail the contract:

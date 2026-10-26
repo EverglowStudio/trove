@@ -21,7 +21,14 @@ pub(super) async fn prepare(
                 item_id: parent.clone(),
             })
             .await?;
-        if parent.summary.kind != weft_core::items::ItemKind::Folder || !parent.summary.alive {
+        if parent.summary.kind != weft_core::items::ItemContentKind::Metadata
+            || !parent
+                .summary
+                .types
+                .iter()
+                .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            || !parent.summary.alive
+        {
             return Err(Error::Invalid("capture destination must be a live folder"));
         }
     }

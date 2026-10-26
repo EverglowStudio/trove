@@ -1,0 +1,349 @@
+//! Public people, site identities, works and tags in the shared Item graph.
+//!
+//! Public identities are authors in their own right. A person can group identities,
+//! but catalog operations never read Management accounts or their private credentials.
+
+mod schema;
+
+use super::{Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemRef, Library};
+use serde::{Deserialize, Serialize};
+use weft_core::{
+    ConnectError,
+    items::{
+        ItemContentKind, ItemFilter, ItemOrderTarget, ItemPropertyFilter, ItemPropertyOperator,
+        ItemQuery, ItemQueryScope, ItemScalar,
+    },
+};
+
+pub const CATALOG_TYPE: &str = "trove:catalog";
+pub const AUTHOR_TYPE: &str = "trove:author";
+pub const PERSON_TYPE: &str = "trove:person";
+pub const PUBLIC_IDENTITY_TYPE: &str = "trove:public_identity";
+pub const WORK_TYPE: &str = "trove:work";
+pub const TAG_TYPE: &str = "trove:tag";
+
+pub const PERSON_IDENTITY_RELATION: &str = "trove:identity";
+pub const AUTHORED_RELATION: &str = "trove:authored";
+pub const WORK_FILE_RELATION: &str = "trove:file";
+pub const WORK_TAG_RELATION: &str = "trove:tagged";
+pub const TAG_PARENT_RELATION: &str = "trove:tag_parent";
+pub const TAG_ALIAS_RELATION: &str = "trove:tag_alias";
+
+pub const EXTERNAL_ID_PROPERTY: &str = "trove:external_id";
+pub const SOURCE_PROPERTY: &str = "trove:source";
+pub const CONFIRMED_PROPERTY: &str = "trove:confirmed";
+pub const ROLE_PROPERTY: &str = "trove:role";
+
+/// An exact public source identity. Namespace and value are stored as one scalar
+/// JSON tuple, so concurrent edits cannot splice two different identity pairs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalId {
+    pub namespace: String,
+    pub value: String,
+}
+
+impl ExternalId {
+    fn key(&self) -> Result<String, ConnectError> {
+        nonempty(&self.namespace, 1024, "external ID namespace")?;
+        nonempty(&self.value, 2048, "external ID value")?;
+        serde_json::to_string(&(&self.namespace, &self.value))
+            .map_err(|_| ConnectError::invalid_argument("invalid external identity"))
+    }
+}
+
+/// Product type IDs are data, independent of the Metadata storage capability.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub type_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub external_id: Option<ExternalId>,
+    #[serde(default)]
+    pub properties: ItemProperties,
+}
+
+/// One source's relationship assertion. Separate sources retain separate edges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assertion {
+    pub source: String,
+    pub confirmed: bool,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub properties: ItemProperties,
+}
+
+fn nonempty(value: &str, max_bytes: usize, field: &str) -> Result<(), ConnectError> {
+    if value.trim().is_empty() || value.len() > max_bytes || value.contains('\0') {
+        return Err(ConnectError::invalid_argument(format!("invalid {field}")));
+    }
+    Ok(())
+}
+
+fn reserved(properties: &ItemProperties) -> Result<(), ConnectError> {
+    if [
+        EXTERNAL_ID_PROPERTY,
+        SOURCE_PROPERTY,
+        CONFIRMED_PROPERTY,
+        ROLE_PROPERTY,
+    ]
+    .iter()
+    .any(|key| properties.contains_key(*key))
+    {
+        return Err(ConnectError::invalid_argument(
+            "catalog reserved properties require their typed fields",
+        ));
+    }
+    Ok(())
+}
+
+/// Build a bounded batch with temporary references using the normal Library::apply.
+/// Retrying the same command and payload returns its original canonical Item IDs.
+pub fn record_mutation(temp_id: String, record: Record) -> Result<ItemMutation, ConnectError> {
+    if ![PERSON_TYPE, PUBLIC_IDENTITY_TYPE, WORK_TYPE, TAG_TYPE].contains(&record.type_id.as_str())
+    {
+        return Err(ConnectError::invalid_argument(
+            "unsupported catalog record type",
+        ));
+    }
+    reserved(&record.properties)?;
+    let mut properties = record.properties;
+    if let Some(external) = record.external_id {
+        properties.insert(EXTERNAL_ID_PROPERTY.into(), external.key()?.into());
+    }
+    let mut types = vec![CATALOG_TYPE.into(), record.type_id.clone()];
+    if [PERSON_TYPE, PUBLIC_IDENTITY_TYPE].contains(&record.type_id.as_str()) {
+        types.push(AUTHOR_TYPE.into());
+    }
+    Ok(ItemMutation::Create {
+        temp_id,
+        kind: ItemContentKind::Metadata,
+        types,
+        title: record.title,
+        properties,
+        file: None,
+    })
+}
+
+/// Construct one independent source assertion for a normal shared graph batch.
+/// The installed relation definitions validate endpoint business types in storage.
+pub fn assertion_mutation(
+    temp_id: String,
+    relation: String,
+    source: ItemRef,
+    target: ItemRef,
+    assertion: Assertion,
+) -> Result<ItemMutation, ConnectError> {
+    if ![
+        PERSON_IDENTITY_RELATION,
+        AUTHORED_RELATION,
+        WORK_FILE_RELATION,
+        WORK_TAG_RELATION,
+        TAG_PARENT_RELATION,
+        TAG_ALIAS_RELATION,
+    ]
+    .contains(&relation.as_str())
+    {
+        return Err(ConnectError::invalid_argument(
+            "unsupported catalog relation",
+        ));
+    }
+    nonempty(&assertion.source, 1024, "assertion source")?;
+    reserved(&assertion.properties)?;
+    if relation == AUTHORED_RELATION && assertion.role.is_none() {
+        return Err(ConnectError::invalid_argument(
+            "authored assertions require a role",
+        ));
+    }
+    let mut properties = assertion.properties;
+    properties.insert(SOURCE_PROPERTY.into(), assertion.source.into());
+    properties.insert(CONFIRMED_PROPERTY.into(), assertion.confirmed.into());
+    if let Some(role) = assertion.role {
+        nonempty(&role, 128, "assertion role")?;
+        properties.insert(ROLE_PROPERTY.into(), role.into());
+    }
+    Ok(ItemMutation::Link {
+        temp_id,
+        parent: source,
+        child: target,
+        relation,
+        types: Vec::new(),
+        name: String::new(),
+        properties,
+        order: ItemOrderTarget::End,
+    })
+}
+
+pub(crate) fn equal(property: &str, value: ItemScalar) -> ItemPropertyFilter {
+    ItemPropertyFilter {
+        path: vec![property.into()],
+        operator: ItemPropertyOperator::Eq,
+        value,
+    }
+}
+
+/// Borrows the existing Library; it owns no database, worker or transport.
+pub struct Catalog<'a> {
+    library: &'a Library,
+}
+
+impl<'a> Catalog<'a> {
+    pub(crate) fn new(library: &'a Library) -> Self {
+        Self { library }
+    }
+
+    /// Install shared schema Items once before writing a new catalog. Idempotent.
+    pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
+        self.library
+            .apply("trove:catalog:schema:v1".into(), None, schema::mutations()?)
+            .await
+    }
+
+    pub async fn create(
+        &self,
+        command_id: String,
+        record: Record,
+    ) -> Result<ItemMutationResult, ConnectError> {
+        self.library
+            .apply(
+                command_id,
+                None,
+                vec![record_mutation("record".into(), record)?],
+            )
+            .await
+    }
+
+    pub async fn link(
+        &self,
+        command_id: String,
+        relation: String,
+        source: String,
+        target: String,
+        assertion: Assertion,
+    ) -> Result<ItemMutationResult, ConnectError> {
+        if relation == WORK_FILE_RELATION {
+            let file = self.library.get(target.clone()).await?;
+            if file.summary.kind != ItemContentKind::File {
+                return Err(ConnectError::invalid_argument(
+                    "work file target must have File content",
+                ));
+            }
+        }
+        self.library
+            .apply(
+                command_id,
+                None,
+                vec![assertion_mutation(
+                    "assertion".into(),
+                    relation,
+                    ItemRef::Id(source),
+                    ItemRef::Id(target),
+                    assertion,
+                )?],
+            )
+            .await
+    }
+
+    pub async fn get(&self, item_id: String) -> Result<Item, ConnectError> {
+        let item = self.library.get(item_id).await?;
+        if !item.summary.types.iter().any(|value| value == CATALOG_TYPE) {
+            return Err(ConnectError::not_found("item is not a catalog record"));
+        }
+        Ok(item)
+    }
+
+    /// Exact identity lookup remains paged; it never silently merges duplicate records.
+    pub async fn lookup(
+        &self,
+        type_id: Option<String>,
+        external_id: ExternalId,
+        after: String,
+        limit: u32,
+    ) -> Result<ItemList, ConnectError> {
+        let mut types = vec![CATALOG_TYPE.into()];
+        types.extend(type_id);
+        self.library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    filter: ItemFilter {
+                        types,
+                        properties: vec![equal(
+                            EXTERNAL_ID_PROPERTY,
+                            ItemScalar::String(external_id.key()?),
+                        )],
+                    },
+                    edge_filter: ItemFilter::default(),
+                },
+                after,
+                limit,
+            )
+            .await
+    }
+
+    /// Query author-role-work assertions, including authors represented only by a public identity.
+    /// Two source assertions can return the same work with different Edge IDs.
+    pub async fn works_by_author(
+        &self,
+        author_id: String,
+        role: Option<String>,
+        after: String,
+        limit: u32,
+    ) -> Result<ItemList, ConnectError> {
+        let edge_filter = match role {
+            Some(role) => {
+                nonempty(&role, 128, "author role")?;
+                vec![equal(ROLE_PROPERTY, ItemScalar::String(role))]
+            }
+            None => Vec::new(),
+        };
+        self.library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: author_id,
+                        relation: AUTHORED_RELATION.into(),
+                    },
+                    filter: ItemFilter {
+                        types: vec![WORK_TYPE.into()],
+                        properties: Vec::new(),
+                    },
+                    edge_filter: ItemFilter {
+                        types: Vec::new(),
+                        properties: edge_filter,
+                    },
+                },
+                after,
+                limit,
+            )
+            .await
+    }
+
+    pub async fn works_by_tag(
+        &self,
+        tag_id: String,
+        after: String,
+        limit: u32,
+    ) -> Result<ItemList, ConnectError> {
+        self.library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: tag_id,
+                        relation: WORK_TAG_RELATION.into(),
+                    },
+                    filter: ItemFilter {
+                        types: vec![WORK_TYPE.into()],
+                        properties: Vec::new(),
+                    },
+                    edge_filter: ItemFilter::default(),
+                },
+                after,
+                limit,
+            )
+            .await
+    }
+}

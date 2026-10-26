@@ -206,7 +206,14 @@ impl Remote {
                 }),
             )
             .await?;
-            if !item.summary.alive || item.summary.kind != weft_core::items::ItemKind::Folder {
+            if !item.summary.alive
+                || item.summary.kind != weft_core::items::ItemContentKind::Metadata
+                || !item
+                    .summary
+                    .types
+                    .iter()
+                    .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            {
                 return Err(Error::Invalid("capture destination must be a live folder"));
             }
         }

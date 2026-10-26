@@ -5,7 +5,7 @@ pub mod library;
 use std::sync::Arc;
 use weft_core::{
     client::Client,
-    items::{ApplyItems, ItemKind, ItemMutation},
+    items::{ApplyItems, ItemContentKind, ItemMutation},
 };
 use weft_ui::documents::ItemDocumentSession as SharedItemDocumentSession;
 
@@ -46,7 +46,8 @@ pub async fn create_document(
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "document".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec!["trove:document".into()],
                 title,
                 properties: Default::default(),
                 file: None,

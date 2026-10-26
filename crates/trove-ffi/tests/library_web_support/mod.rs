@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use trove_core::library::{ItemFile, ItemKind, ItemMutation, ItemRef, Library};
+use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, ItemRef, Library};
 use trove_ffi::{LibraryCloseReport, LibraryView, TroveLibrary, TroveLibraryMedia, WorkPriority};
 use weft_core::{client::Client, files::FileStore, service::Owner};
 
@@ -106,7 +106,8 @@ impl Harness {
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "Original".into(),
                     properties: Default::default(),
                     file: Some(file),

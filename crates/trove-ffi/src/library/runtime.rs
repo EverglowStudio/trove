@@ -19,7 +19,7 @@ use uniffi::async_runtime::BoxStream;
 use weft_core::client::Client;
 use weft_core::{
     CancellationToken,
-    items::{ItemEntry, ItemFile, ItemKind, ItemSpaceKey},
+    items::{ItemContentKind, ItemEntry, ItemFile, ItemSpaceKey},
 };
 
 type Result<T> = std::result::Result<T, LibraryError>;
@@ -1436,10 +1436,19 @@ pub(super) fn entry(value: ItemEntry) -> LibraryEntry {
             .unwrap_or(value.item.title),
         entry_id: value.edge.map(|edge| edge.id),
         kind: match value.item.kind {
-            ItemKind::Folder => LibraryItemKind::Folder,
-            ItemKind::Document => LibraryItemKind::Document,
-            ItemKind::Message => LibraryItemKind::Message,
-            ItemKind::File => LibraryItemKind::File,
+            ItemContentKind::Metadata
+                if value
+                    .item
+                    .types
+                    .iter()
+                    .any(|t| t == weft_core::items::DIRECTORY_TYPE) =>
+            {
+                LibraryItemKind::Folder
+            }
+            ItemContentKind::Metadata => LibraryItemKind::Metadata,
+            ItemContentKind::Text => LibraryItemKind::Document,
+            ItemContentKind::Structured => LibraryItemKind::Message,
+            ItemContentKind::File => LibraryItemKind::File,
         },
         file: value.item.file.map(|file| LibraryFile {
             hash: file.hash,

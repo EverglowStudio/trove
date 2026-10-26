@@ -12,7 +12,7 @@ use std::{
 };
 use support::*;
 use trove_core::library::preview;
-use trove_core::library::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
+use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef};
 use trove_ffi::{
     LibraryEntry, LibraryError, LibraryThumbnailPhase as Phase, LibraryView, TroveLibrary,
     TroveLibraryThumbnail,
@@ -284,7 +284,8 @@ async fn host_busy_has_no_automatic_retry_and_explicit_same_window_starts_one_ne
 async fn directory(h: &Harness, file: &ItemFile, count: usize) -> String {
     let mut changes = vec![ItemMutation::Create {
         temp_id: "folder".into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
+        types: vec![weft_core::items::DIRECTORY_TYPE.into()],
         title: "Folder".into(),
         properties: Default::default(),
         file: None,
@@ -293,12 +294,15 @@ async fn directory(h: &Harness, file: &ItemFile, count: usize) -> String {
         let name = format!("source-{index:03}");
         changes.push(ItemMutation::Create {
             temp_id: name.clone(),
-            kind: ItemKind::File,
+            kind: ItemContentKind::File,
+            types: Vec::new(),
             title: name.clone(),
             properties: Default::default(),
             file: Some(file.clone()),
         });
         changes.push(ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: format!("edge-{index}"),
             parent: ItemRef::Temp("folder".into()),
             child: ItemRef::Temp(name.clone()),
@@ -381,12 +385,15 @@ async fn root_that_gains_an_incoming_edge_is_an_explicit_missing_anchor() {
             vec![
                 ItemMutation::Create {
                     temp_id: "parent".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                     title: "Parent".into(),
                     properties: Default::default(),
                     file: None,
                 },
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("parent".into()),
                     child: ItemRef::Id(item.clone()),

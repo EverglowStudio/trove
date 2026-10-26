@@ -1,0 +1,655 @@
+//! A metadata-only file-store importer using Trove's catalog and real Item commands.
+//!
+//! CLI: inspect|import|audit|reopen --source PATH [--data-root PATH]
+//!      [--page-size 64] [--limit N]. Limit applies independently to each source table.
+//! Stdout is one redacted JSON receipt; help and generic diagnostics use stderr.
+//! Existing destinations require this importer's source-bound ownership marker.
+//! No Management, CAS, provider, mount, byte reader or availability writer is started.
+#![forbid(unsafe_code)]
+
+#[path = "metadata_import/engine.rs"]
+mod engine;
+#[path = "metadata_import/journal.rs"]
+mod journal;
+#[path = "metadata_import/mapping.rs"]
+mod mapping;
+#[path = "metadata_import/source.rs"]
+mod source;
+
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
+use trove_core::library::Library;
+use weft_core::service::Owner;
+
+#[derive(Clone, Copy, Debug)]
+struct Failure(&'static str);
+type Result<T> = std::result::Result<T, Failure>;
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Failure("encoding"))?;
+    Ok(source::hex(&Sha256::digest(bytes)))
+}
+
+#[derive(Parser)]
+#[command(
+    name = "metadata_import",
+    about = "检查、导入和核验 file-store 内容元数据"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+    #[arg(long, global = true, help = "只读源 SQLite；不读取文件正文或 CAS")]
+    source: Option<PathBuf>,
+    #[arg(long, global = true, help = "本导入器专用的新目录；inspect 不需要")]
+    data_root: Option<PathBuf>,
+    #[arg(long, global = true, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=128), help = "每页记录数，范围 1..128")]
+    page_size: u32,
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..), help = "每张表的稳定键前 N 行；仅用于有限范围验证")]
+    limit: Option<u64>,
+}
+
+#[derive(Clone, Copy, Subcommand, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Command {
+    #[command(about = "一致只读事务内检查 schema 和计数")]
+    Inspect,
+    #[command(about = "创建独立库，或继续本导入器已有的导入")]
+    Import,
+    #[command(about = "严格打开已有库，核对计数和双向关系抽样")]
+    Audit,
+    #[command(about = "在新进程严格重开已有库，执行同一核验")]
+    Reopen,
+}
+
+#[derive(Default, Serialize)]
+struct TableReport {
+    source_total: u64,
+    selected: u64,
+    entities_created: u64,
+    entities_reused: u64,
+    edges_created: u64,
+    edges_reused: u64,
+    skipped_endpoints: u64,
+    entities_sampled: u64,
+    edges_sampled: u64,
+}
+
+#[derive(Serialize)]
+struct Outcome {
+    ok: bool,
+    error: Option<&'static str>,
+}
+
+impl Outcome {
+    fn from_result(result: Result<()>) -> Self {
+        match result {
+            Ok(()) => Self {
+                ok: true,
+                error: None,
+            },
+            Err(error) => Self {
+                ok: false,
+                error: Some(error.0),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Audit {
+    items: u64,
+    edges: u64,
+    schema_items: u64,
+    ready_files: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    #[serde(skip)]
+    command: Command,
+    source_id: Option<String>,
+    workspace_id: Option<String>,
+    page_size: u32,
+    limit: Option<u64>,
+    coverage: &'static str,
+    #[serde(skip)]
+    operation: Outcome,
+    #[serde(skip)]
+    close: BTreeMap<&'static str, Outcome>,
+    tables: BTreeMap<String, TableReport>,
+    metrics: engine::Metrics,
+    audit: Option<Audit>,
+    schema: Option<BTreeMap<String, Vec<source::Column>>>,
+}
+
+#[derive(Serialize)]
+struct ResourceReport {
+    store_open_attempted: bool,
+    store_opened: Option<bool>,
+    store_closed: bool,
+    source_opened: bool,
+    source_closed: bool,
+    source_transaction_closed: bool,
+    journal_opened: bool,
+    journal_closed: bool,
+    lock_released: bool,
+}
+
+#[derive(Serialize)]
+struct Receipt<'a> {
+    schema_version: u32,
+    suite: &'static str,
+    phase: Command,
+    status: &'static str,
+    resources: ResourceReport,
+    operation: &'a Outcome,
+    cleanup: &'a BTreeMap<&'static str, Outcome>,
+    result: &'a Report,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    format: String,
+    source_id: String,
+    workspace_id: String,
+    schema_items: Option<u64>,
+}
+
+const MARKER: &str = "metadata-import.json";
+// V1 had no durable original commands and cannot safely recover unknown applies.
+const FORMAT: &str = "trove-file-store-metadata-v2";
+
+#[derive(Default)]
+struct Resources {
+    source: Option<source::Source>,
+    journal: Option<journal::Journal>,
+    owner: Option<Arc<Owner>>,
+    lock: Option<File>,
+    store_open_attempted: bool,
+}
+
+impl Resources {
+    async fn close(&mut self, report: &mut Report) {
+        if let Some(owner) = self.owner.take() {
+            report.close.insert(
+                "owner",
+                Outcome::from_result(owner.close().await.map_err(|_| Failure("owner_close"))),
+            );
+        }
+        if let Some(journal) = self.journal.take() {
+            report.close.insert(
+                "journal",
+                Outcome::from_result(
+                    journal
+                        .connection
+                        .close()
+                        .await
+                        .map_err(|_| Failure("journal_close")),
+                ),
+            );
+        }
+        if let Some(mut source) = self.source.take() {
+            if let Some(transaction) = source.transaction.take() {
+                report.close.insert(
+                    "source_transaction",
+                    Outcome::from_result(
+                        transaction
+                            .rollback()
+                            .await
+                            .map_err(|_| Failure("source_rollback")),
+                    ),
+                );
+            }
+            report.close.insert(
+                "source",
+                Outcome::from_result(
+                    source
+                        .connection
+                        .close()
+                        .await
+                        .map_err(|_| Failure("source_close")),
+                ),
+            );
+        }
+        if let Some(lock) = self.lock.take() {
+            report.close.insert(
+                "lock",
+                Outcome::from_result(lock.unlock().map_err(|_| Failure("lock_close"))),
+            );
+        }
+    }
+}
+
+fn regular(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| Failure("path"))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(Failure("path"));
+    }
+    Ok(())
+}
+
+fn create_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| Failure("destination_create"))
+}
+
+fn write_marker(root: &Path, marker: &Marker, initial: bool) -> Result<()> {
+    let path = root.join(if initial {
+        MARKER
+    } else {
+        "metadata-import.next.json"
+    });
+    let mut file = if initial {
+        create_file(&path)?
+    } else {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => regular(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Failure("destination_marker")),
+        }
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| Failure("destination_marker"))?
+    };
+    serde_json::to_writer(&mut file, marker).map_err(|_| Failure("destination_marker"))?;
+    file.sync_all().map_err(|_| Failure("destination_marker"))?;
+    if !initial {
+        fs::rename(path, root.join(MARKER)).map_err(|_| Failure("destination_marker"))?;
+    }
+    File::open(root)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| Failure("destination_marker"))
+}
+
+fn destination(
+    args: &Args,
+    resources: &mut Resources,
+    source_id: &str,
+) -> Result<(PathBuf, Option<Marker>)> {
+    let input = args
+        .data_root
+        .as_ref()
+        .ok_or(Failure("data_root_required"))?;
+    if !input.is_absolute() {
+        return Err(Failure("path"));
+    }
+    let parent = input
+        .parent()
+        .ok_or(Failure("path"))?
+        .canonicalize()
+        .map_err(|_| Failure("path"))?;
+    let root = parent.join(input.file_name().ok_or(Failure("path"))?);
+    let existing = match fs::symlink_metadata(&root) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(Failure("destination_not_owned"));
+            }
+            // Check ownership before touching a lock, SQLite file or any mounted library.
+            regular(&root.join(MARKER)).map_err(|_| Failure("destination_not_owned"))?;
+            let bytes = fs::read(root.join(MARKER)).map_err(|_| Failure("destination_marker"))?;
+            let marker: Marker =
+                serde_json::from_slice(&bytes).map_err(|_| Failure("destination_marker"))?;
+            if marker.format != FORMAT
+                || marker.source_id != source_id
+                || marker.workspace_id != source_id
+            {
+                return Err(Failure("destination_identity"));
+            }
+            if marker.schema_items.is_none() && !matches!(args.command, Command::Import) {
+                return Err(Failure("destination_incomplete"));
+            }
+            for name in ["library.sqlite", "import.sqlite", "import.lock"] {
+                regular(&root.join(name))?;
+            }
+            Some(marker)
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(args.command, Command::Import) =>
+        {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .map_err(|_| Failure("destination_create"))?;
+            None
+        }
+        _ => return Err(Failure("destination_missing")),
+    };
+    let lock = if existing.is_some() {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("import.lock"))
+            .map_err(|_| Failure("destination_lock"))?
+    } else {
+        create_file(&root.join("import.lock"))?
+    };
+    lock.try_lock().map_err(|_| Failure("destination_busy"))?;
+    resources.lock = Some(lock);
+    if existing.is_none() {
+        create_file(&root.join("library.sqlite"))?;
+        create_file(&root.join("import.sqlite"))?;
+        write_marker(
+            &root,
+            &Marker {
+                format: FORMAT.into(),
+                source_id: source_id.into(),
+                workspace_id: source_id.into(),
+                schema_items: None,
+            },
+            true,
+        )?;
+    }
+    Ok((root, existing))
+}
+
+async fn execute(
+    args: &Args,
+    resources: &mut Resources,
+    report: &mut Report,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let source_input = args.source.as_ref().ok_or(Failure("source_required"))?;
+    if !source_input.is_absolute() {
+        return Err(Failure("path"));
+    }
+    regular(source_input)?;
+    let source_path = source_input.canonicalize().map_err(|_| Failure("path"))?;
+    resources.source = Some(source::Source::new(
+        source::connect(&source_path, true).await?,
+    ));
+    let source = resources.source.as_mut().ok_or(Failure("source_open"))?;
+    source.inspect(&source_path).await?;
+    let source_id = source.source_id.clone();
+    report.source_id = Some(source_id.clone());
+    report.workspace_id = Some(source_id.clone());
+    report.tables = source
+        .counts
+        .iter()
+        .map(|(name, count)| {
+            (
+                name.clone(),
+                TableReport {
+                    source_total: *count,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    if matches!(args.command, Command::Inspect) {
+        report.schema = Some(std::mem::take(&mut source.schema));
+        return Ok(());
+    }
+    if cancel.is_cancelled() {
+        return Err(Failure("cancelled"));
+    }
+    let (root, marker) = destination(args, resources, &source_id)?;
+    let write = matches!(args.command, Command::Import);
+    resources.journal = Some(journal::Journal {
+        connection: source::connect(&root.join("import.sqlite"), !write).await?,
+    });
+    let journal = resources.journal.as_ref().ok_or(Failure("journal_open"))?;
+    let schema_complete = marker.as_ref().and_then(|marker| marker.schema_items);
+    if schema_complete.is_none() {
+        journal.initialize().await?;
+    }
+    let url = source::sqlite_url(&root.join("library.sqlite"), "rw")?;
+    resources.store_open_attempted = true;
+    resources.owner = Some(
+        if schema_complete.is_some() {
+            Owner::open_existing(&url).await
+        } else {
+            Owner::open(&url).await
+        }
+        .map_err(|_| Failure("owner_open"))?,
+    );
+    let owner = resources.owner.as_ref().ok_or(Failure("owner_open"))?;
+    let library = Library::local(owner.clone(), source_id.clone());
+    let schema_items = if let Some(schema_items) = schema_complete {
+        schema_items
+    } else {
+        let receipt = library
+            .catalog()
+            .initialize()
+            .await
+            .map_err(|_| Failure("catalog_initialize"))?;
+        if !receipt.receipt.durable || !receipt.receipt.applied {
+            return Err(Failure("catalog_initialize"));
+        }
+        let schema_items = receipt.created_items.len() as u64;
+        let marker = Marker {
+            format: FORMAT.into(),
+            source_id: source_id.clone(),
+            workspace_id: source_id.clone(),
+            schema_items: Some(schema_items),
+        };
+        write_marker(&root, &marker, false)?;
+        schema_items
+    };
+    engine::Engine {
+        source: resources.source.as_ref().ok_or(Failure("source_open"))?,
+        journal,
+        library: &library,
+        page_size: args.page_size,
+        limit: args.limit,
+        write,
+        cancel,
+    }
+    .run_measured(&mut report.tables, &mut report.metrics)
+    .await?;
+    let state = library.state().await.map_err(|_| Failure("state_audit"))?;
+    let (entities, edges) = journal.counts().await?;
+    report.audit = Some(Audit {
+        items: state.item_count,
+        edges: state.edge_count,
+        schema_items,
+        ready_files: None,
+    });
+    if state.pending != 0
+        || state.item_count != entities + schema_items
+        || state.edge_count != edges
+    {
+        return Err(Failure("count_audit"));
+    }
+    if args.limit.is_none() {
+        let selected_entities: u64 = report
+            .tables
+            .values()
+            .map(|table| table.entities_created + table.entities_reused)
+            .sum();
+        let selected_edges: u64 = report
+            .tables
+            .values()
+            .map(|table| table.edges_created + table.edges_reused)
+            .sum();
+        if selected_entities != entities || selected_edges != edges {
+            return Err(Failure("source_changed"));
+        }
+    }
+    let space = library.space();
+    let ready_files = owner
+        .storage(move |store| {
+            Box::pin(async move {
+                let mut after = String::new();
+                let mut ready = 0_u64;
+                loop {
+                    let page = store
+                        .item_local_files(&space, &after, 128)
+                        .await
+                        .map_err(|_| {
+                            weft_core::ConnectError::internal("availability audit failed")
+                        })?;
+                    ready += page
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.status == weft_storage::items::LocalFileStatus::Ready)
+                        .count() as u64;
+                    if !page.has_more {
+                        break;
+                    }
+                    if page.through == after {
+                        return Err(weft_core::ConnectError::internal(
+                            "availability cursor did not advance",
+                        ));
+                    }
+                    after = page.through;
+                }
+                Ok(ready)
+            })
+        })
+        .await
+        .map_err(|_| Failure("availability_audit"))?;
+    if let Some(audit) = &mut report.audit {
+        audit.ready_files = Some(ready_files);
+    }
+    if ready_files != 0 {
+        return Err(Failure("unexpected_ready_files"));
+    }
+    let issues = library
+        .schema_issues(String::new(), 1)
+        .await
+        .map_err(|_| Failure("schema_audit"))?;
+    if !issues.entries.is_empty() || issues.has_more {
+        return Err(Failure("schema_audit"));
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                eprint!("{error}");
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("metadata import: invalid arguments; use --help");
+            return ExitCode::from(2);
+        }
+    };
+    if args.source.is_none()
+        || (!matches!(args.command, Command::Inspect) && args.data_root.is_none())
+    {
+        eprintln!("metadata import: required option missing; use --help");
+        return ExitCode::from(2);
+    }
+    let mut report = Report {
+        command: args.command,
+        source_id: None,
+        workspace_id: None,
+        page_size: args.page_size,
+        limit: args.limit,
+        coverage: if args.limit.is_some() {
+            "limited"
+        } else {
+            "full"
+        },
+        operation: Outcome {
+            ok: false,
+            error: Some("not_started"),
+        },
+        close: BTreeMap::new(),
+        tables: BTreeMap::new(),
+        metrics: engine::Metrics::default(),
+        audit: None,
+        schema: None,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancelled = cancel.clone();
+    let signal = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut terminate) => Some(tokio::spawn(async move {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            cancelled.cancel();
+        })),
+        Err(_) => None,
+    };
+    let mut resources = Resources::default();
+    let operation = if signal.is_some() {
+        execute(&args, &mut resources, &mut report, &cancel).await
+    } else {
+        Err(Failure("signal_setup"))
+    };
+    report.operation = Outcome::from_result(operation);
+    let store_opened = if resources.owner.is_some() {
+        Some(true)
+    } else if resources.store_open_attempted {
+        None
+    } else {
+        Some(false)
+    };
+    let mut resource_report = ResourceReport {
+        store_open_attempted: resources.store_open_attempted,
+        store_opened,
+        store_closed: !resources.store_open_attempted,
+        source_opened: resources.source.is_some(),
+        source_closed: false,
+        source_transaction_closed: false,
+        journal_opened: resources.journal.is_some(),
+        journal_closed: false,
+        lock_released: false,
+    };
+    resources.close(&mut report).await;
+    if let Some(signal) = signal {
+        signal.abort();
+        let _ = signal.await;
+    }
+    let ok = report.operation.ok && report.close.values().all(|close| close.ok);
+    if !ok {
+        eprintln!("metadata import: operation or close failed; see structured receipt");
+    }
+    let closed = |name| report.close.get(name).is_none_or(|outcome| outcome.ok);
+    if store_opened == Some(true) {
+        resource_report.store_closed = closed("owner");
+    }
+    resource_report.source_closed = closed("source");
+    resource_report.source_transaction_closed = closed("source_transaction");
+    resource_report.journal_closed = closed("journal");
+    resource_report.lock_released = closed("lock");
+    let receipt = Receipt {
+        schema_version: 1,
+        suite: "metadata_import",
+        phase: report.command,
+        status: if ok { "passed" } else { "failed" },
+        resources: resource_report,
+        operation: &report.operation,
+        cleanup: &report.close,
+        result: &report,
+    };
+    let mut stdout = std::io::stdout().lock();
+    if serde_json::to_writer(&mut stdout, &receipt).is_err()
+        || writeln!(stdout).is_err()
+        || stdout.flush().is_err()
+    {
+        eprintln!("metadata import: receipt output failed");
+        return ExitCode::FAILURE;
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

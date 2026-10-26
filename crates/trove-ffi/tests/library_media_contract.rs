@@ -6,7 +6,7 @@ mod support;
 use futures::{FutureExt, StreamExt};
 use std::{collections::BTreeSet, time::Duration};
 use support::*;
-use trove_core::library::{ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
+use trove_core::library::{ItemContentKind, ItemMutation, ItemOrderTarget, ItemRef};
 use trove_ffi::*;
 
 #[tokio::test]
@@ -17,7 +17,27 @@ async fn rust_page_is_bounded_and_watch_restarts_the_current_query() {
         .apply(
             h.command(),
             None,
-            vec![create("folder", ItemKind::Folder, "Folder")],
+            vec![
+                create("folder", ItemContentKind::Metadata, "Folder"),
+                ItemMutation::Create {
+                    temp_id: "person".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec!["trove:person".into()],
+                    title: "Catalog person".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "catalog-reference".into(),
+                    parent: ItemRef::Temp("person".into()),
+                    child: ItemRef::Temp("folder".into()),
+                    relation: "trove:reference".into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
         )
         .await
         .unwrap();
@@ -25,8 +45,10 @@ async fn rust_page_is_bounded_and_watch_restarts_the_current_query() {
     let mut mutations = Vec::new();
     for index in 0..65 {
         let name = format!("entry-{index:02}");
-        mutations.push(create(&name, ItemKind::Document, &name));
+        mutations.push(create(&name, ItemContentKind::Text, &name));
         mutations.push(ItemMutation::Link {
+            relation: weft_core::items::DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: format!("edge-{index}"),
             parent: ItemRef::Id(folder.clone()),
             child: ItemRef::Temp(name.clone()),
@@ -38,6 +60,8 @@ async fn rust_page_is_bounded_and_watch_restarts_the_current_query() {
     let added = h.library.apply(h.command(), None, mutations).await.unwrap();
     let product = h.product().await;
     assert_eq!(product.snapshot().entries.len(), 1);
+    assert_eq!(product.snapshot().entries[0].item_id, folder);
+    assert_eq!(product.snapshot().entries[0].kind, LibraryItemKind::Folder);
     product.show_directory(Some(folder.clone())).await.unwrap();
     let first = product.snapshot();
     assert_eq!(first.entries.len(), LIBRARY_PAGE_SIZE as usize);
@@ -102,6 +126,8 @@ async fn rust_page_is_bounded_and_watch_restarts_the_current_query() {
             h.command(),
             None,
             vec![ItemMutation::Link {
+                relation: weft_core::items::DIRECTORY_RELATION.into(),
+                types: Vec::new(),
                 temp_id: "alias".into(),
                 parent: ItemRef::Id(folder),
                 child: ItemRef::Id(duplicate.clone()),

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use trove_host::{Config, TroveHost};
-use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
 fn library(root: &Path) -> Config {
     Config {
@@ -57,7 +57,8 @@ async fn actual_fskit_mount_write_old_fd_close_and_strict_reopen() {
             None,
             &[ItemMutation::Create {
                 temp_id: "root".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Native files".into(),
                 properties: Default::default(),
                 file: None,

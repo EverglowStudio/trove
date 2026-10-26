@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 use trove_core::library::{
-    ItemFile, ItemKind, ItemMutation, Library,
+    ItemContentKind, ItemFile, ItemMutation, Library,
     preview::{PreviewFailureCode as Code, ThumbnailRequest},
 };
 use trove_host::{Config, TroveHost, image_preview::TrustedImageTools};
@@ -98,7 +98,8 @@ os.execv(real,[real]+args)
             None,
             vec![ItemMutation::Create {
                 temp_id: "original".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: Vec::new(),
                 title: "Original image".into(),
                 properties: Default::default(),
                 file: Some(expected.clone()),
@@ -233,7 +234,8 @@ async fn exact_original_external_cas_real_png_and_durable_reuse_share_host_resou
             None,
             vec![ItemMutation::Create {
                 temp_id: "original".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: Vec::new(),
                 title: "Original image".into(),
                 properties: Default::default(),
                 file: Some(expected.clone()),

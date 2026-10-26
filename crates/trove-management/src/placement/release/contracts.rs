@@ -164,7 +164,8 @@ fn selected_other_space_and_tombstones_are_not_self_exemptions() {
     let item = Item {
         summary: ItemSummary {
             id: file.item_id.clone(),
-            kind: ItemKind::File,
+            kind: ItemContentKind::File,
+            types: Vec::new(),
             title: "fixture".into(),
             file: Some(file.file.clone()),
             alive: true,
@@ -343,7 +344,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
         revision: 1,
         item_id: file.item_id.clone(),
         source_version: file.target.version.clone(),
-        kind: ItemKind::File,
+        kind: ItemContentKind::File,
         file: Some(file.file.clone()),
     };
     let job = JobSnapshot {

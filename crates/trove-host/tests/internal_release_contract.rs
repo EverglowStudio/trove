@@ -503,7 +503,7 @@ async fn explicit_external_initialize_and_open_refuse_even_at_the_internal_spell
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_reference_refusal_reopens_complete_prepared_and_still_refuses_fresh_release() {
-    use weft_core::items::{ApplyItems, ItemKind, ItemMutation, ItemSpaceKey};
+    use weft_core::items::{ApplyItems, ItemContentKind, ItemMutation, ItemSpaceKey};
 
     let mut f = Fixture::new(false, false, None).await;
     let key = f.request.artifact.key.clone();
@@ -523,7 +523,8 @@ async fn shared_reference_refusal_reopens_complete_prepared_and_still_refuses_fr
                 expected_version: None,
                 mutations: vec![ItemMutation::Create {
                     temp_id: "shared".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "retained shared reference".into(),
                     properties: Default::default(),
                     file: Some(output.file.clone()),

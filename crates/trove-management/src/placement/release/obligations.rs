@@ -4,7 +4,7 @@ use crate::{Error, ManagementStore, Result, placement::*};
 use sea_orm::DatabaseTransaction;
 use weft_storage::{
     Store,
-    items::{Item, ItemFileObligations, ItemKind, LocalFileStatus},
+    items::{Item, ItemContentKind, ItemFileObligations, LocalFileStatus},
     jobs::{
         JobFileObligations, JobRecord, JobState, JobStore, JobTargetFileObligation,
         JobTargetFileRole, PublicationObject,
@@ -56,7 +56,7 @@ pub(super) async fn check(
 fn exact_item(item: &Item, file: &PublishedFile) -> bool {
     item.summary.id == file.item_id
         && item.summary.alive
-        && item.summary.kind == ItemKind::File
+        && item.summary.kind == ItemContentKind::File
         && item.summary.file.as_ref() == Some(&file.file)
 }
 
@@ -107,7 +107,7 @@ fn exact_object(object: &PublicationObject, file: &PublishedFile) -> bool {
         && object.reference.target_key == file.target_key
         && object.item_id == file.item_id
         && object.source_version == file.target.version
-        && object.kind == ItemKind::File
+        && object.kind == ItemContentKind::File
         && object.file.as_ref() == Some(&file.file)
         && object.revision != 0
 }

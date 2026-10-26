@@ -143,10 +143,10 @@ impl From<OperationPublication> for a::ExternalPublication {
 impl From<j::PublicationObject> for a::PublicationObject {
     fn from(v: j::PublicationObject) -> Self {
         let kind = match v.kind {
-            i::ItemKind::Folder => 1,
-            i::ItemKind::Document => 2,
-            i::ItemKind::Message => 3,
-            i::ItemKind::File => 4,
+            i::ItemContentKind::Metadata => 1,
+            i::ItemContentKind::Text => 2,
+            i::ItemContentKind::Structured => 3,
+            i::ItemContentKind::File => 4,
         };
         Self {
             reference: Some(v.reference.into()).into(),

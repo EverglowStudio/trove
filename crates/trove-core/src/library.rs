@@ -1,5 +1,6 @@
 //! Typed Item metadata in Trove's fixed application namespace.
 
+pub mod catalog;
 pub mod preview;
 pub mod remux;
 
@@ -7,13 +8,13 @@ use futures::stream::BoxStream;
 use weft_core::{
     ConnectError,
     client::Client,
-    items::{ApplyItems, ChildrenWindow, GetItem, ListItems},
+    items::{ApplyItems, ChildrenWindow, GetItem, ListItems, PageItemSchemaIssues, QueryItems},
 };
 
 pub use weft_core::items::{
-    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemEdge, ItemEntry, ItemFile, ItemKind, ItemList,
-    ItemMutation, ItemMutationResult, ItemOrderTarget, ItemProperties, ItemRef, ItemSpaceKey,
-    ItemSpaceState, ItemSummary, ItemVersion,
+    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemContentKind, ItemEdge, ItemEntry, ItemFile,
+    ItemList, ItemMutation, ItemMutationResult, ItemOrderTarget, ItemProperties, ItemQuery,
+    ItemRef, ItemSchemaIssueList, ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
@@ -45,6 +46,43 @@ impl Library {
 
     pub fn space(&self) -> ItemSpaceKey {
         self.space.clone()
+    }
+
+    /// Public catalog metadata over this library's existing Client and lifetime.
+    pub fn catalog(&self) -> catalog::Catalog<'_> {
+        catalog::Catalog::new(self)
+    }
+
+    /// Filter types, relations and typed properties in SQL before keyset pagination.
+    pub async fn query(
+        &self,
+        query: ItemQuery,
+        after: String,
+        limit: u32,
+    ) -> Result<ItemList, ConnectError> {
+        self.client
+            .item_query(QueryItems {
+                space: self.space(),
+                query,
+                after,
+                limit,
+            })
+            .await
+    }
+
+    /// Read converged schema issues without hiding the underlying graph facts.
+    pub async fn schema_issues(
+        &self,
+        after: String,
+        limit: u32,
+    ) -> Result<ItemSchemaIssueList, ConnectError> {
+        self.client
+            .item_schema_issues(PageItemSchemaIssues {
+                space: self.space(),
+                after,
+                limit,
+            })
+            .await
     }
 
     /// Create or edit folders, documents, files and graph edges using the shared typed contract.

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use support::*;
-use trove_core::library::{ItemKind, ItemMutation, ItemOrderTarget, ItemRef, Library};
+use trove_core::library::{ItemContentKind, ItemMutation, ItemOrderTarget, ItemRef, Library};
 use trove_ffi::{
     LibraryError, LibraryRangeIoError, MediaError, ReadChannel, Representation, SourceIdentity,
     TroveLibrary, WorkPriority,
@@ -27,7 +27,8 @@ async fn authenticated_directory_pages_and_child_entries_come_from_real_client()
     for n in 0..66 {
         mutations.push(ItemMutation::Create {
             temp_id: format!("folder-{n}"),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![weft_core::items::DIRECTORY_TYPE.into()],
             title: format!("Folder {n}"),
             properties: Default::default(),
             file: None,
@@ -40,6 +41,8 @@ async fn authenticated_directory_pages_and_child_entries_come_from_real_client()
             h.command(),
             None,
             vec![ItemMutation::Link {
+                relation: weft_core::items::DIRECTORY_RELATION.into(),
+                types: Vec::new(),
                 temp_id: "entry".into(),
                 parent: ItemRef::Id(folder.clone()),
                 child: ItemRef::Id(item.clone()),

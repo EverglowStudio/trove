@@ -1,6 +1,6 @@
 use super::*;
 use weft_storage::{
-    items::ItemKind,
+    items::ItemContentKind,
     jobs::{PublicationEffect as IngestPublicationEffect, TargetSnapshot},
 };
 
@@ -188,6 +188,13 @@ fn proof(
         .intent
         .clone()
         .ok_or(Error::Evidence("ingest target has no content intent"))?;
+    // The original provider target determines directory semantics. A publication
+    // receipt's content kind alone does not identify an arbitrary Item as a folder.
+    let expected_content_kind = if target.source.directory {
+        ItemContentKind::Metadata
+    } else {
+        ItemContentKind::File
+    };
     if terminal.key != request.key
         || terminal.request_digest != request.digest()?
         || target.key != target.source.key()
@@ -198,7 +205,7 @@ fn proof(
         || publication.object.revision == 0
         || publication.object.source_version != target.source.version
         || publication.object.file != intent.file
-        || target.source.directory != (publication.object.kind == ItemKind::Folder)
+        || publication.object.kind != expected_content_kind
         || target.source.directory && !target.enumerated
     {
         return Err(Error::Evidence("invalid original ingest target proof"));

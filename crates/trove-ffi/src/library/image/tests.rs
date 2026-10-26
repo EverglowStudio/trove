@@ -7,7 +7,7 @@ use crate::{
 use futures::{StreamExt, poll};
 use std::{path::PathBuf, time::Duration};
 use trove_core::library::preview::{PreviewOperation, PreviewRequest, ThumbnailRequest};
-use trove_core::library::{ItemKind, ItemMutation, ItemRef, Library};
+use trove_core::library::{ItemContentKind, ItemMutation, ItemRef, Library};
 use trove_host::{Config, TroveHost};
 use weft_media::{ResourceKind, WorkPriority};
 
@@ -59,7 +59,8 @@ impl Fixture {
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "original".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "Original".into(),
                     properties: Default::default(),
                     file: Some(file.clone()),
@@ -270,7 +271,8 @@ async fn only_latest_watch_validation_clears_pending_and_navigation_is_separate(
             None,
             vec![ItemMutation::Create {
                 temp_id: "output".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: Vec::new(),
                 title: "Published output".into(),
                 properties: Default::default(),
                 file: Some(fixture.file.clone()),

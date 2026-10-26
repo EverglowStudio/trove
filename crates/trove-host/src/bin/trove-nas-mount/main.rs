@@ -192,7 +192,14 @@ async fn wait_root(host: &TroveHost, config: &config::Config) -> Result<()> {
                     })
                     .await
                 {
-                    Ok(item) if item.summary.kind == weft_core::items::ItemKind::Folder => {
+                    Ok(item)
+                        if item.summary.kind == weft_core::items::ItemContentKind::Metadata
+                            && item
+                                .summary
+                                .types
+                                .iter()
+                                .any(|t| t == weft_core::items::DIRECTORY_TYPE) =>
+                    {
                         return Ok(());
                     }
                     Ok(_) => return Err(Error::Invalid("mount root must be an existing folder")),

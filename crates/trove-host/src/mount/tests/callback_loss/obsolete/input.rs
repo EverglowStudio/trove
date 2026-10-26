@@ -54,12 +54,15 @@ pub(super) async fn seed(host: &TroveHost, config: &Config, base: &Path) -> Resu
             mutations: vec![
                 ItemMutation::Create {
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
                     title: "Obsolete callback".into(),
                     properties: Default::default(),
                     file: Some(old_file.clone()),
                 },
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "edge".into(),
                     parent: ItemRef::Id(config.root_item_id.clone()),
                     child: ItemRef::Temp("file".into()),

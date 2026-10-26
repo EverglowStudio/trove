@@ -4,7 +4,7 @@ use crate::Error;
 use uuid::Uuid;
 use weft_storage::{
     Store,
-    items::{ItemFile, ItemKind, ItemMutation, ItemSpaceKey},
+    items::{ItemContentKind, ItemFile, ItemMutation, ItemSpaceKey},
     jobs::{
         CompletedJobReceipt, JobKey, JobRecord, JobState, JobStore, PublicationEffect,
         SourceTarget, SubmitJob, TargetSnapshot,
@@ -27,7 +27,8 @@ async fn request(store: &Store, file: Option<&ItemFile>) -> SubmitJob {
             None,
             &[ItemMutation::Create {
                 temp_id: "parent".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Parent".into(),
                 properties: Default::default(),
                 file: None,

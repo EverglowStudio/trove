@@ -25,7 +25,7 @@ use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
 use weft_plugin_sdk::{MAX_CHUNK_BYTES, PLUGIN_SLOTS, ReadRequest, ResolveRequest};
 use weft_storage::{
     Store,
-    items::{ItemKind, ItemMutation, ItemSpaceKey, LocalFileStatus},
+    items::{ItemContentKind, ItemMutation, ItemSpaceKey, LocalFileStatus},
     jobs::JobStore,
 };
 
@@ -221,7 +221,8 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
             None,
             &[ItemMutation::Create {
                 temp_id: "parent".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Container".into(),
                 properties: Default::default(),
                 file: None,
@@ -354,7 +355,12 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
     );
     for name in ["empty", "other-empty"] {
         let item = &by_name[name];
-        assert_eq!(item.kind, ItemKind::Folder);
+        assert_eq!(item.kind, ItemContentKind::Metadata);
+        assert!(
+            item.types
+                .iter()
+                .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+        );
         assert!(
             h.platform
                 .item_children(&space(), Some(&item.id), "", 128)
@@ -374,7 +380,14 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
             .unwrap();
         for entry in &page.entries {
             assert!(children.insert(entry.item.title.clone()));
-            assert_eq!(entry.item.kind, ItemKind::Folder);
+            assert_eq!(entry.item.kind, ItemContentKind::Metadata);
+            assert!(
+                entry
+                    .item
+                    .types
+                    .iter()
+                    .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            );
         }
         if !page.has_more {
             break;
@@ -625,7 +638,14 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
     assert_eq!(published.mappings[0].remote_id, resolved.remote_id);
     let root = &published.mappings[0].item_id;
     let root_item = h.platform.item_get(&space(), root).await.unwrap().unwrap();
-    assert_eq!(root_item.summary.kind, ItemKind::Folder);
+    assert_eq!(root_item.summary.kind, ItemContentKind::Metadata);
+    assert!(
+        root_item
+            .summary
+            .types
+            .iter()
+            .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+    );
     let items = h.platform.item_state(&space()).await.unwrap();
     assert_eq!(items.item_count, 1);
     let jobs = JobStore::new(&h.platform);

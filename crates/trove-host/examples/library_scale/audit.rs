@@ -93,9 +93,20 @@ async fn projection(
             digest.update(serde_json::to_vec(&item)?);
             digest.update(b"\n");
             match item.summary.kind {
-                ItemKind::Folder => out.counts.folders += 1,
-                ItemKind::Document => out.counts.documents += 1,
-                ItemKind::File => {
+                ItemContentKind::Metadata
+                    if item
+                        .summary
+                        .types
+                        .iter()
+                        .any(|t| t == weft_core::items::DIRECTORY_TYPE) =>
+                {
+                    out.counts.folders += 1
+                }
+                ItemContentKind::Metadata => {
+                    return Err("unexpected non-directory metadata in fixed corpus".into());
+                }
+                ItemContentKind::Text => out.counts.documents += 1,
+                ItemContentKind::File => {
                     out.counts.files += 1;
                     out.counts.descriptor_bytes += item
                         .summary
@@ -104,9 +115,15 @@ async fn projection(
                         .ok_or("audited file descriptor missing")?
                         .size;
                 }
-                ItemKind::Message => return Err("unexpected audited message".into()),
+                ItemContentKind::Structured => return Err("unexpected audited message".into()),
             }
-            if item.summary.kind != ItemKind::Folder {
+            if item.summary.kind != ItemContentKind::Metadata
+                || !item
+                    .summary
+                    .types
+                    .iter()
+                    .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            {
                 continue;
             }
             let mut after = String::new();
@@ -121,6 +138,8 @@ async fn projection(
                     check(
                         edge.parent == item.summary.id
                             && edge.child == entry.item.id
+                            && edge.relation == weft_core::items::DIRECTORY_RELATION
+                            && edge.types.is_empty()
                             && edge.visible
                             && edge.alive
                             && entry.item.alive

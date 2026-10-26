@@ -1263,7 +1263,7 @@ async fn mounted_contract(
 // Keep setup fallible too, so a root mutation failure still reaches Host close.
 // The existing shared config helper unwraps that operation before returning.
 async fn fixture_config(host: &TroveHost, path: PathBuf) -> Result<Config> {
-    use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+    use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
     let space = ItemSpaceKey {
         app_id: "trove".into(),
         workspace_id: "mount-contract".into(),
@@ -1277,7 +1277,8 @@ async fn fixture_config(host: &TroveHost, path: PathBuf) -> Result<Config> {
             None,
             &[ItemMutation::Create {
                 temp_id: "root".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                 title: "Root".into(),
                 properties: Default::default(),
                 file: None,

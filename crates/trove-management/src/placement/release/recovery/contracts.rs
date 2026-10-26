@@ -170,7 +170,8 @@ async fn selected_other_hash_reference_and_compacted_ingest_refuse_without_empty
                         None,
                         &[ItemMutation::Create {
                             temp_id: "other".into(),
-                            kind: ItemKind::File,
+                            kind: ItemContentKind::File,
+                            types: Vec::new(),
                             title: "other reference".into(),
                             properties: Default::default(),
                             file: Some(file.file.clone()),
@@ -401,7 +402,8 @@ async fn complete_reopen_retains_selected_and_shared_obligations_without_changin
                     None,
                     &[ItemMutation::Create {
                         temp_id: "shared".into(),
-                        kind: ItemKind::File,
+                        kind: ItemContentKind::File,
+                        types: Vec::new(),
                         title: "retained shared reference".into(),
                         properties: Default::default(),
                         file: Some(file.file.clone()),

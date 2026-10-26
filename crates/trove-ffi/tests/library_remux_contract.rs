@@ -837,7 +837,7 @@ async fn probe_foreground_yields_existing_thumbnail_and_waits_for_its_eof() {
 
 #[tokio::test]
 async fn moving_source_out_of_admitted_root_window_cancels_without_changing_its_file() {
-    use trove_core::library::{ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
+    use trove_core::library::{ItemContentKind, ItemMutation, ItemOrderTarget, ItemRef};
     let h = Harness::open().await;
     let (item, file) = h.original().await;
     let step = Step::default();
@@ -855,12 +855,15 @@ async fn moving_source_out_of_admitted_root_window_cancels_without_changing_its_
             vec![
                 ItemMutation::Create {
                     temp_id: "folder".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
                     title: "Moved".into(),
                     properties: Default::default(),
                     file: None,
                 },
                 ItemMutation::Link {
+                    relation: weft_core::items::DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "edge".into(),
                     parent: ItemRef::Temp("folder".into()),
                     child: ItemRef::Id(item.clone()),

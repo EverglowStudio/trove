@@ -77,22 +77,41 @@ pub async fn projection(owner: &Arc<Owner>, corpus: &Corpus, stop: &Stop) -> Res
             hash.update(serde_json::to_vec(&item)?);
             hash.update(b"\n");
             match item.summary.kind {
-                ItemKind::Folder => out.folders += 1,
-                ItemKind::Document => {
+                ItemContentKind::Metadata
+                    if item
+                        .summary
+                        .types
+                        .iter()
+                        .any(|t| t == weft_core::items::DIRECTORY_TYPE) =>
+                {
+                    out.folders += 1
+                }
+                ItemContentKind::Metadata => {
+                    return Err("unexpected non-directory metadata in fixed corpus".into());
+                }
+                ItemContentKind::Text => {
                     out.documents += 1;
                     check(
                         item.body_ref.as_deref() == Some(item.summary.id.as_str()),
                         "body identity",
                     )?;
                 }
-                ItemKind::File => {
+                ItemContentKind::File => {
                     out.files += 1;
                     out.descriptor_bytes +=
                         item.summary.file.as_ref().ok_or("file descriptor")?.size;
                 }
-                ItemKind::Message => return Err("unexpected message in fixed corpus".into()),
+                ItemContentKind::Structured => {
+                    return Err("unexpected message in fixed corpus".into());
+                }
             }
-            if item.summary.kind != ItemKind::Folder {
+            if item.summary.kind != ItemContentKind::Metadata
+                || !item
+                    .summary
+                    .types
+                    .iter()
+                    .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            {
                 continue;
             }
             let mut after = String::new();
@@ -107,6 +126,8 @@ pub async fn projection(owner: &Arc<Owner>, corpus: &Corpus, stop: &Stop) -> Res
                     check(
                         edge.parent == item.summary.id
                             && edge.child == entry.item.id
+                            && edge.relation == weft_core::items::DIRECTORY_RELATION
+                            && edge.types.is_empty()
                             && edge.alive
                             && edge.visible
                             && entry.item.alive

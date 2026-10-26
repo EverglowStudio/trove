@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
 };
-use weft_core::items::{ItemFile, ItemKind, ItemMutation, ItemProperties};
+use weft_core::items::{ItemContentKind, ItemFile, ItemMutation, ItemProperties};
 
 pub const MANIFEST_SHA: &str = "0a409f6481e8f4fc4a4f067adb0f1cbf9a58fbdf51ac5dc5e504c2e9bd18ca91";
 pub const ITEM_SHA: &str = "cdec89b4174c19ec7e8e6d3b59234b4fa5ded634817ae29ea3ede86e5ebe48e3";
@@ -54,17 +54,17 @@ pub fn ordinal(id: &str) -> Result<u64> {
 impl InputItem {
     pub fn mutation(&self) -> Result<ItemMutation> {
         let kind = match self.kind.as_str() {
-            "folder" => ItemKind::Folder,
-            "document" => ItemKind::Document,
-            "file" => ItemKind::File,
+            "folder" => ItemContentKind::Metadata,
+            "document" => ItemContentKind::Text,
+            "file" => ItemContentKind::File,
             _ => return Err("unknown fixture Item kind".into()),
         };
-        let file = if kind == ItemKind::File {
+        let file = if kind == ItemContentKind::File {
             Some(self.descriptor()?)
         } else {
             None
         };
-        if kind == ItemKind::Document {
+        if kind == ItemContentKind::Text {
             check(
                 self.text_seed.as_ref().is_some_and(|s| !s.is_empty())
                     && self.text_bytes == Some(4096),
@@ -74,6 +74,12 @@ impl InputItem {
         Ok(ItemMutation::Create {
             temp_id: self.input_id.clone(),
             kind,
+            types: match kind {
+                ItemContentKind::Metadata => vec![weft_core::items::DIRECTORY_TYPE.into()],
+                ItemContentKind::Text => vec!["trove:document".into()],
+                ItemContentKind::Structured => vec!["trove:message".into()],
+                ItemContentKind::File => Vec::new(),
+            },
             title: self.title.clone(),
             properties: self.properties.clone(),
             file,

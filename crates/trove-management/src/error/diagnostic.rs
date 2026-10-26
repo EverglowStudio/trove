@@ -341,6 +341,7 @@ impl<'a> Node<'a> {
                     E::StaleVersion => "item.stale_version",
                     E::Capacity => "item.capacity",
                     E::Schema => "item.schema",
+                    E::SchemaViolation => "item.schema_violation",
                     E::Crdt => "item.crdt",
                     E::Database(error) => return Leaf(Cause::database("item.database", error)),
                 }))
