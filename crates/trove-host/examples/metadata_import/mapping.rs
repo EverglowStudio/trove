@@ -8,11 +8,18 @@ use trove_core::library::{
     ItemMutation, ItemProperties, ItemRef,
     catalog::{self, Assertion, ExternalId, Record},
 };
+use unicode_normalization::UnicodeNormalization;
 use weft_core::items::{
     DIRECTORY_RELATION, DIRECTORY_TYPE, ItemContentKind, ItemFile, ItemOrderTarget,
+    MAX_ITEM_TITLE_BYTES,
 };
 
 pub const ASSERTION_KEY: &str = "file-store:assertion";
+
+// Bound presentation text only; source fields and fingerprints remain complete.
+fn display_text(value: &str) -> String {
+    value[..value.floor_char_boundary(MAX_ITEM_TITLE_BYTES)].to_owned()
+}
 
 pub fn properties(source_id: &str, row: &Row) -> ItemProperties {
     [
@@ -42,13 +49,12 @@ pub fn entity(source_id: &str, row: &Row) -> Result<Option<ItemMutation>> {
                 "provider_tags" => row.text("raw_name"),
                 _ => None,
             })
-            .unwrap_or("")
-            .to_owned();
+            .unwrap_or("");
         return catalog::record_mutation(
             "record".into(),
             Record {
                 type_id: type_id.into(),
-                title,
+                title: display_text(title),
                 external_id: Some(ExternalId {
                     namespace: format!("{source_id}/{}", row.table.name),
                     value: row.key.clone(),
@@ -111,7 +117,7 @@ pub fn entity(source_id: &str, row: &Row) -> Result<Option<ItemMutation>> {
             ItemContentKind::Metadata
         },
         types: types.into_iter().map(str::to_owned).collect(),
-        title: title.into(),
+        title: display_text(title),
         properties: properties(source_id, row),
         file,
     }))
@@ -405,7 +411,9 @@ pub async fn links(source: &Source, row: &Row) -> Result<Vec<Link>> {
                 parent,
                 id("view_nodes", "child_node_id")?,
             );
-            entry.name = row.required_text("name")?.into();
+            // Match the Store's canonical name before applying its byte bound.
+            let name: String = row.required_text("name")?.nfc().collect();
+            entry.name = display_text(&name);
             out.push(entry);
         }
         "view_edge_sources" => {

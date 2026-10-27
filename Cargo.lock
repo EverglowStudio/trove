@@ -4600,6 +4600,7 @@ dependencies = [
  "trove-browser-helper",
  "trove-core",
  "trove-management",
+ "unicode-normalization",
  "url",
  "uuid",
  "weft-core",

@@ -1,6 +1,8 @@
 //! Batch contracts use canonical receipts and real Library state, not timing gates.
 use super::*;
+use serde_json::json;
 use std::collections::BTreeSet;
+use weft_core::items::{DIRECTORY_RELATION, MAX_ITEM_TITLE_BYTES};
 
 async fn add_resources(fixture: &Fixture, ids: &[i64]) {
     let connection = source::connect(&fixture.source_path, false).await.unwrap();
@@ -514,4 +516,420 @@ async fn perf_batch_edge_outputs_recover_together_after_one_source_disappears() 
         serde_json::to_value(pending).unwrap()
     );
     open.close().await;
+}
+
+#[tokio::test]
+async fn metadata_import_display_resource_titles_preserve_source_on_reopen() {
+    let max = MAX_ITEM_TITLE_BYTES;
+    // Keep every boundary case within the engine's real per-table audit sample.
+    let cases = [
+        ("a".repeat(max + 17), "a".repeat(max)),
+        (
+            format!("{}é-tail", "b".repeat(max - 1)),
+            "b".repeat(max - 1),
+        ),
+        (
+            format!("{}界-tail", "c".repeat(max - 2)),
+            "c".repeat(max - 2),
+        ),
+        (
+            format!("{}🦀-tail", "d".repeat(max - 3)),
+            "d".repeat(max - 3),
+        ),
+        (
+            format!("{}é", "e".repeat(max - 2)),
+            format!("{}é", "e".repeat(max - 2)),
+        ),
+        (
+            format!("{}界", "f".repeat(max - 3)),
+            format!("{}界", "f".repeat(max - 3)),
+        ),
+        (
+            format!("{}🦀", "g".repeat(max - 4)),
+            format!("{}🦀", "g".repeat(max - 4)),
+        ),
+        (
+            format!("{}e\u{301}tail", "h".repeat(max - 3)),
+            format!("{}e\u{301}", "h".repeat(max - 3)),
+        ),
+    ];
+    let count = cases.len() as u64;
+    assert!(count <= SAMPLES_PER_TABLE);
+    let fixture = Fixture::new().await;
+    let connection = source::connect(&fixture.source_path, false).await.unwrap();
+    for (index, (original, _)) in cases.iter().enumerate() {
+        let id = index as i64 + 1;
+        insert(
+            &connection,
+            "resources",
+            &[
+                ("id", id.into()),
+                ("title", original.clone().into()),
+                ("provider_id", "synthetic-display".into()),
+                ("stable_key", format!("source-resource-{id}").into()),
+            ],
+        )
+        .await;
+    }
+    connection.close().await.unwrap();
+
+    let mut original_receipts = Vec::new();
+    // Each retry and read-only audit strictly reopens the closed, existing Store.
+    for (existing, write, page_size) in [(false, true, 3), (true, true, 128), (true, false, 1)] {
+        let open = fixture.open(existing).await;
+        let mut engine = open.engine(write, None);
+        engine.page_size = page_size;
+        let mut reports = open.reports();
+        let mut metrics = Metrics::default();
+        engine
+            .run_measured(&mut reports, &mut metrics)
+            .await
+            .unwrap();
+        assert_eq!(metrics.recovery.apply_calls, 0);
+        if existing {
+            assert_eq!(metrics.normal.apply_calls, 0);
+            assert_eq!(metrics.normal.prepare_calls, 0);
+            assert_eq!(metrics.normal.finish_calls, 0);
+        } else {
+            assert!(metrics.normal.apply_calls > 0);
+            assert_eq!(metrics.normal.applied_entities, count);
+            assert_eq!(metrics.normal.applied_edges, 0);
+        }
+        let report = &reports["resources"];
+        assert_eq!(report.source_total, count);
+        assert_eq!(report.selected, count);
+        assert_eq!(report.entities_created, if existing { 0 } else { count });
+        assert_eq!(report.entities_reused, if existing { count } else { 0 });
+        assert_eq!(report.entities_sampled, count);
+        assert_eq!(report.skipped_endpoints, 0);
+        for (index, (original, expected)) in cases.iter().enumerate() {
+            let id = index as i64 + 1;
+            let row = open.source.by_id("resources", id).await.unwrap();
+            assert_eq!(row.text("title"), Some(original.as_str()));
+            let fingerprint = digest(&row.fields).unwrap();
+            assert_eq!(row.fingerprint, fingerprint);
+            let ItemMutation::Create {
+                title, properties, ..
+            } = mapping::entity(&open.source.source_id, &row)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected a catalog record");
+            };
+            assert_eq!(&title, expected);
+            assert!(title.len() <= max);
+            let saved = saved_resource(&open, id).await;
+            assert_eq!(saved.fingerprint, fingerprint);
+            let item = open.library.get(saved.id.clone()).await.unwrap();
+            assert_eq!(&item.summary.title, expected);
+            assert_eq!(item.properties, properties);
+            assert_eq!(item.properties["file-store:row"], json!(row.fields));
+            assert_eq!(item.properties["file-store:row"]["title"], json!(original));
+            assert_eq!(
+                item.properties["file-store:source_id"],
+                json!(open.source.source_id)
+            );
+            assert_eq!(item.properties["file-store:table"], "resources");
+            assert_eq!(item.properties["file-store:key"], row.key);
+            assert_eq!(
+                item.properties["trove:external_id"],
+                serde_json::to_string(&(format!("{}/resources", open.source.source_id), &row.key,))
+                    .unwrap()
+            );
+            if existing {
+                assert_eq!(saved, original_receipts[index]);
+            } else {
+                original_receipts.push(saved);
+            }
+        }
+        assert_eq!(open.journal.counts().await.unwrap(), (count, 0));
+        assert!(open.journal.next_pending().await.unwrap().is_none());
+        let state = open.library.state().await.unwrap();
+        assert_eq!(state.item_count, open.schema_items + count);
+        assert_eq!(state.edge_count, 0);
+        open.close().await;
+    }
+}
+
+#[tokio::test]
+async fn metadata_import_display_plain_item_titles_preserve_decomposed_unicode() {
+    let prefix = "Cafe\u{301}";
+    let expected = format!(
+        "{prefix}{}",
+        "x".repeat(MAX_ITEM_TITLE_BYTES - prefix.len() - 1)
+    );
+    let original = format!("{expected}🦀tail");
+    let title_fields = [
+        ("artifacts", "original_filename"),
+        ("views", "name"),
+        ("view_nodes", "default_name"),
+    ];
+    let fixture = Fixture::new().await;
+    let connection = source::connect(&fixture.source_path, false).await.unwrap();
+    for (table, field) in title_fields {
+        insert(
+            &connection,
+            table,
+            &[("id", 1_i64.into()), (field, original.clone().into())],
+        )
+        .await;
+    }
+    connection.close().await.unwrap();
+    let open = fixture.open(false).await;
+    // These assertions exercise the ordinary Item mapping without applying links.
+    for (table, field) in title_fields {
+        let row = open.source.by_id(table, 1).await.unwrap();
+        let fingerprint = digest(&row.fields).unwrap();
+        let ItemMutation::Create {
+            title, properties, ..
+        } = mapping::entity(&open.source.source_id, &row)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected an ordinary Item create");
+        };
+        assert_eq!(title, expected, "{table}");
+        assert_eq!(title.len(), MAX_ITEM_TITLE_BYTES - 1);
+        assert_eq!(properties["file-store:row"], json!(row.fields));
+        assert_eq!(properties["file-store:row"][field], original);
+        assert_eq!(properties["file-store:source_id"], open.source.source_id);
+        assert_eq!(properties["file-store:table"], table);
+        assert_eq!(properties["file-store:key"], row.key);
+        assert_eq!(row.fingerprint, fingerprint);
+    }
+    open.close().await;
+}
+
+#[tokio::test]
+async fn metadata_import_display_directory_names_normalize_before_truncating() {
+    let max = MAX_ITEM_TITLE_BYTES;
+    let cases = [
+        ("a".repeat(max + 17), "a".repeat(max)),
+        (
+            format!("{}é-tail", "b".repeat(max - 1)),
+            "b".repeat(max - 1),
+        ),
+        (
+            format!("{}界-tail", "c".repeat(max - 2)),
+            "c".repeat(max - 2),
+        ),
+        (
+            format!("{}🦀-tail", "d".repeat(max - 3)),
+            "d".repeat(max - 3),
+        ),
+        ("Cafe\u{301}".into(), "Café".into()),
+        // NFC first retains the composed character exactly at the byte bound.
+        (
+            format!("{}e\u{301}tail", "n".repeat(max - 2)),
+            format!("{}é", "n".repeat(max - 2)),
+        ),
+        // Truncating first would incorrectly retain the unaccented base character.
+        (
+            format!("{}e\u{301}tail", "m".repeat(max - 1)),
+            "m".repeat(max - 1),
+        ),
+    ];
+    let count = cases.len() as u64;
+    assert!(count <= SAMPLES_PER_TABLE);
+    let rel_path = format!("folder/{}/Cafe\u{301}.txt", "p".repeat(max + 41));
+    let fixture = Fixture::new().await;
+    let connection = source::connect(&fixture.source_path, false).await.unwrap();
+    insert(
+        &connection,
+        "views",
+        &[("id", 1_i64.into()), ("name", "Display folder".into())],
+    )
+    .await;
+    for (index, (original, _)) in cases.iter().enumerate() {
+        let id = index as i64 + 1;
+        insert(
+            &connection,
+            "view_nodes",
+            &[
+                ("id", id.into()),
+                ("view_id", 1_i64.into()),
+                ("node_kind", "virtual_dir".into()),
+                ("default_name", format!("node {id}").into()),
+            ],
+        )
+        .await;
+        insert(
+            &connection,
+            "view_edges",
+            &[
+                ("id", id.into()),
+                ("view_id", 1_i64.into()),
+                ("child_node_id", id.into()),
+                ("name", original.clone().into()),
+                ("edge_kind", "contains".into()),
+                ("sort_order", id.into()),
+            ],
+        )
+        .await;
+    }
+    insert(
+        &connection,
+        "view_paths",
+        &[
+            ("id", 1_i64.into()),
+            ("view_id", 1_i64.into()),
+            ("node_id", 1_i64.into()),
+            ("edge_id", 1_i64.into()),
+            ("rel_path", rel_path.clone().into()),
+        ],
+    )
+    .await;
+    connection.close().await.unwrap();
+
+    let mut original_entries = Vec::new();
+    let mut original_path = None;
+    for (existing, write, page_size) in [(false, true, 3), (true, true, 128), (true, false, 1)] {
+        let open = fixture.open(existing).await;
+        let mut engine = open.engine(write, None);
+        engine.page_size = page_size;
+        let mut reports = open.reports();
+        let mut metrics = Metrics::default();
+        engine
+            .run_measured(&mut reports, &mut metrics)
+            .await
+            .unwrap();
+        assert_eq!(metrics.recovery.apply_calls, 0);
+        if existing {
+            assert_eq!(metrics.normal.apply_calls, 0);
+            assert_eq!(metrics.normal.prepare_calls, 0);
+            assert_eq!(metrics.normal.finish_calls, 0);
+        } else {
+            assert!(metrics.normal.apply_calls > 0);
+            assert_eq!(metrics.normal.applied_entities, count + 2);
+            assert_eq!(metrics.normal.applied_edges, 2 * count + 2);
+        }
+        for (table, rows, entities, links) in [
+            ("views", 1, 1, 0),
+            ("view_nodes", count, count, count),
+            ("view_edges", count, 0, count),
+            ("view_paths", 1, 1, 2),
+        ] {
+            let report = &reports[table];
+            assert_eq!(report.source_total, rows, "{table}");
+            assert_eq!(report.selected, rows, "{table}");
+            assert_eq!(report.entities_created, if existing { 0 } else { entities });
+            assert_eq!(report.entities_reused, if existing { entities } else { 0 });
+            assert_eq!(report.edges_created, if existing { 0 } else { links });
+            assert_eq!(report.edges_reused, if existing { links } else { 0 });
+            assert_eq!(report.entities_sampled, entities, "{table}");
+            assert_eq!(report.edges_sampled, links, "{table}");
+            assert_eq!(report.skipped_endpoints, 0, "{table}");
+        }
+        let view = open
+            .journal
+            .get("entity", "views", "[1]")
+            .await
+            .unwrap()
+            .unwrap();
+        let actual = edges(&open, &view.id, DIRECTORY_RELATION).await;
+        assert_eq!(actual.len(), cases.len());
+        for (index, (original, expected)) in cases.iter().enumerate() {
+            let id = index as i64 + 1;
+            let row = open.source.by_id("view_edges", id).await.unwrap();
+            assert_eq!(row.text("name"), Some(original.as_str()));
+            let fingerprint = digest(&row.fields).unwrap();
+            assert_eq!(row.fingerprint, fingerprint);
+            let links = mapping::links(&open.source, &row).await.unwrap();
+            assert_eq!(links.len(), 1);
+            assert_eq!(&links[0].name, expected);
+            let child = open
+                .journal
+                .get("entity", "view_nodes", &row.key)
+                .await
+                .unwrap()
+                .unwrap();
+            let ItemMutation::Link {
+                name, properties, ..
+            } = links[0]
+                .mutation(
+                    &open.source.source_id,
+                    &row,
+                    view.id.clone(),
+                    child.id.clone(),
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("expected a directory entry");
+            };
+            assert_eq!(&name, expected);
+            assert!(name.len() <= max);
+            let saved = open
+                .journal
+                .get("link:entry", "view_edges", &row.key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.fingerprint, fingerprint);
+            let edge = actual
+                .iter()
+                .filter_map(|entry| entry.edge.as_ref())
+                .find(|edge| edge.id == saved.id)
+                .unwrap();
+            assert_eq!(edge.parent, view.id);
+            assert_eq!(edge.child, child.id);
+            assert_eq!(edge.relation, DIRECTORY_RELATION);
+            assert_eq!(edge.name, name);
+            assert_eq!(edge.properties, properties);
+            assert_eq!(edge.properties["file-store:row"], json!(row.fields));
+            assert_eq!(edge.properties["file-store:row"]["name"], json!(original));
+            assert_eq!(
+                edge.properties["file-store:source_id"],
+                open.source.source_id
+            );
+            assert_eq!(edge.properties["file-store:table"], "view_edges");
+            assert_eq!(edge.properties["file-store:key"], row.key);
+            let provenance = format!(
+                "{}/view_edges/{}/entry",
+                open.source.source_id,
+                digest(&row.key).unwrap()
+            );
+            assert_eq!(edge.properties["file-store:assertion"], provenance);
+            assert_eq!(edge.properties["trove:source"], provenance);
+            assert_eq!(edge.properties["trove:confirmed"], false);
+            if existing {
+                assert_eq!(saved, original_entries[index]);
+            } else {
+                original_entries.push(saved);
+            }
+        }
+        let row = open.source.by_id("view_paths", 1).await.unwrap();
+        let path = open
+            .journal
+            .get("entity", "view_paths", &row.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(path.fingerprint, row.fingerprint);
+        assert_eq!(path.fingerprint, digest(&row.fields).unwrap());
+        let item = open.library.get(path.id.clone()).await.unwrap();
+        assert_eq!(item.summary.title, "");
+        assert_eq!(item.properties["file-store:row"], json!(row.fields));
+        assert_eq!(item.properties["file-store:row"]["rel_path"], rel_path);
+        assert_eq!(
+            item.properties["file-store:source_id"],
+            open.source.source_id
+        );
+        assert_eq!(item.properties["file-store:table"], "view_paths");
+        assert_eq!(item.properties["file-store:key"], row.key);
+        if existing {
+            assert_eq!(Some(&path), original_path.as_ref());
+        } else {
+            original_path = Some(path);
+        }
+        assert_eq!(
+            open.journal.counts().await.unwrap(),
+            (count + 2, 2 * count + 2)
+        );
+        assert!(open.journal.next_pending().await.unwrap().is_none());
+        let state = open.library.state().await.unwrap();
+        assert_eq!(state.item_count, open.schema_items + count + 2);
+        assert_eq!(state.edge_count, 2 * count + 2);
+        open.close().await;
+    }
 }
