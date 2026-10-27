@@ -15,6 +15,8 @@ mod journal;
 mod mapping;
 #[path = "metadata_import/source.rs"]
 mod source;
+#[path = "metadata_import/source_records.rs"]
+mod source_records;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -167,8 +169,9 @@ struct Marker {
 }
 
 const MARKER: &str = "metadata-import.json";
-// V1 had no durable original commands and cannot safely recover unknown applies.
-const FORMAT: &str = "trove-file-store-metadata-v2";
+// V3 stores each full source row on its existing Item or primary assertion Edge.
+// Earlier destinations and their pending commands require their original importer.
+const FORMAT: &str = "trove-file-store-metadata-v3";
 
 #[derive(Default)]
 struct Resources {
@@ -309,10 +312,10 @@ fn destination(
             let bytes = fs::read(root.join(MARKER)).map_err(|_| Failure("destination_marker"))?;
             let marker: Marker =
                 serde_json::from_slice(&bytes).map_err(|_| Failure("destination_marker"))?;
-            if marker.format != FORMAT
-                || marker.source_id != source_id
-                || marker.workspace_id != source_id
-            {
+            if marker.format != FORMAT {
+                return Err(Failure("destination_format"));
+            }
+            if marker.source_id != source_id || marker.workspace_id != source_id {
                 return Err(Failure("destination_identity"));
             }
             if marker.schema_items.is_none() && !matches!(args.command, Command::Import) {

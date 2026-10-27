@@ -476,6 +476,27 @@ impl Table {
         }
     }
 
+    pub(super) fn field_key(self, fields: &Map<String, Value>) -> Result<String> {
+        let mut key = Vec::new();
+        for component in self.keys() {
+            let name = component.trim_start_matches('?');
+            let value = fields.get(name).ok_or(Failure("source_key"))?;
+            if value.is_null() {
+                if !component.starts_with('?') {
+                    return Err(Failure("source_key"));
+                }
+                let integer = self
+                    .columns()
+                    .iter()
+                    .any(|(column, kind)| *column == name && *kind == "i");
+                key.push(if integer { json!(-1) } else { json!("") });
+            } else {
+                key.push(value.clone());
+            }
+        }
+        serde_json::to_string(&key).map_err(|_| Failure("encoding"))
+    }
+
     fn decode(self, result: &QueryResult) -> Result<Row> {
         let mut fields = Map::new();
         let mut native: BTreeMap<&str, weft_storage::sea_orm::Value> = BTreeMap::new();
@@ -520,7 +541,6 @@ impl Table {
             native.insert(name, sql);
         }
         let mut cursor = Vec::new();
-        let mut key = Vec::new();
         for component in self.keys() {
             let name = component.trim_start_matches('?');
             let value = fields.get(name).ok_or(Failure("source_key"))?;
@@ -532,16 +552,14 @@ impl Table {
                     .columns()
                     .iter()
                     .any(|(column, kind)| *column == name && *kind == "i");
-                key.push(if integer { json!(-1) } else { json!("") });
                 cursor.push(if integer { (-1_i64).into() } else { "".into() });
             } else {
-                key.push(value.clone());
                 cursor.push(native.get(name).ok_or(Failure("source_key"))?.clone());
             }
         }
         Ok(Row {
             table: self,
-            key: serde_json::to_string(&key).map_err(|_| Failure("encoding"))?,
+            key: self.field_key(&fields)?,
             fingerprint: digest(&fields)?,
             fields,
             cursor,

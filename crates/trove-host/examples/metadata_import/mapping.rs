@@ -2,10 +2,11 @@
 use super::{
     Failure, Result, digest,
     source::{Row, Source, reference_key},
+    source_records::{Anchor, properties},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use trove_core::library::{
-    ItemMutation, ItemProperties, ItemRef,
+    ItemMutation, ItemRef,
     catalog::{self, Assertion, ExternalId, Record},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -21,14 +22,22 @@ fn display_text(value: &str) -> String {
     value[..value.floor_char_boundary(MAX_ITEM_TITLE_BYTES)].to_owned()
 }
 
-pub fn properties(source_id: &str, row: &Row) -> ItemProperties {
-    [
-        ("file-store:source_id".into(), json!(source_id)),
-        ("file-store:table".into(), json!(row.table.name)),
-        ("file-store:key".into(), json!(row.key)),
-        ("file-store:row".into(), json!(row.fields)),
-    ]
-    .into()
+/// Pure relationship rows use this existing assertion as their full-row anchor.
+/// Keep the slot explicit: changing the order of derived links must not change
+/// source ownership. All other allowlisted rows already have their own Item.
+pub fn source_slot(row: &Row) -> Option<&'static str> {
+    match row.table.name {
+        "artifact_blobs" => Some("blob"),
+        "artifact_links" | "resource_edges" => Some("assertion"),
+        "person_actor_links" => Some("identity"),
+        "resource_actor_roles" => Some("authored"),
+        "tag_edges" if row.text("relation") == Some("broader") => Some("parent"),
+        "tag_edges" => Some("relation"),
+        "taggings" => Some("tag"),
+        "view_edges" => Some("entry"),
+        "view_edge_sources" => Some("source"),
+        _ => None,
+    }
 }
 
 pub fn entity(source_id: &str, row: &Row) -> Result<Option<ItemMutation>> {
@@ -493,9 +502,16 @@ impl Link {
         source: String,
         target: String,
         entry: Option<String>,
+        anchor: Option<&Anchor>,
     ) -> Result<ItemMutation> {
         let provenance = self.provenance(source_id, row)?;
-        let mut properties = properties(source_id, row);
+        if anchor.is_none() != (source_slot(row) == Some(self.slot)) {
+            return Err(Failure("source_record_anchor"));
+        }
+        let mut properties = match anchor {
+            Some(anchor) => anchor.properties()?,
+            None => properties(source_id, row),
+        };
         properties.insert(ASSERTION_KEY.into(), Value::String(provenance.clone()));
         if row.table.name == "tag_edges" {
             properties.insert(

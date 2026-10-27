@@ -25,8 +25,8 @@ pub struct Saved {
     pub relation: Option<String>,
 }
 
-/// The exact apply input and its bounded result-to-source associations. Single-row
-/// v2 commands and page batches use the same persisted representation and recovery.
+/// The exact apply input and its bounded result-to-source associations. Full rows
+/// and compact source addresses stay in the original payload during recovery.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pending {

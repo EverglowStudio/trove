@@ -3,6 +3,7 @@ use super::{
     journal::{Journal, Output, Pending, PendingRecord, Saved},
     mapping,
     source::{Row, Source, TABLES},
+    source_records::{self, Anchor},
 };
 use batching::{Batch, Planned};
 use std::{
@@ -479,10 +480,16 @@ impl Engine<'_> {
         if saved.len() != pending.mutations.len() || samples.len() != saved.len() {
             return Err(Failure("command_receipt"));
         }
-        for ((mutation, saved), sample) in pending.mutations.iter().zip(&saved).zip(samples) {
+        for (((mutation, saved), record), sample) in pending
+            .mutations
+            .iter()
+            .zip(&saved)
+            .zip(&pending.records)
+            .zip(samples)
+        {
             self.record_count(mutation, report, result.receipt.duplicate);
             if sample {
-                self.audit_mutation(mutation, saved, report).await?;
+                self.audit_mutation(mutation, saved, record, report).await?;
             }
         }
         Ok(())
@@ -534,7 +541,8 @@ impl Engine<'_> {
             }
             self.record_count(&plan.mutation, report, true);
             if plan.sample {
-                self.audit_mutation(&plan.mutation, &saved, report).await?;
+                self.audit_mutation(&plan.mutation, &saved, &plan.record, report)
+                    .await?;
             }
             return Ok(());
         }
@@ -603,13 +611,43 @@ impl Engine<'_> {
         let mut batch = Batch::new(&self.source.source_id, self.library.space())?;
         for (index, row) in page.iter().enumerate() {
             self.check_cancel()?;
-            let links = mapping::links(self.source, row).await?;
+            let mut links = mapping::links(self.source, row).await?;
             let mut slots = BTreeSet::new();
             if links.iter().any(|link| !slots.insert(link.slot)) {
                 return Err(Failure("duplicate_source_phase"));
             }
+            if links.is_empty() {
+                continue;
+            }
+            let source_slot = mapping::source_slot(row);
+            let mut anchor = if let Some(slot) = source_slot {
+                // The primary assertion owns the row even if mapping code later
+                // changes link order. All dependent assertions follow it.
+                let index = links
+                    .iter()
+                    .position(|link| link.slot == slot)
+                    .ok_or(Failure("source_record_anchor"))?;
+                links.swap(0, index);
+                None
+            } else {
+                let saved = self
+                    .journal
+                    .get("entity", row.table.name, &row.key)
+                    .await?
+                    .ok_or(Failure("source_record_anchor"))?;
+                if saved.fingerprint != row.fingerprint
+                    || saved.source.is_some()
+                    || saved.target.is_some()
+                    || saved.relation.is_some()
+                {
+                    return Err(Failure("source_record_mismatch"));
+                }
+                Some(Anchor::Item { id: saved.id })
+            };
+            let link_count = links.len() as u64;
             for link in links {
                 self.check_cancel()?;
+                let owns_row = source_slot == Some(link.slot);
                 // A source reference can name a previously queued edge. Its canonical
                 // result must be committed before any disk lookup of that reference.
                 if [&link.source, &link.target]
@@ -639,6 +677,11 @@ impl Engine<'_> {
                 };
                 let (Some(from), Some(to)) = (from, to) else {
                     if self.limit.is_some() {
+                        // Do not publish a derived assertion without its full row.
+                        if owns_row {
+                            report.skipped_endpoints += link_count;
+                            break;
+                        }
                         report.skipped_endpoints += 1;
                         continue;
                     }
@@ -646,13 +689,37 @@ impl Engine<'_> {
                 };
                 if link.entry.is_some() && entry.is_none() {
                     if self.limit.is_some() {
+                        if owns_row {
+                            report.skipped_endpoints += link_count;
+                            break;
+                        }
                         report.skipped_endpoints += 1;
                         continue;
                     }
                     return Err(Failure("missing_entry"));
                 }
                 let phase = format!("link:{}", link.slot);
-                let mutation = link.mutation(&self.source.source_id, row, from.id, to.id, entry)?;
+                let primary = if owns_row {
+                    Some(Anchor::Edge {
+                        parent: from.id.clone(),
+                        child: to.id.clone(),
+                        relation: link.relation.clone(),
+                        assertion: link.provenance(&self.source.source_id, row)?,
+                    })
+                } else {
+                    if anchor.is_none() {
+                        return Err(Failure("source_record_anchor"));
+                    }
+                    None
+                };
+                let mutation = link.mutation(
+                    &self.source.source_id,
+                    row,
+                    from.id,
+                    to.id,
+                    entry,
+                    if owns_row { None } else { anchor.as_ref() },
+                )?;
                 self.queue(
                     Planned::new(
                         row,
@@ -665,6 +732,9 @@ impl Engine<'_> {
                     metrics,
                 )
                 .await?;
+                if let Some(primary) = primary {
+                    anchor = Some(primary);
+                }
             }
         }
         self.flush(&mut batch, report, metrics).await
@@ -674,6 +744,7 @@ impl Engine<'_> {
         &self,
         mutation: &ItemMutation,
         saved: &Saved,
+        record: &PendingRecord,
         report: &mut TableReport,
     ) -> Result<()> {
         match mutation {
@@ -703,6 +774,7 @@ impl Engine<'_> {
                 {
                     return Err(Failure("entity_audit"));
                 }
+                self.audit_source(&item.properties, saved, record).await?;
                 report.entities_sampled += 1;
             }
             ItemMutation::Link {
@@ -718,24 +790,56 @@ impl Engine<'_> {
                     .ok_or(Failure("edge_plan"))?;
                 let parent = saved.source.as_ref().ok_or(Failure("edge_plan"))?;
                 let child = saved.target.as_ref().ok_or(Failure("edge_plan"))?;
-                for scope in [
-                    ItemQueryScope::Children {
-                        parent: parent.clone(),
-                        relation: relation.clone(),
-                    },
+                let actual = self
+                    .audit_edge(
+                        ItemQueryScope::Children {
+                            parent: parent.clone(),
+                            relation: relation.clone(),
+                        },
+                        provenance,
+                        saved,
+                        name,
+                        types,
+                        properties,
+                    )
+                    .await?;
+                self.audit_edge(
                     ItemQueryScope::Parents {
                         child: child.clone(),
                         relation: relation.clone(),
                     },
-                ] {
-                    self.audit_edge(scope, provenance, saved, name, types, properties)
-                        .await?;
-                }
+                    provenance,
+                    saved,
+                    name,
+                    types,
+                    properties,
+                )
+                .await?;
+                self.audit_source(&actual, saved, record).await?;
                 report.edges_sampled += 1;
             }
             _ => return Err(Failure("batch_plan")),
         }
         Ok(())
+    }
+
+    async fn audit_source(
+        &self,
+        properties: &ItemProperties,
+        saved: &Saved,
+        record: &PendingRecord,
+    ) -> Result<()> {
+        let row = self
+            .source
+            .by_key(&record.source_table, &record.source_key)
+            .await?
+            .ok_or(Failure("source_changed"))?;
+        if row.fingerprint != record.fingerprint || saved.fingerprint != record.fingerprint {
+            return Err(Failure("source_changed"));
+        }
+        source_records::resolve(self.library, properties)
+            .await?
+            .check(&self.source.source_id, &row)
     }
 
     async fn audit_edge(
@@ -746,7 +850,7 @@ impl Engine<'_> {
         name: &str,
         types: &[String],
         properties: &ItemProperties,
-    ) -> Result<()> {
+    ) -> Result<ItemProperties> {
         let page = self
             .library
             .query(
@@ -783,6 +887,6 @@ impl Engine<'_> {
         {
             return Err(Failure("edge_audit"));
         }
-        Ok(())
+        Ok(edge.properties.clone())
     }
 }

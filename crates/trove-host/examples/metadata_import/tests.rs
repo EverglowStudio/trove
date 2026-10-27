@@ -1,6 +1,8 @@
 //! Synthetic SQLite/Library contracts. No external source, mount or CAS is used.
 #[path = "batch_tests.rs"]
 mod batch_tests;
+#[path = "source_record_tests.rs"]
+mod source_record_tests;
 
 use super::*;
 use crate::source;
@@ -12,6 +14,45 @@ use weft_storage::sea_orm::{
 };
 
 type Cell = weft_storage::sea_orm::Value;
+
+#[test]
+fn source_record_destinations_reject_v2_before_touching_lock_or_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("old-destination");
+    std::fs::create_dir(&root).unwrap();
+    let marker = crate::Marker {
+        format: "trove-file-store-metadata-v2".into(),
+        source_id: "synthetic-source".into(),
+        workspace_id: "synthetic-source".into(),
+        schema_items: Some(16),
+    };
+    let bytes = serde_json::to_vec(&marker).unwrap();
+    std::fs::write(root.join(crate::MARKER), &bytes).unwrap();
+    for command in [
+        crate::Command::Import,
+        crate::Command::Audit,
+        crate::Command::Reopen,
+    ] {
+        let args = crate::Args {
+            command,
+            source: None,
+            data_root: Some(root.clone()),
+            page_size: 64,
+            limit: None,
+        };
+        let mut resources = crate::Resources::default();
+        let error = crate::destination(&args, &mut resources, "synthetic-source")
+            .err()
+            .unwrap();
+        assert_eq!(error.0, "destination_format");
+        assert!(resources.lock.is_none());
+        assert!(!resources.store_open_attempted);
+        assert!(!root.join("import.lock").exists());
+        assert!(!root.join("import.sqlite").exists());
+        assert!(!root.join("library.sqlite").exists());
+        assert_eq!(std::fs::read(root.join(crate::MARKER)).unwrap(), bytes);
+    }
+}
 
 async fn insert(connection: &DatabaseConnection, table: &str, fields: &[(&str, Cell)]) {
     let mut statement = Query::insert();
@@ -518,6 +559,7 @@ async fn perf_r1_02_pending_edge_recovers_after_its_composite_source_key_is_dele
             &row,
             parent.clone(),
             child.clone(),
+            None,
             None,
         )
         .unwrap();

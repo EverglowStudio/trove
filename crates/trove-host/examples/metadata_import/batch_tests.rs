@@ -438,6 +438,7 @@ async fn perf_batch_edge_outputs_recover_together_after_one_source_disappears() 
                 parent.clone(),
                 child.clone(),
                 None,
+                None,
             )
             .unwrap();
         let ItemMutation::Link { temp_id, .. } = &mut mutation else {
@@ -851,6 +852,7 @@ async fn metadata_import_display_directory_names_normalize_before_truncating() {
                     &row,
                     view.id.clone(),
                     child.id.clone(),
+                    None,
                     None,
                 )
                 .unwrap()
