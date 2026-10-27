@@ -81,6 +81,7 @@ weft-file-cache.workspace = true
 weft-writeback.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 weft-plugin-sdk.workspace = true
 async-stream = "0.3"

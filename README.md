@@ -51,6 +51,8 @@ trove --socket /path/to/library/platform.sock catalog --workspace library tag-wo
 
 `catalog link --command-id ID` reads strict JSON with `relation`, `source`, `target` and `assertion` fields from stdin. `catalog query` accepts the shared typed `ItemQuery` JSON; `catalog issues` reads schema repair hints. Page commands accept `--after` and `--limit` in `1..=128`. `catalog get`, `delete`, `restore`, `unlink` and `restore-edge` use canonical IDs. Writes never infer an external retry after an unknown result; repeat the original command and payload explicitly.
 
+The [content metadata import example](crates/trove-host/examples/metadata_import/README.md) validates file-store imports, journal recovery and source provenance through the same Library API.
+
 ## Native file and directory import
 
 Local import uses `trove_management::Management` and the registered `weft.local-import` executable from the same pinned Weft source. `resolve_local_source(ResolveLocal)` inspects an explicitly selected absolute root and records its Source, workspace, entry name and optional parent Item. `submit(Submit)` durably binds a command ID, Source, provider artifact and per-file byte limit. `start(Start)` supplies fresh `{ "root": "..." }` context with anonymous authentication and the Local route choice. The same typed operations are exposed by Management's Connect API and CLI; see [Management](crates/trove-management/README.md).

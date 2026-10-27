@@ -34,6 +34,7 @@ fn source_record_destinations_reject_v2_before_touching_lock_or_storage() {
         crate::Command::Reopen,
     ] {
         let args = crate::Args {
+            apply_timing: false,
             command,
             source: None,
             data_root: Some(root.clone()),

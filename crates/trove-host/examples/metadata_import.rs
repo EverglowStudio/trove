@@ -7,6 +7,8 @@
 //! No Management, CAS, provider, mount, byte reader or availability writer is started.
 #![forbid(unsafe_code)]
 
+#[path = "metadata_import/apply_timing.rs"]
+mod apply_timing;
 #[path = "metadata_import/engine.rs"]
 mod engine;
 #[path = "metadata_import/journal.rs"]
@@ -58,6 +60,8 @@ struct Args {
     page_size: u32,
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..), help = "每张表的稳定键前 N 行；仅用于有限范围验证")]
     limit: Option<u64>,
+    #[arg(long, global = true, help = "启用固定类别apply计时；计时包含采集开销")]
+    apply_timing: bool,
 }
 
 #[derive(Clone, Copy, Subcommand, Serialize)]
@@ -157,6 +161,7 @@ struct Receipt<'a> {
     operation: &'a Outcome,
     cleanup: &'a BTreeMap<&'static str, Outcome>,
     result: &'a Report,
+    apply_timing: serde_json::Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -560,6 +565,13 @@ async fn main() -> ExitCode {
         eprintln!("metadata import: required option missing; use --help");
         return ExitCode::from(2);
     }
+    let timing = args.apply_timing.then(apply_timing::Collector::default);
+    if let Some(collector) = &timing
+        && tracing::subscriber::set_global_default(collector.subscriber()).is_err()
+    {
+        eprintln!("metadata import: timing subscriber setup failed");
+        return ExitCode::FAILURE;
+    }
     let mut report = Report {
         command: args.command,
         source_id: None,
@@ -641,6 +653,7 @@ async fn main() -> ExitCode {
         operation: &report.operation,
         cleanup: &report.close,
         result: &report,
+        apply_timing: apply_timing::report(timing.as_ref()),
     };
     let mut stdout = std::io::stdout().lock();
     if serde_json::to_writer(&mut stdout, &receipt).is_err()
