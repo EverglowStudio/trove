@@ -11,8 +11,8 @@ publish = false
 resolver = "3"
 
 [dependencies]
-weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "5005a6eda4398b02f0e814a5a49ce8f29f82d74a" }
-weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "5005a6eda4398b02f0e814a5a49ce8f29f82d74a" }
+weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "0ef331c18745c2049de58d696e9ca2d2eed82840" }
+weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "0ef331c18745c2049de58d696e9ca2d2eed82840" }
 async-stream = "0.3"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "socks"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,7 +20,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "net", "time"] }
 
 [dev-dependencies]
-weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "5005a6eda4398b02f0e814a5a49ce8f29f82d74a" }
+weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "0ef331c18745c2049de58d696e9ca2d2eed82840" }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "process", "sync"] }
 
