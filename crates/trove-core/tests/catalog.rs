@@ -6,9 +6,11 @@ use weft_core::{
     client::Client,
     items::{
         DIRECTORY_RELATION, DIRECTORY_TYPE, ItemContentKind, ItemFile, ItemFilter, ItemMutation,
-        ItemOrderTarget, ItemPropertyFilter, ItemPropertyMutation, ItemPropertyOperator,
-        ItemPropertyValue, ItemQuery, ItemQueryScope, ItemRef, ItemScalar, ItemTypeDefinition,
-        SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
+        ItemOrderTarget, ItemPropertyDefinition, ItemPropertyFilter, ItemPropertyMutation,
+        ItemPropertyOperator, ItemPropertyValue, ItemQuery, ItemQueryDepth, ItemQueryOrder,
+        ItemQueryScope, ItemRef, ItemRelationDirection, ItemRelationFilter, ItemRelationMatch,
+        ItemScalar, ItemSchemaCardinality, ItemSchemaValueType, ItemSortDirection,
+        ItemTypeDefinition, PROPERTY_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
     },
     service::Owner,
 };
@@ -42,7 +44,37 @@ fn query(scope: ItemQueryScope, type_id: &str) -> ItemQuery {
             properties: Vec::new(),
         },
         edge_filter: ItemFilter::default(),
+        relations: Vec::new(),
+        order: ItemQueryOrder::ScopeDefault,
     }
+}
+
+fn property(name: &str, value: ItemScalar) -> ItemPropertyFilter {
+    ItemPropertyFilter {
+        path: vec![name.into()],
+        operator: ItemPropertyOperator::Eq,
+        value,
+    }
+}
+
+async fn work_ids(library: &Library, query: ItemQuery, limit: u32) -> Vec<String> {
+    let mut after = String::new();
+    let mut ids = Vec::new();
+    for _ in 0..32 {
+        let page = library
+            .catalog()
+            .works(query.clone(), after.clone(), limit)
+            .await
+            .unwrap();
+        assert!(page.entries.iter().all(|entry| entry.edge.is_none()));
+        ids.extend(page.entries.into_iter().map(|entry| entry.item.id));
+        if !page.has_more {
+            return ids;
+        }
+        assert_ne!(page.through, after);
+        after = page.through;
+    }
+    panic!("fixture pagination did not terminate");
 }
 
 #[tokio::test]
@@ -82,6 +114,34 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             AUTHOR_TYPE,
             WORK_TYPE,
             TAG_TYPE
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+    );
+    let registered_properties = library
+        .query(
+            query(ItemQueryScope::All, PROPERTY_SCHEMA_TYPE),
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    let mut property_names = std::collections::BTreeSet::new();
+    for entry in registered_properties.entries {
+        let item = library.get(entry.item.id).await.unwrap();
+        let definition: ItemPropertyDefinition =
+            serde_json::from_value(item.properties[SCHEMA_DEFINITION_PROPERTY].clone()).unwrap();
+        assert!(definition.value_index);
+        property_names.insert(definition.name);
+    }
+    assert_eq!(
+        property_names,
+        [
+            EXTERNAL_ID_PROPERTY,
+            SOURCE_PROPERTY,
+            CONFIRMED_PROPERTY,
+            ROLE_PROPERTY
         ]
         .map(str::to_owned)
         .into_iter()
@@ -231,6 +291,15 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             None,
         ),
         (
+            "first-tag-source-b",
+            WORK_TAG_RELATION,
+            "first",
+            "tag",
+            "site-b",
+            false,
+            None,
+        ),
+        (
             "tag-parent",
             TAG_PARENT_RELATION,
             "tag",
@@ -308,42 +377,60 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             .is_empty()
     );
 
-    // The earlier translator edge must be filtered before LIMIT, not after a page is fetched.
+    // Role filtering and deduplication both happen before LIMIT. UUIDs determine default order.
+    let mut expected_works = vec![id("first"), id("second")];
+    expected_works.sort();
     let first = catalog
         .works_by_author(id("identity"), Some("author".into()), String::new(), 1)
         .await
         .unwrap();
     assert_eq!(first.entries.len(), 1);
     assert!(first.has_more);
-    assert_eq!(first.entries[0].item.id, id("first"));
+    assert_eq!(first.entries[0].item.id, expected_works[0]);
+    assert!(first.entries[0].edge.is_none());
+    let second = catalog
+        .works_by_author(id("identity"), Some("author".into()), first.through, 128)
+        .await
+        .unwrap();
+    assert_eq!(second.entries.len(), 1);
+    assert_eq!(second.entries[0].item.id, expected_works[1]);
+    assert!(second.entries[0].edge.is_none());
+    assert!(!second.has_more);
+
+    // Explicit Children still exposes every source's assertion and replicated edge order.
+    let mut assertions_query = query(
+        ItemQueryScope::Children {
+            parent: id("identity"),
+            relation: AUTHORED_RELATION.into(),
+        },
+        WORK_TYPE,
+    );
+    assertions_query.edge_filter.properties =
+        vec![property(ROLE_PROPERTY, ItemScalar::String("author".into()))];
+    let assertions = library
+        .query(assertions_query.clone(), String::new(), 128)
+        .await
+        .unwrap();
+    assert_eq!(assertions.entries.len(), 3);
+    assert_eq!(assertions.entries[0].item.id, id("first"));
     assert_eq!(
-        first.entries[0].edge.as_ref().unwrap().id,
+        assertions.entries[0].edge.as_ref().unwrap().id,
         created.created_edges["source-a"]
     );
     assert_eq!(
-        first.entries[0].edge.as_ref().unwrap().properties[CONFIRMED_PROPERTY],
+        assertions.entries[0].edge.as_ref().unwrap().properties[CONFIRMED_PROPERTY],
         false
     );
-    let second = catalog
-        .works_by_author(id("identity"), Some("author".into()), first.through, 1)
-        .await
-        .unwrap();
-    assert_eq!(second.entries[0].item.id, id("first"));
+    assert_eq!(assertions.entries[1].item.id, id("first"));
     assert_eq!(
-        second.entries[0].edge.as_ref().unwrap().properties[SOURCE_PROPERTY],
+        assertions.entries[1].edge.as_ref().unwrap().properties[SOURCE_PROPERTY],
         "site-b"
     );
     assert_eq!(
-        second.entries[0].edge.as_ref().unwrap().properties[CONFIRMED_PROPERTY],
+        assertions.entries[1].edge.as_ref().unwrap().properties[CONFIRMED_PROPERTY],
         true
     );
-    assert!(second.has_more);
-    let third = catalog
-        .works_by_author(id("identity"), Some("author".into()), second.through, 1)
-        .await
-        .unwrap();
-    assert_eq!(third.entries[0].item.id, id("second"));
-    assert!(!third.has_more);
+    assert_eq!(assertions.entries[2].item.id, id("second"));
     let authors = library
         .query(
             query(
@@ -359,6 +446,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         .await
         .unwrap();
     assert_eq!(authors.entries.len(), 3);
+    assert!(authors.entries.iter().all(|entry| entry.edge.is_some()));
     assert!(
         authors
             .entries
@@ -377,6 +465,39 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         .unwrap();
     assert!(!next.has_more);
     assert_ne!(tagged.entries[0].item.id, next.entries[0].item.id);
+    assert!(tagged.entries[0].edge.is_none());
+    assert!(next.entries[0].edge.is_none());
+    let tag_assertions = library
+        .query(
+            query(
+                ItemQueryScope::Parents {
+                    child: id("tag"),
+                    relation: WORK_TAG_RELATION.into(),
+                },
+                WORK_TYPE,
+            ),
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tag_assertions.entries.len(), 3);
+    assert!(
+        tag_assertions
+            .entries
+            .iter()
+            .all(|entry| entry.edge.is_some())
+    );
+    for tag in ["parent-tag", "alias"] {
+        assert!(
+            catalog
+                .works_by_tag(id(tag), String::new(), 128)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
     for (source, relation, target) in [
         ("tag", TAG_PARENT_RELATION, "parent-tag"),
         ("alias", TAG_ALIAS_RELATION, "tag"),
@@ -476,8 +597,14 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         .await
         .unwrap();
     assert_eq!(remaining.entries.len(), 2);
+    assert!(remaining.entries.iter().all(|entry| entry.edge.is_none()));
+    let remaining_assertions = library
+        .query(assertions_query.clone(), String::new(), 128)
+        .await
+        .unwrap();
+    assert_eq!(remaining_assertions.entries.len(), 2);
     assert!(
-        remaining
+        remaining_assertions
             .entries
             .iter()
             .any(|entry| entry.edge.as_ref().unwrap().id == created.created_edges["source-b"])
@@ -540,13 +667,23 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         .works_by_author(id("identity"), Some("author".into()), String::new(), 128)
         .await
         .unwrap();
-    assert_eq!(recovered.entries.len(), 3);
+    assert_eq!(recovered.entries.len(), 2);
+    assert!(recovered.entries.iter().all(|entry| entry.edge.is_none()));
+    let recovered_assertions = library
+        .query(assertions_query, String::new(), 128)
+        .await
+        .unwrap();
+    assert_eq!(recovered_assertions.entries.len(), 3);
     assert_eq!(
-        recovered.entries[0].edge.as_ref().unwrap().id,
+        recovered_assertions.entries[0].edge.as_ref().unwrap().id,
         created.created_edges["source-a"]
     );
     assert_eq!(
-        recovered.entries[0].edge.as_ref().unwrap().properties[CONFIRMED_PROPERTY],
+        recovered_assertions.entries[0]
+            .edge
+            .as_ref()
+            .unwrap()
+            .properties[CONFIRMED_PROPERTY],
         true
     );
     assert_eq!(
@@ -579,6 +716,303 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     );
     reader.close().await;
     reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unique_work_query_combines_scope_relations_properties_and_stable_order() {
+    const RATING: &str = "catalog-test:rating";
+    const PUBLISHED: &str = "catalog-test:published";
+    const LARGE_TIME: i64 = 9_007_199_254_740_995;
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let client = Client::direct(owner.clone());
+    let library = Library::new(client.clone(), "combined-works");
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let mut mutations = Vec::new();
+    for (name, cardinality) in [
+        (RATING, ItemSchemaCardinality::One),
+        (PUBLISHED, ItemSchemaCardinality::Many),
+    ] {
+        mutations.push(ItemMutation::Create {
+            temp_id: name.into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![PROPERTY_SCHEMA_TYPE.into()],
+            title: name.into(),
+            properties: [(
+                SCHEMA_DEFINITION_PROPERTY.into(),
+                serde_json::to_value(ItemPropertyDefinition {
+                    name: name.into(),
+                    value_type: ItemSchemaValueType::Integer,
+                    cardinality,
+                    ref_types: Vec::new(),
+                    value_index: true,
+                })
+                .unwrap(),
+            )]
+            .into(),
+            file: None,
+        });
+    }
+    for (name, type_id) in [
+        ("author", PUBLIC_IDENTITY_TYPE),
+        ("red", TAG_TYPE),
+        ("blue", TAG_TYPE),
+        ("blocked", TAG_TYPE),
+    ] {
+        mutations.push(record_mutation(name.into(), record(type_id, name, name)).unwrap());
+    }
+    for (name, title, rating, published) in [
+        ("a", "Zeta", 5, Some(vec![LARGE_TIME + 9, LARGE_TIME + 1])),
+        ("b", "Alpha", 5, Some(vec![LARGE_TIME + 20, LARGE_TIME])),
+        ("c", "Alpha", 5, None),
+        ("one-tag", "00 one tag", 5, None),
+        ("low", "01 low rating", 1, None),
+        ("excluded", "02 excluded", 5, None),
+    ] {
+        let mut work = record(WORK_TYPE, title, name);
+        work.properties.insert(RATING.into(), rating.into());
+        if let Some(times) = published {
+            work.properties
+                .insert(PUBLISHED.into(), serde_json::json!(times));
+        }
+        mutations.push(record_mutation(name.into(), work).unwrap());
+        for origin in ["site-a", "site-b"] {
+            mutations.push(
+                assertion_mutation(
+                    format!("author-{name}-{origin}"),
+                    AUTHORED_RELATION.into(),
+                    ItemRef::Temp("author".into()),
+                    ItemRef::Temp(name.into()),
+                    assertion(origin, name != "a" || origin == "site-b", Some("author")),
+                )
+                .unwrap(),
+            );
+        }
+        // Two red assertions must not satisfy All([red, blue]) without a blue target.
+        for tag in ["red", "blue"] {
+            if name == "one-tag" && tag == "blue" {
+                continue;
+            }
+            for origin in ["site-a", "site-b"] {
+                mutations.push(
+                    assertion_mutation(
+                        format!("tag-{name}-{tag}-{origin}"),
+                        WORK_TAG_RELATION.into(),
+                        ItemRef::Temp(name.into()),
+                        ItemRef::Temp(tag.into()),
+                        assertion(origin, true, None),
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        if name == "excluded" {
+            mutations.push(
+                assertion_mutation(
+                    "blocked-work".into(),
+                    WORK_TAG_RELATION.into(),
+                    ItemRef::Temp(name.into()),
+                    ItemRef::Temp("blocked".into()),
+                    assertion("site-a", true, None),
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let created = library
+        .apply("combined-fixture".into(), None, mutations)
+        .await
+        .unwrap();
+    let id = |name: &str| created.created_items[name].clone();
+    let mut combined = query(ItemQueryScope::All, CATALOG_TYPE);
+    combined.filter.properties = vec![property(RATING, ItemScalar::Integer(5))];
+    combined.relations = vec![
+        ItemRelationFilter {
+            relation: AUTHORED_RELATION.into(),
+            direction: ItemRelationDirection::Incoming,
+            targets: vec![id("author")],
+            mode: ItemRelationMatch::Any,
+            edge_filter: ItemFilter {
+                types: Vec::new(),
+                properties: vec![property(ROLE_PROPERTY, ItemScalar::String("author".into()))],
+            },
+        },
+        ItemRelationFilter {
+            relation: WORK_TAG_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            targets: vec![id("red"), id("blue"), id("red")],
+            mode: ItemRelationMatch::All,
+            edge_filter: ItemFilter::default(),
+        },
+        ItemRelationFilter {
+            relation: WORK_TAG_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            targets: vec![id("blocked")],
+            mode: ItemRelationMatch::None,
+            edge_filter: ItemFilter::default(),
+        },
+    ];
+    combined.order = ItemQueryOrder::Title {
+        direction: ItemSortDirection::Asc,
+    };
+    let mut alpha = vec![id("b"), id("c")];
+    alpha.sort();
+    let title_asc = [alpha.clone(), vec![id("a")]].concat();
+    assert_eq!(work_ids(&library, combined.clone(), 1).await, title_asc);
+    let mut descending = combined.clone();
+    descending.order = ItemQueryOrder::Title {
+        direction: ItemSortDirection::Desc,
+    };
+    assert_eq!(
+        work_ids(&library, descending, 1).await,
+        [vec![id("a")], alpha.clone()].concat()
+    );
+
+    // All evidence properties must be satisfied by one edge, not by separate sources.
+    let mut confirmed_source = combined.clone();
+    confirmed_source.relations[0]
+        .edge_filter
+        .properties
+        .extend([
+            property(SOURCE_PROPERTY, ItemScalar::String("site-a".into())),
+            property(CONFIRMED_PROPERTY, ItemScalar::Bool(true)),
+        ]);
+    assert_eq!(work_ids(&library, confirmed_source, 1).await, alpha);
+    let mut any_tag = combined.clone();
+    any_tag.relations[1].mode = ItemRelationMatch::Any;
+    assert_eq!(
+        work_ids(&library, any_tag, 1).await,
+        [vec![id("one-tag")], title_asc.clone()].concat()
+    );
+    let mut missing_target = combined.clone();
+    missing_target.relations[1]
+        .targets
+        .push("11111111-1111-4111-8111-111111111111".into());
+    assert!(work_ids(&library, missing_target, 1).await.is_empty());
+    for (mode, matches) in [
+        (ItemRelationMatch::Any, false),
+        (ItemRelationMatch::All, true),
+        (ItemRelationMatch::None, true),
+    ] {
+        let mut empty = combined.clone();
+        empty.relations[0].targets.clear();
+        empty.relations[0].mode = mode;
+        let expected = if matches {
+            title_asc.clone()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(work_ids(&library, empty, 1).await, expected);
+    }
+
+    let mut scoped = combined.clone();
+    scoped.scope = ItemQueryScope::Reachable {
+        root: id("author"),
+        relation: AUTHORED_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        depth: ItemQueryDepth::UpTo { hops: 1 },
+        include_self: false,
+    };
+    assert_eq!(work_ids(&library, scoped, 1).await, title_asc);
+    let mut roots = combined.clone();
+    roots.scope = ItemQueryScope::Roots {
+        relation: WORK_TAG_RELATION.into(),
+    };
+    assert_eq!(work_ids(&library, roots, 1).await, title_asc);
+    let mut all_works = query(ItemQueryScope::All, CATALOG_TYPE);
+    all_works.filter.types.clear();
+    assert_eq!(work_ids(&library, all_works, 128).await.len(), 6);
+    let mut incompatible_type = combined.clone();
+    incompatible_type.filter.types = vec![TAG_TYPE.into()];
+    assert!(work_ids(&library, incompatible_type, 128).await.is_empty());
+
+    // Exact integer time values above 2^53, earliest array value and missing-last order.
+    let mut timed = combined.clone();
+    timed.order = ItemQueryOrder::Time {
+        path: vec![PUBLISHED.into()],
+        direction: ItemSortDirection::Asc,
+    };
+    assert_eq!(
+        work_ids(&library, timed.clone(), 1).await,
+        vec![id("b"), id("a"), id("c")]
+    );
+    timed.order = ItemQueryOrder::Time {
+        path: vec![PUBLISHED.into()],
+        direction: ItemSortDirection::Desc,
+    };
+    assert_eq!(
+        work_ids(&library, timed, 1).await,
+        vec![id("a"), id("b"), id("c")]
+    );
+    let mut shuffled = combined.clone();
+    shuffled.order = ItemQueryOrder::Shuffle { seed: u64::MAX };
+    let shuffled_ids = work_ids(&library, shuffled.clone(), 1).await;
+    assert_eq!(
+        shuffled_ids,
+        work_ids(&library, shuffled.clone(), 128).await
+    );
+    let mut expected = vec![id("a"), id("b"), id("c")];
+    expected.sort();
+    let mut actual = shuffled_ids;
+    actual.sort();
+    assert_eq!(actual, expected);
+    let first = catalog
+        .works(shuffled.clone(), String::new(), 1)
+        .await
+        .unwrap();
+    assert!(first.has_more);
+    shuffled.order = ItemQueryOrder::Shuffle { seed: u64::MAX - 1 };
+    assert!(
+        catalog
+            .works(shuffled, first.through.clone(), 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        catalog
+            .works(combined.clone(), first.through, 1)
+            .await
+            .is_err()
+    );
+
+    for scope in [
+        ItemQueryScope::Children {
+            parent: id("author"),
+            relation: AUTHORED_RELATION.into(),
+        },
+        ItemQueryScope::Parents {
+            child: id("red"),
+            relation: WORK_TAG_RELATION.into(),
+        },
+    ] {
+        let error = catalog
+            .works(query(scope, WORK_TYPE), String::new(), 128)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+    let mut invalid_edge_filter = combined;
+    invalid_edge_filter
+        .edge_filter
+        .properties
+        .push(property(CONFIRMED_PROPERTY, ItemScalar::Bool(true)));
+    assert!(
+        catalog
+            .works(invalid_edge_filter, String::new(), 128)
+            .await
+            .is_err()
+    );
+    assert!(
+        library
+            .schema_issues(String::new(), 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    client.close().await;
+    owner.close().await.unwrap();
 }
 
 #[tokio::test]

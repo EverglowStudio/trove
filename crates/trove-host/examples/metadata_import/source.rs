@@ -1,5 +1,5 @@
 //! Read-only, single-snapshot access to an explicit content-metadata allowlist.
-use super::{Failure, Result, digest};
+use super::{Failure, Result, digest, frozen::Frozen};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -142,7 +142,6 @@ pub struct Row {
     pub fields: Map<String, Value>,
     pub key: String,
     pub fingerprint: String,
-    cursor: Vec<weft_storage::sea_orm::Value>,
 }
 
 impl Row {
@@ -174,6 +173,8 @@ pub struct Source {
     pub connection: DatabaseConnection,
     pub transaction: Option<DatabaseTransaction>,
     pub source_id: String,
+    evidence: Result<String>,
+    frozen: Result<Frozen>,
     pub schema: BTreeMap<String, Vec<Column>>,
     pub counts: BTreeMap<String, u64>,
 }
@@ -212,24 +213,39 @@ pub async fn connect(path: &Path, read_only: bool) -> Result<DatabaseConnection>
 }
 
 impl Source {
+    // Pin the actual files before SQLite opens its own handle. Keep anchor errors
+    // for inspection so an owned destination can still settle its original pending.
     // The caller owns connection and transaction cleanup, even when inspect fails.
-    pub fn new(connection: DatabaseConnection) -> Self {
-        Self {
+    pub async fn open(path: &Path) -> Result<Self> {
+        let frozen = Frozen::open(path);
+        let connection = connect(path, true).await?;
+        Ok(Self {
             connection,
             transaction: None,
             source_id: String::new(),
+            evidence: Err(Failure("source_evidence")),
+            frozen,
             schema: BTreeMap::new(),
             counts: BTreeMap::new(),
-        }
+        })
     }
 
     pub async fn inspect(&mut self, path: &Path) -> Result<()> {
+        let result = self.inspect_opened(path).await;
+        if let Err(error) = result {
+            self.evidence = Err(error);
+        }
+        result
+    }
+
+    async fn inspect_opened(&mut self, path: &Path) -> Result<()> {
         self.transaction = Some(
             self.connection
                 .begin()
                 .await
                 .map_err(|_| Failure("source_begin"))?,
         );
+        self.frozen.as_ref().map_err(|error| *error)?.check()?;
         let tx = self.tx()?;
         let mut schema = BTreeMap::new();
         let mut counts = BTreeMap::new();
@@ -322,7 +338,23 @@ impl Source {
         self.source_id = format!("file-store:{}", digest(&identity)?);
         self.schema = schema;
         self.counts = counts;
-        Ok(())
+        // Retain an evidence failure until after recovery has replayed original commands.
+        let mut frozen = std::mem::replace(&mut self.frozen, Err(Failure("source_evidence")))?;
+        let (frozen, evidence) = tokio::task::spawn_blocking(move || {
+            let evidence = frozen.evidence();
+            (frozen, evidence)
+        })
+        .await
+        .map_err(|_| Failure("source_evidence"))?;
+        self.frozen = Ok(frozen);
+        self.evidence = evidence;
+        self.evidence().map(|_| ())
+    }
+
+    pub fn evidence(&self) -> Result<String> {
+        let evidence = self.evidence.clone()?;
+        self.frozen.as_ref().map_err(|error| *error)?.check()?;
+        Ok(evidence)
     }
 
     fn tx(&self) -> Result<&DatabaseTransaction> {
@@ -332,6 +364,19 @@ impl Source {
     }
 
     pub async fn page(&self, table: Table, after: Option<&Row>, limit: u32) -> Result<Vec<Row>> {
+        self.page_after(table, after.map(|row| row.key.as_str()), limit)
+            .await
+    }
+
+    pub async fn page_after(
+        &self,
+        table: Table,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Row>> {
+        if !(1..=128).contains(&limit) {
+            return Err(Failure("source_page"));
+        }
         let columns = table.columns();
         let keys = table.keys();
         let mut query = Query::select();
@@ -343,23 +388,14 @@ impl Source {
             query.order_by_expr(table.key_expr(key)?, Order::Asc);
         }
         if let Some(after) = after {
+            let cursor = table.key_values(after)?;
             let mut any = Condition::any();
             for index in 0..keys.len() {
                 let mut all = Condition::all();
                 for prefix in 0..index {
-                    all = all.add(
-                        table
-                            .key_expr(&keys[prefix])?
-                            .eq(after.cursor[prefix].clone()),
-                    );
+                    all = all.add(table.key_expr(&keys[prefix])?.eq(cursor[prefix].clone()));
                 }
-                any = any.add(
-                    all.add(
-                        table
-                            .key_expr(&keys[index])?
-                            .gt(after.cursor[index].clone()),
-                    ),
-                );
+                any = any.add(all.add(table.key_expr(&keys[index])?.gt(cursor[index].clone())));
             }
             query.cond_where(any);
         }
@@ -370,6 +406,37 @@ impl Source {
             .iter()
             .map(|row| table.decode(row))
             .collect()
+    }
+
+    pub async fn by_ids(&self, table_name: &str, ids: &[i64]) -> Result<BTreeMap<i64, Row>> {
+        if ids.len() > 128 {
+            return Err(Failure("source_capacity"));
+        }
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let table = *TABLES
+            .iter()
+            .find(|table| table.name == table_name)
+            .ok_or(Failure("source_schema"))?;
+        let query = Query::select()
+            .from(Alias::new(table.name))
+            .columns(table.columns().iter().map(|(name, _)| Alias::new(*name)))
+            .and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied()))
+            .to_owned();
+        let mut rows = BTreeMap::new();
+        for result in self
+            .tx()?
+            .query_all(&query)
+            .await
+            .map_err(|_| Failure("source_reference"))?
+        {
+            let row = table.decode(&result)?;
+            if rows.insert(row.required_integer("id")?, row).is_some() {
+                return Err(Failure("source_key"));
+            }
+        }
+        Ok(rows)
     }
 
     pub async fn by_id(&self, table_name: &str, id: i64) -> Result<Row> {
@@ -398,44 +465,13 @@ impl Source {
             .iter()
             .find(|table| table.name == table_name)
             .ok_or(Failure("source_schema"))?;
-        let values: Vec<Value> = serde_json::from_str(key).map_err(|_| Failure("source_key"))?;
-        let keys = table.keys();
-        if values.len() != keys.len() {
-            return Err(Failure("source_key"));
-        }
-        let columns = table.columns();
         let mut query = Query::select();
         query
             .from(Alias::new(table.name))
-            .columns(columns.iter().map(|(name, _)| Alias::new(*name)))
+            .columns(table.columns().iter().map(|(name, _)| Alias::new(*name)))
             .limit(2);
-        for (component, value) in keys.iter().zip(&values) {
-            let name = component.trim_start_matches('?');
-            let kind = columns
-                .iter()
-                .find(|(column, _)| *column == name)
-                .ok_or(Failure("source_key"))?
-                .1;
-            let sql: weft_storage::sea_orm::Value = match kind {
-                "i" => value.as_i64().ok_or(Failure("source_key"))?.into(),
-                "t" => value.as_str().ok_or(Failure("source_key"))?.into(),
-                "b" => {
-                    let hex = value.as_str().ok_or(Failure("source_key"))?;
-                    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(Failure("source_key"));
-                    }
-                    let bytes = (0..hex.len())
-                        .step_by(2)
-                        .map(|index| {
-                            u8::from_str_radix(&hex[index..index + 2], 16)
-                                .map_err(|_| Failure("source_key"))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    bytes.into()
-                }
-                _ => return Err(Failure("source_key")),
-            };
-            query.and_where(table.key_expr(component)?.eq(sql));
+        for (component, value) in table.keys().iter().zip(table.key_values(key)?) {
+            query.and_where(table.key_expr(component)?.eq(value));
         }
         let rows = self
             .tx()?
@@ -459,6 +495,47 @@ impl Table {
 
     fn keys(self) -> Vec<&'static str> {
         self.keys.split_whitespace().collect()
+    }
+
+    pub fn key_values(self, key: &str) -> Result<Vec<weft_storage::sea_orm::Value>> {
+        let values: Vec<Value> = serde_json::from_str(key).map_err(|_| Failure("source_key"))?;
+        let keys = self.keys();
+        if values.len() != keys.len() {
+            return Err(Failure("source_key"));
+        }
+        let columns = self.columns();
+        keys.iter()
+            .zip(values)
+            .map(|(component, value)| {
+                let name = component.trim_start_matches('?');
+                let kind = columns
+                    .iter()
+                    .find(|(column, _)| *column == name)
+                    .ok_or(Failure("source_key"))?
+                    .1;
+                Ok(match kind {
+                    "i" => value.as_i64().ok_or(Failure("source_key"))?.into(),
+                    "t" => value.as_str().ok_or(Failure("source_key"))?.into(),
+                    "b" => {
+                        let hex = value.as_str().ok_or(Failure("source_key"))?;
+                        if !hex.len().is_multiple_of(2)
+                            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            return Err(Failure("source_key"));
+                        }
+                        (0..hex.len())
+                            .step_by(2)
+                            .map(|index| {
+                                u8::from_str_radix(&hex[index..index + 2], 16)
+                                    .map_err(|_| Failure("source_key"))
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                            .into()
+                    }
+                    _ => return Err(Failure("source_key")),
+                })
+            })
+            .collect()
     }
 
     fn key_expr(self, key: &str) -> Result<Expr> {
@@ -499,14 +576,13 @@ impl Table {
 
     fn decode(self, result: &QueryResult) -> Result<Row> {
         let mut fields = Map::new();
-        let mut native: BTreeMap<&str, weft_storage::sea_orm::Value> = BTreeMap::new();
         for (name, kind) in self.columns() {
-            let (value, sql) = match kind {
+            let value = match kind {
                 "i" => {
                     let value: Option<i64> = result
                         .try_get("", name)
                         .map_err(|_| Failure("source_value"))?;
-                    (json!(value), value.into())
+                    json!(value)
                 }
                 "r" => {
                     let value: Option<f64> = result
@@ -515,7 +591,7 @@ impl Table {
                     if value.is_some_and(|v| !v.is_finite()) {
                         return Err(Failure("source_value"));
                     }
-                    (json!(value), value.into())
+                    json!(value)
                 }
                 "t" => {
                     let value: Option<String> = result
@@ -527,42 +603,23 @@ impl Table {
                     {
                         return Err(Failure("source_capacity"));
                     }
-                    (json!(value), value.into())
+                    json!(value)
                 }
                 "b" => {
                     let value: Option<Vec<u8>> = result
                         .try_get("", name)
                         .map_err(|_| Failure("source_value"))?;
-                    (json!(value.as_ref().map(|v| hex(v))), value.into())
+                    json!(value.as_ref().map(|v| hex(v)))
                 }
                 _ => return Err(Failure("source_schema")),
             };
             fields.insert(name.into(), value);
-            native.insert(name, sql);
-        }
-        let mut cursor = Vec::new();
-        for component in self.keys() {
-            let name = component.trim_start_matches('?');
-            let value = fields.get(name).ok_or(Failure("source_key"))?;
-            if value.is_null() {
-                if !component.starts_with('?') {
-                    return Err(Failure("source_key"));
-                }
-                let integer = self
-                    .columns()
-                    .iter()
-                    .any(|(column, kind)| *column == name && *kind == "i");
-                cursor.push(if integer { (-1_i64).into() } else { "".into() });
-            } else {
-                cursor.push(native.get(name).ok_or(Failure("source_key"))?.clone());
-            }
         }
         Ok(Row {
             table: self,
             key: self.field_key(&fields)?,
             fingerprint: digest(&fields)?,
             fields,
-            cursor,
         })
     }
 }

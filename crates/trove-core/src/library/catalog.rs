@@ -11,7 +11,8 @@ use weft_core::{
     ConnectError,
     items::{
         ItemContentKind, ItemFilter, ItemOrderTarget, ItemPropertyFilter, ItemPropertyOperator,
-        ItemQuery, ItemQueryScope, ItemScalar,
+        ItemQuery, ItemQueryOrder, ItemQueryScope, ItemRelationDirection, ItemRelationFilter,
+        ItemRelationMatch, ItemScalar,
     },
 };
 
@@ -277,6 +278,8 @@ impl<'a> Catalog<'a> {
                         )],
                     },
                     edge_filter: ItemFilter::default(),
+                    relations: Vec::new(),
+                    order: ItemQueryOrder::ScopeDefault,
                 },
                 after,
                 limit,
@@ -284,8 +287,32 @@ impl<'a> Catalog<'a> {
             .await
     }
 
-    /// Query author-role-work assertions, including authors represented only by a public identity.
-    /// Two source assertions can return the same work with different Edge IDs.
+    /// Query unique works with combined scope, property, relation and ordering conditions.
+    /// The work type is intersected with the caller's filter before SQL pagination.
+    /// Node scopes return `edge=None`; use Library::query with Children or Parents
+    /// to read individual assertions. Restart live keyset pagination after a watch change.
+    pub async fn works(
+        &self,
+        mut query: ItemQuery,
+        after: String,
+        limit: u32,
+    ) -> Result<ItemList, ConnectError> {
+        if !matches!(
+            &query.scope,
+            ItemQueryScope::All | ItemQueryScope::Roots { .. } | ItemQueryScope::Reachable { .. }
+        ) {
+            return Err(ConnectError::invalid_argument(
+                "work queries require an All, Roots or Reachable scope",
+            ));
+        }
+        if !query.filter.types.iter().any(|value| value == WORK_TYPE) {
+            query.filter.types.push(WORK_TYPE.into());
+        }
+        self.library.query(query, after, limit).await
+    }
+
+    /// Query unique works by an explicit author, including a public identity without a person.
+    /// Role applies to the same evidence edge; parallel source assertions do not repeat a work.
     pub async fn works_by_author(
         &self,
         author_id: String,
@@ -300,50 +327,53 @@ impl<'a> Catalog<'a> {
             }
             None => Vec::new(),
         };
-        self.library
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::Children {
-                        parent: author_id,
-                        relation: AUTHORED_RELATION.into(),
-                    },
-                    filter: ItemFilter {
-                        types: vec![WORK_TYPE.into()],
-                        properties: Vec::new(),
-                    },
+        self.works(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                filter: ItemFilter::default(),
+                edge_filter: ItemFilter::default(),
+                relations: vec![ItemRelationFilter {
+                    relation: AUTHORED_RELATION.into(),
+                    direction: ItemRelationDirection::Incoming,
+                    targets: vec![author_id],
+                    mode: ItemRelationMatch::Any,
                     edge_filter: ItemFilter {
                         types: Vec::new(),
                         properties: edge_filter,
                     },
-                },
-                after,
-                limit,
-            )
-            .await
+                }],
+                order: ItemQueryOrder::ScopeDefault,
+            },
+            after,
+            limit,
+        )
+        .await
     }
 
+    /// Query unique works tagged with this exact tag; aliases and child tags are not expanded.
     pub async fn works_by_tag(
         &self,
         tag_id: String,
         after: String,
         limit: u32,
     ) -> Result<ItemList, ConnectError> {
-        self.library
-            .query(
-                ItemQuery {
-                    scope: ItemQueryScope::Parents {
-                        child: tag_id,
-                        relation: WORK_TAG_RELATION.into(),
-                    },
-                    filter: ItemFilter {
-                        types: vec![WORK_TYPE.into()],
-                        properties: Vec::new(),
-                    },
+        self.works(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                filter: ItemFilter::default(),
+                edge_filter: ItemFilter::default(),
+                relations: vec![ItemRelationFilter {
+                    relation: WORK_TAG_RELATION.into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    targets: vec![tag_id],
+                    mode: ItemRelationMatch::Any,
                     edge_filter: ItemFilter::default(),
-                },
-                after,
-                limit,
-            )
-            .await
+                }],
+                order: ItemQueryOrder::ScopeDefault,
+            },
+            after,
+            limit,
+        )
+        .await
     }
 }

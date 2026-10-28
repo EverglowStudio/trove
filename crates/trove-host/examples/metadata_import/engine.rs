@@ -1,7 +1,8 @@
 use super::{
     Failure, Result, TableReport, digest,
-    journal::{Journal, Output, Pending, PendingRecord, Saved},
+    journal::{Journal, Key, Output, Pending, PendingRecord, Saved},
     mapping,
+    progress::{Counts, MAPPING_VERSION, Progress, Scope},
     source::{Row, Source, TABLES},
     source_records::{self, Anchor},
 };
@@ -12,15 +13,15 @@ use std::{
 };
 use trove_core::library::{ItemMutation, ItemMutationResult, ItemProperties, ItemRef, Library};
 use weft_core::items::{
-    ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemScalar,
-    MAX_ITEM_PAGE,
+    ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryOrder,
+    ItemQueryScope, ItemScalar, MAX_ITEM_PAGE,
 };
 
 const SAMPLES_PER_TABLE: u64 = 8;
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 // Process-local, fixed-category counters; no command IDs, source keys or samples.
 use serde::Serialize;
@@ -55,20 +56,21 @@ pub struct BatchMetrics {
 }
 
 mod batching {
-    //! Bounded page-local command assembly. No business identity index is retained.
-    use super::{Failure, Output, Pending, PendingRecord, Result, Row, digest};
+    //! Bounded commands span source pages but never table or phase boundaries.
+    use super::{
+        Failure, Key, Output, Pending, PendingRecord, Progress, Result, Row, Scope, digest,
+    };
     use serde::Serialize;
-    use std::io::{self, Write};
-    use trove_core::library::{ItemMutation, ItemSpaceKey, ItemVersion};
+    use std::{
+        collections::BTreeSet,
+        io::{self, Write},
+    };
+    use trove_core::library::{ItemMutation, ItemVersion};
     use weft_storage::items::{
         MAX_ITEM_COMMAND_BYTES, MAX_ITEM_MUTATIONS, MAX_ITEM_PROPERTIES_BYTES,
     };
 
-    pub const MAX_BATCH_MUTATIONS: usize = if MAX_ITEM_MUTATIONS < 128 {
-        MAX_ITEM_MUTATIONS
-    } else {
-        128
-    };
+    pub const MAX_BATCH_MUTATIONS: usize = MAX_ITEM_MUTATIONS;
     const COMMAND_PREFIX: &str = "file-store:batch:";
 
     /// Count the actual JSON encoding without allocating a second command buffer.
@@ -177,13 +179,20 @@ mod batching {
         samples: Vec<bool>,
         empty_bytes: usize,
         mutation_bytes: usize,
+        target: usize,
+        identities: BTreeSet<Key>,
     }
 
     impl Batch {
-        pub fn new(source_id: &str, space: ItemSpaceKey) -> Result<Self> {
+        pub fn new(scope: Scope, target: usize) -> Result<Self> {
+            if target == 0 || target > MAX_BATCH_MUTATIONS {
+                return Err(Failure("batch_target"));
+            }
             let pending = Pending {
-                source_id: source_id.into(),
-                space,
+                source_id: scope.source_id.clone(),
+                space: scope.space.clone(),
+                scope,
+                through: None,
                 command_id: format!("{COMMAND_PREFIX}{}", "0".repeat(64)),
                 expected_version: None::<ItemVersion>,
                 mutations: Vec::new(),
@@ -195,6 +204,8 @@ mod batching {
                 samples: Vec::new(),
                 empty_bytes,
                 mutation_bytes: 0,
+                target,
+                identities: BTreeSet::new(),
             })
         }
 
@@ -203,9 +214,15 @@ mod batching {
         }
 
         pub fn contains(&self, phase: &str, table: &str, key: &str) -> bool {
-            self.pending.records.iter().any(|record| {
-                record.phase == phase && record.source_table == table && record.source_key == key
-            })
+            self.identities.contains(&Key::new(phase, table, key))
+        }
+
+        pub fn through(&mut self, progress: Progress) {
+            self.pending.through = Some(progress);
+        }
+
+        pub fn take_progress(&mut self) -> Option<Progress> {
+            self.pending.through.take()
         }
 
         /// Return an unqueued plan when the current batch must be flushed. Re-adding it
@@ -221,7 +238,7 @@ mod batching {
             plan.rename(format!("m{}", self.pending.mutations.len()));
             let bytes = encoded_len(&plan.mutation, MAX_ITEM_COMMAND_BYTES)?;
             let commas = self.pending.mutations.len();
-            if self.pending.mutations.len() == MAX_BATCH_MUTATIONS
+            if self.pending.mutations.len() == self.target
                 || self.empty_bytes + self.mutation_bytes + bytes + commas > MAX_ITEM_COMMAND_BYTES
             {
                 if self.is_empty() {
@@ -229,6 +246,11 @@ mod batching {
                 }
                 return Ok(Some(plan));
             }
+            self.identities.insert(Key::new(
+                &plan.record.phase,
+                &plan.record.source_table,
+                &plan.record.source_key,
+            ));
             self.mutation_bytes += bytes;
             self.pending.mutations.push(plan.mutation);
             self.pending.records.push(plan.record);
@@ -237,7 +259,7 @@ mod batching {
         }
 
         pub fn take(&mut self) -> Result<(Pending, Vec<bool>)> {
-            let replacement = Self::new(&self.pending.source_id, self.pending.space.clone())?;
+            let replacement = Self::new(self.pending.scope.clone(), self.target)?;
             let mut batch = std::mem::replace(self, replacement);
             // The command covers the exact source set, payload and scope, not a page
             // number. Original pending commands always bypass this assembly on restart.
@@ -256,11 +278,13 @@ mod batching {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Engine<'a> {
     pub source: &'a Source,
     pub journal: &'a Journal,
     pub library: &'a Library,
     pub page_size: u32,
+    pub batch_target: usize,
     pub limit: Option<u64>,
     pub write: bool,
     pub cancel: &'a tokio_util::sync::CancellationToken,
@@ -279,22 +303,60 @@ impl Engine<'_> {
     ) -> Result<()> {
         // Never rebuild a pending command from current pages or new CLI limits.
         self.recover(&mut metrics.recovery).await?;
+        self.run_recovered(reports, metrics).await
+    }
+
+    pub async fn run_recovered(
+        &self,
+        reports: &mut BTreeMap<String, TableReport>,
+        metrics: &mut Metrics,
+    ) -> Result<()> {
         if self.page_size == 0 || self.page_size > MAX_ITEM_PAGE {
             return Err(Failure("source_page"));
         }
+        if !(1..=batching::MAX_BATCH_MUTATIONS).contains(&self.batch_target) {
+            return Err(Failure("batch_target"));
+        }
+        let scope = self.scope()?;
+        let progress = self.journal.scope_progress(&scope, self.write).await?;
+        let completed = progress.len() == TABLES.len() * 2 && progress.values().all(|p| p.done);
+        // A completed import and every audit always verify the full selected source.
+        let seek = self.write && !completed;
         for links in [false, true] {
             for table in TABLES {
                 let report = reports.get_mut(table.name).ok_or(Failure("report"))?;
-                let mut after = None;
-                let mut seen = 0_u64;
+                let mut through = if seek {
+                    progress.get(&(links, table.name.to_owned())).cloned()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| Progress::new(links, table.name));
+                if !links {
+                    report.selected += through.seen;
+                    report.rows_resumed += through.seen;
+                }
+                report.entities_resumed += through.counts.entities;
+                report.edges_resumed += through.counts.edges;
+                report.skipped_endpoints += through.counts.skipped;
+                if through.seen != 0 {
+                    self.audit_resumed_prefix(&through, report).await?;
+                }
+                if through.done {
+                    continue;
+                }
+                let mut batch = Batch::new(scope.clone(), self.batch_target)?;
                 loop {
                     self.check_cancel()?;
-                    let remaining = self.limit.unwrap_or(u64::MAX).saturating_sub(seen);
+                    self.source.evidence()?;
+                    let remaining = self.limit.unwrap_or(u64::MAX).saturating_sub(through.seen);
                     if remaining == 0 {
                         break;
                     }
                     let size = u64::from(self.page_size).min(remaining) as u32;
-                    let page = self.source.page(*table, after.as_ref(), size).await?;
+                    let page = self
+                        .source
+                        .page_after(*table, through.cursor.as_deref(), size)
+                        .await?;
                     if page.is_empty() {
                         break;
                     }
@@ -303,20 +365,106 @@ impl Engine<'_> {
                         return Err(Failure("duplicate_source_phase"));
                     }
                     if links {
-                        self.links_page(&page, seen, report, &mut metrics.normal)
-                            .await?;
+                        self.links_page(
+                            &page,
+                            &mut through,
+                            seek,
+                            &mut batch,
+                            report,
+                            &mut metrics.normal,
+                        )
+                        .await?;
                     } else {
-                        self.entities_page(&page, seen, report, &mut metrics.normal)
-                            .await?;
+                        self.entities_page(
+                            &page,
+                            &mut through,
+                            seek,
+                            &mut batch,
+                            report,
+                            &mut metrics.normal,
+                        )
+                        .await?;
                     }
-                    seen += page.len() as u64;
-                    after = page.last().cloned();
+                    if seek && batch.is_empty() {
+                        self.flush(&mut batch, report, &mut metrics.normal).await?;
+                    }
                 }
-                if !links && seen != report.source_total.min(self.limit.unwrap_or(u64::MAX)) {
+                if through.seen != report.source_total.min(self.limit.unwrap_or(u64::MAX)) {
                     return Err(Failure("source_pagination"));
                 }
+                through.done = true;
+                if seek {
+                    batch.through(through);
+                }
+                self.flush(&mut batch, report, &mut metrics.normal).await?;
             }
         }
+        self.source.evidence()?;
+        Ok(())
+    }
+
+    fn scope(&self) -> Result<Scope> {
+        let space = self.library.space();
+        if space.workspace_id != self.source.source_id {
+            return Err(Failure("source_changed"));
+        }
+        Ok(Scope {
+            source_id: self.source.source_id.clone(),
+            source_evidence: self.source.evidence()?,
+            space,
+            mapping_version: MAPPING_VERSION,
+            limit: self.limit,
+        })
+    }
+
+    async fn audit_resumed_prefix(
+        &self,
+        progress: &Progress,
+        report: &mut TableReport,
+    ) -> Result<()> {
+        // Finish commits before sampling. A crash in that gap must not remove the
+        // import's original bounded audit, even when the watermark skips the row.
+        let verifier = Self {
+            write: false,
+            ..*self
+        };
+        let table = *TABLES
+            .iter()
+            .find(|table| table.name == progress.table)
+            .ok_or(Failure("journal_progress"))?;
+        let page = self
+            .source
+            .page_after(table, None, progress.seen.min(SAMPLES_PER_TABLE) as u32)
+            .await?;
+        let mut sampled = TableReport::default();
+        let mut through = Progress::new(progress.links, &progress.table);
+        let mut batch = Batch::new(self.scope()?, self.batch_target)?;
+        let mut metrics = BatchMetrics::default();
+        if progress.links {
+            verifier
+                .links_page(
+                    &page,
+                    &mut through,
+                    false,
+                    &mut batch,
+                    &mut sampled,
+                    &mut metrics,
+                )
+                .await?;
+        } else {
+            verifier
+                .entities_page(
+                    &page,
+                    &mut through,
+                    false,
+                    &mut batch,
+                    &mut sampled,
+                    &mut metrics,
+                )
+                .await?;
+        }
+        report.entities_sampled += sampled.entities_sampled;
+        report.edges_sampled += sampled.edges_sampled;
         Ok(())
     }
 
@@ -346,6 +494,8 @@ impl Engine<'_> {
     ) -> Result<Pending> {
         Ok(Pending {
             source_id: self.source.source_id.clone(),
+            scope: self.scope()?,
+            through: None,
             space: self.library.space(),
             command_id: self.command(row, phase)?,
             expected_version: None,
@@ -361,7 +511,7 @@ impl Engine<'_> {
     }
 
     async fn apply_pending(&self, pending: &Pending) -> Result<ItemMutationResult> {
-        if pending.source_id != self.source.source_id || pending.space != self.library.space() {
+        if pending.space != self.library.space() {
             return Err(Failure("journal_identity"));
         }
         let result = self
@@ -424,7 +574,7 @@ impl Engine<'_> {
         finished
     }
 
-    async fn recover(&self, metrics: &mut BatchMetrics) -> Result<()> {
+    pub async fn recover(&self, metrics: &mut BatchMetrics) -> Result<()> {
         while let Some(pending) = self.journal.next_pending().await? {
             if !self.write {
                 return Err(Failure("pending_command"));
@@ -440,8 +590,13 @@ impl Engine<'_> {
     }
 
     async fn check_pending_source(&self, pending: &Pending) -> Result<()> {
-        let mut changed = false;
+        let mut changed = pending.source_id != self.source.source_id
+            || pending.scope.source_evidence != self.source.evidence()?;
+        let mut checked = BTreeSet::new();
         for record in &pending.records {
+            if !checked.insert((&record.source_table, &record.source_key)) {
+                continue;
+            }
             let row = self
                 .source
                 .by_key(&record.source_table, &record.source_key)
@@ -461,10 +616,13 @@ impl Engine<'_> {
         report: &mut TableReport,
         metrics: &mut BatchMetrics,
     ) -> Result<()> {
+        self.check_cancel()?;
         if batch.is_empty() {
+            if let Some(progress) = batch.take_progress() {
+                self.journal.advance(&self.scope()?, &progress).await?;
+            }
             return Ok(());
         }
-        self.check_cancel()?;
         let (pending, samples) = batch.take()?;
         metrics.prepare_calls += 1;
         let start = Instant::now();
@@ -474,9 +632,11 @@ impl Engine<'_> {
         // Do not cancel between durable prepare, apply and atomic receipt saving.
         // Any unknown result leaves this exact full command for startup recovery.
         let result = self.apply_measured(&pending, metrics).await?;
+        let source_check = self.source.evidence();
         let saved = self
-            .finish_measured(&pending, &result, false, metrics)
+            .finish_measured(&pending, &result, source_check.is_err(), metrics)
             .await?;
+        source_check?;
         if saved.len() != pending.mutations.len() || samples.len() != saved.len() {
             return Err(Failure("command_receipt"));
         }
@@ -508,6 +668,7 @@ impl Engine<'_> {
     async fn queue(
         &self,
         plan: Planned,
+        saved: Option<&Saved>,
         batch: &mut Batch,
         report: &mut TableReport,
         metrics: &mut BatchMetrics,
@@ -516,11 +677,7 @@ impl Engine<'_> {
         if batch.contains(&record.phase, &record.source_table, &record.source_key) {
             return Err(Failure("duplicate_source_phase"));
         }
-        if let Some(saved) = self
-            .journal
-            .get(&record.phase, &record.source_table, &record.source_key)
-            .await?
-        {
+        if let Some(saved) = saved {
             if saved.fingerprint != record.fingerprint {
                 return Err(Failure("source_changed"));
             }
@@ -541,7 +698,7 @@ impl Engine<'_> {
             }
             self.record_count(&plan.mutation, report, true);
             if plan.sample {
-                self.audit_mutation(&plan.mutation, &saved, &plan.record, report)
+                self.audit_mutation(&plan.mutation, saved, &plan.record, report)
                     .await?;
             }
             return Ok(());
@@ -564,61 +721,102 @@ impl Engine<'_> {
     async fn entities_page(
         &self,
         page: &[Row],
-        seen: u64,
+        through: &mut Progress,
+        track: bool,
+        batch: &mut Batch,
         report: &mut TableReport,
         metrics: &mut BatchMetrics,
     ) -> Result<()> {
-        let mut batch = Batch::new(&self.source.source_id, self.library.space())?;
-        for (index, row) in page.iter().enumerate() {
+        let keys = page
+            .iter()
+            .map(|row| Key::new("entity", row.table.name, &row.key))
+            .collect::<Vec<_>>();
+        let saved = self.journal.get_many(&keys).await?;
+        for row in page {
             self.check_cancel()?;
             report.selected += 1;
             if let Some(mutation) = mapping::entity(&self.source.source_id, row)? {
                 self.queue(
-                    Planned::new(
-                        row,
-                        "entity",
-                        mutation,
-                        seen + (index as u64) < SAMPLES_PER_TABLE,
-                    )?,
-                    &mut batch,
+                    Planned::new(row, "entity", mutation, through.seen < SAMPLES_PER_TABLE)?,
+                    saved.get(&Key::new("entity", row.table.name, &row.key)),
+                    batch,
                     report,
                     metrics,
                 )
                 .await?;
+                through.counts.entities += 1;
+            }
+            through.seen += 1;
+            through.cursor = Some(row.key.clone());
+            if track {
+                batch.through(through.clone());
             }
         }
-        self.flush(&mut batch, report, metrics).await
+        Ok(())
     }
 
     #[cfg(test)]
     async fn entity(&self, row: &Row, report: &mut TableReport, sample: bool) -> Result<()> {
+        let mut through = Progress::new(false, row.table.name);
+        through.seen = if sample { 0 } else { SAMPLES_PER_TABLE };
+        let mut batch = Batch::new(self.scope()?, self.batch_target)?;
+        let mut metrics = BatchMetrics::default();
         self.entities_page(
             std::slice::from_ref(row),
-            if sample { 0 } else { SAMPLES_PER_TABLE },
+            &mut through,
+            false,
+            &mut batch,
             report,
-            &mut BatchMetrics::default(),
+            &mut metrics,
         )
-        .await
+        .await?;
+        self.flush(&mut batch, report, &mut metrics).await
     }
 
     async fn links_page(
         &self,
         page: &[Row],
-        seen: u64,
+        through: &mut Progress,
+        track: bool,
+        batch: &mut Batch,
         report: &mut TableReport,
         metrics: &mut BatchMetrics,
     ) -> Result<()> {
-        let mut batch = Batch::new(&self.source.source_id, self.library.space())?;
-        for (index, row) in page.iter().enumerate() {
+        let plans = mapping::links_page(self.source, page).await?;
+        let mut keys = BTreeSet::new();
+        for (row, links) in page.iter().zip(&plans) {
+            keys.insert(Key::new("entity", row.table.name, &row.key));
+            for link in links {
+                keys.insert(Key::new(
+                    &format!("link:{}", link.slot),
+                    row.table.name,
+                    &row.key,
+                ));
+                for reference in [&link.source, &link.target]
+                    .into_iter()
+                    .chain(link.entry.iter())
+                {
+                    keys.insert(Key::new(reference.phase, reference.table, &reference.key));
+                }
+            }
+        }
+        let keys = keys.into_iter().collect::<Vec<_>>();
+        let mut saved = self.journal.get_many(&keys).await?;
+        for (row, mut links) in page.iter().zip(plans) {
             self.check_cancel()?;
-            let mut links = mapping::links(self.source, row).await?;
             let mut slots = BTreeSet::new();
             if links.iter().any(|link| !slots.insert(link.slot)) {
                 return Err(Failure("duplicate_source_phase"));
             }
             if links.is_empty() {
+                through.seen += 1;
+                through.cursor = Some(row.key.clone());
+                if track {
+                    batch.through(through.clone());
+                }
                 continue;
             }
+            let mut row_counts = Counts::default();
             let source_slot = mapping::source_slot(row);
             let mut anchor = if let Some(slot) = source_slot {
                 // The primary assertion owns the row even if mapping code later
@@ -630,10 +828,8 @@ impl Engine<'_> {
                 links.swap(0, index);
                 None
             } else {
-                let saved = self
-                    .journal
-                    .get("entity", row.table.name, &row.key)
-                    .await?
+                let saved = saved
+                    .get(&Key::new("entity", row.table.name, &row.key))
                     .ok_or(Failure("source_record_anchor"))?;
                 if saved.fingerprint != row.fingerprint
                     || saved.source.is_some()
@@ -642,7 +838,9 @@ impl Engine<'_> {
                 {
                     return Err(Failure("source_record_mismatch"));
                 }
-                Some(Anchor::Item { id: saved.id })
+                Some(Anchor::Item {
+                    id: saved.id.clone(),
+                })
             };
             let link_count = links.len() as u64;
             for link in links {
@@ -657,32 +855,34 @@ impl Engine<'_> {
                         batch.contains(reference.phase, reference.table, &reference.key)
                     })
                 {
-                    self.flush(&mut batch, report, metrics).await?;
+                    self.flush(batch, report, metrics).await?;
+                    saved = self.journal.get_many(&keys).await?;
                 }
-                let from = self
-                    .journal
-                    .get(link.source.phase, link.source.table, &link.source.key)
-                    .await?;
-                let to = self
-                    .journal
-                    .get(link.target.phase, link.target.table, &link.target.key)
-                    .await?;
-                let entry = if let Some(entry) = &link.entry {
-                    self.journal
-                        .get(entry.phase, entry.table, &entry.key)
-                        .await?
-                        .map(|saved| saved.id)
-                } else {
-                    None
-                };
+                let from = saved.get(&Key::new(
+                    link.source.phase,
+                    link.source.table,
+                    &link.source.key,
+                ));
+                let to = saved.get(&Key::new(
+                    link.target.phase,
+                    link.target.table,
+                    &link.target.key,
+                ));
+                let entry = link.entry.as_ref().and_then(|entry| {
+                    saved
+                        .get(&Key::new(entry.phase, entry.table, &entry.key))
+                        .map(|saved| saved.id.clone())
+                });
                 let (Some(from), Some(to)) = (from, to) else {
                     if self.limit.is_some() {
                         // Do not publish a derived assertion without its full row.
                         if owns_row {
                             report.skipped_endpoints += link_count;
+                            row_counts.skipped += link_count;
                             break;
                         }
                         report.skipped_endpoints += 1;
+                        row_counts.skipped += 1;
                         continue;
                     }
                     return Err(Failure("missing_endpoint"));
@@ -691,9 +891,11 @@ impl Engine<'_> {
                     if self.limit.is_some() {
                         if owns_row {
                             report.skipped_endpoints += link_count;
+                            row_counts.skipped += link_count;
                             break;
                         }
                         report.skipped_endpoints += 1;
+                        row_counts.skipped += 1;
                         continue;
                     }
                     return Err(Failure("missing_entry"));
@@ -715,29 +917,33 @@ impl Engine<'_> {
                 let mutation = link.mutation(
                     &self.source.source_id,
                     row,
-                    from.id,
-                    to.id,
+                    from.id.clone(),
+                    to.id.clone(),
                     entry,
                     if owns_row { None } else { anchor.as_ref() },
                 )?;
                 self.queue(
-                    Planned::new(
-                        row,
-                        &phase,
-                        mutation,
-                        seen + (index as u64) < SAMPLES_PER_TABLE,
-                    )?,
-                    &mut batch,
+                    Planned::new(row, &phase, mutation, through.seen < SAMPLES_PER_TABLE)?,
+                    saved.get(&Key::new(&phase, row.table.name, &row.key)),
+                    batch,
                     report,
                     metrics,
                 )
                 .await?;
+                row_counts.edges += 1;
                 if let Some(primary) = primary {
                     anchor = Some(primary);
                 }
             }
+            through.counts.edges += row_counts.edges;
+            through.counts.skipped += row_counts.skipped;
+            through.seen += 1;
+            through.cursor = Some(row.key.clone());
+            if track {
+                batch.through(through.clone());
+            }
         }
-        self.flush(&mut batch, report, metrics).await
+        Ok(())
     }
 
     async fn audit_mutation(
@@ -856,6 +1062,8 @@ impl Engine<'_> {
             .query(
                 ItemQuery {
                     scope,
+                    relations: Vec::new(),
+                    order: ItemQueryOrder::ScopeDefault,
                     filter: ItemFilter::default(),
                     edge_filter: ItemFilter {
                         types: Vec::new(),

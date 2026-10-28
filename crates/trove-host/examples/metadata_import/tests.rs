@@ -1,8 +1,14 @@
 //! Synthetic SQLite/Library contracts. No external source, mount or CAS is used.
 #[path = "batch_tests.rs"]
 mod batch_tests;
+#[path = "frozen_open_tests.rs"]
+pub(crate) mod frozen_open_tests;
+#[path = "initialization_tests.rs"]
+pub(crate) mod initialization_tests;
 #[path = "source_record_tests.rs"]
 mod source_record_tests;
+#[path = "throughput_tests.rs"]
+mod throughput_tests;
 
 use super::*;
 use crate::source;
@@ -16,12 +22,12 @@ use weft_storage::sea_orm::{
 type Cell = weft_storage::sea_orm::Value;
 
 #[test]
-fn source_record_destinations_reject_v2_before_touching_lock_or_storage() {
+fn source_record_destinations_reject_v3_before_touching_lock_or_storage() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("old-destination");
     std::fs::create_dir(&root).unwrap();
     let marker = crate::Marker {
-        format: "trove-file-store-metadata-v2".into(),
+        format: "trove-file-store-metadata-v3".into(),
         source_id: "synthetic-source".into(),
         workspace_id: "synthetic-source".into(),
         schema_items: Some(16),
@@ -39,10 +45,11 @@ fn source_record_destinations_reject_v2_before_touching_lock_or_storage() {
             source: None,
             data_root: Some(root.clone()),
             page_size: 64,
+            batch_size: 512,
             limit: None,
         };
         let mut resources = crate::Resources::default();
-        let error = crate::destination(&args, &mut resources, "synthetic-source")
+        let error = crate::destination(&args, &mut resources, "synthetic-source", Ok(()))
             .err()
             .unwrap();
         assert_eq!(error.0, "destination_format");
@@ -158,7 +165,7 @@ impl Fixture {
     }
 
     async fn open(&self, existing: bool) -> Opened {
-        let mut source = Source::new(source::connect(&self.source_path, true).await.unwrap());
+        let mut source = Source::open(&self.source_path).await.unwrap();
         source.inspect(&self.source_path).await.unwrap();
         let journal = Journal {
             connection: source::connect(&self.journal_path, false).await.unwrap(),
@@ -173,12 +180,13 @@ impl Fixture {
         let library = Library::local(owner.clone(), source.source_id.clone());
         let schema = library.catalog().initialize().await.unwrap();
         assert!(schema.receipt.durable && schema.receipt.applied);
+        let assertion = source_records::initialize(&library).await.unwrap();
         Opened {
             source,
             journal,
             library,
             owner,
-            schema_items: schema.created_items.len() as u64,
+            schema_items: (schema.created_items.len() + assertion.created_items.len()) as u64,
             cancel: Default::default(),
         }
     }
@@ -200,6 +208,7 @@ impl Opened {
             journal: &self.journal,
             library: &self.library,
             page_size: 1,
+            batch_target: 512,
             limit,
             write,
             cancel: &self.cancel,
@@ -436,6 +445,8 @@ async fn edges(open: &Opened, parent: &str, relation: &str) -> Vec<weft_core::it
         .library
         .query(
             ItemQuery {
+                relations: Vec::new(),
+                order: ItemQueryOrder::ScopeDefault,
                 scope: ItemQueryScope::Children {
                     parent: parent.into(),
                     relation: relation.into(),

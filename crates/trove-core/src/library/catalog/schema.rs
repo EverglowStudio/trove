@@ -61,6 +61,7 @@ pub(super) fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
                 value_type,
                 cardinality: ItemSchemaCardinality::One,
                 ref_types: Vec::new(),
+                value_index: true,
             },
         )?;
     }

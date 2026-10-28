@@ -1,4 +1,4 @@
-use super::{Failure, output, stdin_json};
+use super::{Failure, output, stdin_bytes, stdin_json};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 use trove_core::library::{
@@ -48,7 +48,7 @@ enum CatalogCommand {
         #[command(flatten)]
         page: Page,
     },
-    #[command(about = "按人物或公开站点身份反查作品；角色在SQL分页前筛选")]
+    #[command(about = "按人物或公开站点身份查询唯一作品；角色在SQL分页前筛选")]
     AuthorWorks {
         author_id: String,
         #[arg(long)]
@@ -56,12 +56,18 @@ enum CatalogCommand {
         #[command(flatten)]
         page: Page,
     },
+    #[command(about = "按指定标签查询唯一作品；不自动展开子标签或别名")]
     TagWorks {
         tag_id: String,
         #[command(flatten)]
         page: Page,
     },
-    #[command(about = "stdin 读取正式 ItemQuery，查询类型、关系和 typed properties")]
+    #[command(about = "stdin 读取严格 ItemQuery，组合范围、属性、关系与排序查询唯一作品")]
+    Works {
+        #[command(flatten)]
+        page: Page,
+    },
+    #[command(about = "stdin 读取严格 ItemQuery；Children/Parents 读取逐边断言")]
     Query {
         #[command(flatten)]
         page: Page,
@@ -100,6 +106,11 @@ struct Link {
     source: String,
     target: String,
     assertion: Assertion,
+}
+
+fn stdin_query() -> Result<ItemQuery, Failure> {
+    serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
+        .map_err(|_| Failure::Local("stdin 必须为完整的 ItemQuery JSON"))
 }
 
 pub(super) async fn run(socket: PathBuf, args: CatalogArgs) -> Result<(), Failure> {
@@ -163,9 +174,14 @@ async fn execute(library: &Library, command: CatalogCommand) -> Result<(), Failu
         CatalogCommand::TagWorks { tag_id, page } => {
             output(&catalog.works_by_tag(tag_id, page.after, page.limit).await?)
         }
+        CatalogCommand::Works { page } => output(
+            &catalog
+                .works(stdin_query()?, page.after, page.limit)
+                .await?,
+        ),
         CatalogCommand::Query { page } => output(
             &library
-                .query(stdin_json::<ItemQuery>()?, page.after, page.limit)
+                .query(stdin_query()?, page.after, page.limit)
                 .await?,
         ),
         CatalogCommand::Issues { page } => {

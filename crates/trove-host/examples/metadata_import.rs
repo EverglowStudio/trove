@@ -1,7 +1,7 @@
 //! A metadata-only file-store importer using Trove's catalog and real Item commands.
 //!
 //! CLI: inspect|import|audit|reopen --source PATH [--data-root PATH]
-//!      [--page-size 64] [--limit N]. Limit applies independently to each source table.
+//!      [--page-size 64] [--batch-size 512] [--limit N]. Limit applies independently to each source table.
 //! Stdout is one redacted JSON receipt; help and generic diagnostics use stderr.
 //! Existing destinations require this importer's source-bound ownership marker.
 //! No Management, CAS, provider, mount, byte reader or availability writer is started.
@@ -11,10 +11,14 @@
 mod apply_timing;
 #[path = "metadata_import/engine.rs"]
 mod engine;
+#[path = "metadata_import/frozen.rs"]
+mod frozen;
 #[path = "metadata_import/journal.rs"]
 mod journal;
 #[path = "metadata_import/mapping.rs"]
 mod mapping;
+#[path = "metadata_import/progress.rs"]
+mod progress;
 #[path = "metadata_import/source.rs"]
 mod source;
 #[path = "metadata_import/source_records.rs"]
@@ -58,6 +62,8 @@ struct Args {
     data_root: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=128), help = "每页记录数，范围 1..128")]
     page_size: u32,
+    #[arg(long, global = true, default_value_t = 512, value_parser = parse_batch_size, help = "每命令 mutation 目标数：1..1024，默认512；仍受完整命令字节上限约束")]
+    batch_size: usize,
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..), help = "每张表的稳定键前 N 行；仅用于有限范围验证")]
     limit: Option<u64>,
     #[arg(long, global = true, help = "启用固定类别apply计时；计时包含采集开销")]
@@ -81,6 +87,9 @@ enum Command {
 struct TableReport {
     source_total: u64,
     selected: u64,
+    rows_resumed: u64,
+    entities_resumed: u64,
+    edges_resumed: u64,
     entities_created: u64,
     entities_reused: u64,
     edges_created: u64,
@@ -124,8 +133,10 @@ struct Report {
     #[serde(skip)]
     command: Command,
     source_id: Option<String>,
+    source_evidence: Option<String>,
     workspace_id: Option<String>,
     page_size: u32,
+    batch_size: usize,
     limit: Option<u64>,
     coverage: &'static str,
     #[serde(skip)]
@@ -174,9 +185,17 @@ struct Marker {
 }
 
 const MARKER: &str = "metadata-import.json";
-// V3 stores each full source row on its existing Item or primary assertion Edge.
-// Earlier destinations and their pending commands require their original importer.
-const FORMAT: &str = "trove-file-store-metadata-v3";
+// V4 requires selective value indexes (Item SQL 9 / organization schema 3),
+// while preserving v3's full-row ownership on existing Items/assertion Edges.
+const FORMAT: &str = "trove-file-store-metadata-v4";
+
+fn parse_batch_size(value: &str) -> std::result::Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|size| (1..=1024).contains(size))
+        .ok_or_else(|| "batch size must be in 1..=1024".into())
+}
 
 #[derive(Default)]
 struct Resources {
@@ -293,6 +312,7 @@ fn destination(
     args: &Args,
     resources: &mut Resources,
     source_id: &str,
+    source_check: Result<()>,
 ) -> Result<(PathBuf, Option<Marker>)> {
     let input = args
         .data_root
@@ -320,7 +340,9 @@ fn destination(
             if marker.format != FORMAT {
                 return Err(Failure("destination_format"));
             }
-            if marker.source_id != source_id || marker.workspace_id != source_id {
+            // Keep the original destination scope so pending commands can recover
+            // before Engine checks the newly supplied source's identity/evidence.
+            if marker.source_id != marker.workspace_id {
                 return Err(Failure("destination_identity"));
             }
             if marker.schema_items.is_none() && !matches!(args.command, Command::Import) {
@@ -335,6 +357,7 @@ fn destination(
             if error.kind() == std::io::ErrorKind::NotFound
                 && matches!(args.command, Command::Import) =>
         {
+            source_check?;
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&root)
@@ -383,13 +406,16 @@ async fn execute(
     }
     regular(source_input)?;
     let source_path = source_input.canonicalize().map_err(|_| Failure("path"))?;
-    resources.source = Some(source::Source::new(
-        source::connect(&source_path, true).await?,
-    ));
+    resources.source = Some(source::Source::open(&source_path).await?);
+    #[cfg(test)]
+    engine::tests::frozen_open_tests::after_source_open(&source_path);
     let source = resources.source.as_mut().ok_or(Failure("source_open"))?;
-    source.inspect(&source_path).await?;
+    // Existing destinations replay their original pending payloads even when the
+    // newly supplied source fails inspection. A new destination still requires it.
+    let source_check = source.inspect(&source_path).await;
     let source_id = source.source_id.clone();
     report.source_id = Some(source_id.clone());
+    report.source_evidence = source.evidence().ok();
     report.workspace_id = Some(source_id.clone());
     report.tables = source
         .counts
@@ -405,19 +431,41 @@ async fn execute(
         })
         .collect();
     if matches!(args.command, Command::Inspect) {
+        source_check?;
         report.schema = Some(std::mem::take(&mut source.schema));
         return Ok(());
     }
     if cancel.is_cancelled() {
         return Err(Failure("cancelled"));
     }
-    let (root, marker) = destination(args, resources, &source_id)?;
+    let (root, marker) = destination(args, resources, &source_id, source_check)?;
+    let workspace_id = marker
+        .as_ref()
+        .map_or(source_id.clone(), |marker| marker.workspace_id.clone());
+    report.workspace_id = Some(workspace_id.clone());
+    #[cfg(test)]
+    if marker.is_none() {
+        engine::tests::initialization_tests::checkpoint(
+            engine::tests::initialization_tests::Checkpoint::DestinationCreated,
+        )?;
+    }
     let write = matches!(args.command, Command::Import);
+    let schema_complete = marker.as_ref().and_then(|marker| marker.schema_items);
+    if schema_complete.is_none() {
+        // An incomplete destination has no import commands to replay. Reject a
+        // different source before initializing its schema or completing its marker.
+        source_check?;
+        if marker
+            .as_ref()
+            .is_some_and(|marker| marker.source_id != source_id)
+        {
+            return Err(Failure("source_changed"));
+        }
+    }
     resources.journal = Some(journal::Journal {
         connection: source::connect(&root.join("import.sqlite"), !write).await?,
     });
     let journal = resources.journal.as_ref().ok_or(Failure("journal_open"))?;
-    let schema_complete = marker.as_ref().and_then(|marker| marker.schema_items);
     if schema_complete.is_none() {
         journal.initialize().await?;
     }
@@ -432,7 +480,7 @@ async fn execute(
         .map_err(|_| Failure("owner_open"))?,
     );
     let owner = resources.owner.as_ref().ok_or(Failure("owner_open"))?;
-    let library = Library::local(owner.clone(), source_id.clone());
+    let library = Library::local(owner.clone(), workspace_id);
     let schema_items = if let Some(schema_items) = schema_complete {
         schema_items
     } else {
@@ -444,27 +492,42 @@ async fn execute(
         if !receipt.receipt.durable || !receipt.receipt.applied {
             return Err(Failure("catalog_initialize"));
         }
-        let schema_items = receipt.created_items.len() as u64;
-        let marker = Marker {
+        #[cfg(test)]
+        engine::tests::initialization_tests::checkpoint(
+            engine::tests::initialization_tests::Checkpoint::CatalogInitialized,
+        )?;
+        let assertion = source_records::initialize(&library).await?;
+        #[cfg(test)]
+        engine::tests::initialization_tests::checkpoint(
+            engine::tests::initialization_tests::Checkpoint::SchemaInitialized,
+        )?;
+        let schema_items =
+            receipt.created_items.len() as u64 + assertion.created_items.len() as u64;
+        let mut marker = marker.unwrap_or_else(|| Marker {
             format: FORMAT.into(),
             source_id: source_id.clone(),
             workspace_id: source_id.clone(),
-            schema_items: Some(schema_items),
-        };
+            schema_items: None,
+        });
+        marker.schema_items = Some(schema_items);
         write_marker(&root, &marker, false)?;
         schema_items
     };
-    engine::Engine {
+    let engine = engine::Engine {
         source: resources.source.as_ref().ok_or(Failure("source_open"))?,
         journal,
         library: &library,
         page_size: args.page_size,
+        batch_target: args.batch_size,
         limit: args.limit,
         write,
         cancel,
-    }
-    .run_measured(&mut report.tables, &mut report.metrics)
-    .await?;
+    };
+    engine.recover(&mut report.metrics.recovery).await?;
+    source_check?;
+    engine
+        .run_recovered(&mut report.tables, &mut report.metrics)
+        .await?;
     let state = library.state().await.map_err(|_| Failure("state_audit"))?;
     let (entities, edges) = journal.counts().await?;
     report.audit = Some(Audit {
@@ -483,12 +546,12 @@ async fn execute(
         let selected_entities: u64 = report
             .tables
             .values()
-            .map(|table| table.entities_created + table.entities_reused)
+            .map(|table| table.entities_created + table.entities_reused + table.entities_resumed)
             .sum();
         let selected_edges: u64 = report
             .tables
             .values()
-            .map(|table| table.edges_created + table.edges_reused)
+            .map(|table| table.edges_created + table.edges_reused + table.edges_resumed)
             .sum();
         if selected_entities != entities || selected_edges != edges {
             return Err(Failure("source_changed"));
@@ -575,8 +638,10 @@ async fn main() -> ExitCode {
     let mut report = Report {
         command: args.command,
         source_id: None,
+        source_evidence: None,
         workspace_id: None,
         page_size: args.page_size,
+        batch_size: args.batch_size,
         limit: args.limit,
         coverage: if args.limit.is_some() {
             "limited"

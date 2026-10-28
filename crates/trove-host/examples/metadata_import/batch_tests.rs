@@ -29,7 +29,7 @@ async fn saved_resource(open: &Opened, id: i64) -> Saved {
 }
 
 #[tokio::test]
-async fn perf_batch_entities_group_per_page_and_retry_with_different_pages() {
+async fn perf_batch_entities_span_pages_and_retry_with_different_pages() {
     let fixture = Fixture::new().await;
     add_resources(&fixture, &[1, 2, 3, 4, 5]).await;
     let open = fixture.open(false).await;
@@ -41,12 +41,12 @@ async fn perf_batch_entities_group_per_page_and_retry_with_different_pages() {
         .run_measured(&mut reports, &mut metrics)
         .await
         .unwrap();
-    assert_eq!(metrics.normal.prepare_calls, 3);
-    assert_eq!(metrics.normal.apply_calls, 3);
-    assert_eq!(metrics.normal.finish_calls, 3);
-    assert_eq!(metrics.normal.entity_batches, 3);
+    assert_eq!(metrics.normal.prepare_calls, 1);
+    assert_eq!(metrics.normal.apply_calls, 1);
+    assert_eq!(metrics.normal.finish_calls, 1);
+    assert_eq!(metrics.normal.entity_batches, 1);
     assert_eq!(metrics.normal.edge_batches, 0);
-    assert_eq!(metrics.normal.max_mutations, 2);
+    assert_eq!(metrics.normal.max_mutations, 5);
     assert_eq!(metrics.normal.applied_mutations, 5);
     assert_eq!(metrics.recovery.apply_calls, 0);
     assert_eq!(reports["resources"].entities_created, 5);
@@ -67,15 +67,15 @@ async fn perf_batch_entities_group_per_page_and_retry_with_different_pages() {
     );
     assert_eq!(saved[0].batch_id, saved[1].batch_id);
     assert_eq!(saved[2].batch_id, saved[3].batch_id);
-    assert_ne!(saved[1].batch_id, saved[2].batch_id);
-    assert_ne!(saved[3].batch_id, saved[4].batch_id);
+    assert_eq!(saved[1].batch_id, saved[2].batch_id);
+    assert_eq!(saved[3].batch_id, saved[4].batch_id);
     assert_eq!(
         saved
             .iter()
             .map(|s| &s.batch_id)
             .collect::<BTreeSet<_>>()
             .len(),
-        3
+        1
     );
     assert_eq!(
         open.library.state().await.unwrap().item_count,
@@ -131,6 +131,8 @@ async fn prepare_resource_batch(open: &Opened) -> Pending {
     }
     let pending = Pending {
         source_id: open.source.source_id.clone(),
+        scope: open.engine(true, None).scope().unwrap(),
+        through: None,
         space: open.library.space(),
         command_id: "synthetic-resource-batch".into(),
         expected_version: None,
@@ -270,8 +272,8 @@ async fn perf_batch_pending_recovers_all_rows_before_a_smaller_limit() {
 async fn perf_batch_multi_edge_rows_split_without_aliasing_outputs() {
     let fixture = Fixture::new().await;
     let connection = source::connect(&fixture.source_path, false).await.unwrap();
-    // 43 rows produce 129 independent assertions, crossing the fixed batch bound.
-    for id in 1_i64..=43 {
+    // 171 rows produce 513 independent assertions, crossing the fixed batch bound.
+    for id in 1_i64..=171 {
         insert(
             &connection,
             "tag_concepts",
@@ -307,15 +309,15 @@ async fn perf_batch_multi_edge_rows_split_without_aliasing_outputs() {
     assert_eq!(metrics.normal.apply_calls, 5);
     assert_eq!(metrics.normal.entity_batches, 3);
     assert_eq!(metrics.normal.edge_batches, 2);
-    assert_eq!(metrics.normal.applied_entities, 129);
-    assert_eq!(metrics.normal.applied_edges, 129);
-    assert!(metrics.normal.max_mutations <= 128);
-    assert_eq!(reports["provider_tag_mappings"].edges_created, 129);
+    assert_eq!(metrics.normal.applied_entities, 513);
+    assert_eq!(metrics.normal.applied_edges, 513);
+    assert!(metrics.normal.max_mutations <= 512);
+    assert_eq!(reports["provider_tag_mappings"].edges_created, 513);
     assert_eq!(reports["provider_tag_mappings"].skipped_endpoints, 0);
-    assert_eq!(open.journal.counts().await.unwrap(), (129, 129));
+    assert_eq!(open.journal.counts().await.unwrap(), (513, 513));
     let mut ids = BTreeSet::new();
     let mut batch_sizes = BTreeMap::<String, usize>::new();
-    for id in 1..=43 {
+    for id in 1..=171 {
         let key = format!("[{id},{id},-1]");
         let mapping = open
             .journal
@@ -369,10 +371,10 @@ async fn perf_batch_multi_edge_rows_split_without_aliasing_outputs() {
             assert_eq!(&edge.child, to);
         }
     }
-    assert_eq!(ids.len(), 129);
+    assert_eq!(ids.len(), 513);
     assert_eq!(batch_sizes.len(), 2);
-    assert!(batch_sizes.values().all(|size| *size <= 128));
-    assert_eq!(batch_sizes.values().sum::<usize>(), 129);
+    assert!(batch_sizes.values().all(|size| *size <= 512));
+    assert_eq!(batch_sizes.values().sum::<usize>(), 513);
     assert!(open.journal.next_pending().await.unwrap().is_none());
     open.close().await;
 
@@ -382,9 +384,9 @@ async fn perf_batch_multi_edge_rows_split_without_aliasing_outputs() {
     let mut reports = open.reports();
     engine.run(&mut reports).await.unwrap();
     assert_eq!(reports["provider_tag_mappings"].edges_created, 0);
-    assert_eq!(reports["provider_tag_mappings"].edges_reused, 129);
-    assert_eq!(open.journal.counts().await.unwrap(), (129, 129));
-    assert_eq!(open.library.state().await.unwrap().edge_count, 129);
+    assert_eq!(reports["provider_tag_mappings"].edges_reused, 513);
+    assert_eq!(open.journal.counts().await.unwrap(), (513, 513));
+    assert_eq!(open.library.state().await.unwrap().edge_count, 513);
     open.close().await;
 }
 
@@ -416,6 +418,8 @@ async fn perf_batch_edge_outputs_recover_together_after_one_source_disappears() 
         .id;
     let mut pending = Pending {
         source_id: open.source.source_id.clone(),
+        scope: open.engine(true, None).scope().unwrap(),
+        through: None,
         space: open.library.space(),
         command_id: "synthetic-edge-batch".into(),
         expected_version: None,

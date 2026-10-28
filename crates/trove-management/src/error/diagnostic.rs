@@ -342,6 +342,7 @@ impl<'a> Node<'a> {
                     E::Capacity => "item.capacity",
                     E::Schema => "item.schema",
                     E::SchemaViolation => "item.schema_violation",
+                    E::PropertyNotIndexed { .. } => "item.property_not_indexed",
                     E::Crdt => "item.crdt",
                     E::Database(error) => return Leaf(Cause::database("item.database", error)),
                 }))
@@ -596,6 +597,52 @@ mod tests {
             current = error.source();
         }
         assert!(found, "the safe database source must survive wrapping");
+    }
+
+    #[tokio::test]
+    async fn property_not_indexed_diagnostic_omits_property_payload_and_retains_cleanup() {
+        use weft_storage::{items::ItemError, jobs::JobError};
+
+        let item = ItemError::PropertyNotIndexed {
+            property: SECRET.repeat(MAX_FIELD_BYTES),
+        };
+        for cause in [
+            Error::Job(JobError::Item(item.clone())),
+            Error::Ingest(weft_ingest::Error::Item(item.clone())),
+            Error::Ingest(weft_ingest::Error::Job(JobError::Item(item.clone()))),
+        ] {
+            let (_, record) = emit(cause).await;
+            assert_eq!(record["fields"]["error"], "item.property_not_indexed");
+            assert_eq!(record["fields"]["cleanup_error"], "");
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        }
+
+        let cause = Arc::new(Error::Ingest(weft_ingest::Error::Item(item.clone())));
+        let cleanup = Arc::new(Error::Job(JobError::Item(item.clone())));
+        let (failure, record) = emit(Error::Cleanup {
+            cause: cause.clone(),
+            cleanup: cleanup.clone(),
+        })
+        .await;
+        assert_eq!(record["fields"]["error"], "item.property_not_indexed");
+        assert_eq!(
+            record["fields"]["cleanup_error"],
+            "management.cleanup=item.property_not_indexed"
+        );
+        assert_eq!(record["fields"]["diagnostic_truncated"], false);
+        let Error::Cleanup {
+            cause: retained,
+            cleanup: retained_cleanup,
+        } = &failure.cause
+        else {
+            panic!("both original typed branches retained");
+        };
+        assert!(Arc::ptr_eq(retained, &cause));
+        assert!(Arc::ptr_eq(retained_cleanup, &cleanup));
+        let Error::Ingest(weft_ingest::Error::Item(retained_item)) = retained.as_ref() else {
+            panic!("original Item error retained");
+        };
+        assert_eq!(retained_item, &item);
     }
 
     #[tokio::test]

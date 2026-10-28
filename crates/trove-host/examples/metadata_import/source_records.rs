@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use trove_core::library::{ItemProperties, Library};
 use weft_core::items::{
-    ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemScalar,
+    ItemContentKind, ItemFilter, ItemMutation, ItemMutationResult, ItemPropertyDefinition,
+    ItemPropertyFilter, ItemPropertyMutation, ItemPropertyOperator, ItemPropertyValue, ItemQuery,
+    ItemQueryOrder, ItemQueryScope, ItemRef, ItemScalar, ItemSchemaCardinality,
+    ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
 };
 
 pub const RECORD_KEY: &str = "file-store:source_record";
@@ -19,6 +22,48 @@ const SOURCE_ID_KEY: &str = "file-store:source_id";
 const TABLE_KEY: &str = "file-store:table";
 const KEY_KEY: &str = "file-store:key";
 const FULL_KEYS: [&str; 5] = [SOURCE_ID_KEY, TABLE_KEY, KEY_KEY, ROW_KEY, FINGERPRINT_KEY];
+
+/// Register the actual query used to find assertion anchors. Large source rows,
+/// fingerprints and addresses remain complete, with no value-index declaration.
+pub async fn initialize(library: &Library) -> Result<ItemMutationResult> {
+    let definition = serde_json::to_value(ItemPropertyDefinition {
+        name: ASSERTION_KEY.into(),
+        value_type: ItemSchemaValueType::String,
+        cardinality: ItemSchemaCardinality::One,
+        ref_types: Vec::new(),
+        value_index: true,
+    })
+    .map_err(|_| Failure("encoding"))?;
+    let receipt = library
+        .apply(
+            "file-store:schema:v4".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "assertion-index".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![PROPERTY_SCHEMA_TYPE.into()],
+                    title: ASSERTION_KEY.into(),
+                    properties: [(SCHEMA_DEFINITION_PROPERTY.into(), definition.clone())].into(),
+                    file: None,
+                },
+                ItemMutation::EditProperties {
+                    item: ItemRef::Temp("assertion-index".into()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: SCHEMA_DEFINITION_PROPERTY.into(),
+                        value: ItemPropertyValue::Atomic(definition),
+                    }],
+                },
+            ],
+        )
+        .await
+        .map_err(|_| Failure("assertion_initialize"))?;
+    if !receipt.receipt.durable || !receipt.receipt.applied {
+        return Err(Failure("assertion_initialize"));
+    }
+    Ok(receipt)
+}
 
 /// Edge identity is its stable source assertion within the exact endpoint/relation
 /// scope. It can address an earlier mutation in the same atomic batch without a
@@ -87,6 +132,8 @@ impl Anchor {
                 let page = library
                     .query(
                         ItemQuery {
+                            relations: Vec::new(),
+                            order: ItemQueryOrder::ScopeDefault,
                             scope: ItemQueryScope::Children {
                                 parent: parent.clone(),
                                 relation: relation.clone(),

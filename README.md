@@ -36,7 +36,15 @@ Item and Edge IDs are canonical UUID strings. Content capabilities are `ItemCont
 
 `link(command_id, relation, source_id, target_id, Assertion { source, confirmed, role, properties })` creates an independent assertion Edge and returns its UUID under `created_edges["assertion"]`. `trove:identity` links a person to a public identity; `trove:authored` links either author type to a work and requires a role. `trove:file` links a work to an existing File Item; `trove:tagged` links a work to a tag. `trove:tag_parent` points from child tag to parent tag, and `trove:tag_alias` from alias tag to canonical tag. Sources, confirmation and roles are Edge properties, so disagreeing sources retain their own assertions and can be edited or unlinked separately.
 
-`works_by_author(author_id, role, after, limit)` and `works_by_tag(tag_id, after, limit)` use SQL filtering before pagination. The result retains each assertion Edge; two sources can therefore return the same work twice with different Edge IDs. `Library::query(ItemQuery, after, limit)` also supports reverse relations, type intersections and typed Item/Edge property filters. `schema_issues(after, limit)` provides bounded repair information after concurrent merges; ordinary queries continue to show the retained facts. Delete/restore and unlink/restore-edge use the existing `Library::apply` mutations and receipts. `record_mutation` and `assertion_mutation` build the same mutations for bounded batches with temporary references, including import jobs.
+`works_by_author(author_id, role, after, limit)` and `works_by_tag(tag_id, after, limit)` return **unique works**, with `edge=None`. They use `All` plus an incoming `trove:authored` or outgoing `trove:tagged` relation filter. Role filtering and deduplication happen in SQL before pagination; parallel assertions never repeat a work. Author and tag UUIDs are explicit: person-to-identity links, child tags and aliases are not expanded implicitly.
+
+`works(ItemQuery, after, limit)` combines a node scope (`All`, `Roots` or `Reachable`), Item properties, relation conditions and ordering in the same query. It intersects the supplied types with `trove:work` and rejects `Children`/`Parents`. Relation clauses are ANDed; each uses `Any`, `All` or `None` over its explicit target UUIDs, and its `edge_filter` must match the same evidence edge. Repeated targets and parallel edges do not increase the target count. `Any([])` matches nothing; `All([])` and `None([])` impose no target restriction. Node queries require an empty top-level `edge_filter`.
+
+Use `Library::query(ItemQuery, after, limit)` with explicit `Children`/`Parents` and `ScopeDefault` to read individual source assertions, including repeated Items with different Edge IDs, properties and positions. `schema_issues(after, limit)` provides bounded repair information after concurrent merges; ordinary queries continue to show the retained facts. Delete/restore and unlink/restore-edge use the existing `Library::apply` mutations and receipts. `record_mutation` and `assertion_mutation` build the same mutations for bounded batches with temporary references, including import jobs.
+
+Catalog initialization registers `trove:external_id`, `trove:source`, `trove:confirmed` and `trove:role` with the required `ItemPropertyDefinition.value_index=true`. Custom properties must have an effective definition with `value_index=true` before they can appear in Item filters, relation edge filters or a time sort. Unregistered or disabled value indexes produce an error, including for an empty library; complete properties remain readable regardless of indexing.
+
+Node ordering supports `ScopeDefault`, `Title { direction }`, `Time { path, direction }` and `Shuffle { seed }`. Titles use case-sensitive UTF-8 byte order. Time uses an explicitly indexed epoch-millisecond property: the earliest valid i64 integer sorts first for ascending order, and missing values remain last in either direction. Shuffle accepts the complete u64 seed and is deterministic for an unchanged result set. All node orders break ties by Item UUID ascending. Cursors bind the full query, including order and seed; page size can change within `1..=128`. These are live keysets: restart after a watch change, because writes between pages can move results across an already consumed boundary.
 
 The existing `trove` CLI exposes this API on the host's **platform socket**. Management commands use their existing management socket:
 
@@ -49,7 +57,35 @@ trove --socket /path/to/library/platform.sock catalog --workspace library author
 trove --socket /path/to/library/platform.sock catalog --workspace library tag-works TAG_UUID --limit 64
 ```
 
-`catalog link --command-id ID` reads strict JSON with `relation`, `source`, `target` and `assertion` fields from stdin. `catalog query` accepts the shared typed `ItemQuery` JSON; `catalog issues` reads schema repair hints. Page commands accept `--after` and `--limit` in `1..=128`. `catalog get`, `delete`, `restore`, `unlink` and `restore-edge` use canonical IDs. Writes never infer an external retry after an unknown result; repeat the original command and payload explicitly.
+`catalog link --command-id ID` reads strict JSON with `relation`, `source`, `target` and `assertion` fields from stdin. `catalog works` reads the shared typed `ItemQuery` JSON and calls the combined unique-work API; `catalog query` reads the same DTO for general Item or assertion queries. All five fields (`scope`, `filter`, `edge_filter`, `relations`, `order`) are required. Query records reject unknown fields; payload-free enum variants follow Serde's unit-variant handling. For example, replace the three UUID placeholders to find works by an author in the author role, with confirmed evidence and both tags, sorted by title:
+
+```sh
+cat <<'JSON' | trove --socket /path/to/library/platform.sock catalog --workspace library works --limit 64
+{
+  "scope": {"kind": "all"},
+  "filter": {"types": [], "properties": []},
+  "edge_filter": {"types": [], "properties": []},
+  "relations": [
+    {
+      "relation": "trove:authored", "direction": "incoming",
+      "targets": ["AUTHOR_UUID"], "mode": "any",
+      "edge_filter": {"types": [], "properties": [
+        {"path": ["trove:role"], "operator": "eq", "value": {"kind": "string", "value": "author"}},
+        {"path": ["trove:confirmed"], "operator": "eq", "value": {"kind": "bool", "value": true}}
+      ]}
+    },
+    {
+      "relation": "trove:tagged", "direction": "outgoing",
+      "targets": ["TAG_A_UUID", "TAG_B_UUID"], "mode": "all",
+      "edge_filter": {"types": [], "properties": []}
+    }
+  ],
+  "order": {"kind": "title", "direction": "asc"}
+}
+JSON
+```
+
+Use `{"kind":"scope_default"}` for assertion ordering, `{"kind":"time","path":["your:indexed_time"],"direction":"desc"}` for an explicit time property, or `{"kind":"shuffle","seed":18446744073709551615}` for a seeded work order. Preserve the full integer seed when preparing JSON. Query stdin is bounded at 4 MiB. `catalog issues` reads schema repair hints. Page commands accept `--after` and `--limit` in `1..=128`. `catalog get`, `delete`, `restore`, `unlink` and `restore-edge` use canonical IDs. Writes never infer an external retry after an unknown result; repeat the original command and payload explicitly.
 
 The [content metadata import example](crates/trove-host/examples/metadata_import/README.md) validates file-store imports, journal recovery and source provenance through the same Library API.
 
@@ -100,7 +136,7 @@ cargo test --locked
 cargo check --locked -p trove-core --target wasm32-unknown-unknown
 ```
 
-Catalog product contracts use real SQLite, the existing host platform socket, and the actual `trove` CLI binary. They cover schema installation, public identities without people, person/identity/work/file/tag relations, separate sources, pre-pagination role filtering, reverse queries, directory isolation, deletion/restoration and reopening:
+Catalog product contracts use real SQLite, the existing host platform socket, and the actual `trove` CLI binary. They cover indexed schema installation, public identities without people, person/identity/work/file/tag relations, unique work pagination alongside explicit source assertions, combined author/tag/property filters, node scopes, title/time/shuffle ordering, strict query JSON, cursor binding, directory isolation, deletion/restoration and reopening:
 
 ```sh
 cargo test --locked -p trove-core --test catalog

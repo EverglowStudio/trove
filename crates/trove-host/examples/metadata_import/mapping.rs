@@ -5,6 +5,7 @@ use super::{
     source_records::{Anchor, properties},
 };
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     ItemMutation, ItemRef,
     catalog::{self, Assertion, ExternalId, Record},
@@ -205,7 +206,42 @@ fn target_table(kind: &str) -> Result<&'static str> {
     }
 }
 
+pub async fn links_page(source: &Source, page: &[Row]) -> Result<Vec<Vec<Link>>> {
+    let mut requested = BTreeMap::<&str, BTreeSet<i64>>::new();
+    for row in page {
+        let dependency = match row.table.name {
+            "artifact_blobs" => Some(("artifacts", "artifact_id")),
+            "view_edge_sources" => Some(("view_edges", "edge_id")),
+            _ => None,
+        };
+        if let Some((table, field)) = dependency {
+            requested
+                .entry(table)
+                .or_default()
+                .insert(row.required_integer(field)?);
+        }
+    }
+    let mut references = BTreeMap::new();
+    for (table, ids) in requested {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        for (id, row) in source.by_ids(table, &ids).await? {
+            references.insert((table, id), row);
+        }
+    }
+    page.iter()
+        .map(|row| links_with_references(row, &references))
+        .collect()
+}
+
+#[cfg(test)]
 pub async fn links(source: &Source, row: &Row) -> Result<Vec<Link>> {
+    links_page(source, std::slice::from_ref(row))
+        .await?
+        .pop()
+        .ok_or(Failure("source_reference"))
+}
+
+fn links_with_references(row: &Row, references: &BTreeMap<(&str, i64), Row>) -> Result<Vec<Link>> {
     let mut out = Vec::new();
     let current = || Reference::current(row);
     let id = |table, field| Reference::integer(table, row.required_integer(field)?);
@@ -286,9 +322,9 @@ pub async fn links(source: &Source, row: &Row) -> Result<Vec<Link>> {
                 ));
             }
             // Source hashes are BLAKE3. This only creates File metadata, never a Ready fact.
-            let artifact = source
-                .by_id("artifacts", row.required_integer("artifact_id")?)
-                .await?;
+            let artifact = references
+                .get(&("artifacts", row.required_integer("artifact_id")?))
+                .ok_or(Failure("source_reference"))?;
             out.push(link(
                 "work_file",
                 catalog::WORK_FILE_RELATION,
@@ -426,9 +462,9 @@ pub async fn links(source: &Source, row: &Row) -> Result<Vec<Link>> {
             out.push(entry);
         }
         "view_edge_sources" => {
-            let entry = source
-                .by_id("view_edges", row.required_integer("edge_id")?)
-                .await?;
+            let entry = references
+                .get(&("view_edges", row.required_integer("edge_id")?))
+                .ok_or(Failure("source_reference"))?;
             let mut assertion = link(
                 "source",
                 "file-store:entry_source",

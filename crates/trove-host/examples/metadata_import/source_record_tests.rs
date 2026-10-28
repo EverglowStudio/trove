@@ -430,15 +430,10 @@ async fn imported_items(
     let page = library
         .query(
             ItemQuery {
+                relations: Vec::new(),
+                order: ItemQueryOrder::ScopeDefault,
                 scope: ItemQueryScope::All,
-                filter: ItemFilter {
-                    types: Vec::new(),
-                    properties: vec![ItemPropertyFilter {
-                        path: vec![SOURCE_ID_KEY.into()],
-                        operator: ItemPropertyOperator::Eq,
-                        value: ItemScalar::String(source_id.into()),
-                    }],
-                },
+                filter: ItemFilter::default(),
                 edge_filter: Default::default(),
             },
             String::new(),
@@ -450,6 +445,10 @@ async fn imported_items(
     let mut items = BTreeMap::new();
     for entry in page.entries {
         let item = library.get(entry.item.id).await.unwrap();
+        if !item.properties.contains_key(SOURCE_ID_KEY) {
+            continue;
+        }
+        assert_eq!(item.properties[SOURCE_ID_KEY], source_id);
         let (&name, _) = rows
             .iter()
             .find(|(_, row)| {
@@ -470,6 +469,8 @@ async fn query_edge(library: &Library, parent: &str, relation: &str, provenance:
     let page = library
         .query(
             ItemQuery {
+                relations: Vec::new(),
+                order: ItemQueryOrder::ScopeDefault,
                 scope: ItemQueryScope::Children {
                     parent: parent.into(),
                     relation: relation.into(),
@@ -1388,6 +1389,8 @@ async fn blob_pending(
     let links = mapping::links(&open.source, row).await.unwrap();
     let mut pending = Pending {
         source_id: open.source.source_id.clone(),
+        scope: open.engine(true, None).scope().unwrap(),
+        through: None,
         space: open.library.space(),
         command_id: command.into(),
         expected_version: None,

@@ -1,12 +1,16 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 use tokio::{io::AsyncWriteExt, process::Command};
 use trove_core::library::{Library, catalog::*};
 use weft_core::{CancellationToken, client::Client, service::Owner};
 
-async fn cli(socket: &Path, args: &[&str], input: Option<Value>) -> Value {
+async fn cli_bytes(socket: &Path, args: &[&str], input: Option<Vec<u8>>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_trove"))
         .args([
             "--socket",
@@ -23,17 +27,27 @@ async fn cli(socket: &Path, args: &[&str], input: Option<Value>) -> Value {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    if let Some(value) = input {
-        stdin
-            .write_all(&serde_json::to_vec(&value).unwrap())
-            .await
-            .unwrap();
+    if let Some(bytes) = input {
+        stdin.write_all(&bytes).await.unwrap();
     }
     drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+    tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+}
+
+async fn cli_output(socket: &Path, args: &[&str], input: Option<Value>) -> Output {
+    cli_bytes(
+        socket,
+        args,
+        input.map(|value| serde_json::to_vec(&value).unwrap()),
+    )
+    .await
+}
+
+async fn cli(socket: &Path, args: &[&str], input: Option<Value>) -> Value {
+    let output = cli_output(socket, args, input).await;
     assert!(
         output.status.success(),
         "catalog CLI failed: {}",
@@ -65,6 +79,9 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
         (PUBLIC_IDENTITY_TYPE, "account"),
         (WORK_TYPE, "work"),
         (TAG_TYPE, "tag"),
+        (TAG_TYPE, "other-tag"),
+        (WORK_TYPE, "second"),
+        (WORK_TYPE, "one-tag"),
     ] {
         let input =
             json!({"type_id":kind,"title":name,"external_id":{"namespace":"site","value":name}});
@@ -84,22 +101,36 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
         assert_eq!(repeat["receipt"]["duplicate"], true);
         assert_eq!(repeat["created_items"], result["created_items"]);
     }
-    for (command, relation, source, target, role) in [
-        (
-            "authored",
-            AUTHORED_RELATION,
-            &ids[0],
-            &ids[1],
-            Some("author"),
-        ),
-        ("tagged", WORK_TAG_RELATION, &ids[1], &ids[2], None),
-    ] {
+    for work in [1, 4, 5] {
+        for origin in ["site-a", "site-b"] {
+            for (relation, source, target, role) in [
+                (AUTHORED_RELATION, &ids[0], &ids[work], Some("author")),
+                (WORK_TAG_RELATION, &ids[work], &ids[2], None),
+            ] {
+                cli(
+                    &socket,
+                    &[
+                        "link",
+                        "--command-id",
+                        &format!("{relation}-{work}-{origin}"),
+                    ],
+                    Some(json!({
+                        "relation":relation,"source":source,"target":target,
+                        "assertion":{"source":origin,"confirmed":origin == "site-b","role":role}
+                    })),
+                )
+                .await;
+            }
+        }
+        if work == 5 {
+            continue;
+        }
         cli(
             &socket,
-            &["link", "--command-id", command],
+            &["link", "--command-id", &format!("other-tag-{work}")],
             Some(json!({
-                "relation":relation,"source":source,"target":target,
-                "assertion":{"source":"public-site","confirmed":true,"role":role}
+                "relation":WORK_TAG_RELATION,"source":ids[work],"target":ids[3],
+                "assertion":{"source":"curation","confirmed":true,"role":null}
             })),
         )
         .await;
@@ -113,13 +144,171 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
     assert_eq!(found["entries"][0]["item"]["id"], ids[0]);
     let works = cli(
         &socket,
-        &["author-works", &ids[0], "--role", "author", "--limit", "1"],
+        &[
+            "author-works",
+            &ids[0],
+            "--role",
+            "author",
+            "--limit",
+            "128",
+        ],
         None,
     )
     .await;
-    assert_eq!(works["entries"][0]["item"]["id"], ids[1]);
-    let tagged = cli(&socket, &["tag-works", &ids[2], "--limit", "1"], None).await;
-    assert_eq!(tagged["entries"][0]["item"]["id"], ids[1]);
+    let mut expected_ids = vec![ids[1].clone(), ids[4].clone(), ids[5].clone()];
+    expected_ids.sort();
+    assert_eq!(
+        works["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["item"]["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+    assert!(
+        works["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["edge"].is_null())
+    );
+    assert_eq!(works["has_more"], false);
+    let tagged = cli(&socket, &["tag-works", &ids[2], "--limit", "128"], None).await;
+    assert_eq!(tagged["entries"], works["entries"]);
+    assert_eq!(tagged["has_more"], false);
+
+    let combined = json!({
+        "scope":{"kind":"all"},
+        "filter":{"types":[],"properties":[]},
+        "edge_filter":{"types":[],"properties":[]},
+        "relations":[
+            {
+                "relation":AUTHORED_RELATION,"direction":"incoming",
+                "targets":[ids[0]],"mode":"any",
+                "edge_filter":{"types":[],"properties":[
+                    {"path":[ROLE_PROPERTY],"operator":"eq","value":{"kind":"string","value":"author"}},
+                    {"path":[CONFIRMED_PROPERTY],"operator":"eq","value":{"kind":"bool","value":true}}
+                ]}
+            },
+            {
+                "relation":WORK_TAG_RELATION,"direction":"outgoing",
+                "targets":[ids[2],ids[3],ids[2]],"mode":"all",
+                "edge_filter":{"types":[],"properties":[]}
+            }
+        ],
+        "order":{"kind":"title","direction":"asc"}
+    });
+    let first = cli(&socket, &["works", "--limit", "1"], Some(combined.clone())).await;
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(first["entries"][0]["item"]["id"], ids[4]);
+    assert!(first["entries"][0]["edge"].is_null());
+    assert_eq!(first["has_more"], true);
+    let second = cli(
+        &socket,
+        &[
+            "works",
+            "--after",
+            first["through"].as_str().unwrap(),
+            "--limit",
+            "128",
+        ],
+        Some(combined.clone()),
+    )
+    .await;
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(second["entries"][0]["item"]["id"], ids[1]);
+    assert!(second["entries"][0]["edge"].is_null());
+    assert_eq!(second["has_more"], false);
+
+    let assertion_query = json!({
+        "scope":{"kind":"children","parent":ids[0],"relation":AUTHORED_RELATION},
+        "filter":{"types":[WORK_TYPE],"properties":[]},
+        "edge_filter":{"types":[],"properties":[]},
+        "relations":[],"order":{"kind":"scope_default"}
+    });
+    let assertions = cli(
+        &socket,
+        &["query", "--limit", "128"],
+        Some(assertion_query.clone()),
+    )
+    .await;
+    assert_eq!(assertions["entries"].as_array().unwrap().len(), 6);
+    assert!(
+        assertions["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["edge"]["id"].is_string())
+    );
+    let mut reverse_query = assertion_query.clone();
+    reverse_query["scope"] = json!({"kind":"parents","child":ids[2],"relation":WORK_TAG_RELATION});
+    let reverse = cli(
+        &socket,
+        &["query", "--limit", "128"],
+        Some(reverse_query.clone()),
+    )
+    .await;
+    assert_eq!(reverse["entries"].as_array().unwrap().len(), 6);
+    assert!(
+        reverse["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["edge"]["id"].is_string())
+    );
+
+    // The CLI consumes the strict DTO without filling new fields or accepting unknown fields.
+    for command in ["query", "works"] {
+        let mut padded = vec![b' '; 1024 * 1024 + 1];
+        padded.extend(serde_json::to_vec(&combined).unwrap());
+        let accepted = cli_bytes(&socket, &[command], Some(padded)).await;
+        assert!(
+            accepted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&accepted.stderr)
+        );
+        let failed = cli_bytes(&socket, &[command], Some(vec![b' '; 4 * 1024 * 1024 + 1])).await;
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("stdin 超出输入预算"));
+        for field in ["relations", "order"] {
+            let mut missing = combined.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let failed = cli_output(&socket, &[command], Some(missing)).await;
+            assert!(!failed.status.success());
+            assert!(failed.stdout.is_empty());
+            assert!(!failed.stderr.is_empty());
+        }
+        let mut unknown = combined.clone();
+        unknown["unknown"] = json!(true);
+        assert!(
+            !cli_output(&socket, &[command], Some(unknown))
+                .await
+                .status
+                .success()
+        );
+    }
+    for occurrence in [assertion_query, reverse_query] {
+        assert!(
+            !cli_output(&socket, &["works"], Some(occurrence))
+                .await
+                .status
+                .success()
+        );
+    }
+    let mut changed = combined.clone();
+    changed["order"] = json!({"kind":"shuffle","seed":u64::MAX});
+    let failed = cli_output(
+        &socket,
+        &["works", "--after", first["through"].as_str().unwrap()],
+        Some(changed.clone()),
+    )
+    .await;
+    assert!(!failed.status.success());
+    let shuffled = cli(&socket, &["works"], Some(changed.clone())).await;
+    assert_eq!(shuffled, cli(&socket, &["works"], Some(changed)).await);
+    assert_eq!(shuffled["entries"].as_array().unwrap().len(), 2);
     assert_eq!(cli(&socket, &["issues"], None).await["entries"], json!([]));
     let library = Library::new(Client::direct(owner.clone()), "cli-catalog");
     assert!(
@@ -145,16 +334,36 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
             .title,
         "account"
     );
+    let recovered = library
+        .catalog()
+        .works_by_tag(ids[2].clone(), String::new(), 128)
+        .await
+        .unwrap();
     assert_eq!(
-        library
-            .catalog()
-            .works_by_tag(ids[2].clone(), String::new(), 128)
-            .await
-            .unwrap()
-            .entries[0]
-            .item
-            .id,
-        ids[1]
+        recovered
+            .entries
+            .iter()
+            .map(|entry| entry.item.id.clone())
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+    assert!(recovered.entries.iter().all(|entry| entry.edge.is_none()));
+    let recovered_combination = library
+        .catalog()
+        .works(
+            serde_json::from_value(combined).unwrap(),
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_combination
+            .entries
+            .iter()
+            .map(|entry| entry.item.id.clone())
+            .collect::<Vec<_>>(),
+        vec![ids[4].clone(), ids[1].clone()]
     );
     reopened.close().await.unwrap();
 }

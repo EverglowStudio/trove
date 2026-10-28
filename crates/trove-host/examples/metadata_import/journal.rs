@@ -1,18 +1,45 @@
 //! Local recovery metadata only; all authoritative Items and edges use Library::apply.
-use super::{Failure, Result};
+use super::{
+    Failure, Result,
+    progress::{Progress, Scope},
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{ItemMutation, ItemMutationResult, ItemRef, ItemSpaceKey, ItemVersion};
 use weft_storage::{
     items::MAX_ITEM_MUTATIONS,
     sea_orm::{
         ConnectionTrait, DatabaseConnection, TransactionTrait,
-        sea_query::{Alias, Asterisk, ColumnDef, Expr, ExprTrait, Index, Order, Query, Table},
+        sea_query::{
+            Alias, Asterisk, ColumnDef, Condition, Expr, ExprTrait, Index, Order, Query, Table,
+        },
     },
 };
 
 const TABLE: &str = "import_receipts";
 const PENDING: &str = "import_pending";
+const IDENTITY: &str = "import_identity";
+const PROGRESS: &str = "import_progress";
+// 3 lookup or 4 insert bindings per row, below SQLite's conservative 999 budget.
+const SQL_ROWS: usize = 80;
+const MAX_LOOKUP_KEYS: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    pub phase: String,
+    pub table: String,
+    pub key: String,
+}
+
+impl Key {
+    pub fn new(phase: &str, table: &str, key: &str) -> Self {
+        Self {
+            phase: phase.into(),
+            table: table.into(),
+            key: key.into(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +58,8 @@ pub struct Saved {
 #[serde(deny_unknown_fields)]
 pub struct Pending {
     pub source_id: String,
+    pub scope: Scope,
+    pub through: Option<Progress>,
     pub space: ItemSpaceKey,
     pub command_id: String,
     pub expected_version: Option<ItemVersion>,
@@ -64,6 +93,23 @@ pub enum Output {
 
 impl Pending {
     fn validate(&self) -> Result<()> {
+        self.scope.validate()?;
+        if self.scope.source_id != self.source_id || self.scope.space != self.space {
+            return Err(Failure("journal_identity"));
+        }
+        if let Some(through) = &self.through {
+            through.validate(&self.scope)?;
+            if self.records.iter().any(|record| {
+                record.source_table != through.table
+                    || if through.links {
+                        !record.phase.starts_with("link:")
+                    } else {
+                        record.phase != "entity"
+                    }
+            }) {
+                return Err(Failure("journal_progress"));
+            }
+        }
         if self.mutations.is_empty()
             || self.mutations.len() > MAX_ITEM_MUTATIONS
             || self.records.is_empty()
@@ -154,30 +200,128 @@ pub struct Journal {
     pub connection: DatabaseConnection,
 }
 
-async fn read_saved(
+async fn read_many(
     connection: &impl ConnectionTrait,
-    phase: &str,
-    table: &str,
-    key: &str,
-) -> Result<Option<Saved>> {
+    keys: &[Key],
+) -> Result<BTreeMap<Key, Saved>> {
+    if keys.len() > MAX_LOOKUP_KEYS {
+        return Err(Failure("journal_capacity"));
+    }
+    let keys = keys
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut saved = BTreeMap::new();
+    for chunk in keys.chunks(SQL_ROWS) {
+        let mut condition = Condition::any();
+        for key in chunk {
+            condition = condition.add(
+                Condition::all()
+                    .add(Expr::col(Alias::new("phase")).eq(key.phase.clone()))
+                    .add(Expr::col(Alias::new("source_table")).eq(key.table.clone()))
+                    .add(Expr::col(Alias::new("source_key")).eq(key.key.clone())),
+            );
+        }
+        let query = Query::select()
+            .columns([
+                Alias::new("phase"),
+                Alias::new("source_table"),
+                Alias::new("source_key"),
+                Alias::new("receipt"),
+            ])
+            .from(Alias::new(TABLE))
+            .cond_where(condition)
+            .to_owned();
+        for row in connection
+            .query_all(&query)
+            .await
+            .map_err(|_| Failure("journal_read"))?
+        {
+            let key = Key {
+                phase: row
+                    .try_get("", "phase")
+                    .map_err(|_| Failure("journal_read"))?,
+                table: row
+                    .try_get("", "source_table")
+                    .map_err(|_| Failure("journal_read"))?,
+                key: row
+                    .try_get("", "source_key")
+                    .map_err(|_| Failure("journal_read"))?,
+            };
+            let text: String = row
+                .try_get("", "receipt")
+                .map_err(|_| Failure("journal_read"))?;
+            let value = serde_json::from_str(&text).map_err(|_| Failure("journal_receipt"))?;
+            if saved.insert(key, value).is_some() {
+                return Err(Failure("journal_conflict"));
+            }
+        }
+    }
+    Ok(saved)
+}
+
+async fn save_progress(
+    connection: &impl ConnectionTrait,
+    scope: &Scope,
+    progress: &Progress,
+) -> Result<()> {
+    progress.validate(scope)?;
+    let scope_id = scope.id()?;
+    let condition = Condition::all()
+        .add(Expr::col(Alias::new("scope_id")).eq(scope_id.clone()))
+        .add(Expr::col(Alias::new("phase")).eq(i32::from(progress.links)))
+        .add(Expr::col(Alias::new("source_table")).eq(progress.table.clone()));
     let query = Query::select()
-        .column(Alias::new("receipt"))
-        .from(Alias::new(TABLE))
-        .and_where(Expr::col(Alias::new("phase")).eq(phase))
-        .and_where(Expr::col(Alias::new("source_table")).eq(table))
-        .and_where(Expr::col(Alias::new("source_key")).eq(key))
+        .column(Alias::new("payload"))
+        .from(Alias::new(PROGRESS))
+        .cond_where(condition.clone())
         .to_owned();
-    let row = connection
+    let old = connection
         .query_one(&query)
         .await
         .map_err(|_| Failure("journal_read"))?;
-    row.map(|row| {
+    let payload = serde_json::to_string(progress).map_err(|_| Failure("encoding"))?;
+    if let Some(row) = old {
         let text: String = row
-            .try_get("", "receipt")
+            .try_get("", "payload")
             .map_err(|_| Failure("journal_read"))?;
-        serde_json::from_str(&text).map_err(|_| Failure("journal_receipt"))
-    })
-    .transpose()
+        let old: Progress = serde_json::from_str(&text).map_err(|_| Failure("journal_progress"))?;
+        if !progress.follows(&old) {
+            return Err(Failure("journal_progress_conflict"));
+        }
+        let update = Query::update()
+            .table(Alias::new(PROGRESS))
+            .value(Alias::new("payload"), payload)
+            .cond_where(condition)
+            .to_owned();
+        connection
+            .execute(&update)
+            .await
+            .map_err(|_| Failure("journal_write"))?;
+    } else {
+        let insert = Query::insert()
+            .into_table(Alias::new(PROGRESS))
+            .columns([
+                Alias::new("scope_id"),
+                Alias::new("phase"),
+                Alias::new("source_table"),
+                Alias::new("payload"),
+            ])
+            .values([
+                scope_id.into(),
+                i32::from(progress.links).into(),
+                progress.table.clone().into(),
+                payload.into(),
+            ])
+            .map_err(|_| Failure("journal_write"))?
+            .to_owned();
+        connection
+            .execute(&insert)
+            .await
+            .map_err(|_| Failure("journal_write"))?;
+    }
+    Ok(())
 }
 
 impl Journal {
@@ -218,7 +362,36 @@ impl Journal {
             )
             .col(ColumnDef::new(Alias::new("payload")).text().not_null())
             .to_owned();
-        for statement in [receipts, pending] {
+        let identity = Table::create()
+            .table(Alias::new(IDENTITY))
+            .if_not_exists()
+            .col(
+                ColumnDef::new(Alias::new("singleton"))
+                    .integer()
+                    .not_null()
+                    .primary_key(),
+            )
+            .col(ColumnDef::new(Alias::new("identity")).string().not_null())
+            .to_owned();
+        let progress = Table::create()
+            .table(Alias::new(PROGRESS))
+            .if_not_exists()
+            .col(ColumnDef::new(Alias::new("scope_id")).string().not_null())
+            .col(ColumnDef::new(Alias::new("phase")).integer().not_null())
+            .col(
+                ColumnDef::new(Alias::new("source_table"))
+                    .string()
+                    .not_null(),
+            )
+            .col(ColumnDef::new(Alias::new("payload")).text().not_null())
+            .primary_key(
+                Index::create()
+                    .col(Alias::new("scope_id"))
+                    .col(Alias::new("phase"))
+                    .col(Alias::new("source_table")),
+            )
+            .to_owned();
+        for statement in [receipts, pending, identity, progress] {
             self.connection
                 .execute(&statement)
                 .await
@@ -228,7 +401,95 @@ impl Journal {
     }
 
     pub async fn get(&self, phase: &str, table: &str, key: &str) -> Result<Option<Saved>> {
-        read_saved(&self.connection, phase, table, key).await
+        let key = Key::new(phase, table, key);
+        Ok(self
+            .get_many(std::slice::from_ref(&key))
+            .await?
+            .remove(&key))
+    }
+
+    pub async fn get_many(&self, keys: &[Key]) -> Result<BTreeMap<Key, Saved>> {
+        read_many(&self.connection, keys).await
+    }
+
+    /// Called only after replaying every original pending command.
+    pub async fn scope_progress(
+        &self,
+        scope: &Scope,
+        write: bool,
+    ) -> Result<BTreeMap<(bool, String), Progress>> {
+        scope.validate()?;
+        let identity = scope.identity()?;
+        let tx = self
+            .connection
+            .begin()
+            .await
+            .map_err(|_| Failure("journal_read"))?;
+        let query = Query::select()
+            .column(Alias::new("identity"))
+            .from(Alias::new(IDENTITY))
+            .and_where(Expr::col(Alias::new("singleton")).eq(1))
+            .to_owned();
+        if let Some(row) = tx
+            .query_one(&query)
+            .await
+            .map_err(|_| Failure("journal_read"))?
+        {
+            let actual: String = row
+                .try_get("", "identity")
+                .map_err(|_| Failure("journal_read"))?;
+            if actual != identity {
+                return Err(Failure("source_changed"));
+            }
+        } else if write {
+            let insert = Query::insert()
+                .into_table(Alias::new(IDENTITY))
+                .columns([Alias::new("singleton"), Alias::new("identity")])
+                .values([1.into(), identity.into()])
+                .map_err(|_| Failure("journal_write"))?
+                .to_owned();
+            tx.execute(&insert)
+                .await
+                .map_err(|_| Failure("journal_write"))?;
+        }
+        let query = Query::select()
+            .column(Alias::new("payload"))
+            .from(Alias::new(PROGRESS))
+            .and_where(Expr::col(Alias::new("scope_id")).eq(scope.id()?))
+            .limit((super::source::TABLES.len() * 2 + 1) as u64)
+            .to_owned();
+        let mut out = BTreeMap::new();
+        for row in tx
+            .query_all(&query)
+            .await
+            .map_err(|_| Failure("journal_read"))?
+        {
+            let text: String = row
+                .try_get("", "payload")
+                .map_err(|_| Failure("journal_read"))?;
+            let progress: Progress =
+                serde_json::from_str(&text).map_err(|_| Failure("journal_progress"))?;
+            progress.validate(scope)?;
+            if out
+                .insert((progress.links, progress.table.clone()), progress)
+                .is_some()
+            {
+                return Err(Failure("journal_progress"));
+            }
+        }
+        tx.commit().await.map_err(|_| Failure("journal_write"))?;
+        Ok(out)
+    }
+
+    /// A zero-output or fully reused prefix still gets a durable row boundary.
+    pub async fn advance(&self, scope: &Scope, progress: &Progress) -> Result<()> {
+        let tx = self
+            .connection
+            .begin()
+            .await
+            .map_err(|_| Failure("journal_write"))?;
+        save_progress(&tx, scope, progress).await?;
+        tx.commit().await.map_err(|_| Failure("journal_write"))
     }
 
     /// Commit on the FULL-synchronous journal connection before calling Library.
@@ -315,38 +576,50 @@ impl Journal {
             .begin()
             .await
             .map_err(|_| Failure("journal_write"))?;
-        for (record, saved) in pending.records.iter().zip(&saved) {
-            if let Some(existing) =
-                read_saved(&tx, &record.phase, &record.source_table, &record.source_key).await?
-            {
-                if existing != *saved {
+        let keys = pending
+            .records
+            .iter()
+            .map(|record| Key::new(&record.phase, &record.source_table, &record.source_key))
+            .collect::<Vec<_>>();
+        let existing = read_many(&tx, &keys).await?;
+        let mut missing = Vec::new();
+        for ((record, saved), key) in pending.records.iter().zip(&saved).zip(&keys) {
+            if let Some(previous) = existing.get(key) {
+                if previous != saved {
                     return Err(Failure("journal_conflict"));
                 }
-                continue;
+            } else {
+                missing.push((record, saved));
             }
+        }
+        for chunk in missing.chunks(SQL_ROWS) {
             let mut statement = Query::insert();
-            statement
-                .into_table(Alias::new(TABLE))
-                .columns([
-                    Alias::new("phase"),
-                    Alias::new("source_table"),
-                    Alias::new("source_key"),
-                    Alias::new("receipt"),
-                ])
-                .values([
-                    record.phase.clone().into(),
-                    record.source_table.clone().into(),
-                    record.source_key.clone().into(),
-                    serde_json::to_string(saved)
-                        .map_err(|_| Failure("encoding"))?
-                        .into(),
-                ])
-                .map_err(|_| Failure("journal_write"))?;
+            statement.into_table(Alias::new(TABLE)).columns([
+                Alias::new("phase"),
+                Alias::new("source_table"),
+                Alias::new("source_key"),
+                Alias::new("receipt"),
+            ]);
+            for (record, saved) in chunk {
+                statement
+                    .values([
+                        record.phase.clone().into(),
+                        record.source_table.clone().into(),
+                        record.source_key.clone().into(),
+                        serde_json::to_string(saved)
+                            .map_err(|_| Failure("encoding"))?
+                            .into(),
+                    ])
+                    .map_err(|_| Failure("journal_write"))?;
+            }
             tx.execute(&statement)
                 .await
                 .map_err(|_| Failure("journal_write"))?;
         }
         if !retain_pending {
+            if let Some(through) = &pending.through {
+                save_progress(&tx, &pending.scope, through).await?;
+            }
             let statement = Query::delete()
                 .from_table(Alias::new(PENDING))
                 .and_where(Expr::col(Alias::new("command_id")).eq(pending.command_id.clone()))
