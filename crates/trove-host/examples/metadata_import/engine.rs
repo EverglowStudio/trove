@@ -13,8 +13,8 @@ use std::{
 };
 use trove_core::library::{ItemMutation, ItemMutationResult, ItemProperties, ItemRef, Library};
 use weft_core::items::{
-    ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryOrder,
-    ItemQueryScope, ItemScalar, MAX_ITEM_PAGE,
+    ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope,
+    ItemScalar, MAX_ITEM_PAGE,
 };
 
 const SAMPLES_PER_TABLE: u64 = 8;
@@ -338,6 +338,7 @@ impl Engine<'_> {
                 report.entities_resumed += through.counts.entities;
                 report.edges_resumed += through.counts.edges;
                 report.skipped_endpoints += through.counts.skipped;
+                report.source_path_unproven += through.counts.source_path_unproven;
                 if through.seen != 0 {
                     self.audit_resumed_prefix(&through, report).await?;
                 }
@@ -511,6 +512,9 @@ impl Engine<'_> {
     }
 
     async fn apply_pending(&self, pending: &Pending) -> Result<ItemMutationResult> {
+        if pending.scope.mapping_version != MAPPING_VERSION {
+            return Err(Failure("facts_mapping_version"));
+        }
         if pending.space != self.library.space() {
             return Err(Failure("journal_identity"));
         }
@@ -792,10 +796,7 @@ impl Engine<'_> {
                     row.table.name,
                     &row.key,
                 ));
-                for reference in [&link.source, &link.target]
-                    .into_iter()
-                    .chain(link.entry.iter())
-                {
+                for reference in link.references() {
                     keys.insert(Key::new(reference.phase, reference.table, &reference.key));
                 }
             }
@@ -804,6 +805,12 @@ impl Engine<'_> {
         let mut saved = self.journal.get_many(&keys).await?;
         for (row, mut links) in page.iter().zip(plans) {
             self.check_cancel()?;
+            if row.table.name == "view_edge_sources"
+                && !links.iter().any(|link| link.slot == "source_path")
+            {
+                report.source_path_unproven += 1;
+                through.counts.source_path_unproven += 1;
+            }
             let mut slots = BTreeSet::new();
             if links.iter().any(|link| !slots.insert(link.slot)) {
                 return Err(Failure("duplicate_source_phase"));
@@ -848,13 +855,9 @@ impl Engine<'_> {
                 let owns_row = source_slot == Some(link.slot);
                 // A source reference can name a previously queued edge. Its canonical
                 // result must be committed before any disk lookup of that reference.
-                if [&link.source, &link.target]
-                    .into_iter()
-                    .chain(link.entry.iter())
-                    .any(|reference| {
-                        batch.contains(reference.phase, reference.table, &reference.key)
-                    })
-                {
+                if link.references().any(|reference| {
+                    batch.contains(reference.phase, reference.table, &reference.key)
+                }) {
                     self.flush(batch, report, metrics).await?;
                     saved = self.journal.get_many(&keys).await?;
                 }
@@ -873,6 +876,15 @@ impl Engine<'_> {
                         .get(&Key::new(entry.phase, entry.table, &entry.key))
                         .map(|saved| saved.id.clone())
                 });
+                let resolved_facts = link
+                    .fact_refs
+                    .iter()
+                    .filter_map(|(name, reference)| {
+                        saved
+                            .get(&Key::new(reference.phase, reference.table, &reference.key))
+                            .map(|saved| (*name, saved.id.clone()))
+                    })
+                    .collect::<BTreeMap<_, _>>();
                 let (Some(from), Some(to)) = (from, to) else {
                     if self.limit.is_some() {
                         // Do not publish a derived assertion without its full row.
@@ -900,6 +912,19 @@ impl Engine<'_> {
                     }
                     return Err(Failure("missing_entry"));
                 }
+                if resolved_facts.len() != link.fact_refs.len() {
+                    if self.limit.is_some() {
+                        if owns_row {
+                            report.skipped_endpoints += link_count;
+                            row_counts.skipped += link_count;
+                            break;
+                        }
+                        report.skipped_endpoints += 1;
+                        row_counts.skipped += 1;
+                        continue;
+                    }
+                    return Err(Failure("missing_fact_reference"));
+                }
                 let phase = format!("link:{}", link.slot);
                 let primary = if owns_row {
                     Some(Anchor::Edge {
@@ -921,6 +946,7 @@ impl Engine<'_> {
                     to.id.clone(),
                     entry,
                     if owns_row { None } else { anchor.as_ref() },
+                    &resolved_facts,
                 )?;
                 self.queue(
                     Planned::new(row, &phase, mutation, through.seen < SAMPLES_PER_TABLE)?,
@@ -1062,17 +1088,18 @@ impl Engine<'_> {
             .query(
                 ItemQuery {
                     scope,
-                    relations: Vec::new(),
-                    order: ItemQueryOrder::ScopeDefault,
-                    filter: ItemFilter::default(),
-                    edge_filter: ItemFilter {
-                        types: Vec::new(),
-                        properties: vec![ItemPropertyFilter {
-                            path: vec![mapping::ASSERTION_KEY.into()],
-                            operator: ItemPropertyOperator::Eq,
-                            value: ItemScalar::String(provenance.into()),
-                        }],
+                    predicate: ItemPredicate::ScopeEdge {
+                        predicate: ItemFilter {
+                            types: Vec::new(),
+                            properties: vec![ItemPropertyFilter {
+                                path: vec![mapping::ASSERTION_KEY.into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String(provenance.into()),
+                            }],
+                        }
+                        .into(),
                     },
+                    order: Vec::new(),
                 },
                 String::new(),
                 2,

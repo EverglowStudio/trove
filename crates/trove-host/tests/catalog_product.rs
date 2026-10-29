@@ -6,9 +6,9 @@ use trove_host::{Config, TroveHost};
 use weft_core::{
     client::Client,
     items::{
-        ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryOrder,
-        ItemQueryScope, ItemRelationDirection, ItemRelationFilter, ItemRelationMatch, ItemScalar,
-        ItemSortDirection,
+        ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator, ItemQuery,
+        ItemQueryOrder, ItemQueryScope, ItemRelationDirection, ItemRelationFilter,
+        ItemRelationMatch, ItemScalar, ItemSortDirection,
     },
 };
 
@@ -109,13 +109,12 @@ async fn catalog_uses_the_existing_host_platform_socket_and_survives_reopen() {
             parent: ids[0].clone(),
             relation: AUTHORED_RELATION.into(),
         },
-        filter: ItemFilter {
+        predicate: ItemFilter {
             types: vec![WORK_TYPE.into()],
             properties: Vec::new(),
-        },
-        edge_filter: ItemFilter::default(),
-        relations: Vec::new(),
-        order: ItemQueryOrder::ScopeDefault,
+        }
+        .into(),
+        order: Vec::new(),
     };
     let assertions = library
         .query(assertion_query.clone(), String::new(), 128)
@@ -153,34 +152,37 @@ async fn catalog_uses_the_existing_host_platform_socket_and_survives_reopen() {
     );
     let combined = ItemQuery {
         scope: ItemQueryScope::All,
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![
-            ItemRelationFilter {
-                relation: AUTHORED_RELATION.into(),
-                direction: ItemRelationDirection::Incoming,
-                targets: vec![ids[0].clone()],
-                mode: ItemRelationMatch::Any,
-                edge_filter: ItemFilter {
-                    types: Vec::new(),
-                    properties: vec![ItemPropertyFilter {
-                        path: vec![CONFIRMED_PROPERTY.into()],
-                        operator: ItemPropertyOperator::Eq,
-                        value: ItemScalar::Bool(true),
-                    }],
-                },
-            },
-            ItemRelationFilter {
-                relation: WORK_TAG_RELATION.into(),
-                direction: ItemRelationDirection::Outgoing,
-                targets: vec![ids[2].clone(), ids[3].clone()],
-                mode: ItemRelationMatch::All,
-                edge_filter: ItemFilter::default(),
-            },
-        ],
-        order: ItemQueryOrder::Title {
-            direction: ItemSortDirection::Asc,
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                ItemRelationFilter {
+                    relation: AUTHORED_RELATION.into(),
+                    direction: ItemRelationDirection::Incoming,
+                    targets: vec![ids[0].clone()],
+                    mode: ItemRelationMatch::Any,
+                    edge_predicate: ItemFilter {
+                        types: Vec::new(),
+                        properties: vec![ItemPropertyFilter {
+                            path: vec![CONFIRMED_PROPERTY.into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::Bool(true),
+                        }],
+                    }
+                    .into(),
+                }
+                .into(),
+                ItemRelationFilter {
+                    relation: WORK_TAG_RELATION.into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    targets: vec![ids[2].clone(), ids[3].clone()],
+                    mode: ItemRelationMatch::All,
+                    edge_predicate: Default::default(),
+                }
+                .into(),
+            ],
         },
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
     };
     let combined_page = catalog
         .works(combined.clone(), String::new(), 1)

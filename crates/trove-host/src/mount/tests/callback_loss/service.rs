@@ -310,6 +310,8 @@ impl MountService for Observed {
         lookup(LookupRequest) -> Snapshot;
         get(ItemRequest) -> Snapshot;
         page(PageRequest) -> DirectoryPage;
+        begin_directory(BeginDirectoryRequest) -> DirectoryLease;
+        end_directory(EndDirectoryRequest) -> ();
         readlink(ItemRequest) -> String;
         set_attributes(SetAttributesRequest) -> Snapshot;
         get_xattr(XattrRequest) -> Vec<u8>;

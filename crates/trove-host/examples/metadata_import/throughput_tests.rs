@@ -417,17 +417,16 @@ async fn source_fields_remain_complete_but_only_registered_assertions_are_querya
     );
     let query = |property: &str| ItemQuery {
         scope: ItemQueryScope::All,
-        relations: Vec::new(),
-        order: ItemQueryOrder::ScopeDefault,
-        filter: ItemFilter {
+        predicate: ItemFilter {
             types: Vec::new(),
             properties: vec![ItemPropertyFilter {
                 path: vec![property.into()],
                 operator: ItemPropertyOperator::Eq,
                 value: ItemScalar::String("absent".into()),
             }],
-        },
-        edge_filter: ItemFilter::default(),
+        }
+        .into(),
+        order: Vec::new(),
     };
     assert!(
         open.library

@@ -1274,8 +1274,7 @@ dependencies = [
 [[package]]
 name = "tracing-core"
 version = "0.1.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=8b4f0ad462f65f3ec0417c758cb79c9fd3a0fb69#8b4f0ad462f65f3ec0417c758cb79c9fd3a0fb69"
 dependencies = [
  "once_cell",
 ]
@@ -1454,7 +1453,7 @@ dependencies = [
 [[package]]
 name = "weft-route-client"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=deaf69c9ef419c2562b32d5930326778481dd4bf#deaf69c9ef419c2562b32d5930326778481dd4bf"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=8b4f0ad462f65f3ec0417c758cb79c9fd3a0fb69#8b4f0ad462f65f3ec0417c758cb79c9fd3a0fb69"
 dependencies = [
  "bytes",
  "reqwest",

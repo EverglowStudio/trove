@@ -2,11 +2,17 @@
 use super::{Failure, Result, digest, frozen::Frozen};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 use weft_storage::sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction, DbBackend,
     QueryResult, TransactionTrait,
-    sea_query::{Alias, Asterisk, Condition, Expr, ExprTrait, Func, Order, Query},
+    sea_query::{
+        Alias, Asterisk, CommonTableExpression, Condition, Expr, ExprTrait, Func, Order, Query,
+        SelectStatement, TableRef, Values,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -17,6 +23,66 @@ pub struct Table {
 }
 
 // No arbitrary provider JSON, locators, body, credentials or management tables.
+// Selected JSON scalars are stored as a pointer-keyed map, not the source package.
+pub const METADATA_POINTERS_KEY: &str = "metadata_json_pointers";
+const LOCAL_DATE_POINTERS: &[(&str, &str)] = &[
+    (
+        "/local_import/first_imported_at",
+        "$.local_import.first_imported_at",
+    ),
+    (
+        "/local_import/last_imported_at",
+        "$.local_import.last_imported_at",
+    ),
+    (
+        "/local_import/filesystem/source_created_time_ns",
+        "$.local_import.filesystem.source_created_time_ns",
+    ),
+    (
+        "/local_import/filesystem/source_modified_time_ns",
+        "$.local_import.filesystem.source_modified_time_ns",
+    ),
+];
+
+// The source writer stores media/index as a zero-based index. These five
+// scalars are sufficient for evidenced provider leaf naming; no creator bundle,
+// locators, arbitrary provider package, or guessed source identity is selected.
+const ARTIFACT_POINTERS: &[(&str, &str)] = &[
+    (
+        "/local_import/first_imported_at",
+        "$.local_import.first_imported_at",
+    ),
+    (
+        "/local_import/last_imported_at",
+        "$.local_import.last_imported_at",
+    ),
+    (
+        "/local_import/filesystem/source_created_time_ns",
+        "$.local_import.filesystem.source_created_time_ns",
+    ),
+    (
+        "/local_import/filesystem/source_modified_time_ns",
+        "$.local_import.filesystem.source_modified_time_ns",
+    ),
+    ("/external_media/provider", "$.external_media.provider"),
+    (
+        "/external_media/identity/provider_item_id",
+        "$.external_media.identity.provider_item_id",
+    ),
+    (
+        "/external_media/identity/provider_file_id",
+        "$.external_media.identity.provider_file_id",
+    ),
+    (
+        "/external_media/media/index",
+        "$.external_media.media.index",
+    ),
+    (
+        "/external_media/media/local_filename",
+        "$.external_media.media.local_filename",
+    ),
+];
+
 // Nullable unique-index components use the source schema's exact COALESCE values.
 pub const TABLES: &[Table] = &[
     Table {
@@ -145,6 +211,10 @@ pub struct Row {
 }
 
 impl Row {
+    pub fn metadata(&self, pointer: &str) -> Option<&Value> {
+        self.fields.get(METADATA_POINTERS_KEY)?.get(pointer)
+    }
+
     pub fn text(&self, name: &str) -> Option<&str> {
         self.fields.get(name).and_then(Value::as_str)
     }
@@ -288,6 +358,13 @@ impl Source {
             }) {
                 return Err(Failure("source_schema"));
             }
+            if !table.metadata_pointers().is_empty()
+                && !columns
+                    .iter()
+                    .any(|column| column.name == "metadata_json" && column.data_type == "TEXT")
+            {
+                return Err(Failure("source_schema"));
+            }
             let query = Query::select()
                 .expr_as(Expr::col(Asterisk).count(), Alias::new("count"))
                 .from(Alias::new(table.name))
@@ -377,27 +454,22 @@ impl Source {
         if !(1..=128).contains(&limit) {
             return Err(Failure("source_page"));
         }
-        let columns = table.columns();
         let keys = table.keys();
         let mut query = Query::select();
-        query
-            .from(Alias::new(table.name))
-            .columns(columns.iter().map(|(name, _)| Alias::new(*name)))
-            .limit(u64::from(limit));
+        query.from(Alias::new(table.name)).limit(u64::from(limit));
+        table.select_columns(&mut query);
         for key in &keys {
             query.order_by_expr(table.key_expr(key)?, Order::Asc);
         }
         if let Some(after) = after {
             let cursor = table.key_values(after)?;
-            let mut any = Condition::any();
-            for index in 0..keys.len() {
-                let mut all = Condition::all();
-                for prefix in 0..index {
-                    all = all.add(table.key_expr(&keys[prefix])?.eq(cursor[prefix].clone()));
-                }
-                any = any.add(all.add(table.key_expr(&keys[index])?.gt(cursor[index].clone())));
-            }
-            query.cond_where(any);
+            let columns = keys
+                .iter()
+                .map(|key| table.key_expr(key))
+                .collect::<Result<Vec<_>>>()?;
+            // Keep strict lexicographic after and the same nullable-key expressions.
+            query
+                .and_where(Expr::tuple(columns).gt(Expr::tuple(cursor.into_iter().map(Expr::val))));
         }
         self.tx()?
             .query_all(&query)
@@ -419,11 +491,11 @@ impl Source {
             .iter()
             .find(|table| table.name == table_name)
             .ok_or(Failure("source_schema"))?;
-        let query = Query::select()
+        let mut query = Query::select()
             .from(Alias::new(table.name))
-            .columns(table.columns().iter().map(|(name, _)| Alias::new(*name)))
             .and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied()))
             .to_owned();
+        table.select_columns(&mut query);
         let mut rows = BTreeMap::new();
         for result in self
             .tx()?
@@ -439,16 +511,97 @@ impl Source {
         Ok(rows)
     }
 
+    /// Resolve only source-owned paths for one already bounded assertion page.
+    /// A shared node, artifact or blob is insufficient evidence of ownership.
+    pub async fn exact_source_paths(&self, page: &[Row]) -> Result<BTreeMap<(i64, i64), i64>> {
+        if page.len() > 128 {
+            return Err(Failure("source_capacity"));
+        }
+        let mut requested = BTreeSet::new();
+        let mut count = 0_u64;
+        for row in page
+            .iter()
+            .filter(|row| row.table.name == "view_edge_sources")
+        {
+            // OR treated repeated request pairs as a set; retain its row-count limit.
+            requested.insert((
+                row.required_integer("edge_id")?,
+                row.required_integer("source_id")?,
+            ));
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(BTreeMap::new());
+        }
+        let requested = CommonTableExpression::new()
+            .table_name(Alias::new("requested"))
+            .columns([Alias::new("edge_id"), Alias::new("source_id")])
+            .values(
+                requested
+                    .into_iter()
+                    .map(|(edge, source)| Values(vec![edge.into(), source.into()]))
+                    .collect(),
+            )
+            .to_owned();
+        let col = |table: &str, field: &str| Expr::col((Alias::new(table), Alias::new(field)));
+        // SQLite keeps the bounded request relation outermost for CROSS JOIN.
+        // SeaQuery drops CROSS JOIN ON clauses, so every proof predicate is in WHERE.
+        let query = Query::select()
+            .with_cte(requested)
+            .from_as(Alias::new("requested"), Alias::new("r"))
+            .cross_join(TableRef::from(Alias::new("view_edge_sources")).alias(Alias::new("w")))
+            .cross_join(TableRef::from(Alias::new("artifact_sources")).alias(Alias::new("s")))
+            .cross_join(TableRef::from(Alias::new("views")).alias(Alias::new("v")))
+            .cross_join(TableRef::from(Alias::new("view_paths")).alias(Alias::new("p")))
+            .cond_where(
+                Condition::all()
+                    .add(col("w", "edge_id").eq(col("r", "edge_id")))
+                    .add(col("w", "source_id").eq(col("r", "source_id")))
+                    .add(col("s", "id").eq(col("w", "source_id")))
+                    .add(col("v", "id").eq(col("s", "source_view_id")))
+                    .add(col("v", "name").eq(col("s", "source_view")))
+                    .add(col("p", "edge_id").eq(col("w", "edge_id")))
+                    .add(col("p", "artifact_id").eq(col("s", "artifact_id")))
+                    .add(col("p", "view_id").eq(col("s", "source_view_id")))
+                    .add(col("p", "rel_path").eq(col("s", "rel_path"))),
+            )
+            .expr_as(col("w", "edge_id"), Alias::new("edge_id"))
+            .expr_as(col("w", "source_id"), Alias::new("source_id"))
+            .expr_as(col("p", "id"), Alias::new("path_id"))
+            .limit(count + 1)
+            .to_owned();
+        let rows = self
+            .tx()?
+            .query_all(&query)
+            .await
+            .map_err(|_| Failure("source_reference"))?;
+        if rows.len() as u64 > count {
+            return Err(Failure("source_path_ambiguous"));
+        }
+        let mut paths = BTreeMap::new();
+        for row in rows {
+            let get = |name| {
+                row.try_get::<i64>("", name)
+                    .map_err(|_| Failure("source_value"))
+            };
+            let key = (get("edge_id")?, get("source_id")?);
+            if paths.insert(key, get("path_id")?).is_some() {
+                return Err(Failure("source_path_ambiguous"));
+            }
+        }
+        Ok(paths)
+    }
+
     pub async fn by_id(&self, table_name: &str, id: i64) -> Result<Row> {
         let table = *TABLES
             .iter()
             .find(|table| table.name == table_name)
             .ok_or(Failure("source_schema"))?;
-        let query = Query::select()
+        let mut query = Query::select()
             .from(Alias::new(table.name))
-            .columns(table.columns().iter().map(|(name, _)| Alias::new(*name)))
             .and_where(Expr::col(Alias::new("id")).eq(id))
             .to_owned();
+        table.select_columns(&mut query);
         let row = self
             .tx()?
             .query_one(&query)
@@ -466,10 +619,8 @@ impl Source {
             .find(|table| table.name == table_name)
             .ok_or(Failure("source_schema"))?;
         let mut query = Query::select();
-        query
-            .from(Alias::new(table.name))
-            .columns(table.columns().iter().map(|(name, _)| Alias::new(*name)))
-            .limit(2);
+        query.from(Alias::new(table.name)).limit(2);
+        table.select_columns(&mut query);
         for (component, value) in table.keys().iter().zip(table.key_values(key)?) {
             query.and_where(table.key_expr(component)?.eq(value));
         }
@@ -486,6 +637,27 @@ impl Source {
 }
 
 impl Table {
+    pub(super) fn metadata_pointers(self) -> &'static [(&'static str, &'static str)] {
+        match self.name {
+            "artifacts" => ARTIFACT_POINTERS,
+            "view_nodes" => LOCAL_DATE_POINTERS,
+            _ => &[],
+        }
+    }
+
+    fn select_columns(self, query: &mut SelectStatement) {
+        query.columns(self.columns().iter().map(|(name, _)| Alias::new(*name)));
+        for (pointer, path) in self.metadata_pointers() {
+            // SQLite -> returns JSON text, preserving exact i64s, booleans and
+            // explicit null versus an absent pointer. Bind paths with SeaQuery;
+            // neither the complete metadata_json nor unlisted siblings are returned.
+            query.expr_as(
+                Expr::cust_with_values("\"metadata_json\" -> ?", [*path]),
+                Alias::new(*pointer),
+            );
+        }
+    }
+
     pub(super) fn columns(self) -> Vec<(&'static str, &'static str)> {
         self.fields
             .split_whitespace()
@@ -614,6 +786,29 @@ impl Table {
                 _ => return Err(Failure("source_schema")),
             };
             fields.insert(name.into(), value);
+        }
+        if !self.metadata_pointers().is_empty() {
+            let mut pointers = Map::new();
+            for (pointer, _) in self.metadata_pointers() {
+                let raw: Option<String> = result
+                    .try_get("", pointer)
+                    .map_err(|_| Failure("source_value"))?;
+                if let Some(raw) = raw {
+                    if raw.len() > 16 * 1024 {
+                        return Err(Failure("source_capacity"));
+                    }
+                    let value: Value =
+                        serde_json::from_str(&raw).map_err(|_| Failure("source_value"))?;
+                    if value.is_array()
+                        || value.is_object()
+                        || value.as_str().is_some_and(|value| value.contains('\0'))
+                    {
+                        return Err(Failure("source_value"));
+                    }
+                    pointers.insert((*pointer).into(), value);
+                }
+            }
+            fields.insert(METADATA_POINTERS_KEY.into(), Value::Object(pointers));
         }
         Ok(Row {
             table: self,

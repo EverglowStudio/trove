@@ -5,12 +5,13 @@ use weft_core::{
     ErrorCode,
     client::Client,
     items::{
-        DIRECTORY_RELATION, DIRECTORY_TYPE, ItemContentKind, ItemFile, ItemFilter, ItemMutation,
-        ItemOrderTarget, ItemPropertyDefinition, ItemPropertyFilter, ItemPropertyMutation,
-        ItemPropertyOperator, ItemPropertyValue, ItemQuery, ItemQueryDepth, ItemQueryOrder,
-        ItemQueryScope, ItemRef, ItemRelationDirection, ItemRelationFilter, ItemRelationMatch,
-        ItemScalar, ItemSchemaCardinality, ItemSchemaValueType, ItemSortDirection,
-        ItemTypeDefinition, PROPERTY_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
+        DIRECTORY_RELATION, DIRECTORY_TYPE, ItemContentKind, ItemEdgePredicate, ItemFile,
+        ItemFilter, ItemMutation, ItemOrderTarget, ItemPredicate, ItemPropertyDefinition,
+        ItemPropertyFilter, ItemPropertyMutation, ItemPropertyOperator, ItemPropertyValue,
+        ItemQuery, ItemQueryDepth, ItemQueryOrder, ItemQueryScope, ItemRef, ItemRelationDirection,
+        ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaCardinality,
+        ItemSchemaValueType, ItemSortDirection, ItemTypeDefinition, PROPERTY_SCHEMA_TYPE,
+        SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
     },
     service::Owner,
 };
@@ -39,13 +40,12 @@ fn assertion(source: &str, confirmed: bool, role: Option<&str>) -> Assertion {
 fn query(scope: ItemQueryScope, type_id: &str) -> ItemQuery {
     ItemQuery {
         scope,
-        filter: ItemFilter {
+        predicate: ItemFilter {
             types: vec![type_id.into()],
             properties: Vec::new(),
-        },
-        edge_filter: ItemFilter::default(),
-        relations: Vec::new(),
-        order: ItemQueryOrder::ScopeDefault,
+        }
+        .into(),
+        order: Vec::new(),
     }
 }
 
@@ -86,8 +86,8 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let library = Library::new(client.clone(), "catalog-test");
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
-    assert_eq!(initialized.created_items.len(), 16);
-    assert_eq!(initialized.state.item_count, 16);
+    assert_eq!(initialized.created_items.len(), 52);
+    assert_eq!(initialized.state.item_count, 52);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -132,7 +132,14 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         let item = library.get(entry.item.id).await.unwrap();
         let definition: ItemPropertyDefinition =
             serde_json::from_value(item.properties[SCHEMA_DEFINITION_PROPERTY].clone()).unwrap();
-        assert!(definition.value_index);
+        assert_eq!(
+            definition.value_index,
+            ![facts::DATE_FACTS, facts::PRESENTATION_FACTS].contains(&definition.name.as_str())
+        );
+        if definition.name == facts::SOURCE_DIR_COMPONENTS {
+            assert_eq!(definition.value_type, ItemSchemaValueType::String);
+            assert_eq!(definition.cardinality, ItemSchemaCardinality::Many);
+        }
         property_names.insert(definition.name);
     }
     assert_eq!(
@@ -141,10 +148,29 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             EXTERNAL_ID_PROPERTY,
             SOURCE_PROPERTY,
             CONFIRMED_PROPERTY,
-            ROLE_PROPERTY
+            ROLE_PROPERTY,
+            facts::TAG_SCOPE_REF,
+            facts::PROVIDER_TAG_REF,
+            facts::PROVIDER_TAG_KEY,
+            facts::SOURCE_PROVIDER,
+            facts::SOURCE_KEY,
+            facts::SOURCE_REL_PATH,
+            facts::SOURCE_DIR_COMPONENTS,
+            facts::MEDIA_KIND,
+            facts::MEDIA_MIME,
+            facts::MEDIA_ROLE,
+            facts::DISPLAY_UNIT_REF,
+            facts::PAGE_ORDINAL,
+            facts::DATE_FACTS,
+            facts::PRESENTATION_FACTS,
         ]
-        .map(str::to_owned)
         .into_iter()
+        .chain(
+            facts::TimeField::ALL
+                .into_iter()
+                .flat_map(|field| [field.property(), field.civil_property()])
+        )
+        .map(str::to_owned)
         .collect()
     );
     let retry = catalog.initialize().await.unwrap();
@@ -405,8 +431,18 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         },
         WORK_TYPE,
     );
-    assertions_query.edge_filter.properties =
-        vec![property(ROLE_PROPERTY, ItemScalar::String("author".into()))];
+    assertions_query.predicate = ItemPredicate::And {
+        predicates: vec![
+            assertions_query.predicate,
+            ItemPredicate::ScopeEdge {
+                predicate: ItemFilter {
+                    types: Vec::new(),
+                    properties: vec![property(ROLE_PROPERTY, ItemScalar::String("author".into()))],
+                }
+                .into(),
+            },
+        ],
+    };
     let assertions = library
         .query(assertions_query.clone(), String::new(), 128)
         .await
@@ -560,7 +596,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         },
         WORK_TYPE,
     );
-    filtered.edge_filter.properties = vec![
+    let edge_properties = vec![
         ItemPropertyFilter {
             path: vec![SOURCE_PROPERTY.into()],
             operator: ItemPropertyOperator::Eq,
@@ -572,6 +608,18 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             value: ItemScalar::Bool(true),
         },
     ];
+    filtered.predicate = ItemPredicate::And {
+        predicates: vec![
+            filtered.predicate,
+            ItemPredicate::ScopeEdge {
+                predicate: ItemFilter {
+                    types: Vec::new(),
+                    properties: edge_properties,
+                }
+                .into(),
+            },
+        ],
+    };
     assert_eq!(
         library
             .query(filtered, String::new(), 128)
@@ -825,45 +873,56 @@ async fn unique_work_query_combines_scope_relations_properties_and_stable_order(
         .await
         .unwrap();
     let id = |name: &str| created.created_items[name].clone();
-    let mut combined = query(ItemQueryScope::All, CATALOG_TYPE);
-    combined.filter.properties = vec![property(RATING, ItemScalar::Integer(5))];
-    combined.relations = vec![
+    let relations = vec![
         ItemRelationFilter {
             relation: AUTHORED_RELATION.into(),
             direction: ItemRelationDirection::Incoming,
             targets: vec![id("author")],
             mode: ItemRelationMatch::Any,
-            edge_filter: ItemFilter {
+            edge_predicate: ItemFilter {
                 types: Vec::new(),
                 properties: vec![property(ROLE_PROPERTY, ItemScalar::String("author".into()))],
-            },
+            }
+            .into(),
         },
         ItemRelationFilter {
             relation: WORK_TAG_RELATION.into(),
             direction: ItemRelationDirection::Outgoing,
             targets: vec![id("red"), id("blue"), id("red")],
             mode: ItemRelationMatch::All,
-            edge_filter: ItemFilter::default(),
+            edge_predicate: Default::default(),
         },
         ItemRelationFilter {
             relation: WORK_TAG_RELATION.into(),
             direction: ItemRelationDirection::Outgoing,
             targets: vec![id("blocked")],
             mode: ItemRelationMatch::None,
-            edge_filter: ItemFilter::default(),
+            edge_predicate: Default::default(),
         },
     ];
-    combined.order = ItemQueryOrder::Title {
-        direction: ItemSortDirection::Asc,
+    let matching = |relations: Vec<ItemRelationFilter>| ItemPredicate::And {
+        predicates: std::iter::once(ItemPredicate::from(ItemFilter {
+            types: vec![CATALOG_TYPE.into()],
+            properties: vec![property(RATING, ItemScalar::Integer(5))],
+        }))
+        .chain(relations.into_iter().map(ItemPredicate::from))
+        .collect(),
+    };
+    let combined = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: matching(relations.clone()),
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
     };
     let mut alpha = vec![id("b"), id("c")];
     alpha.sort();
     let title_asc = [alpha.clone(), vec![id("a")]].concat();
     assert_eq!(work_ids(&library, combined.clone(), 1).await, title_asc);
     let mut descending = combined.clone();
-    descending.order = ItemQueryOrder::Title {
+    descending.order = vec![ItemQueryOrder::Title {
         direction: ItemSortDirection::Desc,
-    };
+    }];
     assert_eq!(
         work_ids(&library, descending, 1).await,
         [vec![id("a")], alpha.clone()].concat()
@@ -871,24 +930,30 @@ async fn unique_work_query_combines_scope_relations_properties_and_stable_order(
 
     // All evidence properties must be satisfied by one edge, not by separate sources.
     let mut confirmed_source = combined.clone();
-    confirmed_source.relations[0]
-        .edge_filter
-        .properties
-        .extend([
-            property(SOURCE_PROPERTY, ItemScalar::String("site-a".into())),
-            property(CONFIRMED_PROPERTY, ItemScalar::Bool(true)),
-        ]);
+    let mut confirmed_relations = relations.clone();
+    let ItemEdgePredicate::Filter { filter } = &mut confirmed_relations[0].edge_predicate else {
+        unreachable!()
+    };
+    filter.properties.extend([
+        property(SOURCE_PROPERTY, ItemScalar::String("site-a".into())),
+        property(CONFIRMED_PROPERTY, ItemScalar::Bool(true)),
+    ]);
+    confirmed_source.predicate = matching(confirmed_relations);
     assert_eq!(work_ids(&library, confirmed_source, 1).await, alpha);
     let mut any_tag = combined.clone();
-    any_tag.relations[1].mode = ItemRelationMatch::Any;
+    let mut any_relations = relations.clone();
+    any_relations[1].mode = ItemRelationMatch::Any;
+    any_tag.predicate = matching(any_relations);
     assert_eq!(
         work_ids(&library, any_tag, 1).await,
         [vec![id("one-tag")], title_asc.clone()].concat()
     );
     let mut missing_target = combined.clone();
-    missing_target.relations[1]
+    let mut missing_relations = relations.clone();
+    missing_relations[1]
         .targets
         .push("11111111-1111-4111-8111-111111111111".into());
+    missing_target.predicate = matching(missing_relations);
     assert!(work_ids(&library, missing_target, 1).await.is_empty());
     for (mode, matches) in [
         (ItemRelationMatch::Any, false),
@@ -896,8 +961,10 @@ async fn unique_work_query_combines_scope_relations_properties_and_stable_order(
         (ItemRelationMatch::None, true),
     ] {
         let mut empty = combined.clone();
-        empty.relations[0].targets.clear();
-        empty.relations[0].mode = mode;
+        let mut empty_relations = relations.clone();
+        empty_relations[0].targets.clear();
+        empty_relations[0].mode = mode;
+        empty.predicate = matching(empty_relations);
         let expected = if matches {
             title_asc.clone()
         } else {
@@ -921,32 +988,82 @@ async fn unique_work_query_combines_scope_relations_properties_and_stable_order(
     };
     assert_eq!(work_ids(&library, roots, 1).await, title_asc);
     let mut all_works = query(ItemQueryScope::All, CATALOG_TYPE);
-    all_works.filter.types.clear();
+    all_works.predicate = ItemPredicate::default();
     assert_eq!(work_ids(&library, all_works, 128).await.len(), 6);
     let mut incompatible_type = combined.clone();
-    incompatible_type.filter.types = vec![TAG_TYPE.into()];
+    incompatible_type.predicate = ItemPredicate::And {
+        predicates: vec![
+            incompatible_type.predicate,
+            ItemFilter {
+                types: vec![TAG_TYPE.into()],
+                properties: Vec::new(),
+            }
+            .into(),
+        ],
+    };
     assert!(work_ids(&library, incompatible_type, 128).await.is_empty());
+
+    // The product Work constraint intersects the whole Boolean predicate. A tag
+    // selected by a separate OR branch must not escape into unique-work results.
+    let mut boolean = query(ItemQueryScope::All, CATALOG_TYPE);
+    boolean.predicate = ItemPredicate::Or {
+        predicates: vec![
+            ItemPredicate::Ids {
+                ids: vec![id("red")],
+            },
+            ItemPredicate::Ids { ids: vec![id("a")] },
+        ],
+    };
+    assert_eq!(work_ids(&library, boolean.clone(), 1).await, vec![id("a")]);
+    boolean.predicate = ItemPredicate::Or {
+        predicates: Vec::new(),
+    };
+    assert!(work_ids(&library, boolean.clone(), 1).await.is_empty());
+    boolean.predicate = ItemPredicate::Not {
+        predicate: Box::new(boolean.predicate),
+    };
+    assert_eq!(work_ids(&library, boolean, 1).await.len(), 6);
 
     // Exact integer time values above 2^53, earliest array value and missing-last order.
     let mut timed = combined.clone();
-    timed.order = ItemQueryOrder::Time {
+    timed.order = vec![ItemQueryOrder::Time {
         path: vec![PUBLISHED.into()],
         direction: ItemSortDirection::Asc,
-    };
+    }];
     assert_eq!(
         work_ids(&library, timed.clone(), 1).await,
         vec![id("b"), id("a"), id("c")]
     );
-    timed.order = ItemQueryOrder::Time {
+    timed.order = vec![ItemQueryOrder::Time {
         path: vec![PUBLISHED.into()],
         direction: ItemSortDirection::Desc,
-    };
+    }];
     assert_eq!(
         work_ids(&library, timed, 1).await,
         vec![id("a"), id("b"), id("c")]
     );
+    // Preserve the caller's ordered key list through the product's Work filter.
+    let mut multi = combined.clone();
+    multi.order.push(ItemQueryOrder::Time {
+        path: vec![PUBLISHED.into()],
+        direction: ItemSortDirection::Desc,
+    });
+    assert_eq!(
+        work_ids(&library, multi.clone(), 1).await,
+        vec![id("b"), id("c"), id("a")]
+    );
+    let first_multi = catalog
+        .works(multi.clone(), String::new(), 1)
+        .await
+        .unwrap();
+    multi.order.reverse();
+    assert_eq!(
+        work_ids(&library, multi.clone(), 1).await,
+        vec![id("a"), id("b"), id("c")]
+    );
+    assert!(catalog.works(multi, first_multi.through, 1).await.is_err());
     let mut shuffled = combined.clone();
-    shuffled.order = ItemQueryOrder::Shuffle { seed: u64::MAX };
+    shuffled.order = vec![ItemQueryOrder::Shuffle { seed: u64::MAX }];
     let shuffled_ids = work_ids(&library, shuffled.clone(), 1).await;
     assert_eq!(
         shuffled_ids,
@@ -962,7 +1079,7 @@ async fn unique_work_query_combines_scope_relations_properties_and_stable_order(
         .await
         .unwrap();
     assert!(first.has_more);
-    shuffled.order = ItemQueryOrder::Shuffle { seed: u64::MAX - 1 };
+    shuffled.order = vec![ItemQueryOrder::Shuffle { seed: u64::MAX - 1 }];
     assert!(
         catalog
             .works(shuffled, first.through.clone(), 1)
@@ -992,14 +1109,22 @@ async fn unique_work_query_combines_scope_relations_properties_and_stable_order(
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
     }
-    let mut invalid_edge_filter = combined;
-    invalid_edge_filter
-        .edge_filter
-        .properties
-        .push(property(CONFIRMED_PROPERTY, ItemScalar::Bool(true)));
+    let mut invalid_scope_edge = combined;
+    invalid_scope_edge.predicate = ItemPredicate::And {
+        predicates: vec![
+            invalid_scope_edge.predicate,
+            ItemPredicate::ScopeEdge {
+                predicate: ItemFilter {
+                    types: Vec::new(),
+                    properties: vec![property(CONFIRMED_PROPERTY, ItemScalar::Bool(true))],
+                }
+                .into(),
+            },
+        ],
+    };
     assert!(
         catalog
-            .works(invalid_edge_filter, String::new(), 128)
+            .works(invalid_scope_edge, String::new(), 128)
             .await
             .is_err()
     );
@@ -1101,12 +1226,17 @@ async fn public_identity_is_an_author_without_a_person_and_schema_rejects_wrong_
             .await
             .is_err()
     );
+    for type_id in ["trove:management_account", "trove:management_source"] {
+        assert!(record_mutation("private".into(), record(type_id, "Private", "private")).is_err());
+    }
     assert!(
-        record_mutation(
-            "private".into(),
-            record("trove:management_account", "Private", "private")
-        )
-        .is_err()
+        catalog
+            .create(
+                "private".into(),
+                record("trove:management_account", "Private", "private")
+            )
+            .await
+            .is_err()
     );
     client.close().await;
     owner.close().await.unwrap();

@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod preview;
 pub mod remux;
+pub mod views;
 
 use futures::stream::BoxStream;
 use weft_core::{
@@ -12,9 +13,12 @@ use weft_core::{
 };
 
 pub use weft_core::items::{
-    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemContentKind, ItemEdge, ItemEntry, ItemFile,
-    ItemList, ItemMutation, ItemMutationResult, ItemOrderTarget, ItemProperties, ItemQuery,
-    ItemRef, ItemSchemaIssueList, ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion,
+    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemContentKind, ItemEdge, ItemEdgePredicate,
+    ItemEntry, ItemFile, ItemFilter, ItemList, ItemMutation, ItemMutationResult, ItemOrderTarget,
+    ItemPredicate, ItemProperties, ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState,
+    ItemQuery, ItemQueryDepth, ItemQueryOrder, ItemQueryScope, ItemRef, ItemRelationDirection,
+    ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaIssueList, ItemSortDirection,
+    ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
@@ -53,7 +57,8 @@ impl Library {
         catalog::Catalog::new(self)
     }
 
-    /// Filter types, relations and typed properties in SQL before keyset pagination.
+    /// Match the canonical Boolean predicate and ordered keys in SQL before paging.
+    /// Children/Parents expose individual assertions; ScopeEdge filters that same edge.
     pub async fn query(
         &self,
         query: ItemQuery,

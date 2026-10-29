@@ -3,6 +3,7 @@
 //! host's strict Attach can produce `Mounted`.
 
 mod command;
+pub mod derived;
 mod filesystem;
 #[cfg(test)]
 mod tests;
@@ -68,6 +69,8 @@ impl Config {
 
     fn options(&self) -> weft_file_host::mount::MountOptions {
         weft_file_host::mount::MountOptions {
+            filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into())
+                .expect("fixed filesystem type"),
             catalog: weft_mount_catalog::MountConfig {
                 mount_id: self.mount_id.clone(),
                 space: weft_storage::items::ItemSpaceKey {
@@ -83,6 +86,7 @@ impl Config {
             gid: self.gid,
             volume_name: self.volume_name.clone(),
             remote: self.remote.clone(),
+            derived_namespace: None,
         }
     }
 }
@@ -104,6 +108,13 @@ pub(crate) struct Lifetime {
     done: Completion,
     stop: CancellationToken,
     failure: watch::Receiver<Option<Error>>,
+    mounted: watch::Receiver<Option<Arc<MountHost>>>,
+}
+
+struct Signals {
+    ready: oneshot::Sender<Result<Mounted>>,
+    failure: watch::Sender<Option<Error>>,
+    mounted: watch::Sender<Option<Arc<MountHost>>>,
 }
 
 impl Lifetime {
@@ -111,11 +122,22 @@ impl Lifetime {
         let stop = CancellationToken::new();
         let (ready, opening) = oneshot::channel();
         let (failure, failed) = watch::channel(None);
+        let (mounted, attached) = watch::channel(None);
         let cancelled = stop.clone();
-        let task =
-            tokio::spawn(
-                async move { run(files, config, initialize, cancelled, ready, failure).await },
-            );
+        let task = tokio::spawn(async move {
+            run(
+                files,
+                config,
+                initialize,
+                cancelled,
+                Signals {
+                    ready,
+                    failure,
+                    mounted,
+                },
+            )
+            .await
+        });
         Self {
             opening: async move {
                 opening
@@ -127,6 +149,7 @@ impl Lifetime {
             done: async move { task.await? }.boxed().shared(),
             stop,
             failure: failed,
+            mounted: attached,
         }
     }
 
@@ -158,6 +181,45 @@ impl Lifetime {
 }
 
 impl TroveHost {
+    /// Publish one saved derived boundary through the attached shared host.
+    /// Expected stamps and retained-input lifetime are checked by that host.
+    pub async fn publish_view(
+        &self,
+        request: derived::Publication,
+    ) -> Result<weft_mount_catalog::GenerationPublication> {
+        let mount = self.attached_mount()?;
+        derived::publish(&mount, request).await.map_err(Error::from)
+    }
+
+    pub async fn refresh_views(&self) -> Result<bool> {
+        self.attached_mount()?
+            .refresh_derived()
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Observe failed derived candidates while the last published generation
+    /// remains readable. A refresh error does not close the ordinary mount.
+    pub fn view_failure(&self) -> Result<watch::Receiver<Option<weft_file_host::Error>>> {
+        Ok(self.attached_mount()?.derived_failure())
+    }
+
+    fn attached_mount(&self) -> Result<Arc<MountHost>> {
+        let admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        let lifetime = admission
+            .mount
+            .as_ref()
+            .ok_or(Error::Invalid("mount has not started"))?;
+        if lifetime.stop.is_cancelled() {
+            return Err(Error::MountCancelled);
+        }
+        let mounted = lifetime.mounted.borrow().clone();
+        mounted.ok_or(Error::Invalid("mount is not attached"))
+    }
+
     /// Explicitly initialize a new mount domain inside this existing library,
     /// perform the real OS mount and attach that same extension session.
     pub async fn initialize_mount(&self, config: Config) -> Result<Mounted> {
@@ -210,9 +272,13 @@ async fn run(
     config: Config,
     initialize: bool,
     stop: CancellationToken,
-    ready: oneshot::Sender<Result<Mounted>>,
-    failure: watch::Sender<Option<Error>>,
+    signals: Signals,
 ) -> Result<()> {
+    let Signals {
+        ready,
+        failure,
+        mounted: attached,
+    } = signals;
     let mut host: Option<Arc<MountHost>> = None;
     let mut listener: Option<transport::Listener> = None;
     let mut attempted = false;
@@ -221,8 +287,12 @@ async fn run(
         let directory = filesystem::Directory::prepare(config.path.clone(), files.root().into()).await?;
         filesystem::require_unmounted(&config.path).await?;
         cancelled(&stop)?;
+        // Register the product executor on the very same Owner for initial
+        // publication and reopening saved derived generations.
+        let mut options = config.options();
+        options.derived_namespace = Some(Arc::new(derived::Namespace::new(files.owner())));
         let mounted = if initialize {
-            files.initialize_mount(config.options()).await?
+            files.initialize_mount(options).await?
         } else {
             // Publisher::open can initialize an absent mount in an existing
             // catalog. Product reopen must first require this exact domain.
@@ -230,7 +300,7 @@ async fn run(
                 .await.map_err(weft_file_host::Error::from)?;
             catalog.get(&config.mount_id, weft_mount_catalog::OccurrenceId::ROOT)
                 .await.map_err(weft_file_host::Error::from)?;
-            files.open_mount(config.options()).await?
+            files.open_mount(options).await?
         };
         host = Some(mounted.clone());
         cancelled(&stop)?;
@@ -267,23 +337,40 @@ async fn run(
         cancelled(&stop)?;
         Ok(Mounted { path: config.path.clone(), info })
     }.await;
+    if result.is_ok() {
+        attached.send_replace(host.clone());
+    }
     let _ = ready.send(result.clone());
     let mut result = match result {
         Ok(_) => {
             let mounted = host.as_ref().expect("attached host");
             let connection = listener.as_ref().expect("attached listener");
-            tokio::select! {
-                _ = stop.cancelled() => Ok(()),
-                error = mounted.wait_failure() => Err(error.into()),
-                result = connection.done.clone() => match result {
-                    Err(error) => Err(error),
-                    Ok(()) => Err(Error::Invalid("mount listener stopped unexpectedly")),
-                },
-                error = files.wait_failure() => Err(error.into()),
+            let mut derived = mounted.derived_failure();
+            loop {
+                if derived.borrow_and_update().is_some() {
+                    // The typed failure remains available through view_failure.
+                    // A rejected candidate leaves the published generation open.
+                    tracing::warn!(target: "trove::views", category = "derived_candidate_failed");
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => break Ok(()),
+                    error = mounted.wait_failure() => break Err(error.into()),
+                    result = connection.done.clone() => break match result {
+                        Err(error) => Err(error),
+                        Ok(()) => Err(Error::Invalid("mount listener stopped unexpectedly")),
+                    },
+                    error = files.wait_failure() => break Err(error.into()),
+                    changed = derived.changed() => {
+                        if changed.is_err() {
+                            break Err(Error::Invalid("derived failure stream closed"));
+                        }
+                    },
+                }
             }
         }
         Err(error) => Err(error),
     };
+    attached.send_replace(None);
     retain_failure(&failure, &result);
     if let Some(mounted) = host.as_ref() {
         // Drain publisher syscalls and release its mounted root descriptor

@@ -2,10 +2,11 @@ use super::{Failure, output, stdin_bytes, stdin_json};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 use trove_core::library::{
-    ItemMutation, ItemRef, Library,
+    ItemMutation, ItemQuery, ItemRef, Library,
     catalog::{Assertion, ExternalId, Record},
+    views::{ViewLookupRequest, ViewPageRequest, ViewRef},
 };
-use weft_core::{client::Client, items::ItemQuery};
+use weft_core::client::Client;
 
 #[derive(Args)]
 pub(super) struct CatalogArgs {
@@ -25,9 +26,21 @@ struct Page {
 
 #[derive(Subcommand)]
 enum CatalogCommand {
+    #[command(about = "列出版本化的内置派生视图定义")]
+    Views,
+    #[command(about = "打开视图并返回稳定根 key 和当前 generation")]
+    ViewOpen {
+        view_id: String,
+        #[arg(long, default_value_t = 1)]
+        version: u32,
+    },
+    #[command(about = "stdin 读取严格 ViewPageRequest；返回有界同代目录页")]
+    ViewPage,
+    #[command(about = "stdin 读取严格 ViewLookupRequest；同计划校验名称与 generation")]
+    ViewLookup,
     #[command(about = "幂等安装普通图元数据形式的 catalog schema")]
     Init,
-    #[command(about = "stdin 读取严格 Record JSON；type_id 为人物、公开身份、作品或标签")]
+    #[command(about = "stdin 读取严格 Record JSON；type_id 使用已注册业务类型")]
     Create {
         #[arg(long)]
         command_id: String,
@@ -62,12 +75,14 @@ enum CatalogCommand {
         #[command(flatten)]
         page: Page,
     },
-    #[command(about = "stdin 读取严格 ItemQuery，组合范围、属性、关系与排序查询唯一作品")]
+    #[command(about = "stdin 读取 scope/predicate/order；组合布尔条件与有序键查询唯一作品")]
     Works {
         #[command(flatten)]
         page: Page,
     },
-    #[command(about = "stdin 读取严格 ItemQuery；Children/Parents 读取逐边断言")]
+    #[command(
+        about = "stdin 读取 scope/predicate/order；Children/Parents 用 ScopeEdge 筛选逐边断言"
+    )]
     Query {
         #[command(flatten)]
         page: Page,
@@ -110,7 +125,7 @@ struct Link {
 
 fn stdin_query() -> Result<ItemQuery, Failure> {
     serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
-        .map_err(|_| Failure::Local("stdin 必须为完整的 ItemQuery JSON"))
+        .map_err(|_| Failure::Local("stdin 必须为包含 scope/predicate/order 的严格 ItemQuery JSON"))
 }
 
 pub(super) async fn run(socket: PathBuf, args: CatalogArgs) -> Result<(), Failure> {
@@ -128,6 +143,27 @@ pub(super) async fn run(socket: PathBuf, args: CatalogArgs) -> Result<(), Failur
 async fn execute(library: &Library, command: CatalogCommand) -> Result<(), Failure> {
     let catalog = library.catalog();
     match command {
+        CatalogCommand::Views => output(&library.views()?.definitions()),
+        CatalogCommand::ViewOpen { view_id, version } => output(
+            &library
+                .views()?
+                .open(&ViewRef {
+                    id: view_id,
+                    version,
+                })
+                .await?,
+        ),
+        CatalogCommand::ViewPage => {
+            let request: ViewPageRequest =
+                serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
+                    .map_err(|_| Failure::Local("stdin 必须为严格 ViewPageRequest JSON"))?;
+            output(&library.views()?.page(request).await?)
+        }
+        CatalogCommand::ViewLookup => {
+            let request: ViewLookupRequest = serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
+                .map_err(|_| Failure::Local("stdin 必须为严格 ViewLookupRequest JSON"))?;
+            output(&library.views()?.lookup(request).await?)
+        }
         CatalogCommand::Init => output(&catalog.initialize().await?),
         CatalogCommand::Create { command_id } => {
             output(&catalog.create(command_id, stdin_json::<Record>()?).await?)

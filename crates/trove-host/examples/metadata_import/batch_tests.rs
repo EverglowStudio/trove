@@ -443,6 +443,7 @@ async fn perf_batch_edge_outputs_recover_together_after_one_source_disappears() 
                 child.clone(),
                 None,
                 None,
+                &BTreeMap::new(),
             )
             .unwrap();
         let ItemMutation::Link { temp_id, .. } = &mut mutation else {
@@ -858,6 +859,7 @@ async fn metadata_import_display_directory_names_normalize_before_truncating() {
                     child.id.clone(),
                     None,
                     None,
+                    &BTreeMap::new(),
                 )
                 .unwrap()
             else {

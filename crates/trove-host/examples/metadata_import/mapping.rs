@@ -7,8 +7,8 @@ use super::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
-    ItemMutation, ItemRef,
-    catalog::{self, Assertion, ExternalId, Record},
+    ItemMutation, ItemProperties, ItemRef,
+    catalog::{self, Assertion, ExternalId, Record, facts::*, normalize::*},
 };
 use unicode_normalization::UnicodeNormalization;
 use weft_core::items::{
@@ -17,6 +17,240 @@ use weft_core::items::{
 };
 
 pub const ASSERTION_KEY: &str = "file-store:assertion";
+
+fn source_facts(source_id: &str, row: &Row) -> Result<SourceFacts> {
+    Ok(SourceFacts {
+        provider: row
+            .text("provider_id")
+            .or(metadata_text(row, "/external_media/provider")?)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        key: serde_json::to_string(&(source_id, row.table.name, &row.key))
+            .map_err(|_| Failure("encoding"))?,
+    })
+}
+
+fn metadata_text<'a>(row: &'a Row, pointer: &str) -> Result<Option<&'a str>> {
+    match row.metadata(pointer) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(Failure("source_value")),
+    }
+}
+
+fn provider_role(provider: Option<&str>, file_id: Option<&str>) -> Option<MediaRole> {
+    match (provider, file_id) {
+        (Some(provider), Some(id))
+            if id.starts_with(provider)
+                && id.as_bytes().get(provider.len()) == Some(&b':')
+                && id.ends_with(":ugoira:archive") =>
+        {
+            Some(MediaRole::Ugoira)
+        }
+        (Some(provider), Some(id))
+            if id.starts_with(provider)
+                && id.as_bytes().get(provider.len()) == Some(&b':')
+                && id.contains(":file:") =>
+        {
+            Some(MediaRole::Attachment)
+        }
+        _ => None,
+    }
+}
+
+/// Keep the raw ordinal in file-store:row. A positive display page number needs
+/// explicit page evidence, never an assumed default or a generic raw ordinal.
+fn artifact_presentation(row: &Row) -> Result<(PresentationFacts, Option<i64>, Option<MediaRole>)> {
+    let provider = metadata_text(row, "/external_media/provider")?;
+    let file_id = metadata_text(row, "/external_media/identity/provider_file_id")?;
+    let role = provider_role(provider, file_id);
+    let index = match row.metadata("/external_media/media/index") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|index| *index >= 0)
+                .ok_or(Failure("source_value"))?,
+        ),
+    };
+    let page = if role.is_none() && row.text("kind") == Some("image") {
+        let explicit = file_id
+            .and_then(|id| id.rsplit_once(":page:"))
+            .and_then(|(_, number)| number.parse::<i64>().ok())
+            .filter(|number| *number > 0);
+        match explicit {
+            Some(page) => Some(page),
+            None => index
+                .map(|index| index.checked_add(1).ok_or(Failure("source_value")))
+                .transpose()?,
+        }
+    } else {
+        None
+    };
+    let original = metadata_text(row, "/external_media/media/local_filename")?
+        .or(row.text("original_filename"));
+    Ok((
+        PresentationFacts {
+            original_name: original.map(str::to_owned),
+            provider_work_id: metadata_text(row, "/external_media/identity/provider_item_id")?
+                .map(str::to_owned),
+            provider_file_id: file_id.map(str::to_owned),
+            raw_kind: row.text("kind").map(str::to_owned),
+            ..PresentationFacts::default()
+        },
+        page,
+        role,
+    ))
+}
+
+fn origin(source: &SourceFacts, field: &str) -> FactOrigin {
+    FactOrigin {
+        source_key: source.key.clone(),
+        field: field.into(),
+    }
+}
+
+fn row_facts(source_id: &str, row: &Row) -> Result<Facts> {
+    let source = source_facts(source_id, row)?;
+    let mut facts = Facts {
+        source: Some(source.clone()),
+        ..Facts::default()
+    };
+    let time_fields: &[(TimeField, &str)] = match row.table.name {
+        "resources" => &[
+            (TimeField::Published, "published_at"),
+            (TimeField::ContentCreated, "remote_created_at"),
+            (TimeField::ContentModified, "remote_updated_at"),
+            (TimeField::RecordModified, "updated_at"),
+        ],
+        "persons" | "actor_accounts" | "artifacts" | "artifact_sources" | "views" => {
+            &[(TimeField::RecordModified, "updated_at")]
+        }
+        "artifact_blobs" => &[(TimeField::BindingImported, "imported_at")],
+        "taggings" => &[(TimeField::SiteObserved, "observed_at")],
+        _ => &[],
+    };
+    for (field, column) in time_fields {
+        facts.times.push(normalize_time(
+            *field,
+            row.text(column).map(|value| TimeInput::Text(value.into())),
+            origin(&source, column),
+            None,
+        ));
+    }
+    if matches!(row.table.name, "artifacts" | "view_nodes") {
+        // These are saved local-import observations on this exact source row.
+        // First is the source's retained first observation, not an assertion
+        // about unrecorded history. Last changes only with a real source upsert.
+        // Do not copy either timestamp onto a Work, Blob or binding assertion.
+        for (field, pointer, nanoseconds) in [
+            (
+                TimeField::FirstImport,
+                "/local_import/first_imported_at",
+                false,
+            ),
+            (
+                TimeField::LatestImport,
+                "/local_import/last_imported_at",
+                false,
+            ),
+            (
+                TimeField::FilesystemBirth,
+                "/local_import/filesystem/source_created_time_ns",
+                true,
+            ),
+            (
+                TimeField::FilesystemMtime,
+                "/local_import/filesystem/source_modified_time_ns",
+                true,
+            ),
+        ] {
+            let raw = match row.metadata(pointer) {
+                None | Some(Value::Null) => None,
+                Some(value) if nanoseconds => Some(TimeInput::EpochNanoseconds(
+                    value.as_i64().ok_or(Failure("source_value"))?,
+                )),
+                Some(value) => Some(TimeInput::Text(
+                    value.as_str().ok_or(Failure("source_value"))?.into(),
+                )),
+            };
+            facts.times.push(normalize_time(
+                field,
+                raw,
+                origin(&source, &format!("metadata_json#{pointer}")),
+                None,
+            ));
+        }
+    }
+    if row.table.name == "provider_tags" {
+        // Incomplete identities stay raw, never collapse into a fabricated tuple.
+        if let (Some(provider), Some(namespace), Some(name)) = (
+            row.text("provider_id"),
+            row.text("namespace"),
+            row.text("normalized_name"),
+        ) {
+            facts.provider_tag = Some(ProviderTagIdentity {
+                provider: provider.into(),
+                namespace: namespace.into(),
+                normalized_name: name.into(),
+            });
+        }
+    }
+    if matches!(
+        row.table.name,
+        "resources" | "artifacts" | "artifact_variants"
+    ) {
+        let mime = row.text("mime_type").and_then(normalize_mime);
+        let artifact = (row.table.name == "artifacts")
+            .then(|| artifact_presentation(row))
+            .transpose()?;
+        facts.media = Some(MediaFacts {
+            kind: normalize_kind(row.text("kind"), mime.as_deref()),
+            mime,
+            role: MediaRole::Unknown,
+            display_unit_ref: None,
+            page_ordinal: artifact.as_ref().and_then(|(_, page, _)| *page),
+        });
+        let mut presentation = artifact
+            .map(|(presentation, _, _)| presentation)
+            .unwrap_or_else(|| PresentationFacts {
+                original_name: row.text("original_filename").map(str::to_owned),
+                provider_file_id: row.text("provider_file_id").map(str::to_owned),
+                raw_kind: row.text("kind").map(str::to_owned),
+                ..PresentationFacts::default()
+            });
+        if let Some(mime) = row.text("mime_type") {
+            presentation.mime_observations.push(MimeObservation {
+                raw: mime.into(),
+                source_record: origin(&source, "mime_type"),
+            });
+        }
+        facts.presentation = Some(presentation);
+    }
+    if row.table.name == "artifact_sources" {
+        facts.presentation = Some(PresentationFacts {
+            source_relative_path: row.text("rel_path").map(str::to_owned),
+            ..PresentationFacts::default()
+        });
+    }
+    Ok(facts)
+}
+
+fn entity_properties(source_id: &str, row: &Row) -> Result<ItemProperties> {
+    let mut out = properties(source_id, row);
+    out.extend(fact_properties(&row_facts(source_id, row)?).map_err(|_| Failure("source_facts"))?);
+    if row.table.name == "artifact_sources"
+        && let Some(path) = row.text("rel_path")
+    {
+        out.insert(SOURCE_REL_PATH.into(), Value::String(path.into()));
+        out.insert(
+            SOURCE_DIR_COMPONENTS.into(),
+            serde_json::to_value(source_directory_components(path))
+                .map_err(|_| Failure("encoding"))?,
+        );
+    }
+    Ok(out)
+}
 
 // Bound presentation text only; source fields and fingerprints remain complete.
 fn display_text(value: &str) -> String {
@@ -69,7 +303,7 @@ pub fn entity(source_id: &str, row: &Row) -> Result<Option<ItemMutation>> {
                     namespace: format!("{source_id}/{}", row.table.name),
                     value: row.key.clone(),
                 }),
-                properties: properties(source_id, row),
+                properties: entity_properties(source_id, row)?,
             },
         )
         .map(Some)
@@ -128,7 +362,7 @@ pub fn entity(source_id: &str, row: &Row) -> Result<Option<ItemMutation>> {
         },
         types: types.into_iter().map(str::to_owned).collect(),
         title: display_text(title),
-        properties: properties(source_id, row),
+        properties: entity_properties(source_id, row)?,
         file,
     }))
 }
@@ -175,6 +409,12 @@ pub struct Link {
     pub name: String,
     pub role: Option<String>,
     pub entry: Option<Reference>,
+    pub fact_refs: BTreeMap<&'static str, Reference>,
+    // Bounded observations from this page's proven source chain, not full rows.
+    pub presentation: Option<PresentationFacts>,
+    pub source_provider: Option<String>,
+    pub ordinal: Option<i64>,
+    pub media_role: Option<MediaRole>,
 }
 
 fn link(
@@ -191,6 +431,11 @@ fn link(
         name: String::new(),
         role: None,
         entry: None,
+        fact_refs: BTreeMap::new(),
+        presentation: None,
+        source_provider: None,
+        ordinal: None,
+        media_role: None,
     }
 }
 
@@ -220,6 +465,16 @@ pub async fn links_page(source: &Source, page: &[Row]) -> Result<Vec<Vec<Link>>>
                 .or_default()
                 .insert(row.required_integer(field)?);
         }
+        if row.table.name == "artifact_blobs" {
+            if let Some(id) = row.integer("variant_id") {
+                requested.entry("artifact_variants").or_default().insert(id);
+            }
+        }
+        if matches!(row.table.name, "taggings" | "provider_tag_mappings") {
+            if let Some(id) = row.integer("provider_tag_id") {
+                requested.entry("provider_tags").or_default().insert(id);
+            }
+        }
     }
     let mut references = BTreeMap::new();
     for (table, ids) in requested {
@@ -228,8 +483,39 @@ pub async fn links_page(source: &Source, page: &[Row]) -> Result<Vec<Vec<Link>>>
             references.insert((table, id), row);
         }
     }
+    let resources = references
+        .iter()
+        .filter(|((table, _), _)| *table == "artifacts")
+        .map(|(_, row)| row.required_integer("resource_id"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if !resources.is_empty() {
+        for (id, row) in source
+            .by_ids("resources", &resources.into_iter().collect::<Vec<_>>())
+            .await?
+        {
+            references.insert(("resources", id), row);
+        }
+    }
+    let paths = source.exact_source_paths(page).await?;
     page.iter()
-        .map(|row| links_with_references(row, &references))
+        .map(|row| {
+            let mut links = links_with_references(&source.source_id, row, &references)?;
+            if row.table.name == "view_edge_sources" {
+                let key = (
+                    row.required_integer("edge_id")?,
+                    row.required_integer("source_id")?,
+                );
+                if let Some(path) = paths.get(&key) {
+                    links.push(link(
+                        "source_path",
+                        "file-store:source_path",
+                        Reference::integer("artifact_sources", key.1)?,
+                        Reference::integer("view_paths", *path)?,
+                    ));
+                }
+            }
+            Ok(links)
+        })
         .collect()
 }
 
@@ -241,7 +527,11 @@ pub async fn links(source: &Source, row: &Row) -> Result<Vec<Link>> {
         .ok_or(Failure("source_reference"))
 }
 
-fn links_with_references(row: &Row, references: &BTreeMap<(&str, i64), Row>) -> Result<Vec<Link>> {
+fn links_with_references(
+    source_id: &str,
+    row: &Row,
+    references: &BTreeMap<(&str, i64), Row>,
+) -> Result<Vec<Link>> {
     let mut out = Vec::new();
     let current = || Reference::current(row);
     let id = |table, field| Reference::integer(table, row.required_integer(field)?);
@@ -325,6 +615,74 @@ fn links_with_references(row: &Row, references: &BTreeMap<(&str, i64), Row>) -> 
             let artifact = references
                 .get(&("artifacts", row.required_integer("artifact_id")?))
                 .ok_or(Failure("source_reference"))?;
+            let resource = references
+                .get(&("resources", artifact.required_integer("resource_id")?))
+                .ok_or(Failure("source_reference"))?;
+            let variant = row
+                .integer("variant_id")
+                .map(|id| {
+                    references
+                        .get(&("artifact_variants", id))
+                        .ok_or(Failure("source_reference"))
+                })
+                .transpose()?;
+            if variant
+                .is_some_and(|variant| variant.integer("artifact_id") != row.integer("artifact_id"))
+            {
+                return Err(Failure("variant_ownership"));
+            }
+            let primary = &mut out[0];
+            primary.fact_refs.insert(
+                "work",
+                Reference::integer("resources", artifact.required_integer("resource_id")?)?,
+            );
+            if let Some(variant_id) = row.integer("variant_id") {
+                primary.fact_refs.insert(
+                    "variant",
+                    Reference::integer("artifact_variants", variant_id)?,
+                );
+            }
+            primary.source_provider = resource.text("provider_id").map(str::to_owned);
+            let (mut presentation, ordinal, _) = artifact_presentation(artifact)?;
+            if let Some(provider) = metadata_text(artifact, "/external_media/provider")?
+                && Some(provider) != resource.text("provider_id")
+            {
+                // External identities stay on their Artifact/variant owners.
+                // The actual Work keeps only generic binding observations.
+                presentation = PresentationFacts {
+                    original_name: artifact.text("original_filename").map(str::to_owned),
+                    raw_kind: artifact.text("kind").map(str::to_owned),
+                    raw_role: row.text("role").map(str::to_owned),
+                    ..PresentationFacts::default()
+                };
+            } else {
+                primary.ordinal = ordinal;
+                presentation.provider_file_id = variant
+                    .and_then(|row| row.text("provider_file_id"))
+                    .map(str::to_owned)
+                    .or(presentation.provider_file_id);
+                presentation.raw_role = row.text("role").map(str::to_owned);
+                // Semantic provider roles refine primary content only; explicit
+                // preview/cover/sidecar roles cannot be promoted into the work.
+                if normalize_role(row.text("role")) == MediaRole::Primary {
+                    primary.media_role = provider_role(
+                        primary.source_provider.as_deref(),
+                        presentation.provider_file_id.as_deref(),
+                    );
+                    if primary.media_role.is_some() {
+                        primary.ordinal = None;
+                    }
+                }
+            }
+            for owner in variant.into_iter().chain(std::iter::once(artifact)) {
+                if let Some(mime) = owner.text("mime_type") {
+                    presentation.mime_observations.push(MimeObservation {
+                        raw: mime.into(),
+                        source_record: origin(&source_facts(source_id, owner)?, "mime_type"),
+                    });
+                }
+            }
+            primary.presentation = Some(presentation);
             out.push(link(
                 "work_file",
                 catalog::WORK_FILE_RELATION,
@@ -425,25 +783,9 @@ fn links_with_references(row: &Row, references: &BTreeMap<(&str, i64), Row>) -> 
                 } else {
                     "file-store:tagged"
                 },
-                target.clone(),
+                target,
                 id("tag_concepts", "concept_id")?,
             ));
-            if let Some(scope) = row.integer("scope_concept_id") {
-                out.push(link(
-                    "scope",
-                    "file-store:tag_scope",
-                    target.clone(),
-                    Reference::integer("tag_concepts", scope)?,
-                ));
-            }
-            if let Some(provider) = row.integer("provider_tag_id") {
-                out.push(link(
-                    "provider",
-                    "file-store:tag_provider",
-                    target,
-                    Reference::integer("provider_tags", provider)?,
-                ));
-            }
         }
         "view_edges" => {
             let parent = match row.integer("parent_node_id") {
@@ -518,10 +860,38 @@ fn links_with_references(row: &Row, references: &BTreeMap<(&str, i64), Row>) -> 
         }
         _ => {}
     }
+    for output in &mut out {
+        if (row.table.name == "taggings" && output.slot == "tag")
+            || (row.table.name == "provider_tag_mappings" && output.slot == "alias")
+        {
+            if let Some(scope) = row.integer("scope_concept_id") {
+                output
+                    .fact_refs
+                    .insert("scope", Reference::integer("tag_concepts", scope)?);
+            }
+            if let Some(provider) = row.integer("provider_tag_id") {
+                output.fact_refs.insert(
+                    "provider_tag",
+                    Reference::integer("provider_tags", provider)?,
+                );
+                output.source_provider = references
+                    .get(&("provider_tags", provider))
+                    .ok_or(Failure("source_reference"))?
+                    .text("provider_id")
+                    .map(str::to_owned);
+            }
+        }
+    }
     Ok(out)
 }
 
 impl Link {
+    pub fn references(&self) -> impl Iterator<Item = &Reference> {
+        [&self.source, &self.target]
+            .into_iter()
+            .chain(self.entry.iter())
+            .chain(self.fact_refs.values())
+    }
     pub fn provenance(&self, source_id: &str, row: &Row) -> Result<String> {
         Ok(format!(
             "{source_id}/{}/{}/{}",
@@ -539,6 +909,7 @@ impl Link {
         target: String,
         entry: Option<String>,
         anchor: Option<&Anchor>,
+        resolved_facts: &BTreeMap<&str, String>,
     ) -> Result<ItemMutation> {
         let provenance = self.provenance(source_id, row)?;
         if anchor.is_none() != (source_slot(row) == Some(self.slot)) {
@@ -549,6 +920,70 @@ impl Link {
             None => properties(source_id, row),
         };
         properties.insert(ASSERTION_KEY.into(), Value::String(provenance.clone()));
+        let mut facts = row_facts(source_id, row)?;
+        if let Some(provider) = &self.source_provider {
+            facts
+                .source
+                .as_mut()
+                .ok_or(Failure("source_facts"))?
+                .provider = Some(provider.clone());
+        }
+        // Only the primary owner receives raw date/presentation packages. Alias
+        // mappings carry their own bounded confirmation/scope/source projection.
+        if anchor.is_some() {
+            facts.times.clear();
+            facts.presentation = None;
+            facts.media = None;
+            facts.provider_tag = None;
+        }
+        let resolved = |name: &str| -> Result<Option<String>> {
+            if self.fact_refs.contains_key(name) {
+                Ok(Some(
+                    resolved_facts
+                        .get(name)
+                        .ok_or(Failure("missing_fact_reference"))?
+                        .clone(),
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+        if (row.table.name == "taggings" && self.slot == "tag")
+            || (row.table.name == "provider_tag_mappings" && self.slot == "alias")
+        {
+            facts.tag = Some(
+                normalize_tag_assertion(
+                    target.clone(),
+                    resolved("scope")?,
+                    resolved("provider_tag")?,
+                    facts.source.clone().ok_or(Failure("source_facts"))?,
+                )
+                .map_err(|_| Failure("source_facts"))?,
+            );
+        }
+        if let Some(presentation) = &self.presentation {
+            let representation = normalize_representation(
+                resolved("work")?.ok_or(Failure("missing_fact_reference"))?,
+                source.clone(),
+                resolved("variant")?,
+                facts
+                    .source
+                    .as_ref()
+                    .ok_or(Failure("source_facts"))?
+                    .key
+                    .clone(),
+                facts.source.clone().ok_or(Failure("source_facts"))?,
+                presentation.clone(),
+                self.ordinal,
+            )
+            .map_err(|_| Failure("source_facts"))?;
+            facts.media = representation.media;
+            facts.presentation = representation.presentation;
+            if let (Some(media), Some(role)) = (&mut facts.media, self.media_role) {
+                media.role = role;
+            }
+        }
+        properties.extend(fact_properties(&facts).map_err(|_| Failure("source_facts"))?);
         if row.table.name == "tag_edges" {
             properties.insert(
                 "file-store:relation".into(),
@@ -559,7 +994,7 @@ impl Link {
             properties.insert("file-store:entry_id".into(), entry.into());
         }
         let confirmed =
-            row.table.name == "provider_tag_mappings" && row.text("status") == Some("verified");
+            row.table.name == "provider_tag_mappings" && mapping_confirmed(row.text("status"));
         if self.relation.starts_with("trove:") {
             catalog::assertion_mutation(
                 "assertion".into(),
@@ -588,5 +1023,250 @@ impl Link {
                 order: ItemOrderTarget::End,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn artifact(metadata: Value, kind: &str) -> Row {
+        Row {
+            table: *super::super::source::TABLES
+                .iter()
+                .find(|table| table.name == "artifacts")
+                .unwrap(),
+            key: "fixture".into(),
+            fingerprint: "fixture".into(),
+            fields: [
+                ("kind".into(), json!(kind)),
+                ("ordinal".into(), json!(0)),
+                ("original_filename".into(), json!("original.jpg")),
+                (super::super::source::METADATA_POINTERS_KEY.into(), metadata),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn row(table: &str, fields: Value) -> Row {
+        Row {
+            table: *super::super::source::TABLES
+                .iter()
+                .find(|value| value.name == table)
+                .unwrap(),
+            key: "fixture".into(),
+            fingerprint: "fixture".into(),
+            fields: fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn provider_roles_require_same_work_provider_and_never_promote_non_primary_roles() {
+        let mut page = artifact(
+            json!({"/external_media/provider":"beta",
+            "/external_media/identity/provider_item_id":"beta:post:42",
+            "/external_media/identity/provider_file_id":"beta:post:42:file:a"}),
+            "image",
+        );
+        page.fields.insert("resource_id".into(), json!(1));
+        let mut refs = BTreeMap::from([
+            (("artifacts", 2), page),
+            (
+                ("resources", 1),
+                row("resources", json!({"provider_id":"beta"})),
+            ),
+        ]);
+        for (role, expected) in [
+            ("primary", Some(MediaRole::Attachment)),
+            ("cover", None),
+            ("preview", None),
+            ("sidecar", None),
+        ] {
+            let binding = row(
+                "artifact_blobs",
+                json!({"id":3,"artifact_id":2,"variant_id":null,
+                "role":role,"blob_hash":"fixture-hash"}),
+            );
+            let links = links_with_references("fixture-source", &binding, &refs).unwrap();
+            assert_eq!(links[0].media_role, expected);
+            assert_eq!(
+                links[0].presentation.as_ref().unwrap().raw_role.as_deref(),
+                Some(role)
+            );
+        }
+        refs.get_mut(&("resources", 1))
+            .unwrap()
+            .fields
+            .insert("provider_id".into(), json!("alpha"));
+        // A synthetic anti-cross-derivation contract, not evidence that this
+        // remote-provider combination was produced by a supported writer.
+        refs.insert(
+            ("artifact_variants", 4),
+            row(
+                "artifact_variants",
+                json!({"artifact_id":2,"provider_file_id":"alpha:artwork:42:ugoira:archive"}),
+            ),
+        );
+        for variant in [None, Some(4)] {
+            for role in [
+                "primary",
+                "cover",
+                "preview",
+                "sidecar",
+                "attachment",
+                "ugoira",
+            ] {
+                let binding = row(
+                    "artifact_blobs",
+                    json!({"id":3,"artifact_id":2,"variant_id":variant,
+                    "role":role,"blob_hash":"fixture-hash"}),
+                );
+                let links = links_with_references("fixture-source", &binding, &refs).unwrap();
+                let primary = &links[0];
+                assert_eq!(primary.source_provider.as_deref(), Some("alpha"));
+                assert_eq!(primary.media_role, None);
+                assert_eq!(primary.ordinal, None);
+                assert_eq!(primary.fact_refs["work"].key, reference_key(1).unwrap());
+                assert_eq!(primary.fact_refs.contains_key("variant"), variant.is_some());
+                let presentation = primary.presentation.as_ref().unwrap();
+                assert_eq!(presentation.raw_role.as_deref(), Some(role));
+                assert_eq!(presentation.raw_kind.as_deref(), Some("image"));
+                assert_eq!(presentation.original_name.as_deref(), Some("original.jpg"));
+                assert!(presentation.provider_work_id.is_none());
+                assert!(presentation.provider_file_id.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn mismatched_provider_filename_and_page_stay_on_artifact() {
+        let mut page = artifact(
+            json!({"/external_media/provider":"source-a",
+            "/external_media/identity/provider_item_id":"source-a-work",
+            "/external_media/identity/provider_file_id":"source-a-file",
+            "/external_media/media/index":6,
+            "/external_media/media/local_filename":"source-a-leaf.jpg"}),
+            "image",
+        );
+        page.fields.insert("resource_id".into(), json!(1));
+        let (presentation, page_number, _) = artifact_presentation(&page).unwrap();
+        assert_eq!(
+            presentation.original_name.as_deref(),
+            Some("source-a-leaf.jpg")
+        );
+        assert_eq!(page_number, Some(7));
+        let refs = BTreeMap::from([
+            (("artifacts", 2), page),
+            (
+                ("resources", 1),
+                row("resources", json!({"provider_id":"local"})),
+            ),
+            (
+                ("artifact_variants", 4),
+                row(
+                    "artifact_variants",
+                    json!({
+                        "artifact_id":2,"provider_file_id":"source-a-variant"
+                    }),
+                ),
+            ),
+        ]);
+        for variant in [None, Some(4)] {
+            let binding = row(
+                "artifact_blobs",
+                json!({
+                    "id":3,"artifact_id":2,"variant_id":variant,
+                    "role":"original","blob_hash":"fixture-hash"
+                }),
+            );
+            let links = links_with_references("fixture-source", &binding, &refs).unwrap();
+            let presentation = links[0].presentation.as_ref().unwrap();
+            assert_eq!(links[0].ordinal, None);
+            assert_eq!(presentation.original_name.as_deref(), Some("original.jpg"));
+            assert!(presentation.provider_work_id.is_none());
+            assert!(presentation.provider_file_id.is_none());
+        }
+    }
+
+    #[test]
+    fn positive_page_number_needs_evidence_and_checked_index_conversion() {
+        let row = artifact(json!({"/external_media/media/index":0}), "image");
+        assert_eq!(artifact_presentation(&row).unwrap().1, Some(1));
+        assert_eq!(row.integer("ordinal"), Some(0));
+        let row = artifact(
+            json!({"/external_media/media/index":0,
+            "/external_media/provider":"alpha", "/external_media/identity/provider_file_id":"alpha:artwork:42:page:12"}),
+            "image",
+        );
+        assert_eq!(artifact_presentation(&row).unwrap().1, Some(12));
+        for value in [json!(-1), json!(i64::MAX), json!(0.5), json!("0")] {
+            assert!(
+                artifact_presentation(&artifact(
+                    json!({"/external_media/media/index":value}),
+                    "image"
+                ))
+                .is_err()
+            );
+        }
+        assert_eq!(
+            artifact_presentation(&artifact(json!({}), "image"))
+                .unwrap()
+                .1,
+            None
+        );
+        assert_eq!(
+            artifact_presentation(&artifact(json!({"/external_media/media/index":0}), "video"))
+                .unwrap()
+                .1,
+            None
+        );
+    }
+
+    #[test]
+    fn attachment_ugoira_and_local_leaf_keep_exact_owner_semantics() {
+        for (provider, id, expected) in [
+            ("beta", "beta:post:42:file:a", MediaRole::Attachment),
+            (
+                "alpha",
+                "alpha:artwork:42:ugoira:archive",
+                MediaRole::Ugoira,
+            ),
+        ] {
+            let row = artifact(
+                json!({"/external_media/provider":provider,
+                "/external_media/identity/provider_file_id":id, "/external_media/media/index":0}),
+                "image",
+            );
+            let (presentation, page, role) = artifact_presentation(&row).unwrap();
+            assert_eq!(presentation.original_name.as_deref(), Some("original.jpg"));
+            assert_eq!(page, None);
+            assert_eq!(role, Some(expected));
+        }
+        let row = artifact(
+            json!({"/external_media/provider":"source-a",
+            "/external_media/media/local_filename":"local-leaf.mp4"}),
+            "video",
+        );
+        assert_eq!(
+            artifact_presentation(&row)
+                .unwrap()
+                .0
+                .original_name
+                .as_deref(),
+            Some("local-leaf.mp4")
+        );
+        let row = artifact(
+            json!({"/external_media/provider":"gamma",
+            "/external_media/identity/provider_file_id":"beta:post:42:file:a"}),
+            "image",
+        );
+        assert_eq!(artifact_presentation(&row).unwrap().2, None);
     }
 }

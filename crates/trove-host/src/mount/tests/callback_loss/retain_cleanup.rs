@@ -62,6 +62,8 @@ impl wire::MountService for Probe {
         lookup(wire::LookupRequest) -> wire::Snapshot;
         get(wire::ItemRequest) -> wire::Snapshot;
         page(wire::PageRequest) -> wire::DirectoryPage;
+        begin_directory(wire::BeginDirectoryRequest) -> wire::DirectoryLease;
+        end_directory(wire::EndDirectoryRequest) -> ();
         readlink(wire::ItemRequest) -> String;
         set_attributes(wire::SetAttributesRequest) -> wire::Snapshot;
         get_xattr(wire::XattrRequest) -> Vec<u8>;

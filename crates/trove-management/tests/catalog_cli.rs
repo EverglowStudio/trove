@@ -74,6 +74,36 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
         cli(&socket, &["init"], None).await["receipt"]["durable"],
         true
     );
+    let definitions = cli(&socket, &["views"], None).await;
+    assert_eq!(definitions.as_array().unwrap().len(), 2);
+    let opened = cli(&socket, &["view-open", "trove:native"], None).await;
+    let request = json!({ "view": {"id":"trove:native","version":1}, "directory":opened["root"],
+        "generation":opened["generation"], "after":"", "limit":2 });
+    let first_view_page = cli(&socket, &["view-page"], Some(request.clone())).await;
+    assert_eq!(first_view_page["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(first_view_page["read_only"], true);
+    assert_eq!(first_view_page["has_more"], true);
+    let entry = &first_view_page["entries"][0];
+    let lookup = cli(&socket, &["view-lookup"], Some(json!({
+        "view":request["view"], "directory":request["directory"], "generation":request["generation"], "name":entry["name"]
+    }))).await;
+    assert_eq!(lookup["entry"], *entry);
+    let mut invalid = request.clone();
+    invalid["limit"] = json!(129);
+    assert!(
+        !cli_output(&socket, &["view-page"], Some(invalid))
+            .await
+            .status
+            .success()
+    );
+    let mut invalid = request;
+    invalid["filter"] = json!({});
+    assert!(
+        !cli_output(&socket, &["view-page"], Some(invalid))
+            .await
+            .status
+            .success()
+    );
     let mut ids = Vec::new();
     for (kind, name) in [
         (PUBLIC_IDENTITY_TYPE, "account"),
@@ -180,24 +210,22 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
 
     let combined = json!({
         "scope":{"kind":"all"},
-        "filter":{"types":[],"properties":[]},
-        "edge_filter":{"types":[],"properties":[]},
-        "relations":[
-            {
+        "predicate":{"kind":"and","predicates":[
+            {"kind":"relation","filter":{
                 "relation":AUTHORED_RELATION,"direction":"incoming",
                 "targets":[ids[0]],"mode":"any",
-                "edge_filter":{"types":[],"properties":[
+                "edge_predicate":{"kind":"filter","filter":{"types":[],"properties":[
                     {"path":[ROLE_PROPERTY],"operator":"eq","value":{"kind":"string","value":"author"}},
                     {"path":[CONFIRMED_PROPERTY],"operator":"eq","value":{"kind":"bool","value":true}}
-                ]}
-            },
-            {
+                ]}}
+            }},
+            {"kind":"relation","filter":{
                 "relation":WORK_TAG_RELATION,"direction":"outgoing",
                 "targets":[ids[2],ids[3],ids[2]],"mode":"all",
-                "edge_filter":{"types":[],"properties":[]}
-            }
-        ],
-        "order":{"kind":"title","direction":"asc"}
+                "edge_predicate":{"kind":"and","predicates":[]}
+            }}
+        ]},
+        "order":[{"kind":"title","direction":"asc"}]
     });
     let first = cli(&socket, &["works", "--limit", "1"], Some(combined.clone())).await;
     assert_eq!(first["entries"].as_array().unwrap().len(), 1);
@@ -223,9 +251,8 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
 
     let assertion_query = json!({
         "scope":{"kind":"children","parent":ids[0],"relation":AUTHORED_RELATION},
-        "filter":{"types":[WORK_TYPE],"properties":[]},
-        "edge_filter":{"types":[],"properties":[]},
-        "relations":[],"order":{"kind":"scope_default"}
+        "predicate":{"kind":"filter","filter":{"types":[WORK_TYPE],"properties":[]}},
+        "order":[]
     });
     let assertions = cli(
         &socket,
@@ -240,6 +267,29 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
             .unwrap()
             .iter()
             .all(|entry| entry["edge"]["id"].is_string())
+    );
+    let mut selected = assertion_query.clone();
+    selected["predicate"] = json!({"kind":"and","predicates":[
+        assertion_query["predicate"].clone(),
+        {"kind":"scope_edge","predicate":{"kind":"filter","filter":{
+            "types":[],"properties":[
+                {"path":[SOURCE_PROPERTY],"operator":"eq","value":{"kind":"string","value":"site-a"}},
+                {"path":[CONFIRMED_PROPERTY],"operator":"eq","value":{"kind":"bool","value":true}}
+            ]
+        }}}
+    ]});
+    assert_eq!(
+        cli(&socket, &["query"], Some(selected.clone())).await["entries"],
+        json!([])
+    );
+    selected["predicate"]["predicates"][1]["predicate"]["filter"]["properties"][0]["value"]["value"] =
+        json!("site-b");
+    assert_eq!(
+        cli(&socket, &["query"], Some(selected)).await["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
     );
     let mut reverse_query = assertion_query.clone();
     reverse_query["scope"] = json!({"kind":"parents","child":ids[2],"relation":WORK_TAG_RELATION});
@@ -272,7 +322,7 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
         assert!(!failed.status.success());
         assert!(failed.stdout.is_empty());
         assert!(String::from_utf8_lossy(&failed.stderr).contains("stdin 超出输入预算"));
-        for field in ["relations", "order"] {
+        for field in ["scope", "predicate", "order"] {
             let mut missing = combined.clone();
             missing.as_object_mut().unwrap().remove(field);
             let failed = cli_output(&socket, &[command], Some(missing)).await;
@@ -288,6 +338,38 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
                 .status
                 .success()
         );
+        for field in ["filter", "edge_filter", "relations"] {
+            let mut legacy = combined.clone();
+            legacy[field] = json!([]);
+            assert!(
+                !cli_output(&socket, &[command], Some(legacy))
+                    .await
+                    .status
+                    .success()
+            );
+        }
+        let mut legacy_relation = combined.clone();
+        legacy_relation["predicate"]["predicates"][0]["filter"]["edge_filter"] =
+            json!({"types":[],"properties":[]});
+        assert!(
+            !cli_output(&socket, &[command], Some(legacy_relation))
+                .await
+                .status
+                .success()
+        );
+        for order in [
+            json!({"kind":"title","direction":"asc"}),
+            json!([{"kind":"scope_default"}]),
+        ] {
+            let mut legacy = combined.clone();
+            legacy["order"] = order;
+            assert!(
+                !cli_output(&socket, &[command], Some(legacy))
+                    .await
+                    .status
+                    .success()
+            );
+        }
     }
     for occurrence in [assertion_query, reverse_query] {
         assert!(
@@ -298,7 +380,7 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
         );
     }
     let mut changed = combined.clone();
-    changed["order"] = json!({"kind":"shuffle","seed":u64::MAX});
+    changed["order"] = json!([{"kind":"shuffle","seed":u64::MAX}]);
     let failed = cli_output(
         &socket,
         &["works", "--after", first["through"].as_str().unwrap()],

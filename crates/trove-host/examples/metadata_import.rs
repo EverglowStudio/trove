@@ -95,6 +95,8 @@ struct TableReport {
     edges_created: u64,
     edges_reused: u64,
     skipped_endpoints: u64,
+    /// Assertion rows without the exact source-owned path proof; not File liveness.
+    source_path_unproven: u64,
     entities_sampled: u64,
     edges_sampled: u64,
 }
@@ -185,9 +187,9 @@ struct Marker {
 }
 
 const MARKER: &str = "metadata-import.json";
-// V4 requires selective value indexes (Item SQL 9 / organization schema 3),
-// while preserving v3's full-row ownership on existing Items/assertion Edges.
-const FORMAT: &str = "trove-file-store-metadata-v4";
+// V7 adds exact Source -> Path ownership and the indexed original source path.
+// Earlier destinations/pending payloads are rejected, never amended in place.
+const FORMAT: &str = "trove-file-store-metadata-v8";
 
 fn parse_batch_size(value: &str) -> std::result::Result<usize, String> {
     value

@@ -38,13 +38,13 @@ Item and Edge IDs are canonical UUID strings. Content capabilities are `ItemCont
 
 `works_by_author(author_id, role, after, limit)` and `works_by_tag(tag_id, after, limit)` return **unique works**, with `edge=None`. They use `All` plus an incoming `trove:authored` or outgoing `trove:tagged` relation filter. Role filtering and deduplication happen in SQL before pagination; parallel assertions never repeat a work. Author and tag UUIDs are explicit: person-to-identity links, child tags and aliases are not expanded implicitly.
 
-`works(ItemQuery, after, limit)` combines a node scope (`All`, `Roots` or `Reachable`), Item properties, relation conditions and ordering in the same query. It intersects the supplied types with `trove:work` and rejects `Children`/`Parents`. Relation clauses are ANDed; each uses `Any`, `All` or `None` over its explicit target UUIDs, and its `edge_filter` must match the same evidence edge. Repeated targets and parallel edges do not increase the target count. `Any([])` matches nothing; `All([])` and `None([])` impose no target restriction. Node queries require an empty top-level `edge_filter`.
+`works(ItemQuery, after, limit)` accepts `scope`, `predicate` and an ordered `Vec<ItemQueryOrder>`. It intersects the entire predicate with `trove:work` before SQL pagination and accepts node scopes (`All`, `Roots` or `Reachable`). `ItemPredicate` composes `And`, `Or`, `Not`, `Filter`, `Ids`, `PropertyState`, `Scope`, `Relation` and nested `Exists`. Relation conditions use `Any`, `All` or `None` over explicit target UUIDs. Their `edge_predicate` applies to one evidence Edge; an `Exists` also applies its `target_predicate` to that Edge's actual target. Repeated targets and parallel edges do not increase the target count. `Any([])` and `Or([])` match nothing; `All([])`, `None([])` and `And([])` impose no restriction.
 
-Use `Library::query(ItemQuery, after, limit)` with explicit `Children`/`Parents` and `ScopeDefault` to read individual source assertions, including repeated Items with different Edge IDs, properties and positions. `schema_issues(after, limit)` provides bounded repair information after concurrent merges; ordinary queries continue to show the retained facts. Delete/restore and unlink/restore-edge use the existing `Library::apply` mutations and receipts. `record_mutation` and `assertion_mutation` build the same mutations for bounded batches with temporary references, including import jobs.
+Use `Library::query` with `Children`/`Parents` and `order: []` to read individual source assertions, including repeated Items with different Edge IDs, properties and positions. `ItemPredicate::ScopeEdge` filters the selected assertion and is admitted only in the top-level Boolean tree of those assertion scopes. `works` rejects assertion scopes. `schema_issues(after, limit)` provides bounded repair information after concurrent merges; ordinary queries continue to show the retained facts. Delete/restore and unlink/restore-edge use the existing `Library::apply` mutations and receipts. `record_mutation` and `assertion_mutation` build the same mutations for bounded batches with temporary references, including import jobs and registered domain types/relations.
 
-Catalog initialization registers `trove:external_id`, `trove:source`, `trove:confirmed` and `trove:role` with the required `ItemPropertyDefinition.value_index=true`. Custom properties must have an effective definition with `value_index=true` before they can appear in Item filters, relation edge filters or a time sort. Unregistered or disabled value indexes produce an error, including for an empty library; complete properties remain readable regardless of indexing.
+Catalog initialization registers the identity/source/role properties and narrow source, tag, media and date facts with the required value indexes. `catalog::facts` and `catalog::normalize` add typed facts through the same mutation/schema path. Tag scope/provider references belong on the same tagged Edge. Instant dates use `trove:time:<field>_ms`; civil dates use `trove:date:<field>_day` (1970-01-01=0, without timezone conversion). Unknown and unzoned dates have neither key. Raw date/presentation packages remain unindexed. Custom scalar properties need an effective `ItemPropertyDefinition.value_index=true` before value filtering or ordering; missing/disabled indexes return an error even for an empty library. `PropertyState` tests presence without a value index; explicit indexed null and a product's explicit unknown marker remain separate from missing.
 
-Node ordering supports `ScopeDefault`, `Title { direction }`, `Time { path, direction }` and `Shuffle { seed }`. Titles use case-sensitive UTF-8 byte order. Time uses an explicitly indexed epoch-millisecond property: the earliest valid i64 integer sorts first for ascending order, and missing values remain last in either direction. Shuffle accepts the complete u64 seed and is deterministic for an unchanged result set. All node orders break ties by Item UUID ascending. Cursors bind the full query, including order and seed; page size can change within `1..=128`. These are live keysets: restart after a watch change, because writes between pages can move results across an already consumed boundary.
+`order: []` selects the scope's default order. Node queries also accept up to four ordered keys: `Title { direction }`, `Time { path, direction }` and `Shuffle { seed }`. Title uses case-sensitive UTF-8 bytes. Time uses an explicitly indexed ordered i64 property, including an explicit civil-day path; the earliest valid i64 is the representative key, and missing values remain last in either direction. Shuffle accepts the complete u64 seed and is deterministic for an unchanged result set. The final tie-breaker is Item UUID ascending. Cursors bind the complete normalized predicate, key order and seed; page size can change within `1..=128`. These are live keysets: restart after a watch change, because writes between pages can move results across an already consumed boundary.
 
 The existing `trove` CLI exposes this API on the host's **platform socket**. Management commands use their existing management socket:
 
@@ -57,35 +57,33 @@ trove --socket /path/to/library/platform.sock catalog --workspace library author
 trove --socket /path/to/library/platform.sock catalog --workspace library tag-works TAG_UUID --limit 64
 ```
 
-`catalog link --command-id ID` reads strict JSON with `relation`, `source`, `target` and `assertion` fields from stdin. `catalog works` reads the shared typed `ItemQuery` JSON and calls the combined unique-work API; `catalog query` reads the same DTO for general Item or assertion queries. All five fields (`scope`, `filter`, `edge_filter`, `relations`, `order`) are required. Query records reject unknown fields; payload-free enum variants follow Serde's unit-variant handling. For example, replace the three UUID placeholders to find works by an author in the author role, with confirmed evidence and both tags, sorted by title:
+`catalog link --command-id ID` reads strict JSON with `relation`, `source`, `target` and `assertion` fields from stdin. `catalog works` reads the canonical `ItemQuery` and calls the unique-work API; `catalog query` reads the same DTO for general Item or assertion queries. All three fields (`scope`, `predicate`, `order`) are required. Query and predicate records reject unknown fields; there is no legacy query conversion. Replace the three UUID placeholders below to find works by an author in the author role, with confirmed evidence and both tags, sorted by title:
 
 ```sh
 cat <<'JSON' | trove --socket /path/to/library/platform.sock catalog --workspace library works --limit 64
 {
   "scope": {"kind": "all"},
-  "filter": {"types": [], "properties": []},
-  "edge_filter": {"types": [], "properties": []},
-  "relations": [
-    {
+  "predicate": {"kind": "and", "predicates": [
+    {"kind": "relation", "filter": {
       "relation": "trove:authored", "direction": "incoming",
       "targets": ["AUTHOR_UUID"], "mode": "any",
-      "edge_filter": {"types": [], "properties": [
+      "edge_predicate": {"kind": "filter", "filter": {"types": [], "properties": [
         {"path": ["trove:role"], "operator": "eq", "value": {"kind": "string", "value": "author"}},
         {"path": ["trove:confirmed"], "operator": "eq", "value": {"kind": "bool", "value": true}}
-      ]}
-    },
-    {
+      ]}}
+    }},
+    {"kind": "relation", "filter": {
       "relation": "trove:tagged", "direction": "outgoing",
       "targets": ["TAG_A_UUID", "TAG_B_UUID"], "mode": "all",
-      "edge_filter": {"types": [], "properties": []}
-    }
-  ],
-  "order": {"kind": "title", "direction": "asc"}
+      "edge_predicate": {"kind": "and", "predicates": []}
+    }}
+  ]},
+  "order": [{"kind": "title", "direction": "asc"}]
 }
 JSON
 ```
 
-Use `{"kind":"scope_default"}` for assertion ordering, `{"kind":"time","path":["your:indexed_time"],"direction":"desc"}` for an explicit time property, or `{"kind":"shuffle","seed":18446744073709551615}` for a seeded work order. Preserve the full integer seed when preparing JSON. Query stdin is bounded at 4 MiB. `catalog issues` reads schema repair hints. Page commands accept `--after` and `--limit` in `1..=128`. `catalog get`, `delete`, `restore`, `unlink` and `restore-edge` use canonical IDs. Writes never infer an external retry after an unknown result; repeat the original command and payload explicitly.
+Use `[]` for assertion ordering, `[{"kind":"time","path":["your:indexed_time"],"direction":"desc"}]` for an explicit time property, or `[{"kind":"shuffle","seed":18446744073709551615}]` for a seeded work order. Preserve the full integer seed when preparing JSON. A selected assertion condition has the shape `{"kind":"scope_edge","predicate":{"kind":"filter","filter":{"types":[],"properties":[]}}}` and can be combined with Item conditions using `and`. Query stdin is bounded at 4 MiB. `catalog issues` reads schema repair hints. Page commands accept `--after` and `--limit` in `1..=128`. `catalog get`, `delete`, `restore`, `unlink` and `restore-edge` use canonical IDs. Writes never infer an external retry after an unknown result; repeat the original command and payload explicitly.
 
 The [content metadata import example](crates/trove-host/examples/metadata_import/README.md) validates file-store imports, journal recovery and source provenance through the same Library API.
 
@@ -153,3 +151,19 @@ cargo test --locked -p trove-management --test local_import_contract -- --ignore
 Cargo configuration limits builds to two jobs, disables incremental compilation, and fetches Git dependencies through the Git CLI. Provider packages, the Browser contract and the receiver are separate Cargo workspaces; their README files contain their own validation commands.
 
 Use the checked-in manifests and lockfiles. Follow the linked Apple and Web instructions for bindings and host validation; native tests alone do not validate browser, device, mounted-filesystem or live-provider behavior. Keep generated artifacts, account data, databases, CAS content and credentials out of Git. Use English Conventional Commits and linear history for contributions.
+
+## Derived metadata views
+
+`Library::views()` borrows the existing Client and exposes immutable `trove:native` and `trove:date_type` definitions, `open`, bounded `page`, and exact `lookup` requests. `QuerySpec` contains matching semantics and versioned references; `ViewDefinition` separately declares result units, a finite tree, captured timezone, naming and ordering. `trove catalog views`, `view-open`, `view-page` and `view-lookup` expose the same typed Rust interface; page/lookup requests are JSON on stdin.
+
+Groups, final-unit membership, threshold probes and Work binding expansion use shared SQL selection pages. Properties hydrate at most 128 selected Item or Edge owners with the page generation. Dates select sources before reduction; strict `first_import >= 2026-06-01` uses the shared half-open `CalendarRange`, admitting civil dates and instants through the captured `Asia/Shanghai` timezone. Publication naming uses the fact's source offset and precision independently. A whole Work expands all selected primary/attachment/ugoira assertions through continuation pages, retaining independent binding identities even when bytes are shared.
+
+Directory keys contain stable view/node/group identities, not names or generations. Names use NFC, bounded UTF-8 components and complete stable identity suffixes. A changed generation rejects continuation; derived namespaces are read-only. No persistent view table, duplicate mount paths, per-Item get loop or result-set materialization is introduced.
+
+Creator names use at most two bounded first-related batches over the selected page, with explicit creator/uploader roles and the selected creator constrained in SQL. Scalar group names carry the complete typed EAV digest; lookup fetches matching full keys and checks the complete safe name. Source-dependent groups constrain each candidate source before date reduction. Calendar groups retain predicates on the final projected unit.
+
+Artifact selections can use `Representations` to page only their own matching bindings. A direct Representation query uses `Match::Representation { artifacts, binding }` with an Artifact query reference and an explicit terminal assertion predicate. Groups, adaptive counts, calendar filters and pages select distinct `(Artifact, binding Edge)` pairs in shared SQL. Binding dates explicitly use `AssertionOwner::TerminalEdge`; `Unit` retains anchor semantics. A direct Occurrence query uses `Match::Occurrence { sources, path, file }`: Source Item anchors and explicit Source-to-Path-to-File steps. It preserves each Source and terminal Edge even when paths and Files coincide. Its `Occurrences` leaves use same-Source original paths and complete Source/Path/Edge name suffixes.
+
+Local mount consumers can persist a bounded `RetainedViewPlan` containing the exact definition/expanded query and an acquired `RetainedItemInput`, then create `RetainedView` on their existing Owner. Every lazy child uses the same token, and all reads/hydration use that input, including creator batches, scalar lookup, calendar, composite and source-child queries. The adapter never acquires/releases tokens, never reopens the live registry, and never compares an old generation with the latest head. Current reads still use the normal Client transport. The macOS host registers `mount::derived::Namespace` on its existing Owner. `TroveHost::publish_view` passes a saved plan through the shared host's `prepare_derived` and generation publication; `refresh_views` uses the same shared lifecycle. The mount loop observes candidate failures without closing the published generation; `view_failure()` exposes the shared typed watch receiver. Input ownership, accepted-reader drain and native publication belong to that host.
+
+Native source trees use actual source View UUIDs as namespaces, then shared SQL child pages over original Source-owned paths. They preserve repeated Source rows and require live Path-to-File witnesses. Namespace and file lookup use exact identities with one bounded Source-property hydration per page. Directory lookup uses `DirectoryHash` over the same Source's indexed `trove:source_dir_components` String/Many array, constrained to the exact parent and live File witness. All bounded hash collisions are returned for complete safe-name verification; it never scans all paths or reverses display normalization. Import mapping v8 writes full paths and raw components together and rejects v7 destinations/pending payloads without migration. Direct video leaves use the binding's original filename and complete stable identity. Optional SourceLabel tokens are omitted without an explicitly selected namespace; neighboring Sources never supply a label. Native namespace directories use their actual View title and UUID. These source integrations still require central build, behavior and native mount validation.

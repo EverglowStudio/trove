@@ -70,6 +70,10 @@ pub(super) fn check_items(
     if set.items.len() + set.local.len() > OBLIGATION_LIMIT as usize {
         return Err(Refusal::Capacity);
     }
+    // A retained view can still resolve and open this hash after live deletion.
+    if set.retained {
+        return Err(Refusal::LocalRetention);
+    }
     if set.local.iter().any(|row| row.local.selected) {
         return Err(Refusal::Selected);
     }

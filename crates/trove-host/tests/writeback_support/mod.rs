@@ -70,6 +70,8 @@ impl Fixture {
             .unwrap();
         let item = created.created_items["file"].clone();
         let options = MountOptions {
+            filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into())
+                .expect("fixed filesystem type"),
             catalog: weft_mount_catalog::MountConfig {
                 mount_id: support::id(),
                 space: support::space(),
@@ -90,6 +92,7 @@ impl Fixture {
             gid: nix::unistd::getegid().as_raw(),
             volume_name: "P19 writeback contract".into(),
             remote: None,
+            derived_namespace: None,
         };
         // Real FileHost layout/catalog/writeback startup, without claiming an OS mount.
         host.files()

@@ -3,15 +3,19 @@
 //! Public identities are authors in their own right. A person can group identities,
 //! but catalog operations never read Management accounts or their private credentials.
 
+pub mod facts;
+pub mod normalize;
 mod schema;
+
+pub use schema::mutations as schema_mutations;
 
 use super::{Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemRef, Library};
 use serde::{Deserialize, Serialize};
 use weft_core::{
     ConnectError,
     items::{
-        ItemContentKind, ItemFilter, ItemOrderTarget, ItemPropertyFilter, ItemPropertyOperator,
-        ItemQuery, ItemQueryOrder, ItemQueryScope, ItemRelationDirection, ItemRelationFilter,
+        ItemContentKind, ItemFilter, ItemOrderTarget, ItemPredicate, ItemPropertyFilter,
+        ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemRelationDirection, ItemRelationFilter,
         ItemRelationMatch, ItemScalar,
     },
 };
@@ -54,6 +58,7 @@ impl ExternalId {
 }
 
 /// Product type IDs are data, independent of the Metadata storage capability.
+/// The `trove:management_` prefix is reserved for private Management records.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -104,10 +109,10 @@ fn reserved(properties: &ItemProperties) -> Result<(), ConnectError> {
 /// Build a bounded batch with temporary references using the normal Library::apply.
 /// Retrying the same command and payload returns its original canonical Item IDs.
 pub fn record_mutation(temp_id: String, record: Record) -> Result<ItemMutation, ConnectError> {
-    if ![PERSON_TYPE, PUBLIC_IDENTITY_TYPE, WORK_TYPE, TAG_TYPE].contains(&record.type_id.as_str())
-    {
+    nonempty(&record.type_id, 128, "catalog record type")?;
+    if record.type_id.starts_with("trove:management_") {
         return Err(ConnectError::invalid_argument(
-            "unsupported catalog record type",
+            "private Management types are not catalog records",
         ));
     }
     reserved(&record.properties)?;
@@ -138,20 +143,7 @@ pub fn assertion_mutation(
     target: ItemRef,
     assertion: Assertion,
 ) -> Result<ItemMutation, ConnectError> {
-    if ![
-        PERSON_IDENTITY_RELATION,
-        AUTHORED_RELATION,
-        WORK_FILE_RELATION,
-        WORK_TAG_RELATION,
-        TAG_PARENT_RELATION,
-        TAG_ALIAS_RELATION,
-    ]
-    .contains(&relation.as_str())
-    {
-        return Err(ConnectError::invalid_argument(
-            "unsupported catalog relation",
-        ));
-    }
+    nonempty(&relation, 128, "catalog relation")?;
     nonempty(&assertion.source, 1024, "assertion source")?;
     reserved(&assertion.properties)?;
     if relation == AUTHORED_RELATION && assertion.role.is_none() {
@@ -178,6 +170,53 @@ pub fn assertion_mutation(
     })
 }
 
+fn merge_facts(properties: &mut ItemProperties, facts: &facts::Facts) -> Result<(), ConnectError> {
+    for (key, value) in facts::fact_properties(facts)? {
+        if properties.insert(key, value).is_some() {
+            return Err(ConnectError::invalid_argument(
+                "duplicate typed fact property",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Add source facts to the same normal Create command and receipt.
+pub fn record_with_facts_mutation(
+    temp_id: String,
+    mut record: Record,
+    facts: &facts::Facts,
+) -> Result<ItemMutation, ConnectError> {
+    if facts.tag.is_some() {
+        return Err(ConnectError::invalid_argument(
+            "tag assertion facts require an edge",
+        ));
+    }
+    merge_facts(&mut record.properties, facts)?;
+    record_mutation(temp_id, record)
+}
+
+/// All source, scope, provider, date, role and confirmation facts stay on this
+/// assertion. A tag fact's concept must be this edge's canonical target.
+pub fn assertion_with_facts_mutation(
+    temp_id: String,
+    relation: String,
+    source: ItemRef,
+    target: ItemRef,
+    mut assertion: Assertion,
+    facts: &facts::Facts,
+) -> Result<ItemMutation, ConnectError> {
+    if let Some(tag) = &facts.tag {
+        if target != ItemRef::Id(tag.concept_ref.clone()) {
+            return Err(ConnectError::invalid_argument(
+                "tag concept does not match assertion target",
+            ));
+        }
+    }
+    merge_facts(&mut assertion.properties, facts)?;
+    assertion_mutation(temp_id, relation, source, target, assertion)
+}
+
 pub(crate) fn equal(property: &str, value: ItemScalar) -> ItemPropertyFilter {
     ItemPropertyFilter {
         path: vec![property.into()],
@@ -199,7 +238,7 @@ impl<'a> Catalog<'a> {
     /// Install shared schema Items once before writing a new catalog. Idempotent.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
         self.library
-            .apply("trove:catalog:schema:v1".into(), None, schema::mutations()?)
+            .apply("trove:catalog:schema:v2".into(), None, schema::mutations()?)
             .await
     }
 
@@ -270,16 +309,15 @@ impl<'a> Catalog<'a> {
             .query(
                 ItemQuery {
                     scope: ItemQueryScope::All,
-                    filter: ItemFilter {
+                    predicate: ItemFilter {
                         types,
                         properties: vec![equal(
                             EXTERNAL_ID_PROPERTY,
                             ItemScalar::String(external_id.key()?),
                         )],
-                    },
-                    edge_filter: ItemFilter::default(),
-                    relations: Vec::new(),
-                    order: ItemQueryOrder::ScopeDefault,
+                    }
+                    .into(),
+                    order: Vec::new(),
                 },
                 after,
                 limit,
@@ -288,7 +326,7 @@ impl<'a> Catalog<'a> {
     }
 
     /// Query unique works with combined scope, property, relation and ordering conditions.
-    /// The work type is intersected with the caller's filter before SQL pagination.
+    /// The work type is intersected with the entire predicate before SQL pagination.
     /// Node scopes return `edge=None`; use Library::query with Children or Parents
     /// to read individual assertions. Restart live keyset pagination after a watch change.
     pub async fn works(
@@ -305,9 +343,16 @@ impl<'a> Catalog<'a> {
                 "work queries require an All, Roots or Reachable scope",
             ));
         }
-        if !query.filter.types.iter().any(|value| value == WORK_TYPE) {
-            query.filter.types.push(WORK_TYPE.into());
-        }
+        query.predicate = ItemPredicate::And {
+            predicates: vec![
+                query.predicate,
+                ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+            ],
+        };
         self.library.query(query, after, limit).await
     }
 
@@ -320,7 +365,7 @@ impl<'a> Catalog<'a> {
         after: String,
         limit: u32,
     ) -> Result<ItemList, ConnectError> {
-        let edge_filter = match role {
+        let role_properties = match role {
             Some(role) => {
                 nonempty(&role, 128, "author role")?;
                 vec![equal(ROLE_PROPERTY, ItemScalar::String(role))]
@@ -330,19 +375,19 @@ impl<'a> Catalog<'a> {
         self.works(
             ItemQuery {
                 scope: ItemQueryScope::All,
-                filter: ItemFilter::default(),
-                edge_filter: ItemFilter::default(),
-                relations: vec![ItemRelationFilter {
+                predicate: ItemRelationFilter {
                     relation: AUTHORED_RELATION.into(),
                     direction: ItemRelationDirection::Incoming,
                     targets: vec![author_id],
                     mode: ItemRelationMatch::Any,
-                    edge_filter: ItemFilter {
+                    edge_predicate: ItemFilter {
                         types: Vec::new(),
-                        properties: edge_filter,
-                    },
-                }],
-                order: ItemQueryOrder::ScopeDefault,
+                        properties: role_properties,
+                    }
+                    .into(),
+                }
+                .into(),
+                order: Vec::new(),
             },
             after,
             limit,
@@ -360,16 +405,15 @@ impl<'a> Catalog<'a> {
         self.works(
             ItemQuery {
                 scope: ItemQueryScope::All,
-                filter: ItemFilter::default(),
-                edge_filter: ItemFilter::default(),
-                relations: vec![ItemRelationFilter {
+                predicate: ItemRelationFilter {
                     relation: WORK_TAG_RELATION.into(),
                     direction: ItemRelationDirection::Outgoing,
                     targets: vec![tag_id],
                     mode: ItemRelationMatch::Any,
-                    edge_filter: ItemFilter::default(),
-                }],
-                order: ItemQueryOrder::ScopeDefault,
+                    edge_predicate: Default::default(),
+                }
+                .into(),
+                order: Vec::new(),
             },
             after,
             limit,

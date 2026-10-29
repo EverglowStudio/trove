@@ -1,0 +1,980 @@
+//! Real built-in plans, retained lazy members, native cutovers and failure signals.
+use super::{
+    Result, check,
+    fixture::{self, Fixture, Selection, Unit},
+    harness::{Native, Reopen, WAIT},
+    id, record, syscalls,
+};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use trove_core::library::{
+    ItemMutation, ItemRef, ItemScalar,
+    views::{ViewEntry, ViewTarget, presets},
+};
+use trove_host::mount::derived::{self, Publication};
+use weft_mount_bridge::{self as wire, MountService};
+use weft_mount_catalog::{
+    CatalogError, DerivedGeneration, DerivedNamespace, DerivedTarget, DirectorySource,
+    GenerationPublicationPhase, GenerationRootRef, OccurrenceId,
+};
+
+pub struct Prepared {
+    units: Vec<Unit>,
+    date: Selection,
+    native: Selection,
+}
+
+async fn prepare_count(fixture: &Fixture, count: usize) -> Result<Prepared> {
+    let units = fixture::units(fixture, 0, count).await?;
+    let date = date_selection(fixture).await?;
+    let native = native_selection(fixture).await?;
+    Ok(Prepared {
+        units,
+        date,
+        native,
+    })
+}
+
+pub async fn prepare(fixture: &Fixture) -> Result<Prepared> {
+    prepare_count(fixture, 799).await
+}
+pub async fn prepare_failure(fixture: &Fixture) -> Result<Prepared> {
+    prepare_count(fixture, 1).await
+}
+
+async fn date_selection(fixture: &Fixture) -> Result<Selection> {
+    fixture::select(
+        &fixture.library,
+        presets::date_type().identity,
+        &[fixture::DAY, "other"],
+    )
+    .await
+}
+
+async fn native_selection(fixture: &Fixture) -> Result<Selection> {
+    fixture::select(&fixture.library, presets::native().identity, &["other"]).await
+}
+
+pub async fn publish(
+    native: &Native,
+    selection: &Selection,
+    name: &str,
+    run: &Path,
+) -> Result<DerivedGeneration> {
+    let publication = derived::publish(
+        &native.mount,
+        Publication {
+            operation_id: id(),
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: name.into(),
+            plan: selection.plan.clone(),
+            directory: selection.directory.clone(),
+            expected: None,
+        },
+    )
+    .await?;
+    check(
+        publication.phase == GenerationPublicationPhase::Settled
+            && publication.receipt.is_some()
+            && !publication.recovered
+            && publication.request.next.nodes == 0,
+        "product publication was not a settled one-root lazy generation",
+    )?;
+    let timing = publication
+        .execution
+        .as_ref()
+        .ok_or("real publication execution missing")?;
+    let callback = publication
+        .callback_transaction_ns
+        .ok_or("publication callback time missing")?;
+    let settled = publication
+        .settled_ns
+        .ok_or("publication settlement missing")?;
+    check(
+        timing.syscall_started_ns <= callback
+            && callback <= timing.syscall_returned_ns
+            && timing.syscall_returned_ns <= timing.callbacks_drained_ns
+            && timing.callbacks_drained_ns <= settled,
+        "product publication execution order invalid",
+    )?;
+    let current = native.current(name).await?;
+    check(
+        current.binding.generation_id == publication.request.next.generation_id
+            && current.binding.plan.digest == selection.plan.generation.plan,
+        "published plan is not the exact product plan",
+    )?;
+    record(
+        run,
+        "product-publication",
+        json!({"name":name,"generation":current.binding.generation_id,"retention":current.binding.input.retention_id,"plan_digest":current.binding.plan.digest,"lazy_root_nodes":publication.request.next.nodes,"execution":publication.execution}),
+    )?;
+    Ok(current)
+}
+
+#[derive(Clone)]
+struct Layout {
+    root: BTreeSet<String>,
+    nested: Option<(String, BTreeSet<String>)>,
+    selection: Selection,
+    works: Vec<ViewEntry>,
+}
+
+async fn layout(fixture: &Fixture, count: usize) -> Result<Layout> {
+    let selection = date_selection(fixture).await?;
+    let roots = fixture::entries(&fixture.library, &selection).await?;
+    let root: BTreeSet<_> = roots.iter().map(|entry| entry.name.clone()).collect();
+    if count <= 800 {
+        check(
+            root.len() == count
+                && roots
+                    .iter()
+                    .all(|entry| matches!(entry.target, ViewTarget::Directory { .. })),
+            "flat product count differs",
+        )?;
+        Ok(Layout {
+            root,
+            nested: None,
+            selection,
+            works: roots,
+        })
+    } else {
+        check(
+            roots.len() == 1,
+            "adaptive product did not produce exactly one provider group",
+        )?;
+        let selection = Selection {
+            plan: selection.plan,
+            directory: fixture::directory(&roots[0])?,
+        };
+        let works = fixture::entries(&fixture.library, &selection).await?;
+        check(works.len() == count, "grouped product count differs")?;
+        Ok(Layout {
+            root,
+            nested: Some((
+                roots[0].name.clone(),
+                works.iter().map(|entry| entry.name.clone()).collect(),
+            )),
+            selection,
+            works,
+        })
+    }
+}
+
+async fn verify_layout(native: &Native, layout: &Layout, count: usize, run: &Path) -> Result<()> {
+    let path = native.path.join("adaptive");
+    let root = native.root(&native.current("adaptive").await?).await?;
+    let expected = layout.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        check(
+            std::fs::symlink_metadata(&path)?.file_type().is_symlink()
+                && std::fs::read_link(&path)? == Path::new(&root.root.name),
+            "live product boundary did not select the exact lazy root",
+        )?;
+        let directory = File::open(path)?;
+        check(
+            syscalls::listing_fd(&directory)? == expected.root,
+            "OS root mixed product generations",
+        )?;
+        if let Some((name, members)) = expected.nested {
+            // Child lookup is relative to the same root FD, not a second live link.
+            check(
+                syscalls::listing_fd(&syscalls::open_child(&directory, &name)?)? == members,
+                "OS grouped enumeration mixed product generations",
+            )?;
+        }
+        Ok(())
+    })
+    .await??;
+    record(
+        run,
+        "adaptive-layout",
+        json!({"members":count,"grouped":layout.nested.is_some(),"actual_os_enumeration":true}),
+    )
+}
+
+async fn settle(
+    native: &Native,
+    names: &[&str],
+    selection: &Selection,
+) -> Result<Vec<DerivedGeneration>> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        native.mount.refresh_derived().await?;
+        let mut found = Vec::new();
+        for name in names {
+            let current = native.current(name).await?;
+            if current.binding.input.version.epoch == selection.plan.generation.epoch
+                && current.binding.input.version.change_head
+                    == selection.plan.generation.change_head
+            {
+                found.push(current);
+            }
+        }
+        if found.len() == names.len() {
+            return Ok(found);
+        }
+        check(
+            tokio::time::Instant::now() < deadline,
+            "product refresh did not reach the actual input head",
+        )?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn typed_stale<T>(result: &std::result::Result<T, wire::MountError>) -> bool {
+    matches!(
+        result,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::InvalidDirectoryCookie,
+            ..
+        })
+    )
+}
+
+struct Enumeration {
+    generation: DerivedGeneration,
+    root: GenerationRootRef,
+    lease: String,
+    first: wire::DirectoryPage,
+    os: File,
+    os_prefix: Vec<String>,
+    allowed: BTreeSet<String>,
+}
+
+async fn enumeration(native: &Native, layout: &Layout) -> Result<Enumeration> {
+    let generation = native.current("adaptive").await?;
+    let root = native.root(&generation).await?;
+    let lease = native.begin(&root).await?;
+    let first = native
+        .mount
+        .page(wire::PageRequest {
+            target: native.target(&root)?,
+            through: String::new(),
+            limit: 1,
+            lease_id: Some(lease.clone()),
+        })
+        .await?;
+    let path = native.path.join("adaptive");
+    let (os, os_prefix) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let os = File::open(path)?;
+        let prefix = syscalls::chunk(&os)?.ok_or("OS directory unexpectedly empty")?;
+        Ok((os, prefix))
+    })
+    .await??;
+    Ok(Enumeration {
+        generation,
+        root,
+        lease,
+        first,
+        os,
+        os_prefix,
+        allowed: layout.root.clone(),
+    })
+}
+
+async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Result<()> {
+    let next = native.current("adaptive").await?;
+    check(
+        next.binding.generation_id != old.generation.binding.generation_id,
+        "cutover did not change generation",
+    )?;
+    let mut seen: BTreeSet<_> = old
+        .first
+        .entries
+        .iter()
+        .map(|row| row.entry.name.clone())
+        .collect();
+    check(
+        seen.len() == old.first.entries.len() && seen.is_subset(&old.allowed),
+        "leased enumeration prefix was not from the original generation",
+    )?;
+    let mut cursor = old.first.through.clone();
+    let mut more = old.first.has_more;
+    let mut was_stale = false;
+    for _ in 0..1024 {
+        if !more {
+            break;
+        }
+        let page = native
+            .mount
+            .page(wire::PageRequest {
+                target: native.target(&old.root)?,
+                through: cursor.clone(),
+                limit: 7,
+                lease_id: Some(old.lease.clone()),
+            })
+            .await;
+        if typed_stale(&page) {
+            was_stale = true;
+            break;
+        }
+        let page = page?;
+        for row in page.entries {
+            check(
+                old.allowed.contains(&row.entry.name) && seen.insert(row.entry.name),
+                "leased product page crossed generations",
+            )?;
+        }
+        more = page.has_more;
+        check(
+            !more || (!page.through.is_empty() && page.through != cursor),
+            "leased page did not advance",
+        )?;
+        cursor = page.through;
+    }
+    check(
+        was_stale || (!more && seen == old.allowed),
+        "leased enumeration was incomplete",
+    )?;
+    if old.first.has_more {
+        let root = native.root(&next).await?;
+        let crossed = native
+            .mount
+            .page(wire::PageRequest {
+                target: native.target(&root)?,
+                through: old.first.through,
+                limit: 1,
+                lease_id: None,
+            })
+            .await;
+        check(
+            typed_stale(&crossed),
+            "cross-generation cursor did not fail with InvalidDirectoryCookie",
+        )?;
+    }
+    let allowed = old.allowed;
+    let os_result =
+        tokio::task::spawn_blocking(move || syscalls::finish_old(&old.os, old.os_prefix, &allowed))
+            .await?;
+    let ended = native.end(old.lease).await;
+    record(
+        run,
+        "old-enumeration",
+        json!({"wire_stale":was_stale,"wire_same_generation_or_stale":true,"os_ok":os_result.is_ok(),"os_stale_errno":os_result.as_ref().ok().copied().flatten(),"lease_ended":ended.is_ok()}),
+    )?;
+    os_result?;
+    ended
+}
+
+async fn absent(path: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        check(
+            std::fs::metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "expected exact negative OS lookup",
+        )
+    })
+    .await?
+}
+
+async fn read_exact(path: PathBuf, expected: &'static [u8]) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        check(
+            std::fs::read(path)? == expected,
+            "mounted bytes differ from imported CAS bytes",
+        )
+    })
+    .await?
+}
+
+async fn check_fd(mut file: File, inode: u64) -> Result<File> {
+    tokio::task::spawn_blocking(move || {
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        check(
+            bytes == fixture::OLD && file.metadata()?.ino() == inode,
+            "old opened File FD changed bytes or identity",
+        )?;
+        Ok(file)
+    })
+    .await?
+}
+
+async fn one_owner(native: &Native, current: &DerivedGeneration, work_name: &str) -> Result<()> {
+    let catalog = native.catalog().await?;
+    let root = native.root(current).await?;
+    let child = catalog
+        .applied_lookup(
+            &native.options.catalog.mount_id,
+            root.root.occurrence_id,
+            work_name,
+        )
+        .await?
+        .ok_or("realized work directory absent")?;
+    match catalog
+        .directory_source(&native.options.catalog.mount_id, child.occurrence_id)
+        .await?
+    {
+        DirectorySource::Derived { binding, .. } => check(
+            binding == current.binding,
+            "lazy descendant acquired or changed its generation token",
+        ),
+        DirectorySource::Current => Err("lazy descendant fell back to current input".into()),
+    }
+}
+
+pub async fn exercise(
+    native: &Native,
+    fixture: &Fixture,
+    prepared: Prepared,
+    run: &Path,
+) -> Result<Reopen> {
+    let old_date = publish(native, &prepared.date, "adaptive", run).await?;
+    let old_native = publish(native, &prepared.native, "native", run).await?;
+    let old_layout = layout(fixture, 799).await?;
+    verify_layout(native, &old_layout, 799, run).await?;
+    let old_native_entries = fixture::entries(&fixture.library, &prepared.native).await?;
+    let renamed = fixture::work_entry(&old_native_entries, &prepared.units[797])?.clone();
+    let deleted = fixture::work_entry(&old_native_entries, &prepared.units[798])?.clone();
+    let old_native_root = native.root(&old_native).await?;
+    let native_lease = native.begin(&old_native_root).await?;
+    for name in [&renamed.name, &deleted.name] {
+        check(
+            native
+                .catalog()
+                .await?
+                .applied_lookup(
+                    &native.options.catalog.mount_id,
+                    old_native_root.root.occurrence_id,
+                    name,
+                )
+                .await?
+                .is_none(),
+            "old member was already realized before the mutation",
+        )?;
+    }
+    let first_work = fixture::work_entry(&old_layout.works, &prepared.units[0])?.clone();
+    let first_file =
+        fixture::file_entry(&fixture.library, &old_layout.selection, &first_work).await?;
+    let first_relative = PathBuf::from("adaptive")
+        .join(&first_work.name)
+        .join(&first_file.name);
+    let opened_path = native.path.join(&first_relative);
+    let mut old_file = tokio::task::spawn_blocking(move || File::open(opened_path)).await??;
+    let inode = old_file.metadata()?.ino();
+    old_file = check_fd(old_file, inode).await?;
+    one_owner(native, &old_date, &first_work.name).await?;
+    let group = trove_core::library::views::names::stable_scalar_name(
+        fixture::PROVIDER,
+        &ItemScalar::String(fixture::PROVIDER.into()),
+    )?;
+    absent(native.path.join("adaptive").join(&group)).await?;
+    let held_enumeration = enumeration(native, &old_layout).await?;
+    // One real metadata transaction changes unvisited facts, canonical file
+    // content and membership from 799 to 800. All bytes already exist in CAS.
+    let mut mutations = Vec::from(prepared.units[798].delete_mutations());
+    mutations.extend([
+        ItemMutation::SetTitle {
+            item: ItemRef::Id(prepared.units[797].work.clone()),
+            title: "renamed-unvisited".into(),
+        },
+        ItemMutation::SetFile {
+            item: ItemRef::Id(fixture.old_file.id.clone()),
+            file: fixture
+                .new_file
+                .file
+                .clone()
+                .ok_or("replacement file metadata missing")?,
+        },
+    ]);
+    fixture::change_units(fixture, 799, 801, mutations).await?;
+    let flat800 = layout(fixture, 800).await?;
+    let new_native = native_selection(fixture).await?;
+    let new_native_entries = fixture::entries(&fixture.library, &new_native).await?;
+    let changed = fixture::work_entry(&new_native_entries, &prepared.units[797])?;
+    settle(native, &["adaptive", "native"], &flat800.selection).await?;
+    for entry in [&renamed, &deleted] {
+        let found = native
+            .namespace
+            .lookup(
+                &old_native.binding,
+                &old_native.binding.plan.root,
+                &entry.name,
+            )
+            .await?
+            .ok_or("unvisited old member disappeared from retained input")?;
+        let DerivedTarget::Directory(directory) = found.target else {
+            return Err("old member is not a directory".into());
+        };
+        let leaves = native
+            .namespace
+            .page(&old_native.binding, &directory, "", 2)
+            .await?;
+        check(
+            leaves.entries.len() == 1 && !leaves.has_more,
+            "old unvisited descendant lost its binding",
+        )?;
+        check(
+            matches!(&leaves.entries[0].target, DerivedTarget::File { file, .. } if file == fixture.old_file.file.as_ref().unwrap()),
+            "old unvisited file used current content metadata",
+        )?;
+    }
+    check(
+        native
+            .namespace
+            .lookup(
+                &old_native.binding,
+                &old_native.binding.plan.root,
+                &changed.name,
+            )
+            .await?
+            .is_none(),
+        "old negative lookup consulted current title",
+    )?;
+    let new_member = new_native_entries
+        .iter()
+        .find(|entry| {
+            !old_native_entries
+                .iter()
+                .any(|old| old.identity == entry.identity)
+        })
+        .ok_or("new fixture member missing")?;
+    check(
+        native
+            .namespace
+            .lookup(
+                &old_native.binding,
+                &old_native.binding.plan.root,
+                &new_member.name,
+            )
+            .await?
+            .is_none(),
+        "old negative lookup admitted a new live member",
+    )?;
+    record(
+        run,
+        "unvisited-retained",
+        json!({"updated_old_member":true,"deleted_old_member":true,"new_title_negative":true,"new_member_negative":true,"original_file_metadata":true,"same_retention":old_native.binding.input.retention_id}),
+    )?;
+    native.end(native_lease).await?;
+    finish_enumeration(native, held_enumeration, run).await?;
+    verify_layout(native, &flat800, 800, run).await?;
+    read_exact(native.path.join(&first_relative), fixture::NEW).await?;
+    old_file = check_fd(old_file, inode).await?;
+    absent(native.path.join("adaptive").join(&group)).await?;
+    let held_enumeration = enumeration(native, &flat800).await?;
+    let added = fixture::units(fixture, 801, 802).await?;
+    let grouped = layout(fixture, 801).await?;
+    settle(native, &["adaptive", "native"], &grouped.selection).await?;
+    finish_enumeration(native, held_enumeration, run).await?;
+    verify_layout(native, &grouped, 801, run).await?;
+    let grouped_relative = PathBuf::from("adaptive")
+        .join(&group)
+        .join(&first_work.name)
+        .join(&first_file.name);
+    read_exact(native.path.join(grouped_relative), fixture::NEW).await?;
+    absent(native.path.join(&first_relative)).await?;
+    old_file = check_fd(old_file, inode).await?;
+    let held_enumeration = enumeration(native, &grouped).await?;
+    fixture
+        .library
+        .apply(id(), None, Vec::from(added[0].delete_mutations()))
+        .await?;
+    let final_layout = layout(fixture, 800).await?;
+    let generations = settle(native, &["adaptive", "native"], &final_layout.selection).await?;
+    finish_enumeration(native, held_enumeration, run).await?;
+    verify_layout(native, &final_layout, 800, run).await?;
+    absent(native.path.join("adaptive").join(group)).await?;
+    read_exact(native.path.join(&first_relative), fixture::NEW).await?;
+    old_file = check_fd(old_file, inode).await?;
+    drop(old_file);
+    record(
+        run,
+        "old-file-close",
+        json!({"original_bytes_and_inode_preserved":true,"new_path_read_replacement_bytes":true}),
+    )?;
+    let native_current = generations
+        .iter()
+        .find(|row| row.name == "native")
+        .ok_or("native current absent")?;
+    let live_native = native_selection(fixture).await?;
+    let works = fixture::entries(&fixture.library, &live_native).await?;
+    let work = fixture::work_entry(&works, &prepared.units[0])?;
+    let leaf = fixture::file_entry(&fixture.library, &live_native, work).await?;
+    let native_file = PathBuf::from("native").join(&work.name).join(leaf.name);
+    read_exact(native.path.join(&native_file), fixture::NEW).await?;
+    one_owner(native, native_current, &work.name).await?;
+    Ok(Reopen {
+        options: native.options.clone(),
+        generations,
+        files: vec![
+            (first_relative, fixture::NEW.to_vec()),
+            (native_file, fixture::NEW.to_vec()),
+        ],
+        listings: vec![(PathBuf::from("adaptive"), final_layout.root)],
+        session: native.session()?.session_id,
+    })
+}
+
+pub async fn exercise_failure(
+    native: &Native,
+    fixture: &Fixture,
+    prepared: Prepared,
+    run: &Path,
+) -> Result<Reopen> {
+    let (versioned, versioned_listing) =
+        first_conflict_and_version(native, fixture, &prepared.native, run).await?;
+    let date = date_selection(fixture).await?;
+    let works = fixture::entries(&fixture.library, &date).await?;
+    let work = fixture::work_entry(&works, &prepared.units[0])?;
+    let leaf = fixture::file_entry(&fixture.library, &date, work).await?;
+    // This child is below the built-in Adaptive node: prepare must perform its
+    // real SQL count to validate the saved DirectoryKey against each new input.
+    let selection = Selection {
+        plan: date.plan,
+        directory: fixture::directory(work)?,
+    };
+    let current = publish(native, &selection, "failure", run).await?;
+    let relative = PathBuf::from("failure").join(&leaf.name);
+    read_exact(native.path.join(&relative), fixture::OLD).await?;
+    let mut failure = native.mount.derived_failure();
+    check(
+        failure.borrow_and_update().is_none(),
+        "unexpected preexisting derived failure",
+    )?;
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(fixture.first_import_schema.clone()),
+            }],
+        )
+        .await?;
+    // Observe the real scheduler's typed failure. Explicit prepare failures alone
+    // are not equivalent to the derived_failure watch contract.
+    let observed = tokio::time::timeout(WAIT, async {
+        loop {
+            let value = failure.borrow_and_update().clone();
+            if let Some(error) = value {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(error);
+            }
+            failure.changed().await?;
+        }
+    })
+    .await??;
+    check(
+        matches!(
+            observed,
+            weft_file_host::Error::Catalog(CatalogError::Item(
+                weft_storage::items::ItemError::PropertyNotIndexed { .. }
+            ))
+        ),
+        "candidate failure lost its PropertyNotIndexed type",
+    )?;
+    check(
+        native.current("failure").await?.binding == current.binding,
+        "failed candidate replaced current generation",
+    )?;
+    let retained = native
+        .namespace
+        .page(&current.binding, &current.binding.plan.root, "", 2)
+        .await?;
+    check(
+        retained.entries.len() == 1 && !retained.has_more && retained.entries[0].name == leaf.name,
+        "failed candidate invalidated the actual retained current reader",
+    )?;
+    read_exact(native.path.join(&relative), fixture::OLD).await?;
+    let listing = native.path.join("failure");
+    let expected = BTreeSet::from([leaf.name.clone()]);
+    let copied = expected.clone();
+    tokio::task::spawn_blocking(move || {
+        check(
+            syscalls::listing(&listing)? == copied,
+            "failed candidate made current enumeration unreadable",
+        )
+    })
+    .await??;
+    record(
+        run,
+        "failed-candidate",
+        json!({"typed":"ItemError::PropertyNotIndexed","same_current_binding":true,"current_os_file_readable":true,"current_os_listing_readable":true}),
+    )?;
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Restore {
+                item: ItemRef::Id(fixture.first_import_schema.clone()),
+            }],
+        )
+        .await?;
+    let latest = date_selection(fixture).await?;
+    let generations = settle(native, &["failure", "versioned"], &latest).await?;
+    check(
+        failure.borrow().is_none(),
+        "successful refresh did not clear typed failure",
+    )?;
+    check(
+        generations[0].binding.plan.digest == current.binding.plan.digest
+            && generations[0].binding.plan.root == current.binding.plan.root
+            && generations[0].binding.input != current.binding.input,
+        "recovered candidate changed the definition or reused old input",
+    )?;
+    read_exact(native.path.join(&relative), fixture::OLD).await?;
+    let latest_version = &generations[1];
+    check(
+        latest_version.binding.plan.digest == versioned.binding.plan.digest,
+        "ordinary refresh lost the explicitly published v2 plan",
+    )?;
+    Ok(Reopen {
+        options: native.options.clone(),
+        generations,
+        files: vec![(relative, fixture::OLD.to_vec())],
+        listings: vec![
+            (PathBuf::from("failure"), expected),
+            (PathBuf::from("versioned"), versioned_listing),
+        ],
+        session: native.session()?.session_id,
+    })
+}
+
+async fn retained_owners(native: &Native) -> Result<i64> {
+    use weft_storage::sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    let store = native.host.files().platform();
+    let row = store
+        .connection()
+        .query_one(
+            &Query::select()
+                .expr_as(
+                    Expr::col(Alias::new("retention_id")).count(),
+                    Alias::new("n"),
+                )
+                .from(Alias::new("weft_item_retainer"))
+                .to_owned(),
+        )
+        .await?
+        .ok_or("retained owner count absent")?;
+    Ok(row.try_get("", "n")?)
+}
+
+async fn first_conflict_and_version(
+    native: &Native,
+    fixture: &Fixture,
+    selection: &Selection,
+    run: &Path,
+) -> Result<(DerivedGeneration, BTreeSet<String>)> {
+    use trove_core::library::views::ViewPlan;
+    // Two real Work members make a continuation meaningful. This remains the
+    // small failure fixture; the independent 799/800/801 gate is unchanged.
+    fixture::units(fixture, 1, 2).await?;
+    let boundary = id();
+    let request = |plan| Publication {
+        operation_id: id(),
+        boundary_id: boundary.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "versioned".into(),
+        plan,
+        directory: selection.directory.clone(),
+        expected: None,
+    };
+    let collision = native.path.join("versioned");
+    tokio::task::spawn_blocking(move || std::fs::create_dir(collision)).await??;
+    let owners = retained_owners(native).await?;
+    let failed = derived::publish(&native.mount, request(selection.plan.clone())).await;
+    check(
+        matches!(
+            failed,
+            Err(weft_file_host::Error::Catalog(CatalogError::Conflict))
+        ),
+        "first name conflict was not a retryable product rejection",
+    )?;
+    check(
+        retained_owners(native).await? == owners,
+        "failed first publish leaked its durable owner",
+    )?;
+    let catalog = native.catalog().await?;
+    check(
+        catalog
+            .derived_generations(&native.options.catalog.mount_id)
+            .await?
+            .is_empty(),
+        "failed first publish left a Ready/released candidate blocking retry",
+    )?;
+    check(
+        catalog
+            .pending_generations(&native.options.catalog.mount_id)
+            .await?
+            .is_empty(),
+        "name conflict unexpectedly created a publication intent",
+    )?;
+    record(
+        run,
+        "first-publication-conflict",
+        json!({
+            "typed_conflict":true,"owner_released":true,"candidate_absent":true,"intent_absent":true
+        }),
+    )?;
+    let collision = native.path.join("versioned");
+    tokio::task::spawn_blocking(move || std::fs::remove_dir(collision)).await??;
+    record(
+        run,
+        "first-publication-conflict-removed",
+        json!({"normal_rmdir":true}),
+    )?;
+    let published = derived::publish(&native.mount, request(selection.plan.clone())).await?;
+    check(
+        published.phase == GenerationPublicationPhase::Settled,
+        "same-boundary retry did not settle",
+    )?;
+    record(run, "first-publication-retry", json!({"settled":true}))?;
+    let current = native.current("versioned").await?;
+    let old_root = native.root(&current).await?;
+    let lease = native.begin(&old_root).await?;
+    let first = native
+        .mount
+        .page(wire::PageRequest {
+            target: native.target(&old_root)?,
+            through: String::new(),
+            limit: 1,
+            lease_id: Some(lease.clone()),
+        })
+        .await?;
+    check(
+        first.has_more && !first.through.is_empty(),
+        "v1 needs a held continuation",
+    )?;
+    let old_page = native
+        .namespace
+        .page(&current.binding, &current.binding.plan.root, "", 128)
+        .await?;
+    check(
+        old_page.entries.len() == 2 && !old_page.has_more,
+        "v1 native Work membership differs",
+    )?;
+    let names: BTreeSet<_> = old_page
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let old_name = &old_page.entries[0].name;
+    check(
+        native
+            .namespace
+            .lookup(&current.binding, &current.binding.plan.root, old_name)
+            .await?
+            == Some(old_page.entries[0].clone()),
+        "v1 lookup differs before v2",
+    )?;
+    let mut definition = selection.plan.definition.clone();
+    definition.identity.version += 1;
+    let plan2 = ViewPlan::new(
+        definition,
+        &presets::registry()?,
+        &fixture.library.state().await?,
+    )?;
+    check(
+        plan2.root == selection.plan.root
+            && plan2.generation.plan != selection.plan.generation.plan,
+        "v2 did not retain the stable key with a new digest",
+    )?;
+    let expected = catalog
+        .applied_lookup(
+            &native.options.catalog.mount_id,
+            OccurrenceId::ROOT,
+            "versioned",
+        )
+        .await?
+        .ok_or("v1 boundary absent")?
+        .stamp();
+    let mut next = request(plan2.clone());
+    next.expected = Some(expected);
+    let published2 = derived::publish(&native.mount, next).await?;
+    check(
+        published2.phase == GenerationPublicationPhase::Settled,
+        "v2 did not settle",
+    )?;
+    let current2 = native.current("versioned").await?;
+    let new_root = native.root(&current2).await?;
+    check(
+        current2.boundary_id == boundary
+            && current2.binding.plan.digest == plan2.generation.plan
+            && new_root.root.file_id == old_root.root.file_id
+            && new_root.root.native_incarnation != old_root.root.native_incarnation,
+        "v2 replaced the stable boundary identity or kept the wrong plan",
+    )?;
+    let DirectorySource::Derived { binding, .. } = catalog
+        .directory_source(
+            &native.options.catalog.mount_id,
+            new_root.root.occurrence_id,
+        )
+        .await?
+    else {
+        return Err("v2 is not a derived source".into());
+    };
+    check(binding == current2.binding, "new calls are not bound to v2")?;
+    check(
+        native
+            .namespace
+            .page(&current.binding, &current.binding.plan.root, "", 128)
+            .await?
+            == old_page,
+        "admitted v1 reader rebound to v2",
+    )?;
+    check(
+        native
+            .namespace
+            .lookup(&current.binding, &current.binding.plan.root, old_name)
+            .await?
+            == Some(old_page.entries[0].clone()),
+        "admitted v1 lookup lost its saved plan",
+    )?;
+    let stale = native
+        .mount
+        .page(wire::PageRequest {
+            target: native.target(&new_root)?,
+            through: first.through.clone(),
+            limit: 1,
+            lease_id: None,
+        })
+        .await;
+    check(
+        typed_stale(&stale),
+        "v1 cursor was accepted by a new v2 call",
+    )?;
+    let rest = native
+        .mount
+        .page(wire::PageRequest {
+            target: native.target(&old_root)?,
+            through: first.through,
+            limit: 128,
+            lease_id: Some(lease.clone()),
+        })
+        .await?;
+    check(
+        rest.entries.len() == 1 && !rest.has_more,
+        "admitted v1 enumeration did not finish",
+    )?;
+    native.end(lease).await?;
+    let path = native.path.join("versioned");
+    let expected_names = names.clone();
+    tokio::task::spawn_blocking(move || {
+        check(
+            syscalls::listing(&path)? == expected_names,
+            "actual OS v2 listing differs",
+        )
+    })
+    .await??;
+    record(
+        run,
+        "first-conflict-and-version",
+        json!({"same_boundary_retry":true,
+        "failed_owner_released":true,"v2_plan":current2.binding.plan.digest,
+        "stable_file_id":new_root.root.file_id.0,"old_cursor_stale":true,"old_lease_drained":true}),
+    )?;
+    Ok((current2, names))
+}

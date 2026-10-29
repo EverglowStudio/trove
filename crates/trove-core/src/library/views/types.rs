@@ -1,0 +1,324 @@
+use super::{QueryRef, names::NameTemplate};
+use crate::library::{
+    ItemPredicate, ItemQueryOrder, ItemScalar, ItemSortDirection, ItemSpaceKey, ItemSummary,
+};
+use serde::{Deserialize, Serialize};
+pub use weft_core::items::{
+    DateFamily, DateField, DateGranularity, DateGroupKey, DateMemberFilter, DateRelationStep,
+    DateSourceReduce, DateSourceSelector, DateTimeZone, DateUnitSelector,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultUnit {
+    Work,
+    Artifact,
+    Representation,
+    Occurrence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewRef {
+    pub id: String,
+    pub version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatePolicy {
+    pub fields: Vec<DateField>,
+    pub reduce: DateSourceReduce,
+    pub group_tz: DateTimeZone,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinimumDate {
+    pub field: DateField,
+    pub day: DateGroupKey,
+    pub reduce: DateSourceReduce,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewDefinition {
+    pub identity: ViewRef,
+    pub query: QueryRef,
+    pub unit: DateUnitSelector,
+    pub dates: DatePolicy,
+    pub minimum_date: Option<MinimumDate>,
+    pub order: Vec<ItemQueryOrder>,
+    pub tree: Node,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    /// Immutable within a view ID. A label or sort change does not change this ID.
+    pub id: String,
+    pub operation: Operation,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Operation {
+    Branch {
+        branches: Vec<Branch>,
+        directories: bool,
+    },
+    Group {
+        key: Grouping,
+        direction: ItemSortDirection,
+        next: Box<Node>,
+    },
+    /// Missing is an explicit group key; omit its level, not its candidates.
+    OptionalLevel {
+        key: Grouping,
+        next: Box<Node>,
+    },
+    Adaptive {
+        threshold: u32,
+        count_unit: ResultUnit,
+        flat: Box<Node>,
+        split: Box<Node>,
+    },
+    Members {
+        name: NameTemplate,
+        open: MemberOpen,
+    },
+    ExpandWork {
+        policy: RepresentationPolicy,
+        name: NameTemplate,
+    },
+    /// Select bindings of the matched Artifact units. Unlike ExpandWork this
+    /// never broadens a matched page/attachment into all Artifacts of its Work.
+    Representations {
+        policy: BindingPolicy,
+        name: NameTemplate,
+    },
+    PreserveSourceTree {
+        source: SourceTree,
+        name: NameTemplate,
+    },
+    Occurrences {
+        name: NameTemplate,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Branch {
+    pub id: String,
+    pub label: String,
+    pub predicate: ItemPredicate,
+    /// Narrow date owners before reduction without changing publication's owner.
+    pub date_sources: Vec<weft_core::items::ItemGroupConstraint>,
+    pub next: Node,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Grouping {
+    Calendar {
+        granularity: DateGranularity,
+    },
+    /// A scalar or Ref identity on the selected unit, never arbitrary raw JSON.
+    Property {
+        source: DateSourceSelector,
+        path: Vec<String>,
+    },
+    /// The endpoint UUID is the key; display titles never identify a creator.
+    Relation {
+        steps: Vec<DateRelationStep>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberOpen {
+    File,
+    Directory { next: Box<Node> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepresentationPolicy {
+    pub roles: Vec<crate::library::catalog::facts::MediaRole>,
+    /// Work -> Artifact; Artifact -> canonical file assertion. Each binding is
+    /// an occurrence even when several bindings share the same File/CAS object.
+    pub artifacts: String,
+    pub files: String,
+    pub order: Vec<ItemQueryOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingPolicy {
+    pub relation: String,
+    pub roles: Vec<crate::library::catalog::facts::MediaRole>,
+    /// Time keys refer to exact integer properties of the binding Edge.
+    pub order: Vec<ItemQueryOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceTree {
+    pub source: Vec<DateRelationStep>,
+    /// Source -> canonical source View, distinct from the per-row Source identity.
+    pub namespace_relation: String,
+    /// Proven Source -> Path and Path -> File relations, never an inferred FK.
+    pub path_relation: String,
+    pub file_relation: String,
+    pub path: Vec<String>,
+    /// Indexed String/Many raw directory components on the same Source owner.
+    pub component_path: Vec<String>,
+    pub max_depth: u16,
+}
+
+impl SourceTree {
+    pub fn namespace_steps(&self) -> Vec<DateRelationStep> {
+        let mut steps = self.source.clone();
+        steps.push(DateRelationStep {
+            relation: self.namespace_relation.clone(),
+            direction: crate::library::ItemRelationDirection::Outgoing,
+            edge_predicate: crate::library::ItemEdgePredicate::default(),
+            target_predicate: crate::library::ItemPredicate::default(),
+        });
+        steps
+    }
+}
+
+/// A derived namespace key, not an Item UUID or a path persisted in the graph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryKey {
+    pub library: ItemSpaceKey,
+    pub view: String,
+    pub node: String,
+    pub groups: Vec<GroupBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupBinding {
+    pub node: String,
+    pub value: GroupValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GroupValue {
+    Missing,
+    Branch {
+        id: String,
+    },
+    Date {
+        key: DateGroupKey,
+    },
+    Scalar {
+        value: ItemScalar,
+    },
+    Item {
+        id: String,
+    },
+    SourcePath {
+        namespace: String,
+        components: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewGeneration {
+    pub epoch: String,
+    pub change_head: u64,
+    /// Covers the full immutable definition and expanded referenced queries.
+    pub plan: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EntryIdentity {
+    Directory {
+        key: DirectoryKey,
+    },
+    Representation {
+        work: String,
+        artifact: String,
+        binding: String,
+        file: String,
+    },
+    Item {
+        unit: ResultUnit,
+        id: String,
+    },
+    SourceOccurrence {
+        namespace: String,
+        source: String,
+        components: Vec<String>,
+        path: String,
+        binding: String,
+        file: String,
+    },
+    /// A direct pair selection is anchored at one Source, without choosing a
+    /// namespace from a neighboring or arbitrarily first View assertion.
+    Occurrence {
+        source: String,
+        path: String,
+        binding: String,
+        file: String,
+        components: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewEntry {
+    pub identity: EntryIdentity,
+    pub name: String,
+    pub target: ViewTarget,
+    pub field_used: Option<String>,
+    pub date_family: Option<DateFamily>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ViewTarget {
+    Directory { key: DirectoryKey },
+    File { item: ItemSummary },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewPage {
+    pub directory: DirectoryKey,
+    pub generation: ViewGeneration,
+    pub entries: Vec<ViewEntry>,
+    pub through: String,
+    pub has_more: bool,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPageRequest {
+    pub view: ViewRef,
+    pub directory: DirectoryKey,
+    pub generation: Option<ViewGeneration>,
+    pub after: String,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewLookupRequest {
+    pub view: ViewRef,
+    pub directory: DirectoryKey,
+    pub generation: ViewGeneration,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewLookup {
+    pub generation: ViewGeneration,
+    pub entry: Option<ViewEntry>,
+}

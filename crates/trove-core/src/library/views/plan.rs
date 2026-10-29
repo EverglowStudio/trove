@@ -1,0 +1,526 @@
+use super::*;
+use crate::library::{ItemPredicate, ItemSpaceState};
+use std::collections::BTreeSet;
+use weft_core::ConnectError;
+
+/// The UI and expected-directory producer consume this same immutable plan.
+/// It owns no pool, watch task, filesystem entry, or unbounded result cache.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ViewPlan {
+    pub definition: ViewDefinition,
+    pub matching: CompiledQuery,
+    pub generation: ViewGeneration,
+    pub root: DirectoryKey,
+}
+
+impl ViewPlan {
+    pub fn new(
+        definition: ViewDefinition,
+        registry: &QueryRegistry,
+        state: &ItemSpaceState,
+    ) -> Result<Self, ConnectError> {
+        Self::from_read_state(
+            definition,
+            registry,
+            &read::ViewReadState {
+                space: state.key.clone(),
+                version: weft_core::items::ItemReadVersion::from(state),
+            },
+        )
+    }
+
+    pub(crate) fn from_read_state(
+        definition: ViewDefinition,
+        registry: &QueryRegistry,
+        state: &read::ViewReadState,
+    ) -> Result<Self, ConnectError> {
+        validate(&definition)?;
+        let matching = registry.compile(&definition.query)?;
+        validate_unit(&definition.tree, matching.result_unit)?;
+        validate_binding(&definition, &matching)?;
+        let encoded =
+            serde_json::to_vec(&(&definition, &matching)).map_err(|_| invalid("view encoding"))?;
+        if encoded.len() > 4 * 1024 * 1024 {
+            return Err(invalid("view exceeds 4 MiB"));
+        }
+        let generation = ViewGeneration {
+            epoch: state.version.epoch.clone(),
+            change_head: state.version.change_head,
+            plan: blake3::hash(&encoded).to_hex().to_string(),
+        };
+        let root = DirectoryKey {
+            library: state.space.clone(),
+            view: definition.identity.id.clone(),
+            node: definition.tree.id.clone(),
+            groups: Vec::new(),
+        };
+        Ok(Self {
+            definition,
+            matching,
+            generation,
+            root,
+        })
+    }
+
+    pub fn check_generation(&self, state: &ItemSpaceState) -> Result<(), ConnectError> {
+        self.check_read_state(&read::ViewReadState {
+            space: state.key.clone(),
+            version: weft_core::items::ItemReadVersion::from(state),
+        })
+    }
+
+    /// Bind this exact saved definition to a host-acquired input. This does not
+    /// acquire a token, read current state, or recompile the live query registry.
+    pub fn with_input_version(
+        &self,
+        space: &crate::library::ItemSpaceKey,
+        version: &weft_core::items::ItemReadVersion,
+    ) -> Result<Self, ConnectError> {
+        self.validate_saved()?;
+        version
+            .validate()
+            .map_err(|_| invalid("invalid retained input version"))?;
+        if *space != self.root.library {
+            return Err(invalid("input belongs to another view library"));
+        }
+        let mut rebound = self.clone();
+        rebound.generation.epoch = version.epoch.clone();
+        rebound.generation.change_head = version.change_head;
+        Ok(rebound)
+    }
+
+    pub(crate) fn check_read_state(&self, state: &read::ViewReadState) -> Result<(), ConnectError> {
+        if state.space != self.root.library
+            || state.version.epoch != self.generation.epoch
+            || state.version.change_head != self.generation.change_head
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    /// Revalidate a persisted bounded plan without consulting the live registry.
+    pub(crate) fn validate_saved(&self) -> Result<(), ConnectError> {
+        validate(&self.definition)?;
+        self.matching.validate()?;
+        validate_unit(&self.definition.tree, self.matching.result_unit)?;
+        validate_binding(&self.definition, &self.matching)?;
+        let encoded = serde_json::to_vec(&(&self.definition, &self.matching))
+            .map_err(|_| invalid("view encoding"))?;
+        if encoded.len() > 4 * 1024 * 1024
+            || self.matching.references.len() > 128
+            || self.generation.plan != blake3::hash(&encoded).to_hex().to_string()
+            || self.root.view != self.definition.identity.id
+            || self.root.node != self.definition.tree.id
+            || !self.root.groups.is_empty()
+        {
+            return Err(invalid("invalid saved view plan"));
+        }
+        Ok(())
+    }
+
+    pub fn node<'a>(&'a self, directory: &DirectoryKey) -> Result<&'a Node, ConnectError> {
+        if directory.library != self.root.library
+            || directory.view != self.root.view
+            || directory.groups.len() > 256
+        {
+            return Err(invalid("directory belongs to another view"));
+        }
+        find_node(&self.definition.tree, &directory.node)
+            .ok_or_else(|| invalid("unknown typed directory node"))
+    }
+
+    pub fn read_only(&self) -> Result<(), ConnectError> {
+        Err(ConnectError::failed_precondition(
+            "derived view namespaces are read-only",
+        ))
+    }
+
+    /// Verify an affected mount boundary without expanding its children.
+    /// Source paths keep one full position, not a quadratic list of prefixes.
+    pub fn validate_descendant(
+        &self,
+        root: &DirectoryKey,
+        child: &DirectoryKey,
+    ) -> Result<(), ConnectError> {
+        let root_node = self.node(root)?;
+        self.node(child)?;
+        if find_node(root_node, &child.node).is_none()
+            || child.groups.len() < root.groups.len()
+            || root.groups.iter().zip(&child.groups).any(|(a, b)| {
+                if a == b {
+                    return false;
+                }
+                match (&a.value, &b.value) {
+                    (
+                        GroupValue::SourcePath {
+                            namespace: av,
+                            components: ac,
+                        },
+                        GroupValue::SourcePath {
+                            namespace: bv,
+                            components: bc,
+                        },
+                    ) => a.node != b.node || av != bv || !bc.starts_with(ac),
+                    _ => true,
+                }
+            })
+        {
+            return Err(invalid("directory is outside its publication boundary"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selection_binding(&self) -> Result<Option<DateRelationStep>, ConnectError> {
+        let Some(mut binding) = self.matching.binding.clone() else {
+            return Ok(None);
+        };
+        let policy = direct_binding_policy(&self.definition.tree)?;
+        let roles = read::binding_step(&policy.relation, &policy.roles)?;
+        binding.edge_predicate = crate::library::ItemEdgePredicate::And {
+            predicates: vec![binding.edge_predicate, roles.edge_predicate],
+        };
+        Ok(Some(binding))
+    }
+}
+
+pub(crate) fn child_key(
+    parent: &DirectoryKey,
+    node: &Node,
+    value: GroupValue,
+    next: &Node,
+) -> DirectoryKey {
+    let mut groups = parent.groups.clone();
+    if matches!(&value, GroupValue::SourcePath { .. })
+        && groups.last().is_some_and(|group| {
+            group.node == node.id && matches!(&group.value, GroupValue::SourcePath { .. })
+        })
+    {
+        groups.pop();
+    }
+    groups.push(GroupBinding {
+        node: node.id.clone(),
+        value,
+    });
+    DirectoryKey {
+        library: parent.library.clone(),
+        view: parent.view.clone(),
+        node: next.id.clone(),
+        groups,
+    }
+}
+
+pub(crate) fn predicate_and(left: ItemPredicate, right: ItemPredicate) -> ItemPredicate {
+    let mut predicates = Vec::new();
+    for predicate in [left, right] {
+        match predicate {
+            ItemPredicate::And {
+                predicates: children,
+            } => predicates.extend(children),
+            other => predicates.push(other),
+        }
+    }
+    ItemPredicate::And { predicates }
+}
+
+pub fn split_group(count: u64, threshold: u32) -> bool {
+    count > u64::from(threshold)
+}
+
+fn validate(view: &ViewDefinition) -> Result<(), ConnectError> {
+    if view.identity.id.is_empty()
+        || view.identity.id.len() > 128
+        || view.identity.id.contains('\0')
+        || view.identity.version == 0
+        || view.order.len() > 4
+        || view.dates.fields.is_empty()
+        || view.dates.fields.len() > 8
+    {
+        return Err(invalid("invalid view definition"));
+    }
+    let mut ids = BTreeSet::new();
+    validate_node(&view.tree, 1, &mut ids)?;
+    if let Some(minimum) = &view.minimum_date
+        && !matches!(minimum.day, DateGroupKey::Day { .. })
+    {
+        return Err(invalid("minimum date requires an explicit civil day"));
+    }
+    Ok(())
+}
+
+fn validate_node(
+    node: &Node,
+    depth: usize,
+    ids: &mut BTreeSet<String>,
+) -> Result<(), ConnectError> {
+    if depth > 16
+        || ids.len() >= 256
+        || node.id.is_empty()
+        || node.id.len() > 128
+        || node.id.contains('\0')
+        || !ids.insert(node.id.clone())
+    {
+        return Err(invalid(
+            "invalid/duplicate view node or tree budget exceeded",
+        ));
+    }
+    match &node.operation {
+        Operation::Branch { branches, .. } => {
+            let mut branch_ids = BTreeSet::new();
+            if branches.is_empty() || branches.len() > 16 {
+                return Err(invalid("branch budget exceeded"));
+            }
+            for branch in branches {
+                if branch.id.is_empty()
+                    || branch.date_sources.len() > 4
+                    || !branch_ids.insert(&branch.id)
+                    || branch.label.is_empty()
+                    || branch.label.len() > 255
+                    || branch.label.contains(['/', '\0'])
+                    || branch.label == "."
+                    || branch.label == ".."
+                {
+                    return Err(invalid("invalid branch identity/label"));
+                }
+                validate_node(&branch.next, depth + 1, ids)?;
+            }
+        }
+        Operation::Group { key, next, .. } | Operation::OptionalLevel { key, next } => {
+            match key {
+                Grouping::Calendar { .. } => {}
+                Grouping::Property { path, .. } if !path.is_empty() && path.len() <= 32 => {}
+                Grouping::Relation { steps } if !steps.is_empty() && steps.len() <= 4 => {}
+                _ => return Err(invalid("invalid group selector")),
+            }
+            validate_node(next, depth + 1, ids)?;
+        }
+        Operation::Adaptive {
+            threshold,
+            flat,
+            split,
+            ..
+        } => {
+            if *threshold == 0 || *threshold > 100_000 {
+                return Err(invalid("invalid adaptive threshold"));
+            }
+            validate_node(flat, depth + 1, ids)?;
+            validate_node(split, depth + 1, ids)?;
+        }
+        Operation::Members { name, open } => {
+            name.render(&names::NameFacts::default())?;
+            if let MemberOpen::Directory { next } = open {
+                validate_node(next, depth + 1, ids)?;
+            }
+        }
+        Operation::ExpandWork { policy, name } => {
+            if policy.artifacts.is_empty()
+                || policy.files.is_empty()
+                || policy.roles.is_empty()
+                || policy.roles.len() > 16
+                || policy.order.len() > 4
+            {
+                return Err(invalid("invalid representation policy"));
+            }
+            name.render(&names::NameFacts::default())?;
+        }
+        Operation::Representations { policy, name } => {
+            if policy.relation.is_empty()
+                || policy.roles.is_empty()
+                || policy.roles.len() > 16
+                || policy.order.len() > 4
+            {
+                return Err(invalid("invalid binding policy"));
+            }
+            name.render(&names::NameFacts::default())?;
+        }
+        Operation::PreserveSourceTree { source, name } => {
+            if source.max_depth == 0
+                || source.max_depth > 256
+                || source.source.is_empty()
+                || source.source.len() > 3
+                || source.namespace_relation.is_empty()
+                || source.path_relation.is_empty()
+                || source.file_relation.is_empty()
+                || source.path.is_empty()
+                || source.path.len() > 32
+                || source.component_path.is_empty()
+                || source.component_path.len() > 32
+            {
+                return Err(invalid("invalid source tree selector"));
+            }
+            name.render(&names::NameFacts::default())?;
+        }
+        Operation::Occurrences { name } => {
+            name.render(&names::NameFacts::default())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_binding(view: &ViewDefinition, query: &CompiledQuery) -> Result<(), ConnectError> {
+    if query.result_unit == ResultUnit::Occurrence {
+        if query.occurrence.is_none()
+            || query.binding.is_some()
+            || view.unit != DateUnitSelector::Identity
+        {
+            return Err(invalid(
+                "occurrence requires explicit Source anchors and path/file steps",
+            ));
+        }
+        return validate_occurrence_tree(&view.tree);
+    }
+    if query.occurrence.is_some() {
+        return Err(invalid("occurrence path on a different result unit"));
+    }
+    if query.result_unit != ResultUnit::Representation {
+        if query.binding.is_some() {
+            return Err(invalid("Item selection contains a terminal binding"));
+        }
+        return Ok(());
+    }
+    let Some(binding) = &query.binding else {
+        return Err(invalid("representation query has no binding"));
+    };
+    let policy = direct_binding_policy(&view.tree)?;
+    if view.unit != DateUnitSelector::Identity {
+        return Err(invalid(
+            "direct representation anchors require Identity units",
+        ));
+    }
+    if policy.relation != binding.relation {
+        return Err(invalid("view policy differs from matched binding relation"));
+    }
+    Ok(())
+}
+
+fn validate_occurrence_tree(node: &Node) -> Result<(), ConnectError> {
+    match &node.operation {
+        Operation::Occurrences { .. } => Ok(()),
+        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
+            validate_occurrence_tree(next)
+        }
+        Operation::Adaptive { flat, split, .. } => {
+            validate_occurrence_tree(flat)?;
+            validate_occurrence_tree(split)
+        }
+        Operation::Branch { branches, .. } => {
+            for branch in branches {
+                validate_occurrence_tree(&branch.next)?;
+            }
+            Ok(())
+        }
+        _ => Err(invalid(
+            "occurrence leaves require Source-anchored pair members",
+        )),
+    }
+}
+
+fn direct_binding_policy(node: &Node) -> Result<&BindingPolicy, ConnectError> {
+    match &node.operation {
+        Operation::Representations { policy, .. } => Ok(policy),
+        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
+            direct_binding_policy(next)
+        }
+        Operation::Adaptive { flat, split, .. } => {
+            let policy = direct_binding_policy(flat)?;
+            if policy != direct_binding_policy(split)? {
+                return Err(invalid("composite layouts must keep one binding policy"));
+            }
+            Ok(policy)
+        }
+        Operation::Branch { branches, .. } => {
+            let first = branches
+                .first()
+                .ok_or_else(|| invalid("empty composite branches"))?;
+            let policy = direct_binding_policy(&first.next)?;
+            for branch in &branches[1..] {
+                if policy != direct_binding_policy(&branch.next)? {
+                    return Err(invalid("composite layouts must keep one binding policy"));
+                }
+            }
+            Ok(policy)
+        }
+        _ => Err(invalid(
+            "representation leaves require exact binding members",
+        )),
+    }
+}
+
+fn validate_unit(node: &Node, unit: ResultUnit) -> Result<(), ConnectError> {
+    match &node.operation {
+        Operation::Occurrences { .. } if unit != ResultUnit::Occurrence => {
+            return Err(invalid(
+                "Occurrences requires a Source-anchored pair selection",
+            ));
+        }
+        Operation::ExpandWork { .. } if unit != ResultUnit::Work => {
+            return Err(invalid("ExpandWork requires a Work selection"));
+        }
+        Operation::Representations { .. }
+            if !matches!(unit, ResultUnit::Artifact | ResultUnit::Representation) =>
+        {
+            return Err(invalid("Representations requires an Artifact selection"));
+        }
+        Operation::Branch { branches, .. } => {
+            for branch in branches {
+                validate_unit(&branch.next, unit)?;
+            }
+        }
+        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
+            validate_unit(next, unit)?
+        }
+        Operation::Adaptive {
+            count_unit,
+            flat,
+            split,
+            ..
+        } => {
+            if *count_unit != unit {
+                return Err(invalid("adaptive count unit differs from selected unit"));
+            }
+            validate_unit(flat, unit)?;
+            validate_unit(split, unit)?;
+        }
+        Operation::Members {
+            open: MemberOpen::Directory { next },
+            ..
+        } => validate_unit(next, unit)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn find_node<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
+    if node.id == id {
+        return Some(node);
+    }
+    match &node.operation {
+        Operation::Branch { branches, .. } => branches.iter().find_map(|b| find_node(&b.next, id)),
+        Operation::Group { next, .. } | Operation::OptionalLevel { next, .. } => {
+            find_node(next, id)
+        }
+        Operation::Adaptive { flat, split, .. } => {
+            find_node(flat, id).or_else(|| find_node(split, id))
+        }
+        Operation::Members {
+            open: MemberOpen::Directory { next },
+            ..
+        } => find_node(next, id),
+        _ => None,
+    }
+}
+
+pub(crate) fn stale() -> ConnectError {
+    ConnectError::aborted("stale view generation; restart directory")
+}
+pub(crate) fn invalid(message: &'static str) -> ConnectError {
+    ConnectError::invalid_argument(message)
+}
+
+/// Validate before decoding or allocating an opaque backend cursor.
+pub(crate) fn page_limit(after: &str, limit: u32) -> Result<(), ConnectError> {
+    if !(1..=128).contains(&limit) || after.len() > 4096 {
+        return Err(invalid("view page budget exceeded"));
+    }
+    Ok(())
+}

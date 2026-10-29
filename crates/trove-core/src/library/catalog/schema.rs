@@ -1,3 +1,4 @@
+use super::facts::*;
 use super::*;
 use weft_core::items::{
     ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemRelationDefinition,
@@ -5,7 +6,7 @@ use weft_core::items::{
     RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
 };
 
-pub(super) fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
+pub fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
     let mut out = Vec::new();
     for name in [
         CATALOG_TYPE,
@@ -51,6 +52,17 @@ pub(super) fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
         (SOURCE_PROPERTY, ItemSchemaValueType::String),
         (CONFIRMED_PROPERTY, ItemSchemaValueType::Bool),
         (ROLE_PROPERTY, ItemSchemaValueType::String),
+        (TAG_SCOPE_REF, ItemSchemaValueType::Ref),
+        (PROVIDER_TAG_REF, ItemSchemaValueType::Ref),
+        (PROVIDER_TAG_KEY, ItemSchemaValueType::String),
+        (SOURCE_PROVIDER, ItemSchemaValueType::String),
+        (SOURCE_KEY, ItemSchemaValueType::String),
+        (SOURCE_REL_PATH, ItemSchemaValueType::String),
+        (MEDIA_KIND, ItemSchemaValueType::String),
+        (MEDIA_MIME, ItemSchemaValueType::String),
+        (MEDIA_ROLE, ItemSchemaValueType::String),
+        (DISPLAY_UNIT_REF, ItemSchemaValueType::Ref),
+        (PAGE_ORDINAL, ItemSchemaValueType::Integer),
     ] {
         definition(
             &mut out,
@@ -62,6 +74,48 @@ pub(super) fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
                 cardinality: ItemSchemaCardinality::One,
                 ref_types: Vec::new(),
                 value_index: true,
+            },
+        )?;
+    }
+    definition(
+        &mut out,
+        PROPERTY_SCHEMA_TYPE,
+        SOURCE_DIR_COMPONENTS,
+        ItemPropertyDefinition {
+            name: SOURCE_DIR_COMPONENTS.into(),
+            value_type: ItemSchemaValueType::String,
+            cardinality: ItemSchemaCardinality::Many,
+            ref_types: Vec::new(),
+            value_index: true,
+        },
+    )?;
+    for field in TimeField::ALL {
+        for property in [field.property(), field.civil_property()] {
+            definition(
+                &mut out,
+                PROPERTY_SCHEMA_TYPE,
+                property,
+                ItemPropertyDefinition {
+                    name: property.into(),
+                    value_type: ItemSchemaValueType::Integer,
+                    cardinality: ItemSchemaCardinality::One,
+                    ref_types: Vec::new(),
+                    value_index: true,
+                },
+            )?;
+        }
+    }
+    for name in [DATE_FACTS, PRESENTATION_FACTS] {
+        definition(
+            &mut out,
+            PROPERTY_SCHEMA_TYPE,
+            name,
+            ItemPropertyDefinition {
+                name: name.into(),
+                value_type: ItemSchemaValueType::Object,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: Vec::new(),
+                value_index: false,
             },
         )?;
     }

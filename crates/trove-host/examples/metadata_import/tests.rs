@@ -22,43 +22,51 @@ use weft_storage::sea_orm::{
 type Cell = weft_storage::sea_orm::Value;
 
 #[test]
-fn source_record_destinations_reject_v3_before_touching_lock_or_storage() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("old-destination");
-    std::fs::create_dir(&root).unwrap();
-    let marker = crate::Marker {
-        format: "trove-file-store-metadata-v3".into(),
-        source_id: "synthetic-source".into(),
-        workspace_id: "synthetic-source".into(),
-        schema_items: Some(16),
-    };
-    let bytes = serde_json::to_vec(&marker).unwrap();
-    std::fs::write(root.join(crate::MARKER), &bytes).unwrap();
-    for command in [
-        crate::Command::Import,
-        crate::Command::Audit,
-        crate::Command::Reopen,
+fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage() {
+    for format in [
+        "trove-file-store-metadata-v3",
+        "trove-file-store-metadata-v4",
+        "trove-file-store-metadata-v5",
+        "trove-file-store-metadata-v6",
+        "trove-file-store-metadata-v7",
     ] {
-        let args = crate::Args {
-            apply_timing: false,
-            command,
-            source: None,
-            data_root: Some(root.clone()),
-            page_size: 64,
-            batch_size: 512,
-            limit: None,
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("old-destination");
+        std::fs::create_dir(&root).unwrap();
+        let marker = crate::Marker {
+            format: format.into(),
+            source_id: "synthetic-source".into(),
+            workspace_id: "synthetic-source".into(),
+            schema_items: Some(16),
         };
-        let mut resources = crate::Resources::default();
-        let error = crate::destination(&args, &mut resources, "synthetic-source", Ok(()))
-            .err()
-            .unwrap();
-        assert_eq!(error.0, "destination_format");
-        assert!(resources.lock.is_none());
-        assert!(!resources.store_open_attempted);
-        assert!(!root.join("import.lock").exists());
-        assert!(!root.join("import.sqlite").exists());
-        assert!(!root.join("library.sqlite").exists());
-        assert_eq!(std::fs::read(root.join(crate::MARKER)).unwrap(), bytes);
+        let bytes = serde_json::to_vec(&marker).unwrap();
+        std::fs::write(root.join(crate::MARKER), &bytes).unwrap();
+        for command in [
+            crate::Command::Import,
+            crate::Command::Audit,
+            crate::Command::Reopen,
+        ] {
+            let args = crate::Args {
+                apply_timing: false,
+                command,
+                source: None,
+                data_root: Some(root.clone()),
+                page_size: 64,
+                batch_size: 512,
+                limit: None,
+            };
+            let mut resources = crate::Resources::default();
+            let error = crate::destination(&args, &mut resources, "synthetic-source", Ok(()))
+                .err()
+                .unwrap();
+            assert_eq!(error.0, "destination_format");
+            assert!(resources.lock.is_none());
+            assert!(!resources.store_open_attempted);
+            assert!(!root.join("import.lock").exists());
+            assert!(!root.join("import.sqlite").exists());
+            assert!(!root.join("library.sqlite").exists());
+            assert_eq!(std::fs::read(root.join(crate::MARKER)).unwrap(), bytes);
+        }
     }
 }
 
@@ -101,6 +109,9 @@ impl Fixture {
                     _ => unreachable!(),
                 };
                 create.col(&mut column);
+            }
+            if !table.metadata_pointers().is_empty() {
+                create.col(ColumnDef::new(Alias::new("metadata_json")).text());
             }
             connection.execute(&create).await.unwrap();
         }
@@ -445,14 +456,12 @@ async fn edges(open: &Opened, parent: &str, relation: &str) -> Vec<weft_core::it
         .library
         .query(
             ItemQuery {
-                relations: Vec::new(),
-                order: ItemQueryOrder::ScopeDefault,
                 scope: ItemQueryScope::Children {
                     parent: parent.into(),
                     relation: relation.into(),
                 },
-                filter: Default::default(),
-                edge_filter: Default::default(),
+                predicate: Default::default(),
+                order: Vec::new(),
             },
             String::new(),
             128,
@@ -573,6 +582,7 @@ async fn perf_r1_02_pending_edge_recovers_after_its_composite_source_key_is_dele
             child.clone(),
             None,
             None,
+            &BTreeMap::new(),
         )
         .unwrap();
     let pending = open

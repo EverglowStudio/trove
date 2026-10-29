@@ -1,4 +1,8 @@
 //! Source-record contracts over synthetic SQLite and the real Library API.
+#[path = "facts_tests.rs"]
+mod facts_tests;
+#[path = "source_paths_tests.rs"]
+mod source_paths_tests;
 use super::*;
 use crate::source_records::{self, Anchor, FINGERPRINT_KEY, RECORD_KEY, ROW_KEY};
 use serde_json::{Map, Value, json};
@@ -51,6 +55,9 @@ fn seed(name: &'static str, table: &'static str, overrides: Value) -> Seed {
             (name.into(), value)
         })
         .collect();
+    if !definition.metadata_pointers().is_empty() {
+        fields.insert("metadata_json".into(), json!({}));
+    }
     for (name, value) in overrides.as_object().unwrap() {
         assert!(
             fields.contains_key(name),
@@ -69,6 +76,9 @@ fn all_seeds() -> Vec<Seed> {
     // Distinct values fill every allowed column; explicit overrides define the
     // graph independently of mapping::links. Long fields belong to multi-edge rows.
     let long = "Cafe\u{301} / 完整来源字段 / ".repeat(200);
+    // The source path is preserved in the raw row, presentation and indexed
+    // scalar. Keep the complete owner inside the shared 16 KiB property bound.
+    let source_path = format!("original/{}/leaf.bin", "Cafe\u{301}🦋".repeat(90));
     vec![
         seed("person", "persons", json!({})),
         seed(
@@ -99,7 +109,7 @@ fn all_seeds() -> Vec<Seed> {
             json!({"id": 2, "resource_id": 2}),
         ),
         seed("variant", "artifact_variants", json!({})),
-        seed("view", "views", json!({})),
+        seed("view", "views", json!({"name": "source-view"})),
         seed(
             "node",
             "view_nodes",
@@ -113,7 +123,7 @@ fn all_seeds() -> Vec<Seed> {
         seed(
             "artifact-source",
             "artifact_sources",
-            json!({"rel_path": long}),
+            json!({"rel_path": source_path, "source_view": "source-view"}),
         ),
         seed("blob-row", "artifact_blobs", json!({"role": long})),
         seed(
@@ -153,7 +163,11 @@ fn all_seeds() -> Vec<Seed> {
             json!({"child_node_id": 2, "name": "child directory"}),
         ),
         seed("entry-source", "view_edge_sources", json!({})),
-        seed("path", "view_paths", json!({"parent_path_id": null})),
+        seed(
+            "path",
+            "view_paths",
+            json!({"parent_path_id": null, "rel_path": source_path}),
+        ),
         seed(
             "child-path",
             "view_paths",
@@ -169,7 +183,7 @@ async fn insert_seeds(fixture: &Fixture, seeds: &[Seed]) {
             .iter()
             .find(|table| table.name == seed.table)
             .unwrap();
-        let fields: Vec<(&str, Cell)> = table
+        let mut fields: Vec<(&str, Cell)> = table
             .columns()
             .into_iter()
             .map(|(name, kind)| {
@@ -194,6 +208,12 @@ async fn insert_seeds(fixture: &Fixture, seeds: &[Seed]) {
                 (name, cell)
             })
             .collect();
+        if let Some(metadata) = seed.fields.get("metadata_json") {
+            fields.push((
+                "metadata_json",
+                serde_json::to_string(metadata).unwrap().into(),
+            ));
+        }
         insert(&connection, seed.table, &fields).await;
     }
     connection.close().await.unwrap();
@@ -209,12 +229,27 @@ async fn read_rows(open: &Opened, seeds: &[Seed]) -> BTreeMap<&'static str, Row>
             .collect();
         assert_eq!(actual.len(), expected.len(), "{}", table.name);
         for seed in expected {
+            // Independent raw-row oracle: original scalar columns plus only the
+            // explicitly selected source pointers, preserving absent vs null.
+            let mut expected_fields = seed.fields.clone();
+            if let Some(metadata) = expected_fields.remove("metadata_json") {
+                let pointers = table
+                    .metadata_pointers()
+                    .iter()
+                    .filter_map(|(pointer, _)| {
+                        metadata
+                            .pointer(pointer)
+                            .map(|value| ((*pointer).to_owned(), value.clone()))
+                    })
+                    .collect::<Map<_, _>>();
+                expected_fields.insert(source::METADATA_POINTERS_KEY.into(), json!(pointers));
+            }
             let matches: Vec<_> = actual
                 .iter()
-                .filter(|row| row.fields == seed.fields)
+                .filter(|row| row.fields == expected_fields)
                 .collect();
             assert_eq!(matches.len(), 1, "{} lost an allowed field", seed.name);
-            assert_eq!(matches[0].fingerprint, digest(&seed.fields).unwrap());
+            assert_eq!(matches[0].fingerprint, digest(&expected_fields).unwrap());
             assert!(rows.insert(seed.name, matches[0].clone()).is_none());
         }
     }
@@ -345,14 +380,6 @@ const LINKS: &[ExpectedLink] = &[
     ),
     ("tag-edge", "scope", "tag", "trove:tag_parent", "parent"),
     ("tagging", "work", "tag", "trove:tagged", "tag"),
-    ("tagging", "work", "scope", "file-store:tag_scope", "scope"),
-    (
-        "tagging",
-        "work",
-        "provider",
-        "file-store:tag_provider",
-        "provider",
-    ),
     (
         "entry",
         "node",
@@ -366,6 +393,13 @@ const LINKS: &[ExpectedLink] = &[
         "artifact-source",
         "file-store:entry_source",
         "source",
+    ),
+    (
+        "entry-source",
+        "artifact-source",
+        "path",
+        "file-store:source_path",
+        "source_path",
     ),
     ("path", "path", "node", "file-store:path_node", "node"),
     ("path", "path", "view", "file-store:path_view", "view"),
@@ -430,11 +464,9 @@ async fn imported_items(
     let page = library
         .query(
             ItemQuery {
-                relations: Vec::new(),
-                order: ItemQueryOrder::ScopeDefault,
                 scope: ItemQueryScope::All,
-                filter: ItemFilter::default(),
-                edge_filter: Default::default(),
+                predicate: Default::default(),
+                order: Vec::new(),
             },
             String::new(),
             128,
@@ -469,21 +501,22 @@ async fn query_edge(library: &Library, parent: &str, relation: &str, provenance:
     let page = library
         .query(
             ItemQuery {
-                relations: Vec::new(),
-                order: ItemQueryOrder::ScopeDefault,
                 scope: ItemQueryScope::Children {
                     parent: parent.into(),
                     relation: relation.into(),
                 },
-                filter: Default::default(),
-                edge_filter: ItemFilter {
-                    types: Vec::new(),
-                    properties: vec![ItemPropertyFilter {
-                        path: vec![mapping::ASSERTION_KEY.into()],
-                        operator: ItemPropertyOperator::Eq,
-                        value: ItemScalar::String(provenance.into()),
-                    }],
+                predicate: ItemPredicate::ScopeEdge {
+                    predicate: ItemFilter {
+                        types: Vec::new(),
+                        properties: vec![ItemPropertyFilter {
+                            path: vec![mapping::ASSERTION_KEY.into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::String(provenance.into()),
+                        }],
+                    }
+                    .into(),
                 },
+                order: Vec::new(),
             },
             String::new(),
             128,
@@ -549,7 +582,10 @@ async fn check_graph(
         schema_items + 20,
         "no extra source-record Items"
     );
-    assert_eq!(state.edge_count, 37, "no extra source-record Edges");
+    assert_eq!(
+        state.edge_count, 36,
+        "one tagging assertion and one proven Source-to-Path edge, no source-record Edges"
+    );
     let items = imported_items(library, source_id, rows).await;
     assert_eq!(items.len(), 20);
     let mut full_rows = BTreeMap::<&str, usize>::new();
@@ -581,6 +617,14 @@ async fn check_graph(
         }
         if name == "tag-edge" {
             assert_eq!(edge.properties["file-store:relation"], "broader");
+        }
+        if name == "tagging" {
+            use trove_core::library::catalog::facts::{PROVIDER_TAG_REF, TAG_SCOPE_REF};
+            assert_eq!(edge.properties[TAG_SCOPE_REF], items["scope"].summary.id);
+            assert_eq!(
+                edge.properties[PROVIDER_TAG_REF],
+                items["provider"].summary.id
+            );
         }
         let record = source_records::resolve(library, &edge.properties)
             .await
@@ -619,7 +663,25 @@ async fn check_graph(
     }
     assert_eq!(full_rows.len(), rows.len());
     assert!(full_rows.values().all(|count| *count == 1));
-    assert_eq!(actual_edges.len(), 37);
+    assert_eq!(actual_edges.len(), 36);
+    for relation in ["file-store:tag_scope", "file-store:tag_provider"] {
+        let page = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: items["work"].summary.id.clone(),
+                        relation: relation.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(page.entries.is_empty() && !page.has_more);
+    }
     assert_eq!(
         actual_edges[&("entry-source", "source")].properties["file-store:entry_id"],
         actual_edges[&("entry", "entry")].id
@@ -979,6 +1041,199 @@ async fn edge_anchors_reject_wrong_endpoints_missing_ambiguous_and_invisible_tar
 }
 
 #[tokio::test]
+async fn v8_pointer_maps_resolve_sql_null_empty_and_all_scalar_kinds() {
+    let fixture = Fixture::new().await;
+    let mut seeds = Vec::new();
+    for table in ["artifacts", "view_nodes"] {
+        let mut absent = seed("sql-null", table, json!({"id": 1}));
+        absent.fields.remove("metadata_json");
+        seeds.push(absent);
+        seeds.push(seed("empty", table, json!({"id": 2})));
+        seeds.push(seed(
+            "scalars",
+            table,
+            json!({"id": 3, "metadata_json": {
+                "local_import": {
+                    "first_imported_at": null,
+                    "last_imported_at": "1969-12-31T23:59:59Z",
+                    "filesystem": {
+                        "source_created_time_ns": 9_007_199_254_740_993_i64,
+                        "source_modified_time_ns": -0.375
+                    }
+                },
+                "external_media": {
+                    "provider": true,
+                    "identity": {"provider_item_id": "item", "provider_file_id": null},
+                    "media": {"index": -1, "local_filename": "Cafe\u{301}.jpg"}
+                }
+            }}),
+        ));
+    }
+    insert_seeds(&fixture, &seeds).await;
+    let open = fixture.open(false).await;
+    for table in TABLES
+        .iter()
+        .filter(|table| ["artifacts", "view_nodes"].contains(&table.name))
+    {
+        let rows = open.source.page(*table, None, 128).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let mut expected = Map::new();
+            if row.integer("id") == Some(3) {
+                expected = json!({
+                    "/local_import/first_imported_at": null,
+                    "/local_import/last_imported_at": "1969-12-31T23:59:59Z",
+                    "/local_import/filesystem/source_created_time_ns": 9_007_199_254_740_993_i64,
+                    "/local_import/filesystem/source_modified_time_ns": -0.375
+                })
+                .as_object()
+                .unwrap()
+                .clone();
+                if table.name == "artifacts" {
+                    expected.extend(
+                        json!({
+                            "/external_media/provider": true,
+                            "/external_media/identity/provider_item_id": "item",
+                            "/external_media/identity/provider_file_id": null,
+                            "/external_media/media/index": -1,
+                            "/external_media/media/local_filename": "Cafe\u{301}.jpg"
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    );
+                }
+            }
+            assert_eq!(row.fields[source::METADATA_POINTERS_KEY], json!(expected));
+            let properties = source_records::properties(&open.source.source_id, &row);
+            let record = source_records::resolve(&open.library, &properties)
+                .await
+                .unwrap();
+            check_record(&record, &open.source.source_id, &row);
+        }
+    }
+    open.close().await;
+}
+
+#[tokio::test]
+async fn v8_source_records_reject_noncanonical_shapes_with_valid_fingerprints() {
+    let fixture = Fixture::new().await;
+    let seeds = all_seeds();
+    insert_seeds(&fixture, &seeds).await;
+    let open = fixture.open(false).await;
+    let rows = read_rows(&open, &seeds).await;
+    for row in rows.values() {
+        let record = source_records::resolve(
+            &open.library,
+            &source_records::properties(&open.source.source_id, row),
+        )
+        .await
+        .unwrap();
+        check_record(&record, &open.source.source_id, row);
+    }
+
+    let source_id = open.source.source_id.clone();
+    let rewritten = |row: &Row, fields: Map<String, Value>| {
+        let mut properties = source_records::properties(&source_id, row);
+        // Recompute the full digest so malformed shapes cannot be rejected only
+        // by a stale fingerprint. Each case keeps the original source key.
+        properties.insert(FINGERPRINT_KEY.into(), json!(digest(&fields).unwrap()));
+        properties.insert(ROW_KEY.into(), json!(fields));
+        properties
+    };
+    for (name, scalar) in [("artifact", "original_filename"), ("node", "default_name")] {
+        let row = &rows[name];
+        let mut invalid = Vec::new();
+        let mut missing_map = row.fields.clone();
+        missing_map.remove(source::METADATA_POINTERS_KEY);
+        invalid.push(missing_map);
+        for map in [json!(null), json!([]), json!("{}"), json!(true), json!(1)] {
+            let mut fields = row.fields.clone();
+            fields.insert(source::METADATA_POINTERS_KEY.into(), map);
+            invalid.push(fields);
+        }
+        for map in [
+            json!({"/local_import/import_count": 1}),
+            json!({"/local_import/first_imported_at": {"nested": "not scalar"}}),
+            json!({"/local_import/first_imported_at": []}),
+            json!({"/local_import/first_imported_at": "embedded\0nul"}),
+        ] {
+            let mut fields = row.fields.clone();
+            fields.insert(source::METADATA_POINTERS_KEY.into(), map);
+            invalid.push(fields);
+        }
+        for extra in ["metadata_json", "not_allowlisted"] {
+            let mut fields = row.fields.clone();
+            fields.insert(extra.into(), json!({}));
+            invalid.push(fields);
+        }
+        let mut missing_scalar = row.fields.clone();
+        missing_scalar.remove(scalar);
+        invalid.push(missing_scalar.clone());
+        // An unknown field must not replace a required column at the same length.
+        missing_scalar.insert("replacement".into(), json!("scalar"));
+        invalid.push(missing_scalar);
+        for fields in invalid {
+            resolve_error(&open.library, &rewritten(row, fields), "source_record").await;
+        }
+
+        let mut changed = row.fields.clone();
+        changed.get_mut(source::METADATA_POINTERS_KEY).unwrap()["/local_import/first_imported_at"] =
+            json!("2024-02-29");
+        let mut stale = source_records::properties(&source_id, row);
+        stale.insert(ROW_KEY.into(), json!(changed));
+        resolve_error(&open.library, &stale, "source_record").await;
+    }
+    // Artifact-only pointers cannot be attached to a View node. Tables with no
+    // selected pointers cannot gain even an empty metadata map.
+    let row = &rows["node"];
+    let mut fields = row.fields.clone();
+    fields.insert(
+        source::METADATA_POINTERS_KEY.into(),
+        json!({"/external_media/provider": "site-a"}),
+    );
+    resolve_error(&open.library, &rewritten(row, fields), "source_record").await;
+    for row in rows
+        .values()
+        .filter(|row| row.table.metadata_pointers().is_empty())
+    {
+        let mut fields = row.fields.clone();
+        fields.insert(source::METADATA_POINTERS_KEY.into(), json!({}));
+        resolve_error(&open.library, &rewritten(row, fields), "source_record").await;
+    }
+    for (name, column, invalid) in [
+        (
+            "artifact",
+            "ordinal",
+            vec![json!(true), json!("1"), json!(u64::MAX), json!([])],
+        ),
+        (
+            "artifact",
+            "original_filename",
+            vec![json!(1), json!({}), json!("embedded\0nul")],
+        ),
+        (
+            "alias",
+            "confidence",
+            vec![json!(false), json!("0.375"), json!([])],
+        ),
+        (
+            "artifact-source",
+            "rel_path_hash",
+            vec![json!(1), json!({})],
+        ),
+    ] {
+        let row = &rows[name];
+        for value in invalid {
+            let mut fields = row.fields.clone();
+            fields.insert(column.into(), value);
+            resolve_error(&open.library, &rewritten(row, fields), "source_record").await;
+        }
+    }
+    open.close().await;
+}
+
+#[tokio::test]
 async fn item_and_edge_records_reject_missing_fields_and_fingerprint_corruption() {
     let (_fixture, open, rows, graph) = imported_fixture().await;
     for (stored, original, derived, name, field) in [
@@ -1217,6 +1472,9 @@ fn limited_seeds(table: &str, missing: bool) -> Vec<Seed> {
                         .insert("blob_hash".into(), json!("cd".repeat(32)));
                 }
             }
+            "variant" if table == "artifact_blobs" => {
+                seed.fields.insert("artifact_id".into(), json!(2));
+            }
             _ => {}
         }
     }
@@ -1236,7 +1494,8 @@ async fn limit_skips_all_derived_edges_until_the_primary_endpoint_is_imported() 
         let rows = read_rows(&open, &seeds).await;
         let mut reports = open.reports();
         open.engine(true, Some(1)).run(&mut reports).await.unwrap();
-        assert_eq!(reports[table].skipped_endpoints, 3);
+        let expected_edges = if table == "taggings" { 1 } else { 3 };
+        assert_eq!(reports[table].skipped_endpoints, expected_edges);
         assert_eq!(reports[table].edges_created, 0);
         let items = imported_items(&open.library, &open.source.source_id, &rows).await;
         // Every derived endpoint is present. Only the primary endpoint lies
@@ -1270,17 +1529,10 @@ async fn limit_skips_all_derived_edges_until_the_primary_endpoint_is_imported() 
         let mut reports = open.reports();
         engine.run(&mut reports).await.unwrap();
         assert_eq!(reports[table].skipped_endpoints, 0);
-        assert_eq!(reports[table].edges_created, 3);
+        assert_eq!(reports[table].edges_created, expected_edges);
         let items = imported_items(&open.library, &open.source.source_id, &rows).await;
         let (name, expected): (&str, &[(&str, &str, &str, &str)]) = if table == "taggings" {
-            (
-                "tagging",
-                &[
-                    ("work", "scope", "trove:tagged", "tag"),
-                    ("work", "tag", "file-store:tag_scope", "scope"),
-                    ("work", "provider", "file-store:tag_provider", "provider"),
-                ],
-            )
+            ("tagging", &[("work", "scope", "trove:tagged", "tag")])
         } else {
             (
                 "blob-row",
@@ -1417,6 +1669,11 @@ async fn blob_pending(
                 } else {
                     Some(&primary)
                 },
+                &[
+                    ("work", items["work"].summary.id.clone()),
+                    ("variant", items["variant"].summary.id.clone()),
+                ]
+                .into(),
             )
             .unwrap();
         let ItemMutation::Link {

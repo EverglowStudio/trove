@@ -3,15 +3,15 @@
 use super::{
     Failure, Result, digest,
     mapping::ASSERTION_KEY,
-    source::{Row, TABLES},
+    source::{METADATA_POINTERS_KEY, Row, TABLES},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use trove_core::library::{ItemProperties, Library};
 use weft_core::items::{
-    ItemContentKind, ItemFilter, ItemMutation, ItemMutationResult, ItemPropertyDefinition,
-    ItemPropertyFilter, ItemPropertyMutation, ItemPropertyOperator, ItemPropertyValue, ItemQuery,
-    ItemQueryOrder, ItemQueryScope, ItemRef, ItemScalar, ItemSchemaCardinality,
+    ItemContentKind, ItemFilter, ItemMutation, ItemMutationResult, ItemPredicate,
+    ItemPropertyDefinition, ItemPropertyFilter, ItemPropertyMutation, ItemPropertyOperator,
+    ItemPropertyValue, ItemQuery, ItemQueryScope, ItemRef, ItemScalar, ItemSchemaCardinality,
     ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY,
 };
 
@@ -36,7 +36,7 @@ pub async fn initialize(library: &Library) -> Result<ItemMutationResult> {
     .map_err(|_| Failure("encoding"))?;
     let receipt = library
         .apply(
-            "file-store:schema:v4".into(),
+            "file-store:schema:v8".into(),
             None,
             vec![
                 ItemMutation::Create {
@@ -132,21 +132,22 @@ impl Anchor {
                 let page = library
                     .query(
                         ItemQuery {
-                            relations: Vec::new(),
-                            order: ItemQueryOrder::ScopeDefault,
                             scope: ItemQueryScope::Children {
                                 parent: parent.clone(),
                                 relation: relation.clone(),
                             },
-                            filter: ItemFilter::default(),
-                            edge_filter: ItemFilter {
-                                types: Vec::new(),
-                                properties: vec![ItemPropertyFilter {
-                                    path: vec![ASSERTION_KEY.into()],
-                                    operator: ItemPropertyOperator::Eq,
-                                    value: ItemScalar::String(assertion.clone()),
-                                }],
+                            predicate: ItemPredicate::ScopeEdge {
+                                predicate: ItemFilter {
+                                    types: Vec::new(),
+                                    properties: vec![ItemPropertyFilter {
+                                        path: vec![ASSERTION_KEY.into()],
+                                        operator: ItemPropertyOperator::Eq,
+                                        value: ItemScalar::String(assertion.clone()),
+                                    }],
+                                }
+                                .into(),
                             },
+                            order: Vec::new(),
                         },
                         String::new(),
                         2,
@@ -207,11 +208,37 @@ impl Record {
             .find(|table| table.name == record.table)
             .ok_or(Failure("source_record"))?;
         let columns = table.columns();
+        let allowed_pointers = table.metadata_pointers();
+        // v8 always saves this map for supported tables, even when every selected
+        // pointer is absent. Other tables must retain only their scalar columns.
+        let valid_pointers = match record.fields.get(METADATA_POINTERS_KEY) {
+            None => allowed_pointers.is_empty(),
+            Some(Value::Object(pointers)) if !allowed_pointers.is_empty() => {
+                pointers.iter().all(|(pointer, value)| {
+                    allowed_pointers
+                        .iter()
+                        .any(|(allowed, _)| *allowed == pointer.as_str())
+                        && !value.is_array()
+                        && !value.is_object()
+                        && value.as_str().is_none_or(|text| !text.contains('\0'))
+                })
+            }
+            _ => false,
+        };
         if record.source_id.is_empty()
-            || record.fields.len() != columns.len()
-            || columns
-                .iter()
-                .any(|(column, _)| !record.fields.contains_key(*column))
+            || record.fields.len() != columns.len() + usize::from(!allowed_pointers.is_empty())
+            || !valid_pointers
+            || columns.iter().any(|(column, kind)| {
+                record.fields.get(*column).is_none_or(|value| {
+                    !value.is_null()
+                        && !match *kind {
+                            "i" => value.is_i64(),
+                            "r" => value.as_f64().is_some_and(f64::is_finite),
+                            "t" | "b" => value.as_str().is_some_and(|text| !text.contains('\0')),
+                            _ => false,
+                        }
+                })
+            })
             || table
                 .field_key(&record.fields)
                 .map_err(|_| Failure("source_record"))?
