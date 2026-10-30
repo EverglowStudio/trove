@@ -637,6 +637,431 @@ async fn vq1_rejects_cross_artifact_variant_ownership() {
     open.close().await;
 }
 
+fn provider_boundary_seeds() -> Vec<Seed> {
+    // Synthetic values exercise the evidenced local Work / drive Artifact
+    // ownership model; they are not a reconstruction of production rows.
+    let mut seeds = vec![
+        seed(
+            "local-work",
+            "resources",
+            json!({
+                "id":1,"provider_id":"local","stable_key":"path:local-image.jpg"
+            }),
+        ),
+        seed(
+            "remote-work",
+            "resources",
+            json!({
+                "id":2,"provider_id":"drive","stable_key":"remote-image"
+            }),
+        ),
+        seed("shared-blob", "blobs", json!({"size_bytes":4096})),
+    ];
+    for (id, artifact, variant, work, provider) in [
+        (1, "local-artifact", "local-variant", 1, Some("drive")),
+        (2, "same-artifact", "same-variant", 2, Some("drive")),
+        (3, "absent-artifact", "absent-variant", 2, None),
+    ] {
+        let mut metadata = json!({
+            "external_media": {
+                "identity": {
+                    "provider_item_id":format!("external-work-{id}"),
+                    "provider_file_id":format!("external-file-{id}")
+                },
+                "media":{"index":6,"local_filename":"external-leaf.jpg"}
+            },
+            "local_import": {
+                "first_imported_at":"1970-01-01T00:00:00Z",
+                "last_imported_at":"1970-01-01T00:00:01Z",
+                "filesystem":{"source_created_time_ns":-1,"source_modified_time_ns":1_000_000}
+            }
+        });
+        if let Some(provider) = provider {
+            metadata["external_media"]["provider"] = json!(provider);
+        }
+        seeds.push(seed(
+            artifact,
+            "artifacts",
+            json!({
+                "id":id,"resource_id":work,"kind":"image","asset_key":artifact,
+                "ordinal":42,"original_filename":format!("generic-{id}.jpg"),
+                "mime_type":"IMAGE/JPEG; charset=binary","metadata_json":metadata
+            }),
+        ));
+        seeds.push(seed(variant, "artifact_variants", json!({
+            "id":id,"artifact_id":id,"variant_key":variant,
+            "provider_file_id":format!("variant-file-{id}"),"mime_type":"IMAGE/PNG; codec=fixture"
+        })));
+    }
+    for (id, name, artifact, variant, role) in [
+        (1, "mismatch-original", 1, None, "original"),
+        (2, "mismatch-variant", 1, Some(1), "content"),
+        (3, "same-provider", 2, Some(2), "primary"),
+        (4, "absent-provider", 3, Some(3), "primary"),
+        (5, "mismatch-cover", 1, None, "cover"),
+        (6, "mismatch-preview", 1, None, "preview"),
+        (7, "mismatch-sidecar", 1, None, "sidecar"),
+    ] {
+        seeds.push(seed(
+            name,
+            "artifact_blobs",
+            json!({
+                "id":id,"artifact_id":artifact,"variant_id":variant,
+                "role":role,"imported_at":"2026-10-30T00:00:00Z"
+            }),
+        ));
+    }
+    seeds
+}
+
+#[tokio::test]
+async fn provider_mismatch_preserves_library_owners_and_full_retry_after_reopen() {
+    let fixture = Fixture::new().await;
+    let seeds = provider_boundary_seeds();
+    insert_seeds(&fixture, &seeds).await;
+    let open = fixture.open(false).await;
+    let rows = read_rows(&open, &seeds).await;
+    let mut reports = open.reports();
+    open.engine(true, None).run(&mut reports).await.unwrap();
+    assert_eq!(reports["artifact_blobs"].selected, 7);
+    assert_eq!(reports["artifact_blobs"].edges_created, 17);
+    assert!(reports.values().all(|report| report.skipped_endpoints == 0));
+    let items = imported_items(&open.library, &open.source.source_id, &rows).await;
+    assert_eq!(items.len(), 9);
+    assert_eq!(items["local-work"].properties[SOURCE_PROVIDER], "local");
+    assert_eq!(items["remote-work"].properties[SOURCE_PROVIDER], "drive");
+    assert_ne!(
+        items["local-work"].summary.id,
+        items["remote-work"].summary.id
+    );
+    // Every entity retains its complete allowlisted row and fingerprint.
+    for (name, item) in &items {
+        check_record(
+            &source_records::resolve(&open.library, &item.properties)
+                .await
+                .unwrap(),
+            &open.source.source_id,
+            &rows[name],
+        );
+    }
+    for (id, artifact, variant, work, provider) in [
+        (
+            1,
+            "local-artifact",
+            "local-variant",
+            "local-work",
+            Some("drive"),
+        ),
+        (
+            2,
+            "same-artifact",
+            "same-variant",
+            "remote-work",
+            Some("drive"),
+        ),
+        (3, "absent-artifact", "absent-variant", "remote-work", None),
+    ] {
+        let properties = &items[artifact].properties;
+        assert_eq!(
+            properties.get(SOURCE_PROVIDER),
+            provider.map(|value| json!(value)).as_ref()
+        );
+        assert_eq!(properties[MEDIA_KIND], "image");
+        assert_eq!(properties[MEDIA_MIME], "image/jpeg");
+        assert_eq!(properties[MEDIA_ROLE], "unknown");
+        assert_eq!(properties[PAGE_ORDINAL], 7);
+        assert!(!properties.contains_key(DISPLAY_UNIT_REF));
+        for (field, value) in [
+            (TimeField::FirstImport, 0),
+            (TimeField::LatestImport, 1_000),
+            (TimeField::FilesystemBirth, -1),
+            (TimeField::FilesystemMtime, 1),
+        ] {
+            assert_eq!(properties[field.property()], value);
+        }
+        let presentation: PresentationFacts =
+            serde_json::from_value(properties[PRESENTATION_FACTS].clone()).unwrap();
+        assert_eq!(
+            presentation,
+            PresentationFacts {
+                original_name: Some(format!("generic-{id}.jpg")),
+                provider_work_id: Some(format!("external-work-{id}")),
+                provider_file_id: Some(format!("external-file-{id}")),
+                raw_kind: Some("image".into()),
+                mime_observations: vec![MimeObservation {
+                    raw: "IMAGE/JPEG; charset=binary".into(),
+                    source_record: FactOrigin {
+                        source_key: properties[SOURCE_KEY].as_str().unwrap().into(),
+                        field: "mime_type".into(),
+                    },
+                }],
+                ..PresentationFacts::default()
+            }
+        );
+        let variant_properties = &items[variant].properties;
+        let variant_presentation: PresentationFacts =
+            serde_json::from_value(variant_properties[PRESENTATION_FACTS].clone()).unwrap();
+        assert_eq!(
+            variant_presentation,
+            PresentationFacts {
+                provider_file_id: Some(format!("variant-file-{id}")),
+                mime_observations: vec![MimeObservation {
+                    raw: "IMAGE/PNG; codec=fixture".into(),
+                    source_record: FactOrigin {
+                        source_key: variant_properties[SOURCE_KEY].as_str().unwrap().into(),
+                        field: "mime_type".into(),
+                    },
+                }],
+                ..PresentationFacts::default()
+            }
+        );
+        assert_eq!(variant_properties[MEDIA_MIME], "image/png");
+        assert_eq!(variant_properties[MEDIA_ROLE], "unknown");
+        let edge = query_edge(
+            &open.library,
+            &items[work].summary.id,
+            "file-store:artifact",
+            &assertion(&open.source.source_id, &rows[artifact], "resource"),
+        )
+        .await;
+        assert_eq!(edge.child, items[artifact].summary.id);
+        let edge = query_edge(
+            &open.library,
+            &items[artifact].summary.id,
+            "file-store:variant",
+            &assertion(&open.source.source_id, &rows[variant], "variant"),
+        )
+        .await;
+        assert_eq!(edge.child, items[variant].summary.id);
+    }
+    let mut saved_edges = Vec::new();
+    for (name, artifact, work, variant, role, mime, ordinal) in [
+        (
+            "mismatch-original",
+            "local-artifact",
+            "local-work",
+            None,
+            "primary",
+            "image/jpeg",
+            None,
+        ),
+        (
+            "mismatch-variant",
+            "local-artifact",
+            "local-work",
+            Some("local-variant"),
+            "primary",
+            "image/png",
+            None,
+        ),
+        (
+            "same-provider",
+            "same-artifact",
+            "remote-work",
+            Some("same-variant"),
+            "primary",
+            "image/png",
+            Some(7),
+        ),
+        (
+            "absent-provider",
+            "absent-artifact",
+            "remote-work",
+            Some("absent-variant"),
+            "primary",
+            "image/png",
+            Some(7),
+        ),
+        (
+            "mismatch-cover",
+            "local-artifact",
+            "local-work",
+            None,
+            "cover",
+            "image/jpeg",
+            None,
+        ),
+        (
+            "mismatch-preview",
+            "local-artifact",
+            "local-work",
+            None,
+            "preview",
+            "image/jpeg",
+            None,
+        ),
+        (
+            "mismatch-sidecar",
+            "local-artifact",
+            "local-work",
+            None,
+            "sidecar",
+            "image/jpeg",
+            None,
+        ),
+    ] {
+        let binding = query_edge(
+            &open.library,
+            &items[artifact].summary.id,
+            "file-store:blob",
+            &assertion(&open.source.source_id, &rows[name], "blob"),
+        )
+        .await;
+        assert_eq!(binding.parent, items[artifact].summary.id);
+        assert_eq!(binding.child, items["shared-blob"].summary.id);
+        let properties = &binding.properties;
+        assert_eq!(
+            properties[SOURCE_PROVIDER],
+            items[work].properties[SOURCE_PROVIDER]
+        );
+        assert_eq!(properties[DISPLAY_UNIT_REF], items[work].summary.id);
+        assert_eq!(properties[MEDIA_KIND], "image");
+        assert_eq!(properties[MEDIA_MIME], mime);
+        assert_eq!(properties[MEDIA_ROLE], role);
+        assert_eq!(
+            properties.get(PAGE_ORDINAL),
+            ordinal.map(|value| json!(value)).as_ref()
+        );
+        assert!(properties.contains_key(TimeField::BindingImported.property()));
+        assert!(!properties.contains_key(TimeField::FirstImport.property()));
+        check_record(
+            &source_records::resolve(&open.library, properties)
+                .await
+                .unwrap(),
+            &open.source.source_id,
+            &rows[name],
+        );
+        let presentation: PresentationFacts =
+            serde_json::from_value(properties[PRESENTATION_FACTS].clone()).unwrap();
+        assert_eq!(
+            presentation.work_ref.as_deref(),
+            Some(items[work].summary.id.as_str())
+        );
+        assert_eq!(
+            presentation.artifact_ref.as_deref(),
+            Some(items[artifact].summary.id.as_str())
+        );
+        assert_eq!(
+            presentation.variant_ref.as_deref(),
+            variant.map(|name| items[name].summary.id.as_str())
+        );
+        assert_eq!(
+            presentation.binding_key.as_deref(),
+            properties[SOURCE_KEY].as_str()
+        );
+        assert_eq!(presentation.raw_role.as_deref(), rows[name].text("role"));
+        assert_eq!(presentation.raw_kind.as_deref(), Some("image"));
+        assert_eq!(
+            presentation.original_name.as_deref(),
+            rows[artifact].text("original_filename")
+        );
+        assert!(presentation.artifact_source_key.is_none());
+        if work == "local-work" {
+            assert!(presentation.provider_work_id.is_none());
+            assert!(presentation.provider_file_id.is_none());
+        } else {
+            assert_eq!(
+                presentation.provider_work_id.as_deref(),
+                rows[artifact]
+                    .metadata("/external_media/identity/provider_item_id")
+                    .and_then(Value::as_str)
+            );
+            assert_eq!(
+                presentation.provider_file_id.as_deref(),
+                rows[variant.unwrap()].text("provider_file_id")
+            );
+        }
+        let expected_mime: Vec<_> = variant
+            .into_iter()
+            .chain(std::iter::once(artifact))
+            .map(|owner| MimeObservation {
+                raw: rows[owner].required_text("mime_type").unwrap().into(),
+                source_record: FactOrigin {
+                    source_key: items[owner].properties[SOURCE_KEY].as_str().unwrap().into(),
+                    field: "mime_type".into(),
+                },
+            })
+            .collect();
+        assert_eq!(presentation.mime_observations, expected_mime);
+        let derived = query_edge(
+            &open.library,
+            &items[work].summary.id,
+            WORK_FILE_RELATION,
+            &assertion(&open.source.source_id, &rows[name], "work_file"),
+        )
+        .await;
+        assert_eq!(derived.child, binding.child);
+        check_record(
+            &source_records::resolve(&open.library, &derived.properties)
+                .await
+                .unwrap(),
+            &open.source.source_id,
+            &rows[name],
+        );
+        saved_edges.extend([binding, derived]);
+        if let Some(variant) = variant {
+            let edge = query_edge(
+                &open.library,
+                &items[variant].summary.id,
+                "file-store:variant_blob",
+                &assertion(&open.source.source_id, &rows[name], "variant_blob"),
+            )
+            .await;
+            assert_eq!(edge.child, items["shared-blob"].summary.id);
+            saved_edges.push(edge);
+        }
+    }
+    let before = open.library.state().await.unwrap();
+    assert_eq!(before.pending, 0);
+    assert!(open.journal.next_pending().await.unwrap().is_none());
+    open.close().await;
+    let open = fixture.open(true).await;
+    // Both the complete write retry and audit must traverse every selected row.
+    for write in [true, false] {
+        let mut retry = open.reports();
+        open.engine(write, None).run(&mut retry).await.unwrap();
+        for report in retry.values() {
+            assert_eq!(report.selected, report.source_total);
+            assert_eq!(report.rows_resumed, 0);
+            assert_eq!(report.entities_created, 0);
+            assert_eq!(report.edges_created, 0);
+            assert_eq!(report.skipped_endpoints, 0);
+        }
+        assert_eq!(
+            retry
+                .values()
+                .map(|report| report.entities_reused)
+                .sum::<u64>(),
+            9
+        );
+        assert_eq!(retry["artifact_blobs"].edges_reused, 17);
+        let state = open.library.state().await.unwrap();
+        assert_eq!(state.item_count, before.item_count);
+        assert_eq!(state.edge_count, before.edge_count);
+        assert_eq!(state.pending, 0);
+        assert!(open.journal.next_pending().await.unwrap().is_none());
+        let reopened = imported_items(&open.library, &open.source.source_id, &rows).await;
+        assert_eq!(reopened.len(), items.len());
+        for (name, item) in &items {
+            assert_eq!(reopened[name].summary.id, item.summary.id);
+            assert_eq!(reopened[name].properties, item.properties);
+        }
+        for edge in &saved_edges {
+            let reopened = query_edge(
+                &open.library,
+                &edge.parent,
+                &edge.relation,
+                edge.properties[mapping::ASSERTION_KEY].as_str().unwrap(),
+            )
+            .await;
+            assert_eq!(reopened.id, edge.id);
+            assert_eq!(reopened.child, edge.child);
+            assert_eq!(reopened.properties, edge.properties);
+        }
+    }
+    open.close().await;
+}
+
 #[tokio::test]
 async fn vq3_rejects_v5_pending_without_rewriting_or_applying_it() {
     let fixture = Fixture::new().await;
