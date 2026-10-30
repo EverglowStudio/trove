@@ -451,16 +451,19 @@ pub async fn page(
     after: String,
     limit: u32,
 ) -> Result<ViewPage> {
-    Ok(library
-        .views()?
-        .page(ViewPageRequest {
-            view: selection.plan.definition.identity.clone(),
-            directory: selection.directory.clone(),
-            generation: Some(selection.plan.generation.clone()),
-            after,
-            limit,
-        })
-        .await?)
+    Ok(Views::new(
+        library,
+        presets::registry()?,
+        vec![selection.plan.definition.clone()],
+    )?
+    .page(ViewPageRequest {
+        view: selection.plan.definition.identity.clone(),
+        directory: selection.directory.clone(),
+        generation: Some(selection.plan.generation.clone()),
+        after,
+        limit,
+    })
+    .await?)
 }
 
 pub fn directory(entry: &ViewEntry) -> Result<DirectoryKey> {
@@ -471,17 +474,20 @@ pub fn directory(entry: &ViewEntry) -> Result<DirectoryKey> {
 }
 
 pub async fn child(library: &Library, selection: &Selection, name: &str) -> Result<Selection> {
-    let entry = library
-        .views()?
-        .lookup(ViewLookupRequest {
-            view: selection.plan.definition.identity.clone(),
-            directory: selection.directory.clone(),
-            generation: selection.plan.generation.clone(),
-            name: name.into(),
-        })
-        .await?
-        .entry
-        .ok_or("product child not found")?;
+    let entry = Views::new(
+        library,
+        presets::registry()?,
+        vec![selection.plan.definition.clone()],
+    )?
+    .lookup(ViewLookupRequest {
+        view: selection.plan.definition.identity.clone(),
+        directory: selection.directory.clone(),
+        generation: selection.plan.generation.clone(),
+        name: name.into(),
+    })
+    .await?
+    .entry
+    .ok_or("product child not found")?;
     Ok(Selection {
         plan: selection.plan.clone(),
         directory: directory(&entry)?,

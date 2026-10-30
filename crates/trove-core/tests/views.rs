@@ -966,7 +966,7 @@ async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
 }
 
 #[test]
-fn explicit_provider_threshold_and_complete_work_priority_are_separate_policies() {
+fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     for threshold in [500, 800] {
         assert!(!split_group(u64::from(threshold - 1), threshold));
         assert!(!split_group(u64::from(threshold), threshold));
@@ -979,6 +979,11 @@ fn explicit_provider_threshold_and_complete_work_priority_are_separate_policies(
     let Operation::Branch { branches, .. } = next.operation else {
         panic!()
     };
+    assert_eq!(branches[0].id, "video");
+    assert!(matches!(
+        branches[0].next.operation,
+        Operation::ExpandWork { .. }
+    ));
     let Operation::Branch {
         branches,
         directories: false,
@@ -993,12 +998,197 @@ fn explicit_provider_threshold_and_complete_work_priority_are_separate_policies(
     ));
     assert!(matches!(
         branches[1].next.operation,
-        Operation::Adaptive {
-            threshold: 800,
-            count_unit: ResultUnit::Work,
-            ..
-        }
+        Operation::Members { .. }
     ));
+}
+
+#[tokio::test]
+async fn builtin_date_type_keeps_video_files_and_other_works_direct_above_800() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("builtin-lists.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "builtin-lists");
+    initialize(&library).await;
+    let file = library
+        .apply("file".into(), None, vec![composite::file()])
+        .await
+        .unwrap()
+        .created_items["file"]
+        .clone();
+    for (branch, kind) in [("video", MediaKind::Video), ("other", MediaKind::Image)] {
+        let mut bindings = std::collections::BTreeMap::new();
+        for start in (0..801).step_by(50) {
+            let end = (start + 50).min(801);
+            let mut records = Vec::new();
+            for index in start..end {
+                let source = SourceFacts {
+                    provider: Some("fixture".into()),
+                    key: format!("{branch}-{index}"),
+                };
+                records.push(item(
+                    &format!("{branch}-{index:04}"),
+                    fact_properties(&Facts {
+                        source: Some(source.clone()),
+                        media: Some(MediaFacts {
+                            kind,
+                            mime: None,
+                            role: MediaRole::Primary,
+                            display_unit_ref: None,
+                            page_ordinal: None,
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                    vec![WORK_TYPE.into()],
+                    &format!("w-{index}"),
+                ));
+                records.push(item(
+                    "artifact",
+                    fact_properties(&Facts {
+                        source: Some(source),
+                        times: vec![normalize_time(
+                            TimeField::FirstImport,
+                            Some(TimeInput::Text("2026-08-31".into())),
+                            FactOrigin {
+                                source_key: format!("{branch}-{index}"),
+                                field: "first_imported_at".into(),
+                            },
+                            None,
+                        )],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                    vec!["fixture:artifact".into()],
+                    &format!("a-{index}"),
+                ));
+            }
+            let ids = library
+                .apply(format!("{branch}-records-{start}"), None, records)
+                .await
+                .unwrap()
+                .created_items;
+            let mut links = Vec::new();
+            for index in start..end {
+                let work = &ids[&format!("w-{index}")];
+                let artifact = &ids[&format!("a-{index}")];
+                links.push(link(
+                    &format!("wa-{index}"),
+                    work,
+                    artifact,
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ));
+                links.push(link(
+                    &format!("af-{index}"),
+                    artifact,
+                    &file,
+                    presets::FILE_RELATION,
+                    fact_properties(&Facts {
+                        media: Some(MediaFacts {
+                            kind,
+                            mime: None,
+                            role: MediaRole::Primary,
+                            display_unit_ref: Some(work.clone()),
+                            page_ordinal: Some(1),
+                        }),
+                        presentation: Some(PresentationFacts {
+                            original_name: Some("original.bin".into()),
+                            work_ref: Some(work.clone()),
+                            artifact_ref: Some(artifact.clone()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ));
+            }
+            let edges = library
+                .apply(format!("{branch}-links-{start}"), None, links)
+                .await
+                .unwrap()
+                .created_edges;
+            for index in start..end {
+                bindings.insert(
+                    ids[&format!("w-{index}")].clone(),
+                    edges[&format!("af-{index}")].clone(),
+                );
+            }
+        }
+        // Exercise the product registry and its complete built-in date/type path.
+        let views = library.views().unwrap();
+        let plan = views.open(&presets::date_type().identity).await.unwrap();
+        let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+        assert_eq!(days.entries.len(), 1);
+        assert_eq!(days.entries[0].name, "2026-08-31");
+        let types = page(
+            &views,
+            &plan,
+            directory(&days.entries[0]),
+            String::new(),
+            128,
+        )
+        .await;
+        let selected = directory(types.entries.iter().find(|row| row.name == branch).unwrap());
+        let mut seen = BTreeSet::new();
+        let mut after = String::new();
+        for page_index in 0..7 {
+            let current = page(&views, &plan, selected.clone(), after.clone(), 128).await;
+            assert_eq!(
+                current.entries.len(),
+                if page_index == 6 { 33 } else { 128 }
+            );
+            assert_eq!(current.has_more, page_index < 6);
+            for entry in &current.entries {
+                let work = if branch == "video" {
+                    let EntryIdentity::Representation {
+                        work,
+                        binding,
+                        file: actual,
+                        ..
+                    } = &entry.identity
+                    else {
+                        panic!("built-in video must list bindings directly");
+                    };
+                    assert_eq!(bindings.get(work), Some(binding));
+                    assert_eq!(actual, &file);
+                    assert_eq!(
+                        entry.name,
+                        stable_pair_name("original.bin", work, binding).unwrap()
+                    );
+                    assert!(matches!(entry.target, ViewTarget::File { .. }));
+                    work.clone()
+                } else {
+                    assert!(matches!(entry.target, ViewTarget::Directory { .. }));
+                    let work = name_identity(&entry.name).unwrap();
+                    assert!(bindings.contains_key(&work));
+                    work
+                };
+                assert!(seen.insert(work));
+            }
+            let last = current.entries.last().unwrap();
+            assert_eq!(
+                views
+                    .lookup(ViewLookupRequest {
+                        view: plan.definition.identity.clone(),
+                        directory: selected.clone(),
+                        generation: plan.generation.clone(),
+                        name: last.name.clone(),
+                    })
+                    .await
+                    .unwrap()
+                    .entry
+                    .as_ref(),
+                Some(last)
+            );
+            if current.has_more {
+                assert_ne!(current.through, after);
+                after = current.through;
+            }
+        }
+        assert_eq!(seen, bindings.into_keys().collect::<BTreeSet<_>>());
+    }
+    drop(library);
+    owner.close().await.unwrap();
 }
 
 #[tokio::test]

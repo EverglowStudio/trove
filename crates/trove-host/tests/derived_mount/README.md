@@ -10,11 +10,12 @@ Each case initializes a new Trove library and a fresh mount catalog, imports two
 small files through Management and the actual local-import process, and verifies
 the resulting CAS bytes. Metadata fixtures use that library's existing Owner.
 The mount registers the real `mount::derived::Namespace` with that same Owner.
-Only built-in `native` and `date_type` plans and their actual `DirectoryKey`s are
-published through the product adapter. No replacement namespace or frozen member
-vector supplies mounted content.
+Built-in `native` and `date_type` plans and their actual `DirectoryKey`s are
+published through the product adapter. The failure case uses an explicitly named
+custom plan with the existing count operation to force candidate SQL validation.
+No replacement namespace or frozen member vector supplies mounted content.
 
-The adaptive/failure Work fixture creates records and complete Artifact/File
+The stable-list/failure Work fixture creates records and complete Artifact/File
 binding facts inside one transaction on the host's existing Owner/Store. The
 first bounded Item batch supplies canonical IDs; the second writes
 `display_unit_ref` and presentation Work/Artifact references together with the
@@ -24,7 +25,7 @@ No incomplete binding or intermediate generation is published. The source-tree
 fixture does not use this Work/binding helper.
 
 Each Work fixture keeps the exact Artifact/File binding Edge ID from its mutation
-receipt. Both adaptive deletions unlink that binding and tombstone the Work in
+receipt. Both stable-list deletions unlink that binding and tombstone the Work in
 the same Item command: its live `trove:display_unit_ref` cannot reference a deleted
 Work. The retained-input checks still require the old unvisited Work, its binding
 and its original File metadata after that real deletion. Schema validation stays
@@ -32,9 +33,11 @@ enabled, and neither the Artifact nor the shared File is deleted.
 
 The three independent cases are:
 
-- `actual_product_lazy_799_800_801_800_retained_and_reopen`: real OS listings at
-  799, 800, 801 and 800; flat/grouped negative-cache transitions; cold native
-  members updated/deleted after retention; exact old negative lookups; real
+- `actual_product_stable_list_799_800_801_800_retained_and_reopen` (case
+  `stable-list`): real OS listings of direct Work members at 799, 800, 801 and 800,
+  with stable paths throughout; exact current lookups reject deleted/old names
+  and read new/renamed members; cold native members updated/deleted after
+  retention; exact old negative lookups; real
   directory leases and partial Darwin enumeration across cutovers; explicit
   cross-generation `InvalidDirectoryCookie`; an old File FD that preserves its
   inode and original bytes while current paths read replacement CAS content.
@@ -47,12 +50,23 @@ The three independent cases are:
   `normalize::source_directory_components`. The indexed String/Many array and
   full path are written in one Create and remain below the 16 KiB property budget.
 - `actual_product_failed_candidate_keeps_current_and_typed_failure`: a selected
-  work directory below the built-in Adaptive node forces real SQL validation.
+  work directory in `fixture:required-date-index` forces real SQL validation.
+  This custom plan wraps the date/type tree with an explicit `Operation::Adaptive`
+  node whose count covers the two-member fixture. Built-in date/type lists have
+  no count-dependent layout or candidate-validation requirement.
   Removing its required FirstImport index definition makes candidate preparation
   fail. The scheduler must publish `ItemError::PropertyNotIndexed` on
   `derived_failure`, keep the current saved binding and allow real OS reads and
   retained pages. Restoring the definition must permit refresh and clear the
   typed failure.
+
+The date/type preset always lists video bindings directly and generic other Work
+directories directly, including above 800 members. Explicit date/type, native
+creator and source-tree organization remain intact. The 799/800/801/800 workload
+exercises paged CRUD and generation changes; it no longer expects provider/creator
+directories to appear or disappear at a count boundary. Shared fixture page and
+lookup helpers use each selection's saved definition for both built-in plans and
+the explicit failure plan.
 
 The failure case also exercises first publication through the product's single
 owned host call: an actual authoritative directory occupies the requested name,

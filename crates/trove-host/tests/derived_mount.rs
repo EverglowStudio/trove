@@ -50,8 +50,8 @@ fn record(run: &Path, event: &str, value: serde_json::Value) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central only: matching local-import and signed/enabled isolated weftvq3 FSKit"]
-async fn actual_product_lazy_799_800_801_800_retained_and_reopen() {
-    harness::run(harness::Case::Adaptive).await.unwrap();
+async fn actual_product_stable_list_799_800_801_800_retained_and_reopen() {
+    harness::run(harness::Case::StableList).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

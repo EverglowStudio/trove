@@ -15,8 +15,12 @@ use std::{
     time::Duration,
 };
 use trove_core::library::{
-    ItemMutation, ItemRef, ItemScalar,
-    views::{ViewEntry, ViewTarget, presets},
+    ItemMutation, ItemRef,
+    views::{
+        Node, Operation, ResultUnit, ViewEntry, ViewTarget, Views,
+        names::{NameTemplate, NameToken},
+        presets,
+    },
 };
 use trove_host::mount::derived::{self, Publication};
 use weft_mount_bridge::{self as wire, MountService};
@@ -56,6 +60,46 @@ async fn date_selection(fixture: &Fixture) -> Result<Selection> {
         &[fixture::DAY, "other"],
     )
     .await
+}
+
+async fn failure_selection(fixture: &Fixture) -> Result<Selection> {
+    let mut definition = presets::date_type();
+    definition.identity.id = "fixture:required-date-index".into();
+    // The two-member failure fixture explicitly exercises the supported custom
+    // count operation. Its selected child requires the FirstImport SQL index
+    // during prepare, independently of the built-in list layout.
+    definition.tree = Node {
+        id: "failure:required-index".into(),
+        operation: Operation::Adaptive {
+            threshold: 2,
+            count_unit: ResultUnit::Work,
+            flat: Box::new(definition.tree),
+            split: Box::new(Node {
+                id: "failure:overflow-files".into(),
+                operation: Operation::ExpandWork {
+                    policy: presets::representations(),
+                    name: NameTemplate {
+                        tokens: vec![NameToken::WorkLeaf],
+                        separator: " ".into(),
+                    },
+                },
+            }),
+        },
+    };
+    let views = Views::new(
+        &fixture.library,
+        presets::registry()?,
+        vec![definition.clone()],
+    )?;
+    let plan = views.open(&definition.identity).await?;
+    let mut selection = Selection {
+        directory: plan.root.clone(),
+        plan,
+    };
+    for name in [fixture::DAY, "other"] {
+        selection = fixture::child(&fixture.library, &selection, name).await?;
+    }
+    Ok(selection)
 }
 
 async fn native_selection(fixture: &Fixture) -> Result<Selection> {
@@ -122,7 +166,6 @@ pub async fn publish(
 #[derive(Clone)]
 struct Layout {
     root: BTreeSet<String>,
-    nested: Option<(String, BTreeSet<String>)>,
     selection: Selection,
     works: Vec<ViewEntry>,
 }
@@ -131,46 +174,23 @@ async fn layout(fixture: &Fixture, count: usize) -> Result<Layout> {
     let selection = date_selection(fixture).await?;
     let roots = fixture::entries(&fixture.library, &selection).await?;
     let root: BTreeSet<_> = roots.iter().map(|entry| entry.name.clone()).collect();
-    if count <= 800 {
-        check(
-            root.len() == count
-                && roots
-                    .iter()
-                    .all(|entry| matches!(entry.target, ViewTarget::Directory { .. })),
-            "flat product count differs",
-        )?;
-        Ok(Layout {
-            root,
-            nested: None,
-            selection,
-            works: roots,
-        })
-    } else {
-        check(
-            roots.len() == 1,
-            "adaptive product did not produce exactly one provider group",
-        )?;
-        let selection = Selection {
-            plan: selection.plan,
-            directory: fixture::directory(&roots[0])?,
-        };
-        let works = fixture::entries(&fixture.library, &selection).await?;
-        check(works.len() == count, "grouped product count differs")?;
-        Ok(Layout {
-            root,
-            nested: Some((
-                roots[0].name.clone(),
-                works.iter().map(|entry| entry.name.clone()).collect(),
-            )),
-            selection,
-            works,
-        })
-    }
+    check(
+        root.len() == count
+            && roots
+                .iter()
+                .all(|entry| matches!(entry.target, ViewTarget::Directory { .. })),
+        "direct product member count differs",
+    )?;
+    Ok(Layout {
+        root,
+        selection,
+        works: roots,
+    })
 }
 
 async fn verify_layout(native: &Native, layout: &Layout, count: usize, run: &Path) -> Result<()> {
-    let path = native.path.join("adaptive");
-    let root = native.root(&native.current("adaptive").await?).await?;
+    let path = native.path.join("stable-list");
+    let root = native.root(&native.current("stable-list").await?).await?;
     let expected = layout.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         check(
@@ -183,20 +203,13 @@ async fn verify_layout(native: &Native, layout: &Layout, count: usize, run: &Pat
             syscalls::listing_fd(&directory)? == expected.root,
             "OS root mixed product generations",
         )?;
-        if let Some((name, members)) = expected.nested {
-            // Child lookup is relative to the same root FD, not a second live link.
-            check(
-                syscalls::listing_fd(&syscalls::open_child(&directory, &name)?)? == members,
-                "OS grouped enumeration mixed product generations",
-            )?;
-        }
         Ok(())
     })
     .await??;
     record(
         run,
-        "adaptive-layout",
-        json!({"members":count,"grouped":layout.nested.is_some(),"actual_os_enumeration":true}),
+        "stable-list-layout",
+        json!({"members":count,"direct_members":true,"actual_os_enumeration":true}),
     )
 }
 
@@ -250,7 +263,7 @@ struct Enumeration {
 }
 
 async fn enumeration(native: &Native, layout: &Layout) -> Result<Enumeration> {
-    let generation = native.current("adaptive").await?;
+    let generation = native.current("stable-list").await?;
     let root = native.root(&generation).await?;
     let lease = native.begin(&root).await?;
     let first = native
@@ -262,7 +275,7 @@ async fn enumeration(native: &Native, layout: &Layout) -> Result<Enumeration> {
             lease_id: Some(lease.clone()),
         })
         .await?;
-    let path = native.path.join("adaptive");
+    let path = native.path.join("stable-list");
     let (os, os_prefix) = tokio::task::spawn_blocking(move || -> Result<_> {
         let os = File::open(path)?;
         let prefix = syscalls::chunk(&os)?.ok_or("OS directory unexpectedly empty")?;
@@ -281,7 +294,7 @@ async fn enumeration(native: &Native, layout: &Layout) -> Result<Enumeration> {
 }
 
 async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Result<()> {
-    let next = native.current("adaptive").await?;
+    let next = native.current("stable-list").await?;
     check(
         next.binding.generation_id != old.generation.binding.generation_id,
         "cutover did not change generation",
@@ -428,7 +441,7 @@ pub async fn exercise(
     prepared: Prepared,
     run: &Path,
 ) -> Result<Reopen> {
-    let old_date = publish(native, &prepared.date, "adaptive", run).await?;
+    let old_date = publish(native, &prepared.date, "stable-list", run).await?;
     let old_native = publish(native, &prepared.native, "native", run).await?;
     let old_layout = layout(fixture, 799).await?;
     verify_layout(native, &old_layout, 799, run).await?;
@@ -455,7 +468,7 @@ pub async fn exercise(
     let first_work = fixture::work_entry(&old_layout.works, &prepared.units[0])?.clone();
     let first_file =
         fixture::file_entry(&fixture.library, &old_layout.selection, &first_work).await?;
-    let first_relative = PathBuf::from("adaptive")
+    let first_relative = PathBuf::from("stable-list")
         .join(&first_work.name)
         .join(&first_file.name);
     let opened_path = native.path.join(&first_relative);
@@ -463,11 +476,6 @@ pub async fn exercise(
     let inode = old_file.metadata()?.ino();
     old_file = check_fd(old_file, inode).await?;
     one_owner(native, &old_date, &first_work.name).await?;
-    let group = trove_core::library::views::names::stable_scalar_name(
-        fixture::PROVIDER,
-        &ItemScalar::String(fixture::PROVIDER.into()),
-    )?;
-    absent(native.path.join("adaptive").join(&group)).await?;
     let held_enumeration = enumeration(native, &old_layout).await?;
     // One real metadata transaction changes unvisited facts, canonical file
     // content and membership from 799 to 800. All bytes already exist in CAS.
@@ -487,11 +495,11 @@ pub async fn exercise(
         },
     ]);
     fixture::change_units(fixture, 799, 801, mutations).await?;
-    let flat800 = layout(fixture, 800).await?;
+    let list800 = layout(fixture, 800).await?;
     let new_native = native_selection(fixture).await?;
     let new_native_entries = fixture::entries(&fixture.library, &new_native).await?;
     let changed = fixture::work_entry(&new_native_entries, &prepared.units[797])?;
-    settle(native, &["adaptive", "native"], &flat800.selection).await?;
+    settle(native, &["stable-list", "native"], &list800.selection).await?;
     for entry in [&renamed, &deleted] {
         let found = native
             .namespace
@@ -557,33 +565,49 @@ pub async fn exercise(
     )?;
     native.end(native_lease).await?;
     finish_enumeration(native, held_enumeration, run).await?;
-    verify_layout(native, &flat800, 800, run).await?;
+    verify_layout(native, &list800, 800, run).await?;
+    for entry in [&renamed, &deleted] {
+        absent(native.path.join("native").join(&entry.name)).await?;
+    }
+    for entry in [changed, new_member] {
+        let leaf = fixture::file_entry(&fixture.library, &new_native, entry).await?;
+        read_exact(
+            native
+                .path
+                .join("native")
+                .join(&entry.name)
+                .join(&leaf.name),
+            fixture::NEW,
+        )
+        .await?;
+    }
     read_exact(native.path.join(&first_relative), fixture::NEW).await?;
     old_file = check_fd(old_file, inode).await?;
-    absent(native.path.join("adaptive").join(&group)).await?;
-    let held_enumeration = enumeration(native, &flat800).await?;
+    let held_enumeration = enumeration(native, &list800).await?;
     let added = fixture::units(fixture, 801, 802).await?;
-    let grouped = layout(fixture, 801).await?;
-    settle(native, &["adaptive", "native"], &grouped.selection).await?;
+    let list801 = layout(fixture, 801).await?;
+    settle(native, &["stable-list", "native"], &list801.selection).await?;
     finish_enumeration(native, held_enumeration, run).await?;
-    verify_layout(native, &grouped, 801, run).await?;
-    let grouped_relative = PathBuf::from("adaptive")
-        .join(&group)
-        .join(&first_work.name)
-        .join(&first_file.name);
-    read_exact(native.path.join(grouped_relative), fixture::NEW).await?;
-    absent(native.path.join(&first_relative)).await?;
+    verify_layout(native, &list801, 801, run).await?;
+    read_exact(native.path.join(&first_relative), fixture::NEW).await?;
+    let added_work = fixture::work_entry(&list801.works, &added[0])?;
+    let added_file = fixture::file_entry(&fixture.library, &list801.selection, added_work).await?;
+    let added_relative = PathBuf::from("stable-list")
+        .join(&added_work.name)
+        .join(&added_file.name);
+    read_exact(native.path.join(&added_relative), fixture::NEW).await?;
     old_file = check_fd(old_file, inode).await?;
-    let held_enumeration = enumeration(native, &grouped).await?;
+    let held_enumeration = enumeration(native, &list801).await?;
     fixture
         .library
         .apply(id(), None, Vec::from(added[0].delete_mutations()))
         .await?;
     let final_layout = layout(fixture, 800).await?;
-    let generations = settle(native, &["adaptive", "native"], &final_layout.selection).await?;
+    let generations = settle(native, &["stable-list", "native"], &final_layout.selection).await?;
     finish_enumeration(native, held_enumeration, run).await?;
     verify_layout(native, &final_layout, 800, run).await?;
-    absent(native.path.join("adaptive").join(group)).await?;
+    absent(native.path.join(&added_relative)).await?;
+    absent(native.path.join("stable-list").join(&added_work.name)).await?;
     read_exact(native.path.join(&first_relative), fixture::NEW).await?;
     old_file = check_fd(old_file, inode).await?;
     drop(old_file);
@@ -610,7 +634,7 @@ pub async fn exercise(
             (first_relative, fixture::NEW.to_vec()),
             (native_file, fixture::NEW.to_vec()),
         ],
-        listings: vec![(PathBuf::from("adaptive"), final_layout.root)],
+        listings: vec![(PathBuf::from("stable-list"), final_layout.root)],
         session: native.session()?.session_id,
     })
 }
@@ -623,12 +647,12 @@ pub async fn exercise_failure(
 ) -> Result<Reopen> {
     let (versioned, versioned_listing) =
         first_conflict_and_version(native, fixture, &prepared.native, run).await?;
-    let date = date_selection(fixture).await?;
+    let date = failure_selection(fixture).await?;
     let works = fixture::entries(&fixture.library, &date).await?;
     let work = fixture::work_entry(&works, &prepared.units[0])?;
     let leaf = fixture::file_entry(&fixture.library, &date, work).await?;
-    // This child is below the built-in Adaptive node: prepare must perform its
-    // real SQL count to validate the saved DirectoryKey against each new input.
+    // Only this explicit fixture plan requires a selection count during prepare.
+    // The built-in stable-list plan does not depend on a count probe.
     let selection = Selection {
         plan: date.plan,
         directory: fixture::directory(work)?,
@@ -710,7 +734,7 @@ pub async fn exercise_failure(
             }],
         )
         .await?;
-    let latest = date_selection(fixture).await?;
+    let latest = failure_selection(fixture).await?;
     let generations = settle(native, &["failure", "versioned"], &latest).await?;
     check(
         failure.borrow().is_none(),

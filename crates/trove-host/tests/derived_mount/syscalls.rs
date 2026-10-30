@@ -89,17 +89,6 @@ pub fn stale(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ESTALE | 4506))
 }
 
-pub fn open_child(parent: &File, name: &str) -> io::Result<File> {
-    let descriptor = nix::fcntl::openat(
-        parent,
-        name,
-        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
-    Ok(File::from(descriptor))
-}
-
 /// Drain exactly this old OS descriptor. A successful enumeration must contain
 /// the complete original generation; a typed stale errno may end it early.
 pub fn finish_old(

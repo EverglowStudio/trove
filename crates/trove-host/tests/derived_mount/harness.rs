@@ -25,13 +25,13 @@ fn status<T, E: std::fmt::Display>(result: &std::result::Result<T, E>) -> serde_
 
 #[derive(Clone, Copy)]
 pub enum Case {
-    Adaptive,
+    StableList,
     SourceTree,
     Failure,
 }
 
 enum Prepared {
-    Adaptive(super::contract::Prepared),
+    StableList(super::contract::Prepared),
     SourceTree(super::source_tree::Prepared),
     Failure(super::contract::Prepared),
 }
@@ -392,7 +392,7 @@ pub async fn run(case: Case) -> Result<()> {
         "run root must be an existing absolute evidence directory",
     )?;
     let label = match case {
-        Case::Adaptive => "adaptive",
+        Case::StableList => "stable-list",
         Case::SourceTree => "source-tree",
         Case::Failure => "failed-candidate",
     };
@@ -439,7 +439,7 @@ pub async fn run(case: Case) -> Result<()> {
         };
         // Populate before mounting, so initialization is not a refresh race.
         let prepared = match case {
-            Case::Adaptive => Prepared::Adaptive(super::contract::prepare(&fixture).await?),
+            Case::StableList => Prepared::StableList(super::contract::prepare(&fixture).await?),
             Case::SourceTree => Prepared::SourceTree(super::source_tree::prepare(&fixture).await?),
             Case::Failure => Prepared::Failure(super::contract::prepare_failure(&fixture).await?),
         };
@@ -447,7 +447,7 @@ pub async fn run(case: Case) -> Result<()> {
         let mounted = native.as_mut().ok_or("native host missing")?;
         mounted.attach(&run).await?;
         match prepared {
-            Prepared::Adaptive(prepared) => {
+            Prepared::StableList(prepared) => {
                 super::contract::exercise(mounted, &fixture, prepared, &run).await
             }
             Prepared::SourceTree(prepared) => {
