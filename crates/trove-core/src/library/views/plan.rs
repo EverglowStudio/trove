@@ -1,5 +1,5 @@
 use super::*;
-use crate::library::{ItemPredicate, ItemSpaceState};
+use crate::library::{ItemPredicate, ItemQuery, ItemQueryScope, ItemSpaceState};
 use std::collections::BTreeSet;
 use weft_core::ConnectError;
 
@@ -34,19 +34,22 @@ impl ViewPlan {
         registry: &QueryRegistry,
         state: &read::ViewReadState,
     ) -> Result<Self, ConnectError> {
-        validate(&definition)?;
         let matching = registry.compile(&definition.query)?;
-        validate_unit(&definition.tree, matching.result_unit)?;
-        validate_binding(&definition, &matching)?;
-        let encoded =
-            serde_json::to_vec(&(&definition, &matching)).map_err(|_| invalid("view encoding"))?;
-        if encoded.len() > 4 * 1024 * 1024 {
-            return Err(invalid("view exceeds 4 MiB"));
-        }
+        Self::from_compiled(definition, matching, state)
+    }
+
+    /// Bind an exact definition and expanded matching plan to one read version.
+    /// No live registry, old head, or local projection identity is consulted.
+    pub fn from_compiled(
+        definition: ViewDefinition,
+        matching: CompiledQuery,
+        state: &read::ViewReadState,
+    ) -> Result<Self, ConnectError> {
+        let plan = Self::compiled_hash(&definition, &matching)?;
         let generation = ViewGeneration {
             epoch: state.version.epoch.clone(),
             change_head: state.version.change_head,
-            plan: blake3::hash(&encoded).to_hex().to_string(),
+            plan,
         };
         let root = DirectoryKey {
             library: state.space.clone(),
@@ -101,15 +104,7 @@ impl ViewPlan {
 
     /// Revalidate a persisted bounded plan without consulting the live registry.
     pub(crate) fn validate_saved(&self) -> Result<(), ConnectError> {
-        validate(&self.definition)?;
-        self.matching.validate()?;
-        validate_unit(&self.definition.tree, self.matching.result_unit)?;
-        validate_binding(&self.definition, &self.matching)?;
-        let encoded = serde_json::to_vec(&(&self.definition, &self.matching))
-            .map_err(|_| invalid("view encoding"))?;
-        if encoded.len() > 4 * 1024 * 1024
-            || self.matching.references.len() > 128
-            || self.generation.plan != blake3::hash(&encoded).to_hex().to_string()
+        if self.generation.plan != Self::compiled_hash(&self.definition, &self.matching)?
             || self.root.view != self.definition.identity.id
             || self.root.node != self.definition.tree.id
             || !self.root.groups.is_empty()
@@ -117,6 +112,64 @@ impl ViewPlan {
             return Err(invalid("invalid saved view plan"));
         }
         Ok(())
+    }
+
+    /// Shared validation/hash for live, saved, and retained plans. The hash
+    /// covers only the exact program, independently of its input version.
+    pub(crate) fn compiled_hash(
+        definition: &ViewDefinition,
+        matching: &CompiledQuery,
+    ) -> Result<String, ConnectError> {
+        validate(definition)?;
+        matching.validate()?;
+        // Validate the actual scope/predicate with Weft's static query rules.
+        // Discard the normalized copy: the saved program and hash stay exact,
+        // while indexed-path admission remains with storage at execution time.
+        matching
+            .query
+            .normalized()
+            .map_err(|_| invalid("invalid compiled matching query"))?;
+        // Terminal steps are siblings of the anchor query. Validate each with
+        // the same Exists wrapper used by Weft's selection step validation.
+        for step in matching.binding.iter().chain(
+            matching
+                .occurrence
+                .iter()
+                .flat_map(|occurrence| [&occurrence.path, &occurrence.file]),
+        ) {
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::Exists {
+                    relation: step.relation.clone(),
+                    direction: step.direction,
+                    edge_predicate: step.edge_predicate.clone(),
+                    target_predicate: Box::new(step.target_predicate.clone()),
+                },
+                order: Vec::new(),
+            }
+            .normalized()
+            .map_err(|_| invalid("invalid compiled matching step"))?;
+        }
+        validate_unit(&definition.tree, matching.result_unit)?;
+        validate_binding(definition, matching)?;
+        let mut references = BTreeSet::new();
+        if !matching.references.contains(&definition.query)
+            || matching.references.iter().any(|reference| {
+                reference.id.is_empty()
+                    || reference.id.len() > 128
+                    || reference.id.contains('\0')
+                    || reference.version == 0
+                    || !references.insert(reference)
+            })
+        {
+            return Err(invalid("invalid compiled query references"));
+        }
+        let encoded =
+            serde_json::to_vec(&(definition, matching)).map_err(|_| invalid("view encoding"))?;
+        if encoded.len() > 4 * 1024 * 1024 {
+            return Err(invalid("view exceeds 4 MiB"));
+        }
+        Ok(blake3::hash(&encoded).to_hex().to_string())
     }
 
     pub fn node<'a>(&'a self, directory: &DirectoryKey) -> Result<&'a Node, ConnectError> {

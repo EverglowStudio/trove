@@ -310,8 +310,8 @@ mod tests {
             source_lock_fds: Vec::new(),
         };
         let control = Control::start(host.clone(), request.clone()).await.unwrap();
-        // Actual SQLx pool closure makes the real health SELECT fail. There is
-        // no production fault flag, synthetic close result or injected RPC ACK.
+        // Actual SQLx pool closure affects both the health SELECT and background
+        // work. No production fault flag, synthetic close result or injected RPC ACK.
         host.files()
             .platform()
             .connection()
@@ -328,18 +328,52 @@ mod tests {
                 error => error,
             }
         }
-        assert!(matches!(
-            primary(&error),
-            Error::Invalid("platform health query failed")
-        ));
-        let first = error.to_string();
+        fn assert_automatic_pool_closed(error: &Error) {
+            let Error::Automatic(
+                trove_management::browser_credentials::AutomaticError::Management(
+                    trove_management::Error::Database(database),
+                ),
+            ) = primary(error)
+            else {
+                panic!("expected retained automatic pool-closed failure");
+            };
+            assert_eq!(
+                database.category(),
+                weft_storage::DatabaseCategory::PoolClosed
+            );
+        }
+        // Health can observe the identity SELECT or the automatic worker first.
+        // A failed worker must also retain its typed failure in the host close.
+        match primary(&error) {
+            Error::Invalid("platform health query failed") => {}
+            first => {
+                assert_automatic_pool_closed(first);
+                let Error::Cleanup { cleanup, .. } = &error else {
+                    panic!("background failure lost its close failure");
+                };
+                assert_automatic_pool_closed(cleanup);
+            }
+        }
+        fn assert_retained(first: &Error, repeated: &Error) {
+            match (first, repeated) {
+                (
+                    Error::Cleanup { cause, cleanup },
+                    Error::Cleanup {
+                        cause: repeated_cause,
+                        cleanup: repeated_cleanup,
+                    },
+                ) => {
+                    assert!(Arc::ptr_eq(cause, repeated_cause));
+                    assert!(Arc::ptr_eq(cleanup, repeated_cleanup));
+                }
+                (Error::Invalid(first), Error::Invalid(repeated)) => assert_eq!(first, repeated),
+                _ => panic!("typed close result changed"),
+            }
+        }
         request.action = Action::Drain;
         assert!(call(&request).await.is_err());
-        assert_eq!(
-            state.start_close(Ok(())).await.unwrap_err().to_string(),
-            first
-        );
-        assert_eq!(control.finish().await.unwrap_err().to_string(), first);
+        assert_retained(&error, &state.start_close(Ok(())).await.unwrap_err());
+        assert_retained(&error, &control.finish().await.unwrap_err());
         let _ = host.close().await;
     }
 }

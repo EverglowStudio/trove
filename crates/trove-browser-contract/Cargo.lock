@@ -1274,7 +1274,7 @@ dependencies = [
 [[package]]
 name = "tracing-core"
 version = "0.1.36"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=595ca796c3f9f47ebfdfaf774b21c1e73a0ccbf3#595ca796c3f9f47ebfdfaf774b21c1e73a0ccbf3"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=ccc15a0ee379da5933b7beac555a0ff372ae8ffa#ccc15a0ee379da5933b7beac555a0ff372ae8ffa"
 dependencies = [
  "once_cell",
 ]
@@ -1453,7 +1453,7 @@ dependencies = [
 [[package]]
 name = "weft-route-client"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=595ca796c3f9f47ebfdfaf774b21c1e73a0ccbf3#595ca796c3f9f47ebfdfaf774b21c1e73a0ccbf3"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=ccc15a0ee379da5933b7beac555a0ff372ae8ffa#ccc15a0ee379da5933b7beac555a0ff372ae8ffa"
 dependencies = [
  "bytes",
  "reqwest",
