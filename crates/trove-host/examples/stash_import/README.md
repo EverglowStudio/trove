@@ -113,6 +113,55 @@ comparison with the independent Stash DAL oracle without exposing IDs or
 ratings. Target member/order hashes describe that target's canonical Work IDs;
 they are not source-ID hashes.
 
+## Combined product list API
+
+`Library::query_page(ItemQueryPageRequest)` and `Catalog::works_page(...)`
+provide a normal product call returning the Item page, requested properties,
+exact total and one read version. The request contains the existing `ItemQuery`,
+cursor, page limit and property paths. `query_page_at`/`works_page_at` accept an
+explicit Current or already acquired Retained read point. Catalog intersects
+the entire predicate with the Work type before paging and counting. This is a
+generic API; no Stash, video or rating logic exists in storage or transport.
+
+One Owner operation resolves one `QuerySource` and admits the complete query in
+one snapshot. Single-Shuffle reads can reuse at most eight complete matching
+UUID sets of up to 4096 owners, keyed by space, read version and normalized
+membership. Seeds use the same MD5 contract to recompute the bounded ordering.
+Every request still admits indexed definitions and the read point, then reads
+selected Item summaries and properties from that SQL snapshot. Larger sets use
+the complete SQL count/page path; no result is truncated to the cache boundary.
+The requested properties hydrate only the selected page in that same snapshot.
+An empty continuation still returns the full count. The API supports All and
+Reachable node scopes, and explicitly rejects Roots, Children and Parents.
+Existing integer/range/multiple-witness predicates and ordering keep their
+semantics. Cursors bind the full normalized query, property selection and read
+point. Limits remain 128 Items, 32 selected paths and 4 MiB for the entire result.
+The cache holds no Item payload, ratings, response, body or local row ID. A new
+read version cannot reuse old membership, released Retained inputs still fail,
+and Store close drops the bounded cache. No persistent table, index, query
+session or automatic retainer is added.
+
+The benchmark retains every original three-call field. Its separate `combined`
+object reports:
+
+- `first_new_seed`: the first full product call for the requested seed, including
+  admission, matching, count and selected properties. It occurs after source
+  audit but **before** any shuffle traversal, legacy setup or warmup for that seed.
+- `initial_sequential`: real cursor continuations through the final nonempty
+  page and one empty terminal page, each with exact total and individual elapsed
+  time. These are N1 diagnostics, not a percentile sample and not a claim that
+  operating-system caches were cold. Host opening and source audit stay outside.
+- `random_refresh`: a distinct seed on every first-page call, using the same
+  warmed membership. The query still recomputes the random order and reads the
+  selected rows and ratings; 100+5 samples use the same seed schedule as Stash.
+- `first`, `continuation`, `deep`: independent 100+5 steady-state samples by
+  default, under `total_call`. Each measured call includes the complete new API.
+  Validation, source oracle, hashing and report encoding remain outside timing.
+
+Every result checks selected ratings and count against the source audit; all
+members and within-product order are compared with the retained three-call
+path. The new cursor is independently checked against a different seed.
+
 ## Actual query plans
 
 ```sh

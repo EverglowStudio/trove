@@ -9,7 +9,10 @@ mod schema;
 
 pub use schema::mutations as schema_mutations;
 
-use super::{Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemRef, Library};
+use super::{
+    Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemQueryPage,
+    ItemQueryPageRequest, ItemReadPoint, ItemRef, Library,
+};
 use serde::{Deserialize, Serialize};
 use weft_core::{
     ConnectError,
@@ -354,6 +357,41 @@ impl<'a> Catalog<'a> {
             ],
         };
         self.library.query(query, after, limit).await
+    }
+
+    /// Read current works, selected properties and an exact total from one snapshot.
+    pub async fn works_page(
+        &self,
+        request: ItemQueryPageRequest,
+    ) -> Result<ItemQueryPage, ConnectError> {
+        self.works_page_at(ItemReadPoint::Current, request).await
+    }
+
+    /// Intersect the entire predicate with the work type before paging and counting.
+    pub async fn works_page_at(
+        &self,
+        point: ItemReadPoint,
+        mut request: ItemQueryPageRequest,
+    ) -> Result<ItemQueryPage, ConnectError> {
+        if !matches!(
+            &request.query.scope,
+            ItemQueryScope::All | ItemQueryScope::Reachable { .. }
+        ) {
+            return Err(ConnectError::invalid_argument(
+                "work pages require an All or Reachable scope",
+            ));
+        }
+        request.query.predicate = ItemPredicate::And {
+            predicates: vec![
+                request.query.predicate,
+                ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+            ],
+        };
+        self.library.query_page_at(point, request).await
     }
 
     /// Query unique works by an explicit author, including a public identity without a person.

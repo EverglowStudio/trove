@@ -531,6 +531,18 @@ async fn shuffle_has_exact_536_video_members_and_14_pages_with_seed_bound_cursor
     assert!(report.first.summary.p95_ns.is_none());
     assert_eq!(report.first.rating_hydration.raw_ns.len(), 1);
     assert_eq!(report.first.count.raw_ns.len(), 1);
+    assert_eq!(report.combined.first_new_seed.page_index, 1);
+    assert_eq!(report.combined.first_new_seed.entries, 40);
+    assert_eq!(report.combined.first_new_seed.total, 536);
+    assert_eq!(report.combined.initial_sequential.len(), 14);
+    let empty = report.combined.initial_sequential.last().unwrap();
+    assert_eq!((empty.page_index, empty.entries, empty.total), (15, 0, 536));
+    assert_eq!(report.combined.initial_sequential[12].entries, 16);
+    assert!(report.combined.changed_seed_cursor_rejected);
+    assert_eq!(report.combined.first.total_call.raw_ns.len(), 1);
+    assert!(report.combined.first.total_call.p95_ns.is_none());
+    assert_eq!(report.combined.continuation.as_ref().unwrap().page_index, 2);
+    assert_eq!(report.combined.deep.as_ref().unwrap().page_index, 14);
     let changed = query::benchmark(
         &library,
         &host.files().owner(),

@@ -87,6 +87,8 @@ Use `[]` for assertion ordering, `[{"kind":"time","path":["your:indexed_time"],"
 
 The [content metadata import example](crates/trove-host/examples/metadata_import/README.md) validates file-store imports, journal recovery and source provenance through the same Library API.
 
+For a catalog node list that needs properties and an exact total, `Catalog::works_page` uses the same-snapshot Weft query operation. `works_page_at` accepts an existing retained read point. Both preserve the Work intersection and return the page, requested properties, pre-cursor total and version together; edge assertion scopes use their existing APIs.
+
 The [Stash snapshot example](crates/trove-host/examples/stash_import/README.md) imports schema45 video metadata and ratings, verifies explicitly mapped files through Management and CAS, and measures seeded random video queries with pagination through the same Rust APIs.
 
 ## Native file and directory import
