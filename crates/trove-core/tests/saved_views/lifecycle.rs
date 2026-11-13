@@ -433,7 +433,7 @@ async fn paging_lifecycle() {
     assert_eq!(entries[5].date_family, Some(DateFamily::Instant));
     assert!(entries[6].field_used.is_none());
     assert!(entries[6].date_family.is_none());
-    assert!(entries[0].name.starts_with("latest~"));
+    assert!(entries[0].name.starts_with("latest"));
     assert!(plan.read_only().is_err());
     assert_eq!(
         boxed_fixture(|| saved.lookup(

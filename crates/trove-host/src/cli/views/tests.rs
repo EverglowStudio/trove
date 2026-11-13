@@ -13,6 +13,9 @@ fn selections_accept_multiple_unicode_components_and_normalize_before_deduplicat
     let selected = parse(&values).unwrap();
     assert_eq!(selected[0].name, "评分影片");
     assert_eq!(selected[1].name, "Café=精选");
+    let selected = parse(&[format!("{FIRST}/source/data=stash")]).unwrap();
+    assert_eq!(selected[0].path, ["source", "data"]);
+    assert_eq!(selected[0].name, "stash");
     assert!(parse(&[]).unwrap().is_empty());
     assert!(parse(&[format!("{FIRST}=Café"), format!("{SECOND}=Cafe\u{301}")]).is_err());
     assert!(
@@ -40,6 +43,9 @@ fn selections_reject_invalid_pairs_and_components_without_echoing_input() {
         format!("{FIRST}=private\0name"),
         format!("{FIRST}=private\nname"),
         format!("{FIRST}=.weft-publish-private"),
+        format!("{FIRST}//data=stash"),
+        format!("{FIRST}/../data=stash"),
+        format!("{FIRST}/data/=stash"),
         format!("{FIRST}={}", "片".repeat(86)),
     ] {
         let error = parse(std::slice::from_ref(&value)).unwrap_err();

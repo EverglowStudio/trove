@@ -12,6 +12,12 @@ const MAX_NAME_BYTES: usize = 255;
 const RESERVED: &str = ".weft-publish-";
 const ESCAPED_RESERVED: &str = ".weft-publish~-";
 
+/// Render a reversible directory component. Duplicate allocation belongs to
+/// the view executor, which checks a complete bounded sibling name bucket.
+pub fn directory_component(value: &str) -> Result<String, ConnectError> {
+    super::readable_names::component(value)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NameTemplate {
@@ -32,6 +38,8 @@ pub enum NameToken {
     SourceLabel,
     Publication,
     OriginalName,
+    /// The selected canonical File's content hash.
+    FileHash,
     WorkLeaf,
 }
 
@@ -49,6 +57,7 @@ pub struct NameFacts {
     /// A proven positive display ordinal, not an untyped source index.
     pub page_ordinal: Option<i64>,
     pub mime: Option<String>,
+    pub file_hash: Option<String>,
 }
 
 impl NameTemplate {
@@ -81,6 +90,7 @@ impl NameTemplate {
                 NameToken::SourceLabel => facts.source_label.clone().unwrap_or_default(),
                 NameToken::Publication => publication_name(facts.publication.as_ref()),
                 NameToken::OriginalName => original_name(facts),
+                NameToken::FileHash => facts.file_hash.clone().unwrap_or_default(),
                 NameToken::WorkLeaf => work_leaf(facts),
             };
             if !value.is_empty() {
@@ -281,35 +291,6 @@ pub fn scalar_identity(
         kind.into(),
         blake3::hash(data.as_bytes()).to_hex().to_string(),
     ))
-}
-
-/// Keep the full 256-bit identity with canonical, unpadded URL-safe Base64.
-/// Compact directory suffixes leave room for deeply nested source paths.
-pub fn stable_scalar_name(
-    value: &str,
-    key: &crate::library::ItemScalar,
-) -> Result<String, ConnectError> {
-    let (kind, hash) = scalar_identity(key)?;
-    let hash = blake3::Hash::from_hex(hash).map_err(|_| invalid("invalid scalar identity"))?;
-    let encoded = URL_SAFE_NO_PAD.encode(hash.as_bytes());
-    stable_suffix_name(value, &format!("{kind}-{encoded}"))
-}
-
-pub fn scalar_name_identity(name: &str) -> Result<(String, String), ConnectError> {
-    let suffix = name_suffix(name)?;
-    let (kind, hash) = suffix
-        .split_once('-')
-        .ok_or_else(|| invalid("invalid scalar identity"))?;
-    if !matches!(kind, "null" | "bool" | "integer" | "float" | "string") || hash.len() != 43 {
-        return Err(invalid("invalid scalar identity"));
-    }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(hash)
-        .map_err(|_| invalid("invalid scalar identity"))?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| invalid("invalid scalar identity"))?;
-    Ok((kind.into(), blake3::Hash::from(bytes).to_hex().to_string()))
 }
 
 fn stable_suffix_name(value: &str, suffix: &str) -> Result<String, ConnectError> {

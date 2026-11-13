@@ -172,7 +172,7 @@ async fn save(library: &Library, snapshot: &str) -> String {
     id
 }
 
-// Read every level with a one-entry page, including both static root branches.
+// Read every namespace and path level with a one-entry page.
 // Verify complete names through lookup rather than treating a page count as
 // proof that the source graph is reachable.
 async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
@@ -248,13 +248,6 @@ async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
             after = page.through;
         }
     }
-    assert_eq!(
-        rows.iter()
-            .filter(|(parent, _)| parent == &plan.root)
-            .map(|(_, entry)| entry.name.as_str())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["file-store", "Stash"])
-    );
     rows
 }
 
@@ -632,7 +625,10 @@ async fn rejected_coordinates_and_file_replays_leave_the_graph_unchanged() {
     initialize(&library).await.unwrap();
     let saved = save(&library, "snapshot-a").await;
     let empty = walk(&library, &saved).await;
-    assert_eq!(empty.len(), 2);
+    assert!(
+        empty.is_empty(),
+        "empty source trees have no wrapper branches"
+    );
     assert!(leaves(&empty).is_empty());
     record_file(
         &library,
@@ -768,57 +764,36 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
     )
     .await
     .unwrap();
-    let (definition, matching) = program("mixed", "snapshot-a").unwrap();
-    assert_eq!(matching.result_unit, ResultUnit::Artifact);
-    assert_eq!(matching.query.scope, ItemQueryScope::All);
+    let (stash_definition, stash_matching) = program("mixed-stash", "snapshot-a").unwrap();
+    assert_eq!(stash_matching.result_unit, ResultUnit::Artifact);
     assert_eq!(
-        query_ids(&library, matching.query).await,
-        [
-            ids["work-a"].clone(),
-            ids["work-a2"].clone(),
-            ids["work-b"].clone(),
-            native["channel-work"].clone(),
-            native["drive-work"].clone(),
-        ]
-        .into()
+        query_ids(&library, stash_matching.query.clone()).await,
+        [ids["work-a"].clone(), ids["work-a2"].clone()].into()
     );
-    let Operation::Branch {
-        branches,
-        directories,
-    } = definition.tree.operation
-    else {
-        panic!("expected namespace branches");
+    let (file_definition, file_matching) = file_store_program("mixed-files", "snapshot-a").unwrap();
+    assert_eq!(file_matching.result_unit, ResultUnit::Artifact);
+    let Operation::PreserveSourceTree { source, .. } = &file_definition.tree.operation else {
+        panic!("source tree root must not add a wrapper branch");
     };
-    assert!(directories);
-    assert_eq!(branches.len(), 2);
-    let Operation::Branch {
-        branches: presets, ..
-    } = presets::native().tree.operation
-    else {
-        unreachable!()
-    };
-    let expected_source = presets
-        .into_iter()
-        .find_map(|branch| match branch.next.operation {
-            Operation::PreserveSourceTree { source, .. } => Some(source),
-            _ => None,
-        })
-        .unwrap();
-    for branch in branches {
-        let Operation::PreserveSourceTree { source, .. } = branch.next.operation else {
-            panic!("creator or Work grouping is not a source tree");
-        };
-        if branch.id == "file-store" {
-            assert_eq!(source, expected_source);
-        }
+    assert_eq!(source.namespace_relation, "file-store:source_view");
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let mut rows = Vec::new();
+    for (key, definition, matching) in [
+        ("stash-tree", stash_definition, stash_matching),
+        ("file-tree", file_definition, file_matching),
+    ] {
+        let receipt = saved
+            .create(key.into(), None, definition, matching, true)
+            .await
+            .unwrap();
+        rows.extend(walk(&library, &receipt.created_items[CREATED_VIEW]).await);
     }
-    let saved = save(&library, "snapshot-a").await;
-    let rows = walk(&library, &saved).await;
     let files = leaves(&rows);
     assert_eq!(
         files.len(),
         3,
-        "both branches must yield actual source leaves"
+        "separate programs retain every proven source leaf"
     );
     let mut actual = BTreeSet::new();
     for entry in files {
@@ -853,7 +828,7 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
         actual,
         ["channel".into(), "drive".into(), "stash".into()].into()
     );
-    // Exactly: two branch roots, three real namespaces, three original/ dirs.
+    // Exactly three real namespaces and three original/ directories; no wrapper branches.
     let directories: Vec<_> = rows
         .iter()
         .filter_map(|(_, entry)| match &entry.target {
@@ -861,7 +836,7 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
             _ => None,
         })
         .collect();
-    assert_eq!(directories.len(), 8);
+    assert_eq!(directories.len(), 6);
     assert!(
         directories
             .iter()

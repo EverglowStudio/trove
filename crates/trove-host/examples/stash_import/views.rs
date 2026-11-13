@@ -15,6 +15,9 @@ use trove_core::library::{
 use trove_host::TroveHost;
 use weft_core::items::DIRECTORY_TYPE;
 
+#[path = "daily_views.rs"]
+mod daily;
+
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Options {}
 
@@ -30,6 +33,7 @@ pub struct Report {
     pub first_page_entries: usize,
     pub first_page_has_more: bool,
     pub published: bool,
+    pub daily_views: Vec<daily::Selection>,
 }
 
 /// Add these facts to each actual `trove:file` assertion at import time, including
@@ -105,7 +109,7 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
     let definition = ViewDefinition {
         identity: ViewRef {
             id: format!("stash:rated:{key}"),
-            version: 1,
+            version: 2,
         },
         query,
         unit: DateUnitSelector::Identity,
@@ -122,47 +126,86 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
             direction: ItemSortDirection::Asc,
         }],
         tree: Node {
-            id: "rated:works".into(),
-            operation: Operation::Members {
-                name: NameTemplate {
-                    tokens: vec![NameToken::Title],
-                    separator: " ".into(),
-                },
-                open: MemberOpen::Directory {
-                    next: Box::new(Node {
-                        id: "rated:files".into(),
-                        operation: Operation::Representations {
-                            policy: BindingPolicy {
-                                relation: WORK_FILE_RELATION.into(),
-                                roles: vec![
-                                    MediaRole::Primary,
-                                    MediaRole::Attachment,
-                                    MediaRole::Ugoira,
-                                    MediaRole::Subtitle,
-                                    MediaRole::Cover,
-                                    MediaRole::Thumbnail,
-                                    MediaRole::Preview,
-                                    MediaRole::Metadata,
-                                    MediaRole::Appledouble,
-                                    MediaRole::Sidecar,
-                                    MediaRole::Unknown,
-                                ],
-                                order: vec![ItemQueryOrder::Time {
-                                    path: vec![facts::PAGE_ORDINAL.into()],
-                                    direction: ItemSortDirection::Asc,
-                                }],
-                            },
-                            name: NameTemplate {
-                                tokens: vec![NameToken::WorkLeaf],
-                                separator: " ".into(),
+            id: "rated:layout".into(),
+            operation: Operation::Branch {
+                directories: false,
+                branches: vec![
+                    Branch {
+                        id: "video".into(),
+                        label: "video".into(),
+                        predicate: video_predicate(),
+                        date_sources: Vec::new(),
+                        next: files_node("rated:videos", NameToken::OriginalName),
+                    },
+                    Branch {
+                        id: "gallery".into(),
+                        label: "gallery".into(),
+                        predicate: ItemPredicate::Not {
+                            predicate: Box::new(video_predicate()),
+                        },
+                        date_sources: Vec::new(),
+                        next: Node {
+                            id: "rated:galleries".into(),
+                            operation: Operation::Members {
+                                name: NameTemplate {
+                                    tokens: vec![NameToken::Title],
+                                    separator: " ".into(),
+                                },
+                                open: MemberOpen::Directory {
+                                    next: Box::new(files_node("rated:pages", NameToken::WorkLeaf)),
+                                },
                             },
                         },
-                    }),
-                },
+                    },
+                ],
             },
         },
     };
     Ok((definition, matching))
+}
+
+fn video_predicate() -> ItemPredicate {
+    ItemFilter {
+        types: Vec::new(),
+        properties: vec![ItemPropertyFilter {
+            path: vec![facts::MEDIA_KIND.into()],
+            operator: ItemPropertyOperator::Eq,
+            value: ItemScalar::String("video".into()),
+        }],
+    }
+    .into()
+}
+
+fn files_node(id: &str, token: NameToken) -> Node {
+    Node {
+        id: id.into(),
+        operation: Operation::Representations {
+            policy: BindingPolicy {
+                relation: WORK_FILE_RELATION.into(),
+                roles: vec![
+                    MediaRole::Primary,
+                    MediaRole::Attachment,
+                    MediaRole::Ugoira,
+                    MediaRole::Subtitle,
+                    MediaRole::Cover,
+                    MediaRole::Thumbnail,
+                    MediaRole::Preview,
+                    MediaRole::Metadata,
+                    MediaRole::Appledouble,
+                    MediaRole::Sidecar,
+                    MediaRole::Unknown,
+                ],
+                order: vec![ItemQueryOrder::Time {
+                    path: vec![facts::PAGE_ORDINAL.into()],
+                    direction: ItemSortDirection::Asc,
+                }],
+            },
+            name: NameTemplate {
+                tokens: vec![token],
+                separator: " ".into(),
+            },
+        },
+    }
 }
 
 /// Save/reuse both exact programs and their shared root, then read bounded pages.
@@ -188,7 +231,7 @@ pub async fn run(
     if supplied.key != owned.key || supplied.epoch != owned.epoch {
         return Err(Failure("saved_view_host_mismatch"));
     }
-    let key = digest(&("stash:rated:v1", &space, source.snapshot()))?;
+    let key = digest(&("stash:rated:v2", &space, source.snapshot()))?;
     let (definition, matching) = program(&key, source.snapshot())?;
     // Admit both indexed properties even when the source has no rated Works.
     local
@@ -204,7 +247,7 @@ pub async fn run(
     )?;
     let created = saved
         .create(
-            format!("stash:rated-view:v1:{key}"),
+            format!("stash:rated-view:v2:{key}"),
             None,
             definition.clone(),
             matching.clone(),
@@ -227,7 +270,7 @@ pub async fn run(
     }
     let root = local
         .apply(
-            format!("stash:rated-root:v1:{key}"),
+            format!("stash:rated-root:v2:{key}"),
             None,
             vec![ItemMutation::Create {
                 temp_id: "root".into(),
@@ -260,13 +303,13 @@ pub async fn run(
     {
         return Err(Failure("saved_view_root_changed"));
     }
-    let source_key = digest(&("stash:source-tree:v1", &space, source.snapshot()))?;
+    let source_key = digest(&("stash:source-tree:v2", &space, source.snapshot()))?;
     source_tree::initialize(&local).await?;
     let (source_definition, source_matching) =
         source_tree::program(&source_key, source.snapshot())?;
     let source_created = saved
         .create(
-            format!("stash:source-tree-view:v1:{source_key}"),
+            format!("stash:source-tree-view:v2:{source_key}"),
             None,
             source_definition.clone(),
             source_matching.clone(),
@@ -324,6 +367,14 @@ pub async fn run(
         )
         .await
         .map_err(|_| Failure("saved_view_page"))?;
+    let daily_views = daily::save(
+        &local,
+        source.snapshot(),
+        &key,
+        &saved_view_item_id,
+        &source_tree_view_id,
+    )
+    .await?;
     source.check()?;
     Ok(Report {
         saved_view_item_id,
@@ -335,6 +386,7 @@ pub async fn run(
         first_page_entries: page.entries.len(),
         first_page_has_more: page.has_more,
         published: false,
+        daily_views,
     })
 }
 
@@ -366,7 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saved_rated_works_keep_zero_exclude_absence_and_page_gallery_bindings() {
+    async fn saved_rated_view_flattens_video_keeps_zero_and_pages_gallery_bindings() {
         let temp = tempfile::tempdir().unwrap();
         let url = format!("sqlite:{}", temp.path().join("synthetic.sqlite").display());
         let owner = Owner::open(&url).await.unwrap();
@@ -409,6 +461,10 @@ mod tests {
         ] {
             let mut properties: ItemProperties =
                 [(metadata::SNAPSHOT.into(), json!(snapshot))].into();
+            properties.insert(
+                facts::MEDIA_KIND.into(),
+                json!(if name == "zero" { "video" } else { "image" }),
+            );
             if let Some(rating) = rating {
                 properties.insert(metadata::RATING.into(), rating);
             }
@@ -462,7 +518,7 @@ mod tests {
                 .properties
                 .contains_key(metadata::RATING)
         );
-        let edges = (1..=2)
+        let mut edges: Vec<_> = (1..=2)
             .map(|ordinal| ItemMutation::Link {
                 temp_id: format!("binding-{ordinal}"),
                 parent: ItemRef::Id(ids["gallery"].clone()),
@@ -481,10 +537,27 @@ mod tests {
                 .unwrap(),
             })
             .collect();
+        edges.push(ItemMutation::Link {
+            temp_id: "video-binding".into(),
+            parent: ItemRef::Id(ids["zero"].clone()),
+            child: ItemRef::Id(ids["file"].clone()),
+            relation: WORK_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            order: ItemOrderTarget::End,
+            properties: binding_properties(
+                &ids["zero"],
+                MediaKind::Video,
+                MediaRole::Primary,
+                "synthetic.mp4",
+                None,
+            )
+            .unwrap(),
+        });
         library.apply("bindings".into(), None, edges).await.unwrap();
         let saved = library.saved_views();
         saved.initialize().await.unwrap();
-        let key = digest(&("stash:rated:v1", library.space(), "snapshot-a")).unwrap();
+        let key = digest(&("stash:rated:v2", library.space(), "snapshot-a")).unwrap();
         let (definition, matching) = program(&key, "snapshot-a").unwrap();
         let first = saved
             .create(
@@ -508,20 +581,28 @@ mod tests {
             ItemContentKind::Metadata
         );
         let plan = saved.open(id.clone()).await.unwrap();
-        let gallery = saved
-            .page(id.clone(), request(&plan, plan.root.clone(), String::new()))
+        let zero = { saved.page(id.clone(), request(&plan, plan.root.clone(), String::new())) }
             .await
             .unwrap();
-        assert!(gallery.has_more);
-        let zero = saved
-            .page(
-                id.clone(),
-                request(&plan, plan.root.clone(), gallery.through),
-            )
-            .await
-            .unwrap();
-        assert!(!zero.has_more);
+        assert!(zero.has_more);
         assert_eq!(zero.entries.len(), 1);
+        assert!(
+            matches!(&zero.entries[0].target, ViewTarget::File { .. }),
+            "videos must be direct files"
+        );
+        assert!(
+            matches!(&zero.entries[0].identity, EntryIdentity::Representation { work, .. } if work == &ids["zero"])
+        );
+        let gallery = {
+            saved.page(
+                id.clone(),
+                request(&plan, plan.root.clone(), zero.through.clone()),
+            )
+        }
+        .await
+        .unwrap();
+        assert!(!gallery.has_more);
+        assert_eq!(gallery.entries.len(), 1);
         let ViewTarget::Directory { key } = &gallery.entries[0].target else {
             panic!("Work directory")
         };
@@ -532,8 +613,7 @@ mod tests {
             .page(id.clone(), request(&plan, key.clone(), String::new()))
             .await
             .unwrap();
-        let two = saved
-            .page(id.clone(), request(&plan, key.clone(), one.through.clone()))
+        let two = { saved.page(id.clone(), request(&plan, key.clone(), one.through.clone())) }
             .await
             .unwrap();
         assert!(one.has_more && !two.has_more);
@@ -543,8 +623,8 @@ mod tests {
                 matches!(&entry.identity, EntryIdentity::Representation { work, artifact, file, .. }
                 if work == &ids["gallery"] && artifact == work && file == &ids["file"])
             );
-            let found = saved
-                .lookup(
+            let found = {
+                saved.lookup(
                     id.clone(),
                     ViewLookupRequest {
                         view: plan.definition.identity.clone(),
@@ -553,24 +633,25 @@ mod tests {
                         name: entry.name.clone(),
                     },
                 )
-                .await
-                .unwrap();
+            }
+            .await
+            .unwrap();
             assert_eq!(found.entry.as_ref(), Some(entry));
         }
-        let ViewTarget::Directory { key } = &zero.entries[0].target else {
-            panic!("Work directory")
-        };
-        assert!(
-            matches!(&key.groups.last().unwrap().value, GroupValue::Item { id } if id == &ids["zero"])
-        );
-        assert!(
-            saved
-                .page(id.clone(), request(&plan, key.clone(), String::new()))
-                .await
-                .unwrap()
-                .entries
-                .is_empty()
-        );
+        let found = {
+            saved.lookup(
+                id.clone(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: plan.root.clone(),
+                    generation: plan.generation.clone(),
+                    name: zero.entries[0].name.clone(),
+                },
+            )
+        }
+        .await
+        .unwrap();
+        assert_eq!(found.entry.as_ref(), Some(&zero.entries[0]));
         drop(library);
         owner.close().await.unwrap();
         let owner = Owner::open(&url).await.unwrap();

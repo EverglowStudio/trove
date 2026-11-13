@@ -258,38 +258,10 @@ pub(super) async fn record_file(
     )
 }
 
-/// Both imported file-store and Stash paths use the existing SourceTree engine.
-/// Only genuine source/path/file relations contribute; creator groups never do.
+/// The original Stash coordinates. The mount selects the namespace/data child
+/// as its root; no source coordinate is rewritten and no wrapper is exposed.
 pub(super) fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)> {
-    let query = QueryRef {
-        id: format!("stash:source-query:{key}"),
-        version: 1,
-    };
-    let registry = QueryRegistry::new(vec![QuerySpec {
-        identity: query.clone(),
-        scope: ItemQueryScope::All,
-        predicate: ItemPredicate::from(ItemFilter {
-            types: vec![WORK_TYPE.into()],
-            properties: Vec::new(),
-        })
-        .into(),
-        result_unit: ResultUnit::Artifact,
-    }])
-    .map_err(|_| Failure("source_tree_query"))?;
-    let matching = registry
-        .compile(&query)
-        .map_err(|_| Failure("source_tree_query"))?;
-    let Operation::Branch { branches, .. } = presets::native().tree.operation else {
-        return Err(Failure("source_tree_preset"));
-    };
-    let native = branches
-        .into_iter()
-        .find_map(|branch| match branch.next.operation {
-            Operation::PreserveSourceTree { source, .. } => Some(source),
-            _ => None,
-        })
-        .ok_or(Failure("source_tree_preset"))?;
-    let stash = SourceTree {
+    let source = SourceTree {
         source: vec![DateRelationStep {
             relation: WORK_SOURCE.into(),
             direction: ItemRelationDirection::Outgoing,
@@ -303,47 +275,66 @@ pub(super) fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, Comp
         component_path: vec![SOURCE_DIR_COMPONENTS.into()],
         max_depth: 256,
     };
-    let mut branches = Vec::new();
-    for (id, label, source, predicate) in [
-        (
-            "file-store",
-            "file-store",
-            native,
-            ItemPredicate::Not {
-                predicate: Box::new(metadata::snapshot_predicate(snapshot)),
-            },
-        ),
-        (
-            "stash",
-            "Stash",
-            stash,
-            metadata::snapshot_predicate(snapshot),
-        ),
-    ] {
-        // Branches use first-match semantics. Stash imports have their own Work
-        // identities; exclude this snapshot from the file-store branch explicitly.
-        branches.push(Branch {
-            id: id.into(),
-            label: label.into(),
-            predicate,
-            date_sources: Vec::new(),
-            next: Node {
-                id: format!("source:{id}"),
-                operation: Operation::PreserveSourceTree {
-                    source,
-                    name: NameTemplate {
-                        tokens: vec![NameToken::OriginalName],
-                        separator: " ".into(),
-                    },
-                },
-            },
-        });
-    }
+    tree_program(key, source, metadata::snapshot_predicate(snapshot))
+}
+
+pub(super) fn file_store_program(
+    key: &str,
+    snapshot: &str,
+) -> Result<(ViewDefinition, CompiledQuery)> {
+    let Operation::Branch { branches, .. } = presets::native().tree.operation else {
+        return Err(Failure("source_tree_preset"));
+    };
+    let source = branches
+        .into_iter()
+        .find_map(|branch| match branch.next.operation {
+            Operation::PreserveSourceTree { source, .. } => Some(source),
+            _ => None,
+        })
+        .ok_or(Failure("source_tree_preset"))?;
+    tree_program(
+        key,
+        source,
+        ItemPredicate::Not {
+            predicate: Box::new(metadata::snapshot_predicate(snapshot)),
+        },
+    )
+}
+
+fn tree_program(
+    key: &str,
+    source: SourceTree,
+    predicate: ItemPredicate,
+) -> Result<(ViewDefinition, CompiledQuery)> {
+    let query = QueryRef {
+        id: format!("stash:source-query:{key}"),
+        version: 2,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                predicate,
+            ],
+        }
+        .into(),
+        result_unit: ResultUnit::Artifact,
+    }])
+    .map_err(|_| Failure("source_tree_query"))?;
+    let matching = registry
+        .compile(&query)
+        .map_err(|_| Failure("source_tree_query"))?;
     Ok((
         ViewDefinition {
             identity: ViewRef {
                 id: format!("stash:source-tree:{key}"),
-                version: 1,
+                version: 2,
             },
             query,
             unit: DateUnitSelector::Identity,
@@ -360,10 +351,13 @@ pub(super) fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, Comp
                 direction: ItemSortDirection::Asc,
             }],
             tree: Node {
-                id: "source:namespaces".into(),
-                operation: Operation::Branch {
-                    branches,
-                    directories: true,
+                id: "source:tree".into(),
+                operation: Operation::PreserveSourceTree {
+                    source,
+                    name: NameTemplate {
+                        tokens: vec![NameToken::OriginalName],
+                        separator: " ".into(),
+                    },
                 },
             },
         },

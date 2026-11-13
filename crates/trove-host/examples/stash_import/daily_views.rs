@@ -1,0 +1,183 @@
+//! Daily entry points backed by the current imported Library, not retired runtime state.
+use super::*;
+
+#[derive(Debug, Serialize)]
+pub struct Selection {
+    pub item_id: String,
+    pub name: String,
+    pub path: Vec<String>,
+}
+
+async fn save_program(
+    library: &Library,
+    key: &str,
+    definition: ViewDefinition,
+    matching: CompiledQuery,
+) -> Result<String> {
+    let saved = library.saved_views();
+    let receipt = saved
+        .create(
+            format!("stash:daily-view:v2:{key}"),
+            None,
+            definition.clone(),
+            matching.clone(),
+            true,
+        )
+        .await
+        .map_err(|_| Failure("daily_view_create"))?;
+    metadata::check_receipt(&receipt)?;
+    let id = receipt
+        .created_items
+        .get(CREATED_VIEW)
+        .cloned()
+        .ok_or(Failure("daily_view_receipt"))?;
+    let actual = saved
+        .get(id.clone())
+        .await
+        .map_err(|_| Failure("daily_view_read"))?;
+    if actual.definition != definition || actual.matching != matching || !actual.enabled {
+        return Err(Failure("daily_view_changed"));
+    }
+    Ok(id)
+}
+
+fn file_store_matching(definition: &ViewDefinition, snapshot: &str) -> Result<CompiledQuery> {
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: definition.query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                ItemPredicate::Not {
+                    predicate: Box::new(metadata::snapshot_predicate(snapshot)),
+                },
+            ],
+        }
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .map_err(|_| Failure("daily_view_query"))?;
+    registry
+        .compile(&definition.query)
+        .map_err(|_| Failure("daily_view_query"))
+}
+
+pub(super) async fn save(
+    library: &Library,
+    snapshot: &str,
+    key: &str,
+    rated: &str,
+    stash: &str,
+) -> Result<Vec<Selection>> {
+    let mut selections = Vec::new();
+    let native = presets::native();
+    let mut date = presets::date_type();
+    // The retired daily presentation includes the complete calendar, grouped
+    // year/month/day. Keep that visible shape over the current formal engine.
+    date.minimum_date = None;
+    for (id, granularity) in [
+        ("daily:months", DateGranularity::Month),
+        ("daily:years", DateGranularity::Year),
+    ] {
+        date.tree = Node {
+            id: id.into(),
+            operation: Operation::Group {
+                key: Grouping::Calendar { granularity },
+                direction: ItemSortDirection::Desc,
+                next: Box::new(date.tree),
+            },
+        };
+    }
+    for (name, mut definition) in [("date-type", date), ("native", native)] {
+        definition.identity = ViewRef {
+            id: format!("stash:daily:{name}:{key}"),
+            version: 2,
+        };
+        definition.query = QueryRef {
+            id: format!("stash:daily-query:{name}:{key}"),
+            version: 2,
+        };
+        let matching = file_store_matching(&definition, snapshot)?;
+        let item_id = save_program(library, &format!("{name}:{key}"), definition, matching).await?;
+        selections.push(Selection {
+            item_id,
+            name: name.into(),
+            path: vec![],
+        });
+    }
+    let (definition, matching) = source_tree::file_store_program(&format!("fs:{key}"), snapshot)?;
+    let item_id = save_program(library, &format!("source:{key}"), definition, matching).await?;
+    selections.push(Selection {
+        item_id,
+        name: "imported-file".into(),
+        path: vec!["imported-files".into()],
+    });
+
+    let query = QueryRef {
+        id: format!("stash:daily-objects-query:{key}"),
+        version: 2,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec!["file-store:blob".into()],
+            properties: Vec::new(),
+        })
+        .into(),
+        result_unit: ResultUnit::Artifact,
+    }])
+    .map_err(|_| Failure("daily_view_query"))?;
+    let matching = registry
+        .compile(&query)
+        .map_err(|_| Failure("daily_view_query"))?;
+    let definition = ViewDefinition {
+        identity: ViewRef {
+            id: format!("stash:daily-objects:{key}"),
+            version: 2,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: Vec::new(),
+        tree: Node {
+            id: "daily:objects".into(),
+            operation: Operation::Members {
+                name: NameTemplate {
+                    tokens: vec![NameToken::FileHash],
+                    separator: " ".into(),
+                },
+                open: MemberOpen::File,
+            },
+        },
+    };
+    let item_id = save_program(library, &format!("objects:{key}"), definition, matching).await?;
+    selections.push(Selection {
+        item_id,
+        name: "_objects".into(),
+        path: vec![],
+    });
+    selections.push(Selection {
+        item_id: rated.into(),
+        name: "rated".into(),
+        path: vec![],
+    });
+    selections.push(Selection {
+        item_id: stash.into(),
+        name: "stash".into(),
+        path: vec!["Stash %2F".into(), "data".into()],
+    });
+    Ok(selections)
+}

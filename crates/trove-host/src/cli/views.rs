@@ -1,7 +1,10 @@
 //! Saved View startup selections over the host's existing mount and Owner.
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use trove_core::library::Library;
+use trove_core::library::{
+    Library,
+    views::{ViewLookupRequest, ViewTarget},
+};
 use trove_host::{
     Error, Result, TroveHost,
     mount::{Mounted, derived},
@@ -12,6 +15,7 @@ use weft_mount_catalog::{CatalogStore, DerivedPhase, OccurrenceId, normalize_nam
 pub(super) struct Selection {
     item_id: String,
     name: String,
+    path: Vec<String>,
 }
 
 pub(super) fn parse(values: &[String]) -> Result<Vec<Selection>> {
@@ -27,9 +31,25 @@ pub(super) fn parse(values: &[String]) -> Result<Vec<Selection>> {
             let (id, name) = value
                 .split_once('=')
                 .ok_or(Error::Invalid("--view requires ID=NAME"))?;
-            let item_id = uuid::Uuid::parse_str(id)
+            let mut components = id.split('/');
+            let item_id = uuid::Uuid::parse_str(components.next().unwrap_or_default())
                 .map_err(|_| Error::Invalid("--view requires a saved View Item UUID"))?
                 .to_string();
+            let path = components
+                .map(|component| {
+                    if component.is_empty()
+                        || component.contains('\\')
+                        || component.chars().any(char::is_control)
+                    {
+                        return Err(Error::Invalid("--view path requires directory components"));
+                    }
+                    normalize_name(component)
+                        .map_err(|_| Error::Invalid("--view path requires directory components"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if path.len() > 256 {
+                return Err(Error::Invalid("--view path exceeds directory depth"));
+            }
             if name.trim().is_empty() || name.contains('\\') || name.chars().any(char::is_control) {
                 return Err(Error::Invalid("--view requires a directory component"));
             }
@@ -41,7 +61,11 @@ pub(super) fn parse(values: &[String]) -> Result<Vec<Selection>> {
             if !names.insert(name.clone()) {
                 return Err(Error::Invalid("duplicate --view directory name"));
             }
-            Ok(Selection { item_id, name })
+            Ok(Selection {
+                item_id,
+                name,
+                path,
+            })
         })
         .collect()
 }
@@ -71,7 +95,28 @@ pub(super) async fn publish(
             .saved_views()
             .open(selection.item_id.clone())
             .await?;
-        let directory = plan.root.clone();
+        let mut directory = plan.root.clone();
+        for name in &selection.path {
+            let result = library
+                .saved_views()
+                .lookup(
+                    selection.item_id.clone(),
+                    ViewLookupRequest {
+                        view: plan.definition.identity.clone(),
+                        directory,
+                        generation: plan.generation.clone(),
+                        name: name.clone(),
+                    },
+                )
+                .await?;
+            let Some(entry) = result.entry else {
+                return Err(Error::Invalid("--view path does not exist"));
+            };
+            let ViewTarget::Directory { key } = entry.target else {
+                return Err(Error::Invalid("--view path is not a directory"));
+            };
+            directory = key;
+        }
         let encoded =
             derived::saved_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
         let boundary_id = identity(b"boundary", mount_id, parent, &selection.item_id);

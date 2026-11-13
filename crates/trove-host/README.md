@@ -553,14 +553,15 @@ paths plus `mount_path`, `mount_id` and `mount_session`. SIGINT/SIGTERM during
 startup or operation enters the same owned close path. The original `init`
 and `run` command contracts remain available on native Unix.
 
-Both mount commands accept repeated `--view SAVED_ITEM_UUID=NAME` selections:
+Both mount commands accept repeated `--view SAVED_ITEM_UUID[/PATH]=NAME` selections:
 
 ```sh
 trove-daemon --data-root /private/path/library --cas-root /private/path/cas mount \
   --workspace-id library --root-item-id ROOT_ITEM_UUID \
   --mount-id MOUNT_UUID --mount-path '/Volumes/Trove Library' \
   --volume-name 'Trove Library' --uid 501 --gid 20 \
-  --view 'FIRST_SAVED_ITEM_UUID=Library' --view 'SECOND_SAVED_ITEM_UUID=评分影片'
+  --view 'FIRST_SAVED_ITEM_UUID=rated' \
+  --view 'SECOND_SAVED_ITEM_UUID/Stash %2F/data=stash'
 ```
 
 Each ID identifies an existing `Library::saved_views()` Metadata Item in the
@@ -568,6 +569,9 @@ selected workspace. The command opens its exact saved program on the same Owner
 and publishes its root through `TroveHost::publish_view` beneath the attached
 mount's actual root occurrence. It creates no View definition or query. Each
 published child is read-only; ordinary root entries retain their usual behavior.
+An optional visible subdirectory path is resolved through the saved View's exact
+lookup API. The selected directory becomes the publication root; its ancestors
+are omitted from the mount. Missing paths and file leaves fail explicitly.
 Names are NFC-normalized single UTF-8 components, including Chinese. Empty or
 whitespace-only names, control characters, path separators, dot components,
 reserved publisher names, and names over 255 UTF-8 bytes are rejected. Duplicate

@@ -362,6 +362,7 @@ fn validate_node(
         Operation::Members { name, open } => {
             name.render(&names::NameFacts::default())?;
             if let MemberOpen::Directory { next } = open {
+                super::readable_names::validate_template(name)?;
                 validate_node(next, depth + 1, ids)?;
             }
         }

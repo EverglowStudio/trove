@@ -7,12 +7,8 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
 
 async fn native_source_tree_fixture() {
     let temp = tempfile::tempdir().unwrap();
-    let owner = Owner::open(&format!(
-        "sqlite:{}",
-        temp.path().join("sources.db").display()
-    ))
-    .await
-    .unwrap();
+    let db = format!("sqlite:{}", temp.path().join("sources.db").display());
+    let owner = Owner::open(&db).await.unwrap();
     let library = Library::new(Client::direct(owner.clone()), "sources");
     initialize(&library).await;
     composite::relations(
@@ -126,12 +122,43 @@ async fn native_source_tree_fixture() {
             .find(|row| row.name == "drive")
             .unwrap(),
     );
+    let mut namespace_ids = [ids["v1"].clone(), ids["v2"].clone()];
+    namespace_ids.sort();
+    for (name, id) in ["imported-files", "imported-files (2)"]
+        .into_iter()
+        .zip(&namespace_ids)
+    {
+        let entry = boxed_fixture(|| {
+            views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: drive.clone(),
+                generation: plan.generation.clone(),
+                name: name.into(),
+            })
+        })
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+        assert_eq!(entry.name, name);
+        assert!(matches!(
+            &directory(&entry).groups.last().unwrap().value,
+            GroupValue::SourcePath { namespace, components }
+                if namespace == id && components.is_empty()
+        ));
+    }
     let first = page(&views, &plan, drive.clone(), String::new(), 1).await;
     assert!(first.has_more);
     let second = page(&views, &plan, drive.clone(), first.through, 1).await;
     assert!(!second.has_more);
     let namespaces = [first.entries[0].clone(), second.entries[0].clone()];
-    assert_ne!(namespaces[0].name, namespaces[1].name);
+    assert_eq!(
+        namespaces
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["imported-files", "imported-files (2)"])
+    );
     let mut retained_directory = None;
     for namespace in namespaces {
         assert_eq!(
@@ -146,27 +173,44 @@ async fn native_source_tree_fixture() {
             .entry,
             Some(namespace.clone())
         );
-        let v = name_identity(&namespace.name).unwrap();
         let root = directory(&namespace);
-        let originals = page(&views, &plan, root.clone(), String::new(), 128).await;
-        assert_eq!(originals.entries.len(), 1);
-        assert_eq!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
+        let GroupValue::SourcePath { namespace: v, .. } = root.groups.last().unwrap().value.clone()
+        else {
+            panic!("expected Source namespace key");
+        };
+        // A complete component must resolve before listing its parent.
+        let original = boxed_fixture(|| {
+            views.lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
                 directory: root.clone(),
                 generation: plan.generation.clone(),
-                name: originals.entries[0].name.clone(),
-            }))
-            .await
-            .unwrap()
-            .entry
-            .as_ref(),
-            Some(&originals.entries[0])
-        );
-        assert_eq!(
-            originals.entries[0].name,
-            stable_scalar_name("original", &ItemScalar::String("original".into())).unwrap()
-        );
+                name: "original".into(),
+            })
+        })
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+        assert_eq!(original.name, "original");
+        let originals = page(&views, &plan, root.clone(), String::new(), 128).await;
+        assert_eq!(originals.entries, vec![original.clone()]);
+        let long_name = directory_component(&component).unwrap();
+        assert!(long_name.starts_with("Cafe%CC%81%F0%9F%A6%8B"));
+        assert!(long_name.ends_with('…'));
+        assert!(long_name.len() <= 248);
+        // A truncated raw NFD component is resolved by its decoded raw prefix.
+        let cold_nested = boxed_fixture(|| {
+            views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: directory(&original),
+                generation: plan.generation.clone(),
+                name: long_name.clone(),
+            })
+        })
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
         let nested = page(
             &views,
             &plan,
@@ -175,7 +219,7 @@ async fn native_source_tree_fixture() {
             128,
         )
         .await;
-        assert_eq!(nested.entries.len(), 1);
+        assert_eq!(nested.entries, vec![cold_nested]);
         assert_eq!(
             boxed_fixture(|| views.lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -189,15 +233,13 @@ async fn native_source_tree_fixture() {
             .as_ref(),
             Some(&nested.entries[0])
         );
-        // A correct raw digest with a different visible prefix cannot bypass
-        // complete name verification, even after truncation and NFC display.
-        let (_, digest) = scalar_identity(&ItemScalar::String(component.clone())).unwrap();
+        // A different readable prefix cannot select this raw component.
         assert!(
             boxed_fixture(|| views.lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
                 directory: directory(&originals.entries[0]),
                 generation: plan.generation.clone(),
-                name: format!("wrong~string-{digest}"),
+                name: "wrong…".into(),
             }))
             .await
             .unwrap()
@@ -243,11 +285,7 @@ async fn native_source_tree_fixture() {
         // Depth does not multiply the full path into every ancestor binding.
         assert!(serde_json::to_vec(&deep).unwrap().len() < 16 * 1024);
         plan.validate_descendant(&root, &deep).unwrap();
-        assert_eq!(
-            nested.entries[0].name,
-            stable_scalar_name(&component, &ItemScalar::String(component.clone())).unwrap()
-        );
-        assert!(nested.entries[0].name.len() <= 255);
+        assert_eq!(nested.entries[0].name, long_name);
         assert!(
             matches!(&nested_key.groups.last().unwrap().value, GroupValue::SourcePath { namespace, components }
             if namespace == &v && components == &vec!["original".to_string(), component.clone()])
@@ -272,14 +310,18 @@ async fn native_source_tree_fixture() {
                     namespace,
                     source,
                     path,
+                    binding,
                     file,
                     components,
-                    ..
                 } => {
                     assert_eq!(namespace, &v);
                     assert_eq!(path, &ids["path"]);
                     assert_eq!(file, &ids["file"]);
                     assert_eq!(components.join("/"), raw);
+                    assert_eq!(
+                        leaf.name,
+                        stable_occurrence_name("leaf.jpg", source, path, binding).unwrap()
+                    );
                     assert!(if v == ids["v1"] {
                         source == &ids["s1"] || source == &ids["s2"]
                     } else {
@@ -339,11 +381,8 @@ async fn native_source_tree_fixture() {
         })
         .await
         .unwrap();
-    let retained = RetainedView::new(
-        owner.clone(),
-        RetainedViewPlan::new(plan.clone(), input.clone()).unwrap(),
-    )
-    .unwrap();
+    let saved = RetainedViewPlan::new(plan.clone(), input.clone()).unwrap();
+    let retained = RetainedView::new(owner.clone(), saved.clone()).unwrap();
     library
         .apply(
             "source-moved".into(),
@@ -375,7 +414,7 @@ async fn native_source_tree_fixture() {
         panic!("expected Source path key");
     };
     let component = components.pop().unwrap();
-    let name = stable_scalar_name(&component, &ItemScalar::String(component.clone())).unwrap();
+    let name = directory_component(&component).unwrap();
     let lookup = ViewLookupRequest {
         view: plan.definition.identity.clone(),
         directory: parent.clone(),
@@ -397,7 +436,7 @@ async fn native_source_tree_fixture() {
     assert!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
             generation: current.generation,
-            ..lookup
+            ..lookup.clone()
         }))
         .await
         .unwrap()
@@ -416,7 +455,7 @@ async fn native_source_tree_fixture() {
         .unwrap(),
         before
     );
-    for leaf in before.entries {
+    for leaf in &before.entries {
         assert_eq!(
             boxed_fixture(|| reader.lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -427,12 +466,66 @@ async fn native_source_tree_fixture() {
             .await
             .unwrap()
             .entry,
-            Some(leaf)
+            Some(leaf.clone())
         );
     }
     drop(reader);
     drop(retained);
-    owner
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+    let reopened = Owner::open(&db).await.unwrap();
+    let retained = RetainedView::new(reopened.clone(), saved).unwrap();
+    let reader = retained.views().unwrap();
+    // Reopening must not depend on a previously populated name cache.
+    assert_eq!(
+        directory(
+            boxed_fixture(|| reader.lookup(lookup))
+                .await
+                .unwrap()
+                .entry
+                .as_ref()
+                .unwrap()
+        ),
+        key
+    );
+    let mut root = parent.clone();
+    let GroupValue::SourcePath { components, .. } = &mut root.groups.last_mut().unwrap().value
+    else {
+        panic!("expected Source namespace key");
+    };
+    components.clear();
+    assert_eq!(
+        directory(
+            boxed_fixture(|| reader.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: root,
+                generation: plan.generation.clone(),
+                name: "original".into(),
+            }))
+            .await
+            .unwrap()
+            .entry
+            .as_ref()
+            .unwrap()
+        ),
+        parent
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: key,
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 128,
+        }))
+        .await
+        .unwrap(),
+        before
+    );
+    drop(reader);
+    drop(retained);
+    reopened
         .storage_write(move |store| {
             Box::pin(async move {
                 store.item_release_retained(&input).await.map_err(|e| {
@@ -442,7 +535,5 @@ async fn native_source_tree_fixture() {
         })
         .await
         .unwrap();
-    drop(views);
-    drop(library);
-    owner.close().await.unwrap();
+    reopened.close().await.unwrap();
 }

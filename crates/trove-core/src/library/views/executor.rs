@@ -140,16 +140,60 @@ impl<'a, R: ViewRead> Views<'a, R> {
             };
         }
         let backend = decode_cursor(&request.after, &plan, &request.directory, &node.id)?;
-        let (entries, through, has_more) = self
-            .execute(
-                &plan,
-                &request.directory,
-                node,
-                selection,
-                backend,
-                request.limit,
-            )
-            .await?;
+        // These operations contain the generic reader's complete query futures.
+        // Keep them out of the public page/lookup state machines, including
+        // construction while a saved-view or native callback is being polled.
+        let (mut entries, through, has_more) = Box::pin(self.execute(
+            &plan,
+            &request.directory,
+            node,
+            selection.clone(),
+            backend,
+            request.limit,
+        ))
+        .await?;
+        {
+            let mut buckets = BTreeMap::new();
+            for entry in &mut entries {
+                if !matches!(entry.target, ViewTarget::Directory { .. }) {
+                    continue;
+                }
+                let (base, _) = readable_names::parse(&entry.name)?;
+                // SQL already guarantees unique full source components and
+                // calendar keys. Their reversible names need no sibling probe.
+                if matches!(
+                    &node.operation,
+                    Operation::Group {
+                        key: Grouping::Calendar { .. },
+                        ..
+                    }
+                ) || (matches!(&node.operation, Operation::PreserveSourceTree { .. })
+                    && source_position(&request.directory, node).is_some()
+                    && !readable_names::decode(&base)?.1)
+                {
+                    continue;
+                }
+                if !buckets.contains_key(&base) {
+                    buckets.insert(
+                        base.clone(),
+                        Box::pin(self.directory_name_bucket(
+                            &plan,
+                            &request.directory,
+                            node,
+                            selection.clone(),
+                            &base,
+                        ))
+                        .await?,
+                    );
+                }
+                entry.name = buckets[&base]
+                    .iter()
+                    .find(|candidate| candidate.identity == entry.identity)
+                    .ok_or_else(plan::stale)?
+                    .name
+                    .clone();
+            }
+        }
         // A snapshot result is discarded if any graph/source/schema fact changed
         // while formatting the bounded page. No mixed-generation success escapes.
         plan.check_read_state(&self.reader.state().await?)?;
@@ -208,8 +252,33 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 flat
             };
         }
+        if let Ok((base, _)) = readable_names::parse(&request.name)
+            && let Some(entry) = Box::pin(self.directory_name_bucket(
+                &plan,
+                &request.directory,
+                node,
+                selection.clone(),
+                &base,
+            ))
+            .await?
+            .into_iter()
+            .find(|entry| entry.name == request.name)
+        {
+            plan.check_read_state(&self.reader.state().await?)?;
+            return Ok(ViewLookup {
+                generation: plan.generation,
+                entry: Some(entry),
+            });
+        }
         let recognizable = match &node.operation {
-            Operation::Members { .. } => names::name_identity(&request.name).is_ok(),
+            Operation::Members {
+                open: MemberOpen::File,
+                ..
+            } => names::name_identity(&request.name).is_ok(),
+            Operation::Members {
+                open: MemberOpen::Directory { .. },
+                ..
+            } => readable_names::parse(&request.name).is_ok(),
             Operation::ExpandWork { .. } | Operation::Representations { .. } => {
                 names::name_pair_identity(&request.name).is_ok()
             }
@@ -228,15 +297,25 @@ impl<'a, R: ViewRead> Views<'a, R> {
             });
         }
         let entry = match &node.operation {
-            Operation::Members { .. } => {
+            Operation::Members {
+                open: MemberOpen::Directory { .. },
+                ..
+            } => None,
+            Operation::Members {
+                open: MemberOpen::File,
+                ..
+            } => {
                 let id = names::name_identity(&request.name)?;
-                selection.unit_predicate = plan::predicate_and(
-                    selection.unit_predicate,
-                    ItemPredicate::Ids { ids: vec![id] },
-                );
-                let (entries, _, _) = self
-                    .execute(&plan, &request.directory, node, selection, String::new(), 1)
-                    .await?;
+                selection.narrow_units(ItemPredicate::Ids { ids: vec![id] });
+                let (entries, _, _) = Box::pin(self.execute(
+                    &plan,
+                    &request.directory,
+                    node,
+                    selection,
+                    String::new(),
+                    1,
+                ))
+                .await?;
                 entries.into_iter().find(|entry| entry.name == request.name)
             }
             Operation::ExpandWork { policy, name } => {
@@ -314,130 +393,55 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         name: request.name.clone(),
                     }))
                     .await?;
-                    if result.entry.is_some() {
-                        found = result.entry;
+                    if let Some(entry) = result
+                        .entry
+                        .filter(|entry| matches!(entry.target, ViewTarget::File { .. }))
+                    {
+                        found = Some(entry);
                         break;
                     }
                 }
                 found
             }
             Operation::Branch {
-                branches,
-                directories: true,
-            } => {
-                if let Some(branch) = branches.iter().find(|b| b.label == request.name) {
-                    let key = plan::child_key(
-                        &request.directory,
-                        node,
-                        GroupValue::Branch {
-                            id: branch.id.clone(),
-                        },
-                        &branch.next,
-                    );
-                    Some(directory_entry(key, branch.label.clone()))
-                } else {
-                    None
-                }
+                directories: true, ..
+            } => None,
+            Operation::OptionalLevel { next, .. } => {
+                let directory =
+                    plan::child_key(&request.directory, node, GroupValue::Missing, next);
+                Box::pin(self.lookup(ViewLookupRequest {
+                    view: request.view.clone(),
+                    directory,
+                    generation: request.generation.clone(),
+                    name: request.name,
+                }))
+                .await?
+                .entry
+                .filter(|entry| matches!(entry.target, ViewTarget::File { .. }))
             }
-            Operation::Group {
-                key: Grouping::Calendar { granularity },
-                next,
-                ..
-            } => {
-                let key = parse_calendar(&request.name, *granularity)?;
-                narrow(
-                    &mut selection,
-                    &Grouping::Calendar {
-                        granularity: *granularity,
-                    },
-                    &GroupValue::Date { key },
-                )?;
-                if self.reader.count(selection, 1).await?.value == 0 {
-                    None
-                } else {
-                    Some(directory_entry(
-                        plan::child_key(&request.directory, node, GroupValue::Date { key }, next),
-                        request.name,
-                    ))
-                }
-            }
-            Operation::OptionalLevel { key, next } => {
-                if let Some(row) = self
-                    .reader
-                    .lookup_group(selection, key.clone(), request.name.clone())
-                    .await?
-                {
-                    let child = plan::child_key(&request.directory, node, row.key, next);
-                    Some(directory_entry(child, request.name))
-                } else {
-                    let directory =
-                        plan::child_key(&request.directory, node, GroupValue::Missing, next);
-                    Box::pin(self.lookup(ViewLookupRequest {
-                        view: request.view.clone(),
-                        directory,
-                        generation: request.generation.clone(),
-                        name: request.name,
-                    }))
-                    .await?
-                    .entry
-                }
-            }
-            Operation::Group { key, next, .. } => {
-                let row = self
-                    .reader
-                    .lookup_group(selection, key.clone(), request.name.clone())
-                    .await?;
-                row.map(|row| {
-                    let key = plan::child_key(&request.directory, node, row.key, next);
-                    directory_entry(key, request.name)
-                })
-            }
+            Operation::Group { .. } => None,
             Operation::PreserveSourceTree { source, name } => {
                 let position = source_position(&request.directory, node);
-                let identity = if let Ok((source, path, binding)) =
+                if let Ok((source_id, path, binding)) =
                     names::name_occurrence_identity(&request.name)
                     && position.is_some()
                 {
-                    Some(SourceTreeIdentity::File {
-                        source,
-                        path,
-                        binding,
-                    })
-                } else if let Ok((kind, value_hash)) = names::scalar_name_identity(&request.name)
-                    && kind == "string"
-                    && position.is_some()
-                {
-                    Some(SourceTreeIdentity::Directory { value_hash })
-                } else if let Ok(namespace) = names::name_identity(&request.name)
-                    && position.is_none()
-                {
-                    Some(SourceTreeIdentity::Namespace { namespace })
-                } else {
-                    None
-                };
-                if let Some(identity) = identity {
-                    let limit = if matches!(&identity, SourceTreeIdentity::Directory { .. }) {
-                        128
-                    } else {
-                        1
-                    };
                     let page = self
                         .reader
                         .source_tree(
                             selection,
                             source.clone(),
                             position.clone(),
-                            Some(identity),
+                            Some(SourceTreeIdentity::File {
+                                source: source_id,
+                                path,
+                                binding,
+                            }),
                             String::new(),
-                            limit,
+                            1,
                         )
                         .await?;
-                    if page.has_more {
-                        return Err(ConnectError::resource_exhausted(
-                            "source lookup collisions exceed page",
-                        ));
-                    }
-                    let mut matches = source_entries(
+                    source_entries(
                         page.entries,
                         &request.directory,
                         node,
@@ -446,12 +450,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         position.as_ref(),
                     )?
                     .into_iter()
-                    .filter(|entry| entry.name == request.name);
-                    let first = matches.next();
-                    if matches.next().is_some() {
-                        return Err(ConnectError::failed_precondition("ambiguous source name"));
-                    }
-                    first
+                    .find(|entry| entry.name == request.name)
                 } else {
                     None
                 }
@@ -463,6 +462,395 @@ impl<'a, R: ViewRead> Views<'a, R> {
             generation: plan.generation,
             entry,
         })
+    }
+
+    /// Transparent nodes contribute to one visible directory. Allocate across
+    /// every contributing child, so a group and an ungrouped member cannot
+    /// acquire the same name on different pages.
+    async fn directory_name_bucket(
+        &self,
+        plan: &ViewPlan,
+        directory: &DirectoryKey,
+        node: &Node,
+        mut selection: Selection,
+        base: &str,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let entries = match &node.operation {
+            Operation::Members {
+                name,
+                open: open @ MemberOpen::Directory { .. },
+            } => {
+                Box::pin(
+                    self.member_name_bucket(plan, directory, node, &selection, name, open, base),
+                )
+                .await?
+            }
+            Operation::Group {
+                key: Grouping::Calendar { granularity },
+                next,
+                ..
+            } => {
+                let Ok(key) = parse_calendar(base, *granularity) else {
+                    return Ok(Vec::new());
+                };
+                if read::calendar_name(key) != base {
+                    return Ok(Vec::new());
+                }
+                narrow(
+                    &mut selection,
+                    &Grouping::Calendar {
+                        granularity: *granularity,
+                    },
+                    &GroupValue::Date { key },
+                )?;
+                if self.reader.count(selection, 1).await?.value == 0 {
+                    Vec::new()
+                } else {
+                    vec![directory_entry(
+                        plan::child_key(directory, node, GroupValue::Date { key }, next),
+                        base.into(),
+                    )]
+                }
+            }
+            Operation::Group { key, next, .. } => Box::pin(self.reader.group_name_candidates(
+                selection,
+                key.clone(),
+                base.into(),
+            ))
+            .await?
+            .into_iter()
+            .map(|row| {
+                directory_entry(plan::child_key(directory, node, row.key, next), base.into())
+            })
+            .collect(),
+            Operation::OptionalLevel { key, next } => {
+                let mut known = selection.clone();
+                known.unit_predicate = plan::predicate_and(
+                    known.unit_predicate,
+                    ItemPredicate::Not {
+                        predicate: Box::new(read::group_predicate(
+                            &weft_core::items::ItemGroupConstraint {
+                                selector: read::selector(key)?,
+                                key: weft_core::items::ItemGroupKey::Missing,
+                            },
+                        )?),
+                    },
+                );
+                let mut entries = Box::pin(self.reader.group_name_candidates(
+                    known,
+                    key.clone(),
+                    base.into(),
+                ))
+                .await?
+                .into_iter()
+                .map(|row| {
+                    directory_entry(plan::child_key(directory, node, row.key, next), base.into())
+                })
+                .collect::<Vec<_>>();
+                let child = plan::child_key(directory, node, GroupValue::Missing, next);
+                let (_, selected) = self.resolve(plan, &child).await?;
+                entries.extend(
+                    Box::pin(self.directory_name_bucket(plan, &child, next, selected, base))
+                        .await?,
+                );
+                entries
+            }
+            Operation::Branch {
+                branches,
+                directories: false,
+            } => {
+                let mut entries = Vec::new();
+                for branch in branches {
+                    let child = plan::child_key(
+                        directory,
+                        node,
+                        GroupValue::Branch {
+                            id: branch.id.clone(),
+                        },
+                        &branch.next,
+                    );
+                    let (_, selected) = self.resolve(plan, &child).await?;
+                    entries.extend(
+                        Box::pin(self.directory_name_bucket(
+                            plan,
+                            &child,
+                            &branch.next,
+                            selected,
+                            base,
+                        ))
+                        .await?,
+                    );
+                    if entries.len() > readable_names::BUCKET_LIMIT as usize {
+                        return Err(name_capacity());
+                    }
+                }
+                entries
+            }
+            Operation::Branch {
+                branches,
+                directories: true,
+            } => {
+                let mut entries = Vec::new();
+                for branch in branches {
+                    if readable_names::component(&branch.label)? == base {
+                        entries.push(directory_entry(
+                            plan::child_key(
+                                directory,
+                                node,
+                                GroupValue::Branch {
+                                    id: branch.id.clone(),
+                                },
+                                &branch.next,
+                            ),
+                            base.into(),
+                        ));
+                    }
+                }
+                entries
+            }
+            Operation::Adaptive {
+                threshold,
+                flat,
+                split,
+                ..
+            } => {
+                let count = self.reader.count(selection.clone(), *threshold).await?;
+                let child = if plan::split_group(count.value, *threshold) {
+                    split
+                } else {
+                    flat
+                };
+                return Box::pin(
+                    self.directory_name_bucket(plan, directory, child, selection, base),
+                )
+                .await;
+            }
+            Operation::PreserveSourceTree { source, name } => {
+                Box::pin(self.source_name_bucket(
+                    directory,
+                    node,
+                    &selection,
+                    source,
+                    name,
+                    source_position(directory, node).as_ref(),
+                    base,
+                ))
+                .await?
+            }
+            Operation::Members {
+                open: MemberOpen::File,
+                ..
+            }
+            | Operation::ExpandWork { .. }
+            | Operation::Representations { .. }
+            | Operation::Occurrences { .. } => Vec::new(),
+        };
+        let entries = entries
+            .into_iter()
+            .map(|mut entry| {
+                entry.name = base.into();
+                entry
+            })
+            .collect();
+        number_entries(entries, base)
+    }
+
+    async fn source_name_bucket(
+        &self,
+        directory: &DirectoryKey,
+        node: &Node,
+        selection: &Selection,
+        source: &SourceTree,
+        name: &names::NameTemplate,
+        position: Option<&SourceTreePosition>,
+        base: &str,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let rows = if let Some(position) = position {
+            let (value, prefix) = readable_names::decode(base)?;
+            if value.is_empty() {
+                return Ok(Vec::new());
+            }
+            let identity = if prefix {
+                SourceTreeIdentity::DirectoryPrefix {
+                    value_prefix: value,
+                }
+            } else {
+                SourceTreeIdentity::Directory {
+                    value_hash: blake3::hash(value.as_bytes()).to_hex().to_string(),
+                }
+            };
+            let page = self
+                .reader
+                .source_tree(
+                    selection.clone(),
+                    source.clone(),
+                    Some(position.clone()),
+                    Some(identity),
+                    String::new(),
+                    readable_names::BUCKET_LIMIT,
+                )
+                .await?;
+            if page.has_more {
+                return Err(name_capacity());
+            }
+            page.entries
+        } else {
+            self.reader
+                .namespace_name_candidates(selection.clone(), source.clone(), base.into())
+                .await?
+        };
+        number_entries(
+            source_entries(rows, directory, node, source, name, position)?,
+            base,
+        )
+    }
+
+    async fn member_entries(
+        &self,
+        plan: &ViewPlan,
+        directory: &DirectoryKey,
+        node: &Node,
+        selection: &Selection,
+        name: &names::NameTemplate,
+        open: &MemberOpen,
+        rows: Vec<weft_core::items::DateMember>,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let owners = rows
+            .iter()
+            .map(|row| PropertyOwner::Item {
+                id: row.item.id.clone(),
+            })
+            .collect::<Vec<_>>();
+        let facts = property_map(
+            self.reader
+                .properties(owners.clone(), &plan.generation)
+                .await?,
+            &owners,
+        )?;
+        let creators = if name.tokens.contains(&names::NameToken::Creator) {
+            let owners = rows
+                .iter()
+                .map(|row| {
+                    let properties = &facts[&PropertyOwner::Item {
+                        id: row.item.id.clone(),
+                    }];
+                    (
+                        row.item.id.clone(),
+                        properties
+                            .get(SOURCE_PROVIDER)
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Some(self.reader.creator_names(selection, &owners).await?)
+        } else {
+            None
+        };
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let properties = &facts[&PropertyOwner::Item {
+                id: row.item.id.clone(),
+            }];
+            let mut naming = name_facts(properties)?;
+            naming.title = row.item.title.clone();
+            naming.file_hash = row.item.file.as_ref().map(|file| file.hash.clone());
+            if let Some(creators) = &creators {
+                naming.creator = creators.get(&row.item.id).ok_or_else(plan::stale)?.clone();
+            }
+            let rendered = match open {
+                MemberOpen::Directory { .. } => readable_names::render(name, &naming)?,
+                MemberOpen::File => names::stable_name(&name.render(&naming)?, &row.item.id)?,
+            };
+            let (identity, target) = match open {
+                MemberOpen::Directory { next } => {
+                    let key = plan::child_key(
+                        directory,
+                        node,
+                        GroupValue::Item {
+                            id: row.item.id.clone(),
+                        },
+                        next,
+                    );
+                    (
+                        EntryIdentity::Directory { key: key.clone() },
+                        ViewTarget::Directory { key },
+                    )
+                }
+                MemberOpen::File if row.item.file.is_some() => (
+                    EntryIdentity::Item {
+                        unit: plan.matching.result_unit,
+                        id: row.item.id.clone(),
+                    },
+                    ViewTarget::File { item: row.item },
+                ),
+                MemberOpen::File => {
+                    return Err(plan::invalid("selected file unit has no canonical File"));
+                }
+            };
+            entries.push(ViewEntry {
+                identity,
+                target,
+                name: rendered,
+                field_used: row.field_used,
+                date_family: row.family,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Names are allocated from a complete bounded name bucket, never the
+    /// current page. Cold lookup and arbitrary page sizes use the same order.
+    async fn member_name_bucket(
+        &self,
+        plan: &ViewPlan,
+        directory: &DirectoryKey,
+        node: &Node,
+        selection: &Selection,
+        name: &names::NameTemplate,
+        open: &MemberOpen,
+        base: &str,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let predicate = readable_names::title_predicate(base, name)?;
+        let predicates = match predicate {
+            ItemPredicate::Or { predicates } => predicates,
+            predicate => vec![predicate],
+        };
+        let mut rows = BTreeMap::new();
+        // Keep ordinary query validation budgets for the rest of the selection.
+        for chunk in predicates.chunks(32) {
+            let mut selected = selection.clone();
+            selected.narrow_units(ItemPredicate::Or {
+                predicates: chunk.to_vec(),
+            });
+            let page = Box::pin(self.reader.members(
+                selected,
+                Vec::new(),
+                String::new(),
+                readable_names::BUCKET_LIMIT,
+            ))
+            .await?;
+            if page.has_more {
+                return Err(name_capacity());
+            }
+            for row in page.entries {
+                rows.insert(row.item.id.clone(), row);
+            }
+            if rows.len() > readable_names::BUCKET_LIMIT as usize {
+                return Err(name_capacity());
+            }
+        }
+        let entries = Box::pin(self.member_entries(
+            plan,
+            directory,
+            node,
+            selection,
+            name,
+            open,
+            rows.into_values().collect(),
+        ))
+        .await?;
+        number_entries(entries, base)
     }
 
     async fn execute(
@@ -555,7 +943,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 let entries = selected
                     .iter()
                     .map(|branch| {
-                        directory_entry(
+                        Ok(directory_entry(
                             plan::child_key(
                                 directory,
                                 node,
@@ -564,10 +952,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                                 },
                                 &branch.next,
                             ),
-                            branch.label.clone(),
-                        )
+                            readable_names::component(&branch.label)?,
+                        ))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, ConnectError>>()?;
                 let more = start + selected.len() < branches.len();
                 Ok((
                     entries,
@@ -586,21 +974,25 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 });
                 let page = self
                     .reader
-                    .groups(selection, key.clone(), parent, *direction, after, limit)
+                    .groups(
+                        selection.clone(),
+                        key.clone(),
+                        parent,
+                        *direction,
+                        after,
+                        limit,
+                    )
                     .await?;
-                let entries = page
-                    .entries
-                    .into_iter()
-                    .map(|row| {
-                        let child = plan::child_key(directory, node, row.key.clone(), next);
-                        let name = if matches!(row.key, GroupValue::Date { .. }) {
-                            row.title
-                        } else {
-                            group_name(&row)?
-                        };
-                        Ok(directory_entry(child, name))
-                    })
-                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                let mut entries = Vec::new();
+                for row in page.entries {
+                    let child = plan::child_key(directory, node, row.key.clone(), next);
+                    let name = if matches!(row.key, GroupValue::Date { .. }) {
+                        row.title.clone()
+                    } else {
+                        group_name(&row)?
+                    };
+                    entries.push(directory_entry(child, name));
+                }
                 Ok((entries, page.through, page.has_more))
             }
             Operation::OptionalLevel { key, next } => {
@@ -631,7 +1023,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     let page = self
                         .reader
                         .groups(
-                            known,
+                            known.clone(),
                             key.clone(),
                             None,
                             crate::library::ItemSortDirection::Asc,
@@ -640,9 +1032,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         )
                         .await?;
                     for row in page.entries {
+                        let name = group_name(&row)?;
                         entries.push(directory_entry(
                             plan::child_key(directory, node, row.key.clone(), next),
-                            group_name(&row)?,
+                            name,
                         ));
                     }
                     if page.has_more {
@@ -702,86 +1095,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         limit,
                     )
                     .await?;
-                let owners = page
-                    .entries
-                    .iter()
-                    .map(|row| PropertyOwner::Item {
-                        id: row.item.id.clone(),
-                    })
-                    .collect::<Vec<_>>();
-                let facts = property_map(
-                    self.reader
-                        .properties(owners.clone(), &plan.generation)
-                        .await?,
-                    &owners,
-                )?;
-                let creators = if name.tokens.contains(&names::NameToken::Creator) {
-                    let owners = page
-                        .entries
-                        .iter()
-                        .map(|row| {
-                            let properties = &facts[&PropertyOwner::Item {
-                                id: row.item.id.clone(),
-                            }];
-                            (
-                                row.item.id.clone(),
-                                properties
-                                    .get(SOURCE_PROVIDER)
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    Some(self.reader.creator_names(&selection, &owners).await?)
-                } else {
-                    None
-                };
-                let mut entries = Vec::with_capacity(page.entries.len());
-                for row in page.entries {
-                    let properties = &facts[&PropertyOwner::Item {
-                        id: row.item.id.clone(),
-                    }];
-                    let mut naming = name_facts(properties)?;
-                    naming.title = row.item.title.clone();
-                    if let Some(creators) = &creators {
-                        naming.creator =
-                            creators.get(&row.item.id).ok_or_else(plan::stale)?.clone();
-                    }
-                    let rendered = names::stable_name(&name.render(&naming)?, &row.item.id)?;
-                    let (identity, target) = match open {
-                        MemberOpen::Directory { next } => {
-                            let key = plan::child_key(
-                                directory,
-                                node,
-                                GroupValue::Item {
-                                    id: row.item.id.clone(),
-                                },
-                                next,
-                            );
-                            (
-                                EntryIdentity::Directory { key: key.clone() },
-                                ViewTarget::Directory { key },
-                            )
-                        }
-                        MemberOpen::File if row.item.file.is_some() => (
-                            EntryIdentity::Item {
-                                unit: plan.matching.result_unit,
-                                id: row.item.id.clone(),
-                            },
-                            ViewTarget::File { item: row.item },
-                        ),
-                        MemberOpen::File => {
-                            return Err(plan::invalid("selected file unit has no canonical File"));
-                        }
-                    };
-                    entries.push(ViewEntry {
-                        identity,
-                        target,
-                        name: rendered,
-                        field_used: row.field_used,
-                        date_family: row.family,
-                    });
-                }
+                let entries = self
+                    .member_entries(plan, directory, node, &selection, name, open, page.entries)
+                    .await?;
                 Ok((entries, page.through, page.has_more))
             }
             Operation::ExpandWork { policy, name } => {
@@ -825,7 +1141,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 let page = self
                     .reader
                     .source_tree(
-                        selection,
+                        selection.clone(),
                         source.clone(),
                         position.clone(),
                         None,
@@ -956,12 +1272,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     GroupValue::Item { id },
                 ) => {
                     names::canonical_uuid(id)?;
-                    selection.unit_predicate = plan::predicate_and(
-                        selection.unit_predicate,
-                        ItemPredicate::Ids {
-                            ids: vec![id.clone()],
-                        },
-                    );
+                    selection.narrow_units(ItemPredicate::Ids {
+                        ids: vec![id.clone()],
+                    });
                     node = next;
                 }
                 (
@@ -1247,7 +1560,7 @@ fn source_entries(
                     return Err(plan::invalid("namespace inside a source path"));
                 }
                 names::canonical_uuid(&item.id)?;
-                let name = names::stable_name(&item.title, &item.id)?;
+                let name = readable_names::component(&item.title)?;
                 let key = plan::child_key(
                     directory,
                     node,
@@ -1268,10 +1581,7 @@ fn source_entries(
                     .components
                     .last()
                     .ok_or_else(|| plan::invalid("empty source path"))?;
-                let name = names::stable_scalar_name(
-                    title,
-                    &crate::library::ItemScalar::String(title.clone()),
-                )?;
+                let name = readable_names::component(title)?;
                 let key = plan::child_key(
                     directory,
                     node,
@@ -1358,19 +1668,42 @@ pub(crate) fn digest(value: &impl Serialize) -> Result<String, ConnectError> {
             .to_string(),
     )
 }
-fn derived_suffix(value: &impl Serialize) -> Result<String, ConnectError> {
-    // This digest is only a name discriminator, never a fabricated graph Item.
-    uuid::Uuid::parse_str(&digest(value)?[..32])
-        .map(|id| id.to_string())
-        .map_err(|_| plan::invalid("identity digest"))
-}
 pub(crate) fn group_name(row: &GroupRow) -> Result<String, ConnectError> {
-    match &row.key {
-        GroupValue::Scalar { value } => names::stable_scalar_name(&row.title, value),
-        GroupValue::Item { id } => names::stable_name(&row.title, id),
-        _ => names::stable_name(&row.title, &derived_suffix(&row.key)?),
+    let base = readable_names::component(&row.title)?;
+    if matches!(row.key, GroupValue::Scalar { .. }) && readable_names::decode(&base)?.1 {
+        // The shared scalar owner exposes full-value digest lookup. Truncation
+        // would discard that key; exceed the explicit component budget instead.
+        return Err(name_capacity());
     }
+    Ok(base)
 }
+
+pub(super) fn name_capacity() -> ConnectError {
+    ConnectError::resource_exhausted(
+        "readable directory name bucket exceeds 128 candidates or component budget",
+    )
+}
+
+fn number_entries(entries: Vec<ViewEntry>, base: &str) -> Result<Vec<ViewEntry>, ConnectError> {
+    let mut ordered = BTreeMap::new();
+    for entry in entries.into_iter().filter(|entry| entry.name == base) {
+        let identity = serde_json::to_string(&entry.identity)
+            .map_err(|_| plan::invalid("entry identity encoding"))?;
+        ordered.insert(identity, entry);
+    }
+    if ordered.len() > readable_names::BUCKET_LIMIT as usize {
+        return Err(name_capacity());
+    }
+    ordered
+        .into_values()
+        .enumerate()
+        .map(|(index, mut entry)| {
+            entry.name = readable_names::numbered(base, index)?;
+            Ok(entry)
+        })
+        .collect()
+}
+
 pub fn validate_components(components: &[String], max: usize) -> Result<(), ConnectError> {
     if components.is_empty()
         || components.len() > max

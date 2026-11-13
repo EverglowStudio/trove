@@ -4,6 +4,8 @@
 mod composite;
 #[path = "views/naming.rs"]
 mod naming;
+#[path = "views/readable.rs"]
+mod readable;
 #[path = "views/source_tree.rs"]
 mod source_tree;
 
@@ -469,7 +471,12 @@ async fn native_library_fixture() {
     let work_entry = works
         .entries
         .iter()
-        .find(|row| row.name.ends_with(&work.replace('-', "")))
+        .find(|row| {
+            directory(row)
+                .groups
+                .iter()
+                .any(|group| matches!(&group.value, GroupValue::Item { id } if id == &work))
+        })
         .unwrap();
     let found = boxed_fixture(|| {
         views.lookup(ViewLookupRequest {
@@ -547,7 +554,12 @@ async fn native_library_fixture() {
     let other_entry = works
         .entries
         .iter()
-        .find(|row| row.name.ends_with(&other.replace('-', "")))
+        .find(|row| {
+            directory(row)
+                .groups
+                .iter()
+                .any(|group| matches!(&group.value, GroupValue::Item { id } if id == &other))
+        })
         .unwrap();
     let other_files =
         boxed_fixture(|| page(&views, &plan, directory(other_entry), String::new(), 128)).await;
@@ -922,7 +934,7 @@ async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
         first.entries[0].identity,
         EntryIdentity::Directory { .. }
     ));
-    assert!(first.entries[0].name.starts_with("work-0000~"));
+    assert!(first.entries[0].name.starts_with("work-0000"));
     let mut boundary = String::new();
     for count in [threshold, threshold + 1] {
         let result = library
@@ -943,9 +955,9 @@ async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
         let current_page = page(&views, &current, current.root.clone(), String::new(), 1).await;
         assert_eq!(current.root, before.root);
         if count == threshold {
-            assert!(current_page.entries[0].name.starts_with("work-0000~"));
+            assert!(current_page.entries[0].name.starts_with("work-0000"));
         } else {
-            assert!(current_page.entries[0].name.starts_with("fixture~"));
+            assert!(current_page.entries[0].name.starts_with("fixture"));
         }
     }
     assert!(
@@ -976,7 +988,7 @@ async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
             .await
             .entries[0]
             .name
-            .starts_with("work-0000~")
+            .starts_with("work-0000")
     );
     drop(views);
     drop(library);
@@ -1181,7 +1193,15 @@ async fn builtin_date_type_fixture() {
                     work.clone()
                 } else {
                     assert!(matches!(entry.target, ViewTarget::Directory { .. }));
-                    let work = name_identity(&entry.name).unwrap();
+                    let work = directory(entry)
+                        .groups
+                        .iter()
+                        .rev()
+                        .find_map(|group| match &group.value {
+                            GroupValue::Item { id } => Some(id.clone()),
+                            _ => None,
+                        })
+                        .unwrap();
                     assert!(bindings.contains_key(&work));
                     work
                 };
@@ -1530,9 +1550,6 @@ fn scalar_names_use_full_eav_hash_and_do_not_conflate_numeric_or_raw_unicode_dom
     ] {
         let identity = scalar_identity(&value).unwrap();
         assert_eq!(identity.1.len(), 64);
-        let name = stable_scalar_name(&"🦋".repeat(200), &value).unwrap();
-        assert!(name.len() <= 255);
-        assert_eq!(scalar_name_identity(&name).unwrap(), identity);
     }
     assert_eq!(
         scalar_identity(&ItemScalar::Integer(1)).unwrap(),
@@ -1547,8 +1564,8 @@ fn scalar_names_use_full_eav_hash_and_do_not_conflate_numeric_or_raw_unicode_dom
         scalar_identity(&ItemScalar::Float(1.0)).unwrap()
     );
     assert_ne!(
-        stable_scalar_name("é", &ItemScalar::String("e\u{301}".into())).unwrap(),
-        stable_scalar_name("é", &ItemScalar::String("é".into())).unwrap()
+        scalar_identity(&ItemScalar::String("e\u{301}".into())).unwrap(),
+        scalar_identity(&ItemScalar::String("é".into())).unwrap()
     );
     assert!(scalar_identity(&ItemScalar::Float(f64::NAN)).is_err());
 }
@@ -1569,21 +1586,15 @@ fn compact_occurrence_names_preserve_all_three_uuid_identities() {
 }
 
 #[test]
-fn compact_scalar_names_preserve_full_identity_in_nested_source_paths() {
+fn readable_directory_names_fit_nested_source_paths() {
     let id = "00000000-0000-0000-0000-000000000001";
-    let mut path_bytes = 50 + 1 + stable_name("source_", id).unwrap().len();
+    let mut path_bytes = 50 + 1 + directory_component("source_").unwrap().len();
     // Synthetic component lengths from the native path-budget regression;
     // the source has eight directories and a six-byte image filename.
     for length in [4, 10, 6, 32, 18, 36, 161, 166] {
         let component = "x".repeat(length);
-        let value = ItemScalar::String(component.clone());
-        let identity = scalar_identity(&value).unwrap();
-        let name = stable_scalar_name(&component, &value).unwrap();
-        assert_eq!(scalar_name_identity(&name).unwrap(), identity);
-        assert!(
-            scalar_name_identity(&format!("{component}~{}-{}", identity.0, identity.1)).is_err()
-        );
-        assert!(scalar_name_identity(&format!("{name}=")).is_err());
+        let name = directory_component(&component).unwrap();
+        assert_eq!(name, component);
         path_bytes += 1 + name.len();
     }
     path_bytes += 1 + stable_occurrence_name("01.jpg", id, id, id).unwrap().len();
@@ -1607,7 +1618,7 @@ fn selection_from_plan(plan: &ViewPlan) -> read::Selection {
 }
 
 #[tokio::test]
-async fn creator_batches_use_role_and_sql_first_per_unit_and_scalar_lookup_handles_long_raw_names()
+async fn creator_batches_use_role_and_sql_first_per_unit_and_scalar_names_enforce_component_budget()
 {
     boxed_fixture(creator_batches_fixture).await;
 }
@@ -1753,38 +1764,29 @@ async fn creator_batches_fixture() {
             .as_deref(),
         Some("Beta")
     );
-    let groups = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
-    assert_eq!(groups.entries.len(), 3);
-    for entry in &groups.entries {
-        assert_eq!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
-                view: definition.identity.clone(),
-                directory: plan.root.clone(),
-                generation: plan.generation.clone(),
-                name: entry.name.clone()
-            }))
-            .await
-            .unwrap()
-            .entry
-            .as_ref(),
-            Some(entry)
-        );
-    }
-    let name = stable_scalar_name(&long, &ItemScalar::String(long.clone())).unwrap();
-    assert!(groups.entries.iter().any(|entry| entry.name == name));
-    let forged = format!("wrong{}", &name[name.rfind('~').unwrap()..]);
-    assert!(
-        boxed_fixture(|| views.lookup(ViewLookupRequest {
-            view: definition.identity,
-            directory: plan.root,
-            generation: plan.generation,
-            name: forged
-        }))
-        .await
-        .unwrap()
-        .entry
-        .is_none()
-    );
+    let error = boxed_fixture(|| {
+        views.page(ViewPageRequest {
+            view: definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 128,
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
+    let error = boxed_fixture(|| {
+        views.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: plan.generation.clone(),
+            name: directory_component(&long).unwrap(),
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
     drop(views);
     drop(library);
     owner.close().await.unwrap();
@@ -1906,7 +1908,7 @@ async fn retained_plan_fixture() {
             .unwrap()
             .entries[0]
             .name
-            .starts_with("beta~")
+            .starts_with("beta")
     );
     let saved = RetainedViewPlan::from_json(&serde_json::to_vec(&saved).unwrap()).unwrap();
     drop(reader);
@@ -1926,7 +1928,7 @@ async fn retained_plan_fixture() {
     assert!(
         boxed_fixture(|| reader.page(next)).await.unwrap().entries[0]
             .name
-            .starts_with("beta~")
+            .starts_with("beta")
     );
     reopened
         .storage_write(move |store| {
@@ -2114,7 +2116,7 @@ async fn date_type_work_names_fixture() {
     assert!(
         works.entries[0]
             .name
-            .starts_with("fb 23-11-26 12:00 作者 标题~")
+            .starts_with("fb 23-11-26 12:00 作者 标题")
     );
     assert_eq!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {

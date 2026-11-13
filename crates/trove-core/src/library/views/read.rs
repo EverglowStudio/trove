@@ -144,6 +144,11 @@ pub enum SourceTreeIdentity {
     Directory {
         value_hash: String,
     },
+    /// Bounded raw-prefix lookup within one proven namespace. Only needed when
+    /// a component exceeds the presentation byte budget.
+    DirectoryPrefix {
+        value_prefix: String,
+    },
     File {
         source: String,
         path: String,
@@ -245,12 +250,18 @@ pub trait ViewRead {
         after: String,
         limit: u32,
     ) -> Result<SourceTreePage, ConnectError>;
-    async fn lookup_group(
+    async fn group_name_candidates(
         &self,
         selection: Selection,
         key: Grouping,
-        name: String,
-    ) -> Result<Option<GroupRow>, ConnectError>;
+        base: String,
+    ) -> Result<Vec<GroupRow>, ConnectError>;
+    async fn namespace_name_candidates(
+        &self,
+        selection: Selection,
+        source: SourceTree,
+        base: String,
+    ) -> Result<Vec<SourceTreeRow>, ConnectError>;
 }
 
 pub const HYDRATION_PATHS: [&str; 11] = [
@@ -268,6 +279,15 @@ pub const HYDRATION_PATHS: [&str; 11] = [
 ];
 
 impl Selection {
+    /// Apply a final-unit title/ID restriction early when it is also the input
+    /// unit, so the generic query can use its existing title index.
+    pub(super) fn narrow_units(&mut self, predicate: ItemPredicate) {
+        if self.unit == DateUnitSelector::Identity && !self.is_composite() {
+            self.query.predicate = plan::predicate_and(self.query.predicate.clone(), predicate);
+        } else {
+            self.unit_predicate = plan::predicate_and(self.unit_predicate.clone(), predicate);
+        }
+    }
     fn is_composite(&self) -> bool {
         self.binding.is_some() || self.occurrence.is_some()
     }
@@ -961,6 +981,12 @@ impl<R: QueryRead> ViewRead for R {
                     component_path: source.component_path.clone(),
                 })
             }
+            Some(SourceTreeIdentity::DirectoryPrefix { value_prefix }) => {
+                Some(ItemSourceChildIdentity::DirectoryPrefix {
+                    value_prefix,
+                    component_path: source.component_path.clone(),
+                })
+            }
         };
         let page = self
             .source_children_raw(SourceChildren {
@@ -1096,30 +1122,134 @@ impl<R: QueryRead> ViewRead for R {
         })
     }
 
-    async fn lookup_group(
+    async fn namespace_name_candidates(
         &self,
-        mut selection: Selection,
+        selection: Selection,
+        source: SourceTree,
+        base: String,
+    ) -> Result<Vec<SourceTreeRow>, ConnectError> {
+        let (value, prefix) = readable_names::decode(&base)?;
+        let page = self
+            .query_items(
+                ItemQuery {
+                    scope: crate::library::ItemQueryScope::All,
+                    predicate: ItemPredicate::Title { value, prefix },
+                    order: Vec::new(),
+                },
+                String::new(),
+                readable_names::BUCKET_LIMIT,
+            )
+            .await?;
+        if page.has_more {
+            return Err(super::executor::name_capacity());
+        }
+        let mut entries = Vec::new();
+        for row in page.entries {
+            // A title candidate is not proof of membership. Recheck its exact
+            // namespace UUID against the entire retained source selection.
+            let page = self
+                .source_tree(
+                    selection.clone(),
+                    source.clone(),
+                    None,
+                    Some(SourceTreeIdentity::Namespace {
+                        namespace: row.item.id,
+                    }),
+                    String::new(),
+                    1,
+                )
+                .await?;
+            if page.has_more {
+                return Err(plan::stale());
+            }
+            entries.extend(page.entries);
+        }
+        Ok(entries)
+    }
+
+    async fn group_name_candidates(
+        &self,
+        selection: Selection,
         key: Grouping,
-        name: String,
-    ) -> Result<Option<GroupRow>, ConnectError> {
-        let missing = GroupRow {
-            key: GroupValue::Missing,
-            title: "unknown".into(),
-        };
-        let expected = if super::executor::group_name(&missing)? == name {
-            ItemGroupKey::Missing
-        } else {
-            match &key {
-                Grouping::Relation { .. } => {
-                    let Ok(id) = names::name_identity(&name) else {
-                        return Ok(None);
-                    };
-                    ItemGroupKey::Target { id }
+        base: String,
+    ) -> Result<Vec<GroupRow>, ConnectError> {
+        let (value, prefix) = readable_names::decode(&base)?;
+        let mut rows = Vec::new();
+        match &key {
+            Grouping::Relation { steps } => {
+                // Restrict the target witness itself, not merely units that
+                // happen to have another relation with the requested title.
+                let mut steps = steps.clone();
+                let terminal = steps
+                    .last_mut()
+                    .ok_or_else(|| plan::invalid("empty group path"))?;
+                terminal.target_predicate = plan::predicate_and(
+                    terminal.target_predicate.clone(),
+                    ItemPredicate::Title {
+                        value: value.clone(),
+                        prefix,
+                    },
+                );
+                let narrowed = Grouping::Relation { steps };
+                let mut selected = selection.clone();
+                selected.unit_predicate = plan::predicate_and(
+                    selected.unit_predicate,
+                    ItemPredicate::Not {
+                        predicate: Box::new(group_predicate(&ItemGroupConstraint {
+                            selector: selector(&narrowed)?,
+                            key: ItemGroupKey::Missing,
+                        })?),
+                    },
+                );
+                let page = self
+                    .groups(
+                        selected,
+                        narrowed,
+                        None,
+                        crate::library::ItemSortDirection::Asc,
+                        String::new(),
+                        readable_names::BUCKET_LIMIT,
+                    )
+                    .await?;
+                if page.has_more {
+                    return Err(super::executor::name_capacity());
                 }
-                Grouping::Property { .. } => {
-                    let Ok((value_kind, value_hash)) = names::scalar_name_identity(&name) else {
-                        return Ok(None);
-                    };
+                rows.extend(
+                    page.entries
+                        .into_iter()
+                        .filter(|row| !matches!(row.key, GroupValue::Missing)),
+                );
+            }
+            Grouping::Property { .. } => {
+                // Scalar display spellings are reversible within the component
+                // budget. Probe every scalar type sharing this spelling; string
+                // "1", integer 1 and float 1 remain distinct group identities.
+                if prefix {
+                    return Err(super::executor::name_capacity());
+                }
+                let mut values = vec![crate::library::ItemScalar::String(value.clone())];
+                if value == "null" {
+                    values.push(crate::library::ItemScalar::Null);
+                }
+                if let Ok(v) = value.parse::<bool>() {
+                    values.push(crate::library::ItemScalar::Bool(v));
+                }
+                if let Ok(v) = value.parse::<i64>() {
+                    values.push(crate::library::ItemScalar::Integer(v));
+                } else if let Ok(v) = value.parse::<u64>() {
+                    values.push(crate::library::ItemScalar::Unsigned(v));
+                }
+                if let Ok(v) = value.parse::<f64>()
+                    && v.is_finite()
+                {
+                    values.push(crate::library::ItemScalar::Float(v));
+                }
+                let mut identities = std::collections::BTreeSet::new();
+                for value in values {
+                    let (value_kind, value_hash) = names::scalar_identity(&value)?;
+                    if !identities.insert((value_kind.clone(), value_hash.clone())) {
+                        continue;
+                    }
                     let expected = read_version(&selection.generation);
                     let result = if let Some(steps) = selection.pair_steps() {
                         self.assertion_lookup_raw(LookupAssertionGroup {
@@ -1148,49 +1278,46 @@ impl<R: QueryRead> ViewRead for R {
                     if result.version != expected {
                         return Err(plan::stale());
                     }
-                    let mut matched = None;
                     for key in result.entries {
                         let ItemGroupKey::Scalar { value } = key else {
                             return Err(plan::invalid("unexpected scalar lookup key"));
                         };
-                        let row = GroupRow {
+                        rows.push(GroupRow {
                             title: scalar_title(&value)?,
                             key: GroupValue::Scalar { value },
-                        };
-                        if super::executor::group_name(&row)? == name {
-                            if matched.replace(row).is_some() {
-                                return Err(ConnectError::failed_precondition(
-                                    "ambiguous scalar presentation name",
-                                ));
-                            }
-                        }
+                        });
                     }
-                    return Ok(matched);
-                }
-                Grouping::Calendar { .. } => {
-                    return Err(plan::invalid("calendar lookup uses calendar keys"));
                 }
             }
-        };
-        selection.groups.push(ItemGroupConstraint {
-            selector: selector(&key)?,
-            key: expected.clone(),
-        });
-        let page = self
-            .groups(
-                selection,
-                key,
-                None,
-                crate::library::ItemSortDirection::Asc,
-                String::new(),
-                1,
-            )
-            .await?;
-        let row = page.entries.into_iter().next();
-        match row {
-            Some(row) if super::executor::group_name(&row)? == name => Ok(Some(row)),
-            _ => Ok(None),
+            Grouping::Calendar { .. } => {
+                return Err(plan::invalid("calendar lookup uses calendar keys"));
+            }
         }
+        if value == "unknown" && !prefix {
+            let mut missing = selection;
+            missing.groups.push(ItemGroupConstraint {
+                selector: selector(&key)?,
+                key: ItemGroupKey::Missing,
+            });
+            if self.count(missing, 1).await?.value != 0 {
+                rows.push(GroupRow {
+                    key: GroupValue::Missing,
+                    title: "unknown".into(),
+                });
+            }
+        }
+        let mut matched = std::collections::BTreeMap::new();
+        for row in rows {
+            if super::executor::group_name(&row)? == base {
+                let identity =
+                    serde_json::to_string(&row.key).map_err(|_| plan::invalid("group identity"))?;
+                matched.insert(identity, row);
+            }
+        }
+        if matched.len() > readable_names::BUCKET_LIMIT as usize {
+            return Err(super::executor::name_capacity());
+        }
+        Ok(matched.into_values().collect())
     }
 }
 

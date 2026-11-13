@@ -13,10 +13,13 @@ async fn saved_properties_check_exact_16kib_including_unrelated_fields_and_enabl
     let matching = compile(&definition);
     let mut oversized = definition.clone();
     if let Operation::Members { name, .. } = &mut oversized.tree.operation {
-        name.tokens = (0..16)
+        // Keep the directory template valid while exceeding the serialized
+        // property budget. Quoting expands JSON without exceeding token limits.
+        name.tokens = (0..15)
             .map(|_| NameToken::Literal {
-                value: "x".repeat(1024),
+                value: "\"".repeat(1024),
             })
+            .chain(std::iter::once(NameToken::Title))
             .collect();
     }
     let before = library.state().await.unwrap();

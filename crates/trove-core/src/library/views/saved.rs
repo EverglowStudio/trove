@@ -236,9 +236,9 @@ impl<'a> SavedViews<'a> {
         request: ViewPageRequest,
     ) -> Result<ViewPage, ConnectError> {
         plan::page_limit(&request.after, request.limit)?;
-        Views::from_saved(self.library, self.open(item_id).await?)?
-            .page(request)
-            .await
+        let plan = Box::pin(self.open(item_id)).await?;
+        let views = Views::from_saved(self.library, plan)?;
+        Box::pin(views.page(request)).await
     }
 
     pub async fn lookup(
@@ -246,9 +246,9 @@ impl<'a> SavedViews<'a> {
         item_id: String,
         request: ViewLookupRequest,
     ) -> Result<ViewLookup, ConnectError> {
-        Views::from_saved(self.library, self.open(item_id).await?)?
-            .lookup(request)
-            .await
+        let plan = Box::pin(self.open(item_id)).await?;
+        let views = Views::from_saved(self.library, plan)?;
+        Box::pin(views.lookup(request)).await
     }
 
     async fn item(&self, item_id: String) -> Result<Item, ConnectError> {

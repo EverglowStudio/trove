@@ -91,8 +91,8 @@ struct MountArgs {
     /// Existing folder Item UUID, never created by this command.
     #[arg(long)]
     root_item_id: String,
-    /// Publish an existing saved View as a read-only child; repeat for multiple Views.
-    #[arg(long = "view", value_name = "ID=NAME")]
+    /// Publish a saved View or its visible subdirectory as a read-only child.
+    #[arg(long = "view", value_name = "ID[/PATH]=NAME")]
     views: Vec<String>,
     /// Explicit UUID of the node-local mount domain.
     #[arg(long)]

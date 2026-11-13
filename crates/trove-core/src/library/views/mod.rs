@@ -9,6 +9,7 @@ mod plan;
 pub mod presets;
 mod query;
 pub mod read;
+mod readable_names;
 #[cfg(not(target_arch = "wasm32"))]
 mod retained;
 pub mod saved;
