@@ -87,6 +87,8 @@ Use `[]` for assertion ordering, `[{"kind":"time","path":["your:indexed_time"],"
 
 The [content metadata import example](crates/trove-host/examples/metadata_import/README.md) validates file-store imports, journal recovery and source provenance through the same Library API.
 
+The [Stash snapshot example](crates/trove-host/examples/stash_import/README.md) imports schema45 video metadata and ratings, verifies explicitly mapped files through Management and CAS, and measures seeded random video queries with pagination through the same Rust APIs.
+
 ## Native file and directory import
 
 Local import uses `trove_management::Management` and the registered `weft.local-import` executable from the same pinned Weft source. `resolve_local_source(ResolveLocal)` inspects an explicitly selected absolute root and records its Source, workspace, entry name and optional parent Item. `submit(Submit)` durably binds a command ID, Source, provider artifact and per-file byte limit. `start(Start)` supplies fresh `{ "root": "..." }` context with anonymous authentication and the Local route choice. The same typed operations are exposed by Management's Connect API and CLI; see [Management](crates/trove-management/README.md).
