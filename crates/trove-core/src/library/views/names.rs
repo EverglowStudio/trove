@@ -2,6 +2,7 @@
 use crate::library::catalog::facts::{
     MediaRole, PresentationFacts, TimeFact, TimePrecision, TimeValue, ZoneOrigin,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -207,31 +208,38 @@ pub fn name_pair_identity(name: &str) -> Result<(String, String), ConnectError> 
     Ok((uuid_suffix(unit)?, uuid_suffix(edge)?))
 }
 
-/// A source occurrence keeps its Source, Path and terminal Edge identities.
+/// A source occurrence keeps its complete Source, Path and terminal Edge UUIDs.
+/// Pack all 48 bytes into one canonical, unpadded URL-safe Base64 suffix.
 pub fn stable_occurrence_name(
     value: &str,
     source: &str,
     path: &str,
     edge: &str,
 ) -> Result<String, ConnectError> {
-    stable_suffix_name(
-        value,
-        &format!(
-            "{}-{}-{}",
-            canonical_uuid(source)?.simple(),
-            canonical_uuid(path)?.simple(),
-            canonical_uuid(edge)?.simple()
-        ),
-    )
+    let mut bytes = [0_u8; 48];
+    for (chunk, id) in bytes.chunks_exact_mut(16).zip([source, path, edge]) {
+        chunk.copy_from_slice(canonical_uuid(id)?.as_bytes());
+    }
+    stable_suffix_name(value, &URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub fn name_occurrence_identity(name: &str) -> Result<(String, String, String), ConnectError> {
     let suffix = name_suffix(name)?;
-    let parts: Vec<_> = suffix.split('-').collect();
-    let [source, path, edge] = parts.as_slice() else {
+    if suffix.len() != 64 {
         return Err(invalid("invalid source occurrence identity"));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(suffix)
+        .map_err(|_| invalid("invalid source occurrence identity"))?;
+    if bytes.len() != 48 {
+        return Err(invalid("invalid source occurrence identity"));
+    }
+    let id = |range: std::ops::Range<usize>| {
+        uuid::Uuid::from_slice(&bytes[range])
+            .map(|id| id.to_string())
+            .map_err(|_| invalid("invalid source occurrence identity"))
     };
-    Ok((uuid_suffix(source)?, uuid_suffix(path)?, uuid_suffix(edge)?))
+    Ok((id(0..16)?, id(16..32)?, id(32..48)?))
 }
 
 /// Uses the shared EAV scalar encoding, including its signed/unsigned integer
@@ -275,12 +283,16 @@ pub fn scalar_identity(
     ))
 }
 
+/// Keep the full 256-bit identity with canonical, unpadded URL-safe Base64.
+/// Compact directory suffixes leave room for deeply nested source paths.
 pub fn stable_scalar_name(
     value: &str,
     key: &crate::library::ItemScalar,
 ) -> Result<String, ConnectError> {
     let (kind, hash) = scalar_identity(key)?;
-    stable_suffix_name(value, &format!("{kind}-{hash}"))
+    let hash = blake3::Hash::from_hex(hash).map_err(|_| invalid("invalid scalar identity"))?;
+    let encoded = URL_SAFE_NO_PAD.encode(hash.as_bytes());
+    stable_suffix_name(value, &format!("{kind}-{encoded}"))
 }
 
 pub fn scalar_name_identity(name: &str) -> Result<(String, String), ConnectError> {
@@ -288,13 +300,16 @@ pub fn scalar_name_identity(name: &str) -> Result<(String, String), ConnectError
     let (kind, hash) = suffix
         .split_once('-')
         .ok_or_else(|| invalid("invalid scalar identity"))?;
-    if !matches!(kind, "null" | "bool" | "integer" | "float" | "string")
-        || hash.len() != 64
-        || !hex_lower(hash)
-    {
+    if !matches!(kind, "null" | "bool" | "integer" | "float" | "string") || hash.len() != 43 {
         return Err(invalid("invalid scalar identity"));
     }
-    Ok((kind.into(), hash.into()))
+    let decoded = URL_SAFE_NO_PAD
+        .decode(hash)
+        .map_err(|_| invalid("invalid scalar identity"))?;
+    let bytes: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| invalid("invalid scalar identity"))?;
+    Ok((kind.into(), blake3::Hash::from(bytes).to_hex().to_string()))
 }
 
 fn stable_suffix_name(value: &str, suffix: &str) -> Result<String, ConnectError> {

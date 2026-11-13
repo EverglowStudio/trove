@@ -1,7 +1,18 @@
 use super::*;
 
+// Construct the large lifecycle future outside the test's poll frame, then
+// keep it on the heap while its real product operations are polled.
+#[inline(never)]
+fn boxed_fixture<F: std::future::Future>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make_future())
+}
+
 #[tokio::test]
 async fn saved_program_crud_receipts_paging_registry_closure_and_reopen() {
+    boxed_fixture(crud_lifecycle).await;
+}
+
+async fn crud_lifecycle() {
     let temp = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", temp.path().join("saved.db").display());
     let owner = Owner::open(&db).await.unwrap();
@@ -137,29 +148,31 @@ async fn saved_program_crud_receipts_paging_registry_closure_and_reopen() {
     assert_eq!(plan.generation.change_head, current.change_head);
     let live_plan = ViewPlan::new(definition.clone(), &original, &current).unwrap();
     assert_eq!(plan.generation, live_plan.generation);
-    let old_matching_page = saved
-        .page(
+    let old_matching_page = boxed_fixture(|| {
+        saved.page(
             item_id.clone(),
             request(&plan, plan.root.clone(), String::new(), 128),
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(old_matching_page.entries.len(), 1);
     assert_eq!(work_id(&old_matching_page.entries[0]), work);
     let drifted = Views::new(&library, changed_registry, vec![definition.clone()]).unwrap();
     let drifted_plan = drifted.open(&definition.identity).await.unwrap();
     assert!(
-        drifted
-            .page(request(
+        boxed_fixture(|| {
+            drifted.page(request(
                 &drifted_plan,
                 drifted_plan.root.clone(),
                 String::new(),
                 128,
             ))
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
+        })
+        .await
+        .unwrap()
+        .entries
+        .is_empty()
     );
     drop(drifted);
 
@@ -316,8 +329,8 @@ async fn saved_program_crud_receipts_paging_registry_closure_and_reopen() {
         final_plan.generation.plan
     );
     let reopened_plan = saved.open(item_id.clone()).await.unwrap();
-    let reopened_page = saved
-        .page(
+    let reopened_page = boxed_fixture(|| {
+        saved.page(
             item_id.clone(),
             request(
                 &reopened_plan,
@@ -326,8 +339,9 @@ async fn saved_program_crud_receipts_paging_registry_closure_and_reopen() {
                 128,
             ),
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(reopened_page.entries.len(), 1);
     assert_eq!(work_id(&reopened_page.entries[0]), work);
     let expected = Some(library.state().await.unwrap().applied_version);
@@ -356,6 +370,10 @@ async fn saved_program_crud_receipts_paging_registry_closure_and_reopen() {
 
 #[tokio::test]
 async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_after_reopen() {
+    boxed_fixture(paging_lifecycle).await;
+}
+
+async fn paging_lifecycle() {
     let temp = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", temp.path().join("saved-pages.db").display());
     let owner = Owner::open(&db).await.unwrap();
@@ -379,10 +397,11 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
     let mut entries = Vec::new();
     let mut after = String::new();
     for _ in 0..4 {
-        let page = saved
-            .page(item_id.clone(), request(&plan, plan.root.clone(), after, 2))
-            .await
-            .unwrap();
+        let page = boxed_fixture(|| {
+            saved.page(item_id.clone(), request(&plan, plan.root.clone(), after, 2))
+        })
+        .await
+        .unwrap();
         assert!(page.read_only);
         entries.extend(page.entries);
         after = page.through;
@@ -417,38 +436,39 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
     assert!(entries[0].name.starts_with("latest~"));
     assert!(plan.read_only().is_err());
     assert_eq!(
-        saved
-            .lookup(
-                item_id.clone(),
-                ViewLookupRequest {
-                    view: definition.identity.clone(),
-                    directory: plan.root.clone(),
-                    generation: plan.generation.clone(),
-                    name: entries[0].name.clone(),
-                }
-            )
-            .await
-            .unwrap()
-            .entry,
+        boxed_fixture(|| saved.lookup(
+            item_id.clone(),
+            ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: entries[0].name.clone(),
+            }
+        ))
+        .await
+        .unwrap()
+        .entry,
         Some(entries[0].clone())
     );
     let files = directory(&entries[0]);
-    let first = saved
-        .page(
+    let first = boxed_fixture(|| {
+        saved.page(
             item_id.clone(),
             request(&plan, files.clone(), String::new(), 128),
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(first.entries.len(), 128);
     assert!(first.has_more);
-    let rest = saved
-        .page(
+    let rest = boxed_fixture(|| {
+        saved.page(
             item_id.clone(),
             request(&plan, files.clone(), first.through.clone(), 128),
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(rest.entries.len(), 2);
     assert!(!rest.has_more);
     assert!(first.entries[0].name.starts_with("0001.jpg~"));
@@ -474,19 +494,18 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         .collect::<BTreeSet<_>>();
     assert_eq!(bindings.len(), 130);
     assert_eq!(
-        saved
-            .lookup(
-                item_id.clone(),
-                ViewLookupRequest {
-                    view: definition.identity.clone(),
-                    directory: files.clone(),
-                    generation: plan.generation.clone(),
-                    name: rest.entries[1].name.clone(),
-                }
-            )
-            .await
-            .unwrap()
-            .entry,
+        boxed_fixture(|| saved.lookup(
+            item_id.clone(),
+            ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: files.clone(),
+                generation: plan.generation.clone(),
+                name: rest.entries[1].name.clone(),
+            }
+        ))
+        .await
+        .unwrap()
+        .entry,
         Some(rest.entries[1].clone())
     );
     let unopened_child = directory(
@@ -511,11 +530,13 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
     let retained = RetainedView::new(owner.clone(), retained_plan.clone()).unwrap();
     let reader = retained.views().unwrap();
     let root_request = request(&plan, plan.root.clone(), String::new(), 2);
-    let old_root = reader.page(root_request.clone()).await.unwrap();
-    let retained_first = reader
-        .page(request(&plan, files.clone(), String::new(), 128))
+    let old_root = boxed_fixture(|| reader.page(root_request.clone()))
         .await
         .unwrap();
+    let retained_first =
+        boxed_fixture(|| reader.page(request(&plan, files.clone(), String::new(), 128)))
+            .await
+            .unwrap();
     // Identical page contents have read-point-specific cursors, even while the
     // retained input shares the current physical source. Neither is transferable.
     assert_ne!(retained_first.through, first.through);
@@ -527,22 +548,20 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         }
     );
     assert_eq!(
-        reader
-            .page(request(&plan, files.clone(), first.through.clone(), 128))
+        boxed_fixture(|| reader.page(request(&plan, files.clone(), first.through.clone(), 128)))
             .await
             .unwrap_err()
             .code,
         ErrorCode::Aborted
     );
     assert_eq!(
-        saved
-            .page(
-                item_id.clone(),
-                request(&plan, files.clone(), retained_first.through.clone(), 128),
-            )
-            .await
-            .unwrap_err()
-            .code,
+        boxed_fixture(|| saved.page(
+            item_id.clone(),
+            request(&plan, files.clone(), retained_first.through.clone(), 128),
+        ))
+        .await
+        .unwrap_err()
+        .code,
         ErrorCode::Aborted
     );
 
@@ -568,8 +587,7 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         .await
         .unwrap();
     assert_eq!(
-        saved
-            .page(item_id.clone(), root_request.clone())
+        boxed_fixture(|| saved.page(item_id.clone(), root_request.clone()))
             .await
             .unwrap_err()
             .code,
@@ -578,44 +596,49 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
     let new_plan = saved.open(item_id.clone()).await.unwrap();
     assert_eq!(new_plan.generation.plan, plan.generation.plan);
     assert_ne!(new_plan.generation.change_head, plan.generation.change_head);
-    let live = saved
-        .page(
+    let live = boxed_fixture(|| {
+        saved.page(
             item_id.clone(),
             request(&new_plan, new_plan.root.clone(), String::new(), 128),
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_ne!(work_id(&live.entries[0]), ids["latest"]);
     assert!(
-        saved
-            .page(
-                item_id.clone(),
-                request(&new_plan, files.clone(), String::new(), 128)
-            )
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
+        boxed_fixture(|| saved.page(
+            item_id.clone(),
+            request(&new_plan, files.clone(), String::new(), 128)
+        ))
+        .await
+        .unwrap()
+        .entries
+        .is_empty()
     );
-    assert_eq!(reader.page(root_request.clone()).await.unwrap(), old_root);
     assert_eq!(
-        reader
-            .page(request(&plan, files.clone(), String::new(), 128))
+        boxed_fixture(|| reader.page(root_request.clone()))
+            .await
+            .unwrap(),
+        old_root
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.page(request(&plan, files.clone(), String::new(), 128)))
             .await
             .unwrap(),
         retained_first
     );
     // Continue the pre-edit retained cursor after the backing source switches to
     // history. All 130 original bindings remain covered by these exact pages.
-    let retained_rest = reader
-        .page(request(
+    let retained_rest = boxed_fixture(|| {
+        reader.page(request(
             &plan,
             files.clone(),
             retained_first.through.clone(),
             128,
         ))
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(retained_rest, rest);
     saved
         .set_enabled("disable".into(), None, item_id.clone(), false)
@@ -623,14 +646,13 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         .unwrap();
     let disabled = saved.open(item_id.clone()).await.unwrap();
     assert_eq!(
-        saved
-            .page(
-                item_id.clone(),
-                request(&disabled, disabled.root.clone(), String::new(), 128)
-            )
-            .await
-            .unwrap()
-            .entries,
+        boxed_fixture(|| saved.page(
+            item_id.clone(),
+            request(&disabled, disabled.root.clone(), String::new(), 128)
+        ))
+        .await
+        .unwrap()
+        .entries,
         live.entries
     );
     let mut replacement = definition.clone();
@@ -653,7 +675,12 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         saved.open(item_id.clone()).await.unwrap().generation.plan,
         plan.generation.plan
     );
-    assert_eq!(reader.page(root_request.clone()).await.unwrap(), old_root);
+    assert_eq!(
+        boxed_fixture(|| reader.page(root_request.clone()))
+            .await
+            .unwrap(),
+        old_root
+    );
     let bytes = serde_json::to_vec(&retained_plan).unwrap();
     drop(reader);
     drop(retained);
@@ -683,26 +710,29 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
     let retained =
         RetainedView::new(owner.clone(), RetainedViewPlan::from_json(&bytes).unwrap()).unwrap();
     let reader = retained.views().unwrap();
-    assert_eq!(reader.page(root_request.clone()).await.unwrap(), old_root);
     assert_eq!(
-        reader
-            .page(request(&plan, files.clone(), String::new(), 128))
+        boxed_fixture(|| reader.page(root_request.clone()))
+            .await
+            .unwrap(),
+        old_root
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.page(request(&plan, files.clone(), String::new(), 128)))
             .await
             .unwrap(),
         retained_first
     );
     assert_eq!(
-        reader
-            .page(request(&plan, files, retained_first.through, 128))
+        boxed_fixture(|| reader.page(request(&plan, files, retained_first.through, 128)))
             .await
             .unwrap(),
         retained_rest
     );
     // This child was never visited before the live edit or database reopen.
-    let child = reader
-        .page(request(&plan, unopened_child.clone(), String::new(), 128))
-        .await
-        .unwrap();
+    let child =
+        boxed_fixture(|| reader.page(request(&plan, unopened_child.clone(), String::new(), 128)))
+            .await
+            .unwrap();
     assert_eq!(child.entries.len(), 1);
     assert!(child.read_only);
     match &child.entries[0].identity {
@@ -719,16 +749,15 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         _ => panic!("expected independent retained binding"),
     }
     assert_eq!(
-        reader
-            .lookup(ViewLookupRequest {
-                view: definition.identity.clone(),
-                directory: unopened_child,
-                generation: plan.generation.clone(),
-                name: child.entries[0].name.clone(),
-            })
-            .await
-            .unwrap()
-            .entry,
+        boxed_fixture(|| reader.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: unopened_child,
+            generation: plan.generation.clone(),
+            name: child.entries[0].name.clone(),
+        }))
+        .await
+        .unwrap()
+        .entry,
         Some(child.entries[0].clone())
     );
     library
@@ -736,7 +765,12 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         .remove("remove".into(), None, item_id)
         .await
         .unwrap();
-    assert_eq!(reader.page(root_request.clone()).await.unwrap(), old_root);
+    assert_eq!(
+        boxed_fixture(|| reader.page(root_request.clone()))
+            .await
+            .unwrap(),
+        old_root
+    );
     owner
         .storage_write(move |store| {
             Box::pin(async move {
@@ -748,7 +782,7 @@ async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_
         })
         .await
         .unwrap();
-    assert!(reader.page(root_request).await.is_err());
+    assert!(boxed_fixture(|| reader.page(root_request)).await.is_err());
     drop(reader);
     drop(retained);
     drop(library);

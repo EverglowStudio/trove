@@ -19,13 +19,19 @@ use std::{
 };
 use trove_core::library::{
     Library,
-    catalog::{Assertion, WORK_FILE_RELATION, WORK_TYPE},
+    catalog::{
+        Assertion, WORK_FILE_RELATION, WORK_TYPE,
+        facts::{MediaKind, MediaRole},
+    },
 };
 use trove_host::TroveHost;
 use trove_management::api::{
-    MappingPage, ResolveLocal, RouteChoice, Start, Submit, record, route_choice,
+    Key, MappingPage, ResolveLocal, RouteChoice, Start, Submit, record, route_choice,
 };
-use weft_core::items::ItemContentKind;
+use weft_core::{
+    files::FileReader,
+    items::{Item, ItemContentKind, ItemFile, LocalFileStatus},
+};
 use weft_plugin_host::Registration;
 
 #[derive(Args)]
@@ -80,13 +86,13 @@ struct Selected {
     origin: FileOrigin,
     works: BTreeMap<String, bool>,
 }
-struct Pinned {
-    path: PathBuf,
+pub(super) struct Pinned {
+    pub(super) path: PathBuf,
     file: File,
     stamp: Stamp,
 }
 impl Pinned {
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if Stamp::of(
             &super::source::regular(&self.path).map_err(|_| Failure("mapped_source_changed"))?,
         ) != self.stamp
@@ -103,7 +109,7 @@ impl Pinned {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct FileReport {
     pub source_file_key_sha256: String,
     pub cas_blake3: String,
@@ -113,6 +119,10 @@ pub struct FileReport {
     pub linked_works: u64,
     pub reused_job: bool,
     pub reused_links: u64,
+    pub source_hash_ns: u64,
+    pub ingest_wait_ns: u64,
+    pub readback_ns: u64,
+    pub link_publish_ns: u64,
 }
 #[derive(Default, Serialize)]
 pub struct Report {
@@ -120,6 +130,10 @@ pub struct Report {
     pub completed_files: u64,
     pub verified_bytes: u64,
     pub files: Vec<FileReport>,
+    pub source_hash_ns: u64,
+    pub ingest_wait_ns: u64,
+    pub readback_ns: u64,
+    pub link_publish_ns: u64,
     pub elapsed_ns: u64,
 }
 
@@ -181,7 +195,7 @@ async fn select(
     Ok(chosen)
 }
 
-fn mapped(origin: &FileOrigin, mappings: &[Mapping]) -> Result<Pinned> {
+pub(super) fn mapped(origin: &FileOrigin, mappings: &[Mapping]) -> Result<Pinned> {
     if origin.zip_file_id.is_some() || origin.folder_zip_file_id.is_some() {
         return Err(Failure("cas_archived_source_unsupported"));
     }
@@ -352,7 +366,7 @@ fn hash_source(
 
 fn command_id(kind: &str, snapshot: &str, file_id: i64) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"stash-cas-command-v1\0");
+    hash.update(b"stash-cas-command-v2\0");
     hash.update(kind.as_bytes());
     hash.update(b"\0");
     hash.update(snapshot.as_bytes());
@@ -397,218 +411,613 @@ pub async fn run(
         let pinned = mapped(&selected.origin, &options.mappings)?;
         inputs.push((id, selected, pinned));
     }
-    let files = host.files();
-    let management = host.management();
-    let plugin = files
-        .register_local_import(Registration::executable(
-            "weft.local-import",
-            &options.local_import_artifact,
-            &options.local_import_executable,
-        ))
-        .await
-        .map_err(|_| Failure("local_import_register"))?;
-    management
-        .attach_plugin(plugin.clone(), None)
-        .await
-        .map_err(|_| Failure("local_import_attach"))?;
+    let artifact = register(
+        host,
+        &options.local_import_executable,
+        &options.local_import_artifact,
+    )
+    .await?;
     let mut report = Report {
         requested_files: inputs.len() as u64,
         ..Default::default()
     };
+    let binding = digest(&(source.snapshot(), library.space()))?;
     for (id, selected, pinned) in inputs {
-        source.check()?;
-        let origin = selected.origin.clone();
-        let program = options.md5_program.clone();
-        let (pinned, hashes) =
-            tokio::task::spawn_blocking(move || hash_source(pinned, &origin, &program))
-                .await
-                .map_err(|_| Failure("source_hash_worker"))??;
-        let root = pinned
-            .path
-            .to_str()
-            .ok_or(Failure("mapped_source_utf8"))?
-            .to_owned();
-        let receipt = management
-            .resolve_local_source(ResolveLocal {
-                root: root.clone(),
-                source_id: command_id("source", source.snapshot(), id),
-                command_id: command_id("resolve", source.snapshot(), id),
-                workspace_id: library.space().workspace_id,
-                entry_name: "Stash file".into(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|_| Failure("local_source_resolve"))?;
-        let source_record = match receipt.record.into_option().and_then(|record| record.value) {
-            Some(record::Value::Source(value)) => *value,
-            _ => return Err(Failure("local_source_receipt")),
-        };
-        let command = command_id("submit", source.snapshot(), id);
-        let submit = Submit {
-            command_id: command.clone(),
-            source_id: source_record.id.clone(),
-            artifact: plugin.manifest().artifact.clone(),
-            max_file_bytes: options.max_file_bytes,
-            ..Default::default()
-        };
-        let job = management
-            .submit(submit.clone())
-            .await
-            .map_err(|_| Failure("local_import_submit"))?;
-        let reused = job.state == "completed";
-        let job = if reused {
-            job
-        } else {
-            let execution = management
-                .start(Start {
-                    command_id: command.clone(),
-                    anonymous: true,
-                    route: Some(RouteChoice {
-                        selection: Some(route_choice::Selection::Local(true)),
-                        ..Default::default()
-                    })
-                    .into(),
-                    context_json: serde_json::to_vec(&serde_json::json!({"root":root}))
-                        .map_err(|_| Failure("local_context"))?,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|_| Failure("local_import_start"))?;
-            execution
-                .wait()
-                .await
-                .map_err(|_| Failure("local_import_wait"))?
-        };
-        if job.state != "completed"
-            || job.published_files != 1
-            || job.published_bytes != selected.origin.size
-        {
-            return Err(Failure("local_import_incomplete"));
-        }
-        pinned.check()?;
-        let mappings = management
-            .mappings(MappingPage {
-                command_id: command.clone(),
-                limit: 2,
-                ..Default::default()
-            })
-            .await
-            .map_err(|_| Failure("local_import_mappings"))?;
-        if mappings.mappings.len() != 1 || !mappings.next.is_empty() {
-            return Err(Failure("local_import_mapping_count"));
-        }
-        let mapping = &mappings.mappings[0];
-        if mapping.directory || mapping.remote_id != source_record.remote_id {
-            return Err(Failure("local_import_mapping_identity"));
-        }
-        let item = library
-            .get(mapping.item_id.clone())
-            .await
-            .map_err(|_| Failure("cas_file_metadata"))?;
-        if item.summary.kind != ItemContentKind::File {
-            return Err(Failure("cas_target_not_file"));
-        }
-        let file = item
-            .summary
-            .file
-            .as_ref()
-            .ok_or(Failure("cas_target_not_file"))?;
-        if file.size != selected.origin.size || file.hash != hashes.blake3 {
-            return Err(Failure("cas_source_hash_mismatch"));
-        }
-        let mut sha = Sha256::new();
-        let mut blake = blake3::Hasher::new();
-        let mut offset = 0;
-        loop {
-            let length = (file.size - offset).min(u64::from(weft_file_host::MAX_READ_BYTES)) as u32;
-            let chunk = files
-                .read_item(library.space(), mapping.item_id.clone(), offset, length)
-                .await
-                .map_err(|_| Failure("cas_readback"))?;
-            if chunk.hash != file.hash
-                || chunk.offset != offset
-                || chunk.bytes.len() != length as usize
-            {
-                return Err(Failure("cas_readback_range"));
-            }
-            sha.update(&chunk.bytes);
-            blake.update(&chunk.bytes);
-            offset += u64::from(length);
-            if chunk.eof {
-                if offset != file.size {
-                    return Err(Failure("cas_readback_eof"));
-                }
-                break;
-            }
-            if length == 0 {
-                return Err(Failure("cas_readback_stalled"));
-            }
-        }
-        let readback = hex(&sha.finalize());
-        if readback != hashes.sha256 || blake.finalize().to_hex().as_str() != file.hash {
-            return Err(Failure("cas_readback_hash"));
-        }
-        pinned.check()?;
+        let mut publication = publish(
+            source,
+            host,
+            library,
+            &selected.origin,
+            pinned,
+            PublishOptions {
+                binding: &binding,
+                max_file_bytes: options.max_file_bytes,
+                artifact: &artifact,
+                md5_program: &options.md5_program,
+            },
+        )
+        .await?;
+        let link_started = Instant::now();
         let mut reused_links = 0;
         for (work, primary) in &selected.works {
             let receipt = library
                 .catalog()
                 .link(
                     format!(
-                        "stash-cas-link-v1:{}",
+                        "stash-cas-link-v2:{}",
                         digest(&(source.snapshot(), id, work))?
                     ),
                     WORK_FILE_RELATION.into(),
                     work.clone(),
-                    mapping.item_id.clone(),
+                    publication.item.summary.id.clone(),
                     Assertion {
                         source: format!("stash:{}", source.snapshot()),
                         confirmed: true,
                         role: Some(if *primary { "primary" } else { "alternative" }.into()),
-                        properties: Default::default(),
+                        properties: super::views::binding_properties(
+                            work,
+                            MediaKind::Video,
+                            if *primary {
+                                MediaRole::Primary
+                            } else {
+                                MediaRole::Attachment
+                            },
+                            Path::new(&selected.origin.path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or(Failure("cas_source_basename"))?,
+                            None,
+                        )?,
                     },
                 )
                 .await
                 .map_err(|_| Failure("cas_work_link"))?;
             metadata::check_receipt(&receipt)?;
+            super::source_tree::record_file(
+                library,
+                source.snapshot(),
+                work,
+                id,
+                &selected.origin.path,
+                &publication.item.summary.id,
+            )
+            .await?;
             reused_links += u64::from(receipt.receipt.duplicate);
         }
-        // Work assertions must not rewrite the provider's File title or properties.
-        if library
-            .get(mapping.item_id.clone())
-            .await
-            .map_err(|_| Failure("cas_file_metadata"))?
-            != item
-        {
-            return Err(Failure("cas_file_metadata_changed"));
-        }
-        let duplicate = management
-            .submit(submit)
-            .await
-            .map_err(|_| Failure("local_import_repeat"))?;
-        if duplicate.state != "completed"
-            || duplicate.published_files != 1
-            || duplicate.published_bytes != file.size
-        {
-            return Err(Failure("local_import_repeat_changed"));
-        }
+        verify_unchanged(library, &publication).await?;
         source.check()?;
+        publication.report.link_publish_ns = elapsed_ns(link_started);
+        publication.report.linked_works = selected.works.len() as u64;
+        publication.report.reused_links = reused_links;
         report.completed_files += 1;
-        report.verified_bytes += file.size;
-        report.files.push(FileReport {
-            source_file_key_sha256: digest(&(source.snapshot(), id))?,
-            cas_blake3: file.hash.clone(),
-            readback_sha256: readback,
-            bytes: file.size,
-            source_md5_verified: hashes.md5_verified,
-            linked_works: selected.works.len() as u64,
-            reused_job: reused,
-            reused_links,
-        });
+        report.verified_bytes += publication.report.bytes;
+        report.source_hash_ns = report
+            .source_hash_ns
+            .saturating_add(publication.report.source_hash_ns);
+        report.ingest_wait_ns = report
+            .ingest_wait_ns
+            .saturating_add(publication.report.ingest_wait_ns);
+        report.readback_ns = report
+            .readback_ns
+            .saturating_add(publication.report.readback_ns);
+        report.link_publish_ns = report
+            .link_publish_ns
+            .saturating_add(publication.report.link_publish_ns);
+        report.files.push(publication.report);
     }
     report.elapsed_ns = elapsed_ns(started);
     Ok(report)
 }
+
+/// Retain the source descriptor until assertions have been published and checked.
+pub(super) struct Publication {
+    pub(super) item: weft_core::items::Item,
+    pub(super) report: FileReport,
+    pinned: Pinned,
+}
+
+pub(super) async fn register(
+    host: &Arc<TroveHost>,
+    executable: &Path,
+    artifact: &str,
+) -> Result<String> {
+    if !executable.is_absolute() {
+        return Err(Failure("absolute_provider_required"));
+    }
+    let plugin = host
+        .files()
+        .register_local_import(Registration::executable(
+            "weft.local-import",
+            artifact,
+            executable,
+        ))
+        .await
+        .map_err(|_| Failure("local_import_register"))?;
+    host.management()
+        .attach_plugin(plugin.clone(), None)
+        .await
+        .map_err(|_| Failure("local_import_attach"))?;
+    Ok(plugin.manifest().artifact.clone())
+}
+
+pub(super) fn pin(path: &Path, size: u64) -> Result<Pinned> {
+    let metadata = super::source::regular(path).map_err(|_| Failure("mapped_source_unreadable"))?;
+    if metadata.len() != size {
+        return Err(Failure("mapped_source_size_mismatch"));
+    }
+    let pinned = Pinned {
+        path: path.into(),
+        file: File::open(path).map_err(|_| Failure("mapped_source_unreadable"))?,
+        stamp: Stamp::of(&metadata),
+    };
+    pinned.check()?;
+    Ok(pinned)
+}
+
+/// Full source hashing, stable Management command, actual provider ingestion,
+/// and complete CAS readback. The caller adds only its source assertions.
+pub(super) struct PublishOptions<'a> {
+    pub binding: &'a str,
+    pub max_file_bytes: u64,
+    pub artifact: &'a str,
+    pub md5_program: &'a Path,
+}
+
+pub(super) async fn publish(
+    source: &Source,
+    host: &Arc<TroveHost>,
+    library: &Library,
+    origin: &FileOrigin,
+    pinned: Pinned,
+    options: PublishOptions<'_>,
+) -> Result<Publication> {
+    let PublishOptions {
+        binding,
+        max_file_bytes,
+        artifact,
+        md5_program,
+    } = options;
+    if origin.size > max_file_bytes {
+        return Err(Failure("cas_file_exceeds_limit"));
+    }
+    let id = origin.file_id;
+    let files = host.files();
+    let management = host.management();
+    let hash_started = Instant::now();
+    source.check()?;
+    let hashing_origin = origin.clone();
+    let program = md5_program.to_owned();
+    let (pinned, hashes) =
+        tokio::task::spawn_blocking(move || hash_source(pinned, &hashing_origin, &program))
+            .await
+            .map_err(|_| Failure("source_hash_worker"))??;
+    let source_hash_ns = elapsed_ns(hash_started);
+    let ingest_started = Instant::now();
+    let root = pinned
+        .path
+        .to_str()
+        .ok_or(Failure("mapped_source_utf8"))?
+        .to_owned();
+    let source_id = command_id("source", binding, id);
+    // A completed source keeps the provider identity resolved on its first
+    // execution. Reopening with a relocated backup must not resolve it again.
+    let source_value = match management
+        .store
+        .get(Key {
+            kind: "source".into(),
+            id: source_id.clone(),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(record) => record,
+        Err(trove_management::Error::NotFound) => management
+            .resolve_local_source(ResolveLocal {
+                root: root.clone(),
+                source_id,
+                command_id: command_id("resolve", binding, id),
+                workspace_id: library.space().workspace_id,
+                entry_name: "Stash file".into(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| Failure("local_source_resolve"))?
+            .record
+            .into_option()
+            .ok_or(Failure("local_source_receipt"))?,
+        Err(_) => return Err(Failure("local_source_lookup")),
+    };
+    let source_record = match source_value.value {
+        Some(record::Value::Source(value)) => *value,
+        _ => return Err(Failure("local_source_receipt")),
+    };
+    if source_record.workspace_id != library.space().workspace_id
+        || source_record.provider != "weft.local-import"
+    {
+        return Err(Failure("local_source_binding"));
+    }
+    let command = command_id("submit", binding, id);
+    let submit = Submit {
+        command_id: command.clone(),
+        source_id: source_record.id.clone(),
+        artifact: artifact.into(),
+        max_file_bytes: max_file_bytes,
+        ..Default::default()
+    };
+    let job = management
+        .submit(submit.clone())
+        .await
+        .map_err(|error| match error {
+            trove_management::Error::Capacity => Failure("local_import_submit_capacity"),
+            trove_management::Error::Conflict => Failure("local_import_submit_conflict"),
+            _ => Failure("local_import_submit"),
+        })?;
+    let reused = job.state == "completed";
+    let job = if reused {
+        job
+    } else {
+        let execution = management
+            .start(Start {
+                command_id: command.clone(),
+                anonymous: true,
+                route: Some(RouteChoice {
+                    selection: Some(route_choice::Selection::Local(true)),
+                    ..Default::default()
+                })
+                .into(),
+                context_json: serde_json::to_vec(&serde_json::json!({"root":root}))
+                    .map_err(|_| Failure("local_context"))?,
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| Failure("local_import_start"))?;
+        execution
+            .wait()
+            .await
+            .map_err(|_| Failure("local_import_wait"))?
+    };
+    if job.state != "completed" || job.published_files != 1 || job.published_bytes != origin.size {
+        return Err(Failure("local_import_incomplete"));
+    }
+    pinned.check()?;
+    let mappings = management
+        .mappings(MappingPage {
+            command_id: command.clone(),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .map_err(|_| Failure("local_import_mappings"))?;
+    if mappings.mappings.len() != 1 || !mappings.next.is_empty() {
+        return Err(Failure("local_import_mapping_count"));
+    }
+    let mapping = &mappings.mappings[0];
+    if mapping.directory || mapping.remote_id != source_record.remote_id {
+        return Err(Failure("local_import_mapping_identity"));
+    }
+    let item = library
+        .get(mapping.item_id.clone())
+        .await
+        .map_err(|_| Failure("cas_file_metadata"))?;
+    if item.summary.kind != ItemContentKind::File {
+        return Err(Failure("cas_target_not_file"));
+    }
+    let file = item
+        .summary
+        .file
+        .as_ref()
+        .ok_or(Failure("cas_target_not_file"))?;
+    if file.size != origin.size || file.hash != hashes.blake3 {
+        return Err(Failure("cas_source_hash_mismatch"));
+    }
+    let ingest_wait_ns = elapsed_ns(ingest_started);
+    let readback_started = Instant::now();
+    let readback = readback(&files, library, &item, &hashes.sha256).await?;
+    pinned.check()?;
+    let readback_ns = elapsed_ns(readback_started);
+    let duplicate = management
+        .submit(submit)
+        .await
+        .map_err(|_| Failure("local_import_repeat"))?;
+    if duplicate.state != "completed"
+        || duplicate.published_files != 1
+        || duplicate.published_bytes != file.size
+    {
+        return Err(Failure("local_import_repeat_changed"));
+    }
+    source.check()?;
+    let report = FileReport {
+        source_file_key_sha256: digest(&(source.snapshot(), id))?,
+        cas_blake3: file.hash.clone(),
+        readback_sha256: readback,
+        bytes: file.size,
+        source_md5_verified: hashes.md5_verified,
+        linked_works: 0,
+        reused_job: reused,
+        reused_links: 0,
+        source_hash_ns,
+        ingest_wait_ns,
+        readback_ns,
+        link_publish_ns: 0,
+    };
+    Ok(Publication {
+        item,
+        report,
+        pinned,
+    })
+}
+
+async fn readback_ready(
+    files: &weft_file_host::FileHost,
+    library: &Library,
+    item: &Item,
+) -> Result<()> {
+    if library
+        .get(item.summary.id.clone())
+        .await
+        .map_err(|_| Failure("cas_file_metadata"))?
+        != *item
+    {
+        return Err(Failure("cas_file_metadata_changed"));
+    }
+    let file = item
+        .summary
+        .file
+        .as_ref()
+        .ok_or(Failure("cas_target_not_file"))?;
+    // This public snapshot also validates that the current Item is alive and a File.
+    let state = files
+        .owner()
+        .item_file_state(library.space(), item.summary.id.clone())
+        .await
+        .map_err(|_| Failure("cas_readback"))?;
+    if state.status != LocalFileStatus::Ready
+        || state.hash != file.hash
+        || state.verified_bytes != file.size
+    {
+        return Err(Failure("cas_readback_not_ready"));
+    }
+    Ok(())
+}
+
+async fn readback(
+    files: &weft_file_host::FileHost,
+    library: &Library,
+    item: &Item,
+    source_sha256: &str,
+) -> Result<String> {
+    readback_ready(files, library, item).await?;
+    let file = item
+        .summary
+        .file
+        .clone()
+        .ok_or(Failure("cas_target_not_file"))?;
+    let mut reader = files
+        .files()
+        .open_reader(&file.hash)
+        .await
+        .map_err(|_| Failure("cas_readback"))?;
+    let source_sha256 = source_sha256.to_owned();
+    // One worker owns the reader/use guard for the entire scan. The importer awaits
+    // this join before Resources::close; ManagedFiles::close does not join handed-off readers.
+    let (reader, result) = tokio::task::spawn_blocking(move || {
+        let result = hash_readback(&mut reader, &file, &source_sha256);
+        (reader, result)
+    })
+    .await
+    .map_err(|_| Failure("cas_readback_worker"))?;
+    let sha256 = result?;
+    // Retain shared CAS use through the final Item/Ready fence as well.
+    readback_ready(files, library, item).await?;
+    drop(reader);
+    Ok(sha256)
+}
+
+fn hash_readback(reader: &mut FileReader, file: &ItemFile, source_sha256: &str) -> Result<String> {
+    if reader.manifest().hash != file.hash || reader.manifest().size != file.size {
+        return Err(Failure("cas_readback_range"));
+    }
+    let mut sha = Sha256::new();
+    let mut blake = blake3::Hasher::new();
+    let mut offset = 0;
+    while offset < file.size {
+        let length = (file.size - offset).min(u64::from(weft_file_host::MAX_READ_BYTES));
+        let end = offset + length;
+        // FileReader verifies the complete CAS chunk before returning this bounded slice.
+        let chunk = reader
+            .read_at(offset, end)
+            .map_err(|_| Failure("cas_readback"))?;
+        if chunk.len() as u64 != length {
+            return Err(Failure("cas_readback_range"));
+        }
+        sha.update(&chunk);
+        blake.update(&chunk);
+        offset = end;
+    }
+    // Empty files and exact chunk multiples use the same legal, empty EOF range.
+    if !reader
+        .read_at(offset, file.size)
+        .map_err(|_| Failure("cas_readback_eof"))?
+        .is_empty()
+    {
+        return Err(Failure("cas_readback_eof"));
+    }
+    let sha256 = hex(&sha.finalize());
+    if sha256 != source_sha256 || blake.finalize().to_hex().as_str() != file.hash {
+        return Err(Failure("cas_readback_hash"));
+    }
+    Ok(sha256)
+}
+
+pub(super) async fn verify_unchanged(library: &Library, publication: &Publication) -> Result<()> {
+    publication.pinned.check()?;
+    if library
+        .get(publication.item.summary.id.clone())
+        .await
+        .map_err(|_| Failure("cas_file_metadata"))?
+        != publication.item
+    {
+        return Err(Failure("cas_file_metadata_changed"));
+    }
+    Ok(())
+}
+
+/// Explicit standard-input MD5 adapter, also used for selected ZIP candidates.
+pub(super) fn md5_bytes(bytes: &[u8], program: &Path) -> Result<String> {
+    if !program.is_absolute() {
+        return Err(Failure("absolute_md5_program_required"));
+    }
+    let mut child = Command::new(program)
+        .args(["dgst", "-md5", "-r"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Failure("md5_program_start"))?;
+    let written = match child.stdin.take() {
+        Some(mut input) => input
+            .write_all(bytes)
+            .map_err(|_| Failure("md5_program_input")),
+        None => Err(Failure("md5_program_input")),
+    };
+    if written.is_err() {
+        let _ = child.kill();
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|_| Failure("md5_program_wait"))?;
+    written?;
+    if !output.status.success() {
+        return Err(Failure("md5_program_failed"));
+    }
+    let output = std::str::from_utf8(&output.stdout).map_err(|_| Failure("md5_program_output"))?;
+    let value = output
+        .split_whitespace()
+        .next()
+        .ok_or(Failure("md5_program_output"))?;
+    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Failure("md5_program_output"));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+#[derive(Args)]
+pub struct ExistingOptions {
+    #[arg(long, required = true, value_parser = clap::value_parser!(i64).range(1..), help = "明确选择已完成导入的 Stash 视频 file_id；仅补录原始树，不读文件字节")]
+    pub file_id: Vec<i64>,
+}
+
+#[derive(Serialize)]
+pub struct ExistingReport {
+    pub completed_files: u64,
+    pub source_assertions: u64,
+    pub bytes_read: u64,
+}
+
+/// Connect files imported by an earlier pinned executable to the source tree.
+/// This checks existing completed Management identities/mappings and File
+/// metadata. It does not claim to repeat an earlier CAS byte verification.
+pub async fn record_existing(
+    source: &Source,
+    host: &Arc<TroveHost>,
+    library: &Library,
+    options: &ExistingOptions,
+) -> Result<ExistingReport> {
+    let ids = options.file_id.iter().copied().collect::<BTreeSet<_>>();
+    if ids.is_empty()
+        || ids.len() > 128
+        || ids.len() != options.file_id.len()
+        || ids.iter().any(|id| *id <= 0)
+    {
+        return Err(Failure("source_tree_selection"));
+    }
+    let selected = select(source, library, &ids).await?;
+    let management = host.management();
+    let binding = digest(&(source.snapshot(), library.space()))?;
+    let mut report = ExistingReport {
+        completed_files: 0,
+        source_assertions: 0,
+        bytes_read: 0,
+    };
+    for (id, selected) in selected {
+        let command = command_id("submit", &binding, id);
+        let job = management
+            .job(&command)
+            .await
+            .map_err(|_| Failure("source_tree_job_missing"))?;
+        if job.state != "completed"
+            || job.source_id != command_id("source", &binding, id)
+            || job.published_files != 1
+            || job.published_bytes != selected.origin.size
+        {
+            return Err(Failure("source_tree_job_incomplete"));
+        }
+        let mappings = management
+            .mappings(MappingPage {
+                command_id: command,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| Failure("source_tree_mappings"))?;
+        if mappings.mappings.len() != 1
+            || !mappings.next.is_empty()
+            || mappings.mappings[0].directory
+        {
+            return Err(Failure("source_tree_mappings"));
+        }
+        let source_record = management
+            .store
+            .get(Key {
+                kind: "source".into(),
+                id: job.source_id,
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| Failure("source_tree_source"))?;
+        match source_record.value {
+            Some(record::Value::Source(value))
+                if value.workspace_id == library.space().workspace_id
+                    && value.provider == "weft.local-import"
+                    && value.remote_id == mappings.mappings[0].remote_id => {}
+            _ => return Err(Failure("source_tree_source")),
+        }
+        let item_id = &mappings.mappings[0].item_id;
+        let item = library
+            .get(item_id.clone())
+            .await
+            .map_err(|_| Failure("source_tree_file"))?;
+        if !item.summary.alive
+            || item.summary.kind != ItemContentKind::File
+            || item
+                .summary
+                .file
+                .as_ref()
+                .is_none_or(|file| file.size != selected.origin.size)
+        {
+            return Err(Failure("source_tree_file"));
+        }
+        for work in selected.works.keys() {
+            super::source_tree::record_file(
+                library,
+                source.snapshot(),
+                work,
+                id,
+                &selected.origin.path,
+                item_id,
+            )
+            .await?;
+            report.source_assertions += 1;
+        }
+        report.completed_files += 1;
+    }
+    source.check()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+#[path = "bytes_readback_tests.rs"]
+mod readback_tests;
 
 #[cfg(test)]
 mod tests {
@@ -621,8 +1030,8 @@ mod tests {
             primary: true,
             zip_file_id: None,
             folder_zip_file_id: None,
-            duration: 1.0,
-            format: "mp4".into(),
+            duration: Some(1.0),
+            format: Some("mp4".into()),
             md5: None,
             oshash: None,
         }

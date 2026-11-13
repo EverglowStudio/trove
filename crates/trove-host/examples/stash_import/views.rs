@@ -1,0 +1,585 @@
+//! Saved rated Works and original source paths sharing one ordinary mount root.
+//! The caller owns host/source shutdown. Mounting and publication belong to the
+//! daemon: open this saved view and publish its plan/root on that same host.
+use super::{Failure, Result, digest, metadata, source::Source, source_tree};
+use serde::Serialize;
+use std::sync::Arc;
+use trove_core::library::{
+    catalog::{
+        WORK_FILE_RELATION, WORK_TYPE,
+        facts::{self, Facts, MediaFacts, MediaKind, MediaRole, PresentationFacts, TimeField},
+    },
+    views::{names::*, presets, saved::CREATED_VIEW, *},
+    *,
+};
+use trove_host::TroveHost;
+use weft_core::items::DIRECTORY_TYPE;
+
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct Options {}
+
+/// Only identities and bounded counts are returned, never titles or file paths.
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub saved_view_item_id: String,
+    pub source_tree_view_id: String,
+    pub root_item_id: String,
+    pub saved_view_duplicate: bool,
+    pub source_tree_view_duplicate: bool,
+    pub root_duplicate: bool,
+    pub first_page_entries: usize,
+    pub first_page_has_more: bool,
+    pub published: bool,
+}
+
+/// Add these facts to each actual `trove:file` assertion at import time, including
+/// Gallery members. `trove:role` alone is not a representation role. Ordinals
+/// are one-based source order; secondary files may use `MediaRole::Attachment`.
+/// No File Item, content availability, or additional graph relation is invented.
+pub fn binding_properties(
+    work_id: &str,
+    kind: MediaKind,
+    role: MediaRole,
+    original_basename: &str,
+    positive_ordinal: Option<i64>,
+) -> Result<ItemProperties> {
+    if original_basename.is_empty()
+        || original_basename.contains(['/', '\0'])
+        || original_basename.len() > weft_core::items::MAX_ITEM_TITLE_BYTES
+        || positive_ordinal.is_some_and(|ordinal| ordinal <= 0)
+    {
+        return Err(Failure("saved_view_binding_facts"));
+    }
+    facts::fact_properties(&Facts {
+        media: Some(MediaFacts {
+            kind,
+            mime: None,
+            role,
+            display_unit_ref: Some(work_id.into()),
+            page_ordinal: positive_ordinal,
+        }),
+        presentation: Some(PresentationFacts {
+            original_name: Some(original_basename.into()),
+            work_ref: Some(work_id.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .map_err(|_| Failure("saved_view_binding_facts"))
+}
+
+fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)> {
+    let query = QueryRef {
+        id: format!("stash:rated-query:{key}"),
+        version: 1,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec![WORK_TYPE.into()],
+            properties: vec![
+                ItemPropertyFilter {
+                    path: vec![metadata::SNAPSHOT.into()],
+                    operator: ItemPropertyOperator::Eq,
+                    value: ItemScalar::String(snapshot.into()),
+                },
+                ItemPropertyFilter {
+                    path: vec![metadata::RATING.into()],
+                    operator: ItemPropertyOperator::Gte,
+                    value: ItemScalar::Integer(0),
+                },
+            ],
+        })
+        .into(),
+        // Artifact selects the engine's single-hop binding-anchor mode; it does
+        // not add an Artifact business type. The predicate selects actual Works,
+        // which are themselves the anchors for the trove:file traversal below.
+        // No file-store Artifact/Blob identity or relation is inferred.
+        result_unit: ResultUnit::Artifact,
+    }])
+    .map_err(|_| Failure("saved_view_query"))?;
+    let matching = registry
+        .compile(&query)
+        .map_err(|_| Failure("saved_view_query"))?;
+    let definition = ViewDefinition {
+        identity: ViewRef {
+            id: format!("stash:rated:{key}"),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Named { name: "UTC".into() },
+        },
+        minimum_date: None,
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        tree: Node {
+            id: "rated:works".into(),
+            operation: Operation::Members {
+                name: NameTemplate {
+                    tokens: vec![NameToken::Title],
+                    separator: " ".into(),
+                },
+                open: MemberOpen::Directory {
+                    next: Box::new(Node {
+                        id: "rated:files".into(),
+                        operation: Operation::Representations {
+                            policy: BindingPolicy {
+                                relation: WORK_FILE_RELATION.into(),
+                                roles: vec![
+                                    MediaRole::Primary,
+                                    MediaRole::Attachment,
+                                    MediaRole::Ugoira,
+                                    MediaRole::Subtitle,
+                                    MediaRole::Cover,
+                                    MediaRole::Thumbnail,
+                                    MediaRole::Preview,
+                                    MediaRole::Metadata,
+                                    MediaRole::Appledouble,
+                                    MediaRole::Sidecar,
+                                    MediaRole::Unknown,
+                                ],
+                                order: vec![ItemQueryOrder::Time {
+                                    path: vec![facts::PAGE_ORDINAL.into()],
+                                    direction: ItemSortDirection::Asc,
+                                }],
+                            },
+                            name: NameTemplate {
+                                tokens: vec![NameToken::WorkLeaf],
+                                separator: " ".into(),
+                            },
+                        },
+                    }),
+                },
+            },
+        },
+    };
+    Ok((definition, matching))
+}
+
+/// Save/reuse both exact programs and their shared root, then read bounded pages.
+/// This is not a full binding audit or a CAS-readiness claim. The importer must
+/// supply `binding_properties` on real file assertions before mount acceptance.
+pub async fn run(
+    source: &Source,
+    host: &Arc<TroveHost>,
+    library: &Library,
+    _options: &Options,
+) -> Result<Report> {
+    source.check()?;
+    let space = library.space();
+    let local = Library::local(host.files().owner(), &space.workspace_id);
+    let supplied = library
+        .state()
+        .await
+        .map_err(|_| Failure("saved_view_state"))?;
+    let owned = local
+        .state()
+        .await
+        .map_err(|_| Failure("saved_view_state"))?;
+    if supplied.key != owned.key || supplied.epoch != owned.epoch {
+        return Err(Failure("saved_view_host_mismatch"));
+    }
+    let key = digest(&("stash:rated:v1", &space, source.snapshot()))?;
+    let (definition, matching) = program(&key, source.snapshot())?;
+    // Admit both indexed properties even when the source has no rated Works.
+    local
+        .query(matching.query.clone(), String::new(), 1)
+        .await
+        .map_err(|_| Failure("saved_view_query"))?;
+    let saved = local.saved_views();
+    metadata::check_receipt(
+        &saved
+            .initialize()
+            .await
+            .map_err(|_| Failure("saved_view_schema"))?,
+    )?;
+    let created = saved
+        .create(
+            format!("stash:rated-view:v1:{key}"),
+            None,
+            definition.clone(),
+            matching.clone(),
+            true,
+        )
+        .await
+        .map_err(|_| Failure("saved_view_create"))?;
+    metadata::check_receipt(&created)?;
+    let saved_view_item_id = created
+        .created_items
+        .get(CREATED_VIEW)
+        .cloned()
+        .ok_or(Failure("saved_view_receipt"))?;
+    let actual = saved
+        .get(saved_view_item_id.clone())
+        .await
+        .map_err(|_| Failure("saved_view_read"))?;
+    if actual.definition != definition || actual.matching != matching || !actual.enabled {
+        return Err(Failure("saved_view_changed"));
+    }
+    let root = local
+        .apply(
+            format!("stash:rated-root:v1:{key}"),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "root".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "Trove".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .map_err(|_| Failure("saved_view_root_create"))?;
+    metadata::check_receipt(&root)?;
+    let root_item_id = root
+        .created_items
+        .get("root")
+        .cloned()
+        .ok_or(Failure("saved_view_root_receipt"))?;
+    let root_item = local
+        .get(root_item_id.clone())
+        .await
+        .map_err(|_| Failure("saved_view_root_read"))?;
+    if !root_item.summary.alive
+        || root_item.summary.kind != ItemContentKind::Metadata
+        || !root_item
+            .summary
+            .types
+            .iter()
+            .any(|kind| kind == DIRECTORY_TYPE)
+    {
+        return Err(Failure("saved_view_root_changed"));
+    }
+    let source_key = digest(&("stash:source-tree:v1", &space, source.snapshot()))?;
+    source_tree::initialize(&local).await?;
+    let (source_definition, source_matching) =
+        source_tree::program(&source_key, source.snapshot())?;
+    let source_created = saved
+        .create(
+            format!("stash:source-tree-view:v1:{source_key}"),
+            None,
+            source_definition.clone(),
+            source_matching.clone(),
+            true,
+        )
+        .await
+        .map_err(|_| Failure("source_tree_view_create"))?;
+    metadata::check_receipt(&source_created)?;
+    let source_tree_view_id = source_created
+        .created_items
+        .get(CREATED_VIEW)
+        .cloned()
+        .ok_or(Failure("source_tree_view_receipt"))?;
+    let actual = saved
+        .get(source_tree_view_id.clone())
+        .await
+        .map_err(|_| Failure("source_tree_view_read"))?;
+    if actual.definition != source_definition
+        || actual.matching != source_matching
+        || !actual.enabled
+    {
+        return Err(Failure("source_tree_view_changed"));
+    }
+    let source_plan = saved
+        .open(source_tree_view_id.clone())
+        .await
+        .map_err(|_| Failure("source_tree_view_open"))?;
+    saved
+        .page(
+            source_tree_view_id.clone(),
+            ViewPageRequest {
+                view: source_plan.definition.identity,
+                directory: source_plan.root,
+                generation: Some(source_plan.generation),
+                after: String::new(),
+                limit: 128,
+            },
+        )
+        .await
+        .map_err(|_| Failure("source_tree_view_page"))?;
+    let plan = saved
+        .open(saved_view_item_id.clone())
+        .await
+        .map_err(|_| Failure("saved_view_open"))?;
+    let page = saved
+        .page(
+            saved_view_item_id.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity,
+                directory: plan.root,
+                generation: Some(plan.generation),
+                after: String::new(),
+                limit: 128,
+            },
+        )
+        .await
+        .map_err(|_| Failure("saved_view_page"))?;
+    source.check()?;
+    Ok(Report {
+        saved_view_item_id,
+        source_tree_view_id,
+        root_item_id,
+        saved_view_duplicate: created.receipt.duplicate,
+        source_tree_view_duplicate: source_created.receipt.duplicate,
+        root_duplicate: root.receipt.duplicate,
+        first_page_entries: page.entries.len(),
+        first_page_has_more: page.has_more,
+        published: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use weft_core::{items::*, service::Owner};
+
+    fn create(temp: &str, types: Vec<String>, properties: ItemProperties) -> ItemMutation {
+        ItemMutation::Create {
+            temp_id: temp.into(),
+            kind: ItemContentKind::Metadata,
+            types,
+            title: temp.into(),
+            properties,
+            file: None,
+        }
+    }
+
+    fn request(plan: &ViewPlan, directory: DirectoryKey, after: String) -> ViewPageRequest {
+        ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory,
+            generation: Some(plan.generation.clone()),
+            after,
+            limit: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_rated_works_keep_zero_exclude_absence_and_page_gallery_bindings() {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", temp.path().join("synthetic.sqlite").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let library = Library::local(owner.clone(), "synthetic");
+        library.catalog().initialize().await.unwrap();
+        let schema = [
+            (metadata::SNAPSHOT, ItemSchemaValueType::String),
+            (metadata::RATING, ItemSchemaValueType::Integer),
+        ]
+        .into_iter()
+        .map(|(name, value_type)| {
+            create(
+                name,
+                vec![PROPERTY_SCHEMA_TYPE.into()],
+                [(
+                    SCHEMA_DEFINITION_PROPERTY.into(),
+                    serde_json::to_value(ItemPropertyDefinition {
+                        name: name.into(),
+                        value_type,
+                        cardinality: ItemSchemaCardinality::One,
+                        ref_types: Vec::new(),
+                        value_index: true,
+                    })
+                    .unwrap(),
+                )]
+                .into(),
+            )
+        })
+        .collect();
+        library.apply("schema".into(), None, schema).await.unwrap();
+        let mut records = Vec::new();
+        for (name, snapshot, rating, work) in [
+            ("zero", "snapshot-a", Some(json!(0)), true),
+            ("gallery", "snapshot-a", Some(json!(100)), true),
+            // The importer represents a Stash NULL rating by omitting this key.
+            ("absent", "snapshot-a", None, true),
+            ("negative", "snapshot-a", Some(json!(-1)), true),
+            ("other-snapshot", "snapshot-b", Some(json!(80)), true),
+            ("other-type", "snapshot-a", Some(json!(80)), false),
+        ] {
+            let mut properties: ItemProperties =
+                [(metadata::SNAPSHOT.into(), json!(snapshot))].into();
+            if let Some(rating) = rating {
+                properties.insert(metadata::RATING.into(), rating);
+            }
+            records.push(create(
+                name,
+                if work {
+                    vec![WORK_TYPE.into()]
+                } else {
+                    Vec::new()
+                },
+                properties,
+            ));
+        }
+        records.push(ItemMutation::Create {
+            temp_id: "file".into(),
+            kind: ItemContentKind::File,
+            types: Vec::new(),
+            title: "synthetic.jpg".into(),
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: "ab".repeat(32),
+                size: 1,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+        let ids = library
+            .apply("records".into(), None, records)
+            .await
+            .unwrap()
+            .created_items;
+        // Explicit JSON null violates the registered Integer property. Keep
+        // that rejection separate from the valid data used by the saved view.
+        let invalid = library
+            .apply(
+                "reject-null-rating".into(),
+                None,
+                vec![ItemMutation::SetProperty {
+                    item: ItemRef::Id(ids["absent"].clone()),
+                    key: metadata::RATING.into(),
+                    value: Some(json!(null)),
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, weft_core::ErrorCode::InvalidArgument);
+        assert!(
+            !library
+                .get(ids["absent"].clone())
+                .await
+                .unwrap()
+                .properties
+                .contains_key(metadata::RATING)
+        );
+        let edges = (1..=2)
+            .map(|ordinal| ItemMutation::Link {
+                temp_id: format!("binding-{ordinal}"),
+                parent: ItemRef::Id(ids["gallery"].clone()),
+                child: ItemRef::Id(ids["file"].clone()),
+                relation: WORK_FILE_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: binding_properties(
+                    &ids["gallery"],
+                    MediaKind::Image,
+                    MediaRole::Primary,
+                    "synthetic.jpg",
+                    Some(ordinal),
+                )
+                .unwrap(),
+            })
+            .collect();
+        library.apply("bindings".into(), None, edges).await.unwrap();
+        let saved = library.saved_views();
+        saved.initialize().await.unwrap();
+        let key = digest(&("stash:rated:v1", library.space(), "snapshot-a")).unwrap();
+        let (definition, matching) = program(&key, "snapshot-a").unwrap();
+        let first = saved
+            .create(
+                "save".into(),
+                None,
+                definition.clone(),
+                matching.clone(),
+                true,
+            )
+            .await
+            .unwrap();
+        let repeated = saved
+            .create("save".into(), None, definition, matching, true)
+            .await
+            .unwrap();
+        assert!(repeated.receipt.duplicate);
+        assert_eq!(first.created_items, repeated.created_items);
+        let id = first.created_items[CREATED_VIEW].clone();
+        assert_eq!(
+            library.get(id.clone()).await.unwrap().summary.kind,
+            ItemContentKind::Metadata
+        );
+        let plan = saved.open(id.clone()).await.unwrap();
+        let gallery = saved
+            .page(id.clone(), request(&plan, plan.root.clone(), String::new()))
+            .await
+            .unwrap();
+        assert!(gallery.has_more);
+        let zero = saved
+            .page(
+                id.clone(),
+                request(&plan, plan.root.clone(), gallery.through),
+            )
+            .await
+            .unwrap();
+        assert!(!zero.has_more);
+        assert_eq!(zero.entries.len(), 1);
+        let ViewTarget::Directory { key } = &gallery.entries[0].target else {
+            panic!("Work directory")
+        };
+        assert!(
+            matches!(&key.groups.last().unwrap().value, GroupValue::Item { id } if id == &ids["gallery"])
+        );
+        let one = saved
+            .page(id.clone(), request(&plan, key.clone(), String::new()))
+            .await
+            .unwrap();
+        let two = saved
+            .page(id.clone(), request(&plan, key.clone(), one.through.clone()))
+            .await
+            .unwrap();
+        assert!(one.has_more && !two.has_more);
+        assert_ne!(one.entries[0].identity, two.entries[0].identity);
+        for entry in [&one.entries[0], &two.entries[0]] {
+            assert!(
+                matches!(&entry.identity, EntryIdentity::Representation { work, artifact, file, .. }
+                if work == &ids["gallery"] && artifact == work && file == &ids["file"])
+            );
+            let found = saved
+                .lookup(
+                    id.clone(),
+                    ViewLookupRequest {
+                        view: plan.definition.identity.clone(),
+                        directory: key.clone(),
+                        generation: plan.generation.clone(),
+                        name: entry.name.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(found.entry.as_ref(), Some(entry));
+        }
+        let ViewTarget::Directory { key } = &zero.entries[0].target else {
+            panic!("Work directory")
+        };
+        assert!(
+            matches!(&key.groups.last().unwrap().value, GroupValue::Item { id } if id == &ids["zero"])
+        );
+        assert!(
+            saved
+                .page(id.clone(), request(&plan, key.clone(), String::new()))
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        drop(library);
+        owner.close().await.unwrap();
+        let owner = Owner::open(&url).await.unwrap();
+        let library = Library::local(owner.clone(), "synthetic");
+        assert_eq!(
+            library.saved_views().open(id).await.unwrap().matching,
+            plan.matching
+        );
+        drop(library);
+        owner.close().await.unwrap();
+    }
+}

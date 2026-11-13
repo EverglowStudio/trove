@@ -14,6 +14,18 @@ use weft_storage::sea_orm::{
 };
 type Cell = weft_storage::sea_orm::Value;
 
+fn assert_import_job_budget(host: &TroveHost) {
+    assert_eq!(target::JOB_BUDGET, 8192);
+    assert_eq!(
+        host.management().store.job_budget().max_jobs(),
+        target::JOB_BUDGET
+    );
+    assert_eq!(
+        host.files().ingest().jobs().job_budget().max_jobs(),
+        target::JOB_BUDGET
+    );
+}
+
 #[test]
 fn global_source_parses_before_and_after_the_subcommand() {
     for arguments in [
@@ -135,13 +147,13 @@ fn bytes_and_explain_commands_parse_their_real_arguments() {
     ));
 }
 
-struct Fixture {
-    directory: tempfile::TempDir,
-    snapshot: PathBuf,
-    root: PathBuf,
+pub(super) struct Fixture {
+    pub(super) directory: tempfile::TempDir,
+    pub(super) snapshot: PathBuf,
+    pub(super) root: PathBuf,
 }
 
-async fn connect(path: &Path) -> DatabaseConnection {
+pub(super) async fn connect(path: &Path) -> DatabaseConnection {
     let mut url = url::Url::from_file_path(path).unwrap();
     url.set_query(Some("mode=rwc"));
     let mut options = ConnectOptions::new(format!("sqlite:{}", &url.as_str()[5..]));
@@ -158,7 +170,7 @@ async fn connect(path: &Path) -> DatabaseConnection {
     Database::connect(options).await.unwrap()
 }
 
-async fn insert(connection: &DatabaseConnection, table: &str, fields: &[(&str, Cell)]) {
+pub(super) async fn insert(connection: &DatabaseConnection, table: &str, fields: &[(&str, Cell)]) {
     let mut statement = Query::insert();
     statement
         .into_table(Alias::new(table))
@@ -169,7 +181,7 @@ async fn insert(connection: &DatabaseConnection, table: &str, fields: &[(&str, C
 }
 
 impl Fixture {
-    async fn new(qualifying_videos: u32) -> Self {
+    pub(super) async fn new(qualifying_videos: u32) -> Self {
         assert!(qualifying_videos >= 2);
         let directory = tempfile::tempdir().unwrap();
         let snapshot = directory.path().join("source.sqlite");
@@ -186,6 +198,19 @@ impl Fixture {
             (
                 "scenes_files",
                 vec![("scene_id", 'i'), ("file_id", 'i'), ("primary", 'i')],
+            ),
+            (
+                "galleries_images",
+                vec![("gallery_id", 'i'), ("image_id", 'i')],
+            ),
+            (
+                "images_files",
+                vec![("image_id", 'i'), ("file_id", 'i'), ("primary", 'i')],
+            ),
+            ("image_files", vec![("file_id", 'i'), ("format", 't')]),
+            (
+                "galleries_files",
+                vec![("gallery_id", 'i'), ("file_id", 'i'), ("primary", 'i')],
             ),
             (
                 "files",
@@ -363,7 +388,7 @@ impl Fixture {
             root,
         }
     }
-    async fn source(&self) -> Source {
+    pub(super) async fn source(&self) -> Source {
         let mut source = Source::open(&self.snapshot).await.unwrap();
         source.inspect().await.unwrap();
         source
@@ -382,16 +407,368 @@ impl Fixture {
     }
 }
 
-async fn close_source(source: Source) {
+pub(super) async fn close_source(source: Source) {
     for (name, result) in source.close().await {
         assert!(result.is_ok(), "{name}: {result:?}");
     }
 }
 
-async fn imported(fixture: &Fixture, source: &Source) -> (Arc<TroveHost>, Library) {
+// Exercise the public replication protocol to retain a real schema conflict.
+// Both peers' local writes are valid; only their concurrent merge conflicts.
+async fn forward_items(
+    source: &weft_storage::Store,
+    target: &weft_storage::Store,
+    space: &ItemSpaceKey,
+) {
+    let mut after = 0;
+    let mut epoch = None;
+    loop {
+        let page = source
+            .item_page(space, epoch.as_deref(), after, 128)
+            .await
+            .unwrap();
+        for batch in &page.entries {
+            let manifest = &batch.manifest;
+            target.item_receive_manifest(space, manifest).await.unwrap();
+            for part in &manifest.parts {
+                for offset in
+                    (0..part.bytes).step_by(weft_storage::items::MAX_ITEM_FRAGMENT_CHUNK_BYTES)
+                {
+                    let chunk = source
+                        .item_fragment(space, &manifest.batch_id, &part.doc_id, offset)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        target
+                            .item_receive_fragment(space, &chunk)
+                            .await
+                            .unwrap()
+                            .durable
+                    );
+                }
+            }
+            target.item_receive_manifest(space, manifest).await.unwrap();
+        }
+        after = page.through;
+        epoch = Some(page.state.epoch);
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(target.item_recover(space, 128).await.unwrap().pending, 0);
+}
+
+#[test]
+fn adopt_requires_explicit_workspace_and_cas_binding() {
+    let args = Args::try_parse_from([
+        "stash_import",
+        "adopt",
+        "--source",
+        "/synthetic/source.sqlite",
+        "--data-root",
+        "/synthetic/host",
+        "--workspace-id",
+        "synthetic-existing",
+        "--cas-root",
+        "/synthetic/cas",
+    ])
+    .unwrap();
+    assert!(
+        matches!(args.command, Command::Adopt { workspace_id, cas_root }
+        if workspace_id == "synthetic-existing" && cas_root == Path::new("/synthetic/cas"))
+    );
+    assert!(Args::try_parse_from(["stash_import", "adopt"]).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_merges_only_the_bound_snapshot_and_preserves_existing_work_and_issues() {
+    use trove_core::library::catalog;
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let cas = fixture.directory.path().join("external-cas");
+    fs::create_dir(&cas).unwrap();
+    let files = weft_file_host::FileHost::initialize_with_cas(
+        target::config(&fixture.root).files,
+        cas.clone(),
+    )
+    .await
+    .unwrap();
+    let library = Library::local(files.owner(), "existing-library");
+    library.catalog().initialize().await.unwrap();
+    let definition = |value_type| {
+        serde_json::to_value(ItemPropertyDefinition {
+            name: "legacy:score".into(),
+            value_type,
+            cardinality: ItemSchemaCardinality::One,
+            ref_types: Vec::new(),
+            value_index: false,
+        })
+        .unwrap()
+    };
+    let schema = library
+        .apply(
+            "legacy-schema".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "score".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![PROPERTY_SCHEMA_TYPE.into()],
+                title: "legacy:score".into(),
+                properties: [(
+                    SCHEMA_DEFINITION_PROPERTY.into(),
+                    definition(ItemSchemaValueType::Integer),
+                )]
+                .into(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let schema_id = schema.created_items["score"].clone();
+    let created = library
+        .catalog()
+        .create(
+            "legacy-work".into(),
+            catalog::Record {
+                type_id: WORK_TYPE.into(),
+                title: "Synthetic existing Work".into(),
+                external_id: None,
+                properties: [
+                    ("legacy:unknown".into(), json!("synthetic-preserved")),
+                    ("legacy:score".into(), json!(0)),
+                ]
+                .into(),
+            },
+        )
+        .await
+        .unwrap();
+    let old_id = created.created_items["record"].clone();
+    let peer_path = fixture.directory.path().join("synthetic-peer.sqlite");
+    let peer_url = format!("sqlite://{}?mode=rwc", peer_path.display());
+    let peer = weft_storage::Store::open(&peer_url).await.unwrap();
+    forward_items(&files.platform(), &peer, &library.space()).await;
+    library
+        .apply(
+            "legacy-tighten".into(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(schema_id.clone()),
+                key: SCHEMA_DEFINITION_PROPERTY.into(),
+                value: Some(definition(ItemSchemaValueType::Unsigned)),
+            }],
+        )
+        .await
+        .unwrap();
+    peer.item_mutate(
+        &library.space(),
+        "legacy-offline-score",
+        None,
+        &[ItemMutation::SetProperty {
+            item: ItemRef::Id(old_id.clone()),
+            key: "legacy:score".into(),
+            value: Some(json!(-1)),
+        }],
+    )
+    .await
+    .unwrap();
+    forward_items(&peer, &files.platform(), &library.space()).await;
+    files.owner().notify_storage_changed().await.unwrap();
+    peer.close().await.unwrap();
+    let old = library.get(old_id.clone()).await.unwrap();
+    assert_eq!(old.properties["legacy:score"], json!(-1));
+    let old_issues = library.schema_issues(String::new(), 128).await.unwrap();
+    assert_eq!(
+        old_issues.entries,
+        vec![ItemSchemaIssue {
+            subject: ItemGraphRef::Item(old_id.clone()),
+            schema_id,
+            code: ItemSchemaIssueCode::ValueType,
+        }]
+    );
+    drop(library);
+    files.close().await.unwrap();
+    drop(files);
+    assert!(
+        TroveHost::open_with_cas(target::config(&fixture.root), cas.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        target::adopt(&fixture.root, &source, "missing-workspace", &cas)
+            .await
+            .err(),
+        Some(Failure("workspace_binding_mismatch"))
+    );
+    assert!(!fixture.root.join("stash-import.json").exists());
+    let (host, marker) = target::adopt(&fixture.root, &source, "existing-library", &cas)
+        .await
+        .unwrap();
+    assert_import_job_budget(&host);
+    assert_eq!(marker.workspace, "existing-library");
+    let library = Library::local(host.files().owner(), &marker.workspace);
+    assert_eq!(old, library.get(old_id.clone()).await.unwrap());
+    let imported = metadata::import(&source, &library).await.unwrap();
+    assert_eq!(imported.created, 9);
+    let audit = metadata::audit(&source, &library, &host.files().owner())
+        .await
+        .unwrap();
+    assert_eq!(audit.report.works, 9);
+    assert_eq!(
+        audit.report.unrelated_schema_issues,
+        old_issues.entries.len() as u64
+    );
+    assert_eq!(old, library.get(old_id.clone()).await.unwrap());
+    assert_eq!(
+        old_issues,
+        library.schema_issues(String::new(), 128).await.unwrap()
+    );
+    let state = library.state().await.unwrap();
+    assert_eq!(metadata::import(&source, &library).await.unwrap().reused, 9);
+    assert_eq!(state, library.state().await.unwrap());
+    drop(library);
+    host.close().await.unwrap();
+    drop(host);
+    let other_cas = fixture.directory.path().join("other-cas");
+    fs::create_dir(&other_cas).unwrap();
+    for (workspace, selected) in [("other-workspace", &cas), ("existing-library", &other_cas)] {
+        assert_eq!(
+            target::adopt(&fixture.root, &source, workspace, selected)
+                .await
+                .err(),
+            Some(Failure("adopt_binding_mismatch"))
+        );
+    }
+    let (host, _) = target::adopt(&fixture.root, &source, "existing-library", &cas)
+        .await
+        .unwrap();
+    assert_import_job_budget(&host);
+    let library = Library::local(host.files().owner(), "existing-library");
+    assert_eq!(old, library.get(old_id).await.unwrap());
+    assert_eq!(state, library.state().await.unwrap());
+    assert!(
+        audit.report
+            == metadata::audit(&source, &library, &host.files().owner())
+                .await
+                .unwrap()
+                .report
+    );
+    drop(library);
+    host.close().await.unwrap();
+    drop(host);
+    close_source(source).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_refuses_half_product_schema_and_releases_the_host_after_failure() {
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let cas = fixture.directory.path().join("external-cas");
+    fs::create_dir(&cas).unwrap();
+    let files = weft_file_host::FileHost::initialize_with_cas(
+        target::config(&fixture.root).files,
+        cas.clone(),
+    )
+    .await
+    .unwrap();
+    let library = Library::local(files.owner(), "existing-library");
+    library.state().await.unwrap();
+    let mut table = Table::create();
+    table
+        .table(Alias::new("trove_management_metadata"))
+        .col(ColumnDef::new(Alias::new("id")).integer());
+    files.platform().connection().execute(&table).await.unwrap();
+    drop(library);
+    files.close().await.unwrap();
+    drop(files);
+    assert_eq!(
+        target::adopt(&fixture.root, &source, "existing-library", &cas)
+            .await
+            .err(),
+        Some(Failure("adopt_bare_product_required"))
+    );
+    assert!(!fixture.root.join("stash-import.json").exists());
+    assert!(
+        TroveHost::open_with_cas(target::config(&fixture.root), cas.clone())
+            .await
+            .is_err()
+    );
+    let reopened =
+        weft_file_host::FileHost::open_with_cas(target::config(&fixture.root).files, cas)
+            .await
+            .unwrap();
+    reopened.close().await.unwrap();
+    close_source(source).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gallery_archive_metadata_and_zero_rating_are_preserved_without_ready_files() {
+    let fixture = Fixture::new(2).await;
+    fixture.update("galleries", "rating", 0_i64, Some(2)).await;
+    let connection = connect(&fixture.snapshot).await;
+    insert(
+        &connection,
+        "files",
+        &[
+            ("id", 3_i64.into()),
+            ("basename", "synthetic.zip".into()),
+            ("parent_folder_id", 1_i64.into()),
+            ("size", 3_i64.into()),
+            ("zip_file_id", Cell::BigInt(None)),
+        ],
+    )
+    .await;
+    insert(
+        &connection,
+        "galleries_files",
+        &[
+            ("gallery_id", 2_i64.into()),
+            ("file_id", 3_i64.into()),
+            ("primary", true.into()),
+        ],
+    )
+    .await;
+    connection.close().await.unwrap();
+    let source = fixture.source().await;
+    let galleries = source.page(Entity::Gallery, 0, 64).await.unwrap();
+    assert_eq!(galleries[0].rating, Some(0));
+    assert_eq!(galleries[0].files.len(), 1);
+    assert_eq!(galleries[0].files[0].file_id, 3);
+    assert_eq!(galleries[0].files[0].duration, None);
+    assert_eq!(galleries[0].files[0].format, None);
+    let (host, library) = imported(&fixture, &source).await;
+    let audit = metadata::audit(&source, &library, &host.files().owner())
+        .await
+        .unwrap();
+    assert_eq!(audit.report.rated_works, 8);
+    assert_eq!(audit.report.gallery_file_links, 1);
+    let gallery = library
+        .catalog()
+        .lookup(
+            Some(WORK_TYPE.into()),
+            metadata::external(&source, &galleries[0]),
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let item = library
+        .get(gallery.entries[0].item.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(item.properties[metadata::RATING], json!(0));
+    assert_eq!(item.properties[metadata::FILES], json!(galleries[0].files));
+    assert!(item.summary.file.is_none());
+    drop(library);
+    host.close().await.unwrap();
+    close_source(source).await;
+}
+
+pub(super) async fn imported(fixture: &Fixture, source: &Source) -> (Arc<TroveHost>, Library) {
     let (host, marker) = metadata::open_target(&fixture.root, source, true)
         .await
         .unwrap();
+    assert_import_job_budget(&host);
     let library = Library::local(host.files().owner(), marker.workspace);
     metadata::import(source, &library).await.unwrap();
     (host, library)
@@ -472,6 +849,7 @@ async fn real_sqlite_import_preserves_ratings_sources_and_replays_without_new_fa
     let (host, marker) = metadata::open_target(&fixture.root, &source, false)
         .await
         .unwrap();
+    assert_import_job_budget(&host);
     let library = Library::local(host.files().owner(), marker.workspace);
     let reopened = metadata::audit(&source, &library, &host.files().owner())
         .await
@@ -606,7 +984,11 @@ async fn missing_nonvideo_ratings_are_omitted_but_all_nonempty_ratings_are_audit
                 json!(record.rating.unwrap())
             );
             assert_eq!(item.properties[SOURCE_KEY], json!(record.key()));
-            assert!(!item.properties.contains_key(metadata::FILES));
+            if entity == Entity::Gallery {
+                assert_eq!(item.properties[metadata::FILES], json!(record.files));
+            } else {
+                assert!(!item.properties.contains_key(metadata::FILES));
+            }
         }
     }
     let videos = library
@@ -701,8 +1083,8 @@ async fn oversized_work_sources_fail_before_apply_without_truncation() {
         primary: true,
         zip_file_id: None,
         folder_zip_file_id: None,
-        duration: 1.0,
-        format: "synthetic".into(),
+        duration: Some(1.0),
+        format: Some("synthetic".into()),
         md5: None,
         oshash: None,
     };
@@ -794,7 +1176,7 @@ async fn management_cas_readback_repeat_and_reopen_preserve_work_and_file_metada
     fs::create_dir(&media).unwrap();
     fs::write(media.join("shared.bin"), b"abc").unwrap();
     fs::write(media.join("alternate.bin"), b"abcd").unwrap();
-    let options = bytes::Options {
+    let mut options = bytes::Options {
         file_id: vec![1, 2],
         mappings: vec![
             format!("/data={}", media.display()).parse().unwrap(),
@@ -848,10 +1230,37 @@ async fn management_cas_readback_repeat_and_reopen_preserve_work_and_file_metada
     drop(library);
     host.close().await.unwrap();
     drop(host);
+    let relocated = fixture.directory.path().join("relocated-synthetic-bytes");
+    fs::rename(&media, &relocated).unwrap();
+    options.mappings = vec![
+        format!("/data={}", relocated.display()).parse().unwrap(),
+        format!("data={}", relocated.display()).parse().unwrap(),
+    ];
     let (host, marker) = metadata::open_target(&fixture.root, &source, false)
         .await
         .unwrap();
     let library = Library::local(host.files().owner(), marker.workspace);
+    // The old physical root no longer exists. Source-tree backfill uses only
+    // completed Management identities/mappings and published File metadata.
+    let backfill = bytes::record_existing(
+        &source,
+        &host,
+        &library,
+        &bytes::ExistingOptions {
+            file_id: vec![1, 2],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            backfill.completed_files,
+            backfill.source_assertions,
+            backfill.bytes_read
+        ),
+        (2, 3, 0)
+    );
+    assert_eq!(state, library.state().await.unwrap());
     let repeat = bytes::run(&source, &host, &library, &options)
         .await
         .unwrap();
@@ -874,6 +1283,6 @@ async fn management_cas_readback_repeat_and_reopen_preserve_work_and_file_metada
     host.close().await.unwrap();
     drop(host);
     close_source(source).await;
-    assert_eq!(fs::read(media.join("shared.bin")).unwrap(), b"abc");
-    assert_eq!(fs::read(media.join("alternate.bin")).unwrap(), b"abcd");
+    assert_eq!(fs::read(relocated.join("shared.bin")).unwrap(), b"abc");
+    assert_eq!(fs::read(relocated.join("alternate.bin")).unwrap(), b"abcd");
 }

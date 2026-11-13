@@ -2,6 +2,10 @@ use super::*;
 
 #[tokio::test]
 async fn date_type_video_uses_binding_filename_and_identity_without_neighbor_source_labels() {
+    boxed_fixture(date_type_video_names_fixture).await;
+}
+
+async fn date_type_video_names_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",
@@ -162,17 +166,16 @@ async fn date_type_video_uses_binding_filename_and_identity_without_neighbor_sou
             originals.push(original);
             assert!(names.insert(entry.name.clone()));
             assert_eq!(
-                views
-                    .lookup(ViewLookupRequest {
-                        view: plan.definition.identity.clone(),
-                        directory: video.clone(),
-                        generation: plan.generation.clone(),
-                        name: entry.name.clone(),
-                    })
-                    .await
-                    .unwrap()
-                    .entry
-                    .as_ref(),
+                boxed_fixture(|| views.lookup(ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: video.clone(),
+                    generation: plan.generation.clone(),
+                    name: entry.name.clone(),
+                }))
+                .await
+                .unwrap()
+                .entry
+                .as_ref(),
                 Some(entry)
             );
         }

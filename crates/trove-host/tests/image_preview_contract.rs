@@ -11,6 +11,9 @@ use trove_core::library::{
 use trove_host::{Config, TroveHost, image_preview::TrustedImageTools};
 use weft_core::{CancellationToken, client::Client, items::GetItem};
 
+// Each case owns the process-wide single media-worker permit until close.
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn path(name: &str) -> PathBuf {
     std::env::var_os(name)
         .map(PathBuf::from)
@@ -34,6 +37,7 @@ fn config(root: &Path) -> Config {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_thumbnail_attempt_reopens_and_resumes_same_publication() {
+    let _media_guard = TEST_LOCK.lock().await;
     use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let root = temporary.path().join("host");
@@ -203,6 +207,7 @@ os.execv(real,[real]+args)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exact_original_external_cas_real_png_and_durable_reuse_share_host_resources() {
+    let _media_guard = TEST_LOCK.lock().await;
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let root = temporary.path().join("host");
     let cas = temporary.path().join("external-cas");

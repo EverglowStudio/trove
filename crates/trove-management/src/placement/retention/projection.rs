@@ -38,13 +38,25 @@ pub(super) async fn require(
         return Err(Error::Conflict);
     }
     // Match the platform mutation lock order: space before Item.
+    // The Item projection uses a local space key and binary UUID identity.
+    let space_id = Query::select()
+        .column(Alias::new("space_id"))
+        .from(Alias::new("weft_item_space_key"))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id))
+        .to_owned();
+    let item_id = uuid::Uuid::parse_str(&file.item_id)
+        .map_err(|_| Error::Invalid("canonical UUID required"))?
+        .as_bytes()
+        .to_vec();
     let mut query = Query::select();
     query
         .columns(["alive", "kind", "file_hash", "file_size", "media_type"].map(Alias::new))
         .from(Alias::new("weft_item"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id))
-        .and_where(Expr::col(Alias::new("item_id")).eq(&file.item_id));
+        .and_where(
+            Expr::col(Alias::new("space_id")).eq(Expr::SubQuery(None, Box::new(space_id.into()))),
+        )
+        .and_where(Expr::col(Alias::new("item_id")).eq(item_id));
     if connection.get_database_backend() == DbBackend::Postgres {
         query.lock(LockType::Share);
     }

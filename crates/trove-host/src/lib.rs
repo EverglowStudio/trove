@@ -23,6 +23,7 @@ use std::{
 pub use transport::Endpoints;
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
+pub use weft_storage::jobs::JobBudget;
 
 #[derive(Clone)]
 pub struct Config {
@@ -52,23 +53,44 @@ pub struct TroveHost {
 }
 impl TroveHost {
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, true, None).await
+        Self::launch(config, true, None, JobBudget::default()).await
     }
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, false, None).await
+        Self::launch(config, false, None, JobBudget::default()).await
     }
     /// Use the explicitly bound CAS with the same FileHost, ingest and Owner.
     pub async fn initialize_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
-        Self::launch(config, true, Some(cas_root)).await
+        Self::launch(config, true, Some(cas_root), JobBudget::default()).await
     }
     /// Strictly reopen a library using its explicitly bound external CAS.
     pub async fn open_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
-        Self::launch(config, false, Some(cas_root)).await
+        Self::launch(config, false, Some(cas_root), JobBudget::default()).await
+    }
+    /// Create with a trusted, bounded budget for retained full job receipts.
+    /// Completed jobs still count. This is not an execution concurrency limit.
+    /// None selects the standard library-local CAS, as in initialize.
+    pub async fn initialize_with_job_budget(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        job_budget: JobBudget,
+    ) -> Result<Arc<Self>> {
+        Self::launch(config, true, cas_root, job_budget).await
+    }
+    /// Reopen with an explicit receipt budget without deleting or compacting jobs.
+    /// Lower budgets restrict new admissions; existing commands remain replayable.
+    /// Supply the policy on every open; it is not persisted as library metadata.
+    pub async fn open_with_job_budget(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        job_budget: JobBudget,
+    ) -> Result<Arc<Self>> {
+        Self::launch(config, false, cas_root, job_budget).await
     }
     async fn launch(
         config: Config,
         initialize: bool,
         cas_root: Option<PathBuf>,
+        job_budget: JobBudget,
     ) -> Result<Arc<Self>> {
         tokio::spawn(async move {
             // Preserve the selected startup branch, never infer it from paths.
@@ -85,10 +107,14 @@ impl TroveHost {
             } else {
                 FileHost::open_checked(config.files, cas_root, check).await?
             };
+            // FileHost opens without submitting jobs. Configure admission before
+            // exposing Management or listeners, using the same policy at both gates.
+            files.ingest().jobs().set_job_budget(job_budget);
             let opened = async {
                 let platform = files.platform();
                 let owner = files.owner();
-                let mut store = ManagementStore::open(&platform).await?;
+                let mut store =
+                    ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
                 let routes = owner.attach_routes(config.routes).await?;
                 Ok::<_, Error>(Arc::new(Management::new(

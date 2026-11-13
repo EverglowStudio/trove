@@ -19,15 +19,18 @@ fn placement_fixture() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_video_processed_and_retained_only_on_execution_node() {
+    let _media_guard = media::TEST_LOCK.lock().await;
     composed_placement_support::run(composed_placement_support::Case::Local).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_video_retained_on_execution_and_target_refuses_local_release() {
+    let _media_guard = media::TEST_LOCK.lock().await;
     composed_placement_support::run(composed_placement_support::Case::LocalAndTarget).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_video_two_targets_release_execution_then_pair_read_and_reopen_all() {
+    let _media_guard = media::TEST_LOCK.lock().await;
     composed_placement_support::run(composed_placement_support::Case::TwoTargets).await;
 }

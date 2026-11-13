@@ -22,6 +22,13 @@ use weft_core::{
     service::Owner,
 };
 
+// Construct large scenario and view futures in a separate stack frame.
+// Return that frame before polling nested view reads on the default test stack.
+#[inline(never)]
+fn boxed_fixture<F: std::future::Future>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make_future())
+}
+
 fn source(key: &str) -> SourceFacts {
     SourceFacts {
         provider: Some("art".into()),
@@ -116,16 +123,17 @@ async fn page(
     after: String,
     limit: u32,
 ) -> ViewPage {
-    views
-        .page(ViewPageRequest {
+    boxed_fixture(|| {
+        views.page(ViewPageRequest {
             view: plan.definition.identity.clone(),
             directory,
             generation: Some(plan.generation.clone()),
             after,
             limit,
         })
-        .await
-        .unwrap()
+    })
+    .await
+    .unwrap()
 }
 fn directory(entry: &ViewEntry) -> DirectoryKey {
     match &entry.target {
@@ -275,11 +283,15 @@ fn immutable_query_references_preserve_scope_and_reject_cycles_versions_and_unit
 
 #[tokio::test]
 async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merging() {
+    boxed_fixture(native_library_fixture).await;
+}
+
+async fn native_library_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", temp.path().join("views.db").display());
     let owner = Owner::open(&db).await.unwrap();
     let library = Library::new(Client::direct(owner.clone()), "views");
-    initialize(&library).await;
+    boxed_fixture(|| initialize(&library)).await;
     let work_props = fact_properties(&Facts {
         source: Some(source("fixture-work")),
         times: vec![publication("2023-11-26T12:00:00+08:00")],
@@ -314,8 +326,7 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
             media_type: "image/jpeg".into(),
         }),
     });
-    let result = library
-        .apply("records".into(), None, mutations)
+    let result = boxed_fixture(|| library.apply("records".into(), None, mutations))
         .await
         .unwrap();
     let work = result.created_items["work"].clone();
@@ -323,8 +334,8 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
     let artifact = result.created_items["artifact"].clone();
     let other_artifact = result.created_items["other-artifact"].clone();
     let file = result.created_items["file"].clone();
-    library
-        .apply(
+    boxed_fixture(|| {
+        library.apply(
             "work-artifacts".into(),
             None,
             vec![
@@ -344,8 +355,9 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
                 ),
             ],
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     for batch in 0..3 {
         let mut mutations = Vec::new();
         for i in batch * 50..((batch + 1) * 50).min(130) {
@@ -374,8 +386,7 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
                 properties,
             ));
         }
-        library
-            .apply(format!("bindings-{batch}"), None, mutations)
+        boxed_fixture(|| library.apply(format!("bindings-{batch}"), None, mutations))
             .await
             .unwrap();
     }
@@ -391,8 +402,8 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         ..Default::default()
     })
     .unwrap();
-    library
-        .apply(
+    boxed_fixture(|| {
+        library.apply(
             "cover".into(),
             None,
             vec![link(
@@ -403,8 +414,9 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
                 cover,
             )],
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let other_properties = fact_properties(&Facts {
         source: Some(source("other-binding")),
         media: Some(MediaFacts {
@@ -421,8 +433,8 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         ..Default::default()
     })
     .unwrap();
-    library
-        .apply(
+    boxed_fixture(|| {
+        library.apply(
             "other-binding".into(),
             None,
             vec![link(
@@ -433,17 +445,17 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
                 other_properties,
             )],
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     let views = library.views().unwrap();
-    let plan = views
-        .open(&ViewRef {
-            id: presets::NATIVE_VIEW.into(),
-            version: 1,
-        })
-        .await
-        .unwrap();
-    let providers = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let view = ViewRef {
+        id: presets::NATIVE_VIEW.into(),
+        version: 1,
+    };
+    let plan = boxed_fixture(|| views.open(&view)).await.unwrap();
+    let providers =
+        boxed_fixture(|| page(&views, &plan, plan.root.clone(), String::new(), 128)).await;
     let art = directory(
         providers
             .entries
@@ -451,7 +463,7 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
             .find(|row| row.name == "art")
             .unwrap(),
     );
-    let works = page(&views, &plan, art.clone(), String::new(), 128).await;
+    let works = boxed_fixture(|| page(&views, &plan, art.clone(), String::new(), 128)).await;
     assert_eq!(works.entries.len(), 2);
     assert_ne!(works.entries[0].name, works.entries[1].name);
     let work_entry = works
@@ -459,24 +471,26 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         .iter()
         .find(|row| row.name.ends_with(&work.replace('-', "")))
         .unwrap();
-    let found = views
-        .lookup(ViewLookupRequest {
+    let found = boxed_fixture(|| {
+        views.lookup(ViewLookupRequest {
             view: plan.definition.identity.clone(),
             directory: art,
             generation: plan.generation.clone(),
             name: work_entry.name.clone(),
         })
-        .await
-        .unwrap()
-        .entry
-        .unwrap();
+    })
+    .await
+    .unwrap()
+    .entry
+    .unwrap();
     assert_eq!(found, *work_entry);
     let files = directory(work_entry);
-    let first = page(&views, &plan, files.clone(), String::new(), 128).await;
+    let first = boxed_fixture(|| page(&views, &plan, files.clone(), String::new(), 128)).await;
     assert_eq!(first.entries.len(), 128);
     assert!(first.has_more);
     assert!(first.entries[0].name.starts_with("0001.jpg~"));
-    let rest = page(&views, &plan, files.clone(), first.through.clone(), 128).await;
+    let rest =
+        boxed_fixture(|| page(&views, &plan, files.clone(), first.through.clone(), 128)).await;
     assert_eq!(rest.entries.len(), 2);
     assert!(!rest.has_more);
     assert!(rest.entries[1].name.starts_with("0130.jpg~"));
@@ -501,17 +515,16 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
     assert_eq!(identities.len(), 130);
     let leaf = &rest.entries[1];
     assert_eq!(
-        views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: files.clone(),
-                generation: plan.generation.clone(),
-                name: leaf.name.clone()
-            })
-            .await
-            .unwrap()
-            .entry
-            .as_ref(),
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: files.clone(),
+            generation: plan.generation.clone(),
+            name: leaf.name.clone()
+        }))
+        .await
+        .unwrap()
+        .entry
+        .as_ref(),
         Some(leaf)
     );
     for name in [
@@ -519,17 +532,16 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         stable_pair_name("absent", &work, "00000000-0000-0000-0000-000000000001").unwrap(),
     ] {
         assert!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: files.clone(),
-                    generation: plan.generation.clone(),
-                    name,
-                })
-                .await
-                .unwrap()
-                .entry
-                .is_none()
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: files.clone(),
+                generation: plan.generation.clone(),
+                name,
+            }))
+            .await
+            .unwrap()
+            .entry
+            .is_none()
         );
     }
     let other_entry = works
@@ -537,7 +549,8 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         .iter()
         .find(|row| row.name.ends_with(&other.replace('-', "")))
         .unwrap();
-    let other_files = page(&views, &plan, directory(other_entry), String::new(), 128).await;
+    let other_files =
+        boxed_fixture(|| page(&views, &plan, directory(other_entry), String::new(), 128)).await;
     assert_eq!(other_files.entries.len(), 1);
     match &other_files.entries[0].identity {
         EntryIdentity::Representation {
@@ -589,25 +602,28 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
     };
     let direct_views =
         Views::new(&library, direct_registry, vec![direct_definition.clone()]).unwrap();
-    let direct_plan = direct_views
-        .open(&direct_definition.identity)
+    let direct_plan = boxed_fixture(|| direct_views.open(&direct_definition.identity))
         .await
         .unwrap();
-    let direct_first = page(
-        &direct_views,
-        &direct_plan,
-        direct_plan.root.clone(),
-        String::new(),
-        128,
-    )
+    let direct_first = boxed_fixture(|| {
+        page(
+            &direct_views,
+            &direct_plan,
+            direct_plan.root.clone(),
+            String::new(),
+            128,
+        )
+    })
     .await;
-    let direct_rest = page(
-        &direct_views,
-        &direct_plan,
-        direct_plan.root.clone(),
-        direct_first.through,
-        128,
-    )
+    let direct_rest = boxed_fixture(|| {
+        page(
+            &direct_views,
+            &direct_plan,
+            direct_plan.root.clone(),
+            direct_first.through,
+            128,
+        )
+    })
     .await;
     assert_eq!(direct_first.entries.len() + direct_rest.entries.len(), 130);
     assert_eq!(
@@ -615,16 +631,15 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         artifact
     );
     assert_eq!(
-        direct_views
-            .lookup(ViewLookupRequest {
-                view: direct_definition.identity.clone(),
-                directory: direct_plan.root.clone(),
-                generation: direct_plan.generation.clone(),
-                name: direct_rest.entries[1].name.clone(),
-            })
-            .await
-            .unwrap()
-            .entry,
+        boxed_fixture(|| direct_views.lookup(ViewLookupRequest {
+            view: direct_definition.identity.clone(),
+            directory: direct_plan.root.clone(),
+            generation: direct_plan.generation.clone(),
+            name: direct_rest.entries[1].name.clone(),
+        }))
+        .await
+        .unwrap()
+        .entry,
         Some(direct_rest.entries[1].clone())
     );
     let foreign_binding = match &other_files.entries[0].identity {
@@ -632,17 +647,16 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
         _ => unreachable!(),
     };
     assert!(
-        direct_views
-            .lookup(ViewLookupRequest {
-                view: direct_definition.identity.clone(),
-                directory: direct_plan.root,
-                generation: direct_plan.generation,
-                name: stable_pair_name("0001.jpg", &other_artifact, foreign_binding).unwrap(),
-            })
-            .await
-            .unwrap()
-            .entry
-            .is_none()
+        boxed_fixture(|| direct_views.lookup(ViewLookupRequest {
+            view: direct_definition.identity.clone(),
+            directory: direct_plan.root,
+            generation: direct_plan.generation,
+            name: stable_pair_name("0001.jpg", &other_artifact, foreign_binding).unwrap(),
+        }))
+        .await
+        .unwrap()
+        .entry
+        .is_none()
     );
     let repr_query = QueryRef {
         id: "direct-representation".into(),
@@ -691,36 +705,39 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
     repr_definition.identity.id = "direct-representation-view".into();
     repr_definition.query = repr_query;
     let repr_views = Views::new(&library, repr_registry, vec![repr_definition.clone()]).unwrap();
-    let repr_plan = repr_views.open(&repr_definition.identity).await.unwrap();
-    let exact = page(
-        &repr_views,
-        &repr_plan,
-        repr_plan.root.clone(),
-        String::new(),
-        1,
-    )
+    let repr_plan = boxed_fixture(|| repr_views.open(&repr_definition.identity))
+        .await
+        .unwrap();
+    let exact = boxed_fixture(|| {
+        page(
+            &repr_views,
+            &repr_plan,
+            repr_plan.root.clone(),
+            String::new(),
+            1,
+        )
+    })
     .await;
     assert_eq!(exact.entries.len(), 1);
     assert!(!exact.has_more);
     assert_eq!(exact.entries[0], direct_rest.entries[1]);
     assert_eq!(
-        repr_views
-            .lookup(ViewLookupRequest {
-                view: repr_definition.identity,
-                directory: repr_plan.root,
-                generation: repr_plan.generation,
-                name: exact.entries[0].name.clone()
-            })
-            .await
-            .unwrap()
-            .entry,
+        boxed_fixture(|| repr_views.lookup(ViewLookupRequest {
+            view: repr_definition.identity,
+            directory: repr_plan.root,
+            generation: repr_plan.generation,
+            name: exact.entries[0].name.clone()
+        }))
+        .await
+        .unwrap()
+        .entry,
         Some(exact.entries[0].clone())
     );
     drop(repr_views);
     drop(direct_views);
     let old_key = files;
-    library
-        .apply(
+    boxed_fixture(|| {
+        library.apply(
             "rename".into(),
             None,
             vec![ItemMutation::SetTitle {
@@ -728,19 +745,19 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
                 title: "renamed".into(),
             }],
         )
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert!(
-        views
-            .page(ViewPageRequest {
-                view: plan.definition.identity.clone(),
-                directory: old_key.clone(),
-                generation: Some(plan.generation.clone()),
-                after: first.through,
-                limit: 128
-            })
-            .await
-            .is_err()
+        boxed_fixture(|| views.page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: old_key.clone(),
+            generation: Some(plan.generation.clone()),
+            after: first.through,
+            limit: 128
+        }))
+        .await
+        .is_err()
     );
     assert!(plan.read_only().is_err());
     drop(views);
@@ -749,10 +766,12 @@ async fn native_library_pages_complete_work_bindings_and_lookup_without_cas_merg
     let reopened = Owner::open(&db).await.unwrap();
     let library = Library::new(Client::direct(reopened.clone()), "views");
     let views = library.views().unwrap();
-    let new_plan = views.open(&plan.definition.identity).await.unwrap();
+    let new_plan = boxed_fixture(|| views.open(&plan.definition.identity))
+        .await
+        .unwrap();
     assert_eq!(new_plan.root, plan.root);
     assert_eq!(
-        page(&views, &new_plan, old_key, String::new(), 1)
+        boxed_fixture(|| page(&views, &new_plan, old_key, String::new(), 1))
             .await
             .entries[0],
         first.entries[0]
@@ -864,12 +883,12 @@ fn adaptive_view(threshold: u32, result_unit: ResultUnit) -> (QueryRegistry, Vie
 
 #[tokio::test]
 async fn adaptive_uses_sql_distinct_units_at_799_800_801_and_reverses_after_delete() {
-    adaptive_boundaries(800, ResultUnit::Work).await;
+    boxed_fixture(|| adaptive_boundaries(800, ResultUnit::Work)).await;
 }
 
 #[tokio::test]
 async fn explicit_artifact_provider_threshold_499_500_501_reverses_after_delete() {
-    adaptive_boundaries(500, ResultUnit::Artifact).await;
+    boxed_fixture(|| adaptive_boundaries(500, ResultUnit::Artifact)).await;
 }
 
 async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
@@ -930,16 +949,15 @@ async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
         }
     }
     assert!(
-        views
-            .page(ViewPageRequest {
-                view: definition.identity.clone(),
-                directory: before.root.clone(),
-                generation: Some(before.generation),
-                after: first.through,
-                limit: 1
-            })
-            .await
-            .is_err()
+        boxed_fixture(|| views.page(ViewPageRequest {
+            view: definition.identity.clone(),
+            directory: before.root.clone(),
+            generation: Some(before.generation),
+            after: first.through,
+            limit: 1
+        }))
+        .await
+        .is_err()
     );
     library
         .apply(
@@ -1004,6 +1022,10 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
 
 #[tokio::test]
 async fn builtin_date_type_keeps_video_files_and_other_works_direct_above_800() {
+    boxed_fixture(builtin_date_type_fixture).await;
+}
+
+async fn builtin_date_type_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", temp.path().join("builtin-lists.db").display());
     let owner = Owner::open(&db).await.unwrap();
@@ -1167,17 +1189,16 @@ async fn builtin_date_type_keeps_video_files_and_other_works_direct_above_800() 
             }
             let last = current.entries.last().unwrap();
             assert_eq!(
-                views
-                    .lookup(ViewLookupRequest {
-                        view: plan.definition.identity.clone(),
-                        directory: selected.clone(),
-                        generation: plan.generation.clone(),
-                        name: last.name.clone(),
-                    })
-                    .await
-                    .unwrap()
-                    .entry
-                    .as_ref(),
+                boxed_fixture(|| views.lookup(ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: selected.clone(),
+                    generation: plan.generation.clone(),
+                    name: last.name.clone(),
+                }))
+                .await
+                .unwrap()
+                .entry
+                .as_ref(),
                 Some(last)
             );
             if current.has_more {
@@ -1193,6 +1214,10 @@ async fn builtin_date_type_keeps_video_files_and_other_works_direct_above_800() 
 
 #[tokio::test]
 async fn strict_calendar_minimum_admits_civil_and_local_instants_before_display_fallback() {
+    boxed_fixture(strict_calendar_fixture).await;
+}
+
+async fn strict_calendar_fixture() {
     use trove_core::library::views::read::{Selection, ViewRead};
     use weft_core::items::{DateFamily, ItemGroupConstraint, ItemGroupKey, ItemGroupSelector};
     let temp = tempfile::tempdir().unwrap();
@@ -1528,6 +1553,43 @@ fn scalar_names_use_full_eav_hash_and_do_not_conflate_numeric_or_raw_unicode_dom
     assert!(scalar_identity(&ItemScalar::Float(f64::NAN)).is_err());
 }
 
+#[test]
+fn compact_occurrence_names_preserve_all_three_uuid_identities() {
+    let source = "00000000-0000-0000-0000-000000000001";
+    let path = "00000000-0000-0000-0000-000000000002";
+    let edge = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    let name = stable_occurrence_name(&"🦋".repeat(200), source, path, edge).unwrap();
+    assert!(name.len() <= 255);
+    assert_eq!(
+        name_occurrence_identity(&name).unwrap(),
+        (source.into(), path.into(), edge.into())
+    );
+    assert!(name_occurrence_identity(&format!("{name}=")).is_err());
+    assert!(name_occurrence_identity("leaf~00000000000000000000000000000001-00000000000000000000000000000002-ffffffffffffffffffffffffffffffff").is_err());
+}
+
+#[test]
+fn compact_scalar_names_preserve_full_identity_in_nested_source_paths() {
+    let id = "00000000-0000-0000-0000-000000000001";
+    let mut path_bytes = 50 + 1 + stable_name("source_", id).unwrap().len();
+    // Synthetic component lengths from the native path-budget regression;
+    // the source has eight directories and a six-byte image filename.
+    for length in [4, 10, 6, 32, 18, 36, 161, 166] {
+        let component = "x".repeat(length);
+        let value = ItemScalar::String(component.clone());
+        let identity = scalar_identity(&value).unwrap();
+        let name = stable_scalar_name(&component, &value).unwrap();
+        assert_eq!(scalar_name_identity(&name).unwrap(), identity);
+        assert!(
+            scalar_name_identity(&format!("{component}~{}-{}", identity.0, identity.1)).is_err()
+        );
+        assert!(scalar_name_identity(&format!("{name}=")).is_err());
+        path_bytes += 1 + name.len();
+    }
+    path_bytes += 1 + stable_occurrence_name("01.jpg", id, id, id).unwrap().len();
+    assert!(path_bytes < 1024, "native path contains {path_bytes} bytes");
+}
+
 fn selection_from_plan(plan: &ViewPlan) -> read::Selection {
     read::Selection {
         query: plan.matching.query.clone(),
@@ -1547,6 +1609,10 @@ fn selection_from_plan(plan: &ViewPlan) -> read::Selection {
 #[tokio::test]
 async fn creator_batches_use_role_and_sql_first_per_unit_and_scalar_lookup_handles_long_raw_names()
 {
+    boxed_fixture(creator_batches_fixture).await;
+}
+
+async fn creator_batches_fixture() {
     use read::ViewRead;
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
@@ -1691,17 +1757,16 @@ async fn creator_batches_use_role_and_sql_first_per_unit_and_scalar_lookup_handl
     assert_eq!(groups.entries.len(), 3);
     for entry in &groups.entries {
         assert_eq!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: definition.identity.clone(),
-                    directory: plan.root.clone(),
-                    generation: plan.generation.clone(),
-                    name: entry.name.clone()
-                })
-                .await
-                .unwrap()
-                .entry
-                .as_ref(),
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: entry.name.clone()
+            }))
+            .await
+            .unwrap()
+            .entry
+            .as_ref(),
             Some(entry)
         );
     }
@@ -1709,17 +1774,16 @@ async fn creator_batches_use_role_and_sql_first_per_unit_and_scalar_lookup_handl
     assert!(groups.entries.iter().any(|entry| entry.name == name));
     let forged = format!("wrong{}", &name[name.rfind('~').unwrap()..]);
     assert!(
-        views
-            .lookup(ViewLookupRequest {
-                view: definition.identity,
-                directory: plan.root,
-                generation: plan.generation,
-                name: forged
-            })
-            .await
-            .unwrap()
-            .entry
-            .is_none()
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: definition.identity,
+            directory: plan.root,
+            generation: plan.generation,
+            name: forged
+        }))
+        .await
+        .unwrap()
+        .entry
+        .is_none()
     );
     drop(views);
     drop(library);
@@ -1728,6 +1792,10 @@ async fn creator_batches_use_role_and_sql_first_per_unit_and_scalar_lookup_handl
 
 #[tokio::test]
 async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reopen_until_release() {
+    boxed_fixture(retained_plan_fixture).await;
+}
+
+async fn retained_plan_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", temp.path().join("retained.db").display());
     let owner = Owner::open(&db).await.unwrap();
@@ -1779,7 +1847,9 @@ async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reop
         after: String::new(),
         limit: 1,
     };
-    let first = reader.page(request.clone()).await.unwrap();
+    let first = boxed_fixture(|| reader.page(request.clone()))
+        .await
+        .unwrap();
     let mutation = library
         .apply(
             "retained-live-rename".into(),
@@ -1798,35 +1868,43 @@ async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reop
         )
         .await;
     mutation.unwrap();
-    assert!(views.page(request.clone()).await.is_err());
+    assert!(boxed_fixture(|| views.page(request.clone())).await.is_err());
     let child = directory(&first.entries[0]);
-    let empty_child = reader
-        .page(ViewPageRequest {
+    let empty_child = boxed_fixture(|| {
+        reader.page(ViewPageRequest {
             directory: child,
             ..request.clone()
         })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert!(empty_child.entries.is_empty());
     assert_eq!(retained.saved().input.retention_id, input.retention_id);
-    assert_eq!(reader.page(request.clone()).await.unwrap(), first);
     assert_eq!(
-        reader
-            .lookup(ViewLookupRequest {
-                view: definition.identity.clone(),
-                directory: plan.root.clone(),
-                generation: plan.generation.clone(),
-                name: first.entries[0].name.clone()
-            })
+        boxed_fixture(|| reader.page(request.clone()))
             .await
-            .unwrap()
-            .entry,
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: plan.generation.clone(),
+            name: first.entries[0].name.clone()
+        }))
+        .await
+        .unwrap()
+        .entry,
         Some(first.entries[0].clone())
     );
     let mut next = request.clone();
     next.after = first.through.clone();
     assert!(
-        reader.page(next.clone()).await.unwrap().entries[0]
+        boxed_fixture(|| reader.page(next.clone()))
+            .await
+            .unwrap()
+            .entries[0]
             .name
             .starts_with("beta~")
     );
@@ -1839,9 +1917,14 @@ async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reop
     let reopened = Owner::open(&db).await.unwrap();
     let retained = RetainedView::new(reopened.clone(), saved).unwrap();
     let reader = retained.views().unwrap();
-    assert_eq!(reader.page(request.clone()).await.unwrap(), first);
+    assert_eq!(
+        boxed_fixture(|| reader.page(request.clone()))
+            .await
+            .unwrap(),
+        first
+    );
     assert!(
-        reader.page(next).await.unwrap().entries[0]
+        boxed_fixture(|| reader.page(next)).await.unwrap().entries[0]
             .name
             .starts_with("beta~")
     );
@@ -1856,7 +1939,7 @@ async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reop
         })
         .await
         .unwrap();
-    assert!(reader.page(request).await.is_err());
+    assert!(boxed_fixture(|| reader.page(request)).await.is_err());
     drop(reader);
     drop(retained);
     reopened.close().await.unwrap();
@@ -1864,6 +1947,10 @@ async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reop
 
 #[tokio::test]
 async fn date_type_names_work_with_source_publication_creator_and_complete_role_policy() {
+    boxed_fixture(date_type_work_names_fixture).await;
+}
+
+async fn date_type_work_names_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",
@@ -2030,17 +2117,16 @@ async fn date_type_names_work_with_source_publication_creator_and_complete_role_
             .starts_with("fb 23-11-26 12:00 作者 标题~")
     );
     assert_eq!(
-        views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: other,
-                generation: plan.generation.clone(),
-                name: works.entries[0].name.clone()
-            })
-            .await
-            .unwrap()
-            .entry
-            .as_ref(),
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: other,
+            generation: plan.generation.clone(),
+            name: works.entries[0].name.clone()
+        }))
+        .await
+        .unwrap()
+        .entry
+        .as_ref(),
         Some(&works.entries[0])
     );
     let files = page(

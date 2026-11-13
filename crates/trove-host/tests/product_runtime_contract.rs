@@ -610,6 +610,9 @@ const PROTOCOL_CASE: &str = r#"
 import fcntl, hashlib, json, os, pathlib, subprocess, sys, tempfile, time, uuid
 binary, case, root, fmt = sys.argv[1:]
 root = pathlib.Path(root)
+# Keep native browser discovery inside the fixture, including observer children.
+environment = {'PATH':os.defpath, 'LANG':'C.UTF-8',
+               'TROVE_BROWSER_NATIVE_DIR':str(root/'browser-native')}
 meta = json.loads((root/'instance.json').read_text())
 selection = json.loads((root/'active.json').read_text())
 data = root/'g'/selection['generation']/'data'
@@ -632,7 +635,7 @@ def spawn(value, writer=None):
         return subprocess.Popen([binary, '--product-runtime-request-fd', str(fd.fileno())],
             pass_fds=(fd.fileno(),)+((writer.fileno(),) if writer else ()),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={'PATH':os.defpath,'LANG':'C.UTF-8'}, start_new_session=True)
+            env=environment, start_new_session=True)
 
 def invoke(value, writer=None, ok=True):
     process = spawn(value, writer)
@@ -689,12 +692,18 @@ def start():
     with locked() as writer: process = spawn(request('run'), writer)
     return process
 
-def wait_health():
+def wait_health(process=None):
     end = time.monotonic()+15
+    last_error = None
     while time.monotonic() < end:
+        if process is not None and process.poll() is not None:
+            stdout, stderr = process.communicate(timeout=30)
+            raise AssertionError(f'real product run exited before health: status={process.returncode}, stdout={stdout!r}, stderr={stderr!r}')
         try: return invoke(request('health'))
-        except AssertionError: time.sleep(.03)
-    raise AssertionError('real product health did not become available')
+        except AssertionError as error:
+            last_error = error
+            time.sleep(.03)
+    raise AssertionError('real product health did not become available') from last_error
 
 def wait_unlocked():
     end = time.monotonic()+15
@@ -742,9 +751,10 @@ elif case in ('empty','startup_failure'):
         if case == 'startup_failure':
             stdout, stderr = process.communicate(timeout=30)
             assert process.returncode != 0 and not stdout
+            assert b'control target is not a socket' in stderr, stderr
             assert (root/'s').read_bytes() == b'not a socket'
         else:
-            wait_health(); assert busy()
+            wait_health(process); assert busy()
             invoke(request('health', session_id='f'*32), ok=False)
             invoke(request('drain', artifact='b'*64), ok=False)
             invoke(request('drain', session_id='f'*32), ok=False)
@@ -766,7 +776,7 @@ with (root/'writer.lock').open('r+b') as writer, tempfile.TemporaryFile() as fd:
  process=subprocess.Popen([binary,'--product-runtime-request-fd',str(fd.fileno())],pass_fds=(fd.fileno(),writer.fileno()),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
  print(process.pid,flush=True); process.wait()
 '''
-    observer = subprocess.Popen([sys.executable,'-B','-c',observer_code,binary,str(root),json.dumps(request('run'))], stdout=subprocess.PIPE)
+    observer = subprocess.Popen([sys.executable,'-B','-c',observer_code,binary,str(root),json.dumps(request('run'))], stdout=subprocess.PIPE, env=environment)
     assert observer.stdout.readline().strip().isdigit()
     try:
         wait_health(); assert busy()

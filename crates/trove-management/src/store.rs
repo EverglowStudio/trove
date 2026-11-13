@@ -23,6 +23,7 @@ use sea_orm::{
 };
 pub(crate) use validate::{decode, encode, json_context, node_id, text, uuid};
 use weft_storage::account_private::*;
+use weft_storage::jobs::JobBudget;
 
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
@@ -42,6 +43,7 @@ pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
+    job_budget: JobBudget,
 }
 impl ManagementStore {
     /// Check the current product schema, record/intent envelopes and SQL
@@ -80,6 +82,7 @@ impl ManagementStore {
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
             owner: None,
+            job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
         };
@@ -99,13 +102,27 @@ impl ManagementStore {
     }
 
     pub async fn open(store: &weft_storage::Store) -> Result<Self> {
+        Self::open_with_job_budget(store, JobBudget::default()).await
+    }
+
+    /// Bound retained immutable file intents, including completed jobs.
+    /// The host must give its ingest JobStore the same admission budget.
+    /// Existing bindings remain replayable even when a smaller budget is selected.
+    pub async fn open_with_job_budget(
+        store: &weft_storage::Store,
+        job_budget: JobBudget,
+    ) -> Result<Self> {
         let this = Self {
             owner: None,
+            job_budget,
             connection: store.connection().clone(),
             node_id: store.identity().await?,
         };
         schema::open(&this).await?;
         Ok(this)
+    }
+    pub fn job_budget(&self) -> JobBudget {
+        self.job_budget
     }
     /// Install the existing host owner before cloning this store into Management.
     /// This handle never owns a worker or extends the owner's lifetime.

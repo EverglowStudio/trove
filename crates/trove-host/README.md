@@ -172,6 +172,13 @@ manifest below; job start still requires an explicit request with fresh context.
 additional disk space. `--mihomo-archive` enables the existing pinned engine
 on its supported platform; it does not download or replace that engine.
 
+The global `--cas-root /absolute/path/cas` selects the explicit external CAS
+for `init`, `run`, `mount-init`, and `mount`. It may appear before or after the
+subcommand. Supply the same binding on every invocation: initialization uses
+`TroveHost::initialize_with_cas`, and existing opens use `open_with_cas`.
+Without this option, the host uses its normal library-local CAS. The daemon
+does not persist or discover an external binding or copy bytes between stores.
+
 ### Startup provider registrations
 
 `run`, `mount` and `mount-init` accept `--plugins /absolute/path/plugins.json`.
@@ -540,12 +547,67 @@ trove-daemon --data-root /private/path/library mount \
 
 Both commands accept the existing `run` provider and route flags. Cache and
 writeback budgets are explicit CLI options with bounded defaults; CAS storage
-is additional. Startup JSON is printed after Attach and includes the two UDS
+is additional. Startup JSON is printed after Attach and requested View publication,
+and includes the two UDS
 paths plus `mount_path`, `mount_id` and `mount_session`. SIGINT/SIGTERM during
 startup or operation enters the same owned close path. The original `init`
 and `run` command contracts remain available on native Unix.
 
+Both mount commands accept repeated `--view SAVED_ITEM_UUID=NAME` selections:
+
+```sh
+trove-daemon --data-root /private/path/library --cas-root /private/path/cas mount \
+  --workspace-id library --root-item-id ROOT_ITEM_UUID \
+  --mount-id MOUNT_UUID --mount-path '/Volumes/Trove Library' \
+  --volume-name 'Trove Library' --uid 501 --gid 20 \
+  --view 'FIRST_SAVED_ITEM_UUID=Library' --view 'SECOND_SAVED_ITEM_UUID=评分影片'
+```
+
+Each ID identifies an existing `Library::saved_views()` Metadata Item in the
+selected workspace. The command opens its exact saved program on the same Owner
+and publishes its root through `TroveHost::publish_view` beneath the attached
+mount's actual root occurrence. It creates no View definition or query. Each
+published child is read-only; ordinary root entries retain their usual behavior.
+Names are NFC-normalized single UTF-8 components, including Chinese. Empty or
+whitespace-only names, control characters, path separators, dot components,
+reserved publisher names, and names over 255 UTF-8 bytes are rejected. Duplicate
+Item UUIDs or normalized names and more than 32 selections fail before host open.
+Diagnostics do not echo the supplied View values.
+
+Publication and boundary UUIDs are deterministic for the mount, root occurrence,
+and saved Item. Reopening the same mapping reuses its current boundary, retained
+generation and directory identity; it does not republish on every startup.
+Library input changes remain the shared host's refresh responsibility. A changed
+entry name or saved program conflicts with the existing boundary, and an
+unfinished candidate fails explicitly. Omitting `--view` preserves ordinary
+mount behavior, including already persisted boundaries; it does not remove them.
+Selections publish in argument order; completed boundaries remain durable if a
+later selection fails.
+Startup publication errors, signals and host failures all await normal close,
+retaining both the operation and cleanup errors.
+
 ## Prepared mount verification
+
+The daemon unit contracts cover global CAS selection, both mount commands,
+multiple View selections, name/UUID validation and stable publication identities.
+The external-CAS subprocess contract uses real SQLite/CAS and normal daemon
+signal shutdown. The separately ignored SavedView contract requires the enabled
+production `weftfs` extension and `TROVE_DAEMON_VIEW_RUN_ROOT` pointing at an
+existing directory reserved for central native validation. Use a short canonical
+path such as `/private/tmp/trove-views` to fit Darwin's Unix socket limit.
+It exercises actual daemon publication, OS reads, reopen identity and
+publication-failure shutdown.
+Run these only through the central build/runtime queue:
+
+```sh
+cargo test --locked -p trove-host --bin trove-daemon
+cargo test --locked -p trove-host --test daemon_cas_contract -- --test-threads=1
+cargo test --locked -p trove-host --test daemon_views_contract -- --ignored --test-threads=1
+```
+
+Use the containing workspace's `just storage-check` and `just cached-cargo`
+entrypoints for builds. These prepared tests require separate execution evidence;
+formatting alone does not establish native runtime acceptance.
 
 After central dependency wiring, the `mount::` unit contracts exercise real
 SQLite, actual authenticated HTTP for all 30 routes, strict missing-domain

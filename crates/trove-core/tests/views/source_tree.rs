@@ -2,6 +2,10 @@ use super::*;
 
 #[tokio::test]
 async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_rows() {
+    boxed_fixture(native_source_tree_fixture).await;
+}
+
+async fn native_source_tree_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",
@@ -131,16 +135,15 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
     let mut retained_directory = None;
     for namespace in namespaces {
         assert_eq!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: drive.clone(),
-                    generation: plan.generation.clone(),
-                    name: namespace.name.clone()
-                })
-                .await
-                .unwrap()
-                .entry,
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: drive.clone(),
+                generation: plan.generation.clone(),
+                name: namespace.name.clone()
+            }))
+            .await
+            .unwrap()
+            .entry,
             Some(namespace.clone())
         );
         let v = name_identity(&namespace.name).unwrap();
@@ -148,17 +151,16 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
         let originals = page(&views, &plan, root.clone(), String::new(), 128).await;
         assert_eq!(originals.entries.len(), 1);
         assert_eq!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: root.clone(),
-                    generation: plan.generation.clone(),
-                    name: originals.entries[0].name.clone(),
-                })
-                .await
-                .unwrap()
-                .entry
-                .as_ref(),
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: root.clone(),
+                generation: plan.generation.clone(),
+                name: originals.entries[0].name.clone(),
+            }))
+            .await
+            .unwrap()
+            .entry
+            .as_ref(),
             Some(&originals.entries[0])
         );
         assert_eq!(
@@ -175,48 +177,45 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
         .await;
         assert_eq!(nested.entries.len(), 1);
         assert_eq!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: directory(&originals.entries[0]),
-                    generation: plan.generation.clone(),
-                    name: nested.entries[0].name.clone(),
-                })
-                .await
-                .unwrap()
-                .entry
-                .as_ref(),
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: directory(&originals.entries[0]),
+                generation: plan.generation.clone(),
+                name: nested.entries[0].name.clone(),
+            }))
+            .await
+            .unwrap()
+            .entry
+            .as_ref(),
             Some(&nested.entries[0])
         );
         // A correct raw digest with a different visible prefix cannot bypass
         // complete name verification, even after truncation and NFC display.
         let (_, digest) = scalar_identity(&ItemScalar::String(component.clone())).unwrap();
         assert!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: directory(&originals.entries[0]),
-                    generation: plan.generation.clone(),
-                    name: format!("wrong~string-{digest}"),
-                })
-                .await
-                .unwrap()
-                .entry
-                .is_none()
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: directory(&originals.entries[0]),
+                generation: plan.generation.clone(),
+                name: format!("wrong~string-{digest}"),
+            }))
+            .await
+            .unwrap()
+            .entry
+            .is_none()
         );
         // The same component is not an immediate child of the namespace root.
         assert!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: root.clone(),
-                    generation: plan.generation.clone(),
-                    name: nested.entries[0].name.clone(),
-                })
-                .await
-                .unwrap()
-                .entry
-                .is_none()
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: root.clone(),
+                generation: plan.generation.clone(),
+                name: nested.entries[0].name.clone(),
+            }))
+            .await
+            .unwrap()
+            .entry
+            .is_none()
         );
         let nested_key = directory(&nested.entries[0]);
         plan.validate_descendant(&root, &nested_key).unwrap();
@@ -290,16 +289,15 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
                 _ => panic!("expected Source occurrence"),
             }
             assert_eq!(
-                views
-                    .lookup(ViewLookupRequest {
-                        view: plan.definition.identity.clone(),
-                        directory: nested_key.clone(),
-                        generation: plan.generation.clone(),
-                        name: leaf.name.clone()
-                    })
-                    .await
-                    .unwrap()
-                    .entry,
+                boxed_fixture(|| views.lookup(ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: nested_key.clone(),
+                    generation: plan.generation.clone(),
+                    name: leaf.name.clone()
+                }))
+                .await
+                .unwrap()
+                .entry,
                 Some(leaf)
             );
         }
@@ -312,17 +310,16 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
         let first_leaf = page(&views, &plan, nested_key.clone(), String::new(), 1).await;
         let (_, path, edge) = name_occurrence_identity(&first_leaf.entries[0].name).unwrap();
         assert!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: nested_key,
-                    generation: plan.generation.clone(),
-                    name: stable_occurrence_name("leaf.jpg", foreign, &path, &edge).unwrap()
-                })
-                .await
-                .unwrap()
-                .entry
-                .is_none()
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: nested_key,
+                generation: plan.generation.clone(),
+                name: stable_occurrence_name("leaf.jpg", foreign, &path, &edge).unwrap()
+            }))
+            .await
+            .unwrap()
+            .entry
+            .is_none()
         );
     }
     let key = retained_directory.unwrap();
@@ -387,8 +384,7 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
     };
     assert_eq!(
         directory(
-            reader
-                .lookup(lookup.clone())
+            boxed_fixture(|| reader.lookup(lookup.clone()))
                 .await
                 .unwrap()
                 .entry
@@ -399,41 +395,38 @@ async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_
     );
     let current = views.open(&plan.definition.identity).await.unwrap();
     assert!(
-        views
-            .lookup(ViewLookupRequest {
-                generation: current.generation,
-                ..lookup
-            })
-            .await
-            .unwrap()
-            .entry
-            .is_none()
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            generation: current.generation,
+            ..lookup
+        }))
+        .await
+        .unwrap()
+        .entry
+        .is_none()
     );
     assert_eq!(
-        reader
-            .page(ViewPageRequest {
-                view: plan.definition.identity.clone(),
-                directory: key.clone(),
-                generation: Some(plan.generation.clone()),
-                after: String::new(),
-                limit: 128
-            })
-            .await
-            .unwrap(),
+        boxed_fixture(|| reader.page(ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: key.clone(),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 128
+        }))
+        .await
+        .unwrap(),
         before
     );
     for leaf in before.entries {
         assert_eq!(
-            reader
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: key.clone(),
-                    generation: plan.generation.clone(),
-                    name: leaf.name.clone()
-                })
-                .await
-                .unwrap()
-                .entry,
+            boxed_fixture(|| reader.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: key.clone(),
+                generation: plan.generation.clone(),
+                name: leaf.name.clone()
+            }))
+            .await
+            .unwrap()
+            .entry,
             Some(leaf)
         );
     }

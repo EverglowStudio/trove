@@ -99,8 +99,7 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             use sea_orm::PaginatorTrait;
-            if binding::Entity::find().count(&tx).await? >= u64::from(weft_storage::jobs::MAX_JOBS)
-            {
+            if binding::Entity::find().count(&tx).await? >= u64::from(self.job_budget.max_jobs()) {
                 return Err(Error::Capacity);
             }
             if !source.enabled {

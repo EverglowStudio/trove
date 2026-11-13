@@ -6,15 +6,23 @@
 mod bytes;
 #[path = "stash_import/explain.rs"]
 mod explain;
+#[path = "stash_import/gallery.rs"]
+mod gallery;
 #[path = "stash_import/metadata.rs"]
 mod metadata;
 #[path = "stash_import/query.rs"]
 mod query;
 #[path = "stash_import/source.rs"]
 mod source;
+#[path = "stash_import/source_tree.rs"]
+mod source_tree;
+#[path = "stash_import/target.rs"]
+mod target;
 #[cfg(test)]
 #[path = "stash_import/tests.rs"]
 mod tests;
+#[path = "stash_import/views.rs"]
+mod views;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -58,12 +66,25 @@ enum Command {
     Inspect,
     #[command(about = "导入全部视频及非视频非空评分；重复执行复用稳定命令")]
     Import,
+    #[command(about = "显式接管已闭态 SQL13 裸库，初始化产品表并严格重开")]
+    Adopt {
+        #[arg(long, help = "原库已有的 Trove ItemSpace workspace_id")]
+        workspace_id: String,
+        #[arg(long, help = "明确绑定的现有 CAS 绝对目录")]
+        cas_root: PathBuf,
+    },
     #[command(about = "核对全部已导入元数据、评分和文件来源")]
     Audit,
     #[command(about = "完整审计、正常关闭、严格重开后再次审计")]
     Reopen,
     #[command(about = "显式映射源文件，经正式 Management/provider 导入 CAS 并读回核验")]
     Bytes(bytes::Options),
+    #[command(about = "显式选择图库；原ZIP与实际解压图片经真实provider导入CAS")]
+    GalleryBytes(gallery::Options),
+    #[command(about = "为已完成的视频导入补录原始树；不读取或传输文件字节")]
+    SourceTree(bytes::ExistingOptions),
+    #[command(about = "保存本快照有评分作品视图与挂载 root；不启动挂载")]
+    SavedView(views::Options),
     #[command(about = "保存真实首屏与 count 执行计划到新建私有 JSON；不运行采样")]
     Explain {
         #[arg(
@@ -97,9 +118,13 @@ impl Command {
         match self {
             Self::Inspect => "inspect",
             Self::Import => "import",
+            Self::Adopt { .. } => "adopt",
             Self::Audit => "audit",
             Self::Reopen => "reopen",
             Self::Bytes(_) => "bytes",
+            Self::GalleryBytes(_) => "gallery-bytes",
+            Self::SourceTree(_) => "source-tree",
+            Self::SavedView(_) => "saved-view",
             Self::Explain { .. } => "explain",
             Self::Benchmark { .. } => "benchmark",
         }
@@ -124,6 +149,7 @@ impl Outcome {
 struct Resources {
     source: Option<source::Source>,
     host: Option<Arc<TroveHost>>,
+    operation_failure: Option<Failure>,
 }
 
 impl Resources {
@@ -167,6 +193,19 @@ async fn execute(args: &Args, resources: &mut Resources) -> Result<Value> {
         .data_root
         .as_ref()
         .ok_or(Failure("data_root_required"))?;
+    if let Command::Adopt {
+        workspace_id,
+        cas_root,
+    } = &args.command
+    {
+        let (host, marker) = target::adopt(root, source, workspace_id, cas_root).await?;
+        resources.host = Some(host.clone());
+        let library = Library::local(host.files().owner(), &marker.workspace);
+        let state = library.state().await.map_err(|_| Failure("adopt_state"))?;
+        return Ok(json!({"snapshot_sha256":source.snapshot(), "source":stats,
+            "adopted":true, "strictly_reopened":true, "items":state.item_count,
+            "edges":state.edge_count, "workspace_binding_sha256":digest(&marker.workspace)?}));
+    }
     let (host, marker) =
         metadata::open_target(root, source, matches!(args.command, Command::Import)).await?;
     resources.host = Some(host.clone());
@@ -179,6 +218,29 @@ async fn execute(args: &Args, resources: &mut Resources) -> Result<Value> {
     let audit = metadata::audit(source, &library, &host.files().owner()).await?;
     let mut result = json!({"snapshot_sha256":source.snapshot(), "source":stats, "import":imported, "audit":audit.report});
     match &args.command {
+        Command::GalleryBytes(options) => {
+            let report = gallery::run(source, &host, &library, options).await?;
+            if !report.complete {
+                resources.operation_failure = Some(Failure("gallery_incomplete"));
+            }
+            result["gallery"] = serde_json::to_value(report).map_err(|_| Failure("encode"))?;
+            let after = metadata::audit(source, &library, &host.files().owner()).await?;
+            if after.report != audit.report || after.video_ratings != audit.video_ratings {
+                return Err(Failure("cas_work_metadata_changed"));
+            }
+            result["work_metadata_unchanged"] = json!(true);
+        }
+        Command::SourceTree(options) => {
+            result["source_tree"] = serde_json::to_value(
+                bytes::record_existing(source, &host, &library, options).await?,
+            )
+            .map_err(|_| Failure("encode"))?;
+        }
+        Command::SavedView(options) => {
+            result["saved_view"] =
+                serde_json::to_value(views::run(source, &host, &library, options).await?)
+                    .map_err(|_| Failure("encode"))?;
+        }
         Command::Bytes(options) => {
             let bytes = bytes::run(source, &host, &library, options).await?;
             let after = metadata::audit(source, &library, &host.files().owner()).await?;
@@ -264,11 +326,19 @@ async fn main() -> ExitCode {
     let started = Instant::now();
     let mut resources = Resources::default();
     let result = execute(&args, &mut resources).await;
-    let operation = Outcome::from_result(&result);
+    let mut operation = Outcome::from_result(&result);
+    if operation.ok {
+        if let Some(error) = resources.operation_failure.take() {
+            operation = Outcome {
+                ok: false,
+                error: Some(error.0),
+            };
+        }
+    }
     let cleanup = resources.close().await;
     let ok = operation.ok && cleanup.values().all(|outcome| outcome.ok);
     let receipt = json!({
-        "suite":"stash_import", "format":1, "command":args.command.label(),
+        "suite":"stash_import", "format":2, "command":args.command.label(),
         "status":if ok {"passed"} else {"failed"}, "operation":operation,
         "cleanup":cleanup, "elapsed_ns":elapsed_ns(started), "result":result.ok(),
     });

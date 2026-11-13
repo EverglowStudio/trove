@@ -3,16 +3,12 @@ use super::{
     Failure, Result, digest, elapsed_ns,
     source::{Entity, IMPORT_PAGE, Record, Source},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use trove_core::library::{
     Library,
@@ -21,112 +17,14 @@ use trove_core::library::{
         facts::{MEDIA_KIND, SOURCE_KEY, SOURCE_PROVIDER},
     },
 };
-use trove_host::{Config, TroveHost};
 use weft_core::{client::Client, items::*, service::Owner};
 
 pub const RATING: &str = "stash:rating100";
 pub const FILES: &str = "stash:files";
-const MARKER: &str = "stash-import.json";
-const FORMAT: &str = "stash-schema45-v1";
+pub const SNAPSHOT: &str = "stash:snapshot";
+use super::target::FORMAT;
+pub use super::target::open_target;
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Marker {
-    format: String,
-    snapshot_sha256: String,
-    pub workspace: String,
-}
-
-pub fn config(root: &Path) -> Config {
-    Config {
-        files: weft_file_host::Config {
-            data_root: root.to_owned(),
-            log_filter: "off".into(),
-            ingest: weft_ingest::Config {
-                lease_ms: 30_000,
-                call_timeout: Duration::from_secs(300),
-                max_staging_bytes: 64 * 1024 * 1024 * 1024,
-            },
-        },
-        routes: None,
-    }
-}
-
-pub async fn open_target(
-    root: &Path,
-    source: &Source,
-    allow_create: bool,
-) -> Result<(Arc<TroveHost>, Marker)> {
-    source.check()?;
-    if !root.is_absolute() {
-        return Err(Failure("absolute_target_required"));
-    }
-    let exists = match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        _ => return Err(Failure("target_directory")),
-    };
-    if exists {
-        let path = root.join(MARKER);
-        let metadata = super::source::regular(&path).map_err(|_| Failure("target_marker"))?;
-        if metadata.len() > 4096 {
-            return Err(Failure("target_marker"));
-        }
-        let mut data = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(4097).read_to_end(&mut data))
-            .map_err(|_| Failure("target_marker"))?;
-        let marker: Marker = serde_json::from_slice(&data).map_err(|_| Failure("target_marker"))?;
-        if marker.format != FORMAT
-            || marker.snapshot_sha256 != source.snapshot()
-            || marker.workspace != workspace(source)
-        {
-            return Err(Failure("source_binding_mismatch"));
-        }
-        let host = TroveHost::open(config(root))
-            .await
-            .map_err(|_| Failure("host_open"))?;
-        Ok((host, marker))
-    } else {
-        if !allow_create {
-            return Err(Failure("target_missing"));
-        }
-        let marker = Marker {
-            format: FORMAT.into(),
-            snapshot_sha256: source.snapshot().into(),
-            workspace: workspace(source),
-        };
-        let host = TroveHost::initialize(config(root))
-            .await
-            .map_err(|_| Failure("host_initialize"))?;
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(root.join(MARKER))
-                .map_err(|_| Failure("target_marker"))?;
-            let bytes = serde_json::to_vec(&marker).map_err(|_| Failure("encode"))?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| Failure("target_marker"))?;
-            File::open(root)
-                .and_then(|file| file.sync_all())
-                .map_err(|_| Failure("target_marker"))
-        })();
-        if let Err(error) = result {
-            return match host.close().await {
-                Ok(()) => Err(error),
-                Err(_) => Err(Failure("target_marker_and_host_close")),
-            };
-        }
-        Ok((host, marker))
-    }
-}
-
-fn workspace(source: &Source) -> String {
-    format!("stash-{}", source.snapshot())
-}
 pub fn external(source: &Source, record: &Record) -> ExternalId {
     ExternalId {
         namespace: format!("stash:{}", source.snapshot()),
@@ -143,12 +41,13 @@ pub fn mutation(source: &Source, record: &Record) -> Result<ItemMutation> {
         (MEDIA_KIND.into(), json!(record.entity.media_kind())),
         (SOURCE_PROVIDER.into(), json!("stash")),
         (SOURCE_KEY.into(), json!(record.key())),
+        (SNAPSHOT.into(), json!(source.snapshot())),
     ]
     .into();
     if let Some(rating) = record.rating {
         properties.insert(RATING.into(), json!(rating));
     }
-    if record.entity == Entity::Scene {
+    if matches!(record.entity, Entity::Scene | Entity::Gallery) {
         properties.insert(FILES.into(), json!(record.files));
     }
     let mutation = catalog::record_mutation(
@@ -179,6 +78,7 @@ fn schema() -> Result<Vec<ItemMutation>> {
     for (name, value_type, index) in [
         (RATING, ItemSchemaValueType::Integer, true),
         (FILES, ItemSchemaValueType::Array, false),
+        (SNAPSHOT, ItemSchemaValueType::String, true),
     ] {
         let value = serde_json::to_value(ItemPropertyDefinition {
             name: name.into(),
@@ -245,7 +145,12 @@ pub async fn import(source: &Source, library: &Library) -> Result<ImportReport> 
             // An unknown result is retried with this same snapshot, command and payload.
             let receipt = library
                 .apply(
-                    format!("{FORMAT}:{}:{}", entity.table(), records[0].id),
+                    format!(
+                        "{FORMAT}:{}:{}:{}",
+                        source.snapshot(),
+                        entity.table(),
+                        records[0].id
+                    ),
                     None,
                     mutations,
                 )
@@ -281,6 +186,9 @@ pub struct AuditReport {
     pub rated_works: u64,
     pub video_members: u64,
     pub scene_file_links: u64,
+    pub gallery_file_links: u64,
+    pub unrelated_schema_issues: u64,
+    pub unrelated_schema_issues_sha256: String,
     pub source_id_rating_sha256: String,
     pub metadata_sha256: String,
     pub pending: u32,
@@ -324,6 +232,7 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
     let mut video_source = BTreeMap::new();
     let mut rated = 0;
     let mut file_links = 0;
+    let mut gallery_file_links = 0;
     for entity in Entity::ALL {
         let mut after = 0;
         loop {
@@ -333,7 +242,11 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
             }
             for record in &page {
                 rated += u64::from(record.rating.is_some());
-                file_links += record.files.len() as u64;
+                match entity {
+                    Entity::Scene => file_links += record.files.len() as u64,
+                    Entity::Gallery => gallery_file_links += record.files.len() as u64,
+                    Entity::Image => {}
+                }
                 if entity == Entity::Scene && record.rating.is_some_and(|rating| rating >= 60) {
                     video_source.insert(record.id, record.rating.ok_or(Failure("source_rating"))?);
                 }
@@ -359,12 +272,14 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
     }
     let source_id_rating_sha256 = super::hex(&source_hash.finalize());
     let mut video_ratings = BTreeMap::new();
+    let mut imported_ids = BTreeSet::new();
     let mut after = String::new();
     let paths = [
         MEDIA_KIND,
         SOURCE_PROVIDER,
         SOURCE_KEY,
         EXTERNAL_ID_PROPERTY,
+        SNAPSHOT,
         RATING,
         FILES,
     ]
@@ -376,7 +291,7 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
             .works(
                 ItemQuery {
                     scope: ItemQueryScope::All,
-                    predicate: Default::default(),
+                    predicate: snapshot_predicate(source.snapshot()),
                     order: Vec::new(),
                 },
                 after.clone(),
@@ -399,6 +314,7 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
             return Err(Failure("audit_hydration"));
         }
         for (entry, properties) in page.entries.iter().zip(properties.entries) {
+            imported_ids.insert(entry.item.id.clone());
             if properties.owner
                 != (ItemPropertyOwner::Item {
                     id: entry.item.id.clone(),
@@ -457,12 +373,33 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
     if !expected.is_empty() || video_ratings.len() != video_source.len() {
         return Err(Failure("audit_missing_work"));
     }
-    let issues = library
-        .schema_issues(String::new(), 1)
-        .await
-        .map_err(|_| Failure("audit_schema"))?;
-    if !issues.entries.is_empty() || issues.has_more {
-        return Err(Failure("audit_schema"));
+    // Old unrelated schema issues remain evidence, not an admission failure for
+    // a different source. New Stash definitions and selected Works must be valid.
+    let mut unrelated_schema_issues = 0_u64;
+    let mut issues_hash = sha2::Sha256::new();
+    let mut after = String::new();
+    loop {
+        let issues = library
+            .schema_issues(after.clone(), 128)
+            .await
+            .map_err(|_| Failure("audit_schema"))?;
+        for issue in &issues.entries {
+            if matches!(&issue.subject, ItemGraphRef::Item(id) if imported_ids.contains(id))
+                || [RATING, FILES, SNAPSHOT].contains(&issue.schema_id.as_str())
+            {
+                return Err(Failure("audit_snapshot_schema"));
+            }
+            unrelated_schema_issues += 1;
+            issues_hash.update(serde_json::to_vec(issue).map_err(|_| Failure("encode"))?);
+            issues_hash.update(b"\n");
+        }
+        if !issues.has_more {
+            break;
+        }
+        if issues.through.is_empty() || issues.through == after {
+            return Err(Failure("audit_schema_cursor"));
+        }
+        after = issues.through;
     }
     if before != library.state().await.map_err(|_| Failure("audit_state"))? {
         return Err(Failure("audit_state_changed"));
@@ -474,10 +411,26 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
             rated_works: rated,
             video_members: video_ratings.len() as u64,
             scene_file_links: file_links,
+            gallery_file_links,
+            unrelated_schema_issues,
+            unrelated_schema_issues_sha256: super::hex(&issues_hash.finalize()),
             source_id_rating_sha256,
             metadata_sha256,
             pending: before.pending,
         },
         video_ratings,
     })
+}
+
+/// Explicit generic indexed source restriction, shared by audits and saved views.
+pub fn snapshot_predicate(snapshot: &str) -> ItemPredicate {
+    ItemFilter {
+        types: Vec::new(),
+        properties: vec![ItemPropertyFilter {
+            path: vec![SNAPSHOT.into()],
+            operator: ItemPropertyOperator::Eq,
+            value: ItemScalar::String(snapshot.into()),
+        }],
+    }
+    .into()
 }

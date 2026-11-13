@@ -1,0 +1,929 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use trove_core::library::{
+    catalog::{AUTHOR_TYPE, AUTHORED_RELATION, Assertion, WORK_FILE_RELATION},
+    views::saved::CREATED_VIEW,
+};
+use weft_core::{
+    items::{ItemPropertyDefinition, ItemSchemaValueType, PROPERTY_SCHEMA_TYPE},
+    service::Owner,
+};
+
+fn typed_item(temp: &str, types: &[&str], properties: ItemProperties) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: temp.into(),
+        kind: ItemContentKind::Metadata,
+        types: types.iter().map(|value| (*value).into()).collect(),
+        title: temp.into(),
+        properties,
+        file: None,
+    }
+}
+
+async fn seed(library: &Library) -> BTreeMap<String, String> {
+    library.catalog().initialize().await.unwrap();
+    let mut records = vec![typed_item(
+        "snapshot-schema",
+        &[PROPERTY_SCHEMA_TYPE],
+        [(
+            SCHEMA_DEFINITION_PROPERTY.into(),
+            serde_json::to_value(ItemPropertyDefinition {
+                name: metadata::SNAPSHOT.into(),
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: Vec::new(),
+                value_index: true,
+            })
+            .unwrap(),
+        )]
+        .into(),
+    )];
+    for relation in [
+        presets::ARTIFACT_RELATION,
+        "file-store:source_artifact",
+        "file-store:source_view",
+        "file-store:source_path",
+        "file-store:path_blob",
+    ] {
+        records.push(typed_item(
+            relation,
+            &[RELATION_SCHEMA_TYPE],
+            [(
+                SCHEMA_DEFINITION_PROPERTY.into(),
+                serde_json::to_value(ItemRelationDefinition {
+                    name: relation.into(),
+                    source_types: Vec::new(),
+                    target_types: Vec::new(),
+                    cardinality: ItemSchemaCardinality::Many,
+                })
+                .unwrap(),
+            )]
+            .into(),
+        ));
+    }
+    for (work, snapshot) in [
+        ("work-a", "snapshot-a"),
+        ("work-a2", "snapshot-a"),
+        ("work-b", "snapshot-b"),
+    ] {
+        records.push(typed_item(
+            work,
+            &[WORK_TYPE],
+            [(metadata::SNAPSHOT.into(), json!(snapshot))].into(),
+        ));
+    }
+    records.push(item(
+        "metadata",
+        "not a File or Work",
+        ItemProperties::new(),
+    ));
+    // These are real File Items with synthetic hashes. No CAS is populated and
+    // no assertion in this module claims that their bytes are readable.
+    for (name, hash, media_type) in [
+        ("file-a", "a1", "image/jpeg"),
+        ("file-b", "b2", "image/jpeg"),
+        ("archive", "c3", "application/zip"),
+    ] {
+        records.push(ItemMutation::Create {
+            temp_id: name.into(),
+            kind: ItemContentKind::File,
+            types: Vec::new(),
+            title: format!("canonical-{name}"),
+            properties: ItemProperties::new(),
+            file: Some(ItemFile {
+                hash: hash.repeat(32),
+                size: 1,
+                media_type: media_type.into(),
+            }),
+        });
+    }
+    let receipt = library
+        .apply("fixture".into(), None, records)
+        .await
+        .unwrap();
+    metadata::check_receipt(&receipt).unwrap();
+    receipt.created_items.into_iter().collect()
+}
+
+async fn query_ids(library: &Library, query: ItemQuery) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    let mut after = String::new();
+    loop {
+        let page = library
+            .query(query.clone(), after.clone(), 1)
+            .await
+            .unwrap();
+        assert!(page.entries.len() <= 1);
+        for entry in page.entries {
+            assert!(result.insert(entry.item.id), "duplicate Item/assertion");
+        }
+        if !page.has_more {
+            return result;
+        }
+        assert!(!page.through.is_empty());
+        assert_ne!(page.through, after);
+        after = page.through;
+    }
+}
+
+async fn work_sources(library: &Library, work: &str) -> BTreeSet<String> {
+    query_ids(
+        library,
+        ItemQuery {
+            scope: ItemQueryScope::Children {
+                parent: work.into(),
+                relation: WORK_SOURCE.into(),
+            },
+            predicate: ItemPredicate::default(),
+            order: Vec::new(),
+        },
+    )
+    .await
+}
+
+async fn save(library: &Library, snapshot: &str) -> String {
+    let saved = library.saved_views();
+    metadata::check_receipt(&saved.initialize().await.unwrap()).unwrap();
+    let (definition, matching) = program(snapshot, snapshot).unwrap();
+    let command = format!("save:{snapshot}");
+    let first = saved
+        .create(
+            command.clone(),
+            None,
+            definition.clone(),
+            matching.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+    let repeated = saved
+        .create(command, None, definition.clone(), matching.clone(), true)
+        .await
+        .unwrap();
+    metadata::check_receipt(&first).unwrap();
+    metadata::check_receipt(&repeated).unwrap();
+    assert!(repeated.receipt.duplicate);
+    assert_eq!(first.created_items, repeated.created_items);
+    let id = first.created_items[CREATED_VIEW].clone();
+    let stored = saved.get(id.clone()).await.unwrap();
+    assert_eq!(stored.definition, definition);
+    assert_eq!(stored.matching, matching);
+    assert!(stored.enabled);
+    id
+}
+
+// Read every level with a one-entry page, including both static root branches.
+// Verify complete names through lookup rather than treating a page count as
+// proof that the source graph is reachable.
+async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
+    let saved = library.saved_views();
+    let plan = saved.open(id.into()).await.unwrap();
+    let mut pending = vec![plan.root.clone()];
+    let mut visited = BTreeSet::new();
+    let mut rows = Vec::new();
+    while let Some(directory) = pending.pop() {
+        assert!(visited.insert(serde_json::to_string(&directory).unwrap()));
+        let mut names = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
+        let mut after = String::new();
+        loop {
+            assert!(cursors.insert(after.clone()), "repeated page cursor");
+            let page = saved
+                .page(
+                    id.into(),
+                    ViewPageRequest {
+                        view: plan.definition.identity.clone(),
+                        directory: directory.clone(),
+                        generation: Some(plan.generation.clone()),
+                        after,
+                        limit: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.directory, directory);
+            assert_eq!(page.generation, plan.generation);
+            assert!(page.read_only);
+            assert!(page.entries.len() <= 1);
+            for entry in page.entries {
+                assert!(names.insert(entry.name.clone()), "colliding source names");
+                let lookup = ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: directory.clone(),
+                    generation: plan.generation.clone(),
+                    name: entry.name.clone(),
+                };
+                assert_eq!(
+                    saved.lookup(id.into(), lookup.clone()).await.unwrap().entry,
+                    Some(entry.clone())
+                );
+                assert!(
+                    saved
+                        .lookup(
+                            id.into(),
+                            ViewLookupRequest {
+                                name: format!("wrong-{}", entry.name),
+                                ..lookup
+                            },
+                        )
+                        .await
+                        .unwrap()
+                        .entry
+                        .is_none()
+                );
+                if let ViewTarget::Directory { key } = &entry.target {
+                    pending.push(key.clone());
+                } else {
+                    assert!(matches!(
+                        &entry.identity,
+                        EntryIdentity::SourceOccurrence { .. }
+                    ));
+                }
+                rows.push((directory.clone(), entry));
+            }
+            if !page.has_more {
+                break;
+            }
+            assert!(!page.through.is_empty());
+            after = page.through;
+        }
+    }
+    assert_eq!(
+        rows.iter()
+            .filter(|(parent, _)| parent == &plan.root)
+            .map(|(_, entry)| entry.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["file-store", "Stash"])
+    );
+    rows
+}
+
+fn leaves(rows: &[(DirectoryKey, ViewEntry)]) -> Vec<&ViewEntry> {
+    rows.iter()
+        .filter_map(|(_, entry)| matches!(&entry.target, ViewTarget::File { .. }).then_some(entry))
+        .collect()
+}
+
+#[tokio::test]
+async fn stash_occurrences_preserve_coordinates_share_sources_and_survive_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", temp.path().join("sources.sqlite").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let library = Library::local(owner.clone(), "source-tree");
+    let ids = seed(&library).await;
+    let records = [
+        (101, "/data/alpha/same.jpg", "file-a"),
+        // Full paths distinguish the same Stash ID and basename.
+        (101, "/data/beta/same.jpg", "file-b"),
+        // A distinct Stash ID at the same path remains its own occurrence.
+        (102, "/data/alpha/same.jpg", "file-b"),
+        (201, "/data/comic.zip/001.jpg", "file-a"),
+        (202, "/data/comic.zip/002.jpg", "file-a"),
+        (101, "data/alpha/same.jpg", "file-a"),
+    ];
+    for (source_id, path, file) in records {
+        record_file(
+            &library,
+            "snapshot-a",
+            &ids["work-a"],
+            source_id,
+            path,
+            &ids[file],
+        )
+        .await
+        .unwrap();
+    }
+    record_file(
+        &library,
+        "snapshot-b",
+        &ids["work-b"],
+        101,
+        records[0].1,
+        &ids["file-b"],
+    )
+    .await
+    .unwrap();
+    // The caller keeps the archive as a canonical File but records only its
+    // declared image members in the source tree, never the ZIP original.
+    library
+        .apply(
+            "archive-binding".into(),
+            None,
+            vec![link(
+                "archive",
+                ItemRef::Id(ids["work-a"].clone()),
+                ItemRef::Id(ids["archive"].clone()),
+                WORK_FILE_RELATION,
+            )],
+        )
+        .await
+        .unwrap();
+    let a_sources = work_sources(&library, &ids["work-a"]).await;
+    let b_sources = work_sources(&library, &ids["work-b"]).await;
+    assert_eq!(a_sources.len(), 6);
+    assert_eq!(b_sources.len(), 1);
+    assert!(a_sources.is_disjoint(&b_sources));
+    let view_a = save(&library, "snapshot-a").await;
+    let view_b = save(&library, "snapshot-b").await;
+    let before = walk(&library, &view_a).await;
+    assert_eq!(leaves(&before).len(), 6);
+
+    for (source_id, path, file) in records {
+        record_file(
+            &library,
+            "snapshot-a",
+            &ids["work-a"],
+            source_id,
+            path,
+            &ids[file],
+        )
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+        record_file(
+            &library,
+            "snapshot-a",
+            &ids["work-a2"],
+            101,
+            records[0].1,
+            &ids["file-a"],
+        )
+        .await
+        .unwrap();
+    }
+    let shared = work_sources(&library, &ids["work-a2"]).await;
+    assert_eq!(shared.len(), 1);
+    assert!(shared.is_subset(&a_sources));
+    assert_eq!(work_sources(&library, &ids["work-a"]).await, a_sources);
+    assert_eq!(walk(&library, &view_a).await, before);
+
+    let mut actual = BTreeSet::new();
+    let mut namespaces = BTreeMap::new();
+    let mut zip_pages = BTreeSet::new();
+    for entry in leaves(&before) {
+        let EntryIdentity::SourceOccurrence {
+            namespace,
+            source,
+            components,
+            path,
+            binding,
+            file,
+        } = &entry.identity
+        else {
+            panic!("expected a source occurrence");
+        };
+        assert!(a_sources.contains(source));
+        let source_item = library.get(source.clone()).await.unwrap();
+        assert_eq!(source_item.summary.kind, ItemContentKind::Metadata);
+        assert!(source_item.summary.types.is_empty());
+        assert_eq!(
+            source_item.properties[metadata::SNAPSHOT],
+            json!("snapshot-a")
+        );
+        assert_eq!(source_item.properties[SOURCE_PROVIDER], json!("stash"));
+        let (source_id, declared): (i64, String) =
+            serde_json::from_str(source_item.properties[SOURCE_KEY].as_str().unwrap()).unwrap();
+        let relative = declared.strip_prefix('/').unwrap_or(&declared);
+        assert_eq!(components.join("/"), relative);
+        assert_eq!(source_item.properties[SOURCE_REL_PATH], json!(relative));
+        let dirs: Vec<_> = components[..components.len() - 1].to_vec();
+        assert_eq!(source_item.properties[SOURCE_DIR_COMPONENTS], json!(dirs));
+        assert_eq!(
+            entry.name,
+            stable_occurrence_name(components.last().unwrap(), source, path, binding).unwrap()
+        );
+        let root = if declared.starts_with('/') {
+            "/"
+        } else {
+            "relative"
+        };
+        let namespace_item = library.get(namespace.clone()).await.unwrap();
+        assert_eq!(namespace_item.summary.title, format!("Stash {root}"));
+        assert_eq!(namespace_item.properties[SOURCE_KEY], json!(root));
+        assert_eq!(
+            namespace_item.properties[metadata::SNAPSHOT],
+            json!("snapshot-a")
+        );
+        if let Some(previous) = namespaces.insert(root, namespace.clone()) {
+            assert_eq!(previous, *namespace);
+        }
+        let ViewTarget::File { item } = &entry.target else {
+            unreachable!()
+        };
+        assert_eq!(&item.id, file);
+        assert_eq!(item.kind, ItemContentKind::File);
+        assert!(item.file.is_some());
+        assert_ne!(file, &ids["archive"]);
+        if components[1] == "comic.zip" {
+            assert_eq!(file, &ids["file-a"]);
+            zip_pages.insert(components[2].clone());
+        }
+        assert!(actual.insert((source_id, declared, file.clone())));
+    }
+    assert_eq!(
+        actual,
+        records
+            .into_iter()
+            .map(|(id, path, file)| (id, path.into(), ids[file].clone()))
+            .collect()
+    );
+    assert_eq!(
+        zip_pages,
+        BTreeSet::from(["001.jpg".into(), "002.jpg".into()])
+    );
+    assert_eq!(namespaces.len(), 2);
+    assert_ne!(namespaces["/"], namespaces["relative"]);
+    assert!(before.iter().any(|(_, entry)| matches!(&entry.target,
+        ViewTarget::Directory { key } if key.groups.iter().any(|group| matches!(&group.value,
+            GroupValue::SourcePath { components, .. } if components == &vec!["data".to_string(), "comic.zip".to_string()])))));
+    let other = walk(&library, &view_b).await;
+    assert_eq!(leaves(&other).len(), 1);
+    assert!(
+        matches!(&leaves(&other)[0].identity, EntryIdentity::SourceOccurrence { source, namespace, file, .. }
+        if b_sources.contains(source) && namespace != &namespaces["/"] && file == &ids["file-b"])
+    );
+
+    // Even a cross-snapshot assertion cannot borrow another Source's path.
+    library
+        .apply(
+            "cross-snapshot-source".into(),
+            None,
+            vec![link(
+                "source",
+                ItemRef::Id(ids["work-a"].clone()),
+                ItemRef::Id(b_sources.iter().next().unwrap().clone()),
+                WORK_SOURCE,
+            )],
+        )
+        .await
+        .unwrap();
+    assert_eq!(walk(&library, &view_a).await, before);
+
+    drop(library);
+    owner.close().await.unwrap();
+    drop(owner);
+    let owner = Owner::open(&url).await.unwrap();
+    let library = Library::local(owner.clone(), "source-tree");
+    assert_eq!(save(&library, "snapshot-a").await, view_a);
+    record_file(
+        &library,
+        "snapshot-a",
+        &ids["work-a2"],
+        101,
+        records[0].1,
+        &ids["file-a"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(work_sources(&library, &ids["work-a2"]).await, shared);
+    assert_eq!(walk(&library, &view_a).await, before);
+    assert_eq!(walk(&library, &view_b).await, other);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_coordinates_and_file_replays_leave_the_graph_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        temp.path().join("reject.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let library = Library::local(owner.clone(), "source-tree");
+    let ids = seed(&library).await;
+    let large_snapshot = "s".repeat(1025);
+    let large_path = format!("{}/page.jpg", "d".repeat(MAX_ITEM_PROPERTIES_BYTES));
+    let nil = uuid::Uuid::nil().to_string();
+    let compact = ids["work-a"].replace('-', "");
+    let invalid = [
+        (
+            "",
+            &ids["work-a"],
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_identity",
+        ),
+        (
+            large_snapshot.as_str(),
+            &ids["work-a"],
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_identity",
+        ),
+        (
+            "bad\0snapshot",
+            &ids["work-a"],
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_identity",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            0,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_identity",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            -1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_identity",
+        ),
+        (
+            "snapshot-a",
+            &compact,
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_identity",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            "file.jpg",
+            &compact,
+            "source_tree_identity",
+        ),
+        (
+            "snapshot-a",
+            &nil,
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_work",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            "file.jpg",
+            &nil,
+            "source_tree_file",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-b"],
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_work",
+        ),
+        (
+            "snapshot-a",
+            &ids["metadata"],
+            1,
+            "file.jpg",
+            &ids["file-a"],
+            "source_tree_work",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            "file.jpg",
+            &ids["metadata"],
+            "source_tree_file",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            "//data/file.jpg",
+            &ids["file-a"],
+            "source_tree_path",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            "data/../file.jpg",
+            &ids["file-a"],
+            "source_tree_path",
+        ),
+        (
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            large_path.as_str(),
+            &ids["file-a"],
+            "source_tree_properties",
+        ),
+    ];
+    // Invalid calls must not even install the source-tree schema.
+    let pristine = library.state().await.unwrap();
+    for (snapshot, work, source_id, path, file, failure) in invalid {
+        assert_eq!(
+            record_file(&library, snapshot, work, source_id, path, file).await,
+            Err(Failure(failure))
+        );
+        assert_eq!(library.state().await.unwrap(), pristine);
+    }
+    initialize(&library).await.unwrap();
+    let saved = save(&library, "snapshot-a").await;
+    let empty = walk(&library, &saved).await;
+    assert_eq!(empty.len(), 2);
+    assert!(leaves(&empty).is_empty());
+    record_file(
+        &library,
+        "snapshot-a",
+        &ids["work-a"],
+        1,
+        "/file.jpg",
+        &ids["file-a"],
+    )
+    .await
+    .unwrap();
+    let before = walk(&library, &saved).await;
+    let sources = work_sources(&library, &ids["work-a"]).await;
+    let state = library.state().await.unwrap();
+    assert_eq!(
+        record_file(
+            &library,
+            "snapshot-a",
+            &ids["work-a"],
+            1,
+            "/file.jpg",
+            &ids["file-b"]
+        )
+        .await,
+        Err(Failure("source_tree_record"))
+    );
+    assert_eq!(library.state().await.unwrap(), state);
+    assert_eq!(work_sources(&library, &ids["work-a"]).await, sources);
+    assert_eq!(walk(&library, &saved).await, before);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        temp.path().join("mixed.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let library = Library::local(owner.clone(), "source-tree");
+    let ids = seed(&library).await;
+    let mut records = vec![typed_item("creator", &[AUTHOR_TYPE], ItemProperties::new())];
+    for provider in ["channel", "drive"] {
+        records.push(typed_item(
+            &format!("{provider}-work"),
+            &[WORK_TYPE],
+            [(SOURCE_PROVIDER.into(), json!(provider))].into(),
+        ));
+        records.push(item(
+            &format!("{provider}-artifact"),
+            "artifact",
+            ItemProperties::new(),
+        ));
+        records.push(item(
+            &format!("{provider}-view"),
+            provider,
+            ItemProperties::new(),
+        ));
+        records.push(item(
+            &format!("{provider}-path"),
+            "same.jpg",
+            ItemProperties::new(),
+        ));
+        records.push(item(
+            &format!("{provider}-source"),
+            "source",
+            [
+                (SOURCE_PROVIDER.into(), json!(provider)),
+                (SOURCE_KEY.into(), json!(format!("{provider}:source"))),
+                (SOURCE_REL_PATH.into(), json!("original/same.jpg")),
+                (SOURCE_DIR_COMPONENTS.into(), json!(["original"])),
+            ]
+            .into(),
+        ));
+    }
+    let native = library
+        .apply("native-records".into(), None, records)
+        .await
+        .unwrap()
+        .created_items;
+    let mut links = Vec::new();
+    for provider in ["channel", "drive"] {
+        for (from, to, relation) in [
+            ("work", "artifact", presets::ARTIFACT_RELATION),
+            ("source", "artifact", "file-store:source_artifact"),
+            ("source", "view", "file-store:source_view"),
+            ("source", "path", "file-store:source_path"),
+        ] {
+            links.push(link(
+                &format!("{provider}-{relation}"),
+                ItemRef::Id(native[&format!("{provider}-{from}")].clone()),
+                ItemRef::Id(native[&format!("{provider}-{to}")].clone()),
+                relation,
+            ));
+        }
+        links.push(link(
+            &format!("{provider}-file"),
+            ItemRef::Id(native[&format!("{provider}-path")].clone()),
+            ItemRef::Id(ids["file-a"].clone()),
+            "file-store:path_blob",
+        ));
+        library
+            .catalog()
+            .link(
+                format!("creator:{provider}"),
+                AUTHORED_RELATION.into(),
+                native["creator"].clone(),
+                native[&format!("{provider}-work")].clone(),
+                Assertion {
+                    source: "fixture".into(),
+                    confirmed: true,
+                    role: Some("creator".into()),
+                    properties: ItemProperties::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    library
+        .apply("native-links".into(), None, links)
+        .await
+        .unwrap();
+    record_file(
+        &library,
+        "snapshot-a",
+        &ids["work-a"],
+        1,
+        "/original/same.jpg",
+        &ids["file-b"],
+    )
+    .await
+    .unwrap();
+    let (definition, matching) = program("mixed", "snapshot-a").unwrap();
+    assert_eq!(matching.result_unit, ResultUnit::Artifact);
+    assert_eq!(matching.query.scope, ItemQueryScope::All);
+    assert_eq!(
+        query_ids(&library, matching.query).await,
+        [
+            ids["work-a"].clone(),
+            ids["work-a2"].clone(),
+            ids["work-b"].clone(),
+            native["channel-work"].clone(),
+            native["drive-work"].clone(),
+        ]
+        .into()
+    );
+    let Operation::Branch {
+        branches,
+        directories,
+    } = definition.tree.operation
+    else {
+        panic!("expected namespace branches");
+    };
+    assert!(directories);
+    assert_eq!(branches.len(), 2);
+    let Operation::Branch {
+        branches: presets, ..
+    } = presets::native().tree.operation
+    else {
+        unreachable!()
+    };
+    let expected_source = presets
+        .into_iter()
+        .find_map(|branch| match branch.next.operation {
+            Operation::PreserveSourceTree { source, .. } => Some(source),
+            _ => None,
+        })
+        .unwrap();
+    for branch in branches {
+        let Operation::PreserveSourceTree { source, .. } = branch.next.operation else {
+            panic!("creator or Work grouping is not a source tree");
+        };
+        if branch.id == "file-store" {
+            assert_eq!(source, expected_source);
+        }
+    }
+    let saved = save(&library, "snapshot-a").await;
+    let rows = walk(&library, &saved).await;
+    let files = leaves(&rows);
+    assert_eq!(
+        files.len(),
+        3,
+        "both branches must yield actual source leaves"
+    );
+    let mut actual = BTreeSet::new();
+    for entry in files {
+        let EntryIdentity::SourceOccurrence {
+            namespace,
+            source,
+            path,
+            file,
+            components,
+            ..
+        } = &entry.identity
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            components,
+            &vec!["original".to_string(), "same.jpg".to_string()]
+        );
+        let source_item = library.get(source.clone()).await.unwrap();
+        let provider = source_item.properties[SOURCE_PROVIDER].as_str().unwrap();
+        assert!(actual.insert(provider.to_owned()));
+        if provider == "stash" {
+            assert_eq!(file, &ids["file-b"]);
+        } else {
+            assert_eq!(namespace, &native[&format!("{provider}-view")]);
+            assert_eq!(source, &native[&format!("{provider}-source")]);
+            assert_eq!(path, &native[&format!("{provider}-path")]);
+            assert_eq!(file, &ids["file-a"]);
+        }
+    }
+    assert_eq!(
+        actual,
+        ["channel".into(), "drive".into(), "stash".into()].into()
+    );
+    // Exactly: two branch roots, three real namespaces, three original/ dirs.
+    let directories: Vec<_> = rows
+        .iter()
+        .filter_map(|(_, entry)| match &entry.target {
+            ViewTarget::Directory { key } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(directories.len(), 8);
+    assert!(
+        directories
+            .iter()
+            .all(|key| key.groups.iter().all(|group| matches!(
+                &group.value,
+                GroupValue::Branch { .. } | GroupValue::SourcePath { .. }
+            )))
+    );
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[test]
+fn coordinates_preserve_raw_components_and_reject_invalid_boundaries() {
+    for (declared, root, relative) in [
+        ("/data/comic.zip/001.jpg", "/", "data/comic.zip/001.jpg"),
+        (
+            "data/comic.zip/001.jpg",
+            "relative",
+            "data/comic.zip/001.jpg",
+        ),
+        ("/leaf.jpg", "/", "leaf.jpg"),
+        ("leaf.jpg", "relative", "leaf.jpg"),
+        ("/ Cafe\u{301} /a\\b.jpg", "/", " Cafe\u{301} /a\\b.jpg"),
+    ] {
+        assert_eq!(coordinate(declared), Ok((root, relative)));
+    }
+    for invalid in [
+        "",
+        "/",
+        "//leaf.jpg",
+        ".",
+        "..",
+        "/.",
+        "/..",
+        "a/",
+        "a//b",
+        "a/./b",
+        "a/../b",
+        "a/\0b",
+    ] {
+        assert_eq!(
+            coordinate(invalid),
+            Err(Failure("source_tree_path")),
+            "{invalid:?}"
+        );
+    }
+    let deepest = vec!["a"; 256].join("/");
+    assert_eq!(coordinate(&deepest), Ok(("relative", deepest.as_str())));
+    assert_eq!(
+        coordinate(&format!("a/{deepest}")),
+        Err(Failure("source_tree_path"))
+    );
+    let longest_leaf = "x".repeat(MAX_ITEM_TITLE_BYTES);
+    assert!(coordinate(&longest_leaf).is_ok());
+    assert_eq!(
+        coordinate(&format!("{longest_leaf}x")),
+        Err(Failure("source_tree_path"))
+    );
+    let multibyte_leaf = "é".repeat(MAX_ITEM_TITLE_BYTES / 2 + 1);
+    assert_eq!(
+        coordinate(&multibyte_leaf),
+        Err(Failure("source_tree_path"))
+    );
+}

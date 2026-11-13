@@ -15,6 +15,10 @@ use weft_storage::sea_orm::{
     sea_query::{Alias, Asterisk, Expr, ExprTrait, JoinType, Order, Query},
 };
 
+#[path = "gallery_source.rs"]
+mod gallery_source;
+pub use gallery_source::GalleryMember;
+
 pub const IMPORT_PAGE: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -54,8 +58,8 @@ pub struct FileOrigin {
     pub primary: bool,
     pub zip_file_id: Option<i64>,
     pub folder_zip_file_id: Option<i64>,
-    pub duration: f64,
-    pub format: String,
+    pub duration: Option<f64>,
+    pub format: Option<String>,
     pub md5: Option<String>,
     pub oshash: Option<String>,
 }
@@ -85,6 +89,7 @@ pub struct Counts {
 pub struct Stats {
     pub entities: BTreeMap<&'static str, Counts>,
     pub scene_file_links: u64,
+    pub gallery_file_links: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -222,6 +227,7 @@ impl Source {
             ("galleries", vec!["id", "title", "rating"]),
             ("images", vec!["id", "title", "rating"]),
             ("scenes_files", vec!["scene_id", "file_id", "primary"]),
+            ("galleries_files", vec!["gallery_id", "file_id", "primary"]),
             (
                 "files",
                 vec!["id", "basename", "parent_folder_id", "size", "zip_file_id"],
@@ -306,6 +312,7 @@ impl Source {
             );
         }
         stats.scene_file_links = self.count("scenes_files", None).await?;
+        stats.gallery_file_links = self.count("galleries_files", None).await?;
         self.check()?;
         Ok(stats)
     }
@@ -366,9 +373,12 @@ impl Source {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if entity == Entity::Scene && !records.is_empty() {
+        if matches!(entity, Entity::Scene | Entity::Gallery) && !records.is_empty() {
             let mut files = self
-                .files_for_scenes(&records.iter().map(|record| record.id).collect::<Vec<_>>())
+                .files_for_records(
+                    entity,
+                    &records.iter().map(|record| record.id).collect::<Vec<_>>(),
+                )
                 .await?;
             for record in &mut records {
                 record.files = files.remove(&record.id).unwrap_or_default();
@@ -377,10 +387,19 @@ impl Source {
         self.check()?;
         Ok(records)
     }
-    async fn files_for_scenes(&self, ids: &[i64]) -> Result<BTreeMap<i64, Vec<FileOrigin>>> {
+    async fn files_for_records(
+        &self,
+        entity: Entity,
+        ids: &[i64],
+    ) -> Result<BTreeMap<i64, Vec<FileOrigin>>> {
+        let (relation, owner_column) = match entity {
+            Entity::Scene => ("scenes_files", "scene_id"),
+            Entity::Gallery => ("galleries_files", "gallery_id"),
+            Entity::Image => return Err(Failure("source_file_entity")),
+        };
         let mut query = Query::select();
         for (table, column, alias) in [
-            ("sf", "scene_id", "scene_id"),
+            ("sf", owner_column, "owner_id"),
             ("sf", "primary", "primary"),
             ("f", "id", "file_id"),
             ("f", "basename", "basename"),
@@ -388,9 +407,6 @@ impl Source {
             ("f", "zip_file_id", "zip_file_id"),
             ("d", "path", "folder"),
             ("d", "zip_file_id", "folder_zip_file_id"),
-            ("v", "file_id", "video_file_id"),
-            ("v", "duration", "duration"),
-            ("v", "format", "format"),
         ] {
             query.expr_as(
                 Expr::col((Alias::new(table), Alias::new(column))),
@@ -398,7 +414,7 @@ impl Source {
             );
         }
         query
-            .from_as(Alias::new("scenes_files"), Alias::new("sf"))
+            .from_as(Alias::new(relation), Alias::new("sf"))
             .join_as(
                 JoinType::LeftJoin,
                 Alias::new("files"),
@@ -413,19 +429,31 @@ impl Source {
                 Expr::col((Alias::new("f"), Alias::new("parent_folder_id")))
                     .equals((Alias::new("d"), Alias::new("id"))),
             )
-            .join_as(
+            .and_where(
+                Expr::col((Alias::new("sf"), Alias::new(owner_column))).is_in(ids.iter().copied()),
+            )
+            .order_by((Alias::new("sf"), Alias::new(owner_column)), Order::Asc)
+            .order_by((Alias::new("f"), Alias::new("id")), Order::Asc)
+            .limit(4097);
+        if entity == Entity::Scene {
+            for column in ["file_id", "duration", "format"] {
+                query.expr_as(
+                    Expr::col((Alias::new("v"), Alias::new(column))),
+                    Alias::new(if column == "file_id" {
+                        "video_file_id"
+                    } else {
+                        column
+                    }),
+                );
+            }
+            query.join_as(
                 JoinType::LeftJoin,
                 Alias::new("video_files"),
                 Alias::new("v"),
                 Expr::col((Alias::new("f"), Alias::new("id")))
                     .equals((Alias::new("v"), Alias::new("file_id"))),
-            )
-            .and_where(
-                Expr::col((Alias::new("sf"), Alias::new("scene_id"))).is_in(ids.iter().copied()),
-            )
-            .order_by((Alias::new("sf"), Alias::new("scene_id")), Order::Asc)
-            .order_by((Alias::new("f"), Alias::new("id")), Order::Asc)
-            .limit(4097);
+            );
+        }
         let rows = self
             .tx()?
             .query_all(&query)
@@ -436,9 +464,9 @@ impl Source {
         }
         let mut out: BTreeMap<i64, Vec<FileOrigin>> = BTreeMap::new();
         for row in rows {
-            let scene = get::<i64>(&row, "scene_id")?;
+            let owner = get::<i64>(&row, "owner_id")?;
             let file_id = get::<i64>(&row, "file_id")?;
-            if get::<i64>(&row, "video_file_id")? != file_id {
+            if entity == Entity::Scene && get::<i64>(&row, "video_file_id")? != file_id {
                 return Err(Failure("source_video_file"));
             }
             let basename = get::<String>(&row, "basename")?;
@@ -452,11 +480,16 @@ impl Source {
                 .to_str()
                 .ok_or(Failure("source_path"))?
                 .to_owned();
-            let duration = get::<f64>(&row, "duration")?;
-            if !duration.is_finite() || duration < 0.0 {
-                return Err(Failure("source_duration"));
-            }
-            out.entry(scene).or_default().push(FileOrigin {
+            let (duration, format) = if entity == Entity::Scene {
+                let duration = get::<f64>(&row, "duration")?;
+                if !duration.is_finite() || duration < 0.0 {
+                    return Err(Failure("source_duration"));
+                }
+                (Some(duration), Some(get::<String>(&row, "format")?))
+            } else {
+                (None, None)
+            };
+            out.entry(owner).or_default().push(FileOrigin {
                 file_id,
                 path,
                 size: u64::try_from(get::<i64>(&row, "size")?)
@@ -465,7 +498,7 @@ impl Source {
                 zip_file_id: get(&row, "zip_file_id")?,
                 folder_zip_file_id: get(&row, "folder_zip_file_id")?,
                 duration,
-                format: get(&row, "format")?,
+                format,
                 md5: None,
                 oshash: None,
             });

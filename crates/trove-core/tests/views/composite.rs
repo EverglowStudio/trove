@@ -136,16 +136,15 @@ async fn pair_pages(views: &Views<'_, Library>, plan: &ViewPlan) -> Vec<ViewEntr
         stable_scalar_name("art", &ItemScalar::String("art".into())).unwrap()
     );
     assert_eq!(
-        views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: plan.root.clone(),
-                generation: plan.generation.clone(),
-                name: provider.name.clone()
-            })
-            .await
-            .unwrap()
-            .entry,
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: plan.generation.clone(),
+            name: provider.name.clone()
+        }))
+        .await
+        .unwrap()
+        .entry,
         Some(provider.clone())
     );
     let days = page(views, plan, directory(provider), String::new(), 128).await;
@@ -171,16 +170,15 @@ async fn pair_pages(views: &Views<'_, Library>, plan: &ViewPlan) -> Vec<ViewEntr
     );
     for row in &rows {
         assert_eq!(
-            views
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: key.clone(),
-                    generation: plan.generation.clone(),
-                    name: row.name.clone()
-                })
-                .await
-                .unwrap()
-                .entry,
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: key.clone(),
+                generation: plan.generation.clone(),
+                name: row.name.clone()
+            }))
+            .await
+            .unwrap()
+            .entry,
             Some(row.clone())
         );
     }
@@ -189,6 +187,10 @@ async fn pair_pages(views: &Views<'_, Library>, plan: &ViewPlan) -> Vec<ViewEntr
 
 #[tokio::test]
 async fn direct_representation_uses_terminal_edge_dates_groups_count_and_pair_keyset() {
+    boxed_fixture(direct_representation_fixture).await;
+}
+
+async fn direct_representation_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",
@@ -334,6 +336,10 @@ async fn direct_representation_uses_terminal_edge_dates_groups_count_and_pair_ke
 
 #[tokio::test]
 async fn direct_occurrence_keeps_source_anchors_and_real_path_with_shared_file() {
+    boxed_fixture(direct_occurrence_fixture).await;
+}
+
+async fn direct_occurrence_fixture() {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",

@@ -80,7 +80,9 @@ def invoke(action='recover', ok=True, change=None, writer_shared=False):
                 [binary, '--product-runtime-request-fd', str(request.fileno())],
                 pass_fds=(request.fileno(), writer.fileno(), *sources),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=True, env={'PATH': os.defpath, 'LANG': 'C.UTF-8'})
+                start_new_session=True,
+                env={'PATH': os.defpath, 'LANG': 'C.UTF-8',
+                     'TROVE_BROWSER_NATIVE_DIR': str(root / 'browser-native')})
             try:
                 stdout, stderr = process.communicate(timeout=30)
                 if not ok:

@@ -230,11 +230,16 @@ async fn completed_e1_failure_survives_e2_success_before_old_cli_eof() {
     stop.cancel();
     if let Err(error) = server.await.unwrap() {
         // The CLI has already consumed the released EOF and exited with the
-        // exact E1 failure. Darwin may return ENOTCONN when Hyper then shuts
-        // down that already-closed Unix peer; no other transport error passes.
+        // exact E1 failure. Darwin may return ENOTCONN or EPIPE when Hyper
+        // shuts down or writes to that closed Unix peer. Other errors fail.
         let closed_peer = std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<std::io::Error>())
-            .is_some_and(|source| source.kind() == std::io::ErrorKind::NotConnected);
+            .is_some_and(|source| {
+                matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::BrokenPipe
+                )
+            });
         assert!(closed_peer, "unexpected fixture HTTP/2 shutdown: {error:?}");
     }
     drop(remote);

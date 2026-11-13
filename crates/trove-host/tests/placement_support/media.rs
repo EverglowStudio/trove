@@ -7,6 +7,9 @@ use weft_media_derive::{
     CasSource, Container, DerivationRequest, Operation, ToolFingerprint, ToolIdentity,
 };
 
+// These independent cases share the process-wide single media-worker permit.
+pub static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn path(name: &str) -> PathBuf {
     std::env::var_os(name)
         .map(PathBuf::from)

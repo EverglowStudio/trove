@@ -13,6 +13,9 @@ import uuid
 
 binary, case, root = sys.argv[1:]
 root = pathlib.Path(root)
+# Keep native browser discovery inside the fixture, including observer children.
+environment = {'PATH': os.defpath, 'LANG': 'C.UTF-8',
+               'TROVE_BROWSER_NATIVE_DIR': str(root / 'browser-native')}
 metadata = json.loads((root / 'instance.json').read_bytes())
 selected = json.loads((root / 'active.json').read_bytes())
 binding_path = root / 'g' / selected['generation'] / 'generation.json'
@@ -65,7 +68,7 @@ def spawn(value, writer=None, sources=(), change=None, quiet=False):
             pass_fds=tuple(dict.fromkeys((fd.fileno(),) + ((writer,) if writer is not None else ()) + tuple(sources))),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if quiet else subprocess.PIPE,
             stderr=subprocess.DEVNULL if quiet else subprocess.PIPE,
-            start_new_session=True, env={'PATH': os.defpath, 'LANG': 'C.UTF-8'})
+            start_new_session=True, env=environment)
         return process, value
 
 
@@ -141,14 +144,19 @@ def check():
     assert [facts(gate) for gate in gates] == old_gates
 
 
-def health():
+def health(process=None):
     end = time.monotonic() + 15
+    last_error = None
     while time.monotonic() < end:
+        if process is not None and process.poll() is not None:
+            stdout, stderr = process.communicate(timeout=30)
+            raise AssertionError(f'real product run exited before health: status={process.returncode}, stdout={stdout!r}, stderr={stderr!r}')
         try:
             return invoke(request('health'))
-        except AssertionError:
+        except AssertionError as error:
+            last_error = error
             time.sleep(.03)
-    raise AssertionError('real product health did not become available')
+    raise AssertionError('real product health did not become available') from last_error
 
 
 def unlocked():
@@ -177,7 +185,7 @@ elif case == 'restart':
     with locks() as (writer, sources):
         process, _ = spawn(request('run'), writer, sources)
     try:
-        health()
+        health(process)
         assert all(busy(path, shared=True) for path in [root / 'writer.lock'] + gates)
         invoke(request('drain'))
         stdout, stderr = process.communicate(timeout=30)
@@ -298,6 +306,7 @@ elif case in ('external', 'startup'):
             process, _ = spawn(request('run'), writer, sources)
         stdout, stderr = process.communicate(timeout=30)
         assert process.returncode != 0 and not stdout
+        assert b'control target is not a socket' in stderr, stderr
         assert (root / 's').read_bytes() == b'not a socket'
         unlocked()
     else:
@@ -331,7 +340,7 @@ with (root/'writer.lock').open('r+b') as writer, tempfile.TemporaryFile() as fd:
  p=subprocess.Popen([binary,'--product-runtime-request-fd',str(fd.fileno())],pass_fds=(fd.fileno(),writer.fileno(),*sources),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
  print(p.pid,flush=True); p.wait()
 '''
-        observer = subprocess.Popen([sys.executable, '-B', '-c', observer_code, binary, str(root), json.dumps(request('run'))], stdout=subprocess.PIPE)
+        observer = subprocess.Popen([sys.executable, '-B', '-c', observer_code, binary, str(root), json.dumps(request('run'))], stdout=subprocess.PIPE, env=environment)
         try:
             assert observer.stdout.readline().strip().isdigit()
             health()
@@ -355,7 +364,7 @@ with (root/'writer.lock').open('r+b') as writer, tempfile.TemporaryFile() as fd:
         with locks() as (writer, sources):
             process, _ = spawn(request('run'), writer, sources)
         try:
-            health()
+            health(process)
             assert all(busy(path, shared=True) for path in gates)
             invoke(request('drain'))
             stdout, stderr = process.communicate(timeout=30)

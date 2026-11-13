@@ -1,0 +1,310 @@
+//! Explicit product adoption of an already closed current FileHost layout.
+use super::{Failure, Result, source::Source};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use trove_host::{Config, JobBudget, TroveHost};
+use trove_management::ManagementStore;
+use weft_core::items::{ItemSpaceKey, ItemSpaceState};
+use weft_file_host::FileHost;
+use weft_storage::sea_orm::{
+    ConnectionTrait, TransactionTrait,
+    sea_query::{Alias, Expr, ExprTrait, Query},
+};
+
+const MARKER: &str = "stash-import.json";
+pub const FORMAT: &str = "stash-schema45-v2";
+// Retain every selected source-file representation and its replayable receipt:
+// 125 archives + 5077 image files + 553 scenes = 5755 jobs. Do not deduplicate
+// distinct image-file identities by their shared Image ID or compact receipts.
+pub const JOB_BUDGET: u32 = 8192;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Marker {
+    format: String,
+    snapshot_sha256: String,
+    pub workspace: String,
+    cas_root: PathBuf,
+    external_cas: bool,
+    node_id: String,
+    space_epoch: String,
+}
+
+pub fn config(root: &Path) -> Config {
+    Config {
+        files: weft_file_host::Config {
+            data_root: root.to_owned(),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(300),
+                max_staging_bytes: 64 * 1024 * 1024 * 1024,
+            },
+        },
+        routes: None,
+    }
+}
+
+fn directory(root: &Path) -> Result<bool> {
+    if !root.is_absolute() {
+        return Err(Failure("absolute_target_required"));
+    }
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(Failure("target_directory")),
+    }
+}
+
+fn canonical_cas(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(Failure("absolute_cas_required"));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| Failure("cas_directory"))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(Failure("cas_directory"));
+    }
+    fs::canonicalize(path).map_err(|_| Failure("cas_directory"))
+}
+
+fn read_marker(root: &Path, source: &Source) -> Result<Marker> {
+    let path = root.join(MARKER);
+    let metadata = super::source::regular(&path).map_err(|_| Failure("target_marker"))?;
+    if metadata.len() > 8192 {
+        return Err(Failure("target_marker"));
+    }
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(8193).read_to_end(&mut data))
+        .map_err(|_| Failure("target_marker"))?;
+    let marker: Marker = serde_json::from_slice(&data).map_err(|_| Failure("target_marker"))?;
+    if marker.format != FORMAT || marker.snapshot_sha256 != source.snapshot() {
+        return Err(Failure("source_binding_mismatch"));
+    }
+    if canonical_cas(&marker.cas_root)? != marker.cas_root {
+        return Err(Failure("cas_binding_mismatch"));
+    }
+    Ok(marker)
+}
+
+fn write_marker(root: &Path, marker: &Marker) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join(MARKER))
+        .map_err(|_| Failure("target_marker"))?;
+    let bytes = serde_json::to_vec(marker).map_err(|_| Failure("encode"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| Failure("target_marker"))?;
+    File::open(root)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| Failure("target_marker"))
+}
+
+// Reading an absent workspace must not create one while checking an adoption.
+async fn existing_space(files: &FileHost, workspace: &str) -> Result<ItemSpaceState> {
+    let platform = files.platform();
+    let tx = platform
+        .connection()
+        .begin()
+        .await
+        .map_err(|_| Failure("target_state"))?;
+    let state = weft_storage::Store::item_state_in_transaction(
+        &tx,
+        &ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: workspace.into(),
+        },
+    )
+    .await
+    .map_err(|_| Failure("workspace_binding_mismatch"));
+    let closed = tx
+        .rollback()
+        .await
+        .map_err(|_| Failure("target_state_close"));
+    match (state, closed) {
+        (Ok(state), Ok(())) if state.pending == 0 => Ok(state),
+        (Ok(_), Ok(())) => Err(Failure("target_pending")),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(_), Err(_)) => Err(Failure("target_state_and_close")),
+    }
+}
+
+async fn verify(files: &FileHost, marker: &Marker) -> Result<()> {
+    if files
+        .platform()
+        .identity()
+        .await
+        .map_err(|_| Failure("target_identity"))?
+        != marker.node_id
+        || existing_space(files, &marker.workspace).await?.epoch != marker.space_epoch
+        || canonical_cas(files.cas_root())? != marker.cas_root
+    {
+        return Err(Failure("target_binding_mismatch"));
+    }
+    Ok(())
+}
+
+pub async fn open_target(
+    root: &Path,
+    source: &Source,
+    allow_create: bool,
+) -> Result<(Arc<TroveHost>, Marker)> {
+    source.check()?;
+    let job_budget = JobBudget::new(JOB_BUDGET).map_err(|_| Failure("target_job_budget"))?;
+    if directory(root)? {
+        let marker = read_marker(root, source)?;
+        let host = if marker.external_cas {
+            TroveHost::open_with_job_budget(config(root), Some(marker.cas_root.clone()), job_budget)
+                .await
+        } else {
+            if canonical_cas(&root.join("cas"))? != marker.cas_root {
+                return Err(Failure("cas_binding_mismatch"));
+            }
+            TroveHost::open_with_job_budget(config(root), None, job_budget).await
+        }
+        .map_err(|_| Failure("host_open"))?;
+        if let Err(error) = verify(&host.files(), &marker).await {
+            return match host.close().await {
+                Ok(()) => Err(error),
+                Err(_) => Err(Failure("target_binding_and_host_close")),
+            };
+        }
+        Ok((host, marker))
+    } else {
+        if !allow_create {
+            return Err(Failure("target_missing"));
+        }
+        let host = TroveHost::initialize_with_job_budget(config(root), None, job_budget)
+            .await
+            .map_err(|_| Failure("host_initialize"))?;
+        let result = async {
+            let workspace = format!("stash-{}", source.snapshot());
+            let state = host
+                .files()
+                .platform()
+                .item_state(&ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: workspace.clone(),
+                })
+                .await
+                .map_err(|_| Failure("target_state"))?;
+            let marker = Marker {
+                format: FORMAT.into(),
+                snapshot_sha256: source.snapshot().into(),
+                workspace,
+                cas_root: canonical_cas(host.files().cas_root())?,
+                external_cas: false,
+                node_id: host
+                    .files()
+                    .platform()
+                    .identity()
+                    .await
+                    .map_err(|_| Failure("target_identity"))?,
+                space_epoch: state.epoch,
+            };
+            write_marker(root, &marker)?;
+            Ok(marker)
+        }
+        .await;
+        match result {
+            Ok(marker) => Ok((host, marker)),
+            Err(error) => match host.close().await {
+                Ok(()) => Err(error),
+                Err(_) => Err(Failure("target_marker_and_host_close")),
+            },
+        }
+    }
+}
+
+pub async fn adopt(
+    root: &Path,
+    source: &Source,
+    workspace: &str,
+    cas: &Path,
+) -> Result<(Arc<TroveHost>, Marker)> {
+    source.check()?;
+    if !directory(root)? {
+        return Err(Failure("target_missing"));
+    }
+    let cas_root = canonical_cas(cas)?;
+    let previous = match fs::symlink_metadata(root.join(MARKER)) {
+        Ok(_) => Some(read_marker(root, source)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(Failure("target_marker")),
+    };
+    if let Some(marker) = &previous {
+        if marker.workspace != workspace || marker.cas_root != cas_root || !marker.external_cas {
+            return Err(Failure("adopt_binding_mismatch"));
+        }
+    }
+    let files = FileHost::open_with_cas(config(root).files, cas_root.clone())
+        .await
+        .map_err(|_| Failure("adopt_file_host_open"))?;
+    let initialized = async {
+        let state = existing_space(&files, workspace).await?;
+        if let Some(marker) = previous {
+            verify(&files, &marker).await?;
+        } else {
+            // Only a bare product layout can acquire a new adoption marker. A retry
+            // with that marker may encounter complete current product tables.
+            let query = Query::select()
+                .column(Alias::new("name"))
+                .from(Alias::new("sqlite_schema"))
+                .and_where(Expr::col(Alias::new("type")).eq("table"))
+                .and_where(Expr::col(Alias::new("name")).like("trove_management_%"))
+                .limit(1)
+                .to_owned();
+            if files
+                .platform()
+                .connection()
+                .query_one(&query)
+                .await
+                .map_err(|_| Failure("adopt_product_schema"))?
+                .is_some()
+            {
+                return Err(Failure("adopt_bare_product_required"));
+            }
+            let marker = Marker {
+                format: FORMAT.into(),
+                snapshot_sha256: source.snapshot().into(),
+                workspace: workspace.into(),
+                cas_root,
+                external_cas: true,
+                node_id: files
+                    .platform()
+                    .identity()
+                    .await
+                    .map_err(|_| Failure("target_identity"))?,
+                space_epoch: state.epoch,
+            };
+            // Persist the explicit intent before initializing product tables. Retrying
+            // cannot change the selected snapshot, workspace, or external CAS.
+            write_marker(root, &marker)?;
+        }
+        ManagementStore::open(&files.platform())
+            .await
+            .map_err(|_| Failure("adopt_management_schema"))?;
+        source.check()
+    }
+    .await;
+    let closed = files
+        .close()
+        .await
+        .map_err(|_| Failure("adopt_file_host_close"));
+    drop(files);
+    match (initialized, closed) {
+        (Ok(()), Ok(())) => open_target(root, source, false).await,
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(_), Err(_)) => Err(Failure("adopt_initialization_and_close")),
+    }
+}

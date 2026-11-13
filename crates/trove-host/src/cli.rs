@@ -5,6 +5,9 @@ use weft_plugin_host::{Endpoint, Executable, Registration};
 
 #[path = "cli/plugins.rs"]
 mod plugins;
+#[cfg(target_os = "macos")]
+#[path = "cli/views.rs"]
+mod views;
 
 #[derive(Parser)]
 #[command(
@@ -15,6 +18,9 @@ struct Args {
     /// A new root for init, or an existing current library for other commands.
     #[arg(long)]
     data_root: PathBuf,
+    /// Explicit external CAS binding; reuse the same directory on every open.
+    #[arg(long, global = true, value_name = "DIRECTORY")]
+    cas_root: Option<PathBuf>,
     /// Maximum total raw ingest scratch bytes. CAS needs additional disk space.
     #[arg(long, default_value_t = 64 * 1024 * 1024 * 1024u64)]
     staging_bytes: u64,
@@ -85,6 +91,9 @@ struct MountArgs {
     /// Existing folder Item UUID, never created by this command.
     #[arg(long)]
     root_item_id: String,
+    /// Publish an existing saved View as a read-only child; repeat for multiple Views.
+    #[arg(long = "view", value_name = "ID=NAME")]
+    views: Vec<String>,
     /// Explicit UUID of the node-local mount domain.
     #[arg(long)]
     mount_id: String,
@@ -147,11 +156,44 @@ pub async fn main() -> ExitCode {
         Err(error) => {
             // Never print provider context, database URLs or executable arguments.
             eprintln!("Trove host failed: {error}");
+            report_cleanup_causes(&error, 0);
             ExitCode::FAILURE
         }
     }
 }
+
+fn report_cleanup_causes(error: &Error, depth: usize) {
+    if depth >= 8 {
+        return;
+    }
+    match error {
+        Error::Cleanup { cause, cleanup } => {
+            eprintln!("operation: {cause}; cleanup: {cleanup}");
+            report_cleanup_causes(cause, depth + 1);
+            report_cleanup_causes(cleanup, depth + 1);
+        }
+        Error::Files(error) => report_file_cleanup_causes(error, depth + 1),
+        _ => {}
+    }
+}
+
+fn report_file_cleanup_causes(error: &weft_file_host::Error, depth: usize) {
+    if depth >= 8 {
+        return;
+    }
+    if let weft_file_host::Error::Cleanup { cause, cleanup } = error {
+        // Use only the public, redacted Display contract, never source()/Debug.
+        eprintln!("file operation: {cause}; file cleanup: {cleanup}");
+        report_file_cleanup_causes(cause, depth + 1);
+        report_file_cleanup_causes(cleanup, depth + 1);
+    }
+}
 async fn execute(args: Args) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let views = match args.command.mount() {
+        Some((options, _)) => views::parse(&options.views)?,
+        None => Vec::new(),
+    };
     // Install signal handlers before opening pools or starting a provider.
     // A signal during bounded startup stays queued for the normal close path.
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -193,9 +235,11 @@ async fn execute(args: Args) -> Result<()> {
         },
         routes,
     };
-    let host = match &args.command {
-        Command::Init => TroveHost::initialize(config).await?,
-        _ => TroveHost::open(config).await?,
+    let host = match (&args.command, args.cas_root) {
+        (Command::Init, Some(cas_root)) => TroveHost::initialize_with_cas(config, cas_root).await?,
+        (Command::Init, None) => TroveHost::initialize(config).await?,
+        (_, Some(cas_root)) => TroveHost::open_with_cas(config, cas_root).await?,
+        (_, None) => TroveHost::open(config).await?,
     };
     let result = async {
         host.files().logging().install_global().map_err(|error| weft_file_host::Error::LoggingInit(Arc::new(error)))?;
@@ -223,9 +267,16 @@ async fn execute(args: Args) -> Result<()> {
                             if initialize { host.initialize_mount(options.config()).await }
                             else { host.open_mount(options.config()).await }
                         } => result?,
+                        result = host.wait_stopped() => return result,
                         _ = interrupt.recv() => return Ok(()),
                         _ = terminate.recv() => return Ok(()),
                     };
+                    tokio::select! {
+                        result = views::publish(&host, &mounted, &options.workspace_id, &views) => result?,
+                        result = host.wait_stopped() => return result,
+                        _ = interrupt.recv() => return Ok(()),
+                        _ = terminate.recv() => return Ok(()),
+                    }
                     let mut status = status;
                     status["mount_path"] = serde_json::json!(mounted.path);
                     status["mount_id"] = serde_json::json!(mounted.info.session.mount_id);
@@ -252,6 +303,120 @@ async fn execute(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cas_root_is_optional_and_global_for_init_and_run() {
+        for command in ["init", "run"] {
+            let args =
+                Args::try_parse_from(["trove-daemon", "--data-root", "/library", command]).unwrap();
+            assert!(args.cas_root.is_none());
+            for options in [
+                vec!["--cas-root", "/external-cas", command],
+                vec![command, "--cas-root", "/external-cas"],
+            ] {
+                let args = Args::try_parse_from(
+                    ["trove-daemon", "--data-root", "/library"]
+                        .into_iter()
+                        .chain(options),
+                )
+                .unwrap();
+                assert_eq!(
+                    args.cas_root.as_deref(),
+                    Some(std::path::Path::new("/external-cas"))
+                );
+            }
+            assert!(
+                Args::try_parse_from([
+                    "trove-daemon",
+                    "--data-root",
+                    "/library",
+                    command,
+                    "--view",
+                    "unused=目录",
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mount_args(command: &str, extra: &[&str]) -> Args {
+        Args::try_parse_from(
+            [
+                "trove-daemon",
+                "--data-root",
+                "/private-unused-library",
+                command,
+                "--workspace-id",
+                "views",
+                "--root-item-id",
+                "11111111-1111-4111-8111-111111111111",
+                "--mount-id",
+                "22222222-2222-4222-8222-222222222222",
+                "--mount-path",
+                "/private-unused-mount",
+                "--volume-name",
+                "Trove",
+                "--uid",
+                "501",
+                "--gid",
+                "20",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mount_selections_accept_multiple_views_and_preserve_ordinary_mounts() {
+        for command in ["mount-init", "mount"] {
+            assert!(
+                mount_args(command, &[])
+                    .command
+                    .mount()
+                    .unwrap()
+                    .0
+                    .views
+                    .is_empty()
+            );
+            let args = mount_args(
+                command,
+                &[
+                    "--cas-root",
+                    "/external-cas",
+                    "--view",
+                    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa=文件库",
+                    "--view",
+                    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb=评分影片",
+                ],
+            );
+            assert_eq!(
+                args.cas_root.as_deref(),
+                Some(std::path::Path::new("/external-cas"))
+            );
+            let (options, initialize) = args.command.mount().unwrap();
+            assert_eq!(initialize, command == "mount-init");
+            assert_eq!(views::parse(&options.views).unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn invalid_view_input_is_rejected_before_opening_host_or_mount() {
+        let error = execute(mount_args(
+            "mount",
+            &["--view", "private-invalid-id=private-name"],
+        ))
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Invalid("--view requires a saved View Item UUID")
+        ));
+        assert!(!error.to_string().contains("private"));
+    }
 
     #[test]
     fn startup_plugins_cli_accepts_run_manifest_without_changing_local_import_pair() {
