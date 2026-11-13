@@ -11,8 +11,8 @@ publish = false
 resolver = "3"
 
 [dependencies]
-weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "aa9a61020dee013dc3fb17816a04e1f2abeba566" }
-weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "aa9a61020dee013dc3fb17816a04e1f2abeba566" }
+weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "880d6683fc8973e7602170bf53c37fc103bba5c7" }
+weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "880d6683fc8973e7602170bf53c37fc103bba5c7" }
 async-stream = "0.3"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "socks"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,7 +20,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "net", "time"] }
 
 [dev-dependencies]
-weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "aa9a61020dee013dc3fb17816a04e1f2abeba566" }
+weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "880d6683fc8973e7602170bf53c37fc103bba5c7" }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "process", "sync"] }
 
@@ -37,4 +37,4 @@ debug = 0
 strip = "debuginfo"
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "aa9a61020dee013dc3fb17816a04e1f2abeba566" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "880d6683fc8973e7602170bf53c37fc103bba5c7" }
