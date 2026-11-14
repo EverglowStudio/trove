@@ -52,6 +52,28 @@ pub fn config(root: &Path) -> Config {
     }
 }
 
+/// Explicit maintenance of physical indexes on the already validated layout.
+/// Normal host open remains validation-only, and incompatible layouts are
+/// rejected before any index DDL by the storage schema owner.
+pub async fn prepare_query_indexes(host: &TroveHost) -> Result<()> {
+    let platform = host.files().platform();
+    let tx = platform
+        .connection()
+        .begin()
+        .await
+        .map_err(|_| Failure("query_indexes_begin"))?;
+    match weft_storage::items::create_schema(&tx).await {
+        Ok(()) => tx
+            .commit()
+            .await
+            .map_err(|_| Failure("query_indexes_commit")),
+        Err(_) => match tx.rollback().await {
+            Ok(()) => Err(Failure("query_indexes")),
+            Err(_) => Err(Failure("query_indexes_and_rollback")),
+        },
+    }
+}
+
 fn directory(root: &Path) -> Result<bool> {
     if !root.is_absolute() {
         return Err(Failure("absolute_target_required"));

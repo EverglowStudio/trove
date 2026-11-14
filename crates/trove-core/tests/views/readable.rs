@@ -18,6 +18,28 @@ fn member_view(tokens: Vec<NameToken>) -> (QueryRegistry, ViewDefinition) {
     (registry, definition)
 }
 
+fn file_member_view(
+    predicate: ItemPredicate,
+    tokens: Vec<NameToken>,
+) -> (QueryRegistry, ViewDefinition) {
+    let (_, mut definition) = member_view(vec![NameToken::Title]);
+    definition.tree.operation = Operation::Members {
+        name: NameTemplate {
+            tokens,
+            separator: " ".into(),
+        },
+        open: MemberOpen::File,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: definition.query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: predicate.into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    (registry, definition)
+}
+
 fn item_directory_id(entry: &ViewEntry) -> &str {
     let ViewTarget::Directory { key } = &entry.target else {
         panic!("expected directory");
@@ -28,7 +50,14 @@ fn item_directory_id(entry: &ViewEntry) -> &str {
     id
 }
 
-async fn lookup(
+fn member_item_id(entry: &ViewEntry) -> &str {
+    match &entry.identity {
+        EntryIdentity::Item { id, .. } => id,
+        _ => item_directory_id(entry),
+    }
+}
+
+pub(super) async fn lookup(
     views: &Views<'_, Library>,
     plan: &ViewPlan,
     parent: DirectoryKey,
@@ -48,7 +77,7 @@ async fn lookup(
     .unwrap()
 }
 
-async fn entries(
+pub(super) async fn entries(
     views: &Views<'_, Library>,
     plan: &ViewPlan,
     parent: DirectoryKey,
@@ -102,6 +131,41 @@ fn readable_components_preserve_nfc_and_escape_raw_bytes_without_splitting_atoms
 #[tokio::test]
 async fn member_duplicates_resolve_cold_across_page_sizes_orders_and_owner_reopen() {
     boxed_fixture(member_duplicates_fixture).await;
+}
+
+#[test]
+fn file_components_preserve_extensions_and_escape_literal_suffixes() {
+    for (raw, expected) in [
+        ("clip.mp4", "clip.mp4"),
+        ("clip (2).mp4", "clip %282%29.mp4"),
+        ("clip~%.mp4", "clip%7E%25.mp4"),
+        ("clip %282%29.mp4", "clip %25282%2529.mp4"),
+        ("Café 🦋.mp4", "Café 🦋.mp4"),
+        ("Cafe\u{301}.mp4", "Cafe%CC%81.mp4"),
+        ("clip.图像", "clip.图像"),
+        ("clip.e\u{301}", "clip.e%CC%81"),
+        ("clip.%~()", "clip.%25%7E%28%29"),
+    ] {
+        assert_eq!(file_component(raw).unwrap(), expected);
+    }
+    assert_eq!(
+        file_component(&format!("{}.mp4", "x".repeat(300))).unwrap(),
+        format!("{}….mp4", "x".repeat(241))
+    );
+    let nfd = file_component(&format!("{}.mp4", "e\u{301}".repeat(100))).unwrap();
+    assert_eq!(nfd, format!("{}e….mp4", "e%CC%81".repeat(34)));
+    assert!(nfd.len() <= 248);
+    for (extension, encoded) in [
+        ("abcdefghijklmnopq", ".abcdefghijklmnopq"),
+        ("图像", ".图像"),
+        ("e\u{301}", ".e%CC%81"),
+        ("%~()", ".%25%7E%28%29"),
+    ] {
+        assert_eq!(
+            file_component(&format!("{}.{extension}", "x".repeat(300))).unwrap(),
+            format!("{}…{encoded}", "x".repeat(248 - encoded.len() - 3))
+        );
+    }
 }
 
 async fn member_duplicates_fixture() {
@@ -311,10 +375,15 @@ async fn long_compound_member_names_fixture() {
 
 #[tokio::test]
 async fn member_name_bucket_accepts_128_and_rejects_129_candidates_explicitly() {
-    boxed_fixture(member_capacity_fixture).await;
+    boxed_fixture(|| member_capacity_fixture(false)).await;
 }
 
-async fn member_capacity_fixture() {
+#[tokio::test]
+async fn file_name_bucket_accepts_128_and_rejects_129_candidates_before_paging() {
+    boxed_fixture(|| member_capacity_fixture(true)).await;
+}
+
+async fn member_capacity_fixture(file_members: bool) {
     let temp = tempfile::tempdir().unwrap();
     let owner = Owner::open(&format!(
         "sqlite:{}",
@@ -324,56 +393,75 @@ async fn member_capacity_fixture() {
     .unwrap();
     let library = Library::new(Client::direct(owner.clone()), "capacity");
     boxed_fixture(|| initialize(&library)).await;
-    let title = "x".repeat(248);
+    let title = if file_members {
+        format!("{}.mp4", "x".repeat(244))
+    } else {
+        "x".repeat(248)
+    };
+    let record = |temp: &str| {
+        if file_members {
+            let mut file = composite::file();
+            let ItemMutation::Create {
+                temp_id,
+                title: file_title,
+                ..
+            } = &mut file
+            else {
+                unreachable!()
+            };
+            *temp_id = temp.into();
+            *file_title = title.clone();
+            file
+        } else {
+            item(&title, ItemProperties::new(), vec![WORK_TYPE.into()], temp)
+        }
+    };
     let created = library
         .apply(
             "at-capacity".into(),
             None,
-            (0..128)
-                .map(|i| {
-                    item(
-                        &title,
-                        ItemProperties::new(),
-                        vec![WORK_TYPE.into()],
-                        &format!("w{i}"),
-                    )
-                })
-                .collect(),
+            (0..128).map(|i| record(&format!("w{i}"))).collect(),
         )
         .await
         .unwrap()
         .created_items;
     let mut ids: Vec<_> = created.into_values().collect();
     ids.sort();
-    let (registry, definition) = member_view(vec![NameToken::Title]);
+    let (registry, definition) = if file_members {
+        file_member_view(
+            ItemPredicate::Title {
+                value: title.clone(),
+                prefix: false,
+            },
+            vec![NameToken::Title],
+        )
+    } else {
+        member_view(vec![NameToken::Title])
+    };
     let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
-    let last_name = format!("{title} (128)");
+    let name_at = |index| {
+        if index == 0 {
+            title.clone()
+        } else if file_members {
+            format!("{} ({}).mp4", "x".repeat(244), index + 1)
+        } else {
+            format!("{title} ({})", index + 1)
+        }
+    };
+    let last_name = name_at(127);
     assert_eq!(last_name.len(), 254);
     let last = lookup(&views, &plan, plan.root.clone(), &last_name).await;
-    assert_eq!(item_directory_id(&last), ids.last().unwrap());
+    assert_eq!(member_item_id(&last), ids.last().unwrap());
     let all = entries(&views, &plan, plan.root.clone(), 128).await;
     assert_eq!(all.len(), 128);
     for (i, id) in ids.iter().enumerate() {
-        let name = if i == 0 {
-            title.clone()
-        } else {
-            format!("{title} ({})", i + 1)
-        };
-        assert_eq!(item_directory_id(&all[&name]), id);
+        let name = name_at(i);
+        assert_eq!(member_item_id(&all[&name]), id);
         assert!(name.len() <= 254);
     }
     library
-        .apply(
-            "over-capacity".into(),
-            None,
-            vec![item(
-                &title,
-                ItemProperties::new(),
-                vec![WORK_TYPE.into()],
-                "extra",
-            )],
-        )
+        .apply("over-capacity".into(), None, vec![record("extra")])
         .await
         .unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
@@ -390,7 +478,7 @@ async fn member_capacity_fixture() {
         .unwrap_err();
         assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
     }
-    for limit in [1, 128] {
+    for limit in [1, 2, 128] {
         let error = boxed_fixture(|| {
             views.page(ViewPageRequest {
                 view: definition.identity.clone(),
@@ -587,7 +675,219 @@ async fn optional_creator_collision_fixture() {
 }
 
 #[tokio::test]
-async fn file_hash_token_names_members_with_empty_titles_and_keeps_uuid_suffix() {
+async fn transparent_branch_and_optional_levels_share_file_and_directory_name_buckets() {
+    boxed_fixture(mixed_file_directory_fixture).await;
+}
+
+async fn mixed_file_directory_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        temp.path().join("mixed.db").display()
+    ))
+    .await
+    .unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "mixed");
+    boxed_fixture(|| initialize(&library)).await;
+    let ids = library
+        .apply(
+            "mixed-records".into(),
+            None,
+            vec![
+                item(
+                    "Same.mp4",
+                    ItemProperties::new(),
+                    vec![WORK_TYPE.into()],
+                    "member",
+                ),
+                item(
+                    "Same.mp4",
+                    ItemProperties::new(),
+                    vec![AUTHOR_TYPE.into()],
+                    "creator",
+                ),
+                item(
+                    "Grouped",
+                    ItemProperties::new(),
+                    vec![WORK_TYPE.into()],
+                    "grouped",
+                ),
+                item(
+                    "Ungrouped",
+                    ItemProperties::new(),
+                    vec![WORK_TYPE.into()],
+                    "ungrouped",
+                ),
+                item("artifact", ItemProperties::new(), Vec::new(), "artifact"),
+                composite::file(),
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+    let mut links = vec![
+        link(
+            "authored",
+            &ids["creator"],
+            &ids["grouped"],
+            AUTHORED_RELATION,
+            [(ROLE_PROPERTY.into(), serde_json::json!("creator"))].into(),
+        ),
+        link(
+            "artifact",
+            &ids["ungrouped"],
+            &ids["artifact"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+    ];
+    for key in ["first", "second"] {
+        links.push(link(
+            key,
+            &ids["artifact"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            fact_properties(&Facts {
+                media: Some(MediaFacts {
+                    kind: MediaKind::Video,
+                    mime: Some("video/mp4".into()),
+                    role: MediaRole::Primary,
+                    display_unit_ref: Some(ids["ungrouped"].clone()),
+                    page_ordinal: None,
+                }),
+                presentation: Some(PresentationFacts {
+                    original_name: Some("Same.mp4".into()),
+                    artifact_ref: Some(ids["artifact"].clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+    }
+    let edges = library
+        .apply("mixed-links".into(), None, links)
+        .await
+        .unwrap()
+        .created_edges;
+    let (registry, definition) = member_view(vec![NameToken::Title]);
+    let files = Node {
+        id: "mixed-files".into(),
+        operation: Operation::ExpandWork {
+            policy: presets::representations(),
+            name: NameTemplate {
+                tokens: vec![NameToken::OriginalName],
+                separator: " ".into(),
+            },
+        },
+    };
+    let optional = Node {
+        id: "mixed-optional".into(),
+        operation: Operation::OptionalLevel {
+            key: presets::creator_group("creator"),
+            next: Box::new(files.clone()),
+        },
+    };
+    let member_branch = Branch {
+        id: "member".into(),
+        label: "member".into(),
+        predicate: ItemPredicate::Ids {
+            ids: vec![ids["member"].clone()],
+        },
+        date_sources: Vec::new(),
+        next: definition.tree.clone(),
+    };
+    let branch = |next, selected: Vec<String>| Node {
+        id: "mixed-branch".into(),
+        operation: Operation::Branch {
+            directories: false,
+            branches: vec![
+                // File-producing branch comes first; allocation must still use
+                // canonical identity order across the whole visible directory.
+                Branch {
+                    id: "files".into(),
+                    label: "files".into(),
+                    predicate: ItemPredicate::Ids { ids: selected },
+                    date_sources: Vec::new(),
+                    next,
+                },
+                member_branch.clone(),
+            ],
+        },
+    };
+    for (tree, expected_directories) in [
+        (
+            branch(files, vec![ids["ungrouped"].clone()]),
+            vec![ids["member"].clone()],
+        ),
+        (optional.clone(), vec![ids["creator"].clone()]),
+        (
+            branch(
+                optional,
+                vec![ids["grouped"].clone(), ids["ungrouped"].clone()],
+            ),
+            vec![ids["member"].clone(), ids["creator"].clone()],
+        ),
+    ] {
+        let mut selected = definition.clone();
+        selected.tree = tree;
+        let views = Views::new(&library, registry.clone(), vec![selected.clone()]).unwrap();
+        let plan = views.open(&selected.identity).await.unwrap();
+        let mut cold = BTreeMap::new();
+        let mut identities = Vec::new();
+        let mut directories = BTreeSet::new();
+        let mut bindings = BTreeSet::new();
+        for index in 0..expected_directories.len() + 2 {
+            let name = if index == 0 {
+                "Same.mp4".into()
+            } else {
+                format!("Same ({}).mp4", index + 1)
+            };
+            let entry = lookup(&views, &plan, plan.root.clone(), &name).await;
+            assert_eq!(entry.name, name);
+            identities.push(serde_json::to_string(&entry.identity).unwrap());
+            match &entry.identity {
+                EntryIdentity::Directory { .. } => {
+                    assert!(directories.insert(item_directory_id(&entry).to_owned()));
+                }
+                EntryIdentity::Representation {
+                    work,
+                    artifact,
+                    binding,
+                    file,
+                } => {
+                    assert_eq!(work, &ids["ungrouped"]);
+                    assert_eq!(artifact, &ids["artifact"]);
+                    assert_eq!(file, &ids["file"]);
+                    assert!(matches!(entry.target, ViewTarget::File { .. }));
+                    assert!(bindings.insert(binding.clone()));
+                }
+                _ => panic!("expected a directory or independent file binding"),
+            }
+            cold.insert(name, entry);
+        }
+        assert!(identities.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(matches!(
+            cold["Same.mp4"].target,
+            ViewTarget::Directory { .. }
+        ));
+        assert_eq!(directories, expected_directories.into_iter().collect());
+        assert_eq!(
+            bindings,
+            BTreeSet::from([edges["first"].clone(), edges["second"].clone()])
+        );
+        for limit in [1, 2] {
+            let first = page(&views, &plan, plan.root.clone(), String::new(), limit).await;
+            assert!(first.has_more);
+            assert_eq!(entries(&views, &plan, plan.root.clone(), limit).await, cold);
+        }
+    }
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_hash_token_names_members_with_empty_titles_without_identity_suffix() {
     boxed_fixture(file_hash_fixture).await;
 }
 
@@ -609,32 +909,17 @@ async fn file_hash_fixture() {
         .unwrap()
         .created_items["file"]
         .clone();
-    let (_, mut definition) = member_view(vec![NameToken::Title]);
-    definition.tree.operation = Operation::Members {
-        name: NameTemplate {
-            tokens: vec![NameToken::FileHash],
-            separator: " ".into(),
-        },
-        open: MemberOpen::File,
-    };
-    let registry = QueryRegistry::new(vec![QuerySpec {
-        identity: definition.query.clone(),
-        scope: ItemQueryScope::All,
-        predicate: ItemPredicate::Ids {
+    let (registry, definition) = file_member_view(
+        ItemPredicate::Ids {
             ids: vec![id.clone()],
-        }
-        .into(),
-        result_unit: ResultUnit::Work,
-    }])
-    .unwrap();
+        },
+        vec![NameToken::FileHash],
+    );
     let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
     let hash = "c1".repeat(32);
-    let name = stable_name(&hash, &id).unwrap();
-    let cold = lookup(&views, &plan, plan.root.clone(), &name).await;
-    assert_eq!(cold.name, name);
-    assert!(cold.name.starts_with(&format!("{hash}~")));
-    assert_eq!(name_identity(&cold.name).unwrap(), id);
+    let cold = lookup(&views, &plan, plan.root.clone(), &hash).await;
+    assert_eq!(cold.name, hash);
     let ViewTarget::File { item } = &cold.target else {
         panic!("expected canonical File")
     };
@@ -644,18 +929,187 @@ async fn file_hash_fixture() {
         cold.identity,
         EntryIdentity::Item {
             unit: ResultUnit::Work,
-            id
+            id: id.clone()
         }
     );
-    assert_eq!(
-        page(&views, &plan, plan.root.clone(), String::new(), 128)
-            .await
-            .entries,
-        vec![cold]
+    for limit in [1, 2] {
+        assert_eq!(
+            page(&views, &plan, plan.root.clone(), String::new(), limit)
+                .await
+                .entries,
+            vec![cold.clone()]
+        );
+    }
+    assert!(
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: plan.generation.clone(),
+            name: format!("{hash}~{}", id.replace('-', "")),
+        }))
+        .await
+        .unwrap()
+        .entry
+        .is_none()
     );
     drop(views);
     drop(library);
     owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_members_allocate_before_extensions_and_resolve_escaped_and_nfd_names_cold() {
+    boxed_fixture(file_member_names_fixture).await;
+}
+
+async fn file_member_names_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("file-names.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "file-names");
+    boxed_fixture(|| initialize(&library)).await;
+    let nfd = "e\u{301}".repeat(100);
+    let records = [
+        ("a", "clip.mp4".into()),
+        ("b", "clip.mp4".into()),
+        ("c", "clip.mp4".into()),
+        ("literal", "clip (2).mp4".into()),
+        ("percent", "clip %282%29.mp4".into()),
+        ("escaped", "clip~%.mp4".into()),
+        ("nfd-a", format!("{nfd}a.mp4")),
+        ("nfd-b", format!("{nfd}b.mp4")),
+    ]
+    .into_iter()
+    .map(|(key, raw)| {
+        let mut file = composite::file();
+        let ItemMutation::Create { temp_id, title, .. } = &mut file else {
+            unreachable!()
+        };
+        *temp_id = key.into();
+        *title = raw;
+        file
+    })
+    .collect();
+    let ids = library
+        .apply("file-names".into(), None, records)
+        .await
+        .unwrap()
+        .created_items;
+    let (registry, definition) = file_member_view(
+        ItemPredicate::Ids {
+            ids: ids.values().cloned().collect(),
+        },
+        vec![NameToken::Title],
+    );
+    let mut duplicates = ["a", "b", "c"].map(|key| ids[key].clone());
+    duplicates.sort();
+    let mut expected = ["clip.mp4", "clip (2).mp4", "clip (3).mp4"]
+        .into_iter()
+        .map(str::to_owned)
+        .zip(duplicates)
+        .collect::<BTreeMap<_, _>>();
+    for (key, name) in [
+        ("literal", "clip %282%29.mp4"),
+        ("percent", "clip %25282%2529.mp4"),
+        ("escaped", "clip%7E%25.mp4"),
+    ] {
+        expected.insert(name.into(), ids[key].clone());
+    }
+    let mut nfd_ids = [ids["nfd-a"].clone(), ids["nfd-b"].clone()];
+    nfd_ids.sort();
+    let prefix = format!("{}e…", "e%CC%81".repeat(34));
+    expected.insert(format!("{prefix}.mp4"), nfd_ids[0].clone());
+    expected.insert(format!("{prefix} (2).mp4"), nfd_ids[1].clone());
+
+    let views = Views::new(&library, registry.clone(), vec![definition.clone()]).unwrap();
+    let plan = views.open(&definition.identity).await.unwrap();
+    let mut cold = BTreeMap::new();
+    for (name, id) in &expected {
+        let entry = lookup(&views, &plan, plan.root.clone(), name).await;
+        assert_eq!(&entry.name, name);
+        assert!(entry.name.len() <= 255);
+        assert_eq!(
+            entry.identity,
+            EntryIdentity::Item {
+                unit: ResultUnit::Work,
+                id: id.clone(),
+            }
+        );
+        let ViewTarget::File { item } = &entry.target else {
+            panic!("expected canonical File")
+        };
+        assert_eq!(item.file.as_ref().unwrap().hash, "c1".repeat(32));
+        cold.insert(name.clone(), entry);
+    }
+    for limit in [1, 2, 128] {
+        assert_eq!(entries(&views, &plan, plan.root.clone(), limit).await, cold);
+    }
+    for name in ["clip.mp4 (2)", "clip (02).mp4", "clip (4).mp4"] {
+        assert!(
+            boxed_fixture(|| views.lookup(ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: name.into(),
+            }))
+            .await
+            .unwrap()
+            .entry
+            .is_none()
+        );
+    }
+    // A complete directory with one File does not make the two-digit
+    // publication spelling invertible. Both operations must keep the error.
+    let (r, d) = file_member_view(
+        ItemPredicate::Ids {
+            ids: vec![ids["a"].clone()],
+        },
+        vec![NameToken::Publication],
+    );
+    let one = Views::new(&library, r, vec![d.clone()]).unwrap();
+    let p = one.open(&d.identity).await.unwrap();
+    assert_eq!(
+        boxed_fixture(|| one.page(ViewPageRequest {
+            view: d.identity.clone(),
+            directory: p.root.clone(),
+            generation: Some(p.generation.clone()),
+            after: String::new(),
+            limit: 1,
+        }))
+        .await
+        .unwrap_err()
+        .code,
+        weft_core::ErrorCode::ResourceExhausted
+    );
+    assert_eq!(
+        boxed_fixture(|| one.lookup(ViewLookupRequest {
+            view: d.identity,
+            directory: p.root,
+            generation: p.generation,
+            name: "unknown-date".into(),
+        }))
+        .await
+        .unwrap_err()
+        .code,
+        weft_core::ErrorCode::ResourceExhausted
+    );
+    drop(one);
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+    let reopened = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(reopened.clone()), "file-names");
+    let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
+    let plan = views.open(&definition.identity).await.unwrap();
+    for (name, entry) in &cold {
+        assert_eq!(&lookup(&views, &plan, plan.root.clone(), name).await, entry);
+    }
+    for limit in [1, 2] {
+        assert_eq!(entries(&views, &plan, plan.root.clone(), limit).await, cold);
+    }
+    drop(views);
+    drop(library);
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]

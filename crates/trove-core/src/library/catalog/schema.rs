@@ -6,6 +6,64 @@ use weft_core::items::{
     RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
 };
 
+/// The seed command's immutable payload and identities are independent of the
+/// current index policy. A normal schema edit projects existing owners through
+/// the same storage contract used for later property writes.
+pub(super) async fn index_presentation(
+    library: &Library,
+    installed: ItemMutationResult,
+) -> Result<ItemMutationResult, ConnectError> {
+    if !installed.receipt.durable || !installed.receipt.applied {
+        return Err(ConnectError::internal(
+            "catalog schema command was not applied",
+        ));
+    }
+    let temp = mutations()?
+        .into_iter()
+        .find_map(|mutation| match mutation {
+            ItemMutation::Create { temp_id, title, .. } if title == PRESENTATION_FACTS => {
+                Some(temp_id)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| ConnectError::internal("catalog presentation definition is missing"))?;
+    let item = installed
+        .created_items
+        .get(&temp)
+        .cloned()
+        .ok_or_else(|| ConnectError::internal("catalog presentation identity is missing"))?;
+    let value = serde_json::to_value(ItemPropertyDefinition {
+        name: PRESENTATION_FACTS.into(),
+        value_type: ItemSchemaValueType::Object,
+        cardinality: ItemSchemaCardinality::One,
+        ref_types: Vec::new(),
+        value_index: true,
+    })
+    .map_err(|_| ConnectError::invalid_argument("invalid catalog schema"))?;
+    let mut result = library
+        .apply(
+            "trove:catalog:presentation-index:v1".into(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(item),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: SCHEMA_DEFINITION_PROPERTY.into(),
+                    value: ItemPropertyValue::Atomic(value),
+                }],
+            }],
+        )
+        .await?;
+    if !result.receipt.durable || !result.receipt.applied {
+        return Err(ConnectError::internal(
+            "catalog name index command was not applied",
+        ));
+    }
+    result.created_items = installed.created_items;
+    result.created_edges = installed.created_edges;
+    Ok(result)
+}
+
 pub fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
     let mut out = Vec::new();
     for name in [

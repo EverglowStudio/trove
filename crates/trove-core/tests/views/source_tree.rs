@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn native_source_tree_uses_view_namespaces_and_preserves_duplicate_source_rows() {
@@ -46,7 +47,7 @@ async fn native_source_tree_fixture() {
         ),
         composite::file(),
     ];
-    for key in ["s1", "s2", "s3"] {
+    for key in ["s1", "s2", "s3", "s4"] {
         records.push(item(
             key,
             [
@@ -90,7 +91,7 @@ async fn native_source_tree_fixture() {
             ItemProperties::new(),
         ),
     ];
-    for (s, v) in [("s1", "v1"), ("s2", "v1"), ("s3", "v2")] {
+    for (s, v) in [("s1", "v1"), ("s2", "v1"), ("s3", "v2"), ("s4", "v1")] {
         for (suffix, target, relation) in [
             ("a", "artifact", "file-store:source_artifact"),
             ("v", v, "file-store:source_view"),
@@ -105,7 +106,11 @@ async fn native_source_tree_fixture() {
             ));
         }
     }
-    library.apply("links".into(), None, links).await.unwrap();
+    let edges = library
+        .apply("links".into(), None, links)
+        .await
+        .unwrap()
+        .created_edges;
     let views = library.views().unwrap();
     let plan = views
         .open(&ViewRef {
@@ -152,6 +157,9 @@ async fn native_source_tree_fixture() {
     let second = page(&views, &plan, drive.clone(), first.through, 1).await;
     assert!(!second.has_more);
     let namespaces = [first.entries[0].clone(), second.entries[0].clone()];
+    let complete_namespaces = page(&views, &plan, drive.clone(), String::new(), 2).await;
+    assert!(!complete_namespaces.has_more);
+    assert_eq!(complete_namespaces.entries.as_slice(), &namespaces);
     assert_eq!(
         namespaces
             .iter()
@@ -290,79 +298,60 @@ async fn native_source_tree_fixture() {
             matches!(&nested_key.groups.last().unwrap().value, GroupValue::SourcePath { namespace, components }
             if namespace == &v && components == &vec!["original".to_string(), component.clone()])
         );
-        let a = page(&views, &plan, nested_key.clone(), String::new(), 1).await;
-        let mut leaves = a.entries;
-        if v == ids["v1"] {
+        let mut sources = if v == ids["v1"] {
             retained_directory = Some(nested_key.clone());
-            assert!(a.has_more);
-            let b = page(&views, &plan, nested_key.clone(), a.through, 1).await;
-            assert!(!b.has_more);
-            leaves.extend(b.entries);
-            assert_eq!(leaves.len(), 2);
-            assert_ne!(leaves[0].name, leaves[1].name);
+            vec![ids["s1"].clone(), ids["s2"].clone(), ids["s4"].clone()]
         } else {
             assert_eq!(v, ids["v2"]);
-            assert!(!a.has_more);
-        }
-        for leaf in leaves {
-            match &leaf.identity {
-                EntryIdentity::SourceOccurrence {
-                    namespace,
-                    source,
-                    path,
-                    binding,
-                    file,
-                    components,
-                } => {
-                    assert_eq!(namespace, &v);
-                    assert_eq!(path, &ids["path"]);
-                    assert_eq!(file, &ids["file"]);
-                    assert_eq!(components.join("/"), raw);
-                    assert_eq!(
-                        leaf.name,
-                        stable_occurrence_name("leaf.jpg", source, path, binding).unwrap()
-                    );
-                    assert!(if v == ids["v1"] {
-                        source == &ids["s1"] || source == &ids["s2"]
-                    } else {
-                        source == &ids["s3"]
-                    });
-                }
-                _ => panic!("expected Source occurrence"),
-            }
+            vec![ids["s3"].clone()]
+        };
+        sources.sort();
+        let mut cold = BTreeMap::new();
+        // Resolve file names before listing this directory, including the last
+        // duplicate whose candidate lies beyond either one- or two-row pages.
+        for (index, source) in sources.into_iter().enumerate() {
+            let name = if index == 0 {
+                "leaf.jpg".to_owned()
+            } else {
+                format!("leaf ({}).jpg", index + 1)
+            };
+            let leaf = readable::lookup(&views, &plan, nested_key.clone(), &name).await;
+            assert_eq!(leaf.name, name);
             assert_eq!(
+                leaf.identity,
+                EntryIdentity::SourceOccurrence {
+                    namespace: v.clone(),
+                    source,
+                    path: ids["path"].clone(),
+                    binding: edges["file"].clone(),
+                    file: ids["file"].clone(),
+                    components: raw.split('/').map(str::to_owned).collect(),
+                }
+            );
+            assert!(matches!(leaf.target, ViewTarget::File { .. }));
+            cold.insert(name, leaf);
+        }
+        for limit in [1, 2] {
+            assert_eq!(
+                readable::entries(&views, &plan, nested_key.clone(), limit).await,
+                cold
+            );
+        }
+        // Other namespaces cannot contribute candidates to this file bucket.
+        if v == ids["v2"] {
+            assert!(
                 boxed_fixture(|| views.lookup(ViewLookupRequest {
                     view: plan.definition.identity.clone(),
-                    directory: nested_key.clone(),
+                    directory: nested_key,
                     generation: plan.generation.clone(),
-                    name: leaf.name.clone()
+                    name: "leaf (2).jpg".into(),
                 }))
                 .await
                 .unwrap()
-                .entry,
-                Some(leaf)
+                .entry
+                .is_none()
             );
         }
-        // File identity is checked inside the selected namespace, not globally.
-        let foreign = if v == ids["v1"] {
-            &ids["s3"]
-        } else {
-            &ids["s1"]
-        };
-        let first_leaf = page(&views, &plan, nested_key.clone(), String::new(), 1).await;
-        let (_, path, edge) = name_occurrence_identity(&first_leaf.entries[0].name).unwrap();
-        assert!(
-            boxed_fixture(|| views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: nested_key,
-                generation: plan.generation.clone(),
-                name: stable_occurrence_name("leaf.jpg", foreign, &path, &edge).unwrap()
-            }))
-            .await
-            .unwrap()
-            .entry
-            .is_none()
-        );
     }
     let key = retained_directory.unwrap();
     let before = page(&views, &plan, key.clone(), String::new(), 128).await;
@@ -383,11 +372,27 @@ async fn native_source_tree_fixture() {
         .unwrap();
     let saved = RetainedViewPlan::new(plan.clone(), input.clone()).unwrap();
     let retained = RetainedView::new(owner.clone(), saved.clone()).unwrap();
+    let retained_first = {
+        let reader = retained.views().unwrap();
+        boxed_fixture(|| {
+            reader.page(ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: key.clone(),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 1,
+            })
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(retained_first.entries.len(), 1);
+    assert!(retained_first.has_more);
     library
         .apply(
             "source-moved".into(),
             None,
-            ["s1", "s2", "s3"]
+            ["s1", "s2", "s3", "s4"]
                 .into_iter()
                 .flat_map(|source| {
                     [
@@ -408,6 +413,40 @@ async fn native_source_tree_fixture() {
         .await
         .unwrap();
     let reader = retained.views().unwrap();
+    for leaf in &before.entries {
+        assert_eq!(
+            boxed_fixture(|| reader.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: key.clone(),
+                generation: plan.generation.clone(),
+                name: leaf.name.clone(),
+            }))
+            .await
+            .unwrap()
+            .entry,
+            Some(leaf.clone())
+        );
+    }
+    let continuation = ViewPageRequest {
+        view: plan.definition.identity.clone(),
+        directory: key.clone(),
+        generation: Some(plan.generation.clone()),
+        after: retained_first.through.clone(),
+        limit: 2,
+    };
+    let retained_rest = boxed_fixture(|| reader.page(continuation.clone()))
+        .await
+        .unwrap();
+    assert_eq!(retained_rest.entries.len(), 2);
+    assert!(!retained_rest.has_more);
+    assert_eq!(
+        [
+            retained_first.entries.clone(),
+            retained_rest.entries.clone()
+        ]
+        .concat(),
+        before.entries
+    );
     let mut parent = key.clone();
     let GroupValue::SourcePath { components, .. } = &mut parent.groups.last_mut().unwrap().value
     else {
@@ -455,20 +494,62 @@ async fn native_source_tree_fixture() {
         .unwrap(),
         before
     );
-    for leaf in &before.entries {
-        assert_eq!(
-            boxed_fixture(|| reader.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: key.clone(),
-                generation: plan.generation.clone(),
-                name: leaf.name.clone()
-            }))
+    // Two namespaces are visible, but their indexed *global* title bucket
+    // can still exceed 128 due to unrelated Items. The page must fail exactly
+    // like cold lookup; the retained generation still has only two candidates.
+    library
+        .apply(
+            "unrelated-namespace-titles".into(),
+            None,
+            (0..127)
+                .map(|n| {
+                    item(
+                        "imported-files",
+                        ItemProperties::new(),
+                        Vec::new(),
+                        &format!("alias-{n}"),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+    let current = views.open(&plan.definition.identity).await.unwrap();
+    let request = ViewPageRequest {
+        view: plan.definition.identity.clone(),
+        directory: drive.clone(),
+        generation: Some(current.generation.clone()),
+        after: String::new(),
+        limit: 128,
+    };
+    assert_eq!(
+        boxed_fixture(|| views.page(request.clone()))
             .await
-            .unwrap()
-            .entry,
-            Some(leaf.clone())
-        );
-    }
+            .unwrap_err()
+            .code,
+        weft_core::ErrorCode::ResourceExhausted
+    );
+    assert_eq!(
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: drive,
+            generation: current.generation,
+            name: "imported-files".into(),
+        }))
+        .await
+        .unwrap_err()
+        .code,
+        weft_core::ErrorCode::ResourceExhausted
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.page(ViewPageRequest {
+            generation: Some(plan.generation.clone()),
+            ..request
+        }))
+        .await
+        .unwrap(),
+        complete_namespaces
+    );
     drop(reader);
     drop(retained);
     drop(views);
@@ -477,6 +558,24 @@ async fn native_source_tree_fixture() {
     let reopened = Owner::open(&db).await.unwrap();
     let retained = RetainedView::new(reopened.clone(), saved).unwrap();
     let reader = retained.views().unwrap();
+    for leaf in &before.entries {
+        assert_eq!(
+            boxed_fixture(|| reader.lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: key.clone(),
+                generation: plan.generation.clone(),
+                name: leaf.name.clone(),
+            }))
+            .await
+            .unwrap()
+            .entry,
+            Some(leaf.clone())
+        );
+    }
+    assert_eq!(
+        boxed_fixture(|| reader.page(continuation)).await.unwrap(),
+        retained_rest
+    );
     // Reopening must not depend on a previously populated name cache.
     assert_eq!(
         directory(

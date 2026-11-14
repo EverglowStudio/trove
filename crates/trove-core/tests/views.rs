@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "views/complete_page.rs"]
+mod complete_page;
 #[path = "views/composite.rs"]
 mod composite;
 #[path = "views/naming.rs"]
@@ -145,7 +147,7 @@ fn directory(entry: &ViewEntry) -> DirectoryKey {
 }
 
 #[test]
-fn names_preserve_source_local_precision_and_stable_complete_identity() {
+fn names_preserve_source_local_precision_and_work_leaf_policy() {
     assert_eq!(
         publication_name(Some(&publication("2023-11-26T12:00:00+09:00"))),
         "23-11-26 12:00"
@@ -161,25 +163,6 @@ fn names_preserve_source_local_precision_and_stable_complete_identity() {
     assert_eq!(
         publication_name(Some(&publication("invalid"))),
         "unknown-date"
-    );
-    let id = "00000000-0000-0000-0000-000000000001";
-    let other = "00000000-0000-0000-0000-000000000002";
-    for text in [
-        "é~caption".into(),
-        "e\u{301}~caption".into(),
-        "🦋".repeat(120),
-        ".weft-publish-test".into(),
-        "/\0".into(),
-    ] {
-        let name = stable_name(&text, id).unwrap();
-        assert!(name.len() <= 255);
-        assert!(!name.contains(['/', '\0']));
-        assert_eq!(name_identity(&name).unwrap(), id);
-        assert_ne!(name, stable_name(&text, other).unwrap());
-    }
-    assert_eq!(
-        stable_name("é~caption", id).unwrap(),
-        stable_name("e\u{301}~caption", id).unwrap()
     );
     let mut facts = NameFacts {
         page_ordinal: Some(1),
@@ -495,12 +478,12 @@ async fn native_library_fixture() {
     let first = boxed_fixture(|| page(&views, &plan, files.clone(), String::new(), 128)).await;
     assert_eq!(first.entries.len(), 128);
     assert!(first.has_more);
-    assert!(first.entries[0].name.starts_with("0001.jpg~"));
+    assert_eq!(first.entries[0].name, "0001.jpg");
     let rest =
         boxed_fixture(|| page(&views, &plan, files.clone(), first.through.clone(), 128)).await;
     assert_eq!(rest.entries.len(), 2);
     assert!(!rest.has_more);
-    assert!(rest.entries[1].name.starts_with("0130.jpg~"));
+    assert_eq!(rest.entries[1].name, "0130.jpg");
     let identities = first
         .entries
         .iter()
@@ -536,7 +519,11 @@ async fn native_library_fixture() {
     );
     for name in [
         ".DS_Store".into(),
-        stable_pair_name("absent", &work, "00000000-0000-0000-0000-000000000001").unwrap(),
+        "absent.jpg".into(),
+        format!(
+            "0001.jpg~{}-00000000000000000000000000000001",
+            work.replace('-', "")
+        ),
     ] {
         assert!(
             boxed_fixture(|| views.lookup(ViewLookupRequest {
@@ -638,10 +625,11 @@ async fn native_library_fixture() {
     })
     .await;
     assert_eq!(direct_first.entries.len() + direct_rest.entries.len(), 130);
-    assert_eq!(
-        name_pair_identity(&direct_rest.entries[1].name).unwrap().0,
-        artifact
-    );
+    assert_eq!(direct_rest.entries[1].name, "0130.jpg");
+    assert!(matches!(
+        &direct_rest.entries[1].identity,
+        EntryIdentity::Representation { artifact: actual, .. } if actual == &artifact
+    ));
     assert_eq!(
         boxed_fixture(|| direct_views.lookup(ViewLookupRequest {
             view: direct_definition.identity.clone(),
@@ -663,7 +651,11 @@ async fn native_library_fixture() {
             view: direct_definition.identity.clone(),
             directory: direct_plan.root,
             generation: direct_plan.generation,
-            name: stable_pair_name("0001.jpg", &other_artifact, foreign_binding).unwrap(),
+            name: format!(
+                "0001.jpg~{}-{}",
+                other_artifact.replace('-', ""),
+                foreign_binding.replace('-', "")
+            ),
         }))
         .await
         .unwrap()
@@ -1126,7 +1118,7 @@ async fn builtin_date_type_fixture() {
                             page_ordinal: Some(1),
                         }),
                         presentation: Some(PresentationFacts {
-                            original_name: Some("original.bin".into()),
+                            original_name: Some(format!("{branch}-{index:04}.bin")),
                             work_ref: Some(work.clone()),
                             artifact_ref: Some(artifact.clone()),
                             ..Default::default()
@@ -1144,7 +1136,10 @@ async fn builtin_date_type_fixture() {
             for index in start..end {
                 bindings.insert(
                     ids[&format!("w-{index}")].clone(),
-                    edges[&format!("af-{index}")].clone(),
+                    (
+                        edges[&format!("af-{index}")].clone(),
+                        format!("{branch}-{index:04}.bin"),
+                    ),
                 );
             }
         }
@@ -1183,12 +1178,10 @@ async fn builtin_date_type_fixture() {
                     else {
                         panic!("built-in video must list bindings directly");
                     };
-                    assert_eq!(bindings.get(work), Some(binding));
+                    let (expected_binding, expected_name) = &bindings[work];
+                    assert_eq!(binding, expected_binding);
                     assert_eq!(actual, &file);
-                    assert_eq!(
-                        entry.name,
-                        stable_pair_name("original.bin", work, binding).unwrap()
-                    );
+                    assert_eq!(&entry.name, expected_name);
                     assert!(matches!(entry.target, ViewTarget::File { .. }));
                     work.clone()
                 } else {
@@ -1235,6 +1228,272 @@ async fn builtin_date_type_fixture() {
 #[tokio::test]
 async fn strict_calendar_minimum_admits_civil_and_local_instants_before_display_fallback() {
     boxed_fixture(strict_calendar_fixture).await;
+}
+
+#[tokio::test]
+async fn daily_unknown_year_skips_month_and_day_but_keeps_live_and_retained_filters() {
+    boxed_fixture(daily_unknown_calendar_fixture).await;
+}
+
+async fn daily_unknown_calendar_fixture() {
+    use read::ViewRead;
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        temp.path().join("daily-unknown.db").display()
+    ))
+    .await
+    .unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "daily-unknown");
+    boxed_fixture(|| initialize(&library)).await;
+    let ids = library
+        .apply(
+            "daily-records".into(),
+            None,
+            vec![
+                item(
+                    "undated",
+                    ItemProperties::new(),
+                    vec![WORK_TYPE.into()],
+                    "unknown",
+                ),
+                item(
+                    "dated",
+                    fact_properties(&Facts {
+                        source: Some(source("fixture-work")),
+                        times: vec![publication("2026-06-01")],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                    vec![WORK_TYPE.into()],
+                    "known",
+                ),
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+    let (registry, mut definition) = adaptive_view(800, ResultUnit::Work);
+    definition.identity.id = "test:daily-unknown".into();
+    let Operation::Group { next: types, .. } = presets::date_type().tree.operation else {
+        unreachable!()
+    };
+    let types_node = types.id.clone();
+    let mut tree = *types;
+    for (id, granularity) in [
+        ("daily:days", DateGranularity::Day),
+        ("daily:months", DateGranularity::Month),
+        ("daily:years", DateGranularity::Year),
+    ] {
+        tree = Node {
+            id: id.into(),
+            operation: Operation::Group {
+                key: Grouping::Calendar { granularity },
+                direction: ItemSortDirection::Asc,
+                next: Box::new(tree),
+            },
+        };
+    }
+    definition.tree = tree;
+    let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
+    let plan = views.open(&definition.identity).await.unwrap();
+    // Lookup must choose the same routed key as a one-row root listing.
+    let unknown = readable::lookup(&views, &plan, plan.root.clone(), "unknown-date").await;
+    let unknown_key = directory(&unknown);
+    assert_eq!(unknown_key.node, types_node);
+    assert_eq!(unknown_key.groups.len(), 1);
+    assert!(matches!(
+        unknown_key.groups[0].value,
+        GroupValue::Date {
+            key: DateGroupKey::Unknown
+        }
+    ));
+    let years = readable::entries(&views, &plan, plan.root.clone(), 1).await;
+    assert_eq!(years.len(), 2);
+    assert_eq!(years["unknown-date"], unknown);
+    assert_eq!(directory(&years["2026"]).node, "daily:months");
+    let months = page(&views, &plan, directory(&years["2026"]), String::new(), 1).await;
+    assert_eq!(months.entries.len(), 1);
+    assert_eq!(months.entries[0].name, "2026-06");
+    assert_eq!(directory(&months.entries[0]).node, "daily:days");
+    let days = page(
+        &views,
+        &plan,
+        directory(&months.entries[0]),
+        String::new(),
+        1,
+    )
+    .await;
+    assert_eq!(days.entries.len(), 1);
+    assert_eq!(days.entries[0].name, "2026-06-01");
+    assert_eq!(directory(&days.entries[0]).node, types_node);
+
+    // Unknown opens the product's type branch directly; it never visits the
+    // Month/Day nodes or constructs a Month(parent=Unknown) storage request.
+    // Type branches are fixed configured directories, including an empty video
+    // branch. A one-entry page must continue from video to other.
+    let video = readable::lookup(&views, &plan, unknown_key.clone(), "video").await;
+    let other = readable::lookup(&views, &plan, unknown_key.clone(), "other").await;
+    let types = page(&views, &plan, unknown_key.clone(), String::new(), 1).await;
+    assert_eq!(types.entries, vec![video.clone()]);
+    assert!(types.has_more);
+    let other_type = page(&views, &plan, unknown_key.clone(), types.through.clone(), 1).await;
+    assert_eq!(other_type.entries, vec![other.clone()]);
+    assert!(!other_type.has_more);
+    let empty_video = page(&views, &plan, directory(&video), String::new(), 1).await;
+    assert!(empty_video.entries.is_empty());
+    assert!(!empty_video.has_more);
+    let members = page(&views, &plan, directory(&other), String::new(), 1).await;
+    assert_eq!(members.entries.len(), 1);
+    assert!(!members.has_more);
+    let work = &members.entries[0];
+    assert!(
+        directory(work).groups.iter().any(|group| {
+            matches!(&group.value, GroupValue::Item { id } if id == &ids["unknown"])
+        })
+    );
+    assert_eq!(
+        readable::lookup(&views, &plan, directory(&other), &work.name).await,
+        *work
+    );
+    plan.validate_descendant(&unknown_key, &directory(work))
+        .unwrap();
+
+    // This remains invalid at the read/storage boundary. Traversal is fixed
+    // by skipping the calendar nodes, not by giving Unknown a synthetic month.
+    let mut invalid_selection = selection_from_plan(&plan);
+    invalid_selection.filter = DateMemberFilter::Group {
+        key: DateGroupKey::Unknown,
+    };
+    let invalid = ViewRead::groups(
+        &library,
+        invalid_selection,
+        Grouping::Calendar {
+            granularity: DateGranularity::Month,
+        },
+        Some(DateGroupKey::Unknown),
+        ItemSortDirection::Asc,
+        String::new(),
+        1,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid.code, weft_core::ErrorCode::InvalidArgument);
+
+    let space = library.space();
+    let input = owner
+        .storage_write(move |store| {
+            Box::pin(async move {
+                store
+                    .item_retain_current(&space, "daily-unknown-fixture")
+                    .await
+                    .map_err(|error| {
+                        weft_core::ConnectError::failed_precondition("retain daily fixture")
+                            .with_source(error)
+                    })
+            })
+        })
+        .await
+        .unwrap();
+    let retained = RetainedView::new(
+        owner.clone(),
+        RetainedViewPlan::new(plan.clone(), input.clone()).unwrap(),
+    )
+    .unwrap();
+    library
+        .apply(
+            "date-unknown-work".into(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(ids["unknown"].clone()),
+                key: TimeField::Published.civil_property().into(),
+                value: Some(20_000.into()),
+            }],
+        )
+        .await
+        .unwrap();
+    let current = views.open(&definition.identity).await.unwrap();
+    assert!(
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: current.root.clone(),
+            generation: current.generation.clone(),
+            name: "unknown-date".into(),
+        }))
+        .await
+        .unwrap()
+        .entry
+        .is_none()
+    );
+    let reader = retained.views().unwrap();
+    assert_eq!(
+        boxed_fixture(|| reader.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: plan.root.clone(),
+            generation: plan.generation.clone(),
+            name: "unknown-date".into(),
+        }))
+        .await
+        .unwrap()
+        .entry,
+        Some(unknown)
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: unknown_key.clone(),
+            generation: plan.generation.clone(),
+            name: "other".into(),
+        }))
+        .await
+        .unwrap()
+        .entry,
+        Some(other.clone())
+    );
+    assert_eq!(
+        boxed_fixture(|| reader.page(ViewPageRequest {
+            view: definition.identity.clone(),
+            directory: unknown_key.clone(),
+            generation: Some(plan.generation.clone()),
+            after: types.through.clone(),
+            limit: 1,
+        }))
+        .await
+        .unwrap(),
+        other_type
+    );
+    for (key, expected) in [(unknown_key, types), (directory(&other), members)] {
+        let retained_page = boxed_fixture(|| {
+            reader.page(ViewPageRequest {
+                view: definition.identity.clone(),
+                directory: key,
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 1,
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(retained_page.entries, expected.entries);
+        assert_eq!(retained_page.has_more, expected.has_more);
+    }
+    drop(reader);
+    drop(retained);
+    owner
+        .storage_write(move |store| {
+            Box::pin(async move {
+                store.item_release_retained(&input).await.map_err(|error| {
+                    weft_core::ConnectError::failed_precondition("release daily fixture")
+                        .with_source(error)
+                })
+            })
+        })
+        .await
+        .unwrap();
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
 }
 
 async fn strict_calendar_fixture() {
@@ -1571,23 +1830,7 @@ fn scalar_names_use_full_eav_hash_and_do_not_conflate_numeric_or_raw_unicode_dom
 }
 
 #[test]
-fn compact_occurrence_names_preserve_all_three_uuid_identities() {
-    let source = "00000000-0000-0000-0000-000000000001";
-    let path = "00000000-0000-0000-0000-000000000002";
-    let edge = "ffffffff-ffff-ffff-ffff-ffffffffffff";
-    let name = stable_occurrence_name(&"🦋".repeat(200), source, path, edge).unwrap();
-    assert!(name.len() <= 255);
-    assert_eq!(
-        name_occurrence_identity(&name).unwrap(),
-        (source.into(), path.into(), edge.into())
-    );
-    assert!(name_occurrence_identity(&format!("{name}=")).is_err());
-    assert!(name_occurrence_identity("leaf~00000000000000000000000000000001-00000000000000000000000000000002-ffffffffffffffffffffffffffffffff").is_err());
-}
-
-#[test]
 fn readable_directory_names_fit_nested_source_paths() {
-    let id = "00000000-0000-0000-0000-000000000001";
     let mut path_bytes = 50 + 1 + directory_component("source_").unwrap().len();
     // Synthetic component lengths from the native path-budget regression;
     // the source has eight directories and a six-byte image filename.
@@ -1597,7 +1840,7 @@ fn readable_directory_names_fit_nested_source_paths() {
         assert_eq!(name, component);
         path_bytes += 1 + name.len();
     }
-    path_bytes += 1 + stable_occurrence_name("01.jpg", id, id, id).unwrap().len();
+    path_bytes += 1 + "01.jpg".len();
     assert!(path_bytes < 1024, "native path contains {path_bytes} bytes");
 }
 
@@ -2140,9 +2383,9 @@ async fn date_type_work_names_fixture() {
     )
     .await;
     assert_eq!(files.entries.len(), 3);
-    assert!(files.entries[0].name.starts_with("0001.jpg~"));
-    assert!(files.entries[1].name.starts_with("0002.jpg~"));
-    assert!(files.entries[2].name.starts_with("附件.zip~"));
+    assert_eq!(files.entries[0].name, "0001.jpg");
+    assert_eq!(files.entries[1].name, "0002.jpg");
+    assert_eq!(files.entries[2].name, "附件.zip");
     assert!(files.entries.iter().all(|entry| matches!(&entry.identity, EntryIdentity::Representation { work, file, .. } if work == &ids["work"] && file == &ids["file"])));
     drop(views);
     drop(library);

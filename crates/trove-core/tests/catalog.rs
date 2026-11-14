@@ -132,10 +132,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         let item = library.get(entry.item.id).await.unwrap();
         let definition: ItemPropertyDefinition =
             serde_json::from_value(item.properties[SCHEMA_DEFINITION_PROPERTY].clone()).unwrap();
-        assert_eq!(
-            definition.value_index,
-            ![facts::DATE_FACTS, facts::PRESENTATION_FACTS].contains(&definition.name.as_str())
-        );
+        assert_eq!(definition.value_index, definition.name != facts::DATE_FACTS);
         if definition.name == facts::SOURCE_DIR_COMPONENTS {
             assert_eq!(definition.value_type, ItemSchemaValueType::String);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::Many);
@@ -1239,5 +1236,135 @@ async fn public_identity_is_an_author_without_a_person_and_schema_rejects_wrong_
             .is_err()
     );
     client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn presentation_name_index_projects_existing_items_and_binding_edges() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite:{}",
+        temp.path().join("presentation-index.db").display()
+    );
+    let owner = Owner::open(&database).await.unwrap();
+    let library = Library::local(owner.clone(), "presentation-index");
+    library
+        .apply(
+            "trove:catalog:schema:v2".into(),
+            None,
+            schema_mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+    let presentation = [(
+        facts::PRESENTATION_FACTS.into(),
+        serde_json::json!({"original_name":"original.mp4"}),
+    )]
+    .into();
+    let created = library
+        .apply(
+            "existing-presentation".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "work".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Work".into(),
+                    properties: presentation,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "canonical".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: "a".repeat(64),
+                        size: 0,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "binding".into(),
+                    parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("file".into()),
+                    relation: WORK_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    order: ItemOrderTarget::End,
+                    properties: [(
+                        facts::PRESENTATION_FACTS.into(),
+                        serde_json::json!({"original_name":"binding.mp4"}),
+                    )]
+                    .into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let predicate = |name: &str| ItemFilter {
+        types: Vec::new(),
+        properties: vec![ItemPropertyFilter {
+            path: vec![facts::PRESENTATION_FACTS.into(), "original_name".into()],
+            operator: ItemPropertyOperator::Eq,
+            value: ItemScalar::String(name.into()),
+        }],
+    };
+    let query = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: predicate("original.mp4").into(),
+        order: Vec::new(),
+    };
+    assert!(
+        library
+            .query(query.clone(), String::new(), 2)
+            .await
+            .is_err()
+    );
+    let initialized = library.catalog().initialize().await.unwrap();
+    assert!(initialized.receipt.applied && initialized.receipt.durable);
+    assert_eq!(initialized.created_items.len(), 52);
+    let matches = library.query(query, String::new(), 2).await.unwrap();
+    assert_eq!(matches.entries.len(), 1);
+    assert_eq!(matches.entries[0].item.id, created.created_items["work"]);
+    let edge_query = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::Exists {
+            relation: WORK_FILE_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::Filter {
+                filter: predicate("binding.mp4"),
+            },
+            target_predicate: Box::new(ItemPredicate::default()),
+        },
+        order: Vec::new(),
+    };
+    let matches = library
+        .query(edge_query.clone(), String::new(), 2)
+        .await
+        .unwrap();
+    assert_eq!(matches.entries.len(), 1);
+    assert_eq!(matches.entries[0].item.id, created.created_items["work"]);
+    let version = library.state().await.unwrap();
+    let retry = library.catalog().initialize().await.unwrap();
+    assert!(retry.receipt.duplicate);
+    assert_eq!(retry.created_items, initialized.created_items);
+    assert_eq!(library.state().await.unwrap(), version);
+    drop(library);
+    owner.close().await.unwrap();
+    let owner = Owner::open(&database).await.unwrap();
+    let library = Library::local(owner.clone(), "presentation-index");
+    assert_eq!(
+        library
+            .query(edge_query, String::new(), 2)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    drop(library);
     owner.close().await.unwrap();
 }

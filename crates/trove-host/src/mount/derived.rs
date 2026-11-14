@@ -1,7 +1,10 @@
 //! Product saved-plan adapter over the mount host's exact retained input.
 //! Acquisition, retirement, native publication and refresh belong to MountHost.
 use serde::{Serialize, de::DeserializeOwned};
-use std::{error::Error as _, sync::Arc};
+use std::{
+    error::Error as _,
+    sync::{Arc, Mutex},
+};
 use trove_core::library::views::{
     DirectoryKey, RetainedView, RetainedViewPlan, ViewEntry, ViewLookupRequest, ViewPageRequest,
     ViewPlan, ViewTarget,
@@ -13,8 +16,9 @@ use weft_mount_catalog::{
     GenerationPublication, MAX_DERIVED_KEY_BYTES, MAX_DERIVED_PAGE_BYTES, MAX_DERIVED_PLAN_BYTES,
     OccurrenceId,
 };
-use weft_storage::items::{ItemError, RetainedItemInput};
+use weft_storage::items::{ItemError, ItemPropertyReadRequest, ItemReadPoint, RetainedItemInput};
 
+mod cache;
 #[cfg(test)]
 mod tests;
 
@@ -23,11 +27,19 @@ pub const FORMAT: u32 = 1;
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
+    pages: Mutex<cache::Pages>,
+    #[cfg(test)]
+    page_hits: std::sync::atomic::AtomicUsize,
 }
 
 impl Namespace {
     pub fn new(owner: Arc<Owner>) -> Self {
-        Self { owner }
+        Self {
+            owner,
+            pages: Mutex::new(cache::Pages::default()),
+            #[cfg(test)]
+            page_hits: Default::default(),
+        }
     }
 
     fn reader(&self, binding: &DerivedBinding) -> CatalogResult<RetainedView> {
@@ -36,6 +48,36 @@ impl Namespace {
         // A page never rebinds to another head, even when the current library changed.
         let saved = RetainedViewPlan::new(plan, binding.input.clone()).map_err(catalog_error)?;
         RetainedView::new(self.owner.clone(), saved).map_err(catalog_error)
+    }
+
+    // Same empty retained property read as RetainedViewRead::read_state.
+    // Its transaction checks the database, space, epoch, head and durable
+    // retention row. A cached result does not own or extend that retention.
+    async fn check_retained(&self, input: &RetainedItemInput) -> CatalogResult<()> {
+        let space = input.space.clone();
+        let request = ItemPropertyReadRequest {
+            owners: Vec::new(),
+            paths: Vec::new(),
+            expected: input.version.clone(),
+        };
+        let point = ItemReadPoint::Retained(input.clone());
+        self.owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    let page = store
+                        .item_properties_at(&space, &point, &request)
+                        .await
+                        .map_err(|e| {
+                            ConnectError::failed_precondition("retained page input").with_source(e)
+                        })?;
+                    if page.version != request.expected {
+                        return Err(ConnectError::aborted("stale retained page"));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(catalog_error)
     }
 }
 
@@ -96,6 +138,20 @@ impl DerivedNamespace for Namespace {
             if !(1..=128).contains(&limit) || after.len() > 4096 {
                 return Err(CatalogError::Invalid);
             }
+            let cache_key = cache::key(binding, directory, after, limit);
+            let cached = cache_key
+                .as_deref()
+                .and_then(|key| self.pages.lock().ok()?.get(key));
+            if let Some(bytes) = cached {
+                // Only this adapter's successful, validated pages can get in.
+                // The lock is released before decoding and before Owner I/O.
+                let result = serde_json::from_slice(&bytes).map_err(|_| CatalogError::Conflict)?;
+                self.check_retained(&binding.input).await?;
+                #[cfg(test)]
+                self.page_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(result);
+            }
             let reader = self.reader(binding)?;
             let key = directory_key(&binding.plan, directory)?;
             let plan = &reader.saved().plan;
@@ -125,7 +181,12 @@ impl DerivedNamespace for Namespace {
             {
                 return Err(CatalogError::Conflict);
             }
-            encode(&result, MAX_DERIVED_PAGE_BYTES)?;
+            let bytes = encode(&result, MAX_DERIVED_PAGE_BYTES)?;
+            if let Some(key) = cache_key
+                && let Ok(mut pages) = self.pages.lock()
+            {
+                pages.insert(key, bytes, result.entries.len());
+            }
             Ok(result)
         })
     }

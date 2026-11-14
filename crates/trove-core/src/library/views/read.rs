@@ -10,14 +10,13 @@ use weft_core::{
         AssertionDateGroups, AssertionGroups, CountSelectionAssertions, CountSelectionMembers,
         DateCount, DateCountMode, DateMemberPage, DateMemberRequest, DateMembers, DateQuery,
         FirstRelated, ItemAssertionCountRequest, ItemAssertionDateGroupRequest, ItemAssertionDates,
-        ItemAssertionGroupLookupRequest, ItemAssertionGroupRequest, ItemAssertionIdentity,
-        ItemAssertionOrder, ItemAssertionRequest, ItemAssertionSelection, ItemFirstRelatedRequest,
-        ItemGroupConstraint, ItemGroupKey, ItemGroupLookupRequest, ItemGroupRequest,
-        ItemGroupSelector, ItemPropertyOwner, ItemPropertyReadRequest, ItemReadVersion,
-        ItemSelection, ItemSelectionCountRequest, ItemSelectionDateGroupRequest,
-        ItemSelectionMemberRequest, ItemSelectionScope, LookupAssertionGroup, LookupSelectionGroup,
-        ReadItemProperties, SelectionAssertions, SelectionDateGroups, SelectionGroups,
-        SelectionMembers,
+        ItemAssertionGroupLookupRequest, ItemAssertionGroupRequest, ItemAssertionOrder,
+        ItemAssertionRequest, ItemAssertionSelection, ItemFirstRelatedRequest, ItemGroupConstraint,
+        ItemGroupKey, ItemGroupLookupRequest, ItemGroupRequest, ItemGroupSelector,
+        ItemPropertyOwner, ItemPropertyReadRequest, ItemReadVersion, ItemSelection,
+        ItemSelectionCountRequest, ItemSelectionDateGroupRequest, ItemSelectionMemberRequest,
+        ItemSelectionScope, LookupAssertionGroup, LookupSelectionGroup, ReadItemProperties,
+        SelectionAssertions, SelectionDateGroups, SelectionGroups, SelectionMembers,
     },
 };
 
@@ -88,6 +87,14 @@ pub struct RepresentationPage {
     pub has_more: bool,
 }
 
+/// Additional bounded filename candidates. `owner` means the same terminal
+/// binding Edge for representations and the exact Source Item for occurrences.
+#[derive(Clone, Debug)]
+pub struct FileNamePredicate {
+    pub owner: ItemPredicate,
+    pub file: ItemPredicate,
+}
+
 pub struct OccurrenceRow {
     pub source: String,
     pub path: String,
@@ -154,6 +161,10 @@ pub enum SourceTreeIdentity {
         path: String,
         binding: String,
     },
+    Files {
+        source_predicate: ItemPredicate,
+        file_predicate: ItemPredicate,
+    },
 }
 
 impl SourceTreePosition {
@@ -193,7 +204,7 @@ pub trait ViewRead {
         &self,
         selection: Selection,
         order: Vec<ItemQueryOrder>,
-        identity: Option<ItemAssertionIdentity>,
+        filter: Option<FileNamePredicate>,
         after: String,
         limit: u32,
     ) -> Result<OccurrencePage, ConnectError>;
@@ -229,7 +240,7 @@ pub trait ViewRead {
         &self,
         selection: Selection,
         policy: RepresentationPolicy,
-        identity: Option<ItemAssertionIdentity>,
+        filter: Option<FileNamePredicate>,
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError>;
@@ -237,7 +248,7 @@ pub trait ViewRead {
         &self,
         selection: Selection,
         policy: BindingPolicy,
-        identity: Option<ItemAssertionIdentity>,
+        filter: Option<FileNamePredicate>,
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError>;
@@ -262,6 +273,11 @@ pub trait ViewRead {
         source: SourceTree,
         base: String,
     ) -> Result<Vec<SourceTreeRow>, ConnectError>;
+    /// Can the global title candidate budget for *every* supplied namespace
+    /// label be proved without doing a separate membership check for each?
+    async fn namespace_title_budget(&self, _bases: Vec<String>) -> Result<bool, ConnectError> {
+        Ok(false)
+    }
 }
 
 pub const HYDRATION_PATHS: [&str; 11] = [
@@ -279,8 +295,10 @@ pub const HYDRATION_PATHS: [&str; 11] = [
 ];
 
 impl Selection {
-    /// Apply a final-unit title/ID restriction early when it is also the input
-    /// unit, so the generic query can use its existing title index.
+    /// Apply a final-unit restriction early only when it is also the input
+    /// unit. Dates still belong to that same Item, so indexed branch/name
+    /// predicates can drive selection before date reduction. Ref/path and
+    /// composite selections must keep their final-unit constraint here.
     pub(super) fn narrow_units(&mut self, predicate: ItemPredicate) {
         if self.unit == DateUnitSelector::Identity && !self.is_composite() {
             self.query.predicate = plan::predicate_and(self.query.predicate.clone(), predicate);
@@ -434,7 +452,7 @@ impl<R: QueryRead> ViewRead for R {
         &self,
         selection: Selection,
         order: Vec<ItemQueryOrder>,
-        identity: Option<ItemAssertionIdentity>,
+        filter: Option<FileNamePredicate>,
         after: String,
         limit: u32,
     ) -> Result<OccurrencePage, ConnectError> {
@@ -442,9 +460,19 @@ impl<R: QueryRead> ViewRead for R {
         if selection.occurrence.is_none() {
             return Err(plan::invalid("missing occurrence selection"));
         }
-        let steps = selection
+        let mut selection = selection;
+        let mut steps = selection
             .pair_steps()
             .ok_or_else(|| plan::invalid("missing occurrence path"))?;
+        if let Some(filter) = filter {
+            selection.query.predicate =
+                plan::predicate_and(selection.query.predicate, filter.owner);
+            let terminal = steps
+                .last_mut()
+                .ok_or_else(|| plan::invalid("missing occurrence file"))?;
+            terminal.target_predicate =
+                plan::predicate_and(terminal.target_predicate.clone(), filter.file);
+        }
         let relation = steps
             .last()
             .ok_or_else(|| plan::invalid("empty occurrence path"))?
@@ -456,7 +484,7 @@ impl<R: QueryRead> ViewRead for R {
                 request: ItemAssertionRequest {
                     selection: selection.assertion_selection(steps)?,
                     order: assertion_order(order)?,
-                    identity,
+                    identity: None,
                     after,
                     limit,
                 },
@@ -890,7 +918,7 @@ impl<R: QueryRead> ViewRead for R {
         &self,
         selection: Selection,
         policy: RepresentationPolicy,
-        identity: Option<ItemAssertionIdentity>,
+        filter: Option<FileNamePredicate>,
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError> {
@@ -907,7 +935,7 @@ impl<R: QueryRead> ViewRead for R {
             selection,
             steps,
             policy.order,
-            identity,
+            filter,
             after,
             limit,
             true,
@@ -919,7 +947,7 @@ impl<R: QueryRead> ViewRead for R {
         &self,
         selection: Selection,
         policy: BindingPolicy,
-        identity: Option<ItemAssertionIdentity>,
+        filter: Option<FileNamePredicate>,
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError> {
@@ -929,7 +957,7 @@ impl<R: QueryRead> ViewRead for R {
             selection,
             steps,
             policy.order,
-            identity,
+            filter,
             after,
             limit,
             false,
@@ -975,6 +1003,13 @@ impl<R: QueryRead> ViewRead for R {
                     },
                 })
             }
+            Some(SourceTreeIdentity::Files {
+                source_predicate,
+                file_predicate,
+            }) => Some(ItemSourceChildIdentity::Files {
+                source_predicate,
+                file_predicate,
+            }),
             Some(SourceTreeIdentity::Directory { value_hash }) => {
                 Some(ItemSourceChildIdentity::DirectoryHash {
                     value_hash,
@@ -1167,6 +1202,36 @@ impl<R: QueryRead> ViewRead for R {
         Ok(entries)
     }
 
+    async fn namespace_title_budget(&self, bases: Vec<String>) -> Result<bool, ConnectError> {
+        for chunk in bases.chunks(8) {
+            let predicates = chunk
+                .iter()
+                .map(|base| {
+                    let (value, prefix) = readable_names::decode(base)?;
+                    Ok(ItemPredicate::Title { value, prefix })
+                })
+                .collect::<Result<Vec<_>, ConnectError>>()?;
+            // The original inverse bounds *all* Items with a matching title,
+            // before restricting to visible namespaces. An exhausted union
+            // proves that bound independently for every base in this chunk.
+            let page = self
+                .query_items(
+                    ItemQuery {
+                        scope: crate::library::ItemQueryScope::All,
+                        predicate: ItemPredicate::Or { predicates },
+                        order: Vec::new(),
+                    },
+                    String::new(),
+                    readable_names::BUCKET_LIMIT,
+                )
+                .await?;
+            if page.has_more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn group_name_candidates(
         &self,
         selection: Selection,
@@ -1192,15 +1257,12 @@ impl<R: QueryRead> ViewRead for R {
                 );
                 let narrowed = Grouping::Relation { steps };
                 let mut selected = selection.clone();
-                selected.unit_predicate = plan::predicate_and(
-                    selected.unit_predicate,
-                    ItemPredicate::Not {
-                        predicate: Box::new(group_predicate(&ItemGroupConstraint {
-                            selector: selector(&narrowed)?,
-                            key: ItemGroupKey::Missing,
-                        })?),
-                    },
-                );
+                selected.narrow_units(ItemPredicate::Not {
+                    predicate: Box::new(group_predicate(&ItemGroupConstraint {
+                        selector: selector(&narrowed)?,
+                        key: ItemGroupKey::Missing,
+                    })?),
+                });
                 let page = self
                     .groups(
                         selected,
@@ -1373,7 +1435,7 @@ async fn read_bindings<R: QueryRead>(
     selection: Selection,
     mut steps: Vec<DateRelationStep>,
     order: Vec<ItemQueryOrder>,
-    identity: Option<ItemAssertionIdentity>,
+    filter: Option<FileNamePredicate>,
     after: String,
     limit: u32,
     whole_work: bool,
@@ -1394,6 +1456,19 @@ async fn read_bindings<R: QueryRead>(
         // predicate, so count, groups and members use exactly the same steps.
         *step = binding.clone();
     }
+    if let Some(filter) = filter {
+        let terminal = steps
+            .last_mut()
+            .ok_or_else(|| plan::invalid("empty binding path"))?;
+        terminal.edge_predicate = crate::library::ItemEdgePredicate::And {
+            predicates: vec![
+                terminal.edge_predicate.clone(),
+                super::file_names::edge_predicate(filter.owner)?,
+            ],
+        };
+        terminal.target_predicate =
+            plan::predicate_and(terminal.target_predicate.clone(), filter.file);
+    }
     let order = assertion_order(order)?;
     let page = library
         .assertions_raw(SelectionAssertions {
@@ -1401,7 +1476,7 @@ async fn read_bindings<R: QueryRead>(
             request: ItemAssertionRequest {
                 selection: selection.assertion_selection(steps)?,
                 order,
-                identity,
+                identity: None,
                 after,
                 limit,
             },

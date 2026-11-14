@@ -257,6 +257,88 @@ fn leaves(rows: &[(DirectoryKey, ViewEntry)]) -> Vec<&ViewEntry> {
         .collect()
 }
 
+async fn one_child(library: &Library, parent: &str, relation: &str) -> ItemEntry {
+    let mut page = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: parent.into(),
+                    relation: relation.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert!(!page.has_more);
+    page.entries.remove(0)
+}
+
+// Build the fixture's file-label buckets from the source graph, independently
+// of view pages and lookup. Its duplicate leaves share a complete parent path;
+// namespace and serialized occurrence identity determine their ordinal.
+async fn expected_occurrences(
+    library: &Library,
+    sources: &BTreeSet<String>,
+) -> BTreeMap<String, (EntryIdentity, String)> {
+    let mut expected = BTreeMap::new();
+    let mut buckets: BTreeMap<(String, Vec<String>, String), BTreeMap<String, String>> =
+        BTreeMap::new();
+    for source in sources {
+        let item = library.get(source.clone()).await.unwrap();
+        let components = item.properties[SOURCE_REL_PATH]
+            .as_str()
+            .unwrap()
+            .split('/')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let namespace = one_child(library, source, SOURCE_VIEW).await.item.id;
+        let path = one_child(library, source, SOURCE_PATH).await.item.id;
+        let file = one_child(library, &path, PATH_FILE).await;
+        let base = file_component(components.last().unwrap()).unwrap();
+        let identity = EntryIdentity::SourceOccurrence {
+            namespace: namespace.clone(),
+            source: source.clone(),
+            components: components.clone(),
+            path,
+            binding: file.edge.unwrap().id,
+            file: file.item.id,
+        };
+        let bucket = buckets
+            .entry((
+                namespace,
+                components[..components.len() - 1].to_vec(),
+                base.clone(),
+            ))
+            .or_default();
+        assert!(
+            bucket
+                .insert(serde_json::to_string(&identity).unwrap(), source.clone())
+                .is_none()
+        );
+        expected.insert(source.clone(), (identity, base));
+    }
+    for ((_, _, base), bucket) in buckets {
+        assert!(bucket.len() <= 128);
+        for (index, source) in bucket.into_values().enumerate() {
+            if index > 0 {
+                let name = match base.rsplit_once('.') {
+                    Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+                        format!("{stem} ({}).{extension}", index + 1)
+                    }
+                    _ => format!("{base} ({})", index + 1),
+                };
+                expected.get_mut(&source).unwrap().1 = name;
+            }
+        }
+    }
+    expected
+}
+
 #[tokio::test]
 async fn stash_occurrences_preserve_coordinates_share_sources_and_survive_reopen() {
     let temp = tempfile::tempdir().unwrap();
@@ -316,6 +398,7 @@ async fn stash_occurrences_preserve_coordinates_share_sources_and_survive_reopen
     assert_eq!(a_sources.len(), 6);
     assert_eq!(b_sources.len(), 1);
     assert!(a_sources.is_disjoint(&b_sources));
+    let expected = expected_occurrences(&library, &a_sources).await;
     let view_a = save(&library, "snapshot-a").await;
     let view_b = save(&library, "snapshot-b").await;
     let before = walk(&library, &view_a).await;
@@ -359,9 +442,8 @@ async fn stash_occurrences_preserve_coordinates_share_sources_and_survive_reopen
             namespace,
             source,
             components,
-            path,
-            binding,
             file,
+            ..
         } = &entry.identity
         else {
             panic!("expected a source occurrence");
@@ -382,10 +464,8 @@ async fn stash_occurrences_preserve_coordinates_share_sources_and_survive_reopen
         assert_eq!(source_item.properties[SOURCE_REL_PATH], json!(relative));
         let dirs: Vec<_> = components[..components.len() - 1].to_vec();
         assert_eq!(source_item.properties[SOURCE_DIR_COMPONENTS], json!(dirs));
-        assert_eq!(
-            entry.name,
-            stable_occurrence_name(components.last().unwrap(), source, path, binding).unwrap()
-        );
+        assert_eq!(entry.identity, expected[source].0);
+        assert_eq!(entry.name, expected[source].1);
         let root = if declared.starts_with('/') {
             "/"
         } else {

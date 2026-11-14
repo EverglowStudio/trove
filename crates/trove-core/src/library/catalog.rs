@@ -238,11 +238,14 @@ impl<'a> Catalog<'a> {
         Self { library }
     }
 
-    /// Install shared schema Items once before writing a new catalog. Idempotent.
+    /// Install shared schema Items and their query indexes. The final durable
+    /// receipt carries the stable identities installed by the schema command.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
-        self.library
+        let installed = self
+            .library
             .apply("trove:catalog:schema:v2".into(), None, schema::mutations()?)
-            .await
+            .await?;
+        schema::index_presentation(self.library, installed).await
     }
 
     pub async fn create(

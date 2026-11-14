@@ -8,11 +8,11 @@ use unicode_normalization::is_nfc;
 use weft_core::ConnectError;
 
 pub(super) const BUCKET_LIMIT: u32 = 128;
-const BASE_BYTES: usize = 248;
+pub(super) const BASE_BYTES: usize = 248;
 const METADATA_BYTES: usize = 96;
 const CANDIDATE_LIMIT: usize = 256;
 const RESERVED: &str = ".weft-publish-";
-const ELLIPSIS: char = '\u{2026}';
+pub(super) const ELLIPSIS: char = '\u{2026}';
 
 /// Leaves room for the largest ordinal, ` (128)`, without an identity suffix.
 pub(super) fn component(value: &str) -> Result<String, ConnectError> {
@@ -52,21 +52,27 @@ pub(super) fn parse(name: &str) -> Result<(String, usize), ConnectError> {
         return Err(invalid("readable view name exceeds component budget"));
     }
     let (base, index) = if let Some((base, suffix)) = name.rsplit_once(" (") {
-        let ordinal = suffix
-            .strip_suffix(')')
+        let (ordinal, extension) = suffix
+            .split_once(')')
             .ok_or_else(|| invalid("invalid readable view ordinal"))?;
+        if !extension.is_empty() && !extension.starts_with('.') {
+            return Err(invalid("invalid readable view ordinal extension"));
+        }
         let number = ordinal
             .parse::<u32>()
             .map_err(|_| invalid("invalid readable view ordinal"))?;
         if !(2..=BUCKET_LIMIT).contains(&number) || number.to_string() != ordinal {
             return Err(invalid("invalid readable view ordinal"));
         }
-        (base, (number - 1) as usize)
+        (format!("{base}{extension}"), (number - 1) as usize)
     } else {
-        (name, 0)
+        (name.to_owned(), 0)
     };
-    validate_base(base)?;
-    Ok((base.to_owned(), index))
+    validate_base(&base)?;
+    if numbered(&base, index)? != name {
+        return Err(invalid("noncanonical readable view ordinal"));
+    }
+    Ok((base, index))
 }
 
 pub(super) fn numbered(base: &str, index: usize) -> Result<String, ConnectError> {
@@ -79,8 +85,20 @@ pub(super) fn numbered(base: &str, index: usize) -> Result<String, ConnectError>
     Ok(if index == 0 {
         base.to_owned()
     } else {
-        format!("{base} ({})", index + 1)
+        let (stem, extension) = split_extension(base);
+        format!("{stem} ({}){extension}", index + 1)
     })
+}
+
+/// The allocation rule is shared by files and directories: transparent nodes
+/// occupy one namespace, including labels that happen to have an extension.
+pub(super) fn split_extension(value: &str) -> (&str, &str) {
+    match value.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            (stem, &value[stem.len()..])
+        }
+        _ => (value, ""),
+    }
 }
 
 pub(super) fn validate_template(template: &NameTemplate) -> Result<(), ConnectError> {
@@ -246,7 +264,7 @@ fn canonical_prefix(base: &str, non_ascii: bool) -> Result<String, ConnectError>
 
 /// Appends whole encoded Unicode scalars only. `retained` is the last boundary
 /// with room for an ellipsis if the next scalar exceeds the full budget.
-fn encode(value: &str, limit: usize, non_ascii: bool, leading_dot: bool) -> String {
+pub(super) fn encode(value: &str, limit: usize, non_ascii: bool, leading_dot: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut result = String::with_capacity(value.len().min(limit));
     let mut retained = 0;
@@ -276,7 +294,7 @@ fn encode(value: &str, limit: usize, non_ascii: bool, leading_dot: bool) -> Stri
     result
 }
 
-fn unescape(value: &str) -> Result<String, ConnectError> {
+pub(super) fn unescape(value: &str) -> Result<String, ConnectError> {
     let mut raw = Vec::with_capacity(value.len());
     let mut bytes = value.bytes();
     while let Some(byte) = bytes.next() {

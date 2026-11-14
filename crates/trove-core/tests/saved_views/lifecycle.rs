@@ -471,8 +471,8 @@ async fn paging_lifecycle() {
     .unwrap();
     assert_eq!(rest.entries.len(), 2);
     assert!(!rest.has_more);
-    assert!(first.entries[0].name.starts_with("0001.jpg~"));
-    assert!(rest.entries[1].name.starts_with("0130.jpg~"));
+    assert_eq!(first.entries[0].name, "0001.jpg");
+    assert_eq!(rest.entries[1].name, "0130.jpg");
     let bindings = first
         .entries
         .iter()
@@ -728,12 +728,27 @@ async fn paging_lifecycle() {
             .unwrap(),
         retained_rest
     );
+    // Resolve a retained filename before this child has ever been listed.
+    let cold_child = boxed_fixture(|| {
+        reader.lookup(ViewLookupRequest {
+            view: definition.identity.clone(),
+            directory: unopened_child.clone(),
+            generation: plan.generation.clone(),
+            name: "original.jpg".into(),
+        })
+    })
+    .await
+    .unwrap()
+    .entry
+    .unwrap();
+    assert_eq!(cold_child.name, "original.jpg");
     // This child was never visited before the live edit or database reopen.
     let child =
         boxed_fixture(|| reader.page(request(&plan, unopened_child.clone(), String::new(), 128)))
             .await
             .unwrap();
     assert_eq!(child.entries.len(), 1);
+    assert_eq!(child.entries[0], cold_child);
     assert!(child.read_only);
     match &child.entries[0].identity {
         EntryIdentity::Representation {

@@ -492,7 +492,10 @@ impl Budget {
             ItemPredicate::Not { predicate } => self.predicate(predicate, depth + 1)?,
             ItemPredicate::Filter { filter } => self.filter(filter)?,
             ItemPredicate::Ids { ids } => self.ids(ids.len())?,
-            ItemPredicate::Title { .. } | ItemPredicate::PropertyState { .. } => {
+            ItemPredicate::Title { .. }
+            | ItemPredicate::FileHash { .. }
+            | ItemPredicate::PathLeaf { .. }
+            | ItemPredicate::PropertyState { .. } => {
                 self.scalars += 1;
             }
             ItemPredicate::Scope { .. } => {}

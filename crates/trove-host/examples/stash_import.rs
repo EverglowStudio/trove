@@ -75,6 +75,8 @@ enum Command {
     },
     #[command(about = "核对全部已导入元数据、评分和文件来源")]
     Audit,
+    #[command(about = "补全图库空白标题、索引视图原文件名并审计；保留非空标题，不导入字节")]
+    RepairTitles,
     #[command(about = "完整审计、正常关闭、严格重开后再次审计")]
     Reopen,
     #[command(about = "显式映射源文件，经正式 Management/provider 导入 CAS 并读回核验")]
@@ -120,6 +122,7 @@ impl Command {
             Self::Import => "import",
             Self::Adopt { .. } => "adopt",
             Self::Audit => "audit",
+            Self::RepairTitles => "repair-titles",
             Self::Reopen => "reopen",
             Self::Bytes(_) => "bytes",
             Self::GalleryBytes(_) => "gallery-bytes",
@@ -215,8 +218,32 @@ async fn execute(args: &Args, resources: &mut Resources) -> Result<Value> {
     } else {
         None
     };
+    // The explicit repair must precede the resolved-title audit. It only opens
+    // an existing, fingerprint-bound target and shares import's final step.
+    let mut query_index_seconds = None;
+    let mut name_index_seconds = None;
+    let titles = if matches!(args.command, Command::RepairTitles) {
+        let started = Instant::now();
+        metadata::check_receipt(&library.catalog().initialize().await.map_err(|error| {
+            match error.code {
+                weft_core::ErrorCode::ResourceExhausted => Failure("catalog_name_indexes_capacity"),
+                weft_core::ErrorCode::FailedPrecondition => {
+                    Failure("catalog_name_indexes_precondition")
+                }
+                weft_core::ErrorCode::InvalidArgument => Failure("catalog_name_indexes_invalid"),
+                _ => Failure("catalog_name_indexes"),
+            }
+        })?)?;
+        name_index_seconds = Some(started.elapsed().as_secs_f64());
+        let started = Instant::now();
+        target::prepare_query_indexes(&host).await?;
+        query_index_seconds = Some(started.elapsed().as_secs_f64());
+        Some(metadata::repair_titles(source, &library).await?)
+    } else {
+        None
+    };
     let audit = metadata::audit(source, &library, &host.files().owner()).await?;
-    let mut result = json!({"snapshot_sha256":source.snapshot(), "source":stats, "import":imported, "audit":audit.report});
+    let mut result = json!({"snapshot_sha256":source.snapshot(), "source":stats, "import":imported, "query_index_seconds":query_index_seconds, "name_index_seconds":name_index_seconds, "titles":titles, "audit":audit.report});
     match &args.command {
         Command::GalleryBytes(options) => {
             let report = gallery::run(source, &host, &library, options).await?;

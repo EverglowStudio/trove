@@ -19,6 +19,10 @@ use trove_core::library::{
 };
 use weft_core::{client::Client, items::*, service::Owner};
 
+#[path = "titles.rs"]
+mod titles;
+pub use titles::{TitleReport, repair_titles, resolved_title};
+
 pub const RATING: &str = "stash:rating100";
 pub const FILES: &str = "stash:files";
 pub const SNAPSHOT: &str = "stash:snapshot";
@@ -33,6 +37,8 @@ pub fn external(source: &Source, record: &Record) -> ExternalId {
 }
 
 pub fn mutation(source: &Source, record: &Record) -> Result<ItemMutation> {
+    // Source Create receipts bind this exact raw payload. Final title resolution
+    // is a separate SetTitle step shared by imports and explicit metadata repair.
     let title = record.title.clone().unwrap_or_default();
     if title.len() > MAX_ITEM_TITLE_BYTES || title.contains('\0') {
         return Err(Failure("source_title_capacity"));
@@ -113,6 +119,7 @@ pub struct ImportReport {
     pub created: u64,
     pub reused: u64,
     pub commands: u64,
+    pub titles: TitleReport,
     pub elapsed_ns: u64,
 }
 
@@ -169,6 +176,7 @@ pub async fn import(source: &Source, library: &Library) -> Result<ImportReport> 
             after = records.last().ok_or(Failure("source_page"))?.id;
         }
     }
+    report.titles = repair_titles(source, library).await?;
     source.check()?;
     report.elapsed_ns = elapsed_ns(started);
     Ok(report)
@@ -250,13 +258,13 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
                 if entity == Entity::Scene && record.rating.is_some_and(|rating| rating >= 60) {
                     video_source.insert(record.id, record.rating.ok_or(Failure("source_rating"))?);
                 }
-                let ItemMutation::Create {
-                    title, properties, ..
-                } = mutation(source, record)?
-                else {
+                let ItemMutation::Create { properties, .. } = mutation(source, record)? else {
                     return Err(Failure("record_mapping"));
                 };
-                if expected.insert(record.key(), (title, properties)).is_some() {
+                if expected
+                    .insert(record.key(), (resolved_title(record)?, properties))
+                    .is_some()
+                {
                     return Err(Failure("source_duplicate"));
                 }
             }

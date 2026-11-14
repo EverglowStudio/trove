@@ -2,20 +2,20 @@
 use crate::library::catalog::facts::{
     MediaRole, PresentationFacts, TimeFact, TimePrecision, TimeValue, ZoneOrigin,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
 use weft_core::ConnectError;
-
-const MAX_NAME_BYTES: usize = 255;
-const RESERVED: &str = ".weft-publish-";
-const ESCAPED_RESERVED: &str = ".weft-publish~-";
 
 /// Render a reversible directory component. Duplicate allocation belongs to
 /// the view executor, which checks a complete bounded sibling name bucket.
 pub fn directory_component(value: &str) -> Result<String, ConnectError> {
     super::readable_names::component(value)
+}
+
+/// Escape one file label reversibly, retaining its extension when shortened.
+/// Sibling ordinals are assigned by the executor, never by this pure helper.
+pub fn file_component(value: &str) -> Result<String, ConnectError> {
+    super::file_names::component(value)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,67 +191,6 @@ fn extension(facts: &NameFacts) -> Option<String> {
     }
 }
 
-/// Mirrors the mount presentation namespace's NFC, escaped '~', reserved
-/// publication marker and UTF-8 component budget. Always uses the *complete*
-/// UUID, so sibling discovery/order can never rename a previously returned row.
-pub fn stable_name(value: &str, id: &str) -> Result<String, ConnectError> {
-    stable_suffix_name(value, &canonical_uuid(id)?.simple().to_string())
-}
-
-/// Assertion lookup needs both the selected anchor and the terminal Edge.
-pub fn stable_pair_name(value: &str, unit: &str, edge: &str) -> Result<String, ConnectError> {
-    stable_suffix_name(
-        value,
-        &format!(
-            "{}-{}",
-            canonical_uuid(unit)?.simple(),
-            canonical_uuid(edge)?.simple()
-        ),
-    )
-}
-
-pub fn name_pair_identity(name: &str) -> Result<(String, String), ConnectError> {
-    let suffix = name_suffix(name)?;
-    let (unit, edge) = suffix
-        .split_once('-')
-        .ok_or_else(|| invalid("invalid assertion identity"))?;
-    Ok((uuid_suffix(unit)?, uuid_suffix(edge)?))
-}
-
-/// A source occurrence keeps its complete Source, Path and terminal Edge UUIDs.
-/// Pack all 48 bytes into one canonical, unpadded URL-safe Base64 suffix.
-pub fn stable_occurrence_name(
-    value: &str,
-    source: &str,
-    path: &str,
-    edge: &str,
-) -> Result<String, ConnectError> {
-    let mut bytes = [0_u8; 48];
-    for (chunk, id) in bytes.chunks_exact_mut(16).zip([source, path, edge]) {
-        chunk.copy_from_slice(canonical_uuid(id)?.as_bytes());
-    }
-    stable_suffix_name(value, &URL_SAFE_NO_PAD.encode(bytes))
-}
-
-pub fn name_occurrence_identity(name: &str) -> Result<(String, String, String), ConnectError> {
-    let suffix = name_suffix(name)?;
-    if suffix.len() != 64 {
-        return Err(invalid("invalid source occurrence identity"));
-    }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(suffix)
-        .map_err(|_| invalid("invalid source occurrence identity"))?;
-    if bytes.len() != 48 {
-        return Err(invalid("invalid source occurrence identity"));
-    }
-    let id = |range: std::ops::Range<usize>| {
-        uuid::Uuid::from_slice(&bytes[range])
-            .map(|id| id.to_string())
-            .map_err(|_| invalid("invalid source occurrence identity"))
-    };
-    Ok((id(0..16)?, id(16..32)?, id(32..48)?))
-}
-
 /// Uses the shared EAV scalar encoding, including its signed/unsigned integer
 /// domain and canonical float zero. The hash covers value_data, not JSON.
 pub fn scalar_identity(
@@ -291,71 +230,6 @@ pub fn scalar_identity(
         kind.into(),
         blake3::hash(data.as_bytes()).to_hex().to_string(),
     ))
-}
-
-fn stable_suffix_name(value: &str, suffix: &str) -> Result<String, ConnectError> {
-    let normalized: String = value
-        .nfc()
-        .map(|ch| if ch == '/' || ch == '\0' { '_' } else { ch })
-        .collect();
-    let normalized = if normalized.is_empty() || normalized == "." || normalized == ".." {
-        "unknown"
-    } else {
-        &normalized
-    };
-    let max = MAX_NAME_BYTES - 1 - suffix.len();
-    let (mut base, rest) = match normalized.strip_prefix(RESERVED) {
-        Some(rest) => (ESCAPED_RESERVED.to_owned(), rest),
-        None => (String::new(), normalized),
-    };
-    for ch in rest.chars() {
-        let size = if ch == '~' { 2 } else { ch.len_utf8() };
-        if base.len() + size > max {
-            break;
-        }
-        base.push(ch);
-        if ch == '~' {
-            base.push('~');
-        }
-    }
-    Ok(format!("{base}~{suffix}"))
-}
-
-/// Lookup resolves the identity suffix, then recomputes and compares the whole
-/// name in the same generation. A guessed suffix cannot bypass the view query.
-pub fn name_identity(name: &str) -> Result<String, ConnectError> {
-    uuid_suffix(name_suffix(name)?)
-}
-
-fn name_suffix(name: &str) -> Result<&str, ConnectError> {
-    if name.len() > MAX_NAME_BYTES
-        || name.contains(['/', '\0'])
-        || name.nfc().collect::<String>() != name
-    {
-        return Err(invalid("invalid view component"));
-    }
-    let (base, suffix) = name
-        .rsplit_once('~')
-        .ok_or_else(|| invalid("view name has no identity"))?;
-    if base.chars().rev().take_while(|c| *c == '~').count() % 2 != 0 {
-        return Err(invalid("invalid view identity suffix"));
-    }
-    Ok(suffix)
-}
-
-fn hex_lower(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn uuid_suffix(suffix: &str) -> Result<String, ConnectError> {
-    if suffix.len() != 32 || !hex_lower(suffix) {
-        return Err(invalid("invalid view identity suffix"));
-    }
-    uuid::Uuid::parse_str(suffix)
-        .map(|id| id.to_string())
-        .map_err(|_| invalid("invalid view identity suffix"))
 }
 
 pub(crate) fn canonical_uuid(id: &str) -> Result<uuid::Uuid, ConnectError> {

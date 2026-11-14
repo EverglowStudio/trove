@@ -243,6 +243,7 @@ pub(crate) fn child_key(
     value: GroupValue,
     next: &Node,
 ) -> DirectoryKey {
+    let next = group_next(next, &value);
     let mut groups = parent.groups.clone();
     if matches!(&value, GroupValue::SourcePath { .. })
         && groups.last().is_some_and(|group| {
@@ -261,6 +262,33 @@ pub(crate) fn child_key(
         node: next.id.clone(),
         groups,
     }
+}
+
+/// Unknown has no year/month/day subdivisions. Its selected-member constraint
+/// remains on the consumed calendar binding, while its visible directory opens
+/// the first non-calendar operation. Key construction and resolution share this
+/// traversal so a cold/retained lookup cannot request Month(parent=Unknown).
+pub(crate) fn group_next<'a>(mut next: &'a Node, value: &GroupValue) -> &'a Node {
+    if matches!(
+        value,
+        GroupValue::Date {
+            key: DateGroupKey::Unknown
+        }
+    ) {
+        while let Operation::Group {
+            key: Grouping::Calendar { .. },
+            next: child,
+            ..
+        }
+        | Operation::OptionalLevel {
+            key: Grouping::Calendar { .. },
+            next: child,
+        } = &next.operation
+        {
+            next = child;
+        }
+    }
+    next
 }
 
 pub(crate) fn predicate_and(left: ItemPredicate, right: ItemPredicate) -> ItemPredicate {

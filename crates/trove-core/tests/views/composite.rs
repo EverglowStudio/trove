@@ -155,6 +155,9 @@ async fn pair_pages(views: &Views<'_, Library>, plan: &ViewPlan) -> Vec<ViewEntr
     assert_eq!(second.entries.len(), 1);
     assert!(!second.has_more);
     let rows = vec![first.entries[0].clone(), second.entries[0].clone()];
+    let together = page(views, plan, key.clone(), String::new(), 2).await;
+    assert!(!together.has_more);
+    assert_eq!(together.entries, rows);
     assert_ne!(rows[0].identity, rows[1].identity);
     assert_ne!(rows[0].name, rows[1].name);
     assert!(
@@ -314,8 +317,8 @@ async fn direct_representation_fixture() {
     let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
     let rows = pair_pages(&views, &plan).await;
-    assert!(rows[0].name.starts_with("0001.jpg~"));
-    assert!(rows[1].name.starts_with("0002.jpg~"));
+    assert_eq!(rows[0].name, "0001.jpg");
+    assert_eq!(rows[1].name, "0002.jpg");
     assert!(
         rows.iter()
             .all(|row| row.field_used.as_deref() == Some("binding_imported"))
@@ -440,10 +443,11 @@ async fn direct_occurrence_fixture() {
     let views = Views::new(&library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
     let rows = pair_pages(&views, &plan).await;
+    let mut source_order = [ids["civil"].clone(), ids["instant"].clone()];
+    source_order.sort();
     let sources = rows
         .iter()
         .map(|row| {
-            assert!(row.name.starts_with("leaf.jpg~"));
             assert_eq!(row.field_used.as_deref(), Some("first_import"));
             match &row.identity {
                 EntryIdentity::Occurrence {
@@ -456,6 +460,14 @@ async fn direct_occurrence_fixture() {
                     assert_eq!(path, &ids["path"]);
                     assert_eq!(file, &ids["file"]);
                     assert_eq!(components.join("/"), raw);
+                    assert_eq!(
+                        row.name,
+                        if source == &source_order[0] {
+                            "leaf.jpg"
+                        } else {
+                            "leaf (2).jpg"
+                        }
+                    );
                     source.clone()
                 }
                 _ => panic!("expected source-owned occurrence"),

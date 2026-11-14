@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn date_type_video_uses_binding_filename_and_identity_without_neighbor_source_labels() {
@@ -88,6 +89,7 @@ async fn date_type_video_names_fixture() {
     for (key, role, original) in [
         ("first", MediaRole::Primary, Some("clip.mp4")),
         ("second", MediaRole::Primary, Some("clip.mp4")),
+        ("third", MediaRole::Primary, Some("clip.mp4")),
         ("unknown", MediaRole::Attachment, None),
         ("cover", MediaRole::Cover, Some("cover.jpg")),
     ] {
@@ -115,7 +117,11 @@ async fn date_type_video_names_fixture() {
             .unwrap(),
         ));
     }
-    library.apply("links".into(), None, links).await.unwrap();
+    let edges = library
+        .apply("links".into(), None, links)
+        .await
+        .unwrap()
+        .created_edges;
     let views = library.views().unwrap();
     let plan = views.open(&presets::date_type().identity).await.unwrap();
     let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
@@ -136,57 +142,51 @@ async fn date_type_video_names_fixture() {
             .find(|entry| entry.name == "video")
             .unwrap(),
     );
-    let mut after = String::new();
-    let mut names = BTreeSet::new();
-    let mut originals = Vec::new();
-    loop {
-        let next = page(&views, &plan, video.clone(), after.clone(), 1).await;
-        for entry in &next.entries {
-            let EntryIdentity::Representation {
-                work,
-                artifact,
+    let mut duplicate_bindings = ["first", "second", "third"].map(|key| edges[key].clone());
+    duplicate_bindings.sort();
+    let mut expected = ["clip.mp4", "clip (2).mp4", "clip (3).mp4"]
+        .into_iter()
+        .zip(duplicate_bindings)
+        .collect::<BTreeMap<_, _>>();
+    expected.insert("unknown-file", edges["unknown"].clone());
+    // Resolve every filename before the video directory has been listed.
+    let mut cold = BTreeMap::new();
+    for (name, binding) in expected {
+        let entry = readable::lookup(&views, &plan, video.clone(), name).await;
+        assert_eq!(entry.name, name);
+        assert_eq!(
+            entry.identity,
+            EntryIdentity::Representation {
+                work: ids["work"].clone(),
+                artifact: ids["artifact"].clone(),
                 binding,
-                file,
-            } = &entry.identity
-            else {
-                panic!("expected binding, not a synthetic Source");
-            };
-            assert_eq!(work, &ids["work"]);
-            assert_eq!(artifact, &ids["artifact"]);
-            assert_eq!(file, &ids["file"]);
-            let original = if entry.name.starts_with("clip.mp4~") {
-                "clip.mp4"
-            } else {
-                "unknown-file"
-            };
-            assert_eq!(
-                entry.name,
-                stable_pair_name(original, work, binding).unwrap()
-            );
-            originals.push(original);
-            assert!(names.insert(entry.name.clone()));
-            assert_eq!(
-                boxed_fixture(|| views.lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: video.clone(),
-                    generation: plan.generation.clone(),
-                    name: entry.name.clone(),
-                }))
-                .await
-                .unwrap()
-                .entry
-                .as_ref(),
-                Some(entry)
-            );
-        }
-        if !next.has_more {
-            break;
-        }
-        assert_ne!(next.through, after);
-        after = next.through;
+                file: ids["file"].clone(),
+            }
+        );
+        assert!(matches!(entry.target, ViewTarget::File { .. }));
+        cold.insert(name.to_owned(), entry);
     }
-    originals.sort();
-    assert_eq!(originals, vec!["clip.mp4", "clip.mp4", "unknown-file"]);
+    for limit in [1, 2] {
+        let first = page(&views, &plan, video.clone(), String::new(), limit).await;
+        assert_eq!(first.entries.len(), limit as usize);
+        assert!(first.has_more);
+        assert_eq!(
+            readable::entries(&views, &plan, video.clone(), limit).await,
+            cold
+        );
+    }
+    assert!(
+        boxed_fixture(|| views.lookup(ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: video,
+            generation: plan.generation.clone(),
+            name: "clip.mp4 (2)".into(),
+        }))
+        .await
+        .unwrap()
+        .entry
+        .is_none()
+    );
     drop(views);
     drop(library);
     owner.close().await.unwrap();

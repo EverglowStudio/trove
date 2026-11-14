@@ -121,6 +121,11 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
     let saved = saved_plan(&plan, &plan.root).unwrap();
     let input = retain(&owner, &library, "old-derived-generation").await;
     let namespace = Namespace::new(owner.clone());
+    let hits = |namespace: &Namespace| {
+        namespace
+            .page_hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     let prepared = namespace.prepare(&saved, &input).await.unwrap();
     let binding = DerivedBinding {
         generation_id: uuid::Uuid::new_v4().to_string(),
@@ -132,7 +137,86 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
         .await
         .unwrap();
     assert!(first.has_more);
-    assert!(first.entries[0].name.starts_with("alpha~"));
+    assert_eq!(first.entries[0].name, "alpha");
+    let before = hits(&namespace);
+    assert_eq!(
+        namespace
+            .page(&binding, &binding.plan.root, "", 1)
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(hits(&namespace), before + 1);
+
+    let before = hits(&namespace);
+    let both = namespace
+        .page(&binding, &binding.plan.root, "", 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        both.entries
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta"]
+    );
+    assert!(!both.has_more);
+    assert_eq!(hits(&namespace), before, "changing only limit must miss");
+
+    // Change one key component at a time, without moving the item version.
+    let peer = retain(&owner, &library, "peer-derived-generation").await;
+    assert_eq!(peer.version, input.version);
+    assert_ne!(peer.retention_id, input.retention_id);
+    for distinct in [
+        DerivedBinding {
+            generation_id: uuid::Uuid::new_v4().to_string(),
+            ..binding.clone()
+        },
+        DerivedBinding {
+            input: peer.clone(),
+            ..binding.clone()
+        },
+    ] {
+        let page = namespace
+            .page(&distinct, &binding.plan.root, "", 1)
+            .await
+            .unwrap();
+        assert_eq!(page.entries, first.entries);
+        assert!(page.has_more);
+        assert_eq!(
+            hits(&namespace),
+            before,
+            "a different generation or token must miss"
+        );
+    }
+    release(&owner, peer).await;
+
+    // Keep the warm request's generation, token and digest. Neither arbitrary
+    // program bytes nor a changed boundary/directory may recover its page.
+    let mut altered = binding.clone();
+    let mut changed_program = plan.clone();
+    changed_program.definition.order.clear();
+    altered.plan.bytes = serde_json::to_vec(&changed_program).unwrap();
+    let mut wrong_key = plan.root.clone();
+    wrong_key.node = "missing-node".into();
+    let outside = DerivedDirectory {
+        key: serde_json::to_vec(&wrong_key).unwrap(),
+    };
+    let mut wrong_boundary = binding.clone();
+    wrong_boundary.plan.root = outside.clone();
+    for (bad_binding, requested) in [
+        (&altered, &binding.plan.root),
+        (&wrong_boundary, &binding.plan.root),
+        (&binding, &outside),
+    ] {
+        for _ in 0..2 {
+            assert!(matches!(
+                namespace.page(bad_binding, requested, "", 1).await,
+                Err(CatalogError::Invalid)
+            ));
+        }
+    }
+    assert_eq!(hits(&namespace), before);
     // A new definition version has a new digest but the same typed
     // directory identity. Both saved plans remain readable on their own input.
     {
@@ -157,7 +241,7 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
             .page(&binding2, &binding2.plan.root, "", 1)
             .await
             .unwrap();
-        assert!(page2.entries[0].name.starts_with("v2 alpha~"));
+        assert_eq!(page2.entries[0].name, "v2 alpha");
         assert_eq!(
             namespace
                 .page(&binding, &binding.plan.root, "", 1)
@@ -221,12 +305,26 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
             .unwrap()
             .is_none()
     );
+    let before = hits(&namespace);
     let rest = namespace
         .page(&binding, &binding.plan.root, &first.through, 1)
         .await
         .unwrap();
-    assert!(rest.entries[0].name.starts_with("beta~"));
+    assert_eq!(rest.entries[0].name, "beta");
     assert!(!rest.has_more);
+    assert_eq!(
+        hits(&namespace),
+        before,
+        "changing only the cursor must miss"
+    );
+    assert_eq!(
+        namespace
+            .page(&binding, &binding.plan.root, &first.through, 1)
+            .await
+            .unwrap(),
+        rest
+    );
+    assert_eq!(hits(&namespace), before + 1);
 
     let new_input = retain(&owner, &library, "new-derived-generation").await;
     // prepare only changes the bound input version of this saved plan; it does
@@ -265,6 +363,33 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
         namespace.prepare(&invalid, &input).await,
         Err(CatalogError::Invalid)
     ));
+    let empty_query = QueryRegistry::new(vec![QuerySpec {
+        identity: definition.query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::Title {
+            value: "not in the fixture".into(),
+            prefix: false,
+        }
+        .into(),
+        result_unit: ResultUnit::Artifact,
+    }])
+    .unwrap();
+    let empty_views = Views::new(&library, empty_query, vec![definition.clone()]).unwrap();
+    let empty_plan = empty_views.open(&definition.identity).await.unwrap();
+    let empty = DerivedBinding {
+        plan: saved_plan(&empty_plan, &empty_plan.root).unwrap(),
+        ..next
+    };
+    let before = hits(&namespace);
+    for _ in 0..2 {
+        let page = namespace
+            .page(&empty, &empty.plan.root, "", 1)
+            .await
+            .unwrap();
+        assert!(page.entries.is_empty() && !page.has_more);
+    }
+    assert_eq!(hits(&namespace), before, "empty pages are not cached");
+    drop(empty_views);
     assert_eq!(binding.input.retention_id, input.retention_id);
     release(&owner, new_input).await;
     drop(namespace);
@@ -280,6 +405,19 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
             .await
             .unwrap(),
         first
+    );
+    let before = hits(&namespace);
+    assert_eq!(
+        namespace
+            .page(&binding, &binding.plan.root, "", 1)
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        hits(&namespace),
+        before + 1,
+        "prove this retained page is hot before release"
     );
     release(&reopened, input).await;
     assert!(matches!(
