@@ -463,9 +463,8 @@ mount UUID, volume name, uid/gid, catalog/cache/writeback limits and an existing
 empty mount directory owned by the current effective user. The directory must
 be absolute, canonical, UTF-8 and outside the library root; spaces are supported.
 It is neither created nor deleted by the mount runtime. `app_id` is fixed to
-`trove`. The optional remote client is an explicitly authenticated existing
-Rust connection. CLI mounts currently use local versions; they do not invent
-remote pairing or select a network source.
+`trove`. The optional read peer is supplied explicitly. Without a remote read mapping,
+the daemon mounts local versions only.
 
 The same `FileHost`, Owner and CAS are used by management, reads and the mount.
 `FileHost::initialize_mount` / `open_mount` compose the shared mount catalog catalog, fixed-version read cache
@@ -590,10 +589,85 @@ later selection fails.
 Startup publication errors, signals and host failures all await normal close,
 retaining both the operation and cleanup errors.
 
+### Daily Mac: local library and CAS, remote reads
+
+Both `mount` and `mount-init` accept `--remote-read-config /absolute/path/read.json`.
+Supply the two identities explicitly in this private mapping (placeholders
+below; use the original values without converting punctuation or generating IDs):
+
+```json
+{
+  "local_workspace_id": "<existing Item workspace from --workspace-id>",
+  "remote_workspace_id": "<NAS PeerScope workspace>",
+  "expected_node_id": "<existing NAS node ID>",
+  "pair_file": "/absolute/private/path/nas-peer.json"
+}
+```
+
+The local Item workspace, including a `file-store:` prefix when present, must
+match `--workspace-id` byte for byte. A mismatch stops before opening the
+referenced Pair file, credentials or library. Only the remote workspace uses
+PeerScope grammar. The [ordinary Pair file](src/bin/trove-nas-mount/README.md)
+must specify that exact remote workspace, an HTTPS origin, a nonempty trusted
+PEM and a separate bearer token file. Keep all four files on the Mac and use
+absolute paths to regular files. Neither JSON file nor the token may have group
+or other permissions (`0400` works).
+
+The daemon validates the mapping, HTTPS origin, trust certificate and token
+locally before opening the library. Startup, browsing the six saved Views and
+reading locally available data need no connection to the NAS. On a remote block
+cache miss, Weft checks the peer's identity over the authenticated connection
+before requesting bytes. An unreachable peer, denial or identity mismatch
+fails that read; local metadata remains available. The mount and daemon share
+one read peer, which the daemon closes after the host drains. The mapping does
+not rewrite local Item keys, persist a Pair, start metadata sync or select files
+for download. Omitting the flag keeps the ordinary local read path.
+
+After a clean unmount and full host close, keep the same local data root,
+SQLite library, mount storage and original mount arguments, including the
+workspace, root Item, mount ID and all six existing View selections. For the
+existing domain use `mount`; `mount-init` is only for a new domain. Select a
+separate private, initially empty CAS directory on a verified local Mac volume.
+Do not use a network mount, a symlink to one, or copy the NAS objects. Retain
+the local `mount-cache` format and `mount-dirty` ownership; resolve pending
+writes or recoveries against their original store before switching. For example,
+with the original mount and View arguments already in the shell's positional
+parameters:
+
+```sh
+trove-daemon --data-root "$MAC_LIBRARY" --cas-root "$MAC_CAS" mount \
+  --remote-read-config "$READ_CONFIG" "$@"
+```
+
+The file host opens only the CAS supplied for this invocation. On a missing
+local object it reads the pinned version through the bounded Mac block cache
+and HTTPS peer. A local size conflict, corrupt object, TLS failure or server
+error is reported; none triggers an NFS lookup or an insecure retry. Starting
+with no local media does not mean zero cached bytes after a read. Listing the
+six roots does not establish a remote byte read; an approved, cold non-media
+fixture can verify range delivery separately without opening any media.
+
+The Stash importer's `stash-import.json` is a different contract: it records
+the canonical CAS path and external mode as well as snapshot, node, workspace
+and space epoch. Importer reopen validates the original binding; `adopt` can
+only retry that same binding. There is no in-place importer rebind. Leave the
+marker intact. The ordinary daemon takes `--cas-root` explicitly and does not
+read or migrate that marker. This changes only the daemon's operational CAS;
+it does not establish a new import identity or move the old objects. Do not
+run importer reopen/audit against an old NFS binding as a startup check. If
+the import workflow itself must recognize the new binding, stop: this switch
+is not a substitute for a supported migration.
+
 ## Prepared mount verification
 
 The daemon unit contracts cover global CAS selection, both mount commands,
 multiple View selections, name/UUID validation and stable publication identities.
+The macOS `remote_read_tests` validate both commands with local credential files
+and a loopback socket that records unexpected connections. The
+`mount::tests::offline` contracts use a temporary library to reopen and page
+six retained saved Views (including the selected subdirectories) and exercise
+real file-host directory pages during and after a failed cold read. Neither
+contract attaches an OS volume or needs media or a NAS.
 The external-CAS subprocess contract uses real SQLite/CAS and normal daemon
 signal shutdown. The separately ignored SavedView contract requires the enabled
 production `weftfs` extension and `TROVE_DAEMON_VIEW_RUN_ROOT` pointing at an

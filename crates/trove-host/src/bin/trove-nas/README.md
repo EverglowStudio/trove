@@ -314,3 +314,35 @@ cargo test --locked -p trove-host --features nas --test nas_management_auth_cont
   real_nas_tls_keeps_library_pair_and_management_authority_separate \
   -- --exact --ignored --test-threads=1
 ```
+
+### Serving a shared file-store object library
+
+Keep the NAS database and role state on local storage. Initialize the role
+once in its own PostgreSQL database and data root. A SQLite backup on the SSD
+remains a SQLite backup. A client with an existing local Item version can ask
+the authenticated FileService for the bytes without syncing Items to PostgreSQL.
+
+Configure two read-only bind mounts under the initialized role root:
+
+| Host directory | Role directory |
+| --- | --- |
+| The authoritative file-store objects | `cas/objects` |
+| The manifests admitted for this library | `cas/manifests` |
+
+Leave locks, staging and progress in the role's private writable root. Restrict
+the listener to the intended LAN address. Give it its own certificate and
+bearer; keep PostgreSQL off host ports. The FileService bearer is not a per-object
+ACL. Admit only the exact hashes and sizes referenced by the chosen library.
+
+Both stores address bodies by whole-file BLAKE3. A verified Weft body can be
+published by a no-replace hard link on the same filesystem. If another inode
+already occupies the name, verify its contents, not just its size. A bare
+file-store object also needs a verified `WEFTFL02` chunk manifest. Preparing
+one version does not prepare the rest of a disk. Retain the sources until the
+authoritative names have been verified. Neither reader may unlink shared bodies
+based on its own database alone.
+
+The [Mac daily mount](../../../README.md#daily-mac-local-library-and-cas-remote-reads)
+keeps its local library and Views. Use a local CAS for local work and measure
+a real 206 range with a matching chunk digest and an initially absent Mac cache
+block. A directory listing or an NFS read does not prove the remote byte path.

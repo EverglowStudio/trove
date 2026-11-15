@@ -1,6 +1,9 @@
 #[cfg(unix)]
 #[path = "../cli.rs"]
 mod cli;
+#[cfg(target_os = "macos")]
+#[path = "host_support/mod.rs"]
+pub mod host_support;
 
 #[cfg(unix)]
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]

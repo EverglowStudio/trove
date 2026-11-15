@@ -32,8 +32,8 @@ pub struct Config {
     pub max_realized_entries: u64,
     pub cache: CacheLimits,
     pub writeback: WritebackLimits,
-    /// An explicitly authenticated existing connection for non-local versions.
-    pub remote: Option<weft_core::client::Client>,
+    /// An authenticated peer for non-local fixed versions. Metadata uses the local Owner.
+    pub remote: Option<weft_file_cache::ReadPeer>,
 }
 
 impl Config {

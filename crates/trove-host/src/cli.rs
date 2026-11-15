@@ -1,10 +1,18 @@
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use trove_host::{Config, Error, Result, TroveHost};
+#[cfg(target_os = "macos")]
+use weft_file_cache::ReadPeer;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
 #[path = "cli/plugins.rs"]
 mod plugins;
+#[cfg(target_os = "macos")]
+#[path = "cli/remote_read.rs"]
+mod remote_read;
+#[cfg(all(target_os = "macos", test))]
+#[path = "cli/remote_read_tests.rs"]
+mod remote_read_tests;
 #[cfg(target_os = "macos")]
 #[path = "cli/views.rs"]
 mod views;
@@ -85,6 +93,9 @@ impl Command {
 struct MountArgs {
     #[command(flatten)]
     runtime: RunArgs,
+    /// Private JSON mapping the local Item workspace to an authenticated NAS read peer.
+    #[arg(long, value_name = "FILE")]
+    remote_read_config: Option<PathBuf>,
     /// Existing Item workspace; app_id is always trove.
     #[arg(long)]
     workspace_id: String,
@@ -125,7 +136,16 @@ struct MountArgs {
 
 #[cfg(target_os = "macos")]
 impl MountArgs {
-    fn config(&self) -> trove_host::mount::Config {
+    async fn remote_read(&self) -> crate::host_support::Result<Option<ReadPeer>> {
+        let Some(path) = self.remote_read_config.clone() else {
+            return Ok(None);
+        };
+        let workspace_id = self.workspace_id.clone();
+        tokio::task::spawn_blocking(move || remote_read::read(&path, &workspace_id).map(Some))
+            .await?
+    }
+
+    fn config(&self, remote: Option<&ReadPeer>) -> trove_host::mount::Config {
         trove_host::mount::Config {
             workspace_id: self.workspace_id.clone(),
             root_item_id: self.root_item_id.clone(),
@@ -145,9 +165,18 @@ impl MountArgs {
                 max_sessions: self.write_sessions,
                 max_operations_per_session: self.write_operations,
             },
-            remote: None,
+            remote: remote.cloned(),
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DaemonError {
+    #[error(transparent)]
+    Host(#[from] Error),
+    #[cfg(target_os = "macos")]
+    #[error("remote read configuration: {0}")]
+    RemoteRead(#[from] crate::host_support::Error),
 }
 
 pub async fn main() -> ExitCode {
@@ -156,7 +185,11 @@ pub async fn main() -> ExitCode {
         Err(error) => {
             // Never print provider context, database URLs or executable arguments.
             eprintln!("Trove host failed: {error}");
-            report_cleanup_causes(&error, 0);
+            match &error {
+                DaemonError::Host(error) => report_cleanup_causes(error, 0),
+                #[cfg(target_os = "macos")]
+                DaemonError::RemoteRead(_) => {}
+            }
             ExitCode::FAILURE
         }
     }
@@ -188,16 +221,46 @@ fn report_file_cleanup_causes(error: &weft_file_host::Error, depth: usize) {
         report_file_cleanup_causes(cleanup, depth + 1);
     }
 }
-async fn execute(args: Args) -> Result<()> {
+async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
+    // Install handlers before reading the peer or opening the library. A signal
+    // during bounded startup stays queued for the normal close path.
+    use tokio::signal::unix::{SignalKind, signal};
+    let interrupt = signal(SignalKind::interrupt()).map_err(Error::from)?;
+    let terminate = signal(SignalKind::terminate()).map_err(Error::from)?;
+    #[cfg(target_os = "macos")]
+    let remote = match args.command.mount() {
+        Some((options, _)) => options.remote_read().await?,
+        None => None,
+    };
+    let result = run(
+        args,
+        interrupt,
+        terminate,
+        #[cfg(target_os = "macos")]
+        remote.as_ref(),
+    )
+    .await
+    .map_err(DaemonError::Host);
+    #[cfg(target_os = "macos")]
+    if let Some(peer) = remote {
+        // Host close has joined unmount and file-cache reads, even on a startup
+        // or signal exit. HTTPS does not support a server cleanup ACK.
+        peer.close().await;
+    }
+    result
+}
+
+async fn run(
+    args: Args,
+    mut interrupt: tokio::signal::unix::Signal,
+    mut terminate: tokio::signal::unix::Signal,
+    #[cfg(target_os = "macos")] remote: Option<&ReadPeer>,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     let views = match args.command.mount() {
         Some((options, _)) => views::parse(&options.views)?,
         None => Vec::new(),
     };
-    // Install signal handlers before opening pools or starting a provider.
-    // A signal during bounded startup stays queued for the normal close path.
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let plugins = match args.command.runtime() {
         Some(runtime) => runtime
             .plugins
@@ -264,8 +327,8 @@ async fn execute(args: Args) -> Result<()> {
                 let status = if let Some((options, initialize)) = command.mount() {
                     let mounted = tokio::select! {
                         result = async {
-                            if initialize { host.initialize_mount(options.config()).await }
-                            else { host.open_mount(options.config()).await }
+                            if initialize { host.initialize_mount(options.config(remote)).await }
+                            else { host.open_mount(options.config(remote)).await }
                         } => result?,
                         result = host.wait_stopped() => return result,
                         _ = interrupt.recv() => return Ok(()),
@@ -341,6 +404,11 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn mount_args(command: &str, extra: &[&str]) -> Args {
+        mount_args_for(command, "views", extra)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn mount_args_for(command: &str, workspace: &str, extra: &[&str]) -> Args {
         Args::try_parse_from(
             [
                 "trove-daemon",
@@ -348,7 +416,7 @@ mod tests {
                 "/private-unused-library",
                 command,
                 "--workspace-id",
-                "views",
+                workspace,
                 "--root-item-id",
                 "11111111-1111-4111-8111-111111111111",
                 "--mount-id",
@@ -413,7 +481,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error,
-            Error::Invalid("--view requires a saved View Item UUID")
+            DaemonError::Host(Error::Invalid("--view requires a saved View Item UUID"))
         ));
         assert!(!error.to_string().contains("private"));
     }

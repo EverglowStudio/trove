@@ -83,7 +83,7 @@ impl Config {
                 max_sessions: self.write_sessions,
                 max_operations_per_session: self.write_operations,
             },
-            remote: Some(remote),
+            remote: Some(remote.into()),
         }
     }
 }

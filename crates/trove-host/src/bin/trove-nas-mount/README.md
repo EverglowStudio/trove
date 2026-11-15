@@ -68,7 +68,7 @@ mount. `pair` strictly reopens that library, saves/starts metadata synchronizati
 receipt means **saved**, not caught up. On both mount commands the explicit Pair
 is saved through the same API, and the role waits for `Owner::item_get` to return
 the existing root folder. It then calls `initialize_mount` or `open_mount`, with
-`mount::Config.remote = Some(Client::peer(...))`. A mounted receipt follows
+`mount::Config.remote = Some(client.into())`. A mounted receipt follows
 TroveHost's real OS mount, ownership check and attachment, not a synthetic probe.
 An unavailable peer/root yields an error or bounded wait, not an empty fake mount.
 

@@ -5,6 +5,7 @@ use std::{path::Path, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod callback_loss;
+mod offline;
 
 fn library(root: &Path) -> crate::Config {
     crate::Config {
