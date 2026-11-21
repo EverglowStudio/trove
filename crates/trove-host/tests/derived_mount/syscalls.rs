@@ -84,18 +84,12 @@ pub fn listing(path: &Path) -> io::Result<BTreeSet<String>> {
     listing_fd(&File::open(path)?)
 }
 
-pub fn stale(error: &io::Error) -> bool {
-    // FSKit invalidDirectoryCookie is 4506 in the target SDK. Never accept EIO.
-    matches!(error.raw_os_error(), Some(libc::ESTALE | 4506))
-}
-
-/// Drain exactly this old OS descriptor. A successful enumeration must contain
-/// the complete original generation; a typed stale errno may end it early.
+/// The retained descriptor must reach EOF with exactly its original members.
 pub fn finish_old(
     directory: &File,
     prefix: Vec<String>,
     expected: &BTreeSet<String>,
-) -> io::Result<Option<i32>> {
+) -> io::Result<()> {
     let mut seen = BTreeSet::new();
     for name in prefix {
         if !expected.contains(&name) || !seen.insert(name) {
@@ -103,18 +97,16 @@ pub fn finish_old(
         }
     }
     for _ in 0..4096 {
-        match chunk(directory) {
-            Err(error) if stale(&error) => return Ok(error.raw_os_error()),
-            Err(error) => return Err(error),
-            Ok(Some(rows)) => {
+        match chunk(directory)? {
+            Some(rows) => {
                 for name in rows {
                     if !expected.contains(&name) || !seen.insert(name) {
                         return Err(io::Error::other("old OS enumeration mixed generations"));
                     }
                 }
             }
-            Ok(None) if seen == *expected => return Ok(None),
-            Ok(None) => {
+            None if seen == *expected => return Ok(()),
+            None => {
                 return Err(io::Error::other(
                     "old OS enumeration completed incompletely",
                 ));

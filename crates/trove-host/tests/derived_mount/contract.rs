@@ -190,13 +190,27 @@ async fn layout(fixture: &Fixture, count: usize) -> Result<Layout> {
 
 async fn verify_layout(native: &Native, layout: &Layout, count: usize, run: &Path) -> Result<()> {
     let path = native.path.join("stable-list");
-    let root = native.root(&native.current("stable-list").await?).await?;
+    let generation = native.current("stable-list").await?;
+    let public = native
+        .catalog()
+        .await?
+        .lookup(
+            &native.options.catalog.mount_id,
+            generation.parent,
+            "stable-list",
+        )
+        .await?;
+    check(
+        public.kind == weft_mount_catalog::EntryKind::Directory
+            && public.canonical_item_id == generation.binding.generation_id,
+        "public directory did not select the current generation",
+    )?;
     let expected = layout.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let metadata = std::fs::symlink_metadata(&path)?;
         check(
-            std::fs::symlink_metadata(&path)?.file_type().is_symlink()
-                && std::fs::read_link(&path)? == Path::new(&root.root.name),
-            "live product boundary did not select the exact lazy root",
+            metadata.is_dir() && metadata.ino() == public.native_incarnation,
+            "live product boundary is not the selected public directory",
         )?;
         let directory = File::open(path)?;
         check(
@@ -273,6 +287,7 @@ async fn enumeration(native: &Native, layout: &Layout) -> Result<Enumeration> {
             through: String::new(),
             limit: 1,
             lease_id: Some(lease.clone()),
+            include_dots: false,
         })
         .await?;
     let path = native.path.join("stable-list");
@@ -311,7 +326,6 @@ async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Re
     )?;
     let mut cursor = old.first.through.clone();
     let mut more = old.first.has_more;
-    let mut was_stale = false;
     for _ in 0..1024 {
         if !more {
             break;
@@ -323,13 +337,9 @@ async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Re
                 through: cursor.clone(),
                 limit: 7,
                 lease_id: Some(old.lease.clone()),
+                include_dots: false,
             })
-            .await;
-        if typed_stale(&page) {
-            was_stale = true;
-            break;
-        }
-        let page = page?;
+            .await?;
         for row in page.entries {
             check(
                 old.allowed.contains(&row.entry.name) && seen.insert(row.entry.name),
@@ -344,7 +354,7 @@ async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Re
         cursor = page.through;
     }
     check(
-        was_stale || (!more && seen == old.allowed),
+        !more && seen == old.allowed,
         "leased enumeration was incomplete",
     )?;
     if old.first.has_more {
@@ -356,6 +366,7 @@ async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Re
                 through: old.first.through,
                 limit: 1,
                 lease_id: None,
+                include_dots: false,
             })
             .await;
         check(
@@ -371,7 +382,7 @@ async fn finish_enumeration(native: &Native, old: Enumeration, run: &Path) -> Re
     record(
         run,
         "old-enumeration",
-        json!({"wire_stale":was_stale,"wire_same_generation_or_stale":true,"os_ok":os_result.is_ok(),"os_stale_errno":os_result.as_ref().ok().copied().flatten(),"lease_ended":ended.is_ok()}),
+        json!({"wire_complete_original_membership":true,"os_complete_original_membership":os_result.is_ok(),"lease_ended":ended.is_ok()}),
     )?;
     os_result?;
     ended
@@ -866,6 +877,7 @@ async fn first_conflict_and_version(
             through: String::new(),
             limit: 1,
             lease_id: Some(lease.clone()),
+            include_dots: false,
         })
         .await?;
     check(
@@ -964,6 +976,7 @@ async fn first_conflict_and_version(
             through: first.through.clone(),
             limit: 1,
             lease_id: None,
+            include_dots: false,
         })
         .await;
     check(
@@ -977,6 +990,7 @@ async fn first_conflict_and_version(
             through: first.through,
             limit: 128,
             lease_id: Some(lease.clone()),
+            include_dots: false,
         })
         .await?;
     check(

@@ -114,6 +114,7 @@ async fn page(
             through: through.into(),
             limit,
             lease_id: None,
+            include_dots: false,
         })
         .await
         .unwrap()
