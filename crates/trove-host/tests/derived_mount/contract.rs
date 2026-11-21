@@ -439,7 +439,7 @@ async fn one_owner(native: &Native, current: &DerivedGeneration, work_name: &str
         .await?
     {
         DirectorySource::Derived { binding, .. } => check(
-            binding == current.binding,
+            *binding == current.binding,
             "lazy descendant acquired or changed its generation token",
         ),
         DirectorySource::Current => Err("lazy descendant fell back to current input".into()),
@@ -952,7 +952,10 @@ async fn first_conflict_and_version(
     else {
         return Err("v2 is not a derived source".into());
     };
-    check(binding == current2.binding, "new calls are not bound to v2")?;
+    check(
+        *binding == current2.binding,
+        "new calls are not bound to v2",
+    )?;
     check(
         native
             .namespace

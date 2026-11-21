@@ -215,7 +215,7 @@ pub async fn exercise(
                 .await?
             {
                 DirectorySource::Derived { binding, .. } => check(
-                    binding == current.binding,
+                    *binding == current.binding,
                     "source descendant changed its saved plan or acquired another token",
                 )?,
                 DirectorySource::Current => {
