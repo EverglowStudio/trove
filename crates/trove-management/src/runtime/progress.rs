@@ -117,20 +117,22 @@ impl ProgressState {
     }
 }
 
-/// One admitted execution, coalesced to at most four updates per second after
-/// its initial snapshot. Drop only drops observation. Re-admission needs a new
+/// Latest state of one admitted execution. A slow reader observes the newest
+/// value. Drop only drops observation. Re-admission needs a new
 /// lookup; neither this stream nor Management stores per-frame history.
 pub struct JobProgressStream {
     latest: watch::Receiver<Projection>,
     done: Option<Completion<Job>>,
     initial: bool,
     terminal: bool,
-    next: tokio::time::Instant,
 }
 
 impl JobProgressStream {
     pub fn latest(&self) -> JobProgress {
-        let mut value = self.latest.borrow().value.clone();
+        self.with_completion(self.latest.borrow().value.clone())
+    }
+
+    fn with_completion(&self, mut value: JobProgress) -> JobProgress {
         if let Some(result) = self
             .done
             .as_ref()
@@ -154,13 +156,11 @@ impl JobProgressStream {
             } else {
                 self.latest.changed().await.ok()?;
             }
-            tokio::time::sleep_until(self.next).await;
         }
         self.initial = false;
-        self.latest.borrow_and_update();
-        let value = self.latest();
+        let value = self.latest.borrow_and_update().value.clone();
+        let value = self.with_completion(value);
         self.terminal = terminal(&value);
-        self.next = tokio::time::Instant::now() + weft_plugin_sdk::PROGRESS_INTERVAL;
         Some(value)
     }
 }
@@ -172,7 +172,6 @@ impl Execution {
             done: Some(self.done.clone()),
             initial: true,
             terminal: false,
-            next: tokio::time::Instant::now(),
         }
     }
 }
@@ -224,7 +223,6 @@ impl Management {
             done: None,
             initial: true,
             terminal: false,
-            next: tokio::time::Instant::now(),
         })
     }
 }
