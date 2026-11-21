@@ -474,7 +474,7 @@ message PluginRegistration {
   bytes browser_credentials_json = 5;
 }
 message PluginKey { string plugin_id = 1; }
-message Plugin { string plugin_id = 1; string artifact = 2; string instance_id = 3; repeated string capabilities = 4; }
+message Plugin { string plugin_id = 1; string artifact = 2; string instance_id = 3; repeated string capabilities = 4; bytes metadata = 5; }
 message Plugins { repeated Plugin plugins = 1; }
 message RouteNode { string id = 1; string name = 2; bool enabled = 3; }
 message RoutePool { string id = 1; repeated string node_ids = 2; string selected_node = 3; }

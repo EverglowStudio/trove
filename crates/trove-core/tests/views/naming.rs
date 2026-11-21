@@ -18,7 +18,7 @@ async fn date_type_video_names_fixture() {
     initialize(&library).await;
     composite::relations(&library, &["file-store:source_artifact"]).await;
     let provider = |key: &str| SourceFacts {
-        provider: Some("channel".into()),
+        provider: Some("stream".into()),
         key: key.into(),
     };
     let ids = library
@@ -122,7 +122,7 @@ async fn date_type_video_names_fixture() {
         .await
         .unwrap()
         .created_edges;
-    let views = library.views().unwrap();
+    let views = library.views_with_providers(&test_providers()).unwrap();
     let plan = views.open(&presets::date_type().identity).await.unwrap();
     let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
     assert_eq!(days.entries.len(), 1);

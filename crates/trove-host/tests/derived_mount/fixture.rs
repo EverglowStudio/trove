@@ -495,7 +495,16 @@ pub async fn child(library: &Library, selection: &Selection, name: &str) -> Resu
 }
 
 pub async fn select(library: &Library, view: ViewRef, names: &[&str]) -> Result<Selection> {
-    let plan = library.views()?.open(&view).await?;
+    select_with_providers(library, view, &[], names).await
+}
+
+pub async fn select_with_providers(
+    library: &Library,
+    view: ViewRef,
+    providers: &[trove_core::library::views::ProviderViewSpec],
+    names: &[&str],
+) -> Result<Selection> {
+    let plan = library.views_with_providers(providers)?.open(&view).await?;
     let mut selection = Selection {
         directory: plan.root.clone(),
         plan,

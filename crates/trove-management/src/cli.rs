@@ -1877,7 +1877,7 @@ mod credential_arguments {
             "--extension-origin",
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "--page-url",
-            "https://provider.example/home",
+            "https://www.gamma.example/home",
             "--browser-id",
             "10000000-0000-4000-8000-000000000001",
             "--tab-id",

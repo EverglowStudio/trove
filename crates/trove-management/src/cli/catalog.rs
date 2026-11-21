@@ -4,14 +4,17 @@ use std::path::PathBuf;
 use trove_core::library::{
     ItemMutation, ItemQuery, ItemRef, Library,
     catalog::{Assertion, ExternalId, Record},
-    views::{ViewLookupRequest, ViewPageRequest, ViewRef},
+    views::{ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewRef},
 };
+use trove_management::{api::Empty, provider_views_from_plugins, rpc};
 use weft_core::client::Client;
 
 #[derive(Args)]
 pub(super) struct CatalogArgs {
     #[arg(long, help = "库的 workspace ID")]
     workspace: String,
+    #[arg(long, help = "可选 management.sock 路径，用于发现已注册插件的视图定义")]
+    management_socket: Option<PathBuf>,
     #[command(subcommand)]
     command: CatalogCommand,
 }
@@ -129,40 +132,99 @@ fn stdin_query() -> Result<ItemQuery, Failure> {
 }
 
 pub(super) async fn run(socket: PathBuf, args: CatalogArgs) -> Result<(), Failure> {
-    let socket = socket
+    let socket_str = socket
         .to_str()
         .ok_or(Failure::Local("socket 路径必须是 UTF-8"))?;
-    let client = Client::unix(socket)?;
+    let client = Client::unix(socket_str)?;
     let library = Library::new(client.clone(), args.workspace);
-    let result = execute(&library, args.command).await;
+    let result = execute(
+        &socket,
+        args.management_socket.as_deref(),
+        &library,
+        args.command,
+    )
+    .await;
     // This client owns local admission and calls, not the daemon's lifetime.
     client.close().await;
     result
 }
 
-async fn execute(library: &Library, command: CatalogCommand) -> Result<(), Failure> {
+async fn query_provider_views(socket: PathBuf) -> Result<Vec<ProviderViewSpec>, Failure> {
+    let client = rpc::connect(socket).await?;
+    match client.list_plugins(Empty::default()).await {
+        Ok(plugins) => provider_views_from_plugins(&plugins.into_owned())
+            .map_err(|_| Failure::Local("已注册插件的 manifest metadata 无效")),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn provider_views(
+    socket: &PathBuf,
+    management_socket: Option<&std::path::Path>,
+) -> Result<Vec<ProviderViewSpec>, Failure> {
+    if let Some(explicit) = management_socket {
+        return query_provider_views(explicit.to_path_buf()).await;
+    }
+    let client = rpc::connect(socket.clone()).await?;
+    match client.list_plugins(Empty::default()).await {
+        Ok(plugins) => provider_views_from_plugins(&plugins.into_owned())
+            .map_err(|_| Failure::Local("已注册插件的 manifest metadata 无效")),
+        Err(error) if error.code == connectrpc::ErrorCode::Unimplemented => {
+            if let Some(sibling) = socket
+                .parent()
+                .map(|dir| dir.join("management.sock"))
+                .filter(|path| path != socket && path.exists())
+            {
+                query_provider_views(sibling).await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn execute(
+    socket: &PathBuf,
+    management_socket: Option<&std::path::Path>,
+    library: &Library,
+    command: CatalogCommand,
+) -> Result<(), Failure> {
     let catalog = library.catalog();
     match command {
-        CatalogCommand::Views => output(&library.views()?.definitions()),
-        CatalogCommand::ViewOpen { view_id, version } => output(
-            &library
-                .views()?
-                .open(&ViewRef {
-                    id: view_id,
-                    version,
-                })
-                .await?,
-        ),
+        CatalogCommand::Views => {
+            let specs = provider_views(socket, management_socket).await?;
+            output(&library.views_with_providers(&specs)?.definitions())
+        }
+        CatalogCommand::ViewOpen { view_id, version } => {
+            let specs = provider_views(socket, management_socket).await?;
+            output(
+                &library
+                    .views_with_providers(&specs)?
+                    .open(&ViewRef {
+                        id: view_id,
+                        version,
+                    })
+                    .await?,
+            )
+        }
         CatalogCommand::ViewPage => {
+            let specs = provider_views(socket, management_socket).await?;
             let request: ViewPageRequest =
                 serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
                     .map_err(|_| Failure::Local("stdin 必须为严格 ViewPageRequest JSON"))?;
-            output(&library.views()?.page(request).await?)
+            output(&library.views_with_providers(&specs)?.page(request).await?)
         }
         CatalogCommand::ViewLookup => {
+            let specs = provider_views(socket, management_socket).await?;
             let request: ViewLookupRequest = serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
                 .map_err(|_| Failure::Local("stdin 必须为严格 ViewLookupRequest JSON"))?;
-            output(&library.views()?.lookup(request).await?)
+            output(
+                &library
+                    .views_with_providers(&specs)?
+                    .lookup(request)
+                    .await?,
+            )
         }
         CatalogCommand::Init => output(&catalog.initialize().await?),
         CatalogCommand::Create { command_id } => {

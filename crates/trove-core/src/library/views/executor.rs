@@ -174,7 +174,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
         );
         if !calendar && !bases.is_empty() {
             let complete = complete
-                && Box::pin(self.complete_name_proof(node, &request.directory, &bases)).await?;
+                && Box::pin(self.complete_name_proof(&plan, node, &request.directory, &bases))
+                    .await?;
             if complete {
                 for (base, slots) in &bases {
                     // Use the cold allocator, but retain the listing's display order.
@@ -309,6 +310,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
     /// nor that a global namespace-title probe would stay within its budget.
     async fn complete_name_proof(
         &self,
+        plan: &ViewPlan,
         node: &Node,
         directory: &DirectoryKey,
         bases: &BTreeMap<String, Vec<usize>>,
@@ -383,7 +385,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 return Ok(false);
             }
             for base in bases.keys() {
-                let candidates = file_names::candidates(base, template, context)?;
+                let candidates = file_names::candidates_with(
+                    base,
+                    template,
+                    context,
+                    &plan.definition.providers,
+                )?;
                 if candidates.is_empty()
                     || candidates.iter().any(|candidate| {
                         candidate.leaf.as_ref().is_some_and(|(leaf, prefix)| {
@@ -546,6 +553,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             Operation::PreserveSourceTree { source, name } => {
                 Box::pin(self.source_name_bucket(
+                    plan,
                     directory,
                     node,
                     &selection,
@@ -574,6 +582,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
     async fn source_name_bucket(
         &self,
+        plan: &ViewPlan,
         directory: &DirectoryKey,
         node: &Node,
         selection: &Selection,
@@ -618,13 +627,26 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 .await?
         };
         let mut entries = BTreeMap::new();
-        for entry in source_entries(rows, directory, node, source, name, position)? {
+        for entry in source_entries(
+            rows,
+            directory,
+            node,
+            source,
+            name,
+            position,
+            &plan.definition.providers,
+        )? {
             let identity = serde_json::to_string(&entry.identity)
                 .map_err(|_| plan::invalid("entry identity encoding"))?;
             entries.insert(identity, entry);
         }
         if let Some(position) = position {
-            let mut candidates = file_names::candidates(base, name, file_names::Context::Source)?;
+            let mut candidates = file_names::candidates_with(
+                base,
+                name,
+                file_names::Context::Source,
+                &plan.definition.providers,
+            )?;
             for candidate in &mut candidates {
                 if let Some((leaf, prefix)) = candidate.leaf.take() {
                     let mut components = position.components.clone();
@@ -656,9 +678,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 if page.has_more {
                     return Err(name_capacity());
                 }
-                for entry in
-                    source_entries(page.entries, directory, node, source, name, Some(position))?
-                {
+                for entry in source_entries(
+                    page.entries,
+                    directory,
+                    node,
+                    source,
+                    name,
+                    Some(position),
+                    &plan.definition.providers,
+                )? {
                     let identity = serde_json::to_string(&entry.identity)
                         .map_err(|_| plan::invalid("entry identity encoding"))?;
                     entries.insert(identity, entry);
@@ -684,7 +712,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             file_names::Context::Binding
         };
-        let mut candidates = file_names::candidates(base, name, context)?;
+        let mut candidates =
+            file_names::candidates_with(base, name, context, &plan.definition.providers)?;
         for candidate in &mut candidates {
             if let Some((value, prefix)) = candidate.leaf.take() {
                 candidate.owner = plan::predicate_and(
@@ -710,7 +739,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         readable_names::BUCKET_LIMIT,
                     ))
                     .await?;
-                    (representation_entries(page.entries, name)?, page.has_more)
+                    (
+                        representation_entries(page.entries, name, &plan.definition.providers)?,
+                        page.has_more,
+                    )
                 }
                 Operation::Representations { policy, .. } => {
                     let page = Box::pin(self.reader.bindings(
@@ -721,7 +753,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         readable_names::BUCKET_LIMIT,
                     ))
                     .await?;
-                    (representation_entries(page.entries, name)?, page.has_more)
+                    (
+                        representation_entries(page.entries, name, &plan.definition.providers)?,
+                        page.has_more,
+                    )
                 }
                 Operation::Occurrences { .. } => {
                     let page = Box::pin(self.reader.occurrences(
@@ -732,7 +767,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         readable_names::BUCKET_LIMIT,
                     ))
                     .await?;
-                    (occurrence_entries(page.entries, name)?, page.has_more)
+                    (
+                        occurrence_entries(page.entries, name, &plan.definition.providers)?,
+                        page.has_more,
+                    )
                 }
                 _ => return Err(plan::invalid("expected an assertion leaf")),
             };
@@ -780,13 +818,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     let properties = &facts[&PropertyOwner::Item {
                         id: row.item.id.clone(),
                     }];
-                    (
-                        row.item.id.clone(),
-                        properties
-                            .get(SOURCE_PROVIDER)
-                            .and_then(|v| v.as_str())
-                            .map(str::to_owned),
-                    )
+                    let provider = properties.get(SOURCE_PROVIDER).and_then(|v| v.as_str());
+                    let role = presets::creator_role_for(provider, &plan.definition.providers);
+                    (row.item.id.clone(), role.to_owned())
                 })
                 .collect::<Vec<_>>();
             Some(self.reader.creator_names(selection, &owners).await?)
@@ -805,8 +839,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 naming.creator = creators.get(&row.item.id).ok_or_else(plan::stale)?.clone();
             }
             let rendered = match open {
-                MemberOpen::Directory { .. } => readable_names::render(name, &naming)?,
-                MemberOpen::File => file_names::render(name, &naming)?,
+                MemberOpen::Directory { .. } => {
+                    readable_names::render_with(name, &naming, &plan.definition.providers)?
+                }
+                MemberOpen::File => {
+                    file_names::render_with(name, &naming, &plan.definition.providers)?
+                }
             };
             let (identity, target) = match open {
                 MemberOpen::Directory { next } => {
@@ -859,10 +897,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let predicate = match open {
             MemberOpen::Directory { .. } => readable_names::title_predicate(base, name)?,
             MemberOpen::File => ItemPredicate::Or {
-                predicates: file_names::candidates(base, name, file_names::Context::Member)?
-                    .into_iter()
-                    .map(|candidate| plan::predicate_and(candidate.owner, candidate.file))
-                    .collect(),
+                predicates: file_names::candidates_with(
+                    base,
+                    name,
+                    file_names::Context::Member,
+                    &plan.definition.providers,
+                )?
+                .into_iter()
+                .map(|candidate| plan::predicate_and(candidate.owner, candidate.file))
+                .collect(),
             },
         };
         let predicates = match predicate {
@@ -1164,7 +1207,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     .representations(selection, policy.clone(), None, after, limit)
                     .await?;
                 Ok((
-                    representation_entries(page.entries, name)?,
+                    representation_entries(page.entries, name, &plan.definition.providers)?,
                     page.through,
                     page.has_more,
                 ))
@@ -1175,7 +1218,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     .bindings(selection, policy.clone(), None, after, limit)
                     .await?;
                 Ok((
-                    representation_entries(page.entries, name)?,
+                    representation_entries(page.entries, name, &plan.definition.providers)?,
                     page.through,
                     page.has_more,
                 ))
@@ -1186,7 +1229,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     .occurrences(selection, plan.definition.order.clone(), None, after, limit)
                     .await?;
                 Ok((
-                    occurrence_entries(page.entries, name)?,
+                    occurrence_entries(page.entries, name, &plan.definition.providers)?,
                     page.through,
                     page.has_more,
                 ))
@@ -1212,6 +1255,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         source,
                         name,
                         position.as_ref(),
+                        &plan.definition.providers,
                     )?,
                     page.through,
                     page.has_more,
@@ -1496,6 +1540,7 @@ pub(crate) fn name_facts(
 fn representation_entries(
     rows: Vec<RepresentationRow>,
     name: &names::NameTemplate,
+    providers: &[presets::ProviderViewSpec],
 ) -> Result<Vec<ViewEntry>, ConnectError> {
     rows.into_iter()
         .map(|row| {
@@ -1531,7 +1576,7 @@ fn representation_entries(
                 ));
             }
             Ok(ViewEntry {
-                name: file_names::render(name, &facts)?,
+                name: file_names::render_with(name, &facts, providers)?,
                 identity: EntryIdentity::Representation {
                     work: row.work,
                     artifact: row.artifact,
@@ -1566,6 +1611,7 @@ fn source_position(directory: &DirectoryKey, node: &Node) -> Option<SourceTreePo
 fn occurrence_entries(
     rows: Vec<OccurrenceRow>,
     name: &names::NameTemplate,
+    providers: &[presets::ProviderViewSpec],
 ) -> Result<Vec<ViewEntry>, ConnectError> {
     rows.into_iter()
         .map(|row| {
@@ -1585,7 +1631,7 @@ fn occurrence_entries(
             // Direct occurrences carry no selected namespace. Leave its optional
             // label absent while retaining the full Source/Path/Edge identity.
             Ok(ViewEntry {
-                name: file_names::render(name, &facts)?,
+                name: file_names::render_with(name, &facts, providers)?,
                 identity: EntryIdentity::Occurrence {
                     source: row.source,
                     path: row.path,
@@ -1608,6 +1654,7 @@ fn source_entries(
     source: &SourceTree,
     name: &names::NameTemplate,
     parent: Option<&SourceTreePosition>,
+    providers: &[presets::ProviderViewSpec],
 ) -> Result<Vec<ViewEntry>, ConnectError> {
     rows.into_iter()
         .map(|row| match row {
@@ -1686,7 +1733,7 @@ fn source_entries(
                 facts.presentation.original_name = position.components.last().cloned();
                 facts.file_hash = file.file.as_ref().map(|file| file.hash.clone());
                 Ok(ViewEntry {
-                    name: file_names::render(name, &facts)?,
+                    name: file_names::render_with(name, &facts, providers)?,
                     identity: EntryIdentity::SourceOccurrence {
                         namespace: position.namespace,
                         source: source_id,

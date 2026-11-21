@@ -36,6 +36,7 @@ fn config(root: &Path) -> Config {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: requires WEFT_M12_IMAGE, WEFT_M12_DERIVE_EXECUTABLE, and trusted media tools"]
 async fn cancelled_thumbnail_attempt_reopens_and_resumes_same_publication() {
     let _media_guard = TEST_LOCK.lock().await;
     use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
@@ -206,6 +207,7 @@ os.execv(real,[real]+args)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: requires WEFT_M12_IMAGE, WEFT_M12_DERIVE_EXECUTABLE, and trusted media tools"]
 async fn exact_original_external_cas_real_png_and_durable_reuse_share_host_resources() {
     let _media_guard = TEST_LOCK.lock().await;
     let temporary = tempfile::tempdir_in("/tmp").unwrap();

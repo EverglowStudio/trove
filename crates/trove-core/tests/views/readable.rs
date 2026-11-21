@@ -555,20 +555,20 @@ async fn creator_groups_fixture() {
         )
         .await
         .unwrap();
-    let views = library.views().unwrap();
+    let views = library.views_with_providers(&test_providers()).unwrap();
     let plan = views.open(&presets::native().identity).await.unwrap();
-    let art = directory(&lookup(&views, &plan, plan.root.clone(), "art").await);
+    let alpha = directory(&lookup(&views, &plan, plan.root.clone(), "alpha").await);
     let mut canonical = [ids["a"].clone(), ids["b"].clone()];
     canonical.sort();
     let mut cold = BTreeMap::new();
     for (name, id) in ["Same", "Same (2)"].into_iter().zip(&canonical) {
-        let entry = lookup(&views, &plan, art.clone(), name).await;
+        let entry = lookup(&views, &plan, alpha.clone(), name).await;
         assert_eq!(entry.name, name);
         assert_eq!(item_directory_id(&entry), id);
         cold.insert(name.to_owned(), entry);
     }
-    assert_eq!(entries(&views, &plan, art.clone(), 1).await, cold);
-    assert_eq!(entries(&views, &plan, art, 128).await, cold);
+    assert_eq!(entries(&views, &plan, alpha.clone(), 1).await, cold);
+    assert_eq!(entries(&views, &plan, alpha, 128).await, cold);
     for entry in cold.values() {
         let works = page(&views, &plan, directory(entry), String::new(), 128).await;
         assert_eq!(works.entries.len(), 1);

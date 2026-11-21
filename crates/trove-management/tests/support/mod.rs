@@ -399,7 +399,7 @@ pub struct Harness {
     pub events: tokio::net::UnixListener,
 }
 impl Harness {
-    #[allow(dead_code)] // Shared with the separate feed integration executable.
+    #[allow(dead_code)]
     pub async fn finish(self) -> Option<String> {
         self.transport_stop.cancel();
         self.server.await.unwrap().unwrap();

@@ -45,6 +45,11 @@ lease on the machine/network namespace executing the provider, then supplies
 as SDK context bytes. The extension never chooses routes or receives RouteLease.
 `DiscoverRequest.target` is `page_id`; resolve/read IDs are `media_id`.
 
+`BrowserPlugin::for_provider(namespace, artifact)` allows a site adapter to reuse
+the file path after validating its own keys and source facts. `BrowserHttp` is a
+real wreq Chrome136 TLS/HTTP2 transport; it does not implement page parsers,
+playlists, browser execution, DRM, segmented downloads or provider remote jobs.
+
 The route engine requires `route.validate()` and equality of plugin ID, request ID and attempt
 with SDK Call. The plugin SDK's numeric invocation lease is unrelated to the route engine's string lease.
 The host holds Acquire until every provider operation/body has closed, cancels
@@ -75,6 +80,30 @@ IDs and fresh timestamps. The complete declaration stays in the host; only its
 collection plan reaches the extension. Provider packages ship
 `browser-credentials.v1.json`; there is no second fixed-provider dispatch table.
 See the [serde grammar and host API](DECLARATIVE-CREDENTIALS.md).
+
+Cookie providers either allowlist exact cookie names or retain auxiliary Cookie
+state while requiring named login fields. `cookie_value` fields bind to their
+referenced cookie pair; positive decimal IDs remain canonical decimal strings.
+These checks do not prove account identity. `session_capture_v1` retains the
+empty-media Capture, exact page origin, Bearer/UA, declared query fields and
+five-minute lifetime, with its capture ID/timestamps bound to the refresh
+envelope. Origin validation does not admit another provider, HTTP, arbitrary
+ports or embedded credentials. Cookie/UA/envelope bounds are 16 KiB, 1,024 bytes
+and 32 KiB; dynamic headers have individual 16 KiB limits or narrower per-field
+bounds declared by the provider.
+Secret-bearing types omit Debug. Rules, plans and complete native control frames
+are limited to 32 KiB; context input/output is limited to 64 KiB. Declaration
+validation rejects executable rules, unknown capabilities and route mappings.
+Generic cookie/header providers need only validated data; `token_identity_v1` and
+`session_capture_v1` remain explicitly bounded built-in collection capabilities.
+
+`validate_for` checks material fields, rule and session identity against the
+prepared target. `ValidatedDeclaration::apply_context` revalidates freshness and
+maps only declared context paths under the caller's existing credential CAS.
+Untouched settings survive, including explicit routes, DRM/signing configuration
+and the original stored origin text. Registration owners must compare the live
+full RuleRef and hold that binding through CAS; this crate does not own
+registration.
 
 The DTO is shared by explicit native collection and the existing loopback inbox.
 It introduces no credential store or upstream verification. Only a Management CAS

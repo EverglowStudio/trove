@@ -17,7 +17,7 @@ use trove_core::library::{
         facts::{SOURCE_DIR_COMPONENTS, SOURCE_REL_PATH},
         normalize::source_directory_components,
     },
-    views::{names::scalar_identity, presets},
+    views::{NativeViewLayout, ProviderViewSpec, names::scalar_identity, presets},
 };
 use weft_mount_catalog::DirectorySource;
 
@@ -46,13 +46,13 @@ pub async fn prepare(fixture: &Fixture) -> Result<Prepared> {
             "work",
             "source work",
             vec![WORK_TYPE.into()],
-            fixture::facts("drive", "source-work", false)?,
+            fixture::facts("alpha", "source-work", false)?,
         ),
         fixture::item(
             "artifact",
             "source artifact",
             Vec::new(),
-            fixture::facts("drive", "source-artifact", true)?,
+            fixture::facts("alpha", "source-artifact", true)?,
         ),
         fixture::item("view-one", "imported-files", Vec::new(), Default::default()),
         fixture::item("view-two", "imported-files", Vec::new(), Default::default()),
@@ -101,8 +101,21 @@ pub async fn prepare(fixture: &Fixture) -> Result<Prepared> {
         }
     }
     fixture.library.apply(id(), None, mutations).await?;
-    let selection =
-        fixture::select(&fixture.library, presets::native().identity, &["drive"]).await?;
+    let providers = [ProviderViewSpec {
+        id: "alpha".into(),
+        label: "alpha".into(),
+        short_code: None,
+        layout: NativeViewLayout::SourceTree,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+    }];
+    let selection = fixture::select_with_providers(
+        &fixture.library,
+        presets::native().identity,
+        &providers,
+        &["alpha"],
+    )
+    .await?;
     Ok(Prepared {
         selection,
         raw_component,

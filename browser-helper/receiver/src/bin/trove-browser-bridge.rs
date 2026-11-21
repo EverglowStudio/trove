@@ -577,12 +577,12 @@ mod unix {
                 )
                 .is_err()
             );
-            let input = br#"{"provider":"fixture","url":"https://provider.example/api/videos/123/media-config"}"#;
+            let input = br#"{"provider":"site-single-b","url":"https://single-b.example/api/videos/123/original-video-config"}"#;
             let selected = read_selection(input.as_slice()).unwrap();
-            assert_eq!(selected.provider, "fixture");
+            assert_eq!(selected.provider, "site-single-b");
             assert_eq!(
                 selected.url,
-                "https://provider.example/api/videos/123/media-config"
+                "https://single-b.example/api/videos/123/original-video-config"
             );
             for invalid in [
                 b"".as_slice(),
@@ -677,7 +677,7 @@ mod unix {
             let capture = Capture {
                 version: 1,
                 capture_id: Uuid::new_v4().to_string(),
-                provider: "video".into(),
+                provider: "site-variants".into(),
                 captured_at_ms: now,
                 expires_at_ms: now + 10_000,
                 page: CapturedPage {

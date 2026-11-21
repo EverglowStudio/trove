@@ -319,6 +319,7 @@ fn validate(view: &ViewDefinition) -> Result<(), ConnectError> {
     {
         return Err(invalid("invalid view definition"));
     }
+    presets::validate_provider_specs(&view.providers)?;
     let mut ids = BTreeSet::new();
     validate_node(&view.tree, 1, &mut ids)?;
     if let Some(minimum) = &view.minimum_date
@@ -348,7 +349,7 @@ fn validate_node(
     match &node.operation {
         Operation::Branch { branches, .. } => {
             let mut branch_ids = BTreeSet::new();
-            if branches.is_empty() || branches.len() > 16 {
+            if branches.is_empty() || branches.len() > presets::MAX_MANIFEST_PROVIDERS + 1 {
                 return Err(invalid("branch budget exceeded"));
             }
             for branch in branches {

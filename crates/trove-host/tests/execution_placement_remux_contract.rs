@@ -18,6 +18,7 @@ fn placement_fixture() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: requires WEFT_M10_CORPUS, WEFT_M12_DERIVE_EXECUTABLE, and trusted media tools"]
 async fn actual_single_input_remux_publishes_one_output_preserves_original_and_reopens_without_tools()
  {
     let _media_guard = media::TEST_LOCK.lock().await;
@@ -207,6 +208,7 @@ impl PlacementProcessor for LosePublishedResponse {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue only: requires WEFT_M10_CORPUS, WEFT_M12_DERIVE_EXECUTABLE, and trusted media tools"]
 async fn lost_remux_response_recovers_original_derived_job_without_provider_probe_or_worker() {
     let _media_guard = media::TEST_LOCK.lock().await;
     let h = Harness::open(&media::sample()).await;

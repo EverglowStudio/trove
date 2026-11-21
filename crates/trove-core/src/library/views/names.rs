@@ -1,4 +1,5 @@
 //! Finite presentation tokens. Names do not identify queries or directories.
+use super::presets::ProviderViewSpec;
 use crate::library::catalog::facts::{
     MediaRole, PresentationFacts, TimeFact, TimePrecision, TimeValue, ZoneOrigin,
 };
@@ -62,6 +63,14 @@ pub struct NameFacts {
 
 impl NameTemplate {
     pub fn render(&self, facts: &NameFacts) -> Result<String, ConnectError> {
+        self.render_with(facts, &[])
+    }
+
+    pub fn render_with(
+        &self,
+        facts: &NameFacts,
+        providers: &[ProviderViewSpec],
+    ) -> Result<String, ConnectError> {
         if self.tokens.is_empty()
             || self.tokens.len() > 16
             || self.separator.len() > 16
@@ -86,7 +95,9 @@ impl NameTemplate {
                     }
                 }
                 NameToken::Creator => facts.creator.clone().unwrap_or_default(),
-                NameToken::ProviderCode => provider_code(facts.provider.as_deref()).to_owned(),
+                NameToken::ProviderCode => {
+                    provider_code_with(facts.provider.as_deref(), providers).to_owned()
+                }
                 NameToken::SourceLabel => facts.source_label.clone().unwrap_or_default(),
                 NameToken::Publication => publication_name(facts.publication.as_ref()),
                 NameToken::OriginalName => original_name(facts),
@@ -102,6 +113,21 @@ impl NameTemplate {
 }
 
 pub fn provider_code(provider: Option<&str>) -> &str {
+    provider_code_with(provider, &[])
+}
+
+pub fn provider_code_with<'a>(
+    provider: Option<&'a str>,
+    providers: &'a [ProviderViewSpec],
+) -> &'a str {
+    if let Some(id) = provider
+        && let Some(code) = providers
+            .iter()
+            .find(|spec| spec.id == id)
+            .and_then(|spec| spec.short_code.as_deref())
+    {
+        return code;
+    }
     match provider {
         Some("local") => "lc",
         Some(other) => other,

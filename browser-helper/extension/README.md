@@ -64,6 +64,10 @@ are presentation only. Rust computes the stable target IDs. A site-specific
 provider is needed for API discovery, signed-link renewal, segmented media or
 stable remote task identity.
 
+Site-specific page adapters live in external provider packs and register with
+`page-capture.js` via `registerPageAdapter`. Adapters parse DOM/script text as data
+only and never execute page scripts.
+
 Sign-in capture is optional and off by default. Enabling it checks the existing
 site/cookies grant; if missing, its user gesture requests the same HTTP/HTTPS and
 sign-in permissions described above. Existing access does not prompt again.
@@ -160,6 +164,32 @@ remain in force. Dynamic-header scopes below remain exact `https://HOST/*` check
 Alternatives refer to the selected page, not simultaneous collection from every
 alias. Cookie collection scopes include only the exact ancestors described above.
 
+| Capability | Material shape (all may include actual User-Agent) | Scope requirements |
+| --- | --- | --- |
+| `cookies_v1` | Required/optional cookies from the selected page and cookie store | Exact page origin (optional subdomain flag); `cookies` |
+| `request_headers_v1` | Declared request headers (and cookie values derived from them) | Page origin + exact API origin/path GET scope; `cookies`, `webRequest` |
+| `token_identity_v1` | Declared request headers plus bounded identity lookup via a registered collector | Page origin + exact API origin/path GET scope; `cookies`, `webRequest` |
+| `session_capture_v1` | Short-lived Capture v1 from the observed request plus declared query fields | Page origin + exact API origin/path GET scope; `cookies`, `webRequest` |
+
+Request-backed providers use the admitted `request_headers_v1` watch described below;
+`session_capture_v1` and `token_identity_v1` share that bounded observation pool.
+Their native credentials command reads an already completed observation from that
+exact account/rule/collection/tab/page/store binding and fails immediately if none
+is available; it never waits for a second request. `session_capture_v1` requires the same
+request's completed HTTP 200 response and retains the original observation time
+for both its Capture and refresh expiry; reading it never renews the five-minute
+window. `token_identity_v1` resolves its identity only after reading validated request material;
+the resulting account lookup does not trigger collection again for unchanged
+request material. The independent direct collection API used by
+the explicit loopback flow also retains its scoped one-operation observer when no
+watch reader is injected. Native automatic collection never falls back to that API.
+All observers accept only a normal GET from the selected top-frame tab, its page
+initiator, and the declared API path. Keep the page open and use the website
+normally. No speculative login request, automatic reload, POST, arbitrary-origin
+listener, storage scraping or permission bypass is used. Unsuccessful responses,
+challenges, cancellation and deadlines discard the affected material. A successful
+request observation alone does not authenticate the Trove Account.
+
 Response events remain bound to the admitted request ID, document ID, URL, tab, frame and
 method. Chrome may omit their initiator; an initiator that is present must still
 match the admitted page. Chrome does not order tab updates against request events.
@@ -174,6 +204,47 @@ the collection phase and fixed identity/scope checks. A failure from another
 binding cannot replace that binding's diagnostic. Diagnostics retain no URL,
 request ID, document ID value, header, query value or arbitrary Chrome error;
 they do not mark an account saved, synchronized or authenticated.
+
+Provider-specific `token_identity_v1` collectors register via
+`registerTokenIdentityCollector` from external provider packs and remain bounded to
+typed static parsing and same-page identity lookups without executing remote code.
+
+Context guards and replacement rules in each provider's `browser-credentials.v1.json`
+declaration govern which existing context keys must be preserved (such as signing
+configuration, pinned origins, or non-browser auth modes) and where updated fields
+are written.
+
+Media capture providers (`browser` and registered page adapters) continue using
+their original native Capture/session path and do not acquire a long-lived
+account-cookie shape. Non-browser session protocols, anonymous/public modes, and
+platform local-import remain independent of browser credential collection.
+
+Cookie declarations with `allowed: null` retain auxiliary cookies returned for this
+exact page and store, including browser verification state and JSON-valued auxiliary
+cookies. Required session values cannot be empty or contain quotes/commas;
+`token_values: true` enforces 1–1,024 ASCII letters/digits/underscore/hyphen limits
+with unique names. Auxiliary cookies can share a name across scopes;
+their values and the order returned by Chrome are preserved without deduplication.
+All providers reject partitioned cookies, wrong domain/path/store, controls,
+malformed headers and oversized input. Cookie is at most 16 KiB / 128 pairs,
+including repeated auxiliary names; User-Agent is at most
+1,024 bytes and has no controls. The target tab, permissions and store are rechecked
+before handoff. No localStorage/sessionStorage is read for credentials.
+
+The native response carries the bounded `CredentialRefresh` in memory,
+with the exact request/session/provider/origin, rule reference and authorization
+deadline. Materials use only text or the built-in Capture v1 value; unknown
+capabilities, executable/script fields, duplicate scopes or fields, and exceeded
+limits are rejected. Collection keeps the 32 KiB, eight-scope, sixteen-field and
+five-minute limits. Only
+the original Management credential CAS saves it, preserving unrelated context.
+No credential file or second store is created. The collector never uses `eval`,
+`new Function`, remote module imports or declaration-supplied script injection.
+Registered identity collectors are static bundled code, never downloaded behavior.
+An update acknowledges storage
+only: it does not authenticate the Account.remote_id or establish an entitlement.
+Errors contain fixed codes and no session values. Cancellation drains an in-flight
+Chrome call; lost replies never authorize automatic resend.
 
 The optional loopback host API uses the same fields and provider validation. Its
 popup displays the fixed target before an explicit update. The receiver serves
@@ -276,6 +347,35 @@ reason}]}`. `state` is `dirty`, `permission_required`, `page_changed` or
 The normal `cancel` for the subscription ID unregisters listeners and returns the
 matching `cancelled` terminal. Rust separates these snapshots from operation
 results before routing them; events cannot consume or complete the operation slot.
+
+Every subscription begins dirty, including after browser/worker restart. Cookie
+overwrite removal/addition coalesces within 100 ms into one dirty generation;
+removal never means deleting an account. Cookie filters use the admitted store,
+domain/path and declared finite names. Request-backed collectors install their scoped
+`onBeforeSendHeaders`, `onHeadersReceived`, `onCompleted` and `onErrorOccurred`
+listeners during watch admission. It retains only selected header/query values
+in memory and emit `request_observed` only after the declared request material validates
+and the same GET finishes with a complete, unchallenged 2xx response. Initial,
+page-ready, cookie and permission events do not trigger Rust request collection.
+Derived identity fields from `token_identity_v1` remain subject to the original
+complete-material validation after their bounded identity lookup.
+An exact-page reload suspends reads, retracts an unsent observation notification
+and invalidates in-flight readers. Scoped GETs retain their actual Chrome document
+IDs regardless of whether request events arrive before or after tab updates.
+They remain bounded and become eligible to notify only after that exact page
+completes. A checked `scripting.executeScript` call supplies the current top-frame
+document ID and URL at read time; data from other documents is discarded. A second
+owned probe after the final store check rejects a document change during collection.
+Cleanup from that rejected read preserves a newer document's pending or completed
+observation. A different URL, revocation, explicit cancellation or expiry discards
+the affected material. Page completion does not extend its original TTL.
+Reading an observation does not create a new dirty event. `token_identity_v1`
+suppresses repeated notifications for unchanged request material while retaining
+each real request's own observation time; changed credentials produce a new
+notification. `session_capture_v1` keeps its capture and expiry checks, including
+for repeated request material.
+All bindings appear in each snapshot, so coalescing never loses which bindings
+changed. Generations are transport invalidation counters, not account versions.
 
 The subscription shares a limit of 32 pending observation slots and 256 KiB of retained
 UTF-8 data across its at most sixteen bindings. Each binding retains the newest

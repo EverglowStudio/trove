@@ -34,6 +34,7 @@ pub fn definition(identity: ViewRef) -> ViewDefinition {
                 direction: ItemSortDirection::Asc,
             },
         ],
+        providers: Vec::new(),
         tree: Node {
             id: "published:works".into(),
             operation: Operation::Members {

@@ -26,7 +26,7 @@ async fn native_source_tree_fixture() {
     let raw = format!("original/{component}/leaf.jpg");
     let facts = fact_properties(&Facts {
         source: Some(SourceFacts {
-            provider: Some("drive".into()),
+            provider: Some("cloud".into()),
             key: "work".into(),
         }),
         ..Default::default()
@@ -111,7 +111,7 @@ async fn native_source_tree_fixture() {
         .await
         .unwrap()
         .created_edges;
-    let views = library.views().unwrap();
+    let views = library.views_with_providers(&test_providers()).unwrap();
     let plan = views
         .open(&ViewRef {
             id: presets::NATIVE_VIEW.into(),
@@ -120,11 +120,11 @@ async fn native_source_tree_fixture() {
         .await
         .unwrap();
     let providers = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
-    let drive = directory(
+    let cloud = directory(
         providers
             .entries
             .iter()
-            .find(|row| row.name == "drive")
+            .find(|row| row.name == "cloud")
             .unwrap(),
     );
     let mut namespace_ids = [ids["v1"].clone(), ids["v2"].clone()];
@@ -136,7 +136,7 @@ async fn native_source_tree_fixture() {
         let entry = boxed_fixture(|| {
             views.lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
-                directory: drive.clone(),
+                directory: cloud.clone(),
                 generation: plan.generation.clone(),
                 name: name.into(),
             })
@@ -152,12 +152,12 @@ async fn native_source_tree_fixture() {
                 if namespace == id && components.is_empty()
         ));
     }
-    let first = page(&views, &plan, drive.clone(), String::new(), 1).await;
+    let first = page(&views, &plan, cloud.clone(), String::new(), 1).await;
     assert!(first.has_more);
-    let second = page(&views, &plan, drive.clone(), first.through, 1).await;
+    let second = page(&views, &plan, cloud.clone(), first.through, 1).await;
     assert!(!second.has_more);
     let namespaces = [first.entries[0].clone(), second.entries[0].clone()];
-    let complete_namespaces = page(&views, &plan, drive.clone(), String::new(), 2).await;
+    let complete_namespaces = page(&views, &plan, cloud.clone(), String::new(), 2).await;
     assert!(!complete_namespaces.has_more);
     assert_eq!(complete_namespaces.entries.as_slice(), &namespaces);
     assert_eq!(
@@ -172,7 +172,7 @@ async fn native_source_tree_fixture() {
         assert_eq!(
             boxed_fixture(|| views.lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
-                directory: drive.clone(),
+                directory: cloud.clone(),
                 generation: plan.generation.clone(),
                 name: namespace.name.clone()
             }))
@@ -517,7 +517,7 @@ async fn native_source_tree_fixture() {
     let current = views.open(&plan.definition.identity).await.unwrap();
     let request = ViewPageRequest {
         view: plan.definition.identity.clone(),
-        directory: drive.clone(),
+        directory: cloud.clone(),
         generation: Some(current.generation.clone()),
         after: String::new(),
         limit: 128,
@@ -532,7 +532,7 @@ async fn native_source_tree_fixture() {
     assert_eq!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
             view: plan.definition.identity.clone(),
-            directory: drive,
+            directory: cloud,
             generation: current.generation,
             name: "imported-files".into(),
         }))

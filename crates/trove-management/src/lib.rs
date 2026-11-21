@@ -36,6 +36,6 @@ pub use query::{PageMetadataQuery, PageMetadataReceipt};
 #[cfg(unix)]
 pub use runtime::ScanExecution;
 #[cfg(unix)]
-pub use runtime::{Execution, JobProgressStream, Management};
+pub use runtime::{Execution, JobProgressStream, Management, provider_views_from_plugins};
 #[cfg(unix)]
 pub use store::ManagementStore;

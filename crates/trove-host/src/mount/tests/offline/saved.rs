@@ -113,6 +113,7 @@ async fn prepare(library: &Library, mount: &weft_file_host::mount::MountHost) {
             order: vec![ItemQueryOrder::Title {
                 direction: ItemSortDirection::Asc,
             }],
+            providers: Vec::new(),
             tree,
         };
         let stored = saved

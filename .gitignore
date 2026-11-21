@@ -2,6 +2,7 @@
 /node_modules/
 /.artifacts/
 /.private/
+/.cargo/config.toml
 .env
 .env.*
 !.env.example

@@ -411,7 +411,7 @@ export class NativeSession {
     const { materials, storeId, observationTime } = await collectCredentialMaterials(this.api, tab, command.target.collection, this.userAgent(),
       { checked, signal: task.controller.signal, readObservation: task.observationReader
           ? async (store) => task.observationReader.read(store, await currentDocument()) : undefined,
-        requestId: command.request_id, expiresAt: command.expires_at_ms, now: this.now });
+        requestId: command.request_id, expiresAt: command.expires_at_ms, now: this.now, provider: command.target.provider });
     await this.tab(task);
     await this.permission(task);
     const finalStore = credentialStore(await this.checked(task, () => this.api.cookies.getAllCookieStores(), "cookie_store_api"), tab.id);

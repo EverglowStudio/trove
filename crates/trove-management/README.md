@@ -19,6 +19,15 @@ and protocol entries. Registration, removal and close retain their existing
 owners and budgets. Empty keys, keys containing `=` or NUL, and values containing
 NUL return `InvalidArgument` without exposing the input value.
 
+`trove --socket PATH plugin register ID ARTIFACT EXECUTABLE --env-stdin` reads
+one JSON string map from private stdin, bounded at 65536 bytes. Environment
+values are never command-line arguments or included in the returned Plugin DTO.
+Providers that require an explicit local scratch parent receive it through
+plugin environment registration; the provider owns its exclusive temporary
+directory. The existing private `Start.context_json` retains its account merge
+and complete-context limits. No provider path, parent-environment inheritance
+or launcher is inferred.
+
 ## File task progress
 
 `Management::progress(command_id)` and `Management::watch_progress(command_id)`
@@ -430,6 +439,7 @@ The existing service exposes Prepare/Get/List/Wait/Cancel/CommitScan,
 GetCheckpoint, ReadCheckpointEntries and ListSourceObjects, plus explicit
 ArchiveScan. Archival retires bounded detail pages while retaining current heads,
 stable objects and original command results; it does not discard unresolved work.
+There is no provider-specific host module, table, RPC or CLI command.
 
 The same service exposes Select/Quote/Confirm/Dispatch/Get/List/Cancel/Inspect/
 PublishOperation. Selection is not payment consent. The external actor retains its
@@ -506,9 +516,6 @@ projections and command replay. Generic scan and external contracts live with
 those modules and include real SQLite, isolated PostgreSQL and original transport
 sources; see their READMEs for exact boundaries. No test or database was run here.
 
-read-only DB/WAL/SHM invariants and owned-cancellation assertions are retained for
-the central owner's separately scoped fixture adaptation; this shared composition
-does not silently delete that evidence or claim the test target can build yet.
 The approved Host `CallCleanup` successor is a required input: this layer keeps
 its primary error code, records the separate typed cleanup cause and preserves
 SDK correlation. A cancelled primary with failed cleanup remains an error. The
@@ -578,6 +585,7 @@ credentials, browser capture or user-info response accompanies the source handof
 
 ```sh
 trove --socket PATH credential browser ACCOUNT --extension-origin chrome-extension://ID \
+  --page-url https://provider.example/home --browser-id PROFILE_UUID --tab-id TAB_ID
 ```
 
 The selected plugin must already be registered with its validated browser
@@ -592,6 +600,31 @@ argument is required. Chrome must have granted the current exact page origin plu
 `cookies`; dynamic-header sites also need `webRequest` and their exact API origin.
 A missing permission is terminal and requires the popup's one-time
 **Allow this site** gesture. No alternate origin/profile or automatic retry is used.
+
+`PrepareBrowserCredential` returns the selected Account/node and current
+revisions together with the current provider/artifact/declaration-digest RuleRef
+and collection plan, without a secret or new persistent grant. Native collection
+uses that target, the exact page/profile/tab and its original five-minute
+authorization. `RefreshBrowserCredential.refresh_json` transports the complete
+validated envelope, including RuleRef, timestamps and typed materials. The host
+retains the declaration and maps only its declared context fields. Registration
+removal or replacement cannot cross the credential CAS: the registration mutex
+is held through the original transaction's commit.
+The local private projection, metadata lock, account/node checks and both expected
+revisions remain authoritative. Unrelated context survives the update. An explicit
+sign-in can replace anonymous credentials when declared by the provider's guards;
+no anonymous fallback is introduced on authentication failure.
+
+Supported declaration capabilities (`cookies_v1`, `request_headers_v1`,
+`token_identity_v1`, `session_capture_v1`) govern collection and projection
+entirely from each plugin's declared rules. Duplicate, partitioned, wrong-scope,
+malformed and oversized cookies fail; no arbitrary browser/page storage is read.
+Providers may write fields under nested `credentials` objects or at the Context
+top level, enforce origin binding (`allowed_origin` / `origin_matches`), require
+existing configuration guards (`one_of_present` / `kind_if_present`), or project
+bounded session captures whose expiry is re-checked after acquiring the metadata
+lock. Capture-only providers retain the native Capture path, and providers using
+non-browser sessions keep their own protocol grammar and immutable Account identity.
 
 Only the sanitized final receipt reaches stdout, with `authenticated:false`.
 Updated means the exact returned local credential revision was acknowledged,

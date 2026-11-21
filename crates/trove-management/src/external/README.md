@@ -73,3 +73,11 @@ not implemented by this source slice.
 
 ## Verification status
 
+This is a source-only candidate. Tests prepare real SQLite, isolated PostgreSQL,
+concurrent fence, credential ABA, original Ready pin and admitted-close contracts.
+External providers prepare loopback HTTP, real UDS and synthetic DOM contracts.
+No build, typecheck, test, database, HTTP operation or review was run here. Central
+assembly must combine the frozen shared interfaces, identity, Scan, schema2,
+Management service, Action pin/lock and product runtime jobs2-management2 format before running
+those contracts. Product paid operations, live sessions, NAS and full weft-ingest acceptance
+remain unverified. Earlier provider-specific freezes remain historical inputs.

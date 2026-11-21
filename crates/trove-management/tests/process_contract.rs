@@ -62,7 +62,7 @@ fn fixture_plugin_with_environment() {
     );
     assert_eq!(std::env::var("TROVE_REGISTRATION_EMPTY").unwrap(), "");
     assert_eq!(
-        std::env::var("TROVE_FIXTURE_SCRATCH_ROOT").unwrap(),
+        std::env::var("TROVE_PROVIDER_EXTRA_ROOT").unwrap(),
         "/operator-selected-fixture-parent"
     );
     assert_eq!(
@@ -87,7 +87,7 @@ fn fixture_plugin_empty_environment() {
     for key in [
         "TROVE_REGISTRATION_VALUE",
         "TROVE_REGISTRATION_EMPTY",
-        "TROVE_FIXTURE_SCRATCH_ROOT",
+        "TROVE_PROVIDER_EXTRA_ROOT",
     ] {
         assert!(std::env::var_os(key).is_none());
     }
@@ -128,7 +128,7 @@ async fn plugin_registration_environment_reaches_sdk_child_and_removes_then_clos
     let configured_map = serde_json::to_vec(&serde_json::json!({
         "TROVE_REGISTRATION_VALUE": "explicit value=one\n二",
         "TROVE_REGISTRATION_EMPTY": "",
-        "TROVE_FIXTURE_SCRATCH_ROOT": "/operator-selected-fixture-parent",
+        "TROVE_PROVIDER_EXTRA_ROOT": "/operator-selected-fixture-parent",
         "TROVE_REGISTRATION_CLOSED": closed.to_str().unwrap(),
         "WEFT_PLUGIN_SOCKET": "/not-the-host-socket",
         "WEFT_PLUGIN_PROTOCOL_VERSION": "not-the-host-protocol",
@@ -260,7 +260,7 @@ async fn plugin_registration_cli_binds_declaration_to_public_prepare() {
         account_id: binding.account.id.clone(),
         browser_id: id(),
         tab_id: 7,
-        page_url: "https://provider.example/home".into(),
+        page_url: "https://alpha.example/home".into(),
         extension_origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         enabled: true,
         ..Default::default()

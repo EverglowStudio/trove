@@ -105,6 +105,7 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
         order: vec![ItemQueryOrder::Title {
             direction: ItemSortDirection::Asc,
         }],
+        providers: Vec::new(),
         tree: Node {
             id: "files".into(),
             operation: Operation::Members {

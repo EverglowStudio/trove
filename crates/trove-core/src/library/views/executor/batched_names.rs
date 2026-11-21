@@ -147,10 +147,11 @@ impl<R: ViewRead> Views<'_, R> {
             Operation::Representations { name, policy } => {
                 let mut candidates = Vec::new();
                 for base in bases {
-                    candidates.extend(file_names::candidates(
+                    candidates.extend(file_names::candidates_with(
                         base,
                         name,
                         file_names::Context::Binding,
+                        &plan.definition.providers,
                     )?);
                     if candidates.len() > 16 {
                         return Ok(None);
@@ -173,7 +174,11 @@ impl<R: ViewRead> Views<'_, R> {
                 if page.has_more || page.entries.len() > limit as usize {
                     return Ok(None);
                 }
-                Ok(Some(representation_entries(page.entries, name)?))
+                Ok(Some(representation_entries(
+                    page.entries,
+                    name,
+                    &plan.definition.providers,
+                )?))
             }
             _ => Ok(None),
         }

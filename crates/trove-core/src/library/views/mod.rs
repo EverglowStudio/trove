@@ -20,6 +20,9 @@ pub use retained::{RetainedView, RetainedViewPlan, RetainedViewRead};
 
 pub use executor::{Views, validate_components};
 pub use plan::{ViewPlan, split_group};
+pub use presets::{
+    NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata, ProviderViewSpec,
+};
 pub use query::{CompiledQuery, Match, OccurrenceMatch, QueryRef, QueryRegistry, QuerySpec};
 pub use saved::{SavedView, SavedViewList, SavedViews};
 pub use types::*;
@@ -33,6 +36,18 @@ impl super::Library {
     /// Borrow the existing Client. No pool, background owner, or persistent view
     /// table is created; the caller retains shutdown ownership.
     pub fn views(&self) -> Result<Views<'_, Self>, weft_core::ConnectError> {
-        Views::new(self, presets::registry()?, presets::builtins())
+        self.views_with_providers(&[])
+    }
+
+    /// Build views with manifest-declared provider branches and short codes.
+    pub fn views_with_providers(
+        &self,
+        providers: &[ProviderViewSpec],
+    ) -> Result<Views<'_, Self>, weft_core::ConnectError> {
+        Views::new(
+            self,
+            presets::registry()?,
+            presets::builtins_with_providers(providers),
+        )
     }
 }

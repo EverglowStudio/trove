@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 mod diagnostic;
 
+pub(crate) use diagnostic::{register_provider_diagnostics, unregister_provider_diagnostics};
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid management input: {0}")]

@@ -49,6 +49,8 @@ pub struct ViewDefinition {
     pub dates: DatePolicy,
     pub minimum_date: Option<MinimumDate>,
     pub order: Vec<ItemQueryOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<super::presets::ProviderViewSpec>,
     pub tree: Node,
 }
 

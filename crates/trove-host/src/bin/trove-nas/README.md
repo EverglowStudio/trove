@@ -5,6 +5,15 @@ ManagedFiles, plugin Host, durable ingest, Management management, routes and aut
 TLS Connect/FileHttp services. It contains no provider or download implementation.
 The independent `trove-nas-mount` consumer uses the existing TroveHost/FSKit path.
 
+This is source preparation, not a NAS deployment or playback acceptance result.
+Compile, contract tests, Linux artifact production, live provider/routing, FSKit
+and IINA execution are scheduled centrally. The first slice serves NAS-to-Mac
+reads. The second slice adds an opt-in exact published-version receiver and Mac
+ACK coordinator; its source and direct contracts are prepared, not executed.
+A metadata sync, local durable write, successful close, Pair status or diagnostic
+counter is not a NAS byte receipt. Full NAS integration writeback and remaining read acceptance
+stay open until their real executions complete.
+
 ## Configuration and commands
 
 Build the NAS binary with the `trove-host/nas` feature after the separately
@@ -122,10 +131,20 @@ token, certificate, database URL or resource URL. There is no static `/healthz`
 success route. Service, logging, route, file-worker and PG change-stream failures
 stop the role and are retained for `close`/process exit.
 
+`routes: null` enables the existing route runtime without a proxy engine, useful
+for the real local-import contract. It cannot execute a proxy route. A live
+proxied provider path must configure the pinned, verified Linux Mihomo archive and select an
+explicit Management node/pool. There is no implicit host-proxy or direct fallback.
+
 ## Existing Management operations
+
+After startup, use the existing `trove --socket …` CLI to register the centrally
+built provider artifact, mutate account/source records, put credentials,
+import the subscription and select the route for each job. For example:
 
 ```sh
 trove --socket /srv/trove-p19/nas/management.sock plugin register \
+  trove.provider "$PROVIDER_ARTIFACT" /srv/trove-p19/artifacts/trove-provider
 ```
 
 Read the [Management API/CLI contract](../../../../trove-management/README.md) for exact
@@ -295,6 +314,17 @@ the actual local-import provider build receipt. No default DSN/artifact, silent 
 existing CAS or live NAS is used. The test leaves PG fixture teardown to its
 creator. It intentionally creates and renames a Management table in that isolated DB to
 check strict reopen, then restores only that table name.
+
+The contract prepares real private TLS material, starts the product executable
+for init and SIGTERM, exercises Management UDS and a real local-import provider child publishing bytes to
+PG/CAS, pairs a SQLite TroveHost over TLS, checks newly synchronized exact
+hash/size and Ready/Missing distinction, OpenRead/Range and partial fixed-version read cache
+reads/seeks, and reopens both roles with restored Pair. It also prepares dropped
+startup/close observer and retained worker-failure checks. It does **not** prove
+actual FSKit mount, IINA playback, live provider credentials, NAS route egress or
+performance. The second slice's independent `writeback_contract` covers
+direct writeback/FileHost and real PG/metadata synchronization/TLS/CAS-to-ACK composition; its exact fixture
+requirements and unexecuted boundaries are in the protocol README.
 
 `tests/nas_management_auth_contract.rs` and its independent support import the
 same NAS modules. The ordinary contracts cover the private optional file and

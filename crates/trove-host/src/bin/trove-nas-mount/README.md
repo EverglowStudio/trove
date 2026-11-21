@@ -125,3 +125,7 @@ pretends to flush an unavailable NAS. Existing metadata synchronization reopen m
 sync before expected-node probes; the identity promise covers Receive/bytes/ACK,
 not zero metadata traffic before verification.
 
+The second slice and its direct SQLite/PG contracts are source preparation.
+No NAS/FSKit/provider/IINA writeback execution or full NAS integration acceptance is claimed.
+See the [protocol and exact verification boundaries](../writeback/README.md)
+and the [NAS role configuration](../trove-nas/README.md).

@@ -2,6 +2,7 @@
 
 `trove-host` composes `weft-file-host` and `trove-management`. The
 `trove-daemon` executable owns their native lifetime. Management keeps all account,
+source, subscription, explicit account/route selection, scan/external and job policy;
 this crate adds no alternate management API or persistent facts.
 
 `TroveHost::initialize(Config)` creates a fresh library and initializes Management's
@@ -188,10 +189,14 @@ The operator can reuse this file in the same machine's service startup command:
 {
   "plugins": [
     {
+      "plugin_id": "trove.provider",
+      "artifact": "trove-provider:EXACT_BUILD_DIGEST",
+      "executable": "/opt/trove/providers/trove-provider",
       "env": {
         "TMPDIR": "/private/path/provider-staging",
         "SSL_CERT_FILE": "/private/path/public-ca.pem"
       },
+      "browser_credentials": "/opt/trove/providers/provider-browser-credentials.json"
     }
   ]
 }

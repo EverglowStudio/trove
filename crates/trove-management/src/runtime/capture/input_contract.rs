@@ -119,7 +119,7 @@ async fn bind(store: &ManagementStore, source: &Source) -> Binding {
 
 #[test]
 fn validated_providers_keep_one_media_and_the_selected_route() {
-    for provider in ["browser", "video", "gamma", "Adapter_01.future"] {
+    for provider in ["browser", "site-variants", "gamma", "Adapter_01.future"] {
         let capture = capture(provider);
         capture.validate(now().unwrap()).unwrap();
         for choice in [
@@ -179,7 +179,7 @@ fn capture_version_provider_and_single_media_identity_are_checked() {
         "multiple",
         "media-id",
     ] {
-        let mut capture = capture("video");
+        let mut capture = capture("site-variants");
         match case {
             "version" => capture.version = 2,
             "provider" => capture.provider = "invalid/provider".into(),
@@ -219,7 +219,7 @@ fn captured_input_keeps_anonymous_context_and_route_limits() {
         "local",
         "false-direct",
     ] {
-        let mut request = start(&capture("video"));
+        let mut request = start(&capture("site-variants"));
         match case {
             "account" => request.account_id = Some(id()),
             "not-anonymous" => request.anonymous = false,
@@ -240,7 +240,7 @@ fn captured_input_keeps_anonymous_context_and_route_limits() {
             "{case}"
         );
     }
-    let mut capture = capture("video");
+    let mut capture = capture("site-variants");
     capture.expires_at_ms = capture.captured_at_ms;
     assert!(matches!(
         Input::take(&mut start(&capture)),
@@ -260,7 +260,7 @@ fn captured_input_keeps_anonymous_context_and_route_limits() {
 async fn matching_provider_checks_the_real_source_and_persisted_binding() {
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
-    for provider in ["browser", "video", "gamma", "Adapter_01.future"] {
+    for provider in ["browser", "site-variants", "gamma", "Adapter_01.future"] {
         let capture = capture(provider);
         let source = source(&store, &capture);
         put_source(&store, &source, 0).await;
@@ -286,14 +286,14 @@ async fn matching_provider_checks_the_real_source_and_persisted_binding() {
 async fn stored_provider_and_media_must_match_the_capture_exactly() {
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
-    let capture = capture("video");
+    let capture = capture("site-variants");
     let input = input(&capture);
     for provider in [
         "trove.browser",
         "trove.gamma",
-        "video",
-        "trove.video",
-        "trove.video.extra",
+        "site-variants",
+        "trove.Site-Variants",
+        "trove.site-variants.extra",
     ] {
         let mut source = source(&store, &capture);
         source.provider = provider.into();
@@ -323,7 +323,7 @@ async fn stored_provider_and_media_must_match_the_capture_exactly() {
 async fn changed_binding_fields_cannot_reinterpret_the_current_source() {
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
-    let capture = capture("video");
+    let capture = capture("site-variants");
     let input = input(&capture);
     let source = source(&store, &capture);
     put_source(&store, &source, 0).await;
@@ -393,7 +393,7 @@ async fn changed_binding_fields_cannot_reinterpret_the_current_source() {
 async fn current_source_revision_and_enabled_state_are_rechecked() {
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
-    let capture = capture("video");
+    let capture = capture("site-variants");
     let input = input(&capture);
     let mut source = source(&store, &capture);
     put_source(&store, &source, 0).await;

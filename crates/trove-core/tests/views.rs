@@ -35,9 +35,54 @@ fn boxed_fixture<F: std::future::Future>(make_future: impl FnOnce() -> F) -> std
 
 fn source(key: &str) -> SourceFacts {
     SourceFacts {
-        provider: Some("art".into()),
+        provider: Some("alpha".into()),
         key: key.into(),
     }
+}
+
+fn test_providers() -> Vec<ProviderViewSpec> {
+    vec![
+        ProviderViewSpec {
+            id: "alpha".into(),
+            label: "alpha".into(),
+            short_code: Some("al".into()),
+            layout: NativeViewLayout::CreatorWorks,
+            creator_role: None,
+            group_as_work_in_date_type: true,
+        },
+        ProviderViewSpec {
+            id: "beta".into(),
+            label: "beta".into(),
+            short_code: Some("bt".into()),
+            layout: NativeViewLayout::CreatorWorks,
+            creator_role: None,
+            group_as_work_in_date_type: true,
+        },
+        ProviderViewSpec {
+            id: "gallery".into(),
+            label: "gallery".into(),
+            short_code: Some("gl".into()),
+            layout: NativeViewLayout::CreatorWorks,
+            creator_role: Some("uploader".into()),
+            group_as_work_in_date_type: true,
+        },
+        ProviderViewSpec {
+            id: "stream".into(),
+            label: "stream".into(),
+            short_code: Some("st".into()),
+            layout: NativeViewLayout::SourceTree,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+        },
+        ProviderViewSpec {
+            id: "cloud".into(),
+            label: "cloud".into(),
+            short_code: Some("cl".into()),
+            layout: NativeViewLayout::SourceTree,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+        },
+    ]
 }
 fn publication(value: &str) -> TimeFact {
     normalize_time(
@@ -433,7 +478,8 @@ async fn native_library_fixture() {
     })
     .await
     .unwrap();
-    let views = library.views().unwrap();
+    let providers = test_providers();
+    let views = library.views_with_providers(&providers).unwrap();
     let view = ViewRef {
         id: presets::NATIVE_VIEW.into(),
         version: 1,
@@ -441,14 +487,14 @@ async fn native_library_fixture() {
     let plan = boxed_fixture(|| views.open(&view)).await.unwrap();
     let providers =
         boxed_fixture(|| page(&views, &plan, plan.root.clone(), String::new(), 128)).await;
-    let art = directory(
+    let alpha = directory(
         providers
             .entries
             .iter()
-            .find(|row| row.name == "art")
+            .find(|row| row.name == "alpha")
             .unwrap(),
     );
-    let works = boxed_fixture(|| page(&views, &plan, art.clone(), String::new(), 128)).await;
+    let works = boxed_fixture(|| page(&views, &plan, alpha.clone(), String::new(), 128)).await;
     assert_eq!(works.entries.len(), 2);
     assert_ne!(works.entries[0].name, works.entries[1].name);
     let work_entry = works
@@ -464,7 +510,7 @@ async fn native_library_fixture() {
     let found = boxed_fixture(|| {
         views.lookup(ViewLookupRequest {
             view: plan.definition.identity.clone(),
-            directory: art,
+            directory: alpha,
             generation: plan.generation.clone(),
             name: work_entry.name.clone(),
         })
@@ -769,7 +815,7 @@ async fn native_library_fixture() {
     owner.close().await.unwrap();
     let reopened = Owner::open(&db).await.unwrap();
     let library = Library::new(Client::direct(reopened.clone()), "views");
-    let views = library.views().unwrap();
+    let views = library.views_with_providers(&test_providers()).unwrap();
     let new_plan = boxed_fixture(|| views.open(&plan.definition.identity))
         .await
         .unwrap();
@@ -862,6 +908,7 @@ fn adaptive_view(threshold: u32, result_unit: ResultUnit) -> (QueryRegistry, Vie
         order: vec![ItemQueryOrder::Title {
             direction: ItemSortDirection::Asc,
         }],
+        providers: Vec::new(),
         tree: Node {
             id: "adaptive".into(),
             operation: Operation::Adaptive {
@@ -995,7 +1042,10 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
         assert!(split_group(u64::from(threshold + 1), threshold));
         assert!(!split_group(u64::from(threshold), threshold));
     }
-    let Operation::Group { next, .. } = presets::date_type().tree.operation else {
+    let Operation::Group { next, .. } = presets::date_type_with_providers(&test_providers())
+        .tree
+        .operation
+    else {
         panic!()
     };
     let Operation::Branch { branches, .. } = next.operation else {
@@ -1976,9 +2026,9 @@ async fn creator_batches_fixture() {
     let plan = views.open(&definition.identity).await.unwrap();
     let mut selection = selection_from_plan(&plan);
     let owners = vec![
-        (ids["work"].clone(), Some("art".into())),
-        (ids["gallery"].clone(), Some("gallery".into())),
-        (ids["missing"].clone(), None),
+        (ids["work"].clone(), "creator".into()),
+        (ids["gallery"].clone(), "uploader".into()),
+        (ids["missing"].clone(), "creator".into()),
     ];
     let names = ViewRead::creator_names(&library, &selection, &owners)
         .await
@@ -2328,7 +2378,7 @@ async fn date_type_work_names_fixture() {
         .apply("work-name-links".into(), None, relations)
         .await
         .unwrap();
-    let views = library.views().unwrap();
+    let views = library.views_with_providers(&test_providers()).unwrap();
     let plan = views
         .open(&ViewRef {
             id: presets::DATE_TYPE_VIEW.into(),
@@ -2359,7 +2409,7 @@ async fn date_type_work_names_fixture() {
     assert!(
         works.entries[0]
             .name
-            .starts_with("fb 23-11-26 12:00 作者 标题")
+            .starts_with("bt 23-11-26 12:00 作者 标题")
     );
     assert_eq!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {

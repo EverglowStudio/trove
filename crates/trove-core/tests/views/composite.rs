@@ -121,6 +121,7 @@ fn definition(query: QueryRef, field: DateField, tree: Node) -> ViewDefinition {
             reduce: DateSourceReduce::Earliest,
         }),
         order: Vec::new(),
+        providers: Vec::new(),
         tree,
     }
 }
@@ -131,7 +132,7 @@ async fn pair_pages(views: &Views<'_, Library>, plan: &ViewPlan) -> Vec<ViewEntr
     let root = page(views, plan, plan.root.clone(), String::new(), 128).await;
     assert_eq!(root.entries.len(), 1);
     let provider = &root.entries[0];
-    assert_eq!(provider.name, "art");
+    assert_eq!(provider.name, "alpha");
     assert_eq!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
             view: plan.definition.identity.clone(),

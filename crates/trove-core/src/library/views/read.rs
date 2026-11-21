@@ -234,7 +234,7 @@ pub trait ViewRead {
     async fn creator_names(
         &self,
         selection: &Selection,
-        owners: &[(String, Option<String>)],
+        owners: &[(String, String)],
     ) -> Result<std::collections::BTreeMap<String, Option<String>>, ConnectError>;
     async fn representations(
         &self,
@@ -842,23 +842,21 @@ impl<R: QueryRead> ViewRead for R {
     async fn creator_names(
         &self,
         selection: &Selection,
-        owners: &[(String, Option<String>)],
+        owners: &[(String, String)],
     ) -> Result<std::collections::BTreeMap<String, Option<String>>, ConnectError> {
         if owners.len() > 128 {
             return Err(plan::invalid("creator hydration owner budget exceeded"));
         }
         let expected = read_version(&selection.generation);
         let mut names = std::collections::BTreeMap::new();
+        let mut by_role: std::collections::BTreeMap<&str, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (id, role) in owners {
+            by_role.entry(role.as_str()).or_default().push(id.clone());
+        }
         // This partitions the selected page only; each SQL operation chooses a
         // first witness independently per unit, never a global first N edges.
-        for role in ["creator"] {
-            let unit_ids = owners
-                .iter()
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            if unit_ids.is_empty() {
-                continue;
-            }
+        for (role, unit_ids) in by_role {
             let path = selector(&presets::creator_group(role))?;
             let ItemGroupSelector::Target { mut steps } = path.clone() else {
                 unreachable!()

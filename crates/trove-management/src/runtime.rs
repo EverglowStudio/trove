@@ -24,6 +24,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::rules::{Declaration, ValidatedDeclaration};
+use trove_core::library::views::{ProviderManifestMetadata, ProviderViewSpec};
 use weft_core::routes::RouteRuntime;
 use weft_host_logging::Logging;
 use weft_ingest::{IngestRuntime, JobRecord, JobState};
@@ -102,6 +103,7 @@ type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugi
 struct RegisteredPlugin {
     handle: PluginHandle,
     browser_credentials: Option<ValidatedDeclaration>,
+    metadata: ProviderManifestMetadata,
 }
 
 /// The native product coordinator borrows shared services. `close` pauses and
@@ -168,12 +170,36 @@ impl Management {
             return Err(Error::Conflict);
         }
         let plugin = self.host.register(registration).await?;
+        let metadata = match ProviderManifestMetadata::parse(&plugin.manifest().metadata) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                let _ = self.host.remove(&plugin.manifest().plugin_id).await;
+                return Err(Error::Invalid("invalid plugin manifest metadata"));
+            }
+        };
+        if let Some(view) = &metadata.view
+            && plugins.values().any(|existing| {
+                existing
+                    .metadata
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.id == view.id)
+            })
+        {
+            let _ = self.host.remove(&plugin.manifest().plugin_id).await;
+            return Err(Error::Conflict);
+        }
         let result = plugin_wire(&plugin);
+        crate::error::register_provider_diagnostics(
+            &result.plugin_id,
+            metadata.diagnostics.clone(),
+        );
         plugins.insert(
             result.plugin_id.clone(),
             RegisteredPlugin {
                 handle: plugin,
                 browser_credentials,
+                metadata,
             },
         );
         drop(plugins);
@@ -202,11 +228,26 @@ impl Management {
         if plugins.contains_key(&id) || plugins.len() >= 64 {
             return Err(Error::Conflict);
         }
+        let metadata = ProviderManifestMetadata::parse(&plugin.manifest().metadata)
+            .map_err(|_| Error::Invalid("invalid plugin manifest metadata"))?;
+        if let Some(view) = &metadata.view
+            && plugins.values().any(|existing| {
+                existing
+                    .metadata
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.id == view.id)
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        crate::error::register_provider_diagnostics(&id, metadata.diagnostics.clone());
         plugins.insert(
             id,
             RegisteredPlugin {
                 handle: plugin,
                 browser_credentials,
+                metadata,
             },
         );
         drop(plugins);
@@ -219,6 +260,7 @@ impl Management {
         }
         let result = self.host.remove(id).await;
         plugins.remove(id);
+        crate::error::unregister_provider_diagnostics(id);
         drop(plugins);
         // Removal changed the registry even when the original host close failed.
         // Wake its consumers after releasing registration, retaining both failures.
@@ -226,6 +268,14 @@ impl Management {
             result.map(|_| ()).map_err(Error::from),
             self.store.notify_storage_changed().await,
         )
+    }
+    pub async fn provider_views(&self) -> Vec<ProviderViewSpec> {
+        self.plugins
+            .lock()
+            .await
+            .values()
+            .filter_map(|plugin| plugin.metadata.view.clone())
+            .collect()
     }
     pub async fn plugins(&self) -> Plugins {
         Plugins {
@@ -496,8 +546,21 @@ fn plugin_wire(plugin: &PluginHandle) -> Plugin {
         artifact: m.artifact.clone(),
         instance_id: m.instance_id.clone(),
         capabilities: m.capabilities.clone(),
+        metadata: m.metadata.clone(),
         ..Default::default()
     }
+}
+
+pub fn provider_views_from_plugins(plugins: &Plugins) -> Result<Vec<ProviderViewSpec>> {
+    let mut specs = Vec::new();
+    for plugin in &plugins.plugins {
+        let metadata = ProviderManifestMetadata::parse(&plugin.metadata)
+            .map_err(|_| Error::Invalid("invalid plugin manifest metadata"))?;
+        if let Some(view) = metadata.view {
+            specs.push(view);
+        }
+    }
+    Ok(specs)
 }
 fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
     if record.key() != &binding.request.key

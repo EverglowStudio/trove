@@ -101,6 +101,22 @@ GET or POST with the exact configured Origin. Credential claim is exclusively a
 same-process Rust API; there is no browser or native HTTP claim endpoint. All
 responses, including errors, remain no-store. Errors never include supplied values.
 
+The request DTO is `CredentialRefresh`, containing the target's exact `rule_ref`
+and a bounded list of typed materials. The rule binds provider, artifact and the
+validated declaration digest. Each declared field has a source and constraint;
+unknown or duplicate material IDs and wrong value kinds are rejected before
+claim. Session-capture providers retain their short-lived Capture plus observed secret.
+The shared [declaration grammar](../../crates/trove-browser-contract/DECLARATIVE-CREDENTIALS.md)
+and [extension README](../extension/README.md#declarative-site-sign-in-050) define
+the actual provider bundles and independent Chrome permissions.
+The JSON body is at most 32 KiB, Cookie at most 16 KiB and 128 pairs, and UA at
+most 1,024 bytes. Required and allowlisted cookie names reject duplicates;
+auxiliary duplicates retain browser order. Header controls are rejected.
+Timestamps are JavaScript safe integers; the existing
+five-minute lifetime and 30-second future-clock tolerance apply. Requests cannot
+outlive the fixed target. See [the native wire](../native-protocol.md) for the normal
+host-initiated flow without a loopback connection code.
+
 The host uses `next_credentials(&CancellationToken)` to observe Accepted and
 `claim_credentials(id, now_ms)` to take the secret once and set Writing under the
 same short inbox mutex. No await occurs under that mutex and no receiver worker is
@@ -210,6 +226,25 @@ window is at most five minutes. There is no repeated clipboard code, manual Scan
 Send, automatic download, account update, publication or retry. Output is
 create-new/0600 and contains the existing Capture; stdout contains its sanitized
 receipt. A failed output write does not repeat a browser capture.
+
+For one observed media candidate, pass `--media-selection-file /private/selection.json`
+or `--media-selection-stdin` with a private pipe/file on stdin. The input is exactly
+`{"provider":"site-single-b","url":"https://single-b.example/api/videos/123/original-video-config"}`
+(synthetic example), bounded to 32 KiB; the complete native control request also
+retains its 32 KiB bound. There is no media-URL argv flag and no selection in stdout
+or diagnostics. File input opens one regular, same-user, non-symlink descriptor.
+Stdin accepts a redirected regular file or reactor-backed pipe/socket and requires
+bounded EOF. Pipe/socket reads observe the same cancellation token and original
+deadline. Regular-file open/read (including redirected regular stdin) is synchronous
+and size-bounded, not time-bounded: blocking filesystem I/O can delay the signal
+watcher and deadline. The Client rechecks cancellation/expiry before dispatch;
+regular-file I/O cancellation remains unsupported. No detached input worker is used.
+Choose a private source for this secret-bearing input. The selection must uniquely
+match the original URL in this capture's own scan and use its Capture provider
+without `trove.`. It never picks the first rendition or replaces an unavailable
+original with a preview. Selected Capture output must fit the product's 64 KiB
+ingress; the original generic multi-media mode retains 512 KiB. See the full
+[selection and fragment contract](../native-protocol.md).
 
 Probe/capture page URLs include their canonical fragment, such as `#show-related`;
 missing or changed fragments are rejected as a different page binding. Session

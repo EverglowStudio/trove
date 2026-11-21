@@ -351,6 +351,7 @@ async fn prepare(fixture: &Fixture, root: &str) -> Result<Prepared> {
                     reduce: DateSourceReduce::Earliest, group_tz: DateTimeZone::Fixed { seconds: 0 },
                 },
                 minimum_date: None, order: Vec::new(),
+                providers: Vec::new(),
                 tree: Node { id: "files".into(), operation: Operation::Members {
                     name: NameTemplate { tokens: vec![NameToken::Title], separator: " ".into() },
                     open: MemberOpen::File,

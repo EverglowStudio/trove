@@ -2,7 +2,7 @@
 use super::*;
 use sea_orm::QueryOrder;
 
-fn session_evidence(value: serde_json::Value) -> wire::Material {
+fn provider_evidence(value: serde_json::Value) -> wire::Material {
     wire::Material::new(
         wire::Format {
             name: "trove.session.receipt.v1".into(),
@@ -56,7 +56,7 @@ fn diagnostic_projects_only_typed_outcomes_allowlisted_reasons_and_http_status()
         ),
     ];
     for (state, fact, reason) in cases {
-        let evidence = session_evidence(serde_json::json!({
+        let evidence = provider_evidence(serde_json::json!({
             "fact": fact, "status": 502,
             "request": {"body": "private-request-marker", "credentials": "private-credential-marker"},
             "body": "private-provider-text-marker", "retry_after_ms": 999
@@ -124,13 +124,13 @@ fn diagnostic_projects_only_typed_outcomes_allowlisted_reasons_and_http_status()
             project_outcome(
                 "trove.session",
                 &Outcome::Unknown {
-                    evidence: Some(session_evidence(value)),
+                    evidence: Some(provider_evidence(value)),
                 }
             ),
             hidden
         );
     }
-    let mut evidence = session_evidence(serde_json::json!({"fact": "unreadable", "status": null}));
+    let mut evidence = provider_evidence(serde_json::json!({"fact": "unreadable", "status": null}));
     let result = project_outcome(
         "trove.session",
         &Outcome::Unknown {
@@ -170,7 +170,7 @@ fn diagnostic_projects_complete_2xx_categories_without_provider_text() {
         ("source_mismatch", DispatchReason::SourceMismatch),
     ] {
         for status in [200, 201, 204, 299] {
-            let evidence = session_evidence(serde_json::json!({
+            let evidence = provider_evidence(serde_json::json!({
                 "fact":fact, "status":status,
                 "request":{"body":"private-request-marker", "credentials":"private-credential-marker"},
                 "body":"private-response-marker", "title":"private-title-marker",
@@ -229,7 +229,7 @@ fn diagnostic_projects_complete_2xx_categories_without_provider_text() {
                 project_outcome(
                     "trove.session",
                     &Outcome::Unknown {
-                        evidence: Some(session_evidence(
+                        evidence: Some(provider_evidence(
                             serde_json::json!({"fact":fact, "status":status})
                         )),
                     }

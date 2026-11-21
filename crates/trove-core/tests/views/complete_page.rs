@@ -264,7 +264,7 @@ impl ViewRead for MemberSpy {
     unused_reads! {
         count(Selection, u32) -> DateCount;
         groups(Selection, Grouping, Option<DateGroupKey>, ItemSortDirection, String, u32) -> GroupPage;
-        creator_names(&Selection, &[(String, Option<String>)]) -> BTreeMap<String, Option<String>>;
+        creator_names(&Selection, &[(String, String)]) -> BTreeMap<String, Option<String>>;
         occurrences(Selection, Vec<ItemQueryOrder>, Option<FileNamePredicate>, String, u32) -> OccurrencePage;
         representations(Selection, RepresentationPolicy, Option<FileNamePredicate>, String, u32) -> RepresentationPage;
         source_tree(Selection, SourceTree, Option<SourceTreePosition>, Option<SourceTreeIdentity>, String, u32) -> SourceTreePage;

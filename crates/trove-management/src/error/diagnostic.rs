@@ -1,8 +1,41 @@
 //! Private, bounded classifications. Never format an original error or its payload.
 use super::Error;
-use std::{fmt, fmt::Write, io};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt,
+    fmt::Write,
+    io,
+    sync::{OnceLock, RwLock},
+};
+use trove_core::library::views::ProviderDiagnosticRule;
 use weft_host_logging::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
 use weft_storage::{DatabaseCategory, DatabaseCode, DatabaseError};
+
+static PROVIDER_DIAGNOSTICS: OnceLock<RwLock<BTreeMap<String, Vec<ProviderDiagnosticRule>>>> =
+    OnceLock::new();
+
+fn provider_diagnostics() -> &'static RwLock<BTreeMap<String, Vec<ProviderDiagnosticRule>>> {
+    PROVIDER_DIAGNOSTICS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+pub(crate) fn register_provider_diagnostics(plugin_id: &str, rules: Vec<ProviderDiagnosticRule>) {
+    let mut map = provider_diagnostics()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if rules.is_empty() {
+        map.remove(plugin_id);
+    } else {
+        map.insert(plugin_id.to_owned(), rules);
+    }
+}
+
+pub(crate) fn unregister_provider_diagnostics(plugin_id: &str) {
+    let mut map = provider_diagnostics()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.remove(plugin_id);
+}
 
 pub(super) struct Diagnostic {
     pub primary: String,
@@ -29,7 +62,7 @@ impl fmt::Write for Field {
 }
 
 struct Cause {
-    kind: &'static str,
+    kind: Cow<'static, str>,
     code: Option<&'static str>,
     io: Option<(io::ErrorKind, Option<i32>)>,
     http_status: Option<u16>,
@@ -39,7 +72,17 @@ struct Cause {
 impl Cause {
     fn plain(kind: &'static str) -> Self {
         Self {
-            kind,
+            kind: Cow::Borrowed(kind),
+            code: None,
+            io: None,
+            http_status: None,
+            database: None,
+        }
+    }
+
+    fn owned(kind: String) -> Self {
+        Self {
+            kind: Cow::Owned(kind),
             code: None,
             io: None,
             http_status: None,
@@ -49,7 +92,7 @@ impl Cause {
 
     fn connect(kind: &'static str, code: connectrpc::ErrorCode) -> Self {
         Self {
-            kind,
+            kind: Cow::Borrowed(kind),
             code: Some(code.as_str()),
             io: None,
             http_status: None,
@@ -58,12 +101,66 @@ impl Cause {
     }
 
     fn plugin_rpc(error: &weft_plugin_sdk::ConnectError) -> Self {
+        if error.code == connectrpc::ErrorCode::Unavailable {
+            match error.message.as_deref() {
+                Some("browser HTTP failed on the selected route") => {
+                    return Self::plain("plugin.rpc/unavailable/browser.media_io");
+                }
+                Some("plugin is closing") => {
+                    return Self::plain("plugin.rpc/unavailable/sdk.closing");
+                }
+                Some("progress observation ended before call drain") => {
+                    return Self::plain("plugin.rpc/unavailable/host.progress_observation_ended");
+                }
+                Some("progress terminal missing") => {
+                    return Self::plain("plugin.rpc/unavailable/host.progress_terminal_missing");
+                }
+                Some(message) => {
+                    if let Some(status) = message.strip_prefix("browser upstream HTTP ")
+                        && let [b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = status.as_bytes()
+                    {
+                        return Self {
+                            http_status: Some(
+                                500 + u16::from(*tens - b'0') * 10 + u16::from(*ones - b'0'),
+                            ),
+                            ..Self::plain("plugin.rpc/unavailable/browser.media_http")
+                        };
+                    }
+                }
+                None => {}
+            }
+        }
+        if error.code == connectrpc::ErrorCode::Aborted {
+            match error.message.as_deref() {
+                Some("plugin process instance changed") => {
+                    return Self::plain("plugin.rpc/aborted/sdk.instance_changed");
+                }
+                Some("plugin invocation lease is not active") => {
+                    return Self::plain("plugin.rpc/aborted/sdk.inactive_lease");
+                }
+                Some("plugin invocation was cancelled") => {
+                    return Self::plain("plugin.rpc/aborted/sdk.cancelled_invocation");
+                }
+                Some("duplicate or stale plugin attempt") => {
+                    return Self::plain("plugin.rpc/aborted/sdk.duplicate_attempt");
+                }
+                Some("stale or mismatched plugin attempt") => {
+                    return Self::plain("plugin.rpc/aborted/sdk.echo_mismatch");
+                }
+                _ => {}
+            }
+        }
+        if let Some(message) = error.message.as_deref()
+            && let Some(matched) = match_registered_rule(error.code, message)
+        {
+            return matched;
+        }
         Self::connect("plugin.rpc", error.code)
     }
 
     fn io(kind: &'static str, error: &io::Error) -> Self {
         Self {
-            kind,
+            kind: Cow::Borrowed(kind),
             code: None,
             io: Some((error.kind(), error.raw_os_error())),
             http_status: None,
@@ -87,7 +184,7 @@ impl Cause {
             "unknown"
         };
         Self {
-            kind,
+            kind: Cow::Borrowed(kind),
             code: Some(code),
             io: None,
             http_status: None,
@@ -96,9 +193,55 @@ impl Cause {
     }
 }
 
+fn match_registered_rule(code: connectrpc::ErrorCode, message: &str) -> Option<Cause> {
+    let code_str = code.as_str();
+    let map = provider_diagnostics()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for rules in map.values() {
+        for rule in rules {
+            if rule.code != code_str {
+                continue;
+            }
+            if let Some(exact) = &rule.message_exact {
+                if message == exact {
+                    return Some(Cause::owned(rule.label.clone()));
+                }
+                continue;
+            }
+            if let Some(prefix) = &rule.message_prefix
+                && let Some(rest) = message.strip_prefix(prefix)
+            {
+                match rule.http_status.as_deref() {
+                    Some("5xx") => {
+                        if let [b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = rest.as_bytes() {
+                            return Some(Cause {
+                                http_status: Some(
+                                    500 + u16::from(*tens - b'0') * 10 + u16::from(*ones - b'0'),
+                                ),
+                                ..Cause::owned(rule.label.clone())
+                            });
+                        }
+                    }
+                    Some("any") => {
+                        if matches!(rest.as_bytes(), [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) {
+                            return Some(Cause::owned(rule.label.clone()));
+                        }
+                    }
+                    None => {
+                        return Some(Cause::owned(rule.label.clone()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    None
+}
+
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.kind)?;
+        f.write_str(&self.kind)?;
         if let Some(status) = self.http_status {
             write!(f, "_{status}")?;
         }
@@ -1244,4 +1387,152 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn generic_sdk_host_and_browser_rpc_messages_emit_fixed_labels() {
+        for (code, message, expected) in [
+            (
+                connectrpc::ErrorCode::Unavailable,
+                "browser HTTP failed on the selected route",
+                "plugin.rpc/unavailable/browser.media_io",
+            ),
+            (
+                connectrpc::ErrorCode::Unavailable,
+                "browser upstream HTTP 503",
+                "plugin.rpc/unavailable/browser.media_http_503",
+            ),
+            (
+                connectrpc::ErrorCode::Unavailable,
+                "plugin is closing",
+                "plugin.rpc/unavailable/sdk.closing",
+            ),
+            (
+                connectrpc::ErrorCode::Unavailable,
+                "progress observation ended before call drain",
+                "plugin.rpc/unavailable/host.progress_observation_ended",
+            ),
+            (
+                connectrpc::ErrorCode::Unavailable,
+                "progress terminal missing",
+                "plugin.rpc/unavailable/host.progress_terminal_missing",
+            ),
+            (
+                connectrpc::ErrorCode::Aborted,
+                "plugin process instance changed",
+                "plugin.rpc/aborted/sdk.instance_changed",
+            ),
+            (
+                connectrpc::ErrorCode::Aborted,
+                "plugin invocation lease is not active",
+                "plugin.rpc/aborted/sdk.inactive_lease",
+            ),
+            (
+                connectrpc::ErrorCode::Aborted,
+                "plugin invocation was cancelled",
+                "plugin.rpc/aborted/sdk.cancelled_invocation",
+            ),
+            (
+                connectrpc::ErrorCode::Aborted,
+                "duplicate or stale plugin attempt",
+                "plugin.rpc/aborted/sdk.duplicate_attempt",
+            ),
+            (
+                connectrpc::ErrorCode::Aborted,
+                "stale or mismatched plugin attempt",
+                "plugin.rpc/aborted/sdk.echo_mismatch",
+            ),
+        ] {
+            let rpc = Arc::new(weft_plugin_sdk::ConnectError::new(code, message));
+            let (failure, record) =
+                emit(Error::Plugin(weft_plugin_host::Error::Rpc(rpc.clone()))).await;
+            assert_eq!(record["fields"]["error"], expected);
+            assert_eq!(record["fields"]["diagnostic_truncated"], false);
+            assert!(matches!(
+                &failure.cause,
+                Error::Plugin(weft_plugin_host::Error::Rpc(retained)) if Arc::ptr_eq(retained, &rpc)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_registered_diagnostic_rules_match_exact_and_prefix_and_clear_on_unregister() {
+        let plugin_id = "trove.synthetic-diag-test";
+        register_provider_diagnostics(
+            plugin_id,
+            vec![
+                ProviderDiagnosticRule {
+                    code: "unauthenticated".into(),
+                    message_exact: Some("Synthetic session expired".into()),
+                    message_prefix: None,
+                    label: "plugin.rpc/unauthenticated/synthetic.http_401".into(),
+                    http_status: None,
+                },
+                ProviderDiagnosticRule {
+                    code: "unavailable".into(),
+                    message_exact: None,
+                    message_prefix: Some("Synthetic upstream HTTP ".into()),
+                    label: "plugin.rpc/unavailable/synthetic.http".into(),
+                    http_status: Some("5xx".into()),
+                },
+                ProviderDiagnosticRule {
+                    code: "failed_precondition".into(),
+                    message_exact: None,
+                    message_prefix: Some("unexpected Synthetic HTTP ".into()),
+                    label: "plugin.rpc/failed_precondition/synthetic.http_status".into(),
+                    http_status: Some("any".into()),
+                },
+            ],
+        );
+
+        let exact = Arc::new(weft_plugin_sdk::ConnectError::unauthenticated(
+            "Synthetic session expired",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(exact))).await;
+        assert_eq!(
+            record["fields"]["error"],
+            "plugin.rpc/unauthenticated/synthetic.http_401"
+        );
+
+        let five_xx = Arc::new(weft_plugin_sdk::ConnectError::unavailable(
+            "Synthetic upstream HTTP 502",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(five_xx))).await;
+        assert_eq!(
+            record["fields"]["error"],
+            "plugin.rpc/unavailable/synthetic.http_502"
+        );
+
+        let non_5xx = Arc::new(weft_plugin_sdk::ConnectError::unavailable(
+            "Synthetic upstream HTTP 404",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(non_5xx))).await;
+        assert_eq!(record["fields"]["error"], "plugin.rpc/unavailable");
+
+        let any_http = Arc::new(weft_plugin_sdk::ConnectError::failed_precondition(
+            "unexpected Synthetic HTTP 418",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(any_http))).await;
+        assert_eq!(
+            record["fields"]["error"],
+            "plugin.rpc/failed_precondition/synthetic.http_status"
+        );
+
+        let bad_http = Arc::new(weft_plugin_sdk::ConnectError::failed_precondition(
+            "unexpected Synthetic HTTP 999",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(bad_http))).await;
+        assert_eq!(record["fields"]["error"], "plugin.rpc/failed_precondition");
+
+        let wrong_code = Arc::new(weft_plugin_sdk::ConnectError::internal(
+            "Synthetic session expired",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(wrong_code))).await;
+        assert_eq!(record["fields"]["error"], "plugin.rpc/internal");
+
+        unregister_provider_diagnostics(plugin_id);
+        let after_remove = Arc::new(weft_plugin_sdk::ConnectError::unauthenticated(
+            "Synthetic session expired",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(after_remove))).await;
+        assert_eq!(record["fields"]["error"], "plugin.rpc/unauthenticated");
+    }
 }

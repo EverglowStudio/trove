@@ -38,15 +38,31 @@ keeps the registered declaration bound to the artifact through the existing CAS.
 
 ```json
 {
+  "page_scopes": [{"origin":"https://alpha.example","include_subdomains":false},
+                  {"origin":"https://alt-alpha.example","include_subdomains":false}],
   "collector": {"capability":"cookies_v1","parameters":{
+    "root":"alpha.example","names":["auth_token","ct0"]}},
   "fields": [
     {"id":"cookie","source":{"kind":"cookie_header"},"required":true,
      "validation":{"kind":"cookie","required":["auth_token"],
+                   "allowed":["auth_token","ct0"],"token_values":true}},
     {"id":"user_agent","source":{"kind":"user_agent"},"required":true,
      "validation":{"kind":"header","max_bytes":1024}}
   ]
 }
 ```
+
+Cookie `root` is a bounded DNS ancestor. For a scope outside that root (X's
+an alias origin), the scope's own hostname is the root. Starting at the actual
+selected hostname, permissions cover exact HTTP and HTTPS ancestors down to the
+effective root; no global wildcard. `names:null` keeps all scoped cookies in
+browser order; a names array selects only those names. Required names and finite
+allowlisted names reject duplicates; other repeated auxiliary names are retained.
+Cookie material is limited to 16 KiB and 128 pairs. `token_values:true` restricts
+every value to nonempty ASCII `[A-Za-z0-9_-]`, at most 1024 bytes.
+
+The other capabilities are `request_headers_v1`, `token_identity_v1`, and
+`session_capture_v1`. All use these exact parameters:
 
 ```json
 {"scope":{"origin":"https://api.example.com","path":"/api/",
@@ -66,7 +82,17 @@ Field source variants are exactly:
  {"kind":"header","name":"authorization","transform":"strip_bearer"},
  {"kind":"query","name":"secret"},
  {"kind":"cookie_value","field":"cookie","name":"auth_id"},
+ {"kind":"account_identity"}, {"kind":"session_check_key"},
+ {"kind":"session_capture"}]
 ```
+
+Header transform is `none` or `strip_bearer`; the latter accepts case-insensitive
+`Bearer ` followed by one non-whitespace token. `token_identity_v1` consumes
+authorization/client/session headers and the current UA, then supplies its
+account identity and session check key outputs. `session_capture_v1` supplies a
+CaptureV1 payload with fixed authorization/UA headers, no media or source key,
+and matching refresh request ID/origin/timestamps alongside declared query
+fields. Only their matching capabilities permit these special sources.
 
 Validation variants are `header` with max_bytes (1..16384), `positive_u64`,
 `hex` with length (lowercase hex), `cookie` as above, or `capture_v1`.
@@ -76,6 +102,17 @@ produce no material; duplicate/unknown IDs are rejected. CookieValue must equal
 the uniquely named cookie in its referenced material, checked again by Rust.
 
 ## Host-only context grammar
+
+`context` contains `initial` (constant object), `guards` and `replace`.
+Each replacement is `{path:["credentials"],value:...,if_absent:false}`.
+Value variants: `{kind:"field",id:"cookie"}`, `{kind:"origin"}`,
+`{kind:"constant",value:...}`, or `{kind:"object",fields:{...value nodes...}}`.
+Missing optional fields map to null. Paths are nonempty arrays of at most four
+literal keys; no route component, prototype key, wildcard or expression.
+Guards are the fixed variants in `rules.rs`; origin guards preserve stored text,
+including trailing slashes. CookieSession applies to existing contexts only.
+OnlyKeys may use an empty path to inspect the context root. All other stored keys
+are preserved. No browser-supplied context map or executable expression exists.
 
 ## Limits
 

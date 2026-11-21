@@ -193,7 +193,7 @@ export class CredentialFlow {
         return value;
       };
       const { materials, storeId } = await collectCredentialMaterials(chrome, tab, target.collection, navigator.userAgent,
-        { checked, requestId, expiresAt });
+        { checked, requestId, expiresAt, provider: target.provider });
       await sameTab(tab, target.collection);
       const payload = prepareSessionRefresh(target, tab.origin, materials, requestId);
       // Use the authorization deadline for queries, not the shorter capture window.

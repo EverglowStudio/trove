@@ -32,8 +32,8 @@ pub fn credentials() -> serde_json::Value {
         "browser": {"version":1,"capture": {
             "version":1,"capture_id":"52b3f29e-a4e5-4c8d-853a-c08d9a95260d",
             "provider":"session","captured_at_ms":1,"expires_at_ms":2,
-            "page":{"url":"https://provider.example/","title":"Synthetic account",
-                "headers":{"origin":"https://provider.example","values":[
+            "page":{"url":"https://www.session.example/","title":"Synthetic account",
+                "headers":{"origin":"https://www.session.example","values":[
                     {"name":"authorization","value":"Bearer synthetic-account-job-token"}
                 ]}},
             "media":[]

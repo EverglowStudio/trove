@@ -57,10 +57,39 @@ Trove's local client sends one of these requests through its selected native hos
 ```json
 {"version":1,"type":"probe","request_id":"<uuid>","page_url":"<http(s) URL>","expires_at_ms":0}
 {"version":1,"type":"capture","request_id":"<uuid>","page_url":"<http(s) URL>","tab_id":0,"include_session":false,"expires_at_ms":0}
+{"version":1,"type":"capture","request_id":"<uuid>","page_url":"<full canonical http(s) URL>","tab_id":0,"include_session":true,"media_selection":{"provider":"site-single-b","url":"https://single-b.example/api/videos/123/original-video-config"},"expires_at_ms":0}
 {"version":1,"type":"credentials","request_id":"<uuid>","page_url":"<exact HTTPS URL>","tab_id":0,"target":"<existing CredentialTarget object>","expires_at_ms":0}
 {"version":1,"type":"credential_tabs","request_id":"<uuid>","rule_ref":"<existing RuleRef object>","collection":"<existing CollectionRule object>","expires_at_ms":0}
 {"version":1,"type":"cancel","request_id":"<original uuid>"}
 ```
+
+The expiry is an actual future authorization deadline, at most five minutes away;
+zero above is only a shape placeholder. URLs prohibit userinfo and are bounded by
+the existing 16 KiB UTF-8 locator limit. Probe and capture require the **full canonical
+HTTP(S) browser URL, including its fragment**. The requested URL, tab URL, one
+top-frame scan URL and returned Capture page URL must match exactly. A different
+or missing fragment is a different operation binding; the extension does not strip
+it or invent another detail page. Fragment-addressed page adapters remain bound to
+their full URL; the corresponding Rust provider validates that identity and derives
+the network URL.
+Network header scopes, Referer and cookie requests remain fragment-free. Credential
+operations, tab discovery and watch bindings retain their original strict URL rules.
+
+An absent/null `media_selection` retains the original bounded multi-media path.
+The optional selection is exactly `{ "provider": "<Capture provider>", "url":
+"<original candidate URL>" }`; unknown fields and malformed provider identifiers are
+rejected (`[A-Za-z0-9._-]{1,64}`, with `browser` for the generic DOM scanner and
+registered page-adapter identifiers supplied by external provider packs). The
+candidate URL is canonical HTTP(S), without userinfo or a fragment.
+The caller must first observe its choice in the actual page. During this capture,
+the scanner's provider must match and **exactly one original candidate** must have
+that URL. Zero/duplicate matches fail before headers are read, even if duplicated
+candidates have different source keys. This selects neither a quality label nor an
+array index, and never substitutes a changed signed URL or preview for an original.
+Multi-variant and grouped-host page adapters use the same exact URL rule and retain
+the scanned source key through their prepare adapters. No scan session or new RPC is
+created. Only the page and selected media receive header collection, using the
+original tab, permission, cookie-store and owned cancellation checks.
 
 The top-frame scan must supply Chrome's actual valid `InjectionResult.documentId`.
 Before header collection, before each page/media header item, after each Cookie
@@ -126,7 +155,21 @@ prints only its sanitized receipt. No secret or pending Capture is written to Ch
 storage. This protocol does not automatically update credentials, download, publish,
 retry business work or extend an authorization window.
 
+
 ## Explicit account sign-in update
+
+`target` and `refresh` above are typed objects, not strings. Credentials always
+require an explicit profile/tab pair plus exact HTTPS page, existing exact-site
+permission and Chrome `cookies` permission. Cookie providers read the selected
+page/store only. Request-backed capabilities (`request_headers_v1`, `token_identity_v1`,
+and `session_capture_v1`) additionally require
+optional `webRequest` and the exact page/API grants in the
+[extension mapping](extension/README.md#declarative-site-sign-in-050). An observer exists
+only during this authorized operation, restricted to the selected top-frame tab,
+page initiator and fixed API GET path; cancellation/expiry removes it. Providers
+using `token_identity_v1` also supply a registered identity collector for their
+bounded frontend key and current-user lookup. No
+browser storage, arbitrary request body or alternative login path is read.
 
 `CredentialTarget` binds version, session/provider, Account ID/label/remote ID,
 node ID, canonical decimal account/credential revisions, expiry, and a validated
@@ -180,6 +223,7 @@ absent. There is no extension response to this frame:
   "bindings": [{
     "binding_id": "<uuid>", "binding_revision": "1",
     "account_id": "<uuid>", "account_revision": "1",
+    "provider": "trove.gamma", "label": "Explicit local label",
     "enabled": true, "tab_id": 7, "collection": "saved", "collection_error": null,
     "saved": true, "credential_revision": "1", "phase": "ready", "sync": "pending",
     "members": [{

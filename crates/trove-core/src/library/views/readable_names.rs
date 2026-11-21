@@ -119,9 +119,18 @@ pub(super) fn validate_template(template: &NameTemplate) -> Result<(), ConnectEr
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn render(template: &NameTemplate, facts: &NameFacts) -> Result<String, ConnectError> {
+    render_with(template, facts, &[])
+}
+
+pub(super) fn render_with(
+    template: &NameTemplate,
+    facts: &NameFacts,
+    providers: &[super::presets::ProviderViewSpec],
+) -> Result<String, ConnectError> {
     validate_template(template)?;
-    let raw = template.render(facts)?;
+    let raw = template.render_with(facts, providers)?;
     let base = component(&raw)?;
     if !base.ends_with(ELLIPSIS) {
         return Ok(base);
@@ -137,7 +146,7 @@ pub(super) fn render(template: &NameTemplate, facts: &NameFacts) -> Result<Strin
             tokens: prefix_tokens.to_vec(),
             separator: template.separator.clone(),
         }
-        .render(facts)?
+        .render_with(facts, providers)?
     };
     if metadata.is_empty() {
         return Ok(base);

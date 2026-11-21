@@ -48,3 +48,9 @@ controlled typed peer. Its bounded synthetic CAS data and receipts are not playa
 video and do not establish media derivation execution, weft-ingest publication, decoding, packet equality
 or browser playback. Those require the central Host/worker/product validation.
 
+One separately ignored central contract,
+`actual_host_probe_remux_library_range_and_full_completed_reuse`, uses the frozen
+media fixture `video-1080p` row, explicitly supplied tools and the real enabled Host. It checks
+Library consumption, published output Range and stable output identity/item count
+on Full Completed reuse. It generates no fixture and has no automatic fallback.
+Its successful execution would still not prove browser decoding or remote-provider playback.

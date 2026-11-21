@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 import { MAX_WATCH_BINDINGS } from "../protocol.js";
 import { MAX_CONTROL_BYTES, MAX_NATIVE_BYTES, NativeSession, validateNativeCommand } from "../native-session.js";
@@ -8,18 +7,14 @@ import { CredentialStatusView, validateCredentialStatus } from "../account-statu
 import { renderAccountStatus } from "../account-status-view.js";
 import { accountStatusDocument, descendants } from "./account-status-dom.mjs";
 import { statusFrame, statusId as id } from "./account-status-fixtures.mjs";
+import { SYNTHETIC_PROVIDERS, declaration } from "./credential-fixtures.mjs";
 
 const now = 1_800_000_000_000;
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 const command = (bindings) => ({ version: 1, type: "watch_credentials", request_id: id(1), bindings, expires_at_ms: now + 60000 });
 
 function bindingsFor(count) {
-  // Read only public source declarations. Account/tab IDs and rule references are
-  // synthetic; checking the registered artifact/digest remains the Rust host's job.
-  const plugins = new URL("../../../plugins/", import.meta.url);
-  const declarations = readdirSync(plugins, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name).sort().map((name) => new URL(`${name}/browser-credentials.v1.json`, plugins))
-    .filter((path) => existsSync(path)).map((path) => JSON.parse(readFileSync(path, "utf8")));
+  const declarations = SYNTHETIC_PROVIDERS.map((provider) => declaration(provider));
   assert.equal(declarations.length, 11);
   assert.equal(new Set(declarations.map((declaration) => declaration.provider)).size, 11);
   return Array.from({ length: count }, (_, index) => {

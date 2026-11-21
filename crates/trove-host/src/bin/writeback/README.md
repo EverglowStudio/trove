@@ -112,6 +112,11 @@ used. The fixture creator owns database teardown. local-import provider artifact
 by this direct writeback test; the first-slice ingest contract still requires actual
 local-import provider build receipts. Neither test has been run by this worker.
 
+This is not Linux/NAS deployment, real FSKit writeback/syscall testing, IINA seek,
+provider route egress, forced-power-loss or mixed-load performance evidence.
+Those original NAS integration completion requirements remain open; the first read slice
+and a passing local contract alone cannot complete NAS integration.
+
 ## Read-only Mac observations
 
 The independent observation increment registers two unary methods on the **same
