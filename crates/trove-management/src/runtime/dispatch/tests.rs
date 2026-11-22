@@ -220,15 +220,19 @@ async fn subscriber_conflict_and_future_first_check_are_isolated() {
     let due = scheduler::now_ms() + 600;
     let (failed, bad_association) = f.subscribe(&source, due).await;
     let (healthy, good_association) = f.subscribe(&healthy_source, due + 100).await;
-    let occurrence = |sub: &str, due, association: &str, source: &str| {
-        let digest = blake3::hash(&store::encode(&(sub, due, association, source)).unwrap());
-        uuid::Uuid::from_bytes(digest.as_bytes()[..16].try_into().unwrap()).to_string()
-    };
     let mut conflict = submit(&source, false);
-    conflict.command_id = occurrence(&failed, due, &bad_association, &source);
+    conflict.command_id = f
+        .manager
+        .store
+        .reserve_named_uuid(
+            scheduler::occurrence_key(&failed, due, &bad_association, &source).unwrap(),
+        )
+        .await
+        .unwrap();
     let conflicting_id = conflict.command_id.clone();
     f.manager.submit(conflict).await.unwrap();
-    let healthy_id = occurrence(&healthy, due + 100, &good_association, &healthy_source);
+    let healthy_key =
+        scheduler::occurrence_key(&healthy, due + 100, &good_association, &healthy_source).unwrap();
     assert_eq!(
         rows::Entity::find_by_id(&healthy)
             .one(&f.manager.store.connection)
@@ -238,7 +242,25 @@ async fn subscriber_conflict_and_future_first_check_are_isolated() {
             .next_check_at_ms,
         Some(due + 100)
     );
+    let mut admitted = f.manager.admitted.subscribe();
     f.manager.start_scheduler();
+    let healthy_id = tokio::time::timeout(WAIT, async {
+        loop {
+            match f.manager.store.lookup_named_uuid(healthy_key).await {
+                Ok(id) => break id,
+                Err(Error::NotFound) => admitted.changed().await.unwrap(),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(&healthy_id)
+            .unwrap()
+            .get_version_num(),
+        7
+    );
     assert_eq!(wait_job(&f.manager, &healthy_id).await.state, "completed");
     assert!(scheduler::now_ms() >= due + 100);
     assert_eq!(

@@ -17,6 +17,18 @@ pub(crate) fn now_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
+pub(super) fn occurrence_key(
+    subscription: &str,
+    due: i64,
+    association: &str,
+    source: &str,
+) -> Result<[u8; 32]> {
+    Ok(blake3::derive_key(
+        "trove.management.subscription-occurrence.v1",
+        &store::encode(&(subscription, due, association, source))?,
+    ))
+}
+
 impl Management {
     pub fn start_scheduler(self: &Arc<Self>) {
         let mut slot = self.scheduler.lock().expect("subscription scheduler");
@@ -161,11 +173,10 @@ impl Management {
                     waiting_for_plugin = true;
                     continue;
                 };
-                let digest = blake3::hash(&store::encode(&(id, due, &a.id, &source.id))?);
-                let command = uuid::Uuid::from_bytes(
-                    digest.as_bytes()[..16].try_into().expect("digest prefix"),
-                )
-                .to_string();
+                let command = self
+                    .store
+                    .reserve_named_uuid(occurrence_key(id, due, &a.id, &source.id)?)
+                    .await?;
                 self.submit(Submit {
                     command_id: command,
                     source_id: source.id,

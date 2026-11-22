@@ -379,7 +379,8 @@ changes wake that owner's observers without starting another worker or pool.
 Management uses one timer and a min-heap of subscription deadlines. Enabling an
 association schedules its first check at the requested future time, or immediately
 when that time has passed. A failed subscription retries its original occurrence
-independently. Each association keeps the same command ID across that retry.
+independently. Management reserves a UUIDv7 for each subscription occurrence,
+association and source before submission. A retry or restart reuses that command ID.
 
 The dispatcher owns each accepted submission through its SQL commit and retries
 when execution capacity becomes available. An admitted Start records its account
