@@ -197,7 +197,9 @@ async fn recover_rejects_management1_without_schema_open_or_repair() {
     process(&fixture, "rejected");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The shared-lock probe and the one-shot exclusive flock must not overlap.
+// SQLite holds its writer transaction on the real connection throughout.
+#[tokio::test]
 async fn abandoned_recover_observer_keeps_all_gates_until_real_database_close() {
     let fixture = Fixture::external();
     fixture.populated().await;
