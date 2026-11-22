@@ -224,9 +224,7 @@ fn report_file_cleanup_causes(error: &weft_file_host::Error, depth: usize) {
 async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     // Install handlers before reading the peer or opening the library. A signal
     // during bounded startup stays queued for the normal close path.
-    use tokio::signal::unix::{SignalKind, signal};
-    let interrupt = signal(SignalKind::interrupt()).map_err(Error::from)?;
-    let terminate = signal(SignalKind::terminate()).map_err(Error::from)?;
+    let signals = weft_host::Signals::install().map_err(Error::from)?;
     #[cfg(target_os = "macos")]
     let remote = match args.command.mount() {
         Some((options, _)) => options.remote_read().await?,
@@ -234,8 +232,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     };
     let result = run(
         args,
-        interrupt,
-        terminate,
+        signals,
         #[cfg(target_os = "macos")]
         remote.as_ref(),
     )
@@ -252,8 +249,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
 
 async fn run(
     args: Args,
-    mut interrupt: tokio::signal::unix::Signal,
-    mut terminate: tokio::signal::unix::Signal,
+    mut signals: weft_host::Signals,
     #[cfg(target_os = "macos")] remote: Option<&ReadPeer>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -331,14 +327,12 @@ async fn run(
                             else { host.open_mount(options.config(remote)).await }
                         } => result?,
                         result = host.wait_stopped() => return result,
-                        _ = interrupt.recv() => return Ok(()),
-                        _ = terminate.recv() => return Ok(()),
+                        _ = signals.wait() => return Ok(()),
                     };
                     tokio::select! {
                         result = views::publish(&host, &mounted, &options.workspace_id, &views) => result?,
                         result = host.wait_stopped() => return result,
-                        _ = interrupt.recv() => return Ok(()),
-                        _ = terminate.recv() => return Ok(()),
+                        _ = signals.wait() => return Ok(()),
                     }
                     let mut status = status;
                     status["mount_path"] = serde_json::json!(mounted.path);
@@ -346,11 +340,10 @@ async fn run(
                     status["mount_session"] = serde_json::json!(mounted.info.session.session_id);
                     status
                 } else { status };
-                println!("{status}");
+                weft_host::announce(status).map_err(Error::from)?;
                 tokio::select! {
                     result = host.wait_stopped() => result,
-                    _ = interrupt.recv() => Ok(()),
-                    _ = terminate.recv() => Ok(()),
+                    _ = signals.wait() => Ok(()),
                 }
             }
         }

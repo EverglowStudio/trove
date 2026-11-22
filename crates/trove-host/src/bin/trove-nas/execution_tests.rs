@@ -3,6 +3,7 @@ use super::*;
 use crate::config::{self, execution};
 use buffa::{HasMessageView, Message};
 use connectrpc::{RequestContext, ServiceRequest};
+use futures::{FutureExt, future::BoxFuture};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 use trove_host::execution_placement::control::{self, PlacementScope, api};
 use trove_management::{
@@ -537,13 +538,14 @@ async fn startup_rejection_retains_partial_pair_and_typed_cleanup() {
             platform_socket: root.path().join("platform.sock"),
             listen: "127.0.0.1:0".parse().unwrap(),
         },
-        done: async {
-            Err(Error::from(ConnectError::unavailable(
-                "synthetic transport failure",
-            )))
-        }
-        .boxed()
-        .shared(),
+        done: weft_core::task::Owned::observe(
+            async {
+                Err(Error::from(ConnectError::unavailable(
+                    "synthetic transport failure",
+                )))
+            },
+            Error::task_lost,
+        ),
     });
     let result: Result<()> = Error::combine(
         Err(startup),

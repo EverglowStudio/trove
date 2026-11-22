@@ -6,13 +6,12 @@ mod wire;
 pub use super::wire::api;
 use super::{invalid, mismatch, types::PeerInstance};
 use crate::host_support::{Error, Result};
-use futures::{FutureExt, future::BoxFuture};
 pub(super) use rpc::register;
 use std::sync::{Arc, Mutex};
 use weft_core::{ErrorCode, items::ItemSpaceKey};
 use weft_file_host::FileHost;
 
-type ReadCompletion = futures::future::Shared<BoxFuture<'static, Result<ReadReply>>>;
+type ReadCompletion = weft_core::task::Owned<Result<ReadReply>>;
 
 #[derive(Clone)]
 enum ReadReply {
@@ -158,7 +157,7 @@ impl Observation {
         // Poll only the retained join, never database work under this mutex.
         // This also reaps a finished task whose RPC observer disappeared.
         if let Some(done) = reads.active.as_ref()
-            && let Some(result) = done.clone().now_or_never()
+            && let Some(result) = done.completed()
         {
             reads.remember(&result);
             reads.active = None;
@@ -173,7 +172,7 @@ impl Observation {
         // One request-owned task, no queue or background observation actor.
         // Its join remains owned after caller/server cancellation.
         let task = tokio::spawn(async move { owned.read(request).await });
-        let done = async move { task.await? }.boxed().shared();
+        let done = weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
         reads.active = Some(done.clone());
         Ok(done)
     }

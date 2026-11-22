@@ -65,9 +65,10 @@ async fn serve(
         receiver.clone(),
         server_stop.clone(),
     ));
-    let server = async move { server.await?.map_err(Error::from) }
-        .boxed()
-        .shared();
+    let server = weft_core::task::Owned::observe(
+        async move { server.await?.map_err(Error::from) },
+        Error::task_lost,
+    );
     let mut running = FuturesUnordered::<Running>::new();
     let mut automatic = HashSet::new();
     let mut controls = HashSet::new();

@@ -18,9 +18,6 @@ mod runtime;
 #[cfg(unix)]
 mod schema;
 #[cfg(unix)]
-#[path = "../host_support/signals.rs"]
-mod signals;
-#[cfg(unix)]
 mod transport;
 #[cfg(unix)]
 mod video_tools;
@@ -33,7 +30,6 @@ use {
     clap::{Parser, Subcommand},
     host_support::{Error, Result},
     runtime::NasHost,
-    signals::Signals,
 };
 
 #[cfg(unix)]
@@ -73,7 +69,8 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 async fn execute(args: Args) -> Result<()> {
-    let mut signals = Signals::install()?;
+    let mut signals = weft_host::Signals::install()
+        .map_err(|error| Error::io("install shutdown signals", error))?;
     let config = tokio::task::spawn_blocking(move || config::Config::read(&args.config)).await??;
     let host = match &args.command {
         Command::Init => NasHost::initialize(config).await?,

@@ -1,10 +1,7 @@
 //! Lose only the original authenticated Detach success response at its first
 //! HTTP Body poll, after the real B close. C typed completion is not observed.
 use super::*;
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::FutureExt;
 use hyper::{
     body::{Body, Bytes, Frame, Incoming},
     service::{Service as HttpService, service_fn},
@@ -28,8 +25,8 @@ use subtle::ConstantTimeEq;
 use tokio::{sync::watch, task::JoinSet};
 use weft_mount_bridge::{self as wire, MountService};
 
-type DetachWork = Shared<BoxFuture<'static, wire::Result<()>>>;
-type UnmountWork = Shared<BoxFuture<'static, Result<()>>>;
+type DetachWork = weft_core::task::Owned<wire::Result<()>>;
+type UnmountWork = weft_core::task::Owned<Result<()>>;
 
 struct DetachGate {
     consumed: watch::Sender<Option<(wire::MountSession, wire::Result<()>)>>,
@@ -81,16 +78,22 @@ impl DetachGate {
                 gate.response_released.store(true, Ordering::SeqCst);
                 result
             });
-            let work = async move {
-                task.await.map_err(|_| {
-                    wire::MountError::new(
+            let work = weft_core::task::Owned::observe(
+                async move {
+                    task.await.map_err(|_| {
+                        wire::MountError::new(
+                            wire::FailureCode::Internal,
+                            "contract Detach response worker failed",
+                        )
+                    })?
+                },
+                || {
+                    Err(wire::MountError::new(
                         wire::FailureCode::Internal,
-                        "contract Detach response worker failed",
-                    )
-                })?
-            }
-            .boxed()
-            .shared();
+                        "contract worker ended",
+                    ))
+                },
+            );
             (session.clone(), work)
         });
         if saved != &session {
@@ -743,7 +746,7 @@ impl Listener {
             resource,
             fault,
             stop,
-            done: async move { task.await? }.boxed().shared(),
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
         })
     }
 
@@ -1005,7 +1008,7 @@ fn owned_unmount(path: PathBuf, resource: &transport::Resource) -> UnmountWork {
         token: resource.token.clone(),
     };
     let task = tokio::spawn(async move { filesystem::unmount_owned(&path, &resource).await });
-    async move { task.await? }.boxed().shared()
+    weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost)
 }
 
 // Keep typed results in the caller. This diagnostic preserves both Cleanup

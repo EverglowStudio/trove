@@ -5,10 +5,6 @@ use super::{
     transport::{Endpoints, Transport},
 };
 use crate::host_support::{Error, Result};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
@@ -25,7 +21,7 @@ use weft_storage::Store;
 #[path = "execution_tests.rs"]
 mod execution_tests;
 
-pub type Completion = Shared<BoxFuture<'static, Result<()>>>;
+pub type Completion = weft_core::task::Owned<Result<()>>;
 
 /// One PG Owner, platform pool and CAS feed ingest, Management and authenticated bytes.
 pub struct NasHost {
@@ -129,7 +125,7 @@ impl NasHost {
             Ok(Arc::new(Self {
                 services,
                 stop,
-                done: async move { task.await? }.boxed().shared(),
+                done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
             }))
         })
         .await?

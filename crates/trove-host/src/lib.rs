@@ -12,10 +12,6 @@ pub mod remote_remux;
 pub mod startup;
 mod transport;
 pub use error::{Error, Result};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -31,7 +27,7 @@ pub struct Config {
     /// None enables the existing direct route runtime. Proxy routes require a verified engine.
     pub routes: Option<weft_core::routes::RouteEngineConfig>,
 }
-type Completion = Shared<BoxFuture<'static, Result<()>>>;
+type Completion = weft_core::task::Owned<Result<()>>;
 #[derive(Default)]
 struct Admission {
     close: Option<Completion>,
@@ -460,7 +456,7 @@ impl TroveHost {
             management.log_status();
             Error::combine(result, files.close().await.map_err(Error::from))
         });
-        let done = async move { task.await? }.boxed().shared();
+        let done = weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
         admission.close = Some(done.clone());
         done
     }

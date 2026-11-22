@@ -1,10 +1,6 @@
 //! Owned, bounded child supervision. Output can contain a resource credential;
 //! it stays private and is never used in an error, log or Debug representation.
 use crate::{Error, Result};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use std::process::{ExitStatus, Stdio};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -42,7 +38,7 @@ impl Output {
 pub(super) fn run(
     mut command: Command,
     stop: Option<CancellationToken>,
-) -> Shared<BoxFuture<'static, Result<Output>>> {
+) -> weft_core::task::Owned<Result<Output>> {
     let task = tokio::spawn(async move {
         if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(Error::MountCancelled);
@@ -88,7 +84,7 @@ pub(super) fn run(
             cancelled,
         })
     });
-    async move { task.await? }.boxed().shared()
+    weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost)
 }
 
 async fn capture(mut reader: impl AsyncRead + Unpin) -> Result<(Vec<u8>, bool)> {

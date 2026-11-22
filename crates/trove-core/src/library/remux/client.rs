@@ -3,11 +3,11 @@ use super::{
     RemoteRemuxOperation, RemoteRemuxRequest, RemuxRequest, VideoSourceRequest, api,
 };
 use connectrpc::client::CallOptions;
-use futures::{FutureExt, future::Either};
+use futures::future::Either;
 use std::future::Future;
 use weft_core::{ConnectError, client::Client, transport::Transport};
 
-type Deadline = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+use web_time::Instant;
 
 /// Borrows the existing Library Client domain. It neither creates nor closes a connection.
 #[derive(Clone)]
@@ -51,12 +51,12 @@ impl RemoteRemuxClient {
 
     async fn start(&self, request: RemoteRemuxRequest) -> Result<RemoteRemuxEvents, ConnectError> {
         request.validate()?;
-        let deadline = weft_core::sleep(CONTROL_TIMEOUT).shared();
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
         let stream = match &request {
             RemoteRemuxRequest::Probe(value) => {
                 bounded(
                     &self.client,
-                    deadline.clone(),
+                    deadline,
                     self.rpc
                         .probe_with_options(value.clone().try_into()?, options()),
                 )
@@ -65,7 +65,7 @@ impl RemoteRemuxClient {
             RemoteRemuxRequest::Remux(value) => {
                 bounded(
                     &self.client,
-                    deadline.clone(),
+                    deadline,
                     self.rpc
                         .remux_with_options(value.clone().try_into()?, options()),
                 )
@@ -79,7 +79,7 @@ impl RemoteRemuxClient {
                 if done {
                     return Ok(None);
                 }
-                let next = bounded(&client, deadline.clone(), stream.message())
+                let next = bounded(&client, deadline, stream.message())
                     .await?
                     .ok_or_else(|| ConnectError::data_loss("remux stream ended before Finished"))?;
                 let event: RemoteRemuxEvent = next
@@ -96,7 +96,7 @@ impl RemoteRemuxClient {
                         if &finished.operation == operation =>
                     {
                         // A third frame or failed trailer cannot follow a deliverable Ready.
-                        if bounded(&client, deadline.clone(), stream.message())
+                        if bounded(&client, deadline, stream.message())
                             .await?
                             .is_some()
                         {
@@ -124,7 +124,7 @@ impl RemoteRemuxClient {
         let wire = operation.clone().try_into()?;
         let response = bounded(
             &self.client,
-            weft_core::sleep(CONTROL_TIMEOUT).shared(),
+            Instant::now() + CONTROL_TIMEOUT,
             self.rpc.cancel_and_wait_with_options(wire, options()),
         )
         .await?;
@@ -148,12 +148,17 @@ fn options() -> CallOptions {
 
 async fn bounded<T>(
     client: &Client,
-    deadline: Deadline,
+    deadline: Instant,
     future: impl Future<Output = Result<T, ConnectError>>,
 ) -> Result<T, ConnectError> {
     client
         .run(async {
-            match futures::future::select(Box::pin(future), deadline).await {
+            match futures::future::select(
+                Box::pin(future),
+                weft_core::sleep(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await
+            {
                 Either::Left((Err(error), _))
                     if error.code == weft_core::ErrorCode::DeadlineExceeded =>
                 {
@@ -179,17 +184,13 @@ mod tests {
     async fn expired_control_and_closed_client_never_produce_a_terminal() {
         // No transport request is sent; this exercises the real Client::run domain.
         let client = Client::http("http://127.0.0.1:9999").unwrap();
-        let error = bounded::<()>(
-            &client,
-            future::ready(()).boxed().shared(),
-            future::pending(),
-        )
-        .await
-        .unwrap_err();
+        let error = bounded::<()>(&client, Instant::now(), future::pending())
+            .await
+            .unwrap_err();
         assert_eq!(error.code, weft_core::ErrorCode::Unavailable);
         let error = bounded::<()>(
             &client,
-            future::pending().boxed().shared(),
+            Instant::now() + CONTROL_TIMEOUT,
             future::ready(Err(ConnectError::deadline_exceeded("transport deadline"))),
         )
         .await
@@ -201,7 +202,7 @@ mod tests {
         );
         let error = bounded(
             &client,
-            future::pending().boxed().shared(),
+            Instant::now() + CONTROL_TIMEOUT,
             future::ready(Ok(())),
         )
         .await

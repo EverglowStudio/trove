@@ -7,7 +7,7 @@ pub mod facts;
 pub mod normalize;
 mod schema;
 
-pub use schema::mutations as schema_mutations;
+pub use schema::schema;
 
 use super::{
     Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemQueryPage,
@@ -241,9 +241,15 @@ impl<'a> Catalog<'a> {
     /// Install shared schema Items and their query indexes. The final durable
     /// receipt carries the stable identities installed by the schema command.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
+        let space = self.library.space();
+        self.library
+            .client
+            .item_apply(weft_core::items::schema::SchemaSet::directories().command(space.clone())?)
+            .await?;
         let installed = self
             .library
-            .apply("trove:catalog:schema:v2".into(), None, schema::mutations()?)
+            .client
+            .item_apply(schema().command(space)?)
             .await?;
         schema::index_presentation(self.library, installed).await
     }

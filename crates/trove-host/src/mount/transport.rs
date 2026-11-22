@@ -1,5 +1,4 @@
 use crate::{Completion, Error, Result};
-use futures::FutureExt;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -64,7 +63,7 @@ impl Listener {
                 #[cfg(test)]
                 token,
             },
-            done: async move { task.await? }.boxed().shared(),
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
             stop,
         })
     }

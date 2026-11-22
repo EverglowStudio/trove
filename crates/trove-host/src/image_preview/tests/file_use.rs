@@ -2,7 +2,7 @@
 //! these are not claims of running media derivation, image tools, or a publication pipeline.
 use super::{identity, operation};
 use crate::image_preview::{ImagePreview, failure, tools::CheckedTools};
-use futures::{FutureExt, poll};
+use futures::poll;
 use std::{
     sync::{
         Arc, Mutex,
@@ -218,7 +218,9 @@ impl PreviewFixture {
             ingest: ingest.clone(),
             cas_root: cas.directory.path().join("cas"),
             scratch_root: cas.directory.path().join("scratch"),
-            startup: async move { Ok(tools) }.boxed().shared(),
+            startup: weft_core::task::Owned::observe(async move { Ok(tools) }, || {
+                Err(failure(Code::Worker))
+            }),
             state: Arc::new(Mutex::new(operation::State::default())),
         };
         Self {
@@ -289,12 +291,13 @@ async fn close_during_original_startup_wait_rejects_late_admission_and_drops_acq
     let mut fixture = PreviewFixture::open().await;
     let startup = fixture.preview.startup.clone();
     let (resume, resumed) = tokio::sync::oneshot::channel();
-    fixture.preview.startup = async move {
-        resumed.await.unwrap();
-        startup.await
-    }
-    .boxed()
-    .shared();
+    fixture.preview.startup = weft_core::task::Owned::observe(
+        async move {
+            resumed.await.unwrap();
+            startup.await
+        },
+        || Err(failure(Code::Worker)),
+    );
     let PreviewRequest::Thumbnail(request) = identity().request else {
         unreachable!()
     };

@@ -352,20 +352,18 @@ async fn open_host(
 }
 
 async fn run_owned(request: Request, binding: generation::Binding) -> Result<()> {
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut signals = weft_host::Signals::install()?;
     let empty = offline::check(&request, &binding).await?;
     // Only an explicit matching starting session can initialize an empty run.
     let host = open_host(&request, &binding, empty).await?;
-    let result = run_host(host.clone(), request, &mut interrupt, &mut terminate).await;
+    let result = run_host(host.clone(), request, &mut signals).await;
     Error::combine(result, host.close().await)
 }
 
 async fn run_host(
     host: Arc<TroveHost>,
     request: Request,
-    interrupt: &mut tokio::signal::unix::Signal,
-    terminate: &mut tokio::signal::unix::Signal,
+    signals: &mut weft_host::Signals,
 ) -> Result<()> {
     host.listen()?;
     let control = control::Control::start(host.clone(), request).await?;
@@ -374,8 +372,7 @@ async fn run_host(
         result = host.wait_stopped() => {
             control.close(result.and(Err(Error::Invalid("product listeners stopped")))).await;
         }
-        _ = interrupt.recv() => { control.close(Ok(())).await; }
-        _ = terminate.recv() => { control.close(Ok(())).await; }
+        _ = signals.wait() => { control.close(Ok(())).await; }
         _ = control.stopped() => {}
     }
     control.finish().await

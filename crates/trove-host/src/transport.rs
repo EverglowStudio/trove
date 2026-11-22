@@ -1,5 +1,4 @@
 use crate::{Error, Result, TroveHost};
-use futures::FutureExt;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tracing::instrument::WithSubscriber;
 
@@ -70,12 +69,14 @@ impl TroveHost {
         );
         let diagnostics = self.management.clone();
         let task = tokio::spawn(async move {
-            let local = async move { local.await?.map_err(Error::from) }
-                .boxed()
-                .shared();
-            let core = async move { core.await?.map_err(Error::from) }
-                .boxed()
-                .shared();
+            let local = weft_core::task::Owned::observe(
+                async move { local.await?.map_err(Error::from) },
+                Error::task_lost,
+            );
+            let core = weft_core::task::Owned::observe(
+                async move { core.await?.map_err(Error::from) },
+                Error::task_lost,
+            );
             let period = Duration::from_secs(60);
             let mut interval =
                 tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -91,7 +92,10 @@ impl TroveHost {
             platform_stop.cancel();
             Error::combine(local.await, core.await)
         });
-        admission.transport = Some(async move { task.await? }.boxed().shared());
+        admission.transport = Some(weft_core::task::Owned::observe(
+            async move { task.await? },
+            Error::task_lost,
+        ));
         admission.automatic = Some(
             trove_management::browser_credentials::AutomaticSession::start(
                 self.management.clone(),

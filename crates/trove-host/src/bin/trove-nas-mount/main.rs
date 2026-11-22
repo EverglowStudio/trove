@@ -7,16 +7,12 @@ mod host_support;
 #[cfg(target_os = "macos")]
 mod pair;
 #[cfg(target_os = "macos")]
-#[path = "../host_support/signals.rs"]
-mod signals;
-#[cfg(target_os = "macos")]
 #[path = "../writeback/mod.rs"]
 pub mod writeback;
 #[cfg(target_os = "macos")]
 use {
     clap::{Parser, Subcommand},
     host_support::{Error, Result},
-    signals::Signals,
     trove_host::TroveHost,
 };
 
@@ -54,7 +50,8 @@ async fn main() -> std::process::ExitCode {
 async fn execute(args: Args) -> Result<()> {
     // Startup is awaited rather than raced/dropped on signal. TroveHost owns
     // startup and mount work; a queued signal enters its normal drain path.
-    let mut signals = Signals::install()?;
+    let mut signals = weft_host::Signals::install()
+        .map_err(|error| Error::io("install shutdown signals", error))?;
     let config = tokio::task::spawn_blocking(move || config::Config::read(&args.config)).await??;
     let peer = if matches!(args.command, Command::Init) {
         None

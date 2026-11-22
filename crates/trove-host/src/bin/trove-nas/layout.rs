@@ -3,15 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
-    sync::Mutex,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::PathBuf,
 };
 
 /// A new isolated PG/CAS root is explicit. A failed init is never adopted by run.
 pub struct Layout {
     pub root: PathBuf,
-    lock: Mutex<Option<File>>,
+    lease: weft_host::RootLease,
     identity: Option<String>,
 }
 
@@ -24,32 +23,8 @@ struct Marker {
 
 impl Layout {
     pub fn open(root: PathBuf, initialize: bool) -> Result<Self> {
-        if initialize {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&root)
-                .map_err(|e| Error::io("create NAS root", e))?;
-        }
-        private_directory(&root)?;
-        let lock_path = root.join("host.lock");
-        if !initialize
-            && !fs::symlink_metadata(&lock_path)
-                .map_err(|e| Error::io("inspect root lock", e))?
-                .is_file()
-        {
-            return Err(Error::Invalid("existing regular root lock required"));
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(initialize)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| Error::io("open root lock", e))?;
-        lock.try_lock().map_err(|e| match e {
-            fs::TryLockError::WouldBlock => Error::Invalid("NAS data root already owned"),
-            fs::TryLockError::Error(e) => Error::io("lock NAS root", e),
-        })?;
+        let lease = weft_host::RootLease::open(&root, initialize)
+            .map_err(|e| Error::io("open NAS root", e))?;
         for name in ["cas", "staging", "logs", "routes"] {
             let path = root.join(name);
             if initialize {
@@ -58,7 +33,8 @@ impl Layout {
                     .create(&path)
                     .map_err(|e| Error::io("create NAS directory", e))?;
             }
-            private_directory(&path)?;
+            weft_host::private_directory(&path)
+                .map_err(|e| Error::io("inspect NAS directory", e))?;
         }
         let identity = if initialize {
             None
@@ -80,7 +56,7 @@ impl Layout {
         };
         Ok(Self {
             root,
-            lock: Mutex::new(Some(lock)),
+            lease,
             identity,
         })
     }
@@ -117,29 +93,12 @@ impl Layout {
     }
 
     pub fn bind(&self, name: &'static str) -> Result<tokio::net::UnixListener> {
-        let path = self.root.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_socket() => {
-                fs::remove_file(&path).map_err(|e| Error::io("remove stale NAS socket", e))?
-            }
-            Ok(_) => return Err(Error::Invalid("NAS socket path contains another file")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io("inspect NAS socket", e)),
-        }
-        tokio::net::UnixListener::bind(path).map_err(|e| Error::io("bind NAS socket", e))
+        self.lease
+            .bind(name)
+            .map_err(|e| Error::io("bind NAS socket", e))
     }
 
     pub fn release(&self) {
-        self.lock.lock().expect("NAS root lock").take();
+        self.lease.release();
     }
-}
-
-fn private_directory(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).map_err(|e| Error::io("inspect NAS directory", e))?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-        return Err(Error::Invalid(
-            "private nonsymlink NAS directories required",
-        ));
-    }
-    Ok(())
 }

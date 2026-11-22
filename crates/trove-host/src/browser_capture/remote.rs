@@ -120,14 +120,15 @@ pub(super) fn start(client: Client, config: RemoteConfig) -> Arc<BrowserCapture>
         stop,
         state,
         owner: CaptureOwner::Remote(Control(send)),
-        connection: async move {
-            connection
-                .await
-                .map_err(|_| Error::Invalid("capture startup ended without a connection"))?
-        }
-        .boxed()
-        .shared(),
-        done: async move { task.await? }.boxed().shared(),
+        connection: weft_core::task::Owned::observe(
+            async move {
+                connection
+                    .await
+                    .map_err(|_| Error::Invalid("capture startup ended without a connection"))?
+            },
+            Error::task_lost,
+        ),
+        done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
     })
 }
 

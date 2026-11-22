@@ -1,5 +1,5 @@
 use super::{Close, Result, failure::failure};
-use futures::{FutureExt, future::BoxFuture, future::Shared};
+use futures::FutureExt;
 use std::{future::Future, panic::AssertUnwindSafe, sync::Arc, sync::Mutex};
 use trove_core::library::remux::{
     CONTROL_TIMEOUT, PreviewFailure, PreviewFailureCode as Code, RemoteRemuxFinished,
@@ -7,7 +7,7 @@ use trove_core::library::remux::{
 };
 use weft_core::{CancellationToken, ConnectError};
 
-type Completion = Shared<BoxFuture<'static, Result<RemoteRemuxResult>>>;
+type Completion = weft_core::task::Owned<Result<RemoteRemuxResult>>;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -142,9 +142,10 @@ where
     let work = Arc::new(Work {
         operation,
         stop,
-        done: async move { task.await.map_err(|_| failure(Code::Worker))? }
-            .boxed()
-            .shared(),
+        done: weft_core::task::Owned::observe(
+            async move { task.await.map_err(|_| failure(Code::Worker))? },
+            || Err(failure(Code::Worker)),
+        ),
     });
     state.active = Some(work.clone());
     Ok(RemoteRemuxRun { work })

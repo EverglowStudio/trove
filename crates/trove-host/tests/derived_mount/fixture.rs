@@ -3,7 +3,7 @@ use super::{Result, check, harness::WAIT, id, record};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use trove_core::library::{
-    catalog::{WORK_TYPE, facts::*, normalize::normalize_time, schema_mutations},
+    catalog::{WORK_TYPE, facts::*, normalize::normalize_time, schema},
     views::{presets, *},
     *,
 };
@@ -52,7 +52,8 @@ impl Fixture {
     pub async fn new(host: &TroveHost, plugin: &PluginHandle, run: &Path) -> Result<Self> {
         let library = Library::local(host.files().owner(), id());
         let installed = library.catalog().initialize().await?;
-        let schema_key = schema_mutations()?
+        let schema_key = schema()
+            .mutations()?
             .into_iter()
             .find_map(|mutation| match mutation {
                 ItemMutation::Create { temp_id, title, .. }

@@ -10,7 +10,6 @@ mod tests;
 mod transport;
 
 use crate::{Completion, Error, Result, TroveHost};
-use futures::{FutureExt, future::Shared};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -99,7 +98,7 @@ pub struct Mounted {
     pub info: weft_mount_bridge::MountInfo,
 }
 
-type Opening = Shared<futures::future::BoxFuture<'static, Result<Mounted>>>;
+type Opening = weft_core::task::Owned<Result<Mounted>>;
 
 /// The admission slot owns the completion, not an individual API observer.
 #[derive(Clone)]
@@ -139,14 +138,15 @@ impl Lifetime {
             .await
         });
         Self {
-            opening: async move {
-                opening
-                    .await
-                    .map_err(|_| Error::Invalid("mount startup worker stopped"))?
-            }
-            .boxed()
-            .shared(),
-            done: async move { task.await? }.boxed().shared(),
+            opening: weft_core::task::Owned::observe(
+                async move {
+                    opening
+                        .await
+                        .map_err(|_| Error::Invalid("mount startup worker stopped"))?
+                },
+                Error::task_lost,
+            ),
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
             stop,
             failure: failed,
             mounted: attached,

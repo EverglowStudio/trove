@@ -13,14 +13,13 @@ pub mod types;
 mod wire;
 
 use crate::host_support::{Error, Result};
-use futures::{FutureExt, future::BoxFuture};
-pub type Completion = futures::future::Shared<BoxFuture<'static, Result<()>>>;
+pub type Completion = weft_core::task::Owned<Result<()>>;
 pub const CONTROL_BYTES: usize = 1024 * 1024;
 pub const OBSERVE: std::time::Duration = std::time::Duration::from_secs(30);
 pub const POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub fn completion(task: tokio::task::JoinHandle<Result<()>>) -> Completion {
-    async move { task.await? }.boxed().shared()
+    weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost)
 }
 
 pub fn cancelled() -> Error {

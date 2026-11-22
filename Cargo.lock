@@ -4539,6 +4539,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "uuid",
+ "web-time",
  "weft-core",
  "weft-ui",
 ]
@@ -4623,6 +4624,7 @@ dependencies = [
  "weft-core",
  "weft-file-cache",
  "weft-file-host",
+ "weft-host",
  "weft-host-logging",
  "weft-ingest",
  "weft-media",
@@ -5146,6 +5148,7 @@ dependencies = [
  "uuid",
  "weft-core",
  "weft-file-cache",
+ "weft-host",
  "weft-host-logging",
  "weft-ingest",
  "weft-mount-bridge",
@@ -5158,10 +5161,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-host"
+version = "0.1.0"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=3721cd0a6f0530e6be816d2e940d76ca46d3087b#3721cd0a6f0530e6be816d2e940d76ca46d3087b"
+dependencies = [
+ "rustix",
+ "socket2",
+ "tokio",
+ "url",
+ "weft-core",
+ "weft-host-logging",
+]
+
+[[package]]
 name = "weft-host-logging"
 version = "0.1.0"
 source = "git+https://github.com/EverglowStudio/weft.git?rev=3721cd0a6f0530e6be816d2e940d76ca46d3087b#3721cd0a6f0530e6be816d2e940d76ca46d3087b"
 dependencies = [
+ "connectrpc",
  "serde",
  "serde_json",
  "thiserror 2.0.20",

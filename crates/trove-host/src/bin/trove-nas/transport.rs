@@ -1,6 +1,5 @@
 use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::host_support::{Error, Result};
-use futures::FutureExt;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tracing::instrument::WithSubscriber;
@@ -160,23 +159,26 @@ impl Transport {
             .with_subscriber(logging.dispatch()),
         );
         let task = tokio::spawn(async move {
-            let local = async move {
-                local_task
-                    .await?
-                    .map_err(|e| Error::io("management UDS server", e))
-            }
-            .boxed()
-            .shared();
-            let platform = async move {
-                platform_task
-                    .await?
-                    .map_err(|e| Error::io("platform UDS server", e))
-            }
-            .boxed()
-            .shared();
-            let lan = async move { lan_task.await?.map_err(|e| Error::io("TLS server", e)) }
-                .boxed()
-                .shared();
+            let local = weft_core::task::Owned::observe(
+                async move {
+                    local_task
+                        .await?
+                        .map_err(|e| Error::io("management UDS server", e))
+                },
+                Error::task_lost,
+            );
+            let platform = weft_core::task::Owned::observe(
+                async move {
+                    platform_task
+                        .await?
+                        .map_err(|e| Error::io("platform UDS server", e))
+                },
+                Error::task_lost,
+            );
+            let lan = weft_core::task::Owned::observe(
+                async move { lan_task.await?.map_err(|e| Error::io("TLS server", e)) },
+                Error::task_lost,
+            );
             let first = tokio::select! {
                 result = local.clone() => Some(result),
                 result = platform.clone() => Some(result),
@@ -198,7 +200,7 @@ impl Transport {
         });
         Ok(Self {
             endpoints,
-            done: async move { task.await? }.boxed().shared(),
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
         })
     }
 }

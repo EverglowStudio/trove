@@ -12,7 +12,6 @@ pub use operation::RemoteRemuxRun;
 pub use tools::TrustedVideoTools;
 
 use failure::failure;
-use futures::{FutureExt, future::BoxFuture, future::Shared};
 use operation::State;
 use std::{path::PathBuf, sync::Arc, sync::Mutex};
 use tools::CheckedTools;
@@ -24,8 +23,8 @@ use weft_core::{ConnectError, service::Owner};
 use weft_ingest::IngestRuntime;
 
 type Result<T> = std::result::Result<T, PreviewFailure>;
-type Startup = Shared<BoxFuture<'static, Result<CheckedTools>>>;
-type Close = Shared<BoxFuture<'static, Result<()>>>;
+type Startup = weft_core::task::Owned<Result<CheckedTools>>;
+type Close = weft_core::task::Owned<Result<()>>;
 
 /// One active operation and one retained terminal; no pending work queue.
 pub struct RemoteRemux {
@@ -60,9 +59,10 @@ impl RemoteRemux {
             ingest,
             cas_root,
             scratch_root,
-            startup: async move { task.await.map_err(|_| failure(Code::Worker))? }
-                .boxed()
-                .shared(),
+            startup: weft_core::task::Owned::observe(
+                async move { task.await.map_err(|_| failure(Code::Worker))? },
+                || Err(failure(Code::Worker)),
+            ),
             state: Arc::new(Mutex::new(State::default())),
         }))
     }
@@ -87,7 +87,7 @@ impl RemoteRemux {
     }
 
     pub(crate) fn require_initialized(&self) -> Result<()> {
-        match self.startup.peek() {
+        match self.startup.completed() {
             Some(Ok(_)) => Ok(()),
             Some(Err(error)) => Err(error.clone()),
             None => Err(failure(Code::NotReady)),
@@ -185,9 +185,10 @@ impl RemoteRemux {
             let terminal = operation::finish_close(&shared, active).await;
             failure::combine(startup, terminal)
         });
-        let done = async move { task.await.map_err(|_| failure(Code::Worker))? }
-            .boxed()
-            .shared();
+        let done = weft_core::task::Owned::observe(
+            async move { task.await.map_err(|_| failure(Code::Worker))? },
+            || Err(failure(Code::Worker)),
+        );
         state.close = Some(done.clone());
         done
     }

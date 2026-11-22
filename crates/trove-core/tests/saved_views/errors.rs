@@ -612,7 +612,8 @@ async fn existing_general_view_definition_can_be_saved_without_changing_builtins
     }
     assert_eq!(library.views().unwrap().definitions(), builtins.as_slice());
     assert_eq!(
-        catalog::schema_mutations()
+        catalog::schema()
+            .mutations()
             .unwrap()
             .iter()
             .filter(|mutation| matches!(mutation, ItemMutation::Create { .. }))

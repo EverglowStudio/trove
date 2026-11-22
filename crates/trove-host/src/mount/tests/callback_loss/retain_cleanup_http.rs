@@ -278,7 +278,7 @@ impl Listener {
             resource,
             fault,
             stop,
-            done: async move { task.await? }.boxed().shared(),
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
         })
     }
 

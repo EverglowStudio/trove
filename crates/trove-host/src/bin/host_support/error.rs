@@ -59,6 +59,10 @@ impl fmt::Debug for Error {
 }
 
 impl Error {
+    pub fn task_lost<T>() -> Result<T> {
+        Err(Self::Invalid("host task ended without completion"))
+    }
+
     pub fn io(operation: &'static str, error: std::io::Error) -> Self {
         Self::Io {
             operation,

@@ -87,7 +87,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
     assert_eq!(initialized.created_items.len(), 52);
-    assert_eq!(initialized.state.item_count, 52);
+    assert_eq!(initialized.state.item_count, 54);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -96,7 +96,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         )
         .await
         .unwrap();
-    assert_eq!(registered_types.entries.len(), 6);
+    assert_eq!(registered_types.entries.len(), 7);
     assert!(!registered_types.has_more);
     let mut type_names = std::collections::BTreeSet::new();
     for entry in registered_types.entries {
@@ -113,7 +113,8 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             PUBLIC_IDENTITY_TYPE,
             AUTHOR_TYPE,
             WORK_TYPE,
-            TAG_TYPE
+            TAG_TYPE,
+            DIRECTORY_TYPE
         ]
         .map(str::to_owned)
         .into_iter()
@@ -1252,7 +1253,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
         .apply(
             "trove:catalog:schema:v2".into(),
             None,
-            schema_mutations().unwrap(),
+            schema().mutations().unwrap(),
         )
         .await
         .unwrap();

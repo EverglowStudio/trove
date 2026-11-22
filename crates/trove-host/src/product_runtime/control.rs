@@ -5,9 +5,6 @@ use crate::{Completion, Error, Result, TroveHost};
 use connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
 use futures::FutureExt;
 use std::{
-    fs,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,7 +17,7 @@ const DRAIN: &str = "/trove.host.v1.ProductRuntime/Drain";
 pub(super) struct Control {
     state: Arc<State>,
     server: Completion,
-    socket: Socket,
+    socket: weft_host::BoundSocket,
 }
 struct State {
     host: Arc<TroveHost>,
@@ -30,39 +27,18 @@ struct State {
     finished: weft_core::CancellationToken,
     close: Mutex<Option<Completion>>,
 }
-struct Socket {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-}
-impl Socket {
-    fn bind(path: PathBuf) -> Result<(Self, tokio::net::UnixListener)> {
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
-            Ok(_) => return Err(Error::Invalid("control target is not a socket")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+fn control_socket_error(error: std::io::Error) -> Error {
+    match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<weft_host::SocketPathError>())
+    {
+        Some(weft_host::SocketPathError::NotSocket) => {
+            Error::Invalid("control target is not a socket")
         }
-        let listener = tokio::net::UnixListener::bind(&path)?;
-        let metadata = fs::symlink_metadata(&path)?;
-        Ok((
-            Self {
-                path,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            },
-            listener,
-        ))
-    }
-    fn remove(&self) -> Result<()> {
-        let metadata = fs::symlink_metadata(&self.path)?;
-        if !metadata.file_type().is_socket()
-            || (metadata.dev(), metadata.ino()) != (self.device, self.inode)
-        {
-            return Err(Error::Invalid("control socket identity changed"));
+        Some(weft_host::SocketPathError::Replaced) => {
+            Error::Invalid("control socket identity changed")
         }
-        fs::remove_file(&self.path)?;
-        Ok(())
+        None => error.into(),
     }
 }
 impl Control {
@@ -73,7 +49,8 @@ impl Control {
             .identity()
             .await
             .map_err(|_| Error::Invalid("platform identity unavailable"))?;
-        let (socket, listener) = Socket::bind(identity.socket().to_path_buf())?;
+        let (socket, listener) =
+            weft_host::BoundSocket::bind(identity.socket()).map_err(control_socket_error)?;
         let state = Arc::new(State {
             host,
             identity,
@@ -124,7 +101,7 @@ impl Control {
         });
         Ok(Self {
             state,
-            server: async move { task.await? }.boxed().shared(),
+            server: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
             socket,
         })
     }
@@ -137,7 +114,7 @@ impl Control {
     pub(super) async fn finish(self) -> Result<()> {
         let result = self.state.start_close(Ok(())).await;
         let result = Error::combine(result, self.server.await);
-        Error::combine(result, self.socket.remove())
+        Error::combine(result, self.socket.remove().map_err(control_socket_error))
     }
 }
 impl State {
@@ -157,7 +134,7 @@ impl State {
             finished.cancel();
             result
         });
-        let done = async move { task.await? }.boxed().shared();
+        let done = weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
         *close = Some(done.clone());
         done
     }

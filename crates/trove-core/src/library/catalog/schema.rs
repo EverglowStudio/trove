@@ -1,9 +1,8 @@
 use super::facts::*;
 use super::*;
 use weft_core::items::{
-    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemRelationDefinition,
-    ItemSchemaCardinality, ItemSchemaValueType, ItemTypeDefinition, PROPERTY_SCHEMA_TYPE,
-    RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE,
+    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemSchemaCardinality,
+    ItemSchemaValueType, SCHEMA_DEFINITION_PROPERTY, schema::SchemaSet,
 };
 
 /// The seed command's immutable payload and identities are independent of the
@@ -18,7 +17,8 @@ pub(super) async fn index_presentation(
             "catalog schema command was not applied",
         ));
     }
-    let temp = mutations()?
+    let temp = schema()
+        .mutations()?
         .into_iter()
         .find_map(|mutation| match mutation {
             ItemMutation::Create { temp_id, title, .. } if title == PRESENTATION_FACTS => {
@@ -64,8 +64,8 @@ pub(super) async fn index_presentation(
     Ok(result)
 }
 
-pub fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
-    let mut out = Vec::new();
+pub fn schema() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:catalog:schema:v2");
     for name in [
         CATALOG_TYPE,
         PERSON_TYPE,
@@ -74,12 +74,7 @@ pub fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
         WORK_TYPE,
         TAG_TYPE,
     ] {
-        definition(
-            &mut out,
-            TYPE_SCHEMA_TYPE,
-            name,
-            ItemTypeDefinition { name: name.into() },
-        )?;
+        set.item_type(name);
     }
     for (name, source, target) in [
         (
@@ -93,17 +88,12 @@ pub fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
         (TAG_PARENT_RELATION, TAG_TYPE, Some(TAG_TYPE)),
         (TAG_ALIAS_RELATION, TAG_TYPE, Some(TAG_TYPE)),
     ] {
-        definition(
-            &mut out,
-            RELATION_SCHEMA_TYPE,
+        set.relation(
             name,
-            ItemRelationDefinition {
-                name: name.into(),
-                source_types: vec![source.into()],
-                target_types: target.into_iter().map(str::to_owned).collect(),
-                cardinality: ItemSchemaCardinality::Many,
-            },
-        )?;
+            &[source],
+            target.as_slice(),
+            ItemSchemaCardinality::Many,
+        );
     }
     for (name, value_type) in [
         (EXTERNAL_ID_PROPERTY, ItemSchemaValueType::String),
@@ -122,88 +112,31 @@ pub fn mutations() -> Result<Vec<ItemMutation>, ConnectError> {
         (DISPLAY_UNIT_REF, ItemSchemaValueType::Ref),
         (PAGE_ORDINAL, ItemSchemaValueType::Integer),
     ] {
-        definition(
-            &mut out,
-            PROPERTY_SCHEMA_TYPE,
-            name,
-            ItemPropertyDefinition {
-                name: name.into(),
-                value_type,
-                cardinality: ItemSchemaCardinality::One,
-                ref_types: Vec::new(),
-                value_index: true,
-            },
-        )?;
+        set.property(name, value_type, ItemSchemaCardinality::One, true);
     }
-    definition(
-        &mut out,
-        PROPERTY_SCHEMA_TYPE,
+    set.property(
         SOURCE_DIR_COMPONENTS,
-        ItemPropertyDefinition {
-            name: SOURCE_DIR_COMPONENTS.into(),
-            value_type: ItemSchemaValueType::String,
-            cardinality: ItemSchemaCardinality::Many,
-            ref_types: Vec::new(),
-            value_index: true,
-        },
-    )?;
+        ItemSchemaValueType::String,
+        ItemSchemaCardinality::Many,
+        true,
+    );
     for field in TimeField::ALL {
         for property in [field.property(), field.civil_property()] {
-            definition(
-                &mut out,
-                PROPERTY_SCHEMA_TYPE,
+            set.property(
                 property,
-                ItemPropertyDefinition {
-                    name: property.into(),
-                    value_type: ItemSchemaValueType::Integer,
-                    cardinality: ItemSchemaCardinality::One,
-                    ref_types: Vec::new(),
-                    value_index: true,
-                },
-            )?;
+                ItemSchemaValueType::Integer,
+                ItemSchemaCardinality::One,
+                true,
+            );
         }
     }
     for name in [DATE_FACTS, PRESENTATION_FACTS] {
-        definition(
-            &mut out,
-            PROPERTY_SCHEMA_TYPE,
+        set.property(
             name,
-            ItemPropertyDefinition {
-                name: name.into(),
-                value_type: ItemSchemaValueType::Object,
-                cardinality: ItemSchemaCardinality::One,
-                ref_types: Vec::new(),
-                value_index: false,
-            },
-        )?;
+            ItemSchemaValueType::Object,
+            ItemSchemaCardinality::One,
+            false,
+        );
     }
-    Ok(out)
-}
-
-fn definition(
-    out: &mut Vec<ItemMutation>,
-    type_id: &str,
-    name: &str,
-    value: impl Serialize,
-) -> Result<(), ConnectError> {
-    let value = serde_json::to_value(value)
-        .map_err(|_| ConnectError::invalid_argument("invalid catalog schema"))?;
-    let temp_id = format!("schema-{}", out.len());
-    out.push(ItemMutation::Create {
-        temp_id: temp_id.clone(),
-        kind: ItemContentKind::Metadata,
-        types: vec![type_id.into()],
-        title: name.into(),
-        properties: [(SCHEMA_DEFINITION_PROPERTY.into(), value.clone())].into(),
-        file: None,
-    });
-    out.push(ItemMutation::EditProperties {
-        item: ItemRef::Temp(temp_id),
-        mutations: vec![ItemPropertyMutation::MapSet {
-            path: Vec::new(),
-            key: SCHEMA_DEFINITION_PROPERTY.into(),
-            value: ItemPropertyValue::Atomic(value),
-        }],
-    });
-    Ok(())
+    set
 }

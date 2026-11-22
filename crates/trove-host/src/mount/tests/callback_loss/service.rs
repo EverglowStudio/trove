@@ -1,7 +1,6 @@
 //! Test-only delivery barrier around the actual authenticated MountService.
 use super::Boundary;
 use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -28,7 +27,7 @@ pub(super) struct CapturedComplete {
     pub(super) request: CompleteCallbackRequest,
 }
 
-type CompleteWork = Shared<BoxFuture<'static, Result<()>>>;
+type CompleteWork = weft_core::task::Owned<Result<()>>;
 
 pub(super) struct CompletionGate {
     pub(super) arrived: watch::Sender<Option<Arc<CapturedComplete>>>,
@@ -68,13 +67,19 @@ impl CompletionGate {
                 gate.finished.send_replace(Some(result.clone()));
                 result
             });
-            let work = async move {
-                task.await.map_err(|_| {
-                    MountError::new(FailureCode::Internal, "contract Complete worker failed")
-                })?
-            }
-            .boxed()
-            .shared();
+            let work = weft_core::task::Owned::observe(
+                async move {
+                    task.await.map_err(|_| {
+                        MountError::new(FailureCode::Internal, "contract Complete worker failed")
+                    })?
+                },
+                || {
+                    Err(MountError::new(
+                        FailureCode::Internal,
+                        "contract worker ended",
+                    ))
+                },
+            );
             (value.clone(), work)
         });
         if saved != &value {
@@ -134,13 +139,19 @@ impl ResponseGate {
                 gate.response_released.store(true, Ordering::SeqCst);
                 result
             });
-            let work = async move {
-                task.await.map_err(|_| {
-                    MountError::new(FailureCode::Internal, "contract response worker failed")
-                })?
-            }
-            .boxed()
-            .shared();
+            let work = weft_core::task::Owned::observe(
+                async move {
+                    task.await.map_err(|_| {
+                        MountError::new(FailureCode::Internal, "contract response worker failed")
+                    })?
+                },
+                || {
+                    Err(MountError::new(
+                        FailureCode::Internal,
+                        "contract worker ended",
+                    ))
+                },
+            );
             (value.clone(), work)
         });
         if saved != &value {

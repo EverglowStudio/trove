@@ -96,7 +96,7 @@ pub struct BrowserCapture {
     admission: Arc<Mutex<Admission>>,
     stop: CancellationToken,
     state: watch::Sender<Snapshot>,
-    connection: futures::future::Shared<BoxFuture<'static, Result<Connection>>>,
+    connection: weft_core::task::Owned<Result<Connection>>,
     done: Completion,
     owner: CaptureOwner,
 }
@@ -207,14 +207,15 @@ impl BrowserCapture {
             stop,
             state,
             owner: CaptureOwner::Local(management),
-            connection: async move {
-                connection
-                    .await
-                    .map_err(|_| Error::Invalid("capture startup ended without a connection"))?
-            }
-            .boxed()
-            .shared(),
-            done: async move { task.await? }.boxed().shared(),
+            connection: weft_core::task::Owned::observe(
+                async move {
+                    connection
+                        .await
+                        .map_err(|_| Error::Invalid("capture startup ended without a connection"))?
+                },
+                Error::task_lost,
+            ),
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
         })
     }
 
@@ -335,9 +336,10 @@ impl Worker {
             receiver.clone(),
             server_stop.clone(),
         ));
-        let server = async move { server.await?.map_err(Error::from) }
-            .boxed()
-            .shared();
+        let server = weft_core::task::Owned::observe(
+            async move { server.await?.map_err(Error::from) },
+            Error::task_lost,
+        );
         state.send_modify(|state| state.accepting = true);
         let _ = connected.send(Ok(connection));
         let mut active = FuturesUnordered::<Active>::new();

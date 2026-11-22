@@ -4,7 +4,7 @@ mod codec;
 pub mod published_works;
 mod schema;
 
-pub use schema::mutations as schema_mutations;
+pub use schema::schema;
 
 use super::{read::ViewReadState, *};
 use crate::library::{
@@ -53,11 +53,8 @@ impl<'a> SavedViews<'a> {
     /// Install this feature's schema separately from Catalog/import schemas.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
         self.library
-            .apply(
-                "trove:saved_view:schema:v1".into(),
-                None,
-                schema_mutations()?,
-            )
+            .client
+            .item_apply(schema().command(self.library.space())?)
             .await
     }
 

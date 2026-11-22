@@ -86,7 +86,7 @@ async fn detached_observer_signals_but_slot_stays_busy_until_actual_completion()
         state.lock().unwrap().check_available().unwrap_err().primary,
         Code::Busy
     );
-    assert!(done.peek().is_none());
+    assert!(done.completed().is_none());
     reap.send(()).unwrap();
     assert_eq!(done.await.unwrap_err().primary, Code::Cancelled);
     assert!(state.lock().unwrap().active.is_none());
@@ -229,7 +229,7 @@ async fn tile_and_thumbnail_share_one_slot_and_tile_cancel_matches_all_fields() 
             .unwrap()
             .work
             .done
-            .peek()
+            .completed()
             .is_none()
     );
     assert_eq!(
