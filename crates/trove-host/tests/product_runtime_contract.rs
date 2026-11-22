@@ -854,5 +854,5 @@ with tempfile.TemporaryDirectory(prefix='p22-',dir='/tmp') as temporary:
 
 #[test]
 fn product_runtime_format_requires_uuid7_management_schema() {
-    assert_eq!(FORMAT, "trove-p22-v2-management7-uuid7");
+    assert_eq!(FORMAT, "trove-p22-v2-management8-uuid7");
 }

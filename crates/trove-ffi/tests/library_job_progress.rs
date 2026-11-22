@@ -75,7 +75,7 @@ async fn write_to_native_progress_stream_latency() {
         })
         .await
         .unwrap();
-    let id = || uuid::Uuid::new_v4().to_string();
+    let id = || uuid::Uuid::now_v7().to_string();
     let source_id = id();
     let source = Source {
         id: source_id.clone(),

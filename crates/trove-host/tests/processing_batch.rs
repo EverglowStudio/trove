@@ -53,7 +53,7 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn root() -> PathBuf {
     std::env::var_os("BATCH_VIDEO_ROOT").unwrap().into()

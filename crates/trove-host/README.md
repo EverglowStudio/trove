@@ -286,7 +286,7 @@ acceptance. The mount contracts below must be verified separately.
 `trove-product-runtime --product-runtime-request-fd FD` consumes product converter's
 `weft-product-runtime-v2` request from one inherited regular descriptor, with a
 64 KiB input/output limit. It supports `check`, `init`, `recover`, `run`, `health`
-and `drain` for the exact format `trove-p22-v2-management7-uuid7`.
+and `drain` for the exact format `trove-p22-v2-management8-uuid7`.
 product converter owns artifact receipts, source/build provenance, instance metadata and
 same-format switching; this executable does not mint build receipts.
 
