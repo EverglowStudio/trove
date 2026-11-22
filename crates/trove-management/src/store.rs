@@ -18,12 +18,12 @@ use crate::{Error, Result, api::*};
 use entities::{metadata, receipt, record as rows};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
 pub(crate) use validate::{decode, encode, json_context, node_id, text, uuid};
 use weft_storage::account_private::*;
-use weft_storage::jobs::JobBudget;
+use weft_storage::{jobs::JobBudget, ledger};
 
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
@@ -160,17 +160,7 @@ impl ManagementStore {
         Ok(())
     }
     pub(crate) async fn begin(&self) -> Result<DatabaseTransaction> {
-        let tx = self
-            .connection
-            .begin_with_options(sea_orm::TransactionOptions {
-                isolation_level: (self.connection.get_database_backend() == DbBackend::Postgres)
-                    .then_some(sea_orm::IsolationLevel::ReadCommitted),
-                sqlite_transaction_mode: (self.connection.get_database_backend()
-                    == DbBackend::Sqlite)
-                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
-                ..Default::default()
-            })
-            .await?;
+        let tx = ledger::begin(&self.connection).await?;
         // Acquire the shared platform fence before the management metadata row.
         if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
             return finish(tx, Err(error.into())).await;
@@ -178,21 +168,7 @@ impl ManagementStore {
         Ok(tx)
     }
     pub(crate) async fn lock(tx: &DatabaseTransaction) -> Result<metadata::Model> {
-        let updated = metadata::Entity::update_many()
-            .col_expr(
-                metadata::Column::Sequence,
-                Expr::col(metadata::Column::Sequence),
-            )
-            .filter(metadata::Column::Id.eq(1))
-            .exec(tx)
-            .await?;
-        if updated.rows_affected != 1 {
-            return Err(Error::Schema);
-        }
-        metadata::Entity::find_by_id(1)
-            .one(tx)
-            .await?
-            .ok_or(Error::Schema)
+        Ok(ledger::lock(tx, metadata::Entity, metadata::Column::Id, 1).await?)
     }
     /// Replaying a command returns its original receipt, even after later edits.
     pub async fn mutate(&self, command: Mutation) -> Result<Receipt> {
@@ -233,13 +209,14 @@ impl ManagementStore {
         let bytes = encode(&command)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let state = Self::lock(tx).await?;
-        if let Some(old) = receipt::Entity::find_by_id(command.command_id.clone())
-            .one(tx)
-            .await?
+        if let Some(old) = ledger::replay(
+            tx,
+            receipt::Entity::find_by_id(&command.command_id),
+            digest.as_str(),
+            |receipt| receipt.digest.as_str(),
+        )
+        .await?
         {
-            if old.digest != digest {
-                return Err(Error::Conflict);
-            }
             let mut result: Receipt = decode(&old.result)?;
             result.duplicate = true;
             return Ok(result);
@@ -469,11 +446,5 @@ fn from_row(row: rows::Model) -> Result<Record> {
     Ok(value)
 }
 pub(crate) async fn finish<T>(tx: DatabaseTransaction, result: Result<T>) -> Result<T> {
-    match result {
-        Ok(value) => {
-            tx.commit().await?;
-            Ok(value)
-        }
-        Err(error) => Error::combine(Err(error), tx.rollback().await.map_err(Error::from)),
-    }
+    ledger::finish(tx, result, Error::from, Error::from).await
 }

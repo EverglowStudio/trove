@@ -81,6 +81,27 @@ impl From<sea_orm::DbErr> for Error {
         Self::Database(value.into())
     }
 }
+impl From<weft_storage::ledger::Rollback<Error>> for Error {
+    fn from(failure: weft_storage::ledger::Rollback<Error>) -> Self {
+        Self::Cleanup {
+            cause: Arc::from(failure.operation),
+            cleanup: Arc::new(Self::Database(failure.rollback)),
+        }
+    }
+}
+
+impl From<weft_storage::ledger::LedgerError> for Error {
+    fn from(error: weft_storage::ledger::LedgerError) -> Self {
+        use weft_storage::ledger::LedgerError;
+        match error {
+            LedgerError::Conflict => Self::Conflict,
+            LedgerError::Capacity => Self::Capacity,
+            LedgerError::Corrupt | LedgerError::InvalidRevision => Self::Schema,
+            LedgerError::Database(db) => Self::from(db),
+            LedgerError::Rollback(both) => both.map(Self::from).into(),
+        }
+    }
+}
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
         Self::Io(Arc::new(value))

@@ -161,6 +161,37 @@ async fn revision_race(url: &str) {
             .revision,
         2
     );
+    // Both pools must see the same initial receipt, even when admission races.
+    let replay = account(id(), id());
+    let (left, right) = tokio::join!(store.mutate(replay.clone()), second.mutate(replay.clone()));
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_ne!(left.duplicate, right.duplicate);
+    assert_eq!(left.sequence, right.sequence);
+    assert_eq!(left.record, right.record);
+    let conflict = Mutation {
+        command_id: replay.command_id,
+        ..account(id(), id())
+    };
+    assert!(matches!(
+        second.mutate(conflict).await,
+        Err(Error::Conflict)
+    ));
+    let first = account(id(), id());
+    let other = Mutation {
+        command_id: first.command_id.clone(),
+        ..account(id(), id())
+    };
+    let (left, right) = tokio::join!(store.mutate(first.clone()), second.mutate(other.clone()));
+    let (winner, rejected, receipt) = match (left, right) {
+        (Ok(receipt), Err(Error::Conflict)) => (first, other, receipt),
+        (Err(Error::Conflict), Ok(receipt)) => (other, first, receipt),
+        _ => panic!("one command digest must own the receipt"),
+    };
+    assert!(!receipt.duplicate);
+    let replay = second.mutate(winner).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.sequence, receipt.sequence);
+    assert!(matches!(store.mutate(rejected).await, Err(Error::Conflict)));
     // A reused provider remote identity cannot silently become another entity.
     let Some(record::Value::Account(value)) = original.record.into_option().unwrap().value else {
         unreachable!()
