@@ -77,7 +77,7 @@ impl ProcessingWorker {
         source: VideoSourceRequest,
         streams: Vec<u32>,
         stop: CancellationToken,
-        send: mpsc::Sender<Result<api::RenderFrame, ConnectError>>,
+        send: mpsc::Sender<api::RenderFrame>,
     ) -> Result<(), ConnectError> {
         let temp = tempfile::Builder::new()
             .prefix("render-")
@@ -142,15 +142,17 @@ impl ProcessingWorker {
         })
         .await
         .map_err(|_| ConnectError::internal("processing task stopped"))?;
-        let report = report
-            .map_err(|_| ConnectError::failed_precondition("paired media generation failed"))?;
+        let report = report.map_err(|error| match error {
+            weft_media_derive::Error::Cancelled => ConnectError::canceled("processing cancelled"),
+            _ => ConnectError::failed_precondition("paired media generation failed"),
+        })?;
         let encoded =
             serde_json::to_vec(&report).map_err(|_| ConnectError::internal("render report"))?;
         let transmit = |value| async {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(ConnectError::canceled("processing cancelled")),
-                sent = send.send(Ok(frame(value))) => sent.map_err(|_| ConnectError::canceled("processing receiver closed")),
+                sent = send.send(frame(value)) => sent.map_err(|_| ConnectError::canceled("processing receiver closed")),
             }
         };
         transmit(api::render_frame::Value::Report(encoded)).await?;
@@ -226,17 +228,9 @@ impl api::ProcessingWorker for Rpc {
         let (tx, mut rx) = mpsc::channel(1);
         let stop = worker.stop.child_token();
         let disconnect = stop.clone().drop_guard();
-        tokio::spawn(async move {
+        let terminal = tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = worker
-                .run(source, req.streams, stop.clone(), tx.clone())
-                .await
-            {
-                tokio::select! {
-                    _ = stop.cancelled() => {},
-                    _ = tx.send(Err(error)) => {},
-                }
-            }
+            worker.run(source, req.streams, stop, tx).await
         });
         Response::stream_ok(async_stream::try_stream! {
             let _disconnect = disconnect;
@@ -245,12 +239,15 @@ impl api::ProcessingWorker for Rpc {
                 tokio::select! {
                     biased;
                     message = rx.recv() => match message {
-                        Some(message) => yield message?,
+                        Some(message) => yield message,
                         None => break,
                     },
                     _ = tick.tick() => yield frame(api::render_frame::Value::Heartbeat(true)),
                 }
             }
+            // EOF is a success only after the renderer finished successfully.
+            // A graceful worker shutdown must reach the NAS as cancellation.
+            terminal.await.map_err(|_| ConnectError::internal("processing worker task failed"))??;
         })
     }
 }

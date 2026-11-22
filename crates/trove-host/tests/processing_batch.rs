@@ -148,7 +148,7 @@ fn wrapper(root: &Path, role: &str) -> PathBuf {
     let output = root.join(format!("ffmpeg-{role}"));
     let source = format!(
         r#"#!{python}
-import hashlib, os, pathlib, subprocess, sys, time
+import hashlib, os, pathlib, socket, subprocess, sys, time
 real={ffmpeg:?}
 role={role:?}
 events=pathlib.Path({events:?})
@@ -159,10 +159,10 @@ def emit(phase):
     with events.open('a') as f: f.write(f'{{role}} {{phase}} {{identity}} {{time.time_ns()//1000000}}\n')
 emit('begin')
 if role=='mac' and sum(l.startswith(('mac end ', 'nas end ')) for l in events.read_text().splitlines()) >= 5:
-    marker=events.with_suffix('.disconnect')
-    if not marker.exists():
-        marker.write_text(identity)
-        while marker.exists(): time.sleep(.02)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate:
+        gate.connect(str(events.with_suffix('.disconnect')))
+        gate.sendall((identity + '\n').encode())
+        gate.recv(1)
 rc=subprocess.call([real]+sys.argv[1:])
 emit('end')
 sys.exit(rc)
@@ -254,6 +254,7 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
     let mut input = auth_support::Input::new();
     input.enable();
     let root = input.root.path();
+    let disconnect_gate = tokio::net::UnixListener::bind(root.join("events.disconnect")).unwrap();
     let media = make_media(root);
     let mac_ffmpeg = wrapper(root, "mac");
     let nas_ffmpeg = wrapper(root, "nas");
@@ -465,22 +466,31 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
         });
     }
     let events_path = root.join("events");
-    let interrupted = tokio::time::timeout(Duration::from_secs(100), async {
+    let (interrupted, _held_worker) = tokio::time::timeout(Duration::from_secs(100), async {
+        use tokio::io::AsyncBufReadExt;
         loop {
-            while let Some(done) = tasks.try_join_next() {
-                done.unwrap();
+            tokio::select! {
+                connection = disconnect_gate.accept() => {
+                    let (stream, _) = connection.unwrap();
+                    let mut stream = tokio::io::BufReader::new(stream);
+                    let mut identity = String::new();
+                    stream.read_line(&mut identity).await.unwrap();
+                    let identity = identity.trim_end().to_owned();
+                    assert_eq!(identity.len(), 64);
+                    break (identity, stream);
+                }
+                done = tasks.join_next() => done.expect("ten jobs ended before disconnect").unwrap(),
             }
-            if let Ok(identity) = fs::read_to_string(events_path.with_extension("disconnect"))
-                && identity.len() == 64
-            {
-                break identity;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
     let lost = now();
+    // Graceful worker shutdown arrives while the stream is open. A TCP reset
+    // alone would hide an incorrectly successful end-of-stream response.
+    mac.close().await.unwrap();
+    close.cancel();
+    serving.await.unwrap().unwrap();
     disconnect.cancel();
     proxy_task.await.unwrap();
     while let Some(done) = tasks.join_next().await {
@@ -552,7 +562,6 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
         (ranges(&events, "mac").len(), ranges(&events, "nas").len())
     );
     println!("PUBLISHED_PRODUCERS mac={mac_published} nas={nas_published}");
-    mac.close().await.unwrap();
     assert!(
         fs::read_dir(root.join("worker-cache"))
             .unwrap()
@@ -564,8 +573,6 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
     );
     let received = input.config.data_root.join("media-derive-scratch.paired");
     assert!(fs::read_dir(received).unwrap().next().is_none());
-    close.cancel();
-    serving.await.unwrap().unwrap();
     client.close().await;
     nas.close().await.unwrap();
 }

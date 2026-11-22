@@ -77,6 +77,7 @@ fn ingest(error: &weft_ingest::Error, causes: &mut Vec<Code>) {
         }
         Error::Provider(error) => host(error, causes),
         Error::Job(error) => job(error, causes),
+        Error::Cancelled => causes.push(Code::Cancelled),
         _ => causes.push(Code::Ingest),
     }
 }
@@ -93,6 +94,7 @@ fn host(error: &weft_plugin_host::Error, causes: &mut Vec<Code>) {
             host(observation, causes);
         }
         Error::Cleanup(error) => host(error, causes),
+        Error::Cancelled => causes.push(Code::Cancelled),
         _ => causes.push(Code::Host),
     }
 }
@@ -210,12 +212,19 @@ mod error_consumer_tests {
             DerivationError::Ingest(Arc::new(weft_ingest::Error::Provider(error))),
         ] {
             let mapped = derivation(source);
-            assert_eq!(mapped.primary, Code::Host);
+            assert_eq!(mapped.primary, Code::Cancelled);
             assert_eq!(mapped.cleanup, vec![Code::Host, Code::Host]);
             assert!(!bare_cancel(&mapped));
             let mut labels = Vec::new();
             collect_labels(&host_error(mapped), &mut labels);
-            assert_eq!(labels, vec!["remote remux: provider host failure"; 3]);
+            assert_eq!(
+                labels,
+                vec![
+                    "remote remux: cancelled",
+                    "remote remux: provider host failure",
+                    "remote remux: provider host failure",
+                ]
+            );
         }
     }
 
@@ -233,7 +242,8 @@ mod error_consumer_tests {
             cleanup: Arc::new(DerivationError::Host(Arc::new(error))),
         });
         assert_eq!(mapped.primary, Code::VersionChanged);
-        assert_eq!(mapped.cleanup, vec![Code::Host; 33]);
+        assert_eq!(mapped.cleanup[..32], [Code::Cancelled; 32]);
+        assert_eq!(mapped.cleanup[32..], [Code::Host]);
         assert!(mapped.validate().is_err());
     }
 
