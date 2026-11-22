@@ -73,7 +73,7 @@ impl ManagementStore {
                 if old.revision != number(pin.old_revision)? {
                     return Err(Error::Conflict);
                 }
-                let candidate = Uuid::new_v4().to_string();
+                let candidate = Uuid::now_v7().to_string();
                 state_set::Entity::insert(state_set::ActiveModel {
                     id: Set(candidate.clone()),
                     scope_id: Set(scope_id.clone()),

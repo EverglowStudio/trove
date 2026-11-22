@@ -354,7 +354,7 @@ mod tests {
             logging.clone(),
         ));
         let account = api::Account {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
             provider: "trove.alpha".into(),
             remote_id: "manual-fixture".into(),
             label: "Manual fixture".into(),
@@ -364,7 +364,7 @@ mod tests {
         management
             .store
             .mutate(api::Mutation {
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
                 record: Some(api::Record {
                     value: Some(api::record::Value::Account(account.clone().into())),
                     ..Default::default()

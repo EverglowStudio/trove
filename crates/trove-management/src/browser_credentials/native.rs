@@ -33,7 +33,7 @@ pub async fn refresh_native(
         ));
     }
     let target = prepare_target(client, &config.account_id, MAX_LIFETIME_MS).await?;
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = uuid::Uuid::now_v7().to_string();
     let browser = Client::new(Config {
         directory: config.directory,
         extension_origin: config.extension_origin,

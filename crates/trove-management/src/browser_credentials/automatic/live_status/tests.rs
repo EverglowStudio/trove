@@ -26,9 +26,9 @@ fn binding(id: u64, collection: Collection) -> AutomaticBindingStatus {
     AutomaticBindingStatus {
         binding: BrowserWatchBindingRecord {
             binding: BrowserWatchBinding {
-                binding_id: format!("10000000-0000-4000-8000-{id:012}"),
-                account_id: format!("20000000-0000-4000-8000-{id:012}"),
-                browser_id: format!("30000000-0000-4000-8000-{id:012}"),
+                binding_id: format!("10000000-0000-7000-8000-{id:012}"),
+                account_id: format!("20000000-0000-7000-8000-{id:012}"),
+                browser_id: format!("30000000-0000-7000-8000-{id:012}"),
                 tab_id: 100 + id,
                 page_url: "https://bound.example/my/subscriptions".into(),
                 extension_origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
@@ -384,8 +384,8 @@ fn live_status_json_exposes_only_public_scalar_fields() {
     });
     input.receipt = Some(CredentialRefreshReceipt {
         version: trove_browser_contract::VERSION,
-        request_id: "40000000-0000-4000-8000-000000000001".into(),
-        session_id: "50000000-0000-4000-8000-000000000001".into(),
+        request_id: "40000000-0000-7000-8000-000000000001".into(),
+        session_id: "50000000-0000-7000-8000-000000000001".into(),
         expires_at_ms: 123_456_789,
         outcome: CredentialRefreshOutcome::Updated {
             credential_revision: "123".into(),
@@ -443,7 +443,7 @@ fn live_status_json_exposes_only_public_scalar_fields() {
 
 fn enrollment(state: EnrollmentState, received_at: Instant) -> EnrollmentObservation {
     EnrollmentObservation {
-        account_id: "20000000-0000-4000-8000-000000000002".into(),
+        account_id: "20000000-0000-7000-8000-000000000002".into(),
         provider: "trove.alpha".into(),
         state,
         collection_error: None,
@@ -471,7 +471,7 @@ fn last_enrollment_is_visible_before_binding_initialization_and_ages_monotonical
             assert!(status.bindings.is_empty());
             let last = status.last_enrollment.as_option().unwrap();
             assert_eq!(last.state, state);
-            assert_eq!(last.account_id, "20000000-0000-4000-8000-000000000002");
+            assert_eq!(last.account_id, "20000000-0000-7000-8000-000000000002");
             assert_eq!(last.provider, "trove.alpha");
             assert_eq!(last.collection_error, None);
             assert_eq!(last.native_error, None);

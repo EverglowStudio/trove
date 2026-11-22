@@ -8,6 +8,7 @@ mod credential;
 mod credential_contract;
 pub(crate) mod entities;
 mod jobs;
+mod named_uuid;
 mod private_admin;
 mod schema;
 mod session;

@@ -14,10 +14,10 @@ use weft_core::items::ItemFile;
 fn identity() -> PreviewOperation {
     PreviewOperation {
         producer_node_id: "preview-contract-node".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request: PreviewRequest::Thumbnail(ThumbnailRequest {
             workspace_id: "preview-contract".into(),
-            source_item_id: uuid::Uuid::new_v4().to_string(),
+            source_item_id: uuid::Uuid::now_v7().to_string(),
             expected: ItemFile {
                 hash: "a".repeat(64),
                 size: 100,
@@ -132,9 +132,9 @@ async fn cancel_identity_covers_node_operation_scope_source_and_complete_item_fi
     .unwrap();
     let mut candidates = vec![id.clone(); 7];
     candidates[0].producer_node_id = "another-node".into();
-    candidates[1].operation_id = uuid::Uuid::new_v4().to_string();
+    candidates[1].operation_id = uuid::Uuid::now_v7().to_string();
     thumbnail_mut(&mut candidates[2]).workspace_id = "another-space".into();
-    thumbnail_mut(&mut candidates[3]).source_item_id = uuid::Uuid::new_v4().to_string();
+    thumbnail_mut(&mut candidates[3]).source_item_id = uuid::Uuid::now_v7().to_string();
     thumbnail_mut(&mut candidates[4]).expected.hash = "b".repeat(64);
     thumbnail_mut(&mut candidates[5]).expected.size += 1;
     thumbnail_mut(&mut candidates[6]).expected.media_type = "image/png".into();
@@ -612,7 +612,7 @@ mod receipt_contracts {
                 operation::receipt(&ready, &id.request).unwrap_err(),
                 failure::failure(Code::NotReady)
             );
-            ready.item_id = uuid::Uuid::new_v4().to_string();
+            ready.item_id = uuid::Uuid::now_v7().to_string();
             let PreviewReady::Tile(receipt) = operation::receipt(&ready, &id.request).unwrap()
             else {
                 panic!("tile receipt")

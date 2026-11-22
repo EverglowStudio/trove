@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7.js";
 import { ENDPOINT, MAX_CAPTURE_BYTES, submitCapture } from "./protocol.js";
 import { hasPageAdapter, preparePageCapture } from "./page-capture.js";
 
@@ -77,7 +78,7 @@ function validateReceipt(value, entry) {
 // Only generic files are independent targets. Site adapters keep their original
 // selection contract, including grouped share selections.
 export function prepareHandoffs(snapshot, selection, headers, includeSession,
-  now = Date.now(), makeId = () => crypto.randomUUID()) {
+  now = Date.now(), makeId = uuidv7) {
   if (!selection.length || selection.length > 128 || new Set(selection).size !== selection.length
       || selection.some((index) => !Number.isInteger(index) || index < 0 || !snapshot.media[index])) {
     throw new CaptureQueueError("Choose files from the current scan.");

@@ -49,7 +49,7 @@ fn binding_attempt_sequence_and_target_are_isolated_without_history() {
         wrong.execution_node_id = "other-node".into();
         state.ingest(wrong.clone());
         wrong.execution_node_id = "node".into();
-        wrong.job.command_id = uuid::Uuid::new_v4().to_string();
+        wrong.job.command_id = uuid::Uuid::now_v7().to_string();
         state.ingest(wrong);
     }
     let value = state.0.borrow().value.clone();

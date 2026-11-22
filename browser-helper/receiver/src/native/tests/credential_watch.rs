@@ -20,10 +20,10 @@ fn watch_request() -> Request {
     };
     Request::WatchCredentials {
         version: 1,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: Uuid::now_v7().to_string(),
         expires_at_ms,
         bindings: vec![CredentialWatchBinding {
-            binding_id: Uuid::new_v4().to_string(),
+            binding_id: Uuid::now_v7().to_string(),
             account_id: target.account_id,
             tab_id,
             page_url,
@@ -55,8 +55,8 @@ fn watch_request_with_count(count: usize) -> Request {
             let declaration =
                 credential_declaration(&format!("trove.{}", providers[index % providers.len()]));
             CredentialWatchBinding {
-                binding_id: Uuid::new_v4().to_string(),
-                account_id: Uuid::new_v4().to_string(),
+                binding_id: Uuid::now_v7().to_string(),
+                account_id: Uuid::now_v7().to_string(),
                 tab_id: index as u64 + 1,
                 page_url: format!("{}/", declaration.collection.page_scopes[0].origin),
                 rule_ref: declaration.rule_ref("synthetic-artifact").unwrap(),
@@ -318,7 +318,7 @@ async fn credential_watch_unknown_binding_or_nonmonotonic_snapshot_closes_the_ow
         update(&mut events).await;
         let mut frame = dirty(&request, 2);
         match corrupt {
-            0 => frame.snapshot.bindings[0].binding_id = Uuid::new_v4().to_string(),
+            0 => frame.snapshot.bindings[0].binding_id = Uuid::now_v7().to_string(),
             1 => frame.snapshot.sequence = 1,
             _ => frame.snapshot.bindings[0].generation = 0,
         }

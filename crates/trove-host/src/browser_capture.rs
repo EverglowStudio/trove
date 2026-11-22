@@ -361,7 +361,7 @@ impl Worker {
                                 Err(error) => break Err(helper(error)),
                             };
                             let id = receipt.capture_id.clone();
-                            let command = uuid::Uuid::new_v4().to_string();
+                            let command = uuid::Uuid::now_v7().to_string();
                             insert(&state, receipt, &command);
                             let dispatch = dispatch::Dispatch { management: &management, destination: &config.destination,
                                 node: &node, artifact: &artifact, stop: &stop, state: &state };
@@ -423,10 +423,10 @@ async fn open_receiver(
         .map_err(contract)?
         .checked_add(SESSION_MS)
         .ok_or(Error::Invalid("capture authorization clock overflow"))?;
-    let capture_token = secret();
+    let capture_token = trove_core::capability_token()?;
     let receiver = Receiver::new(trove_browser_helper::Config {
         capture_token: capture_token.clone(),
-        consumer_token: secret(),
+        consumer_token: trove_core::capability_token()?,
         extension_origin: config.extension_origin.clone(),
         authorized_until_ms: expires_at_ms,
     })
@@ -514,13 +514,6 @@ async fn drain_pending(receiver: &Receiver, state: &watch::Sender<Snapshot>) -> 
     }
 }
 
-fn secret() -> String {
-    format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    )
-}
 fn helper(error: trove_browser_helper::Error) -> Error {
     Error::BrowserCapture(Arc::new(error))
 }

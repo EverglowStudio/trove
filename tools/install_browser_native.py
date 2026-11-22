@@ -10,7 +10,7 @@ import re
 import stat
 import sys
 import tempfile
-import uuid
+from uuid_v7 import uuidv7
 
 
 HOST = "com.everglow.trove.browser"
@@ -177,7 +177,7 @@ def install(binary, extension_id, registration_directory=None):
         return dict(binary=binary_ref, manifest=receipt(path, previous[1]), preimage=None, same=True, updated=False)
     preimage = None
     if previous is not None:
-        backup = directory / ("." + MANIFEST_NAME + ".preimage-" + uuid.uuid4().hex + ".bak")
+        backup = directory / ("." + MANIFEST_NAME + ".preimage-" + uuidv7().hex + ".bak")
         publish(backup, previous[1])
         preimage = receipt(backup, previous[1])
     publish(path, raw, previous=previous)

@@ -61,7 +61,7 @@ impl Harness {
         let receipt = self
             .library
             .apply(
-                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::now_v7().to_string(),
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "source".into(),

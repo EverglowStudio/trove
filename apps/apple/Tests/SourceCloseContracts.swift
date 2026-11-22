@@ -63,7 +63,7 @@ final class SourceCloseContracts: XCTestCase {
             (.worker, .Worker), (.unsupported, .Unsupported), (.invalidInput, .InvalidInput),
             (.backend, .Backend),
         ]
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mpv-close-\(UUID().uuidString)")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mpv-close-\(makeUUIDv7().uuidString)")
         try Data([0, 1, 2, 3]).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
         for (nativeFailure, mediaFailure) in cases {

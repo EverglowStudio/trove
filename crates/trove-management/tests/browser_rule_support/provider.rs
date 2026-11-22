@@ -137,7 +137,7 @@ impl Registered {
         artifact: &str,
         declaration: Option<Declaration>,
     ) -> Self {
-        let path = root.join(format!("{}.sock", uuid::Uuid::new_v4().simple()));
+        let path = root.join(format!("{}.sock", uuid::Uuid::now_v7().simple()));
         let listener = UnixListener::bind(&path).unwrap();
         let contexts = Arc::new(Mutex::new(Vec::new()));
         let server = Server::new(Provider {

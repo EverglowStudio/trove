@@ -850,7 +850,7 @@ async fn moving_source_out_of_admitted_root_window_cancels_without_changing_its_
     reached(&control.remux.accepted).await;
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![
                 ItemMutation::Create {

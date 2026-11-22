@@ -34,7 +34,7 @@ const SHARED_BYTES: &[u8] = b"shared immutable bytes";
 const LARGE_BYTES: usize = 32 * 1024 * 1024 + 13;
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 fn space() -> ItemSpaceKey {

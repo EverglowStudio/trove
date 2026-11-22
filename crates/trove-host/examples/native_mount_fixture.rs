@@ -207,7 +207,7 @@ mod fixture {
             .platform()
             .item_mutate(
                 &space,
-                &uuid::Uuid::new_v4().to_string(),
+                &uuid::Uuid::now_v7().to_string(),
                 None,
                 &[ItemMutation::Create {
                     temp_id: "root".into(),
@@ -227,7 +227,7 @@ mod fixture {
                 .get("root")
                 .cloned()
                 .ok_or(Error::Invalid("root Item creation returned no identity"))?,
-            mount_id: uuid::Uuid::new_v4().to_string(),
+            mount_id: uuid::Uuid::now_v7().to_string(),
         })
     }
 

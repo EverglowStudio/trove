@@ -7,7 +7,7 @@ import { observeSessionRequest, requestScope } from "../credential-requests.js";
 import { binding as providerBinding, materialObject } from "./credential-fixtures.mjs";
 
 const start = 1_800_000_000_000;
-const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const id = (n) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 const docId = (n) => `ABCDEF0123456789${n.toString(16).toUpperCase().padStart(16, "0")}`;
 const deferred = () => { let resolve; const promise = new Promise((yes) => { resolve = yes; }); return { promise, resolve }; };
 function event() {

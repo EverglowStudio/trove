@@ -98,7 +98,7 @@ async fn stream(
 ) -> ServiceResult<ServiceStream<impl connectrpc::Encodable<api::PreviewEvent> + Send + use<>>> {
     let operation = PreviewOperation {
         producer_node_id: "m13-control-peer".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request,
     };
     *control.operation.lock().unwrap() = Some(operation.clone());

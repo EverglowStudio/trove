@@ -3,7 +3,7 @@ use sea_orm::{IntoActiveModel, sea_query::Table};
 use weft_storage::Store;
 
 fn id() -> String {
-    ::uuid::Uuid::new_v4().to_string()
+    ::uuid::Uuid::now_v7().to_string()
 }
 
 async fn account(store: &ManagementStore) -> String {
@@ -447,7 +447,7 @@ async fn schema_six_requires_watch_table_without_repair() {
             .unwrap()
             .unwrap()
             .schema_version,
-        6
+        7
     );
     store
         .connection

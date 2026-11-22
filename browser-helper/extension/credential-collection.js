@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7.js";
 import { bytes, exact, fail, headerText, numericId, time, uuid } from "./credential-values.js";
 import { collectCookieScope, credentialStore, validateCookieHeader } from "./credential-cookies.js";
 import { cookieRoot, credentialOrigin, fieldId, validateCollection } from "./credential-rules.js";
@@ -143,7 +144,7 @@ export async function collectCredentialMaterials(api, tab, collection, userAgent
   credentialOrigin(collection, tab.origin);
   const now = options.now ?? Date.now;
   const expiresAt = options.expiresAt ?? now() + 300000;
-  const requestId = options.requestId ?? crypto.randomUUID();
+  const requestId = options.requestId ?? uuidv7();
   const externalChecked = options.checked ?? ((operation) => operation());
   const checked = async (operation, diagnostic) => {
     if (options.signal?.aborted || now() >= expiresAt) invalid();

@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7";
 import type { Api, MediaByteSource, MediaReadCancellation, SourceDescriptor, SourceRead, TroveMediaSession } from "@trove/media-ui/bindings";
 import type { RemoteDraft } from "@trove/media-ui";
 import { createVideoChannel } from "./video/channel.ts";
@@ -46,7 +47,7 @@ export function createSource(api: Api, input: SourceInput): PlatformSource {
     remote = { url, version: input.remote.version };
   }
   // The identity is bound to this retained immutable File snapshot, never its filename/mtime.
-  const snapshot = crypto.randomUUID();
+  const snapshot = uuidv7();
   const descriptor: SourceDescriptor = {
     identity: { tag: "Versioned", sourceId: remote ? `channel:${remote.url.origin}${remote.url.pathname}` : `browser-file:${snapshot}`,
       version: remote?.version ?? snapshot },

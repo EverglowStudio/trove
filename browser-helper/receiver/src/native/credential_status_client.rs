@@ -26,7 +26,7 @@ impl Client {
             _ = stop.cancelled() => return Ok(()),
             connected = self.connect(browser_id, expires) => connected?,
         };
-        let instance = uuid::Uuid::new_v4().to_string();
+        let instance = uuid::Uuid::now_v7().to_string();
         let mut sequence = 0_u64;
         let mut closing = false;
         loop {

@@ -22,7 +22,7 @@ binding_path = root / 'g' / selected['generation'] / 'generation.json'
 binding = json.loads(binding_path.read_bytes())
 data = binding_path.parent / 'data'
 gates = [pathlib.Path(gate['path']) for gate in binding['source_gates']]
-session = uuid.uuid4().hex
+session = uuidv7().hex
 IDENTITY = ('protocol', 'action', 'request_id', 'instance_id', 'session_id',
             'artifact', 'instance_root', 'generation', 'generation_sha256',
             'data_root', 'target', 'format')
@@ -30,7 +30,7 @@ IDENTITY = ('protocol', 'action', 'request_id', 'instance_id', 'session_id',
 
 def request(action, **changes):
     value = dict(protocol='weft-product-runtime-v2', action=action,
-                 request_id=uuid.uuid4().hex, instance_id=metadata['instance_id'],
+                 request_id=uuidv7().hex, instance_id=metadata['instance_id'],
                  session_id='offline' if action in ('check', 'init') else session,
                  instance_root=str(root), data_root=str(data), target=metadata['target'],
                  writer_lock_fd=None, source_lock_fds=[])

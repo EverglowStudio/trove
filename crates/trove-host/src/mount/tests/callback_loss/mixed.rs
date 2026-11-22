@@ -55,7 +55,7 @@ async fn seed(host: &TroveHost, config: &Config, base: &Path) -> Result<Input> {
     let created = owner
         .item_apply(ApplyItems {
             space: config.options().catalog.space.clone(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![
                 ItemMutation::Create {
@@ -207,7 +207,7 @@ async fn fault(
         .owner()
         .item_apply(ApplyItems {
             space: config.options().catalog.space.clone(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![
                 ItemMutation::SetFile {

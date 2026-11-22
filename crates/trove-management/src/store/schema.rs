@@ -4,19 +4,20 @@ use sea_orm::{
     sea_query::{Alias, Func, Index, Query},
 };
 
-const COMMON_TABLES: [&str; 6] = [
+const COMMON_TABLES: [&str; 7] = [
     "trove_management_metadata",
     "trove_management_record",
+    "trove_management_named_uuid",
     "trove_management_receipt",
     "trove_management_binding",
     "trove_management_browser_watch",
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 6;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 7;
 
 // Scan, retention and external tables have their own product-specific constraints.
-// The shared schema owns the metadata table and its singleton version row.
+// The shared schema owns the singleton metadata row and durable UUID reservations.
 fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::ProductSchema {
     weft_storage::schema::ProductSchema::new(
         connection.get_database_backend(),
@@ -24,6 +25,13 @@ fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::P
         MANAGEMENT_SCHEMA_VERSION,
         metadata::Entity,
         "schema_version",
+    )
+    .table(entities::named_uuid::Entity)
+    .index(
+        "trove_named_uuid_value",
+        "trove_management_named_uuid",
+        &["id"],
+        true,
     )
 }
 
@@ -100,6 +108,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
 }
 
 pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<()> {
+    named_uuid::check_offline(connection).await?;
     let mut after = String::new();
     loop {
         let batch = rows::Entity::find()

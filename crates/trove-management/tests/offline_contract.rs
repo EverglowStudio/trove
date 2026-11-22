@@ -339,7 +339,7 @@ async fn actual_scan_payload_decode_and_sql_references_are_required() {
         } else {
             query.table(Alias::new("trove_management_scan_page")).value(
                 Alias::new("scan_id"),
-                Expr::val(uuid::Uuid::new_v4().to_string()),
+                Expr::val(uuid::Uuid::now_v7().to_string()),
             );
         }
         assert_eq!(

@@ -9,7 +9,7 @@ use trove_management::{
 #[test]
 fn original_nested_provider_observation_and_ingest_cleanup_keep_all_typed_causes() {
     let original = Failure {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: uuid::Uuid::now_v7().to_string(),
         cause: Error::Cleanup {
             cause: Arc::new(Error::Ingest(weft_ingest::Error::Provider(
                 weft_plugin_host::Error::CallObservation {
@@ -44,7 +44,7 @@ fn original_nested_provider_observation_and_ingest_cleanup_keep_all_typed_causes
             execution_node_id: "execution-node".into(),
             job: weft_storage::jobs::JobKey {
                 namespace: "trove".into(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
             },
         },
         outcome: Err(failure),
@@ -79,7 +79,7 @@ fn over_budget_failure_is_rejected_instead_of_truncated() {
         };
     }
     let error = failure::project(Failure {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: uuid::Uuid::now_v7().to_string(),
         cause,
     })
     .unwrap_err();

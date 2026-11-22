@@ -21,7 +21,7 @@ pub(super) struct Fixture {
 }
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 impl Fixture {

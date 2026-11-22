@@ -13,9 +13,9 @@ fn snapshot() -> CredentialStatusSnapshot {
         host_state: CredentialHostState::Live,
         failure: None,
         bindings: vec![CredentialBindingStatus {
-            binding_id: Uuid::new_v4().to_string(),
+            binding_id: Uuid::now_v7().to_string(),
             binding_revision: "1".into(),
-            account_id: Uuid::new_v4().to_string(),
+            account_id: Uuid::now_v7().to_string(),
             account_revision: "1".into(),
             provider: "trove.fixture".into(),
             label: "Synthetic account".into(),
@@ -75,7 +75,7 @@ async fn send(stream: &mut UnixStream, frame: &CredentialStatusFrame) -> StatusA
 #[test]
 fn status_bounds_exact_schema_and_confirmation_identity() {
     let time = wire::now().unwrap();
-    let instance = Uuid::new_v4().to_string();
+    let instance = Uuid::now_v7().to_string();
     let frame = snapshot().frame(PROFILE1, &instance, 1, time).unwrap();
     assert_eq!(frame.validate(PROFILE1, time), Ok(()));
     assert_eq!(frame.validate(PROFILE2, time), Err(Error::InvalidRequest));
@@ -111,8 +111,8 @@ fn status_bounds_exact_schema_and_confirmation_identity() {
     huge.bindings = (0..MAX_STATUS_BINDINGS)
         .map(|_| {
             let mut binding = template.clone();
-            binding.binding_id = Uuid::new_v4().to_string();
-            binding.account_id = Uuid::new_v4().to_string();
+            binding.binding_id = Uuid::now_v7().to_string();
+            binding.account_id = Uuid::now_v7().to_string();
             binding.members = (0..MAX_STATUS_MEMBERS)
                 .map(|index| CredentialMemberStatus {
                     peer_id: format!("member-{index}"),
@@ -136,13 +136,13 @@ fn status_keeps_sixteen_complete_bindings_and_rejects_the_seventeenth() {
     assert_eq!(MAX_STATUS_BINDINGS, 16);
     assert_eq!(MAX_STATUS_BINDINGS, MAX_CREDENTIAL_WATCH_BINDINGS);
     let time = wire::now().unwrap();
-    let instance = Uuid::new_v4().to_string();
+    let instance = Uuid::now_v7().to_string();
     let mut status = snapshot();
     let template = status.bindings[0].clone();
     status.bindings = (0..MAX_STATUS_BINDINGS)
         .map(|_| CredentialBindingStatus {
-            binding_id: Uuid::new_v4().to_string(),
-            account_id: Uuid::new_v4().to_string(),
+            binding_id: Uuid::now_v7().to_string(),
+            account_id: Uuid::now_v7().to_string(),
             ..template.clone()
         })
         .collect();
@@ -223,7 +223,7 @@ async fn status_single_publisher_rejects_old_sequences_and_clears_before_replace
     let mut browser = Browser::start(config.clone(), PROFILE1).await;
     display(&mut browser).await;
     let mut first = socket(&config).await;
-    let instance = Uuid::new_v4().to_string();
+    let instance = Uuid::now_v7().to_string();
     let frame = snapshot()
         .frame(PROFILE1, &instance, 1, wire::now().unwrap())
         .unwrap();
@@ -233,7 +233,7 @@ async fn status_single_publisher_rejects_old_sequences_and_clears_before_replace
     let other = snapshot()
         .frame(
             PROFILE1,
-            &Uuid::new_v4().to_string(),
+            &Uuid::now_v7().to_string(),
             1,
             wire::now().unwrap(),
         )

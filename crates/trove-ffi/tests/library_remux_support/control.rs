@@ -148,7 +148,7 @@ async fn stream(
 ) -> ServiceResult<ServiceStream<impl Encodable<api::RemoteRemuxEvent> + Send + use<>>> {
     let operation = RemoteRemuxOperation {
         producer_node_id: "m13-library-control-peer".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request,
     };
     *step.operation.lock().unwrap() = Some(operation.clone());

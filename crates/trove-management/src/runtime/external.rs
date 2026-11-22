@@ -294,7 +294,7 @@ impl Management {
     }
     pub async fn get_operation(&self, id: Uuid) -> std::result::Result<OperationReceipt, Failure> {
         let digest = digest(&id).map_err(|e| Failure::record(e, "external_input"))?;
-        self.external_receipt(Uuid::new_v4(), id, digest, Command::Get(id))
+        self.external_receipt(Uuid::now_v7(), id, digest, Command::Get(id))
             .await
     }
     pub async fn list_operations(
@@ -303,7 +303,7 @@ impl Management {
     ) -> std::result::Result<Operations, Failure> {
         let digest = digest(&page).map_err(|e| Failure::record(e, "external_input"))?;
         let done = self
-            .external_admit(Uuid::new_v4(), None, digest, Command::List(page))
+            .external_admit(Uuid::now_v7(), None, digest, Command::List(page))
             .map_err(|e| Failure::record(e, "external_admission"))?;
         match done.await? {
             Reply::Operations(value) => Ok(value),
@@ -528,7 +528,7 @@ impl Worker {
             .get(provider)
             .map(|plugin| plugin.handle.clone())
             .ok_or(Error::NotFound)?;
-        let attempt = Attempt::new(Uuid::new_v4().to_string(), 1)?;
+        let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
         let pending = Client::attach(handle, &attempt, Duration::from_secs(30));
         tokio::pin!(pending);
         tokio::select! { biased;

@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { MediaPage } from "@trove/media-ui";
@@ -48,7 +49,7 @@ function App() {
     if (!files.length || view.busy || view.runtime !== "ready") return;
     const subtitles = files.filter(file => /\.vtt$/i.test(file.name)).map(file => ({ file, label: file.name.slice(0, 128), language: "und" }));
     const added: FileChoice[] = files.filter(file => !/\.vtt$/i.test(file.name) || files.length === 1).map(file => ({
-      item: { id: crypto.randomUUID(), name: file.name, size: file.size, location: "This device" as const }, input: { file, videoSubtitles: subtitles },
+      item: { id: uuidv7(), name: file.name, size: file.size, location: "This device" as const }, input: { file, videoSubtitles: subtitles },
     }));
     if (!added.length) return;
     choiceRef.current = added;
@@ -56,7 +57,7 @@ function App() {
     open(added[0]!);
   };
   const addRemote = (remote: RemoteDraft) => {
-    const choice: FileChoice = { item: { id: crypto.randomUUID(), name: remote.name, size: Number(remote.size), location: "Media channel" }, input: { remote } };
+    const choice: FileChoice = { item: { id: uuidv7(), name: remote.name, size: Number(remote.size), location: "Media channel" }, input: { remote } };
     setChoices(current => [choice, ...current].slice(0, 64));
     open(choice);
   };

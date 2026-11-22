@@ -9,7 +9,7 @@ import { credentialPermissions, validateCollection } from "../credential-rules.j
 import { validatePermissionPlan } from "../credential-permissions.js";
 
 const now = 1800000000000;
-const id = (n = 1) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const id = (n = 1) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 export const synthetic = () => ({
   page_scopes: [{ origin: "https://account.synthetic.invalid", include_subdomains: false }],
   collector: { capability: "cookies_v1", parameters: { root: "synthetic.invalid", names: ["session", "csrf"] } },

@@ -112,10 +112,10 @@ test("request observation diagnostics use fixed text without changing permission
 });
 
 test("the popup displays bounded per-binding observation checks independently of the global failure and active tab", async () => {
-  const values = [{ binding_id: "00000000-0000-4000-8000-000000000010", provider: "trove.session", tab_id: 7,
+  const values = [{ binding_id: "00000000-0000-7000-8000-000000000010", provider: "trove.session", tab_id: 7,
     time_ms: 1_800_000_000_000, phase: "sent", code: "credential_observation_scope",
     checks: { tab: true, frame: true, method: true, type: true, initiator: "match", store: "omitted", document_id: "invalid" } },
-  { binding_id: "00000000-0000-4000-8000-000000000011", provider: "trove.identity", tab_id: 8,
+  { binding_id: "00000000-0000-7000-8000-000000000011", provider: "trove.identity", tab_id: 8,
     time_ms: 1_800_000_000_001, phase: "completed", code: "completed",
     checks: { document_id: "valid", document_match: "match", response_status: true, response_order: true } }];
   for (const origin of ["https://www.session.example", "chrome://extensions"]) {
@@ -136,7 +136,7 @@ test("the popup displays bounded per-binding observation checks independently of
 });
 
 test("the popup rejects unknown or private diagnostic fields and over-capacity projections without displaying them", async () => {
-  const valid = { binding_id: "00000000-0000-4000-8000-000000000010", provider: "trove.session", tab_id: 7,
+  const valid = { binding_id: "00000000-0000-7000-8000-000000000010", provider: "trove.session", tab_id: 7,
     time_ms: 1_800_000_000_000, phase: "sent", code: "credential_observation_scope", checks: { document_id: "missing" } };
   for (const values of [
     [{ ...valid, code: "private-value" }], [{ ...valid, phase: "private-value" }],
@@ -144,7 +144,7 @@ test("the popup rejects unknown or private diagnostic fields and over-capacity p
     [{ ...valid, checks: { initiator: "https://private.invalid" } }], [{ ...valid, checks: { tab: "private-value" } }],
     [{ ...valid, checks: { url: "https://private.invalid/?secret=private-value" } }],
     [{ ...valid, headers: { authorization: "Bearer private-value" } }], [valid, valid],
-    Array.from({ length: 17 }, (_, index) => ({ ...valid, binding_id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}` }))
+    Array.from({ length: 17 }, (_, index) => ({ ...valid, binding_id: `00000000-0000-7000-8000-${String(index + 1).padStart(12, "0")}` }))
   ]) {
     const result = await popup("https://www.session.example", { click: false, granted: ALL,
       state: { connected: true, busy: false, last_failure: null, observation_diagnostics: values } });

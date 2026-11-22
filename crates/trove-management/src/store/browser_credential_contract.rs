@@ -10,7 +10,7 @@ const COOKIE: &str = "auth_token=synthetic-browser-secret; ct0=synthetic-csrf";
 const UA: &str = "synthetic-browser-agent";
 
 fn id() -> String {
-    ::uuid::Uuid::new_v4().to_string()
+    ::uuid::Uuid::now_v7().to_string()
 }
 
 fn mutation(account: Account, expected_revision: u64) -> Mutation {
@@ -321,7 +321,7 @@ async fn sqlite_browser_refresh_preserves_configuration_and_tombstone_revision_o
             &account.id,
             1,
             serde_json::to_vec(&expected).unwrap(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -377,7 +377,7 @@ async fn sqlite_browser_refresh_preserves_configuration_and_tombstone_revision_o
     ));
     state(
         store
-            .delete_credential(&account.id, 3, &::uuid::Uuid::new_v4().to_string())
+            .delete_credential(&account.id, 3, &::uuid::Uuid::now_v7().to_string())
             .await
             .unwrap(),
         false,
@@ -815,7 +815,7 @@ async fn sqlite_cookie_providers_browser_refresh_reuses_original_account_cas_and
                 &target.id,
                 0,
                 serde_json::to_vec(&context).unwrap(),
-                &::uuid::Uuid::new_v4().to_string(),
+                &::uuid::Uuid::now_v7().to_string(),
             )
             .await
             .unwrap();
@@ -915,7 +915,7 @@ async fn sqlite_explicit_browser_sign_in_replaces_anonymous_credentials_only() {
             &target.id,
             0,
             serde_json::to_vec(&context).unwrap(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -979,7 +979,7 @@ async fn sqlite_additional_provider_dtos_obey_original_account_node_and_revision
                 &target.id,
                 0,
                 serde_json::to_vec(&initial).unwrap(),
-                &::uuid::Uuid::new_v4().to_string(),
+                &::uuid::Uuid::now_v7().to_string(),
             )
             .await
             .unwrap();
@@ -1066,7 +1066,7 @@ async fn sqlite_browser_refresh_preserves_independent_auth_signing_rules_and_exa
                 &target.id,
                 0,
                 serde_json::to_vec(&context).unwrap(),
-                &::uuid::Uuid::new_v4().to_string(),
+                &::uuid::Uuid::now_v7().to_string(),
             )
             .await
             .unwrap();

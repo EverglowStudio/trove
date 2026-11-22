@@ -614,11 +614,7 @@ impl Listener {
     async fn start(probe: Arc<Service>, mount_id: &str) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = trove_core::capability_token()?;
         let expected = format!("Bearer {token}");
         let authorize: wire::rpc::Authorizer = Arc::new(move |context| {
             let supplied = context
@@ -1278,7 +1274,7 @@ async fn fixture_config(host: &TroveHost, path: PathBuf) -> Result<Config> {
         .platform()
         .item_mutate(
             &space,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             None,
             &[ItemMutation::Create {
                 temp_id: "root".into(),
@@ -1300,7 +1296,7 @@ async fn fixture_config(host: &TroveHost, path: PathBuf) -> Result<Config> {
     Ok(Config {
         workspace_id: space.workspace_id,
         root_item_id,
-        mount_id: uuid::Uuid::new_v4().to_string(),
+        mount_id: uuid::Uuid::now_v7().to_string(),
         path,
         volume_name: "Trove contract".into(),
         uid: nix::unistd::geteuid().as_raw(),

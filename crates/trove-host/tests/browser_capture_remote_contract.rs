@@ -118,7 +118,7 @@ async fn direct_nas_capture_keeps_one_command_ready_authority_and_detached_execu
     let folder = client
         .item_apply(ApplyItems {
             space: auth_support::space(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "parent".into(),
@@ -192,7 +192,7 @@ async fn direct_nas_capture_keeps_one_command_ready_authority_and_detached_execu
     client
         .item_apply(ApplyItems {
             space: auth_support::space(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::Unlink {
                 edge_id: file.mapping.entry_id.clone().unwrap(),

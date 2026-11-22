@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7.js";
 import { boundedJson } from "./protocol.js";
 import { CredentialError, exact, fail, time, uuid } from "./credential-values.js";
 import { credentialStore } from "./credential-cookies.js";
@@ -180,7 +181,7 @@ export class CredentialFlow {
       const granted = this.permissionGranted || await chrome.permissions.request(sitePermissionRequest());
       if (!granted) fail("Site cookie permission was not granted. No update was sent.");
       await sameTab(tab, target.collection);
-      const requestId = crypto.randomUUID();
+      const requestId = uuidv7();
       const expiresAt = Math.min(Date.now() + 300000, target.expires_at_ms);
       const checked = async (operation) => {
         if (Date.now() >= expiresAt) fail("The sign-in authorization expired.", "credential_target");

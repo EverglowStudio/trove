@@ -357,7 +357,7 @@ async fn progress_stages(call: &Call) -> Result<(), ConnectError> {
     Ok(())
 }
 pub fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 pub fn mutation(source: api::Source) -> api::Mutation {
     api::Mutation {

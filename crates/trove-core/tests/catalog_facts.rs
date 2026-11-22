@@ -325,7 +325,7 @@ fn provider_identity_and_confirmation_never_infer_aliases_from_spelling() {
 
 #[test]
 fn shared_bytes_do_not_choose_display_units_pages_or_representations() {
-    let id = |n| format!("00000000-0000-4000-8000-{n:012}");
+    let id = |n| format!("00000000-0000-7000-8000-{n:012}");
     let build = |work, artifact, binding: &str, ordinal| {
         normalize_representation(
             id(work),

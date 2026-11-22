@@ -78,7 +78,7 @@ impl Client {
         for browser_id in profiles {
             let request = Request::Probe {
                 version: 1,
-                request_id: Uuid::new_v4().to_string(),
+                request_id: Uuid::now_v7().to_string(),
                 page_url: page_url.to_owned(),
                 expires_at_ms,
             };
@@ -198,7 +198,7 @@ impl Client {
     ) -> Result<Vec<CredentialTab>, Error> {
         let request = Request::CredentialTabs {
             version: 1,
-            request_id: Uuid::new_v4().to_string(),
+            request_id: Uuid::now_v7().to_string(),
             rule_ref,
             collection: Box::new(collection),
             expires_at_ms,

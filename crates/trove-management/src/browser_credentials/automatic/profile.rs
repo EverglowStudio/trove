@@ -293,7 +293,7 @@ impl Profile {
         {
             return Err(Error::Invalid("browser watch rule changed"));
         }
-        let request_id = uuid::Uuid::new_v4().to_string();
+        let request_id = uuid::Uuid::now_v7().to_string();
         let browser = native::Client::new(native::Config {
             directory: self.directory.clone(),
             extension_origin: binding.extension_origin.clone(),

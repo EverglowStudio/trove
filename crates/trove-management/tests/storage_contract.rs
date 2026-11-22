@@ -3,7 +3,7 @@ use trove_management::{Error, ManagementStore, api::*};
 use weft_storage::Store;
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn account(id: String, remote: String) -> Mutation {
     Mutation {
@@ -43,7 +43,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
             &account_id,
             0,
             br#"{"credentials":{"token":"private-fixture-only"}}"#.to_vec(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -87,7 +87,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
     changed.expected_revision = 1;
     assert!(matches!(store.mutate(changed).await, Err(Error::Conflict)));
     let deleted = store
-        .delete_credential(&account_id, 1, &::uuid::Uuid::new_v4().to_string())
+        .delete_credential(&account_id, 1, &::uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     assert!(!deleted.present);
@@ -103,7 +103,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
                 &account_id,
                 0,
                 b"{}".to_vec(),
-                &::uuid::Uuid::new_v4().to_string()
+                &::uuid::Uuid::now_v7().to_string()
             )
             .await,
         Err(Error::Private(
@@ -116,7 +116,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
                 &account_id,
                 2,
                 b"{}".to_vec(),
-                &::uuid::Uuid::new_v4().to_string()
+                &::uuid::Uuid::now_v7().to_string()
             )
             .await
             .unwrap()
@@ -192,6 +192,27 @@ async fn revision_race(url: &str) {
     assert!(replay.duplicate);
     assert_eq!(replay.sequence, receipt.sequence);
     assert!(matches!(store.mutate(rejected).await, Err(Error::Conflict)));
+    let natural_key = *blake3::hash(original.command_id.as_bytes()).as_bytes();
+    assert!(matches!(
+        store.lookup_named_uuid(natural_key).await,
+        Err(Error::NotFound)
+    ));
+    let (left, right) = tokio::join!(
+        store.reserve_named_uuid(natural_key),
+        second.reserve_named_uuid(natural_key),
+    );
+    let reserved = left.unwrap();
+    assert_eq!(right.unwrap(), reserved);
+    assert_eq!(
+        ::uuid::Uuid::parse_str(&reserved)
+            .unwrap()
+            .get_version_num(),
+        7
+    );
+    assert_eq!(
+        second.lookup_named_uuid(natural_key).await.unwrap(),
+        reserved
+    );
     // A reused provider remote identity cannot silently become another entity.
     let Some(record::Value::Account(value)) = original.record.into_option().unwrap().value else {
         unreachable!()
@@ -204,6 +225,14 @@ async fn revision_race(url: &str) {
     second_platform.close().await.unwrap();
     drop(store);
     platform.close().await.unwrap();
+    let reopened = Store::open(url).await.unwrap();
+    let store = ManagementStore::open(&reopened).await.unwrap();
+    assert_eq!(
+        store.lookup_named_uuid(natural_key).await.unwrap(),
+        reserved
+    );
+    drop(store);
+    reopened.close().await.unwrap();
 }
 #[tokio::test]
 async fn sqlite_separate_pools_serialize_exact_revision_and_identity() {
@@ -330,7 +359,7 @@ async fn existing_schema_is_rejected_without_repair_and_context_is_not_business_
                 &account_id,
                 0,
                 br#"{"route":{"kind":"direct"}}"#.to_vec(),
-                &::uuid::Uuid::new_v4().to_string()
+                &::uuid::Uuid::now_v7().to_string()
             )
             .await
             .is_err()
@@ -341,7 +370,7 @@ async fn existing_schema_is_rejected_without_repair_and_context_is_not_business_
                 &account_id,
                 0,
                 vec![b' '; 65537],
-                &::uuid::Uuid::new_v4().to_string()
+                &::uuid::Uuid::now_v7().to_string()
             )
             .await
             .is_err()

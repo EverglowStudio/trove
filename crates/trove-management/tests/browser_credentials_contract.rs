@@ -101,7 +101,7 @@ impl Fixture {
             logging.clone(),
         ));
         let account = api::Account {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
             provider: "trove.alpha".into(),
             remote_id: "user-selected-display-identity".into(),
             label: "Selected browser account".into(),
@@ -128,7 +128,7 @@ impl Fixture {
                 &account.id,
                 0,
                 serde_json::to_vec(&context).unwrap(),
-                &::uuid::Uuid::new_v4().to_string(),
+                &::uuid::Uuid::now_v7().to_string(),
             )
             .await
             .unwrap();
@@ -257,7 +257,7 @@ impl Fixture {
 
 fn mutation(account: &api::Account, expected_revision: u64) -> api::Mutation {
     api::Mutation {
-        command_id: uuid::Uuid::new_v4().to_string(),
+        command_id: uuid::Uuid::now_v7().to_string(),
         expected_revision,
         record: Some(api::Record {
             value: Some(api::record::Value::Account(account.clone().into())),
@@ -333,7 +333,7 @@ struct BrowserRequest {
 }
 
 fn request(connection: &Connection) -> BrowserRequest {
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::now_v7().to_string();
     let now = unix_ms().unwrap();
     let value = json!({
         "version": 1, "request_id": id, "session_id": connection.target.session_id,
@@ -536,7 +536,7 @@ async fn prepared_account_and_credential_competitors_are_rejected_without_overwr
                     &fixture.account.id,
                     connection.target.credential_revision.parse().unwrap(),
                     serde_json::to_vec(&competing).unwrap(),
-                    &::uuid::Uuid::new_v4().to_string(),
+                    &::uuid::Uuid::now_v7().to_string(),
                 )
                 .await
                 .unwrap();
@@ -732,7 +732,7 @@ async fn native_cookie_session_handoff_updates_only_the_explicit_account_through
     ] {
         fixture.register_browser(provider).await;
         let account = api::Account {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
             provider: provider.into(),
             remote_id: "explicit-display-id-not-authenticated".into(),
             label: "Native fixture".into(),
@@ -900,7 +900,7 @@ async fn native_all_new_provider_shapes_project_through_real_management_and_pres
     for (provider, origin, material, initial, mut expected) in provider_sessions() {
         fixture.register_browser(provider).await;
         let account = api::Account {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
             provider: provider.into(),
             remote_id: "selected-not-authenticated".into(),
             label: "Native provider fixture".into(),
@@ -923,7 +923,7 @@ async fn native_all_new_provider_shapes_project_through_real_management_and_pres
                     &account.id,
                     0,
                     serde_json::to_vec(&initial).unwrap(),
-                    &::uuid::Uuid::new_v4().to_string(),
+                    &::uuid::Uuid::now_v7().to_string(),
                 )
                 .await
                 .unwrap()

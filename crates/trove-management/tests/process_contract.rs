@@ -1001,7 +1001,7 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     let secret = br#"{"credentials":{"token":"transport-secret-fixture"}}"#;
     let first = client
         .put_credential(CredentialWrite {
-            command_id: ::uuid::Uuid::new_v4().to_string(),
+            command_id: ::uuid::Uuid::now_v7().to_string(),
             account_id: account_id.clone(),
             context_json: secret.to_vec(),
             expected_revision: 0,
@@ -1038,7 +1038,7 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     assert!(!String::from_utf8_lossy(&put.stderr).contains("transport-secret-fixture"));
     let stale = client
         .delete_credential(CredentialDelete {
-            command_id: ::uuid::Uuid::new_v4().to_string(),
+            command_id: ::uuid::Uuid::now_v7().to_string(),
             account_id: account_id.clone(),
             expected_revision: 0,
             ..Default::default()
@@ -1070,7 +1070,7 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     assert_eq!(state.revision, 2);
     let repeated = client
         .delete_credential(CredentialDelete {
-            command_id: ::uuid::Uuid::new_v4().to_string(),
+            command_id: ::uuid::Uuid::now_v7().to_string(),
             account_id: account_id.clone(),
             expected_revision: 2,
             ..Default::default()
@@ -1086,7 +1086,7 @@ async fn credential_connect_and_cli_require_cas_and_return_only_state() {
     assert_eq!(state, repeated);
     let stale_put = client
         .put_credential(CredentialWrite {
-            command_id: ::uuid::Uuid::new_v4().to_string(),
+            command_id: ::uuid::Uuid::now_v7().to_string(),
             account_id,
             expected_revision: 0,
             context_json: secret.to_vec(),

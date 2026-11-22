@@ -126,8 +126,8 @@ mod tests {
     #[test]
     fn observed_result_preserves_the_original_job_json_and_failure_envelope() {
         let job = Job {
-            command_id: uuid::Uuid::new_v4().to_string(),
-            source_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
+            source_id: uuid::Uuid::now_v7().to_string(),
             state: "completed".into(),
             attempt: Some(3),
             revision: Some(7),
@@ -147,7 +147,7 @@ mod tests {
             serde_json::to_vec(&job).unwrap()
         );
 
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::now_v7().to_string();
         for code in [
             connectrpc::ErrorCode::Unavailable,
             connectrpc::ErrorCode::Unauthenticated,
@@ -189,7 +189,7 @@ mod tests {
                 Err(Failure::Local(_))
             ));
         }
-        for (code, error_id) in [(0, Some(uuid::Uuid::new_v4().to_string())), (13, None)] {
+        for (code, error_id) in [(0, Some(uuid::Uuid::now_v7().to_string())), (13, None)] {
             assert!(matches!(
                 observed_result(JobProgress {
                     result: Some(job_progress::Result::Failure(code.into())),

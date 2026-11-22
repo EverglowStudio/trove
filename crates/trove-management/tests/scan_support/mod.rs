@@ -420,8 +420,8 @@ impl Harness {
 
 impl Harness {
     pub async fn request(&self) -> scan::PrepareScan {
-        let account = Uuid::new_v4();
-        let source = Uuid::new_v4();
+        let account = Uuid::now_v7();
+        let source = Uuid::now_v7();
         let node = self.platform.identity().await.unwrap();
         for value in [
             api::record::Value::Account(
@@ -453,7 +453,7 @@ impl Harness {
             self.management
                 .store
                 .mutate(api::Mutation {
-                    command_id: Uuid::new_v4().to_string(),
+                    command_id: Uuid::now_v7().to_string(),
                     record: Some(api::Record {
                         value: Some(value),
                         ..Default::default()
@@ -470,7 +470,7 @@ impl Harness {
                 &account.to_string(),
                 0,
                 b"{}".to_vec(),
-                &::uuid::Uuid::new_v4().to_string(),
+                &::uuid::Uuid::now_v7().to_string(),
             )
             .await
             .unwrap();
@@ -498,8 +498,8 @@ impl Harness {
         };
         let scope = p::binding_digest(&binding).unwrap();
         scan::PrepareScan {
-            command_id: Uuid::new_v4(),
-            scope_id: Uuid::new_v4(),
+            command_id: Uuid::now_v7(),
+            scope_id: Uuid::now_v7(),
             execution: p::Execution {
                 binding,
                 source: p::StatePart::new(format(), scope, b"root".to_vec()).unwrap(),
@@ -507,7 +507,7 @@ impl Harness {
             },
             heads: vec![p::HeadPin {
                 slot: 0,
-                scope_id: Uuid::new_v4(),
+                scope_id: Uuid::now_v7(),
                 old_revision: 0,
             }],
             max_file_bytes: 1024 * 1024,

@@ -408,7 +408,7 @@ async fn seed(h: &Harness, owners: &mut Owners, trace: &mut Trace) -> Step<Vec<L
     let receipt = trace.connect(
         "seed.organize",
         h.library
-            .apply(uuid::Uuid::new_v4().to_string(), None, mutations)
+            .apply(uuid::Uuid::now_v7().to_string(), None, mutations)
             .await,
     )?;
     let Some(folder) = receipt.created_items.get("media") else {

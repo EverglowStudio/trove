@@ -237,11 +237,11 @@ impl Worker {
         }
         let target = prepare_target(&self.client, &self.config.account_id, SESSION_MS).await?;
         let expires_at_ms = target.expires_at_ms;
-        let capture_token = uuid::Uuid::new_v4().simple().to_string();
+        let capture_token = trove_core::capability_token().map_err(io_error)?;
         let receiver = Receiver::new_credentials(
             trove_browser_helper::Config {
                 capture_token: capture_token.clone(),
-                consumer_token: uuid::Uuid::new_v4().simple().to_string(),
+                consumer_token: trove_core::capability_token().map_err(io_error)?,
                 extension_origin: self.config.extension_origin.clone(),
                 authorized_until_ms: expires_at_ms,
             },
@@ -441,7 +441,7 @@ fn target_from_binding(
         .ok_or(Error::Invalid("clock overflow"))?;
     let target = CredentialTarget {
         version: 1,
-        session_id: uuid::Uuid::new_v4().to_string(),
+        session_id: uuid::Uuid::now_v7().to_string(),
         provider: account.provider,
         account_id: account.id,
         account_label: account.label,

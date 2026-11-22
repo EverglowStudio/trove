@@ -13,7 +13,7 @@ pub(super) async fn connection(
     commands: mpsc::Sender<Command>,
     first: CredentialStatusFrame,
 ) -> Result<(), Error> {
-    let owner = Uuid::new_v4();
+    let owner = Uuid::now_v7();
     let result = async {
         let mut next = Some(first);
         loop {
@@ -79,7 +79,7 @@ impl Publication {
             message: NativeMessage::Status(
                 CredentialStatusSnapshot::cleared(CredentialHostState::Unavailable).frame(
                     &self.browser_id,
-                    &Uuid::new_v4().to_string(),
+                    &Uuid::now_v7().to_string(),
                     1,
                     wire::now()?,
                 )?,

@@ -149,11 +149,7 @@ impl Listener {
     pub(super) async fn start(probe: Arc<Probe>, mount_id: &str) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = trove_core::capability_token()?;
         let expected = format!("Bearer {token}");
         let authorize: wire::rpc::Authorizer = Arc::new(move |context| {
             let supplied = context

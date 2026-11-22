@@ -91,7 +91,7 @@ async fn ready_account(h: &Harness, provider: &str) -> api::Account {
 
 fn input(account: &api::Account) -> ResolveAccount {
     ResolveAccount {
-        command_id: Uuid::new_v4(),
+        command_id: Uuid::now_v7(),
         account_id: Uuid::parse_str(&account.id).unwrap(),
         provider_id: "management-fixture".into(),
         expected_artifact: "v1".into(),

@@ -55,7 +55,7 @@ impl Fixture {
         };
         let result = library
             .apply(
-                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::now_v7().to_string(),
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "original".into(),
@@ -267,7 +267,7 @@ async fn only_latest_watch_validation_clears_pending_and_navigation_is_separate(
     fixture
         .library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::Create {
                 temp_id: "output".into(),
@@ -326,7 +326,7 @@ async fn mime_only_source_change_invalidates_the_captured_selection() {
     fixture
         .library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::SetFile {
                 item: ItemRef::Id(fixture.item.clone()),
@@ -482,7 +482,7 @@ async fn stale_business_error_does_not_replace_view_error_and_cleanup_group_is_s
     assert_eq!(image.snapshot().error, None);
     let operation = PreviewOperation {
         producer_node_id: "owned-peer".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request: PreviewRequest::Thumbnail(ThumbnailRequest {
             workspace_id: "m13-library-roi".into(),
             source_item_id: fixture.item.clone(),

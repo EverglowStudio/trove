@@ -102,7 +102,7 @@ pub fn capture(origin: &str) -> Capture {
     let now = unix_ms().unwrap();
     Capture {
         version: 1,
-        capture_id: uuid::Uuid::new_v4().to_string(),
+        capture_id: uuid::Uuid::now_v7().to_string(),
         provider: "browser".into(),
         captured_at_ms: now,
         expires_at_ms: now + MAX_LIFETIME_MS,

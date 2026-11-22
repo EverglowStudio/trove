@@ -119,7 +119,16 @@ pub(super) async fn publish(
         }
         let encoded =
             derived::saved_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
-        let boundary_id = identity(b"boundary", mount_id, parent, &selection.item_id);
+        let boundary_id = host
+            .management()
+            .store
+            .reserve_named_uuid(identity_key(
+                b"boundary",
+                mount_id,
+                parent,
+                &selection.item_id,
+            ))
+            .await?;
         if let Some(current) = generations.iter().find(|generation| {
             generation.boundary_id == boundary_id && generation.phase == DerivedPhase::Current
         }) {
@@ -146,7 +155,16 @@ pub(super) async fn publish(
             return Err(Error::Invalid("saved View publication is not settled"));
         }
         host.publish_view(derived::Publication {
-            operation_id: identity(b"publication", mount_id, parent, &selection.item_id),
+            operation_id: host
+                .management()
+                .store
+                .reserve_named_uuid(identity_key(
+                    b"publication",
+                    mount_id,
+                    parent,
+                    &selection.item_id,
+                ))
+                .await?,
             boundary_id,
             parent,
             name: selection.name.clone(),
@@ -159,7 +177,7 @@ pub(super) async fn publish(
     Ok(())
 }
 
-fn identity(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &str) -> String {
+fn identity_key(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"trove-daemon:saved-view:v1\0");
     for part in [domain, mount_id.as_bytes(), item_id.as_bytes()] {
@@ -167,11 +185,7 @@ fn identity(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &str) 
         digest.update(part);
     }
     digest.update(parent.0.to_be_bytes());
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest.finalize()[..16]);
-    uuid::Builder::from_custom_bytes(bytes)
-        .into_uuid()
-        .to_string()
+    digest.finalize().into()
 }
 
 #[cfg(test)]

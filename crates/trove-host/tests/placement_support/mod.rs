@@ -12,7 +12,7 @@ use weft_plugin_sdk::*;
 pub const CONTENT: &[u8] = b"P25 real SDK/Host/P12/SQLite/CAS bytes";
 pub const WAIT: Duration = Duration::from_secs(30);
 pub fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 fn event(value: &str) {

@@ -323,10 +323,10 @@ async fn observe(
         .get(&request.execution.binding.provider.provider_id)
         .map(|plugin| plugin.handle.clone())
         .ok_or(Error::NotFound)?;
-    let attempt = Attempt::new(Uuid::new_v4().to_string(), 1)?;
+    let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
     let attach = Client::attach(plugin.clone(), &attempt, Duration::from_secs(30));
     let client = call_owned(attach, &attempt, &control.stop, &control.cancel, None).await?;
-    let owner = Uuid::new_v4().to_string();
+    let owner = Uuid::now_v7().to_string();
     store
         .begin_scan(&request, client.descriptor(), &owner)
         .await?;
@@ -353,7 +353,7 @@ async fn observe_steps(
     let scan::ScanControl { call, stop, cancel } = control;
     loop {
         let input = store.scan_step_request(request.command_id, owner).await?;
-        let attempt = Attempt::new(Uuid::new_v4().to_string(), 1)?;
+        let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
         let context = scan::InvocationContext::new(
             store.clone(),
             routes.clone(),
@@ -389,7 +389,7 @@ async fn commit(
     id: Uuid,
     control: scan::ScanControl,
 ) -> Result<Scan> {
-    let owner = Uuid::new_v4().to_string();
+    let owner = Uuid::now_v7().to_string();
     let initial = store.begin_scan_publication(id, &owner).await?;
     if initial.state == ScanState::Committed {
         return Ok(initial);

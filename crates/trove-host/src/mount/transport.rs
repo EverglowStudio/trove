@@ -26,12 +26,7 @@ impl Listener {
     pub(super) async fn start(host: Arc<dyn MountService>, mount_id: &str) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address: SocketAddr = listener.local_addr()?;
-        // Two OS-random v4 UUIDs provide 244 random bits and a URL-safe token.
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = trove_core::capability_token()?;
         let expected = format!("Bearer {token}");
         let authorize: weft_mount_bridge::rpc::Authorizer = Arc::new(move |context| {
             let supplied = context

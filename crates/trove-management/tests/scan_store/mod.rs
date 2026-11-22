@@ -42,8 +42,8 @@ impl Db {
             database.unwrap_or_else(|| format!("sqlite:{}", root.path().join("scan.db").display()));
         let platform = Store::open(&url).await.unwrap();
         let store = ManagementStore::open(&platform).await.unwrap();
-        let source = Uuid::new_v4();
-        let account = Uuid::new_v4();
+        let source = Uuid::now_v7();
+        let account = Uuid::now_v7();
         for value in [
             api::record::Value::Account(
                 api::Account {
@@ -73,7 +73,7 @@ impl Db {
         ] {
             store
                 .mutate(api::Mutation {
-                    command_id: Uuid::new_v4().to_string(),
+                    command_id: Uuid::now_v7().to_string(),
                     record: Some(api::Record {
                         value: Some(value),
                         ..Default::default()
@@ -89,7 +89,7 @@ impl Db {
                 &account.to_string(),
                 0,
                 b"{}".to_vec(),
-                &::uuid::Uuid::new_v4().to_string(),
+                &::uuid::Uuid::now_v7().to_string(),
             )
             .await
             .unwrap();
@@ -117,8 +117,8 @@ impl Db {
         };
         let scope = binding_digest(&binding).unwrap();
         let request = PrepareScan {
-            command_id: Uuid::new_v4(),
-            scope_id: Uuid::new_v4(),
+            command_id: Uuid::now_v7(),
+            scope_id: Uuid::now_v7(),
             execution: protocol::Execution {
                 binding,
                 source: StatePart::new(format(), scope, b"root".to_vec()).unwrap(),
@@ -127,12 +127,12 @@ impl Db {
             heads: vec![
                 HeadPin {
                     slot: 0,
-                    scope_id: Uuid::new_v4(),
+                    scope_id: Uuid::now_v7(),
                     old_revision: 0,
                 },
                 HeadPin {
                     slot: 1,
-                    scope_id: Uuid::new_v4(),
+                    scope_id: Uuid::now_v7(),
                     old_revision: 0,
                 },
             ],
@@ -144,7 +144,7 @@ impl Db {
             platform,
             store,
             request,
-            owner: Uuid::new_v4().to_string(),
+            owner: Uuid::now_v7().to_string(),
             url,
         }
     }
@@ -452,7 +452,7 @@ async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
     assert!(publication.targets.is_none());
     assert_ne!(request.key.command_id, id.to_string());
     assert!(matches!(
-        db.store.scan_publication(Uuid::new_v4(), 0).await,
+        db.store.scan_publication(Uuid::now_v7(), 0).await,
         Err(Error::NotFound)
     ));
     for ordinal in [1, u64::MAX] {
@@ -478,7 +478,7 @@ async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
     value.label = "updated after prepare".into();
     db.store
         .mutate(api::Mutation {
-            command_id: Uuid::new_v4().to_string(),
+            command_id: Uuid::now_v7().to_string(),
             expected_revision: 1,
             record: Some(source).into(),
             ..Default::default()
@@ -490,7 +490,7 @@ async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
             &db.request.execution.binding.account.id.to_string(),
             1,
             br#"{"updated":true}"#.to_vec(),
-            &Uuid::new_v4().to_string(),
+            &Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -514,7 +514,7 @@ async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
         let mut bad = original.clone().into_active_model();
         match variant {
             0 => bad.job_submitted = Set(true),
-            1 => bad.job_command_id = Set(Some(Uuid::new_v4().to_string())),
+            1 => bad.job_command_id = Set(Some(Uuid::now_v7().to_string())),
             2 => bad.job_request_digest = Set(Some("0".repeat(64))),
             3 => bad.job_request = Set(None),
             4 => bad.decision_kind = Set(Some("metadata_only".into())),
@@ -785,8 +785,8 @@ async fn head_subset_contract(database: Option<String>) {
     db.begin().await;
     prepare_empty(&db, true).await;
     let mut second = db.request.clone();
-    second.command_id = Uuid::new_v4();
-    let owner = Uuid::new_v4().to_string();
+    second.command_id = Uuid::now_v7();
+    let owner = Uuid::now_v7().to_string();
     db.store
         .begin_scan(&second, &descriptor(), &owner)
         .await
@@ -884,7 +884,7 @@ async fn sqlite_credential_aba_and_foreign_owner_are_rejected() {
         .unwrap();
     let account = db.request.execution.binding.account.id.to_string();
     db.store
-        .delete_credential(&account, 1, &::uuid::Uuid::new_v4().to_string())
+        .delete_credential(&account, 1, &::uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     db.store
@@ -892,7 +892,7 @@ async fn sqlite_credential_aba_and_foreign_owner_are_rejected() {
             &account,
             2,
             b"{}".to_vec(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -1236,7 +1236,7 @@ async fn frozen_run_input_contract(database: Option<String>) {
         Err(Error::Conflict)
     ));
     let mut another_run = db.request.clone();
-    another_run.command_id = Uuid::new_v4();
+    another_run.command_id = Uuid::now_v7();
     assert!(
         db.store
             .begin_scan(&another_run, &descriptor(), &db.owner)
@@ -1460,7 +1460,7 @@ async fn prepare_run_input_required_nullable_and_connect_binary_json_projection(
 }
 
 #[tokio::test]
-async fn management6_is_explicit_and_previous_schema_is_not_repaired() {
+async fn management_current_version_is_explicit_and_previous_schema_is_not_repaired() {
     use crate::store::entities::metadata;
     let db = Db::open(None).await;
     let current = metadata::Entity::find_by_id(1)
@@ -1468,8 +1468,8 @@ async fn management6_is_explicit_and_previous_schema_is_not_repaired() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.schema_version, 6);
-    for previous in [1, 2, 3, 4, 5] {
+    assert_eq!(current.schema_version, 7);
+    for previous in [1, 2, 3, 4, 5, 6, 8] {
         let mut old = current.clone().into_active_model();
         old.schema_version = Set(previous);
         old.update(&db.store.connection).await.unwrap();

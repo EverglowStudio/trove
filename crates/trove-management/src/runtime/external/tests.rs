@@ -45,7 +45,7 @@ async fn close_drains_admitted_cancel_before_the_platform_pool_can_close() {
     let tx = store.begin().await.unwrap();
     ManagementStore::lock(&tx).await.unwrap();
     let command = CancelOperation {
-        command_id: Uuid::new_v4(),
+        command_id: Uuid::now_v7(),
         operation_id: input.operation.id,
         expected_revision: 1,
     };

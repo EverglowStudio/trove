@@ -281,7 +281,7 @@ async fn change(path: &Path, replace: bool) -> Result<()> {
         };
         let result = library
             .apply(
-                format!("m12-web-{}", uuid::Uuid::new_v4()),
+                format!("m12-web-{}", uuid::Uuid::now_v7()),
                 Some(state.applied_version),
                 vec![ItemMutation::SetFile {
                     item: ItemRef::Id(control.item_id),

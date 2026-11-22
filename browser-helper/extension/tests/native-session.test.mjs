@@ -8,7 +8,7 @@ const now = 1_800_000_000_000;
 const page = "http://127.0.0.1:19282/page";
 const documentA = "ABCDEF0123456789ABCDEF0123456789";
 const documentB = "FEDCBA9876543210FEDCBA9876543210";
-const id = (n = 1) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const id = (n = 1) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 const command = (extra = {}) => ({ version: 1, type: "capture", request_id: id(), page_url: page,
   tab_id: 7, include_session: false, expires_at_ms: now + 10_000, ...extra });
 const probe = (n = 1) => ({ version: 1, type: "probe", request_id: id(n), page_url: page, expires_at_ms: now + 10_000 });

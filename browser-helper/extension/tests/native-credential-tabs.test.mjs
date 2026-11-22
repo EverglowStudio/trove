@@ -4,7 +4,7 @@ import { NativeSession, validateNativeCommand, MAX_CONTROL_BYTES, MAX_TABS } fro
 import { credentialPermissions } from "../credential-rules.js";
 
 const now = 1_800_000_000_000;
-const id = (n = 1) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const id = (n = 1) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 const page = "https://login.synthetic.test/session";
 const pagePermissions = { origins: ["https://*.synthetic.test/*", "https://login.synthetic.test/*", "https://second.test/*"] };
 const deferred = () => { let resolve; const promise = new Promise((yes) => { resolve = yes; }); return { promise, resolve }; };

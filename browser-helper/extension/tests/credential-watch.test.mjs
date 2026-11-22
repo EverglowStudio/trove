@@ -3,7 +3,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { NativeSession, validateNativeCommand } from "../native-session.js";
 
-const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const id = (n) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 const docId = (n) => `ABCDEF0123456789${n.toString(16).toUpperCase().padStart(16, "0")}`;
 const now = 1_800_000_000_000;
 const page = "https://login.synthetic.test/session";

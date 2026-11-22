@@ -289,8 +289,8 @@ Item and matching local Ready fact are checked before and after the scan, with
 the same fixed hash/size and full Item metadata fence. Both hashes must match before
 `Catalog::link(trove:file)` binds it to every existing Work. The link API checks
 File content. Ingest-published File properties are preserved. Retrying the same snapshot, workspace, selection, provider artifact and byte
-limit reuses the existing job and links. Commands use v2 stable identities that
-do not include the physical mapped root. Completed jobs use their persisted
+limit reuses the existing job and links. The first import reserves UUIDv7s for the source and its commands under
+snapshot, workspace and file keys. Replays and readback look up those identities. Completed jobs use their persisted
 provider identity, so relocated backups still undergo complete source hashing
 and CAS readback without retransmission. An unfinished provider attempt still
 requires its resolved source identity; it cannot silently switch to another root.

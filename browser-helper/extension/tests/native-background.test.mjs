@@ -1,3 +1,4 @@
+import { uuidv7 } from "../uuidv7.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { binding } from "./credential-fixtures.mjs";
@@ -53,7 +54,7 @@ test("the actual worker automatically connects, owns disconnect drain, and recon
   };
   globalThis.chrome = api;
   try {
-    await import(`../background.js?fixture=${crypto.randomUUID()}`);
+    await import(`../background.js?fixture=${uuidv7()}`);
     await hello.promise;
     assert.equal(storageTrusted, true);
     assert.equal(ports.length, 1);
@@ -125,7 +126,7 @@ test("actual worker exposes only current valid Rust status and clears closed, ex
   };
   globalThis.chrome = api;
   try {
-    await import(`../background.js?status-fixture=${crypto.randomUUID()}`);
+    await import(`../background.js?status-fixture=${uuidv7()}`);
     await hello.promise;
     const frame = statusFrame();
     port.onMessage.emit(frame);
@@ -184,7 +185,7 @@ test("the existing native_status reads a completed category without collecting o
   globalThis.chrome = api;
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "Synthetic status contract" } });
   try {
-    await import(`../background.js?fixture=${crypto.randomUUID()}`);
+    await import(`../background.js?fixture=${uuidv7()}`);
     await hello.promise;
     assert.deepEqual(status(), { connected: true, busy: false, last_failure: null, permission_plan: null, observation_diagnostics: [],
       credential_status: { availability: "unavailable", frame: null } });
@@ -250,7 +251,7 @@ test("native_status exposes each admitted binding's public checks without new Ch
   globalThis.chrome = api;
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "Synthetic status contract" } });
   try {
-    await import(`../background.js?diagnostic-fixture=${crypto.randomUUID()}`);
+    await import(`../background.js?diagnostic-fixture=${uuidv7()}`);
     await hello.promise;
     assert.deepEqual(status().observation_diagnostics, []);
     port.onMessage.emit({ version: 1, type: "watch_credentials", request_id: statusId(2), bindings, expires_at_ms: Date.now() + 60000 });

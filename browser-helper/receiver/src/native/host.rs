@@ -127,7 +127,7 @@ async fn connection(
         )
         .await;
     }
-    let owner = Uuid::new_v4();
+    let owner = Uuid::now_v7();
     let request_id = request.id().to_owned();
     let reply_limit = request.reply_limit();
     let watching = matches!(request, Request::WatchCredentials { .. });

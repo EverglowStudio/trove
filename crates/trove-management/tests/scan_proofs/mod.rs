@@ -18,12 +18,12 @@ use weft_storage::{
 async fn request(store: &Store, file: Option<&ItemFile>) -> SubmitJob {
     let space = ItemSpaceKey {
         app_id: "trove".into(),
-        workspace_id: Uuid::new_v4().to_string(),
+        workspace_id: Uuid::now_v7().to_string(),
     };
     let parent = store
         .item_mutate(
             &space,
-            &Uuid::new_v4().to_string(),
+            &Uuid::now_v7().to_string(),
             None,
             &[ItemMutation::Create {
                 temp_id: "parent".into(),
@@ -39,9 +39,9 @@ async fn request(store: &Store, file: Option<&ItemFile>) -> SubmitJob {
     SubmitJob {
         key: JobKey {
             namespace: "trove".into(),
-            command_id: Uuid::new_v4().to_string(),
+            command_id: Uuid::now_v7().to_string(),
         },
-        publication_scope: Uuid::new_v4().to_string(),
+        publication_scope: Uuid::now_v7().to_string(),
         target_node: store.identity().await.unwrap(),
         plugin_id: "scan-contract".into(),
         artifact: "v1".into(),
@@ -77,7 +77,7 @@ async fn completed_target(
         .unwrap();
     jobs.pin_publication(&claim, &target.key).await.unwrap();
     if let Some(file) = file {
-        let stage = format!("{}.part", Uuid::new_v4());
+        let stage = format!("{}.part", Uuid::now_v7());
         jobs.start_staging(&claim, &target.key, &stage)
             .await
             .unwrap();
@@ -183,7 +183,7 @@ async fn version_only_update(file: Option<ItemFile>) {
         .unwrap();
     assert_eq!(before_children.entries.len(), 1);
     let mut second = first.clone();
-    second.key.command_id = Uuid::new_v4().to_string();
+    second.key.command_id = Uuid::now_v7().to_string();
     second.expected_root.as_mut().unwrap().version = "source-v2".into();
     assert_ne!(second.digest().unwrap(), first.digest().unwrap());
     let (second_terminal, second_target) = completed_target(&store, &second, file.as_ref()).await;
@@ -258,7 +258,7 @@ async fn version_only_update(file: Option<ItemFile>) {
         .unwrap()
         .object
         .reference
-        .publication_scope = Uuid::new_v4().to_string();
+        .publication_scope = Uuid::now_v7().to_string();
     assert!(proof(&second, &second_terminal, &wrong_reference).is_err());
     if file.is_some() {
         let mut wrong_file = second_target.clone();

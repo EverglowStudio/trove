@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7.js";
 import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
 import { CredentialStatusView } from "./account-status.js";
 
@@ -32,7 +33,7 @@ async function open() {
     const stored = await chrome.storage.local.get("nativeBrowserId");
     let browserId = stored.nativeBrowserId;
     if (browserId === undefined) {
-      browserId = crypto.randomUUID();
+      browserId = uuidv7();
       await chrome.storage.local.set({ nativeBrowserId: browserId });
     }
     if (!validBrowserId(browserId)) throw new Error("Invalid browser identity");

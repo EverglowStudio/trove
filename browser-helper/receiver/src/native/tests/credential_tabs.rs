@@ -8,7 +8,7 @@ fn request() -> Request {
     let declaration = credential_declaration("trove.beta");
     Request::CredentialTabs {
         version: 1,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: Uuid::now_v7().to_string(),
         rule_ref: declaration.rule_ref("synthetic-artifact").unwrap(),
         collection: Box::new(declaration.collection),
         expires_at_ms: wire::now().unwrap() + 60_000,
@@ -185,7 +185,7 @@ fn credential_tabs_wire_requires_exact_canonical_authorized_metadata() {
     wrong.version = 2;
     assert_eq!(wrong.validate(&request, now), Err(Error::Protocol));
     wrong.version = 1;
-    wrong.request_id = Uuid::new_v4().to_string();
+    wrong.request_id = Uuid::now_v7().to_string();
     assert_eq!(wrong.validate(&request, now), Err(Error::Protocol));
     assert_eq!(
         reply(&request, vec![]).validate(&probe(), now),
@@ -452,11 +452,11 @@ async fn credential_tabs_coexists_with_the_existing_watch_and_its_cancel_lifecyc
     };
     let watch = Request::WatchCredentials {
         version: 1,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: Uuid::now_v7().to_string(),
         expires_at_ms,
         bindings: vec![CredentialWatchBinding {
-            binding_id: Uuid::new_v4().to_string(),
-            account_id: Uuid::new_v4().to_string(),
+            binding_id: Uuid::now_v7().to_string(),
+            account_id: Uuid::now_v7().to_string(),
             tab_id: 7,
             page_url: CREDENTIAL_PAGE.into(),
             rule_ref,

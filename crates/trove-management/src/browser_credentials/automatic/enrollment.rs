@@ -201,7 +201,7 @@ impl Worker {
             .find(|record| record.binding.account_id == account.id);
         let binding = BrowserWatchBinding {
             binding_id: previous.map_or_else(
-                || uuid::Uuid::new_v4().to_string(),
+                || uuid::Uuid::now_v7().to_string(),
                 |r| r.binding.binding_id.clone(),
             ),
             account_id: account.id.clone(),

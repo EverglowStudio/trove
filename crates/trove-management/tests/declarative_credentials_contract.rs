@@ -144,7 +144,7 @@ async fn new_json_provider_account_cas_flows_into_original_start_and_preserves_s
             &account.id,
             0,
             serde_json::to_vec(&context).unwrap(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();

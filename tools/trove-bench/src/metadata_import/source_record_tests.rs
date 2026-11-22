@@ -748,7 +748,7 @@ async fn apply_changes(open: &Opened, mutations: Vec<ItemMutation>) -> ItemMutat
     let result = open
         .library
         .apply(
-            format!("source-record-test:{}", uuid::Uuid::new_v4()),
+            format!("source-record-test:{}", uuid::Uuid::now_v7()),
             None,
             mutations,
         )
@@ -877,7 +877,7 @@ async fn malformed_locators_and_duplicated_identity_are_rejected() {
 async fn item_anchors_reject_missing_wrong_deleted_and_indirect_targets() {
     let (_fixture, open, rows, graph) = imported_fixture().await;
     let derived = &graph.edges[&("mapping", "provider")].properties;
-    for id in [uuid::Uuid::new_v4().to_string(), "not-an-item-id".into()] {
+    for id in [uuid::Uuid::now_v7().to_string(), "not-an-item-id".into()] {
         let mut properties = derived.clone();
         properties.insert(
             RECORD_KEY.into(),
@@ -945,8 +945,8 @@ async fn edge_anchors_reject_wrong_endpoints_missing_ambiguous_and_invisible_tar
         ("child", graph.items["variant"].summary.id.clone()),
         ("relation", "file-store:missing-relation".into()),
         ("assertion", "missing-assertion".into()),
-        ("parent", uuid::Uuid::new_v4().to_string()),
-        ("child", uuid::Uuid::new_v4().to_string()),
+        ("parent", uuid::Uuid::now_v7().to_string()),
+        ("child", uuid::Uuid::now_v7().to_string()),
     ] {
         let mut locator = correct.clone();
         locator[field] = json!(value);
@@ -1402,7 +1402,7 @@ async fn audit_checks_every_derived_slot_of_multi_edge_rows() {
                 vec![Stored::Edge(edge).edit(
                     RECORD_KEY,
                     Some(json!({
-                        "kind": "item", "id": uuid::Uuid::new_v4().to_string(),
+                        "kind": "item", "id": uuid::Uuid::now_v7().to_string(),
                     })),
                 )],
             )

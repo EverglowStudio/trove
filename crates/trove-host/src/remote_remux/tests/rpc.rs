@@ -12,10 +12,10 @@ async fn dropped_wire_stream_signals_but_cannot_release_an_unjoined_operation() 
     let state = Arc::new(Mutex::new(operation::State::default()));
     let id = RemoteRemuxOperation {
         producer_node_id: "remux-node".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request: RemoteRemuxRequest::Probe(VideoSourceRequest {
             workspace_id: "remux".into(),
-            source_item_id: uuid::Uuid::new_v4().to_string(),
+            source_item_id: uuid::Uuid::now_v7().to_string(),
             expected: ItemFile {
                 hash: "a".repeat(64),
                 size: 12,
@@ -55,10 +55,10 @@ async fn too_many_causes_are_a_capacity_trailer_never_a_truncated_finished() {
     let state = Arc::new(Mutex::new(operation::State::default()));
     let id = RemoteRemuxOperation {
         producer_node_id: "remux-node".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request: RemoteRemuxRequest::Probe(VideoSourceRequest {
             workspace_id: "remux".into(),
-            source_item_id: uuid::Uuid::new_v4().to_string(),
+            source_item_id: uuid::Uuid::now_v7().to_string(),
             expected: ItemFile {
                 hash: "a".repeat(64),
                 size: 12,

@@ -158,7 +158,7 @@ async fn apply_directory(host: &TroveHost, config: &Config) -> Result<()> {
         .owner()
         .item_apply(ApplyItems {
             space: config.options().catalog.space,
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![
                 ItemMutation::Create {

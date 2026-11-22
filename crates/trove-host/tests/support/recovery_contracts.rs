@@ -16,7 +16,11 @@ fn process(fixture: &Fixture, case: &str) {
         .args([
             "-B",
             "-c",
-            include_str!("recovery_process.py"),
+            concat!(
+                include_str!("../../../../tools/uuid_v7.py"),
+                "\n",
+                include_str!("recovery_process.py")
+            ),
             env!("CARGO_BIN_EXE_trove-product-runtime"),
             case,
         ])
@@ -46,7 +50,7 @@ async fn claims(fixture: &Fixture, count: usize) -> Vec<JobSnapshot> {
         let request = SubmitJob {
             key: JobKey {
                 namespace: "p22-recovery".into(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
             },
             publication_scope: "p22-recovery".into(),
             target_node: node.clone(),
@@ -140,9 +144,9 @@ async fn recover_rejects_foreign_owner_before_writing_local_claims() {
     let store = store(&fixture).await;
     let jobs = JobStore::new(&store);
     let mut request = local[0].request.clone();
-    request.key.command_id = uuid::Uuid::new_v4().to_string();
+    request.key.command_id = uuid::Uuid::now_v7().to_string();
     request.publication_scope = "foreign-recovery".into();
-    request.target_node = format!("owner-{}", uuid::Uuid::new_v4());
+    request.target_node = format!("owner-{}", uuid::Uuid::now_v7());
     jobs.submit(request.clone()).await.unwrap();
     let foreign = jobs
         .claim(&request.key, &request.target_node, "foreign-owner", 60_000)

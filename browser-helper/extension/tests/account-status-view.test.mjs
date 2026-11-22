@@ -1,3 +1,4 @@
+import { uuidv7 } from "../uuidv7.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { observeAccountStatus, renderAccountStatus, renderAccountStatusUnavailable } from "../account-status-view.js";
@@ -160,7 +161,7 @@ test("the actual popup entry renders Rust facts using only native_status and sto
       previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
       Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
     }
-    await import(`../account-status-popup.js?fixture=${crypto.randomUUID()}`);
+    await import(`../account-status-popup.js?fixture=${uuidv7()}`);
     await settle();
     assert.match(document.getElementById("account-status-list").textContent, /Saved · revision 9007199254740993/);
     assert.match(document.getElementById("account-status-list").textContent, /Website sign-inUnverified/);

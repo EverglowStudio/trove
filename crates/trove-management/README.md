@@ -311,8 +311,9 @@ remain required. They do not establish actual MV3 permission or NAS acceptance.
 Create the existing platform services once. Pass the **same database and node**
 to every service; the product store borrows the platform pool and does not close
 it. Provision PostgreSQL through the platform's explicit entry point.
-`ManagementStore::open` initializes Management schema **6**, including the local
-browser-watch table, on Weft Store schema **7** with account-private storage.
+`ManagementStore::open` initializes Management schema **7**, including the local
+browser-watch table and durable UUIDv7 reservations for mount and import
+identities, on the platform Store with account-private storage.
 These are separate version checks. Existing incomplete or older layouts are
 rejected without migration or fallback; Management does not initialize or repair
 the platform's private tables.

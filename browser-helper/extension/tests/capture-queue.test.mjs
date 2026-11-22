@@ -9,7 +9,7 @@ import { registerPageAdapter, resetPageAdapters } from "../page-capture.js";
 // run unchanged. An HTTP receipt is never treated as a Rust job or download result.
 const START = 1_000_000;
 const pairing = { token: "synthetic-memory-only-capture-token", expires_at_ms: START + 3_600_000 };
-const id = (number) => `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`;
+const id = (number) => `00000000-0000-7000-8000-${String(number).padStart(12, "0")}`;
 const signal = () => new AbortController().signal;
 
 function fixture(count, firstId = 1, now = START) {

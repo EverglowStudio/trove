@@ -436,7 +436,7 @@ mod tests {
         let lock = platform.connection().begin().await.unwrap();
         let stop = CancellationToken::new();
         let request = Start {
-            account_id: Some(uuid::Uuid::new_v4().to_string()),
+            account_id: Some(uuid::Uuid::now_v7().to_string()),
             ..Default::default()
         };
         let mut pending = Box::pin(context::account_context(&store, "fixture", &request, &stop));

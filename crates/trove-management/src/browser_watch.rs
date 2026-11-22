@@ -271,7 +271,7 @@ mod tests {
             binding: binding(),
             revision: 1,
         };
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::now_v7().to_string();
         let base = EnrollmentSnapshot {
             accounts: vec![
                 account(&anchor.binding.account_id, "anchor", true),
@@ -281,13 +281,13 @@ mod tests {
         };
         assert_eq!(base.candidates().len(), 1);
         let mut candidate = anchor.binding.clone();
-        candidate.binding_id = uuid::Uuid::new_v4().to_string();
+        candidate.binding_id = uuid::Uuid::now_v7().to_string();
         candidate.account_id = id.clone();
         assert!(base.admits(&candidate));
         let mut ambiguous = base.clone();
         ambiguous
             .accounts
-            .push(account(&uuid::Uuid::new_v4().to_string(), "new", true));
+            .push(account(&uuid::Uuid::now_v7().to_string(), "new", true));
         assert!(ambiguous.candidates().is_empty());
         let mut disabled = base.clone();
         candidate.enabled = false;
@@ -298,7 +298,7 @@ mod tests {
         assert!(disabled.candidates().is_empty());
         let mut other_profile = base.clone();
         let mut other = anchor.clone();
-        other.binding.browser_id = uuid::Uuid::new_v4().to_string();
+        other.binding.browser_id = uuid::Uuid::now_v7().to_string();
         other_profile.bindings.push(other);
         assert!(other_profile.candidates().is_empty());
         let mut no_anchor = base.clone();
@@ -311,9 +311,9 @@ mod tests {
 
     fn binding() -> BrowserWatchBinding {
         BrowserWatchBinding {
-            binding_id: uuid::Uuid::new_v4().to_string(),
-            account_id: uuid::Uuid::new_v4().to_string(),
-            browser_id: uuid::Uuid::new_v4().to_string(),
+            binding_id: uuid::Uuid::now_v7().to_string(),
+            account_id: uuid::Uuid::now_v7().to_string(),
+            browser_id: uuid::Uuid::now_v7().to_string(),
             tab_id: 0,
             page_url: "https://site.example/account".into(),
             extension_origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),

@@ -121,7 +121,7 @@ impl RemoteRemux {
         let file_use = verify::acquire_use(&self.owner).await?;
         let operation = RemoteRemuxOperation {
             producer_node_id: self.owner.identity().to_owned(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             request,
         };
         let input = execution::Input {

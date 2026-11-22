@@ -251,7 +251,7 @@ async fn host_busy_has_no_automatic_retry_and_explicit_same_window_starts_one_ne
     let operation = control.operation.lock().unwrap().clone().unwrap();
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::SetTitle {
                 item: ItemRef::Id(item),
@@ -312,7 +312,7 @@ async fn directory(h: &Harness, file: &ItemFile, count: usize) -> String {
         });
     }
     h.library
-        .apply(uuid::Uuid::new_v4().to_string(), None, changes)
+        .apply(uuid::Uuid::now_v7().to_string(), None, changes)
         .await
         .unwrap()
         .created_items["folder"]
@@ -332,7 +332,7 @@ async fn second_page_follows_its_entry_anchor_and_removed_anchor_never_jumps_to_
     let anchor = page.entries[0].entry_id.clone().unwrap();
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::ReorderEdge {
                 edge_id: anchor.clone(),
@@ -347,7 +347,7 @@ async fn second_page_follows_its_entry_anchor_and_removed_anchor_never_jumps_to_
     assert!(!rebased.through.is_empty());
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::Unlink { edge_id: anchor }],
         )
@@ -380,7 +380,7 @@ async fn root_that_gains_an_incoming_edge_is_an_explicit_missing_anchor() {
     assert_eq!(page.entries[0].item_id, item);
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![
                 ItemMutation::Create {
@@ -509,7 +509,7 @@ async fn actual_second_page_thumbnail_reuses_same_output_and_full_source_guard_r
     verify_png(&h, &output, &file).await;
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::SetEdgeName {
                 edge_id: source.entry_id.clone().unwrap(),
@@ -534,7 +534,7 @@ async fn actual_second_page_thumbnail_reuses_same_output_and_full_source_guard_r
     changed.media_type = "image/x-tiff".into();
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::SetFile {
                 item: ItemRef::Id(source.item_id),
@@ -575,7 +575,7 @@ async fn actual_second_page_thumbnail_reuses_same_output_and_full_source_guard_r
     changed_output.media_type = "image/x-published-change".into();
     h.library
         .apply(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             None,
             vec![ItemMutation::SetFile {
                 item: ItemRef::Id(published.item.id),

@@ -101,7 +101,7 @@ async fn auth(server: &Server, probe: &VideoProbeReceipt) {
         assert_eq!(error.code, code);
         let operation = RemoteRemuxOperation {
             producer_node_id: "unauthorized-node".into(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             request: RemoteRemuxRequest::Probe(probe.source.clone()),
         };
         let error = rpc

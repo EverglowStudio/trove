@@ -85,7 +85,7 @@ fn probe_and_capture_keep_canonical_fragments_while_credential_and_network_scope
         assert_eq!(wire::page(url), Err(Error::InvalidRequest));
         let request = Request::Probe {
             version: 1,
-            request_id: Uuid::new_v4().to_string(),
+            request_id: Uuid::now_v7().to_string(),
             page_url: url.into(),
             expires_at_ms: time + 60_000,
         };
@@ -316,7 +316,7 @@ async fn selected_capture_real_pipe_roundtrip_and_wrong_selection() {
             Client::new(client_config)
                 .unwrap()
                 .capture(
-                    &Uuid::new_v4().to_string(),
+                    &Uuid::now_v7().to_string(),
                     FULL_PAGE,
                     wire::now().unwrap() + 60_000,
                     CaptureOptions {
@@ -373,7 +373,7 @@ async fn selected_capture_real_pipe_cancellation_keeps_busy_until_the_matching_t
         Client::new(client_config)
             .unwrap()
             .capture(
-                &Uuid::new_v4().to_string(),
+                &Uuid::now_v7().to_string(),
                 FULL_PAGE,
                 wire::now().unwrap() + 60_000,
                 CaptureOptions {

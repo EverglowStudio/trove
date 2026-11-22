@@ -4,7 +4,7 @@ import { NativeSession, validateNativeCommand } from "../native-session.js";
 import { binding, materialObject, credentialTab, siteCredentialCookies, prepareCredentialRefresh, credentialPermissions } from "./credential-fixtures.mjs";
 
 const now = 1_800_000_000_000;
-const id = (n = 1) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const id = (n = 1) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 const providers = [
   ["trove.alpha", "https://alpha.example/home", "auth_token"],
   ["trove.beta", "https://creator.beta.example/posts/123", "BETA_SESS"],

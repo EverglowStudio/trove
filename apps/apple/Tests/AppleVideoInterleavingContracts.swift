@@ -22,7 +22,7 @@ final class AppleVideoInterleavingContracts: XCTestCase {
     }
 
     private func open(holdLoadingRead: Bool = false) async throws -> InterleavingHost {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-interleaving-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-interleaving-\(makeUUIDv7().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.directory = directory
         let url = directory.appendingPathComponent("changing.mp4")

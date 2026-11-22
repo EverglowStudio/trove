@@ -724,8 +724,8 @@ pub fn materials(values: Value) -> Value {
 pub fn envelope(provider: &str, artifact: &str, values: Value) -> Value {
     let now = trove_browser_contract::unix_ms().unwrap();
     json!({
-        "version":1, "request_id":uuid::Uuid::new_v4().to_string(),
-        "session_id":uuid::Uuid::new_v4().to_string(), "provider":provider,
+        "version":1, "request_id":uuid::Uuid::now_v7().to_string(),
+        "session_id":uuid::Uuid::now_v7().to_string(), "provider":provider,
         "origin":origin(provider), "captured_at_ms":now, "expires_at_ms":now+60_000,
         "rule_ref":declaration(provider).rule_ref(artifact).unwrap(),
         "materials":materials(values),

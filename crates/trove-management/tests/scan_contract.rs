@@ -551,7 +551,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
             &request.execution.binding.account.id.to_string(),
             request.execution.binding.credential_revision,
             br#"{"session":"new credential revision"}"#.to_vec(),
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -569,7 +569,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     let h = Harness::open().await;
     let request = h.request().await;
     let client = rpc::connect(&h.socket).await.unwrap();
-    let command_id = uuid::Uuid::new_v4().to_string();
+    let command_id = uuid::Uuid::now_v7().to_string();
     let key = api::JobKey {
         command_id: command_id.clone(),
         ..Default::default()
@@ -745,7 +745,7 @@ async fn published_before_product_commit(database: Option<String>) {
     h.management
         .store
         .mutate(api::Mutation {
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_revision: 1,
             record: Some(source).into(),
             ..Default::default()
@@ -787,7 +787,7 @@ async fn published_before_product_commit(database: Option<String>) {
         1
     );
     let mut next = request.clone();
-    next.command_id = uuid::Uuid::new_v4();
+    next.command_id = uuid::Uuid::now_v7();
     next.execution.binding.source.revision = 2;
     let scope_digest = p::binding_digest(&next.execution.binding).unwrap();
     next.execution.source = p::StatePart::new(

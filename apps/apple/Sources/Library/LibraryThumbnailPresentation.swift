@@ -133,7 +133,7 @@ final class LibraryThumbnailPresentation: ObservableObject {
 
     private func closeUnattached(_ output: TroveLibraryThumbnail) {
         output.beginClose()
-        let id = UUID()
+        let id = makeUUIDv7()
         orphanCloses[id] = Task { @MainActor in
             defer { self.orphanCloses.removeValue(forKey: id) }
             do { try await output.close() }

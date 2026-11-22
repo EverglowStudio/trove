@@ -306,7 +306,7 @@ pub(super) async fn decision(
             let job = SubmitJob {
                 key: JobKey {
                     namespace: "trove".into(),
-                    command_id: Uuid::new_v4().to_string(),
+                    command_id: Uuid::now_v7().to_string(),
                 },
                 publication_scope: scope,
                 target_node: store.node_id.clone(),

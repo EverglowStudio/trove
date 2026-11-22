@@ -33,7 +33,7 @@ async fn config(host: &TroveHost, path: PathBuf) -> Config {
         .platform()
         .item_mutate(
             &space,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             None,
             &[ItemMutation::Create {
                 temp_id: "root".into(),
@@ -49,7 +49,7 @@ async fn config(host: &TroveHost, path: PathBuf) -> Config {
     Config {
         workspace_id: space.workspace_id,
         root_item_id: root.created_items["root"].clone(),
-        mount_id: uuid::Uuid::new_v4().to_string(),
+        mount_id: uuid::Uuid::now_v7().to_string(),
         path,
         volume_name: "Trove contract".into(),
         uid: nix::unistd::geteuid().as_raw(),
@@ -275,7 +275,7 @@ async fn existing_schema_does_not_allow_reopen_to_create_a_different_mount_id() 
         .unwrap();
     host.close().await.unwrap();
     let host = TroveHost::open(library(&root)).await.unwrap();
-    options.mount_id = uuid::Uuid::new_v4().to_string();
+    options.mount_id = uuid::Uuid::now_v7().to_string();
     assert!(host.open_mount(options.clone()).await.is_err());
     let catalog = weft_mount_catalog::CatalogStore::open(&host.files().platform())
         .await

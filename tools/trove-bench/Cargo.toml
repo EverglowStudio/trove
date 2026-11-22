@@ -44,7 +44,7 @@ trove-host = { path = "../../crates/trove-host" }
 trove-management = { path = "../../crates/trove-management" }
 unicode-normalization = "0.1"
 url = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v7"] }
 weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "3721cd0a6f0530e6be816d2e940d76ca46d3087b" }
 weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "3721cd0a6f0530e6be816d2e940d76ca46d3087b" }
 weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "3721cd0a6f0530e6be816d2e940d76ca46d3087b" }

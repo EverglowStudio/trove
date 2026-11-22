@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7.js";
 export const ENDPOINT = "http://127.0.0.1:19281/v1/browser/captures";
 export const MAX_MEDIA = 128;
 export const MAX_CAPTURE_BYTES = 512 * 1024;
@@ -21,7 +22,7 @@ export function networkUrl(value) {
 }
 
 // This is only the wire envelope. Rust owns stable IDs, validation and task policy.
-export function prepareCapture(snapshot, media, headers, id = crypto.randomUUID(), now = Date.now(), pageHeaders = []) {
+export function prepareCapture(snapshot, media, headers, id = uuidv7(), now = Date.now(), pageHeaders = []) {
   if (media.length === 0 || media.length > MAX_MEDIA) throw new Error("Choose 1–128 files.");
   const capture = {
     version: 1, capture_id: id, provider: "browser", captured_at_ms: now, expires_at_ms: now + 300_000,

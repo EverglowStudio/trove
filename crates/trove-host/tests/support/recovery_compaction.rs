@@ -121,7 +121,7 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
     let request = SubmitJob {
         key: JobKey {
             namespace: "p22-compaction".into(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
         publication_scope: "p22-compaction".into(),
         target_node: store.identity().await.unwrap(),
@@ -141,7 +141,7 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
     assert_eq!(original.state, JobState::Completed);
     assert_eq!((original.targets, original.placements), (129, 1));
     let mut later = request.clone();
-    later.key.command_id = uuid::Uuid::new_v4().to_string();
+    later.key.command_id = uuid::Uuid::now_v7().to_string();
     let (retained, latest) = completed(&store, &later, "v2", 0).await;
     assert_eq!(latest.object.item_id, proof.object.item_id);
     assert_eq!(latest.object.revision, proof.object.revision + 1);

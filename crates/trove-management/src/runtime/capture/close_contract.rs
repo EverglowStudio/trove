@@ -10,7 +10,7 @@ async fn direct_permit(caller: &CancellationToken) -> (Arc<Owner>, Arc<RouteRunt
         .acquire(
             AcquireRoute {
                 plugin_id: "trove.browser".into(),
-                request_id: uuid::Uuid::new_v4().to_string(),
+                request_id: uuid::Uuid::now_v7().to_string(),
                 attempt: 1,
                 selection: RouteSelection::Direct,
             },
@@ -34,7 +34,7 @@ async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
             progress: super::super::progress::ProgressState::new(
                 &weft_ingest::JobKey {
                     namespace: "trove".into(),
-                    command_id: uuid::Uuid::new_v4().to_string(),
+                    command_id: uuid::Uuid::now_v7().to_string(),
                 },
                 "control-fixture",
             ),
@@ -85,7 +85,7 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
         progress: super::super::progress::ProgressState::new(
             &weft_ingest::JobKey {
                 namespace: "trove".into(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
             },
             "control-fixture",
         ),
@@ -124,7 +124,7 @@ async fn explicit_cancel_keeps_its_existing_priority() {
         progress: super::super::progress::ProgressState::new(
             &weft_ingest::JobKey {
                 namespace: "trove".into(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
             },
             "control-fixture",
         ),

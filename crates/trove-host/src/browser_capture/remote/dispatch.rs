@@ -81,7 +81,7 @@ impl Remote {
             Ok(record) => self.check_source(record.into_owned(), remote_id),
             Err(Error::Core(error)) if error.code == weft_core::ErrorCode::NotFound => {
                 let source = Source {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: uuid::Uuid::now_v7().to_string(),
                     workspace_id: self.destination.workspace_id.clone(),
                     provider: "trove.browser".into(),
                     remote_id: remote_id.into(),
@@ -95,7 +95,7 @@ impl Remote {
                 let mutation = self
                     .call(
                         self.rpc.mutate(Mutation {
-                            command_id: uuid::Uuid::new_v4().to_string(),
+                            command_id: uuid::Uuid::now_v7().to_string(),
                             record: Some(Record {
                                 value: Some(record::Value::Source(Box::new(source.clone()))),
                                 ..Default::default()

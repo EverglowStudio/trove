@@ -6,10 +6,10 @@ use weft_core::items::ItemFile;
 fn identity() -> RemoteRemuxOperation {
     RemoteRemuxOperation {
         producer_node_id: "remux-contract-node".into(),
-        operation_id: uuid::Uuid::new_v4().to_string(),
+        operation_id: uuid::Uuid::now_v7().to_string(),
         request: RemoteRemuxRequest::Probe(VideoSourceRequest {
             workspace_id: "remux-contract".into(),
-            source_item_id: uuid::Uuid::new_v4().to_string(),
+            source_item_id: uuid::Uuid::now_v7().to_string(),
             expected: ItemFile {
                 hash: "a".repeat(64),
                 size: 100,
@@ -86,9 +86,9 @@ async fn exact_cancel_and_close_wait_for_completion_and_preserve_each_cleanup_ca
         };
         match field {
             0 => altered.producer_node_id.push('x'),
-            1 => altered.operation_id = uuid::Uuid::new_v4().to_string(),
+            1 => altered.operation_id = uuid::Uuid::now_v7().to_string(),
             2 => source.workspace_id.push('x'),
-            3 => source.source_item_id = uuid::Uuid::new_v4().to_string(),
+            3 => source.source_item_id = uuid::Uuid::now_v7().to_string(),
             4 => source.expected.hash = "b".repeat(64),
             5 => source.expected.size += 1,
             _ => source.expected.media_type = "video/mp4".into(),

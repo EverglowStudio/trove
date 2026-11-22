@@ -342,7 +342,7 @@ impl Http {
 
 fn input(url: &str) -> PageMetadataQuery {
     PageMetadataQuery {
-        command_id: Uuid::new_v4(),
+        command_id: Uuid::now_v7(),
         provider_id: PROVIDER.into(),
         expected_artifact: ARTIFACT.into(),
         url: url.into(),

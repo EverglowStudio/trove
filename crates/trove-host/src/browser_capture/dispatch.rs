@@ -176,7 +176,7 @@ impl Dispatch<'_> {
             }
             Err(trove_management::Error::NotFound) => {
                 let source = Source {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: uuid::Uuid::now_v7().to_string(),
                     workspace_id: self.destination.workspace_id.clone(),
                     provider: "trove.browser".into(),
                     remote_id: remote_id.into(),
@@ -190,7 +190,7 @@ impl Dispatch<'_> {
                 self.management
                     .store
                     .mutate(Mutation {
-                        command_id: uuid::Uuid::new_v4().to_string(),
+                        command_id: uuid::Uuid::now_v7().to_string(),
                         record: Some(Record {
                             value: Some(record::Value::Source(Box::new(source.clone()))),
                             ..Default::default()

@@ -364,20 +364,14 @@ fn hash_source(
     ))
 }
 
-fn command_id(kind: &str, snapshot: &str, file_id: i64) -> String {
+fn command_key(kind: &str, snapshot: &str, file_id: i64) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"stash-cas-command-v2\0");
     hash.update(kind.as_bytes());
     hash.update(b"\0");
     hash.update(snapshot.as_bytes());
     hash.update(file_id.to_be_bytes());
-    let hashed = hash.finalize();
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hashed[..16]);
-    // UUIDv8 reserves application-defined, stable digest identities.
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    uuid::Uuid::from_bytes(bytes).to_string()
+    hash.finalize().into()
 }
 
 pub async fn run(
@@ -598,7 +592,11 @@ pub(super) async fn publish(
         .to_str()
         .ok_or(Failure("mapped_source_utf8"))?
         .to_owned();
-    let source_id = command_id("source", binding, id);
+    let source_id = management
+        .store
+        .reserve_named_uuid(command_key("source", binding, id))
+        .await
+        .map_err(|_| Failure("local_source_identity"))?;
     // A completed source keeps the provider identity resolved on its first
     // execution. Reopening with a relocated backup must not resolve it again.
     let source_value = match management
@@ -615,7 +613,11 @@ pub(super) async fn publish(
             .resolve_local_source(ResolveLocal {
                 root: root.clone(),
                 source_id,
-                command_id: command_id("resolve", binding, id),
+                command_id: management
+                    .store
+                    .reserve_named_uuid(command_key("resolve", binding, id))
+                    .await
+                    .map_err(|_| Failure("local_resolve_identity"))?,
                 workspace_id: library.space().workspace_id,
                 entry_name: "Stash file".into(),
                 ..Default::default()
@@ -636,7 +638,11 @@ pub(super) async fn publish(
     {
         return Err(Failure("local_source_binding"));
     }
-    let command = command_id("submit", binding, id);
+    let command = management
+        .store
+        .reserve_named_uuid(command_key("submit", binding, id))
+        .await
+        .map_err(|_| Failure("local_submit_identity"))?;
     let submit = Submit {
         command_id: command.clone(),
         source_id: source_record.id.clone(),
@@ -940,13 +946,22 @@ pub async fn record_existing(
         bytes_read: 0,
     };
     for (id, selected) in selected {
-        let command = command_id("submit", &binding, id);
+        let command = management
+            .store
+            .lookup_named_uuid(command_key("submit", &binding, id))
+            .await
+            .map_err(|_| Failure("source_tree_job_missing"))?;
+        let source_id = management
+            .store
+            .lookup_named_uuid(command_key("source", &binding, id))
+            .await
+            .map_err(|_| Failure("source_tree_source"))?;
         let job = management
             .job(&command)
             .await
             .map_err(|_| Failure("source_tree_job_missing"))?;
         if job.state != "completed"
-            || job.source_id != command_id("source", &binding, id)
+            || job.source_id != source_id
             || job.published_files != 1
             || job.published_bytes != selected.origin.size
         {
@@ -1083,13 +1098,15 @@ mod tests {
         );
     }
     #[test]
-    fn stable_ids_bind_kind_snapshot_and_file() {
-        let a = command_id("source", "snapshot", 1);
-        assert_eq!(a, command_id("source", "snapshot", 1));
-        assert_ne!(a, command_id("submit", "snapshot", 1));
-        assert_ne!(a, command_id("source", "changed", 1));
-        assert_ne!(a, command_id("source", "snapshot", 2));
-        assert!(uuid::Uuid::parse_str(&a).is_ok());
+    fn natural_keys_bind_kind_snapshot_and_file() {
+        let a = command_key("source", "snapshot", 1);
+        assert_eq!(
+            hex(&a),
+            "2593e653f396313e952795b4d91804324550f8e79489240f322bf948f1dbeb3f"
+        );
+        assert_ne!(a, command_key("submit", "snapshot", 1));
+        assert_ne!(a, command_key("source", "changed", 1));
+        assert_ne!(a, command_key("source", "snapshot", 2));
     }
 
     #[test]

@@ -246,14 +246,14 @@ fn assemble(services: &mut Services, config: &execution::Config) {
 
 async fn intent(services: &Services) -> PlacementIntent {
     let node = services.owner.as_ref().unwrap().identity().to_owned();
-    let source = uuid::Uuid::new_v4().to_string();
+    let source = uuid::Uuid::now_v7().to_string();
     services
         .management
         .as_ref()
         .unwrap()
         .store
         .mutate(common::Mutation {
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             record: Some(common::Record {
                 value: Some(common::record::Value::Source(
                     common::Source {
@@ -281,7 +281,7 @@ async fn intent(services: &Services) -> PlacementIntent {
             execution_node_id: node.clone(),
             job: JobKey {
                 namespace: "trove".into(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
             },
         },
         source_id: source,
@@ -470,7 +470,7 @@ async fn local_uds_needs_no_token_while_lan_uses_the_single_loaded_bearer() {
                         execution_node_id: grant.execution_node_id.clone(),
                         job: JobKey {
                             namespace: "trove".into(),
-                            command_id: uuid::Uuid::new_v4().to_string(),
+                            command_id: uuid::Uuid::now_v7().to_string(),
                         },
                     }
                     .try_into()
@@ -614,7 +614,7 @@ fn failure_request(node: &str) -> trove_management::placement::retention::Retent
         execution_node_id: node.into(),
         job: JobKey {
             namespace: "trove".into(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
     };
     let target = SourceTarget {
@@ -643,7 +643,7 @@ fn failure_request(node: &str) -> trove_management::placement::retention::Retent
         },
         target_key: target.key(),
         target,
-        item_id: uuid::Uuid::new_v4().to_string(),
+        item_id: uuid::Uuid::now_v7().to_string(),
         file: ItemFile {
             hash: blake3::hash(&[7; 32]).to_hex().to_string(),
             size: 32,
@@ -663,7 +663,7 @@ fn failure_request(node: &str) -> trove_management::placement::retention::Retent
         },
         save_node_ids: vec![node.into()],
         target_node_id: node.into(),
-        space_epoch: uuid::Uuid::new_v4().to_string(),
+        space_epoch: uuid::Uuid::now_v7().to_string(),
     }
 }
 

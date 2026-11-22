@@ -53,7 +53,7 @@ async fn actual_fskit_mount_write_old_fd_close_and_strict_reopen() {
         .platform()
         .item_mutate(
             &space,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             None,
             &[ItemMutation::Create {
                 temp_id: "root".into(),
@@ -70,7 +70,7 @@ async fn actual_fskit_mount_write_old_fd_close_and_strict_reopen() {
     let options = trove_host::mount::Config {
         workspace_id: space.workspace_id,
         root_item_id: created.created_items["root"].clone(),
-        mount_id: uuid::Uuid::new_v4().to_string(),
+        mount_id: uuid::Uuid::now_v7().to_string(),
         path: path.clone(),
         volume_name: "Trove P18 contract".into(),
         uid: nix::unistd::geteuid().as_raw(),

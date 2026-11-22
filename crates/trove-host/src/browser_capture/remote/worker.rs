@@ -103,7 +103,7 @@ async fn serve(
                         };
                         let id = receipt.capture_id.clone();
                         // A remote uncertain command is never evicted to make room.
-                        insert(&remote.state, receipt, &uuid::Uuid::new_v4().to_string());
+                        insert(&remote.state, receipt, &uuid::Uuid::now_v7().to_string());
                         remote.update(&id, |t| t.remote = Some(RemoteObservation {
                             stage: RemoteStage::Preparing, node_id: remote.node.clone(),
                             service_generation: remote.generation.clone(), remote_id: None,

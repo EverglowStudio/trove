@@ -634,7 +634,7 @@ fn scan_run_input_uses_declared_format_run_scope_and_original_state_budget() {
                 part.length = part.bytes.len() as u32;
                 part.digest = digest_bytes(&part.bytes);
             }
-            _ => bad.run.run_id = Uuid::new_v4(),
+            _ => bad.run.run_id = Uuid::now_v7(),
         }
         assert!(validate_request(&Request::ScanStep(bad), &descriptor()).is_err());
     }

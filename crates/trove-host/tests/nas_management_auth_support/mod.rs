@@ -101,11 +101,11 @@ pub fn space() -> ItemSpaceKey {
 
 pub fn mutation() -> api::Mutation {
     api::Mutation {
-        command_id: uuid::Uuid::new_v4().to_string(),
+        command_id: uuid::Uuid::now_v7().to_string(),
         record: Some(api::Record {
             value: Some(api::record::Value::Account(
                 api::Account {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: uuid::Uuid::now_v7().to_string(),
                     provider: "fixture".into(),
                     remote_id: "management-auth-contract".into(),
                     label: "Management authorization contract".into(),

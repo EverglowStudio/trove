@@ -48,7 +48,7 @@ def busy(path):
 
 def session(state):
     value = dict(selected, schema='weft-product-session-v2',
-                 id=uuid.uuid4().hex, state=state)
+                 id=uuidv7().hex, state=state)
     (root / 'session.json').write_text(json.dumps(value))
     return value
 
@@ -64,7 +64,7 @@ def invoke(action='recover', ok=True, change=None, writer_shared=False):
             fcntl.flock(source, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sources.append(source)
         value = dict(protocol='weft-product-runtime-v2', action=action,
-                     request_id=uuid.uuid4().hex, instance_id=metadata['instance_id'],
+                     request_id=uuidv7().hex, instance_id=metadata['instance_id'],
                      session_id='offline', instance_root=str(root), data_root=str(data),
                      target=metadata['target'], writer_lock_fd=writer.fileno(),
                      source_lock_fds=[dict(role=g['role'], fd=fd)

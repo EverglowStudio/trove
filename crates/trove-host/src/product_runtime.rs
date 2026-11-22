@@ -15,7 +15,7 @@ use std::{fs::File, path::Path, sync::Arc, time::Duration};
 
 pub const PROTOCOL: &str = "weft-product-runtime-v2";
 /// This adapter's layout plus the exact existing platform/product/CAS formats.
-pub const FORMAT: &str = "trove-p22-v2-root5-items6-body2-jobs2-management3-cas02";
+pub const FORMAT: &str = "trove-p22-v2-management7-uuid7";
 pub const JSON_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

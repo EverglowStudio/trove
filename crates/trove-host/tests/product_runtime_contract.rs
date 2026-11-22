@@ -175,7 +175,7 @@ impl Fixture {
             .owner()
             .item_apply(ApplyItems {
                 space: space.clone(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
                 expected_version: None,
                 mutations: vec![ItemMutation::Create {
                     temp_id: "file".into(),
@@ -202,11 +202,11 @@ impl Fixture {
             .unwrap();
         management
             .mutate(trove_management::api::Mutation {
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
                 record: Some(trove_management::api::Record {
                     value: Some(trove_management::api::record::Value::Subscription(
                         trove_management::api::Subscription {
-                            id: uuid::Uuid::new_v4().to_string(),
+                            id: uuid::Uuid::now_v7().to_string(),
                             workspace_id: "library".into(),
                             label: "contract".into(),
                             enabled: true,
@@ -275,7 +275,11 @@ fn generation_case(fixture: &Fixture, name: &str) {
         .args([
             "-B",
             "-c",
-            include_str!("support/generation_process.py"),
+            concat!(
+                include_str!("../../../tools/uuid_v7.py"),
+                "\n",
+                include_str!("support/generation_process.py")
+            ),
             env!("CARGO_BIN_EXE_trove-product-runtime"),
             name,
         ])
@@ -504,7 +508,7 @@ async fn dropped_run_and_drain_observers_do_not_own_cleanup_or_writer_lock() {
         .open(fixture.instance.join("writer.lock"))
         .unwrap();
     writer.try_lock().unwrap();
-    let session = uuid::Uuid::new_v4().simple().to_string();
+    let session = uuid::Uuid::now_v7().simple().to_string();
     fs::write(
         fixture.instance.join("session.json"),
         serde_json::to_vec(&serde_json::json!({
@@ -518,7 +522,7 @@ async fn dropped_run_and_drain_observers_do_not_own_cleanup_or_writer_lock() {
     let mut request = Request {
         protocol: PROTOCOL.into(),
         action: Action::Run,
-        request_id: uuid::Uuid::new_v4().simple().to_string(),
+        request_id: uuid::Uuid::now_v7().simple().to_string(),
         instance_id: "1234567890abcdef1234567890abcdef".into(),
         session_id: session,
         artifact: "a".repeat(64),
@@ -606,7 +610,10 @@ fn same_format_switch_uses_real_product_receipts() {
     );
 }
 
-const PROTOCOL_CASE: &str = r#"
+const PROTOCOL_CASE: &str = concat!(
+    include_str!("../../../tools/uuid_v7.py"),
+    "\n",
+    r#"
 import fcntl, hashlib, json, os, pathlib, subprocess, sys, tempfile, time, uuid
 binary, case, root, fmt = sys.argv[1:]
 root = pathlib.Path(root)
@@ -616,13 +623,13 @@ environment = {'PATH':os.defpath, 'LANG':'C.UTF-8',
 meta = json.loads((root/'instance.json').read_text())
 selection = json.loads((root/'active.json').read_text())
 data = root/'g'/selection['generation']/'data'
-session = uuid.uuid4().hex
+session = uuidv7().hex
 artifact = 'a'*64
 
 def request(action, **changes):
     value = {k:meta[k] for k in ('instance_id','target')}
     value.update({k:selection[k] for k in ('format','generation','generation_sha256')})
-    value.update(protocol='weft-product-runtime-v2', action=action, request_id=uuid.uuid4().hex,
+    value.update(protocol='weft-product-runtime-v2', action=action, request_id=uuidv7().hex,
                  instance_root=str(root), data_root=str(data), source_lock_fds=[],
                  session_id='offline' if action in ('check','init') else session, artifact=artifact, writer_lock_fd=None)
     value.update(changes)
@@ -787,7 +794,8 @@ with (root/'writer.lock').open('r+b') as writer, tempfile.TemporaryFile() as fd:
         if observer.poll() is None: observer.terminate(); observer.wait(timeout=10)
         if busy(): invoke(request('drain'))
 else: raise AssertionError(case)
-"#;
+"#
+);
 
 const SAME_FORMAT_SWITCH_CASE: &str = r#"
 import hashlib,json,os,pathlib,subprocess,sys,tempfile,time
@@ -845,9 +853,6 @@ with tempfile.TemporaryDirectory(prefix='p22-',dir='/tmp') as temporary:
 "#;
 
 #[test]
-fn bounded_scan_product_format_is_management3() {
-    assert_eq!(
-        FORMAT,
-        "trove-p22-v2-root5-items6-body2-jobs2-management3-cas02"
-    );
+fn product_runtime_format_requires_uuid7_management_schema() {
+    assert_eq!(FORMAT, "trove-p22-v2-management7-uuid7");
 }

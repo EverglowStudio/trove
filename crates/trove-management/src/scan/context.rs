@@ -226,11 +226,11 @@ mod credentials_contract {
                     artifact: "v1".into(),
                 },
                 source: RecordRef {
-                    id: Uuid::new_v4(),
+                    id: Uuid::now_v7(),
                     revision: 1,
                 },
                 account: RecordRef {
-                    id: Uuid::new_v4(),
+                    id: Uuid::now_v7(),
                     revision: 1,
                 },
                 remote_account: None,
@@ -247,8 +247,8 @@ mod credentials_contract {
             // No provider, route, CAS or real credential fixture is required.
             // An uncancelled retry must reach the missing source (NotFound).
             let request = PrepareScan {
-                command_id: Uuid::new_v4(),
-                scope_id: Uuid::new_v4(),
+                command_id: Uuid::now_v7(),
+                scope_id: Uuid::now_v7(),
                 execution: Execution {
                     binding,
                     source: StatePart::new(format.clone(), scope, b"root".to_vec()).unwrap(),
@@ -437,7 +437,7 @@ mod credentials_contract {
         let callback = fixture.context.callback();
         {
             let waiting = callback(
-                Attempt::new(Uuid::new_v4().to_string(), 1).unwrap(),
+                Attempt::new(Uuid::now_v7().to_string(), 1).unwrap(),
                 stop.clone(),
             );
             tokio::pin!(waiting);

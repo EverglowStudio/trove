@@ -56,7 +56,7 @@ async fn all_four_product_entrypoints_require_the_same_current_management_layout
                 TroveHost::initialize(config(&root)).await
             }
             .unwrap();
-            assert_eq!(schema_version(&host.files().platform()).await, 6);
+            assert_eq!(schema_version(&host.files().platform()).await, 7);
             let identity = host.files().owner().identity().to_owned();
             host.close().await.unwrap();
             let reopened = if external {
@@ -66,7 +66,7 @@ async fn all_four_product_entrypoints_require_the_same_current_management_layout
             }
             .unwrap();
             assert_eq!(reopened.files().owner().identity(), identity);
-            assert_eq!(schema_version(&reopened.files().platform()).await, 6);
+            assert_eq!(schema_version(&reopened.files().platform()).await, 7);
             if external {
                 assert_eq!(reopened.files().cas_root(), cas);
                 assert!(!root.join("cas").exists());
@@ -112,16 +112,16 @@ async fn existing_without_management_is_not_initialized_by_product_open() {
 }
 
 #[tokio::test]
-async fn old_management_version_is_rejected_and_never_repaired() {
+async fn unsupported_management_versions_are_rejected_and_never_repaired() {
     tokio::time::timeout(WAIT, async {
-        for old_version in [4, 5] {
+        for unsupported_version in [4, 5, 6, 8] {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path().join("library");
             let host = TroveHost::initialize(config(&root)).await.unwrap();
-            assert_eq!(schema_version(&host.files().platform()).await, 6);
+            assert_eq!(schema_version(&host.files().platform()).await, 7);
             let update = Query::update()
                 .table(Alias::new("trove_management_metadata"))
-                .value(Alias::new("schema_version"), old_version)
+                .value(Alias::new("schema_version"), unsupported_version)
                 .to_owned();
             host.files()
                 .platform()
@@ -133,7 +133,7 @@ async fn old_management_version_is_rejected_and_never_repaired() {
             let error = TroveHost::open(config(&root))
                 .await
                 .err()
-                .expect("old management layout must reject");
+                .expect("unsupported management layout must reject");
             let crate::Error::Files(weft_file_host::Error::Core(core)) = error else {
                 panic!("original startup Core error expected");
             };
@@ -144,7 +144,7 @@ async fn old_management_version_is_rejected_and_never_repaired() {
                 Some(trove_management::Error::Schema)
             ));
             let platform = Store::open_existing(&database_url(&root)).await.unwrap();
-            assert_eq!(schema_version(&platform).await, old_version);
+            assert_eq!(schema_version(&platform).await, unsupported_version);
             platform.connection().close_by_ref().await.unwrap();
         }
     })
@@ -189,7 +189,7 @@ async fn actual_cas_exclusion_rejects_before_fresh_product_schema_and_keeps_type
         ));
         drop(gate);
         check(platform.clone(), files, true).await.unwrap();
-        assert_eq!(schema_version(&platform).await, 6);
+        assert_eq!(schema_version(&platform).await, 7);
         platform.connection().close_by_ref().await.unwrap();
     })
     .await
@@ -211,9 +211,9 @@ async fn seed_invalid_prepared(platform: &Store, count: u32) {
                 .map(Alias::new),
             )
             .values_panic([
-                uuid::Uuid::new_v4().to_string().into(),
+                uuid::Uuid::now_v7().to_string().into(),
                 "a".repeat(64).into(),
-                uuid::Uuid::new_v4().to_string().into(),
+                uuid::Uuid::now_v7().to_string().into(),
                 b"{invalid prepared fixture".to_vec().into(),
                 "prepared".into(),
             ])

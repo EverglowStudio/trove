@@ -19,7 +19,7 @@ final class AppleVideoContracts: XCTestCase {
     }
 
     private func fixture() async throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-\(makeUUIDv7().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.directory = directory
         let url = directory.appendingPathComponent("changing.mp4")
@@ -199,7 +199,7 @@ final class AppleVideoContracts: XCTestCase {
     }
 
     func testCorruptMovieCannotBecomePlayingAndStillCloses() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("m06-\(makeUUIDv7().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.directory = directory
         let url = directory.appendingPathComponent("corrupt.mp4")

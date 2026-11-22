@@ -30,7 +30,7 @@ fn post_audit_identity_rejects_seed_frontier_and_foreign_roots() {
     old.applied_version[0].counter = 1995;
     assert!(evidence::original_state(&old).is_err());
     let mut other = expected.clone();
-    other.epoch = uuid::Uuid::new_v4().to_string();
+    other.epoch = uuid::Uuid::now_v7().to_string();
     assert!(evidence::original_state(&other).is_err());
     other = expected.clone();
     other.peer_id += 1;
@@ -50,7 +50,7 @@ fn evidence_is_create_new_bounded_and_uuid_map_is_read_only() {
     assert!(io::write(&file, &json!({"ok":false})).is_err());
     assert_eq!(io::file_hash(&file).unwrap(), before);
     assert!(io::read::<Value>(&file, 1).is_err());
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::now_v7().to_string();
     let map = dir.path().join("items.uuid-map");
     std::fs::write(&map, &id).unwrap();
     let before = io::file_hash(&map).unwrap();
@@ -66,7 +66,7 @@ fn fixed_utf8_recipe_is_nonempty_identity_bound_and_offline_bounded() {
     let mut recipe = evidence::Recipe {
         ordinal: 10_000,
         input_id: "input-000010000".into(),
-        item_id: uuid::Uuid::new_v4().to_string(),
+        item_id: uuid::Uuid::now_v7().to_string(),
         seed: "weft-products-20260920:10000".into(),
         bytes: 4096,
     };
@@ -198,8 +198,8 @@ async fn actual_pair_gap_selected_bodies_disabled_reopen_and_owned_cleanup() {
     let mut service = None;
     let mut clients = Vec::new();
     let stop = Stop::quiet();
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let token = format!("p21-test-{}", uuid::Uuid::new_v4());
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let token = trove_core::capability_token().unwrap();
     let result: Result<()> = async {
         let library = Library::local(source.files().owner(), evidence::space().workspace_id);
         let create: Vec<_> = ["root", "other", "one", "two", "never"]

@@ -142,7 +142,7 @@ final class MediaModel: ObservableObject {
     private var transition: Task<Void, Never>?
     private var wantsOpen = false
     private var wantsLibraryOpen = false
-    private var observation = UUID()
+    private var observation = makeUUIDv7()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var remuxExpectedCancellation = false
 
@@ -724,7 +724,7 @@ final class MediaModel: ObservableObject {
             guard opened.snapshot().source == intent.source else { throw MediaError.SourceChanged }
             selectionKind = .video
         }
-        observation = UUID()
+        observation = makeUUIDv7()
         let identity = observation
         let updates = opened.states()
         stream = updates

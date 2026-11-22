@@ -208,7 +208,7 @@ final class LibraryImagePresentation: ObservableObject {
         let view = selection.snapshot()
         if let detail, detail.prepared, !detail.retiring,
            (try? detail.output.ensureCurrent(viewEpoch: view.viewEpoch)) != nil { return }
-        let id = UUID()
+        let id = makeUUIDv7()
         requests[id] = Task { @MainActor in
             defer { self.requests.removeValue(forKey: id) }
             do {

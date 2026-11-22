@@ -45,7 +45,7 @@ impl Client {
     ) -> Result<(), Error> {
         let request = Request::WatchCredentials {
             version: 1,
-            request_id: Uuid::new_v4().to_string(),
+            request_id: Uuid::now_v7().to_string(),
             bindings: bindings.clone(),
             expires_at_ms,
         };

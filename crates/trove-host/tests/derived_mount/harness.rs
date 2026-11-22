@@ -140,11 +140,7 @@ impl Native {
         options.derived_namespace = Some(namespace.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = trove_core::capability_token()?;
         let expected = format!("Bearer {token}");
         let authorizer: wire::rpc::Authorizer = Arc::new(move |context| {
             if context

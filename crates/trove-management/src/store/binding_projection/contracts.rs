@@ -27,7 +27,7 @@ use weft_storage::{
 };
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 async fn database() -> (tempfile::TempDir, Store, ManagementStore) {
@@ -209,6 +209,11 @@ async fn seed_state(tx: &DatabaseTransaction, value: &Binding, state: Processing
     set(&mut row, &value).unwrap();
     row.update(tx).await.unwrap();
     value
+}
+
+// An early, fixed UUIDv7 timestamp puts these commands on known keyset pages.
+fn ordered_command_id(sequence: u64) -> String {
+    format!("00000000-0000-7000-8000-{sequence:012x}")
 }
 
 #[tokio::test]
@@ -565,7 +570,7 @@ async fn sqlite_complete_hash_query_is_not_limited_to_the_first_binding_page() {
     let intent = pending.placement.as_ref().unwrap().intent.clone();
     for n in 1..=129 {
         let mut submit = intent.submit();
-        submit.command_id = uuid::Uuid::from_u128(n).to_string();
+        submit.command_id = ordered_command_id(n);
         let ordinary = management.bind_job(submit.clone()).await.unwrap();
         assert!(ordinary.placement.is_none());
         management.binding(&submit.command_id).await.unwrap();
@@ -636,7 +641,7 @@ async fn sqlite_management_five_creates_indexes_and_rejects_four_without_migrati
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(state.schema_version, 6);
+    assert_eq!(state.schema_version, 7);
     let mut state = state.into_active_model();
     state.schema_version = Set(5);
     state.update(&tx).await.unwrap();

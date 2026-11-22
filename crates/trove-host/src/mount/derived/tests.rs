@@ -129,7 +129,7 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
     };
     let prepared = namespace.prepare(&saved, &input).await.unwrap();
     let binding = DerivedBinding {
-        generation_id: uuid::Uuid::new_v4().to_string(),
+        generation_id: uuid::Uuid::now_v7().to_string(),
         input: input.clone(),
         plan: prepared,
     };
@@ -170,7 +170,7 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
     assert_ne!(peer.retention_id, input.retention_id);
     for distinct in [
         DerivedBinding {
-            generation_id: uuid::Uuid::new_v4().to_string(),
+            generation_id: uuid::Uuid::now_v7().to_string(),
             ..binding.clone()
         },
         DerivedBinding {
@@ -234,7 +234,7 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
         let saved2 = saved_plan(&plan2, &plan2.root).unwrap();
         assert_ne!(saved.digest, saved2.digest);
         let binding2 = DerivedBinding {
-            generation_id: uuid::Uuid::new_v4().to_string(),
+            generation_id: uuid::Uuid::now_v7().to_string(),
             input: input.clone(),
             plan: namespace.prepare(&saved2, &input).await.unwrap(),
         };
@@ -335,7 +335,7 @@ async fn saved_adapter_keeps_token_and_plan_through_live_mutation_refresh_and_re
     assert_eq!(refreshed.root, binding.plan.root);
     assert_ne!(refreshed.bytes, binding.plan.bytes);
     let next = DerivedBinding {
-        generation_id: uuid::Uuid::new_v4().to_string(),
+        generation_id: uuid::Uuid::now_v7().to_string(),
         input: new_input.clone(),
         plan: refreshed,
     };

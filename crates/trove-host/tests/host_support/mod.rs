@@ -10,7 +10,7 @@ pub const WAIT: Duration = Duration::from_secs(45);
 pub const TOKEN: &str = "p19-contract-private-token-0123456789abcdef";
 
 pub fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 pub fn write(path: &Path, bytes: &[u8]) {
     let mut file = fs::OpenOptions::new()

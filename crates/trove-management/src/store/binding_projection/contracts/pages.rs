@@ -27,7 +27,7 @@ async fn sqlite_complete_roles_include_candidate_and_other_scope_without_exempti
     let other = pending_at(
         &management,
         Processing::Original,
-        &uuid::Uuid::from_u128(2).to_string(),
+        &ordered_command_id(2),
         "other-workspace",
         64,
     )
@@ -35,7 +35,7 @@ async fn sqlite_complete_roles_include_candidate_and_other_scope_without_exempti
     let candidate = pending_at(
         &management,
         Processing::Original,
-        &uuid::Uuid::from_u128(1).to_string(),
+        &ordered_command_id(1),
         "candidate-workspace",
         32,
     )
@@ -97,7 +97,7 @@ async fn sqlite_complete_roles_reject_bounds_and_a_bad_nonfirst_row() {
     let first = pending_at(
         &management,
         Processing::Original,
-        &uuid::Uuid::from_u128(1).to_string(),
+        &ordered_command_id(1),
         "first-space",
         32,
     )
@@ -105,7 +105,7 @@ async fn sqlite_complete_roles_reject_bounds_and_a_bad_nonfirst_row() {
     let second = pending_at(
         &management,
         Processing::Original,
-        &uuid::Uuid::from_u128(2).to_string(),
+        &ordered_command_id(2),
         "second-space",
         32,
     )
@@ -211,7 +211,7 @@ async fn sqlite_complete_roles_accept_128_and_refuse_129_matches() {
             pending_at(
                 &management,
                 Processing::Original,
-                &uuid::Uuid::from_u128(n).to_string(),
+                &ordered_command_id(n),
                 &format!("bounded-space-{n}"),
                 32,
             )

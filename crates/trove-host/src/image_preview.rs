@@ -131,7 +131,7 @@ impl ImagePreview {
         };
         let operation = PreviewOperation {
             producer_node_id: owner.identity().to_owned(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             request,
         };
         let execution = operation.clone();

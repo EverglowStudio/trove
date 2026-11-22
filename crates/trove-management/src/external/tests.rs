@@ -10,7 +10,7 @@ use uuid::Uuid;
 use weft_storage::Store;
 
 fn id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 fn format() -> wire::Format {
     wire::Format {
@@ -73,7 +73,7 @@ pub(crate) async fn selected(store: &ManagementStore) -> SelectOperation {
             &account.to_string(),
             0,
             b"{}".to_vec(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();
@@ -356,7 +356,7 @@ async fn not_sent_needs_new_quote_and_confirmation_and_credential_aba_is_rejecte
     assert!(receipt.revision > result.revision);
     let account = input.execution.binding.account.id.to_string();
     store
-        .delete_credential(&account, 1, &::uuid::Uuid::new_v4().to_string())
+        .delete_credential(&account, 1, &::uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     store
@@ -364,7 +364,7 @@ async fn not_sent_needs_new_quote_and_confirmation_and_credential_aba_is_rejecte
             &account,
             2,
             b"{}".to_vec(),
-            &::uuid::Uuid::new_v4().to_string(),
+            &::uuid::Uuid::now_v7().to_string(),
         )
         .await
         .unwrap();

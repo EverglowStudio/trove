@@ -284,7 +284,7 @@ acceptance. The mount contracts below must be verified separately.
 `trove-product-runtime --product-runtime-request-fd FD` consumes product converter's
 `weft-product-runtime-v2` request from one inherited regular descriptor, with a
 64 KiB input/output limit. It supports `check`, `init`, `recover`, `run`, `health`
-and `drain` for the exact format `trove-p22-v2-root5-items6-body2-jobs2-management2-cas02`.
+and `drain` for the exact format `trove-p22-v2-management7-uuid7`.
 product converter owns artifact receipts, source/build provenance, instance metadata and
 same-format switching; this executable does not mint build receipts.
 
@@ -582,9 +582,9 @@ reserved publisher names, and names over 255 UTF-8 bytes are rejected. Duplicate
 Item UUIDs or normalized names and more than 32 selections fail before host open.
 Diagnostics do not echo the supplied View values.
 
-Publication and boundary UUIDs are deterministic for the mount, root occurrence,
-and saved Item. Reopening the same mapping reuses its current boundary, retained
-generation and directory identity; it does not republish on every startup.
+The management store reserves publication and boundary UUIDv7s once for each
+mount, root occurrence and saved Item. Reopening the same mapping reuses its
+current boundary, retained generation and directory identity.
 Library input changes remain the shared host's refresh responsibility. A changed
 entry name or saved program conflicts with the existing boundary, and an
 unfinished candidate fails explicitly. Omitting `--view` preserves ordinary

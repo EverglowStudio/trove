@@ -1,4 +1,4 @@
-export const statusId = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+export const statusId = (n) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 export function statusFrame(now = Date.now()) {
   return { version: 1, type: "credential_status", browser_id: statusId(1), host_instance_id: statusId(2), sequence: 1,

@@ -57,7 +57,7 @@ impl Fixture {
             base.is_absolute() && base.is_dir(),
             "run root must be an existing absolute directory",
         )?;
-        let run = fs::canonicalize(base)?.join(uuid::Uuid::new_v4().to_string());
+        let run = fs::canonicalize(base)?.join(uuid::Uuid::now_v7().to_string());
         // Darwin sockaddr_un.sun_path is 104 bytes including the terminator.
         for socket in ["library/management.sock", "library/platform.sock"] {
             check(
@@ -75,9 +75,9 @@ impl Fixture {
             cas: run.join("cas"),
             mount: run.join("mount"),
             native: run.join("native"),
-            workspace: uuid::Uuid::new_v4().to_string(),
-            mount_id: uuid::Uuid::new_v4().to_string(),
-            volume: format!("Trove daemon-views {}", uuid::Uuid::new_v4().simple()),
+            workspace: uuid::Uuid::now_v7().to_string(),
+            mount_id: uuid::Uuid::now_v7().to_string(),
+            volume: format!("Trove daemon-views {}", uuid::Uuid::now_v7().simple()),
             run,
         };
         for path in [&fixture.mount, &fixture.native] {
@@ -119,7 +119,7 @@ impl Fixture {
             let library = Library::local(host.files().owner(), self.workspace.clone());
             let made = library
                 .apply(
-                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::now_v7().to_string(),
                     None,
                     vec![ItemMutation::Create {
                         temp_id: "root".into(),
@@ -357,7 +357,7 @@ async fn prepare(fixture: &Fixture, root: &str) -> Result<Prepared> {
                     open: MemberOpen::File,
                 }},
             };
-            let made = saved.create(uuid::Uuid::new_v4().to_string(), None, definition,
+            let made = saved.create(uuid::Uuid::now_v7().to_string(), None, definition,
                 registry.compile(&query)?, true).await?;
             ids.push(made.created_items.get(CREATED_VIEW).cloned().ok_or(Error::Invalid("saved View receipt missing"))?);
         }

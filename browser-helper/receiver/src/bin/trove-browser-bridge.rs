@@ -237,7 +237,7 @@ mod unix {
                     (None, None) => None,
                     _ => return Err(Error::InvalidRequest),
                 };
-                let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                let request_id = request_id.unwrap_or_else(|| Uuid::now_v7().to_string());
                 let expires_at_ms = expiry(expires_at_ms)?;
                 let stop = CancellationToken::new();
                 let signal_stop = stop.clone();
@@ -436,7 +436,7 @@ mod unix {
 
         #[test]
         fn private_page_file_preserves_one_strict_json_string_and_uses_regular_file_guards() {
-            let path = std::env::temp_dir().join(format!("trove-native-page-{}", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("trove-native-page-{}", Uuid::now_v7()));
             let alias = path.with_extension("link");
             let original = "https://example.test/page?signature=synthetic#show-related";
             std::fs::write(&path, serde_json::to_vec(original).unwrap()).unwrap();
@@ -489,7 +489,7 @@ mod unix {
 
         #[tokio::test]
         async fn private_page_keeps_canonical_deadline_checks_and_fixed_errors() {
-            let path = std::env::temp_dir().join(format!("trove-native-page-{}", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("trove-native-page-{}", Uuid::now_v7()));
             for command in ["list", "capture"] {
                 for page in [
                     " https://example.test/secret#fragment ",
@@ -601,7 +601,7 @@ mod unix {
         #[test]
         fn selection_file_is_read_from_one_regular_owned_nofollow_descriptor() {
             let path =
-                std::env::temp_dir().join(format!("trove-native-selection-{}", Uuid::new_v4()));
+                std::env::temp_dir().join(format!("trove-native-selection-{}", Uuid::now_v7()));
             let alias = path.with_extension("link");
             let bytes = br#"{"provider":"browser","url":"https://example.test/media"}"#;
             let mut file = OpenOptions::new()
@@ -672,11 +672,11 @@ mod unix {
 
         #[test]
         fn output_is_private_create_new_and_never_replaces() {
-            let path = std::env::temp_dir().join(format!("trove-native-output-{}", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("trove-native-output-{}", Uuid::now_v7()));
             let now = unix_ms().unwrap();
             let capture = Capture {
                 version: 1,
-                capture_id: Uuid::new_v4().to_string(),
+                capture_id: Uuid::now_v7().to_string(),
                 provider: "site-variants".into(),
                 captured_at_ms: now,
                 expires_at_ms: now + 10_000,

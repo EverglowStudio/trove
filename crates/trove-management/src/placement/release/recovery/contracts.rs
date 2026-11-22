@@ -166,7 +166,7 @@ async fn selected_other_hash_reference_and_compacted_ingest_refuse_without_empty
                 f.platform
                     .item_mutate(
                         &space,
-                        &uuid::Uuid::new_v4().to_string(),
+                        &uuid::Uuid::now_v7().to_string(),
                         None,
                         &[ItemMutation::Create {
                             temp_id: "other".into(),
@@ -309,7 +309,7 @@ async fn changed_epoch_rejects_old_prepared_receipts_without_partial_finish() {
     tx.execute(
         Query::update()
             .table(Alias::new("weft_item_space"))
-            .value(Alias::new("epoch"), uuid::Uuid::new_v4().to_string())
+            .value(Alias::new("epoch"), uuid::Uuid::now_v7().to_string())
             .and_where(Expr::col(Alias::new("app_id")).eq(&file.space().app_id))
             .and_where(Expr::col(Alias::new("workspace_id")).eq(&file.space().workspace_id)),
     )
@@ -346,7 +346,7 @@ async fn replaced_item_content_cannot_be_corrected_using_the_old_prepared_object
     f.platform
         .item_mutate(
             file.space(),
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             None,
             &[ItemMutation::SetFile {
                 item: ItemRef::Id(file.item_id.clone()),
@@ -398,7 +398,7 @@ async fn complete_reopen_retains_selected_and_shared_obligations_without_changin
                 .platform
                 .item_mutate(
                     &space,
-                    &uuid::Uuid::new_v4().to_string(),
+                    &uuid::Uuid::now_v7().to_string(),
                     None,
                     &[ItemMutation::Create {
                         temp_id: "shared".into(),
@@ -491,7 +491,7 @@ async fn complete_retention_still_requires_exact_row_proof_epoch_and_real_sql() 
                 tx.execute(
                     Query::update()
                         .table(Alias::new("weft_item_space"))
-                        .value(Alias::new("epoch"), uuid::Uuid::new_v4().to_string())
+                        .value(Alias::new("epoch"), uuid::Uuid::now_v7().to_string())
                         .and_where(Expr::col(Alias::new("app_id")).eq(&file.space().app_id))
                         .and_where(
                             Expr::col(Alias::new("workspace_id")).eq(&file.space().workspace_id),

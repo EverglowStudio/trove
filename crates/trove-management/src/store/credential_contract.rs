@@ -5,7 +5,7 @@ use weft_storage::Store;
 const A: &[u8] = br#"{"credentials":{"token":"fixture-secret-a"}}"#;
 const B: &[u8] = br#"{"credentials":{"token":"fixture-secret-b"}}"#;
 fn id() -> String {
-    ::uuid::Uuid::new_v4().to_string()
+    ::uuid::Uuid::now_v7().to_string()
 }
 fn mutation(account: Account, expected_revision: u64) -> Mutation {
     Mutation {

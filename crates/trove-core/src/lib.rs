@@ -2,6 +2,31 @@
 
 pub mod library;
 
+/// Generate a bearer capability with 256 independent bits from the operating system.
+#[cfg(unix)]
+pub fn capability_token() -> std::io::Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
+    Ok(hex::encode(bytes))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn capabilities_are_independent_256_bit_lowercase_hex_secrets() {
+    let first = capability_token().unwrap();
+    let second = capability_token().unwrap();
+    for value in [&first, &second] {
+        assert_eq!(value.len(), 64);
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+    assert_ne!(first, second);
+}
+
 use std::sync::Arc;
 use weft_core::{
     client::Client,

@@ -295,7 +295,7 @@ async fn run(args: Args) -> Result<()> {
     .collect();
     let report = json!({
         "schema":1,"phase":label,"status":if errors.is_empty(){"complete"}else{"failed"},
-        "pid":std::process::id(),"invocation":uuid::Uuid::new_v4().to_string(),"source":identity,
+        "pid":std::process::id(),"invocation":uuid::Uuid::now_v7().to_string(),"source":identity,
         "open_ms":open_ms,"operation_ms":operation_ms,"close_ms":close_ms,"repeated_close_ms":repeated_close_ms,
         "close_error":close.err().map(|e|e.to_string()),"repeated_close_error":repeated.err().map(|e|e.to_string()),
         "first_error":errors.first(),"errors_in_order":errors,"result":operation.ok(),

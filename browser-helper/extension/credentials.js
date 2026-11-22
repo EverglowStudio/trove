@@ -1,3 +1,4 @@
+import { uuidv7 } from "./uuidv7.js";
 import { bytes, exact, fail, headerText, immutable, time, uuid } from "./credential-values.js";
 import { credentialOrigin, validateCollection, validateRuleRef } from "./credential-rules.js";
 import { validateCollectedMaterials } from "./credential-collection.js";
@@ -38,7 +39,7 @@ export function credentialTab(tab, collection) {
   return Object.freeze({ id: tab.id, url: url.href, origin: url.origin });
 }
 
-export function prepareSessionRefresh(target, origin, materials, requestId = crypto.randomUUID(), now = Date.now(), observationTime) {
+export function prepareSessionRefresh(target, origin, materials, requestId = uuidv7(), now = Date.now(), observationTime) {
   validateCredentialTarget(target, now);
   credentialOrigin(target.collection, origin);
   validateCollectedMaterials(target.collection, origin, materials);

@@ -28,7 +28,7 @@ fn provider() -> weft_plugin_host::Registration {
     )
 }
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn start(command: &str, source: &Path) -> Start {
     Start {

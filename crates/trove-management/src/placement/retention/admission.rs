@@ -143,7 +143,7 @@ impl Management {
             ),
             cancel,
             request_digest: digest,
-            run_id: uuid::Uuid::new_v4().to_string(),
+            run_id: uuid::Uuid::now_v7().to_string(),
         };
         admission.retentions.runs.insert(key, run.clone());
         Ok(run)

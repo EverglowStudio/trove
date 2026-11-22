@@ -37,7 +37,7 @@ struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
         // Keep UDS names below macOS sun_path even when TMPDIR is long.
-        let path = PathBuf::from("/tmp").join(format!("tn-{}", Uuid::new_v4().simple()));
+        let path = PathBuf::from("/tmp").join(format!("tn-{}", Uuid::now_v7().simple()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
@@ -157,7 +157,7 @@ impl Browser {
 fn capture_request() -> Request {
     Request::Capture {
         version: 1,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: Uuid::now_v7().to_string(),
         page_url: PAGE.into(),
         tab_id: 7,
         include_session: false,
@@ -169,7 +169,7 @@ fn capture_request() -> Request {
 fn probe() -> Request {
     Request::Probe {
         version: 1,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: Uuid::now_v7().to_string(),
         page_url: PAGE.into(),
         expires_at_ms: wire::now().unwrap() + 60_000,
     }
@@ -416,7 +416,7 @@ fn capture_keeps_full_contract_expected_page_request_deadline_and_default_header
     for (label, case) in bad {
         let mut body = capture(&request);
         match case {
-            0 => body.capture_id = Uuid::new_v4().to_string(),
+            0 => body.capture_id = Uuid::now_v7().to_string(),
             1 => body.page.url = "https://example.test/other".into(),
             2 => body.expires_at_ms += 1,
             3 => body.captured_at_ms = wire::JS_MAX + 1,
@@ -650,7 +650,7 @@ async fn ninth_profile_and_ninth_idle_client_are_not_admitted() {
     let config = dir.config();
     let mut endpoints = Vec::new();
     for _ in 0..8 {
-        endpoints.push(local::Endpoint::bind(&config, &Uuid::new_v4().to_string()).unwrap());
+        endpoints.push(local::Endpoint::bind(&config, &Uuid::now_v7().to_string()).unwrap());
     }
     assert_eq!(local::profiles(&config).unwrap().len(), 8);
     assert!(matches!(
@@ -713,7 +713,7 @@ async fn real_native_pipes_and_uds_list_then_default_user_agent_capture_roundtri
         ),
         (PROFILE1, 7, 3)
     );
-    let id = Uuid::new_v4().to_string();
+    let id = Uuid::now_v7().to_string();
     let selected_id = id.clone();
     let operation = tokio::spawn(async move {
         Client::new(config)
@@ -776,7 +776,7 @@ async fn explicit_session_roundtrip_retains_original_scoped_header_contract() {
         Client::new(config)
             .unwrap()
             .capture(
-                &Uuid::new_v4().to_string(),
+                &Uuid::now_v7().to_string(),
                 PAGE,
                 wire::now().unwrap() + 60_000,
                 CaptureOptions {
@@ -854,7 +854,7 @@ async fn multiple_profiles_are_observed_and_ambiguity_never_captures() {
         Client::new(client_config)
             .unwrap()
             .capture(
-                &Uuid::new_v4().to_string(),
+                &Uuid::now_v7().to_string(),
                 PAGE,
                 wire::now().unwrap() + 60_000,
                 CaptureOptions::default(),
@@ -876,7 +876,7 @@ async fn multiple_profiles_are_observed_and_ambiguity_never_captures() {
         Client::new(client_config)
             .unwrap()
             .capture(
-                &Uuid::new_v4().to_string(),
+                &Uuid::now_v7().to_string(),
                 PAGE,
                 wire::now().unwrap() + 60_000,
                 CaptureOptions::default(),
@@ -905,7 +905,7 @@ async fn multiple_profiles_are_observed_and_ambiguity_never_captures() {
         Client::new(config)
             .unwrap()
             .capture(
-                &Uuid::new_v4().to_string(),
+                &Uuid::now_v7().to_string(),
                 PAGE,
                 wire::now().unwrap() + 60_000,
                 CaptureOptions::default(),
@@ -961,7 +961,7 @@ async fn explicit_profile_probe_does_not_require_another_profiles_site_permissio
         (tabs[0].browser_id.as_str(), tabs[0].tab_id),
         (PROFILE2, 41)
     );
-    let missing = Uuid::new_v4().to_string();
+    let missing = Uuid::now_v7().to_string();
     assert!(matches!(
         Client::new(config)
             .unwrap()
@@ -986,7 +986,7 @@ async fn observer_drop_keeps_busy_until_matching_terminal_even_after_wrong_id() 
     assert!(matches!(&cancel, Request::Cancel { request_id, .. } if request_id == request.id()));
     busy(&config).await;
     browser
-        .reply(Reply::error(&Uuid::new_v4().to_string(), Error::Cancelled))
+        .reply(Reply::error(&Uuid::now_v7().to_string(), Error::Cancelled))
         .await;
     busy(&config).await;
     browser
@@ -1009,7 +1009,7 @@ async fn explicit_cancel_waits_for_worker_and_duplicate_observer_cannot_cancel_o
     let stop = CancellationToken::new();
     let cancel = stop.clone();
     let client_config = config.clone();
-    let id = Uuid::new_v4().to_string();
+    let id = Uuid::now_v7().to_string();
     let request_id = id.clone();
     let operation = tokio::spawn(async move {
         Client::new(client_config)
@@ -1054,7 +1054,7 @@ async fn wrong_reply_id_cancels_original_but_cannot_release_busy() {
     let mut active = observer(&config, PROFILE1, &request).await;
     browser.next().await;
     browser
-        .reply(Reply::error(&Uuid::new_v4().to_string(), Error::Cancelled))
+        .reply(Reply::error(&Uuid::now_v7().to_string(), Error::Cancelled))
         .await;
     let cancel = browser.next().await;
     assert!(matches!(cancel, Request::Cancel { request_id, .. } if request_id == request.id()));
@@ -1191,16 +1191,16 @@ fn credential_request(provider: &str, page_url: &str) -> Request {
     let declaration = credential_declaration(provider);
     Request::Credentials {
         version: 1,
-        request_id: Uuid::new_v4().to_string(),
+        request_id: Uuid::now_v7().to_string(),
         page_url: page_url.into(),
         tab_id: 7,
         target: Box::new(trove_browser_contract::CredentialTarget {
             rule_ref: declaration.rule_ref("synthetic-artifact").unwrap(),
             collection: declaration.collection.clone(),
             version: 1,
-            session_id: Uuid::new_v4().to_string(),
+            session_id: Uuid::now_v7().to_string(),
             provider: provider.into(),
-            account_id: Uuid::new_v4().to_string(),
+            account_id: Uuid::now_v7().to_string(),
             account_label: "Synthetic account".into(),
             remote_id: "selected-not-authenticated".into(),
             node_id: "fixture-owner".into(),
@@ -1288,8 +1288,8 @@ fn credential_wire_binds_provider_origin_session_identity_and_expiry() {
                 unreachable!()
             };
             match field {
-                "request" => refresh.request_id = Uuid::new_v4().to_string(),
-                "session" => refresh.session_id = Uuid::new_v4().to_string(),
+                "request" => refresh.request_id = Uuid::now_v7().to_string(),
+                "session" => refresh.session_id = Uuid::now_v7().to_string(),
                 "provider" => refresh.provider = "trove.other".into(),
                 "origin" => refresh.origin = "https://other.invalid".into(),
                 "expiry" => refresh.expires_at_ms += 1,

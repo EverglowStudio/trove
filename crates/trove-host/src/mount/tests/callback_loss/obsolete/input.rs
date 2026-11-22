@@ -49,7 +49,7 @@ pub(super) async fn seed(host: &TroveHost, config: &Config, base: &Path) -> Resu
         .owner()
         .item_apply(ApplyItems {
             space: config.options().catalog.space,
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![
                 ItemMutation::Create {
@@ -92,7 +92,7 @@ pub(super) async fn apply(host: &TroveHost, config: &Config, mutation: ItemMutat
         .owner()
         .item_apply(ApplyItems {
             space: config.options().catalog.space,
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![mutation],
         })

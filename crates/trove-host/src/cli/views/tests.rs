@@ -1,8 +1,8 @@
 use super::*;
 
-const FIRST: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-const SECOND: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-const MOUNT: &str = "11111111-1111-4111-8111-111111111111";
+const FIRST: &str = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+const SECOND: &str = "bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb";
+const MOUNT: &str = "11111111-1111-7111-8111-111111111111";
 
 #[test]
 fn selections_accept_multiple_unicode_components_and_normalize_before_deduplication() {
@@ -57,7 +57,7 @@ fn selections_reject_invalid_pairs_and_components_without_echoing_input() {
     }
     assert!(parse(&[format!("{FIRST}=评分"), format!("{SECOND}=评分")]).is_err());
     let values: Vec<_> = (0..33)
-        .map(|index| format!("{}=view-{index}", uuid::Uuid::from_u128(index)))
+        .map(|index| format!("{}=view-{index}", uuid::Uuid::now_v7()))
         .collect();
     assert!(parse(&values[..32]).is_ok());
     assert!(parse(&values).is_err());
@@ -66,15 +66,22 @@ fn selections_reject_invalid_pairs_and_components_without_echoing_input() {
 #[test]
 fn publication_identity_is_stable_and_scoped_to_the_actual_mount_root_and_view() {
     let parent = OccurrenceId(17);
-    let boundary = identity(b"boundary", MOUNT, parent, FIRST);
-    let operation = identity(b"publication", MOUNT, parent, FIRST);
-    // These persisted identities must not silently change across daemon builds.
-    assert_eq!(boundary, "775767bc-6f2e-8872-b84e-bbca808d9278");
-    assert_eq!(operation, "3c2ec325-1572-8e63-8dd4-7a395beb26f7");
-    assert_ne!(boundary, identity(b"boundary", MOUNT, parent, SECOND));
-    assert_ne!(boundary, identity(b"boundary", SECOND, parent, FIRST));
+    let boundary = identity_key(b"boundary", MOUNT, parent, FIRST);
+    let operation = identity_key(b"publication", MOUNT, parent, FIRST);
+    // These natural keys address the persisted UUID reservations across restarts.
+    let hex = |key: [u8; 32]| format!("{:x}", sha2::digest::Output::<Sha256>::from(key));
+    assert_eq!(
+        hex(boundary),
+        "73fe2f378ad7cb6f48f73b5000c320ee7d4e4598a5a1b48090746d2da084da86"
+    );
+    assert_eq!(
+        hex(operation),
+        "8738c82a8154aa86911187b8439b6ffdd31415f994cfc395aebfb8fc89cf943d"
+    );
+    assert_ne!(boundary, identity_key(b"boundary", MOUNT, parent, SECOND));
+    assert_ne!(boundary, identity_key(b"boundary", SECOND, parent, FIRST));
     assert_ne!(
         boundary,
-        identity(b"boundary", MOUNT, OccurrenceId(18), FIRST)
+        identity_key(b"boundary", MOUNT, OccurrenceId(18), FIRST)
     );
 }
