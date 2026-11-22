@@ -38,6 +38,35 @@ async fn database() -> (tempfile::TempDir, Store, ManagementStore) {
     (root, platform, management)
 }
 
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an empty isolated PostgreSQL database"]
+async fn postgres_new_placement_wakes_observers_after_binding_and_job_commit() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    Store::migrate(&url).await.unwrap();
+    let platform = Store::open(&url).await.unwrap();
+    let management = ManagementStore::open(&platform).await.unwrap();
+    let mut observer = platform.changes().await.unwrap();
+    let binding = pending(&management, Processing::Original).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), observer.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let visible = management
+        .binding(&binding.request.key.command_id)
+        .await
+        .unwrap();
+    assert_eq!(visible.request, binding.request);
+    let durable =
+        weft_storage::jobs::JobStore::query_connection(platform.connection(), &binding.request.key)
+            .await
+            .unwrap();
+    assert_eq!(durable.request_digest(), binding.request.digest().unwrap());
+    drop(observer);
+    drop(management);
+    platform.close().await.unwrap();
+}
+
 async fn pending(store: &ManagementStore, processing: Processing) -> Binding {
     pending_at(
         store,

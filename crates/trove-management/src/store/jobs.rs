@@ -196,6 +196,9 @@ impl ManagementStore {
             binding::Entity::insert(row)
                 .exec_without_returning(&tx)
                 .await?;
+            // The platform job shares this transaction. Wake other PostgreSQL
+            // owners on commit even when this job has no running provider.
+            weft_storage::notify_changed(&tx).await?;
             Ok(binding)
         }
         .await;
