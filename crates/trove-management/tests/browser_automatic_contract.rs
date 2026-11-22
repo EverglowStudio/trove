@@ -43,7 +43,7 @@ const ORIGIN: &str = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PROFILE: &str = "10000000-0000-4000-8000-000000000001";
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 struct Fixture {
@@ -111,14 +111,14 @@ impl Fixture {
         );
         let host = Arc::new(Host::new());
         let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
-        let management = Arc::new(Management::new(
+        let management = Management::new(
             store,
             platform.clone(),
             ingest.clone(),
             host.clone(),
             None,
             logging.clone(),
-        ));
+        );
         let directory = root.path().join("native");
         if !directory.exists() {
             std::fs::DirBuilder::new()
@@ -852,7 +852,7 @@ async fn bootstrapping_projection_never_starts_collection() {
                 account_id: account.id,
                 browser_id: PROFILE.into(),
                 tab_id: 7,
-                page_url: "https://alpha.example/home".into(),
+                page_url: format!("{}/home", rules::origin(&account.provider)),
                 extension_origin: ORIGIN.into(),
                 enabled: true,
             },

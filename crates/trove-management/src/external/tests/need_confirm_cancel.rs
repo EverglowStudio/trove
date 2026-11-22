@@ -96,9 +96,10 @@ async fn sqlite_withdrawal_releases_only_its_guard_and_reopens_both_histories() 
     let platform = Store::open(&url).await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
     let selected = selected(&store).await;
-    let (_, first) = need_confirm(&store, &selected, 1).await;
+    // Each composite quote/confirm/dispatch phase owns a large debug future.
+    let (_, first) = Box::pin(need_confirm(&store, &selected, 1)).await;
     // Include more than one dispatch in the retired operation's history.
-    let (request, pending) = need_confirm(&store, &selected, first.revision).await;
+    let (request, pending) = Box::pin(need_confirm(&store, &selected, first.revision)).await;
     let row = store.external_plan(selected.operation.id).await.unwrap();
     let old_dispatch =
         entities::dispatch::Entity::find_by_id(request.dispatch.fence_id.to_string())
@@ -210,7 +211,7 @@ async fn sqlite_withdrawal_releases_only_its_guard_and_reopens_both_histories() 
         admitted.binding.provider.artifact,
         withdrawn.binding.provider.artifact
     );
-    let consent = confirmed(&store, &next, admitted.revision).await;
+    let consent = Box::pin(confirmed(&store, &next, admitted.revision)).await;
     let next_request = fence(&store, &consent).await;
     let unknown = store
         .external_dispatched(next_request.dispatch.fence_id, None)
