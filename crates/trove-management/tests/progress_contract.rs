@@ -531,3 +531,67 @@ async fn closed_store_reopen_keeps_durable_job_but_no_fine_grained_progress() {
     drop(h.logging);
     h.root.close().unwrap();
 }
+
+#[tokio::test]
+async fn remote_watch_remains_open_after_three_idle_minutes() {
+    use std::sync::Arc;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let finish = CancellationToken::new();
+    let observer: weft_ingest::CompletionObserver = {
+        let (entered, finish) = (entered.clone(), finish.clone());
+        Arc::new(move || {
+            let (entered, finish) = (entered.clone(), finish.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                finish.cancelled().await;
+                Ok(())
+            })
+        })
+    };
+    let h = Harness::database_with_completion(None, Some(observer)).await;
+    let command = submit(&h, "file").await;
+    let execution = h.management.start(start(&command)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let mut remote = client
+        .watch_job_progress(JobKey {
+            command_id: command,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let initial = remote.message().await.unwrap().unwrap().to_owned_message();
+    assert!(matches!(
+        initial.state.as_known(),
+        Some(TaskState::Running | TaskState::Draining)
+    ));
+    // Completion is parked after all transfer I/O. Move the same Connect client,
+    // server and subscription clock forward, then deliver the terminal receipt.
+    tokio::time::pause();
+    let elapsed = Duration::from_secs(181);
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
+    finish.cancel();
+    let complete = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let value = remote.message().await.unwrap().unwrap().to_owned_message();
+            if value.state == TaskState::Succeeded {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(complete.sequence > initial.sequence);
+    assert!(remote.message().await.unwrap().is_none());
+    assert_eq!(execution.wait().await.unwrap().state, "completed");
+    println!(
+        "REMOTE_WATCH idle_clock_seconds={} terminal=succeeded",
+        elapsed.as_secs()
+    );
+    drop(remote);
+    drop(client);
+    assert_eq!(h.finish().await, None);
+}

@@ -185,6 +185,28 @@ impl Execution {
 }
 
 impl Management {
+    pub(super) async fn restore_projection(
+        &self,
+        state: &ProgressState,
+        record: &JobRecord,
+        request: &weft_ingest::SubmitJob,
+    ) -> Result<()> {
+        let transfer = match record {
+            JobRecord::Full(job) => job.transfer.clone(),
+            _ => self.ingest.jobs().transfer(&request.key).await?,
+        };
+        state.0.send_modify(|projection| {
+            projection.value.durable_state = Some(durable(record.state()).into());
+            projection.value.sequence += 1;
+            projection.ingest = Some(ProgressSnapshot::restored(
+                record,
+                request.target_node.clone(),
+                &transfer,
+            ));
+        });
+        Ok(())
+    }
+
     pub async fn progress(&self, command_id: &str) -> Result<JobProgress> {
         Ok(self.watch_progress(command_id).await?.latest())
     }
@@ -227,18 +249,8 @@ impl Management {
         match self.ingest.jobs().query(&binding.request.key).await {
             Ok(record) => {
                 job_wire(&binding, &record)?;
-                state.durable(&record);
-                let transfer = match &record {
-                    JobRecord::Full(job) => job.transfer.clone(),
-                    _ => self.ingest.jobs().transfer(&binding.request.key).await?,
-                };
-                state.0.send_modify(|projection| {
-                    projection.ingest = Some(ProgressSnapshot::restored(
-                        &record,
-                        binding.request.target_node.clone(),
-                        &transfer,
-                    ));
-                });
+                self.restore_projection(&state, &record, &binding.request)
+                    .await?;
             }
             Err(weft_storage::jobs::JobError::NotFound) => {}
             Err(error) => return Err(error.into()),
