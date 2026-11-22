@@ -14,3 +14,6 @@ thiserror.workspace = true
 uuid = { version = "1", features = ["serde"] }
 blake3 = "1"
 base64 = "0.22"
+
+[dev-dependencies]
+uuid.workspace = true
