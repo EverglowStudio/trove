@@ -232,7 +232,7 @@ async fn write_to_native_progress_stream_latency() {
     .await
     .unwrap();
     let restored = reopened
-        .watch_job_progress(command)
+        .watch_job_progress(command.clone())
         .next()
         .await
         .unwrap()
@@ -243,4 +243,15 @@ async fn write_to_native_progress_stream_latency() {
         (FRAMES * CHUNK, Some(100))
     );
     let _ = reopened.close().await;
+    drop(reopened);
+    if let Some(consumer) = std::env::var_os("TROVE_SWIFT_PROGRESS_CLIENT") {
+        let status = tokio::process::Command::new(consumer)
+            .arg(root.path().join("node"))
+            .arg(workspace)
+            .arg(command)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
 }

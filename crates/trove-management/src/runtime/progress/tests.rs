@@ -4,30 +4,30 @@ use weft_plugin_sdk::{
 };
 
 fn input(sequence: u64, attempt: u64, target: &str) -> ProgressSnapshot {
-    ProgressSnapshot {
-        job: weft_ingest::JobKey {
+    let mut snapshot = ProgressSnapshot::unobserved(
+        weft_ingest::JobKey {
             namespace: "trove".into(),
             command_id: uuid::Uuid::nil().to_string(),
         },
-        execution_node_id: "node".into(),
-        attempt: Some(attempt),
-        target_key: Some(target.into()),
-        sequence,
-        stage: Some(Progress {
-            phase: ProgressPhase::SourceDownload.into(),
-            unit: ProgressUnit::Bytes.into(),
-            total_kind: ProgressTotalKind::Unknown.into(),
-            stage_state: ProgressStageState::Running.into(),
-            completed: 11,
-            stage_instance: 1,
-            ..Default::default()
-        }),
-        provider: None,
-        received_bytes: 2,
-        received_total: Some(20),
-        durable_state: Some(JobState::Running),
-        outcome: ProgressOutcome::Running,
-    }
+        "node".into(),
+    );
+    snapshot.attempt = Some(attempt);
+    snapshot.target_key = Some(target.into());
+    snapshot.sequence = sequence;
+    snapshot.stage = Some(Progress {
+        phase: ProgressPhase::SourceDownload.into(),
+        unit: ProgressUnit::Bytes.into(),
+        total_kind: ProgressTotalKind::Unknown.into(),
+        stage_state: ProgressStageState::Running.into(),
+        completed: 11,
+        stage_instance: 1,
+        ..Default::default()
+    });
+    snapshot.received_bytes = 2;
+    snapshot.received_total = Some(20);
+    snapshot.durable_state = Some(JobState::Running);
+    snapshot.outcome = ProgressOutcome::Running;
+    snapshot
 }
 
 #[test]
