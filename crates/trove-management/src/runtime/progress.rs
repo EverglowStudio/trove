@@ -6,7 +6,7 @@ use weft_ingest::{ProgressOutcome, ProgressSnapshot};
 #[derive(Clone)]
 struct Projection {
     value: JobProgress,
-    ingest_sequence: Option<u64>,
+    ingest: Option<ProgressSnapshot>,
 }
 
 #[derive(Clone)]
@@ -24,7 +24,7 @@ impl ProgressState {
                     p12_state: IngestState::Unobserved.into(),
                     ..Default::default()
                 },
-                ingest_sequence: None,
+                ingest: None,
             })
             .0,
         )
@@ -55,17 +55,17 @@ impl ProgressState {
                 || input.job.command_id != current.command_id
                 || input.execution_node_id != current.execution_node_id
                 || projection
-                    .ingest_sequence
-                    .is_some_and(|previous| previous >= input.sequence)
+                    .ingest
+                    .as_ref()
+                    .is_some_and(|previous| previous.sequence >= input.sequence)
                 || current
                     .attempt
                     .is_some_and(|previous| input.attempt.is_none_or(|attempt| attempt < previous))
             {
                 return false;
             }
-            projection.ingest_sequence = Some(input.sequence);
             current.attempt = input.attempt;
-            current.target_key = input.target_key;
+            current.target_key.clone_from(&input.target_key);
             current.stage = input.stage.as_ref().map(stage).into();
             current.provider = input.provider.as_ref().map(provider).into();
             current.received_bytes = input.received_bytes;
@@ -87,6 +87,7 @@ impl ProgressState {
                 current.state = TaskState::Draining.into();
             }
             current.sequence += 1;
+            projection.ingest = Some(input);
             true
         });
     }
@@ -144,6 +145,13 @@ impl JobProgressStream {
     }
 
     pub async fn message(&mut self) -> Option<JobProgress> {
+        self.message_with_transfer().await.map(|(job, _)| job)
+    }
+
+    /// Consume the same watch delivery together with its original transfer counters.
+    pub async fn message_with_transfer(
+        &mut self,
+    ) -> Option<(JobProgress, Option<ProgressSnapshot>)> {
         if self.terminal {
             return None;
         }
@@ -158,10 +166,10 @@ impl JobProgressStream {
             }
         }
         self.initial = false;
-        let value = self.latest.borrow_and_update().value.clone();
-        let value = self.with_completion(value);
+        let projection = self.latest.borrow_and_update().clone();
+        let value = self.with_completion(projection.value);
         self.terminal = terminal(&value);
-        Some(value)
+        Some((value, projection.ingest))
     }
 }
 
@@ -182,9 +190,29 @@ impl Management {
     }
 
     pub async fn watch_progress(&self, command_id: &str) -> Result<JobProgressStream> {
+        self.watch_bound_progress(command_id, None).await
+    }
+
+    /// Observe a job from a Library handle scoped to its original workspace.
+    pub async fn watch_workspace_progress(
+        &self,
+        command_id: &str,
+        space: &weft_storage::items::ItemSpaceKey,
+    ) -> Result<JobProgressStream> {
+        self.watch_bound_progress(command_id, Some(space)).await
+    }
+
+    async fn watch_bound_progress(
+        &self,
+        command_id: &str,
+        space: Option<&weft_storage::items::ItemSpaceKey>,
+    ) -> Result<JobProgressStream> {
         // The real binding rejects scan/external identities and fixes namespace
         // and execution node. Do not infer a run from a persisted attempt.
         let binding = self.store.binding(command_id).await?;
+        if space.is_some_and(|expected| expected != &binding.request.space) {
+            return Err(Error::NotFound);
+        }
         let execution = self
             .admission
             .lock()
@@ -200,6 +228,17 @@ impl Management {
             Ok(record) => {
                 job_wire(&binding, &record)?;
                 state.durable(&record);
+                let transfer = match &record {
+                    JobRecord::Full(job) => job.transfer.clone(),
+                    _ => self.ingest.jobs().transfer(&binding.request.key).await?,
+                };
+                state.0.send_modify(|projection| {
+                    projection.ingest = Some(ProgressSnapshot::restored(
+                        &record,
+                        binding.request.target_node.clone(),
+                        &transfer,
+                    ));
+                });
             }
             Err(weft_storage::jobs::JobError::NotFound) => {}
             Err(error) => return Err(error.into()),

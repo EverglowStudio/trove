@@ -212,6 +212,26 @@ enum Command {
 }
 
 impl Runtime {
+    #[cfg(unix)]
+    pub(super) fn local_job_observer(
+        &self,
+    ) -> Result<(
+        Arc<trove_management::Management>,
+        ItemSpaceKey,
+        CancellationToken,
+    )> {
+        self.shared.lock().ensure_open()?;
+        let native = self.backing.native()?;
+        if native.location != super::LibraryLocation::Local {
+            return Err(LibraryError::Unsupported);
+        }
+        Ok((
+            native.host.get().management(),
+            self.space.clone(),
+            self.shared.stop.clone(),
+        ))
+    }
+
     pub fn new(client: Client, workspace: String, backing: Backing) -> Arc<Self> {
         let view = LibraryView {
             revision: 0,

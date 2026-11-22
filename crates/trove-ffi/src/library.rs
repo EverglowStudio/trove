@@ -4,6 +4,10 @@ pub mod capture;
 pub mod error;
 pub mod image;
 #[cfg(unix)]
+mod job_progress;
+#[cfg(unix)]
+pub use job_progress::{LibraryJobPhase, LibraryJobProgress, LibraryJobTotalKind};
+#[cfg(unix)]
 mod native;
 mod preview;
 #[cfg(unix)]
