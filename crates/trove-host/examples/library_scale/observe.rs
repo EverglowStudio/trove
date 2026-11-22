@@ -17,7 +17,8 @@ pub fn frozen_limits() -> Result<()> {
     check(
         MAX_ITEM_CACHE_DOCS == 8
             && MAX_ITEM_CACHE_BYTES == 64 * 1024 * 1024
-            && MAX_ITEM_SHARD_DOCS == 8
+            && MAX_ITEM_MANIFEST_PARTS == 128
+            && MAX_ITEM_CANDIDATE_BYTES == 256 * 1024 * 1024
             && MAX_ITEM_ASSEMBLY_BYTES == 64 * 1024 * 1024
             && MAX_ITEM_SHARD_RECORDS == 4096
             && MAX_ITEM_SHARD_BYTES == 8 * 1024 * 1024
@@ -27,15 +28,14 @@ pub fn frozen_limits() -> Result<()> {
             && MAX_ITEM_MANIFEST_BYTES == 1024 * 1024
             && MAX_ITEM_FRAGMENT_CHUNK_BYTES == 256 * 1024
             && MAX_ITEM_DEPENDENCIES == 512
-            && MAX_ITEM_SHARD_HEADS == 64
             && MAX_ITEM_POSITION_BYTES == 256
             && MAX_ITEM_TIE_REPAIR == 128,
-        "compiled organization limits differ from original P03/P10 freeze",
+        "compiled organization limits differ from the current storage contract",
     )
 }
 pub fn budget(stats: &ItemCacheStats) -> Result<()> {
     check(
-        stats.peak_docs <= MAX_ITEM_CACHE_DOCS && stats.candidate_peak_docs <= MAX_ITEM_SHARD_DOCS,
+        stats.peak_docs <= MAX_ITEM_CACHE_DOCS && stats.candidate_peak_docs <= 8,
         "ordinary document/cache candidate budget",
     )?;
     check(

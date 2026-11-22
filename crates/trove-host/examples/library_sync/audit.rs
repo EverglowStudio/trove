@@ -267,7 +267,7 @@ pub async fn cache(owner: &Owner) -> Result<ItemCacheStats> {
     check(
         stats.peak_docs <= MAX_ITEM_CACHE_DOCS
             && stats.peak_encoded_bytes <= MAX_ITEM_CACHE_BYTES
-            && stats.candidate_peak_docs <= MAX_ITEM_SHARD_DOCS
+            && stats.candidate_peak_docs <= 8
             && stats.candidate_peak_encoded_bytes <= MAX_ITEM_ASSEMBLY_BYTES,
         "ordinary cache/candidate budget",
     )?;
@@ -282,7 +282,8 @@ pub fn limits() -> Result<()> {
             && MAX_ITEM_MUTATIONS == 1024
             && MAX_ITEM_CACHE_DOCS == 8
             && MAX_ITEM_CACHE_BYTES == 64 * 1024 * 1024
-            && MAX_ITEM_SHARD_DOCS == 8
+            && MAX_ITEM_MANIFEST_PARTS == 128
+            && MAX_ITEM_CANDIDATE_BYTES == 256 * 1024 * 1024
             && MAX_ITEM_ASSEMBLY_BYTES == 64 * 1024 * 1024
             && MAX_ITEM_RECOVERY_OPERATIONS == 128,
         "compiled production budgets changed",
