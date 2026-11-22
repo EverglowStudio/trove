@@ -38,16 +38,22 @@ pub enum LibraryError {
 impl From<weft_core::ConnectError> for LibraryError {
     fn from(error: weft_core::ConnectError) -> Self {
         use weft_core::ErrorCode;
-        match error.code {
-            ErrorCode::NotFound => Self::NotFound,
-            ErrorCode::PermissionDenied | ErrorCode::Unauthenticated => Self::PermissionDenied,
-            ErrorCode::InvalidArgument => Self::InvalidInput,
-            ErrorCode::Unavailable | ErrorCode::DeadlineExceeded => Self::Unavailable,
-            ErrorCode::DataLoss => Self::Integrity,
-            ErrorCode::Canceled => Self::Cancelled,
-            ErrorCode::ResourceExhausted => Self::Busy,
-            ErrorCode::Unimplemented => Self::Unsupported,
-            _ => Self::Storage,
+        use weft_host_logging::diagnostic::FfiErrorKind;
+
+        match FfiErrorKind::from(&error) {
+            FfiErrorKind::InvalidArgument => Self::InvalidInput,
+            FfiErrorKind::NotFound => Self::NotFound,
+            FfiErrorKind::PermissionDenied | FfiErrorKind::Unauthenticated => {
+                Self::PermissionDenied
+            }
+            FfiErrorKind::Unavailable | FfiErrorKind::DeadlineExceeded => Self::Unavailable,
+            FfiErrorKind::Cancelled => Self::Cancelled,
+            FfiErrorKind::ResourceExhausted => Self::Busy,
+            FfiErrorKind::Internal if error.code == ErrorCode::DataLoss => Self::Integrity,
+            FfiErrorKind::Internal if error.code == ErrorCode::Unimplemented => Self::Unsupported,
+            FfiErrorKind::Internal | FfiErrorKind::Conflict | FfiErrorKind::FailedPrecondition => {
+                Self::Storage
+            }
         }
     }
 }
@@ -90,4 +96,25 @@ pub(super) fn project_media_close(
 ) -> Result<(), LibraryError> {
     let report = result?;
     media_close_errors(&report).next().map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::{ConnectError, ErrorCode};
+
+    #[test]
+    fn connect_input_range_and_product_specific_categories_are_preserved() {
+        for (code, expected) in [
+            (ErrorCode::InvalidArgument, LibraryError::InvalidInput),
+            (ErrorCode::OutOfRange, LibraryError::InvalidInput),
+            (ErrorCode::DataLoss, LibraryError::Integrity),
+            (ErrorCode::Unimplemented, LibraryError::Unsupported),
+        ] {
+            assert_eq!(
+                LibraryError::from(ConnectError::new(code, "private")),
+                expected
+            );
+        }
+    }
 }

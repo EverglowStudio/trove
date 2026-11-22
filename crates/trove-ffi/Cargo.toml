@@ -15,6 +15,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [dependencies]
 trove-core = { path = "../trove-core" }
 weft-core.workspace = true
+weft-host-logging.workspace = true
 weft-media.workspace = true
 weft-archive.workspace = true
 uniffi.workspace = true
