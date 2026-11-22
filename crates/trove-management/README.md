@@ -38,14 +38,15 @@ service exposes `GetJobProgress(JobKey)` and server-streaming
 `WatchJobProgress(JobKey)`. This observes ordinary file jobs, including captured
 files; Scan, external operations and media derivations keep their own owners.
 
-Each stream binds to one existing execution. It retains only the latest value,
-emits at most four snapshots per second after the initial snapshot, ends after
-one terminal value, and does not follow a later explicit admission. Dropping or
-slowing an observer never cancels, restarts or blocks the work. The original
-bounded execution registry owns retention; no progress SQL or permanent history
-is added. Without a live retained execution, including after restart, the result
-is `Unobserved`: only the real durable job state is returned, with no replayed
-attempt, target, stage or receipt counter. `GetJob` remains the durable query.
+Each stream binds to one execution, emits its current value and ends after one
+terminal value. Readers see the latest watch update at their own pace. Dropping
+a reader detaches that observer. The bounded execution registry owns live state.
+After restart the Connect projection reports `Unobserved` with the durable job
+state. Native callers can use `JobProgressStream::message_with_transfer` to
+receive the same delivery together with job-wide byte and target counters.
+Management restores those counters from the same SQL revision as the job,
+including after compaction. `watch_workspace_progress` checks the command's
+original workspace before returning the stream.
 
 The exact original namespace, command, execution node, attempt, target key and
 provider invocation are carried separately. `TaskStage` gives phase, unit,
@@ -72,9 +73,6 @@ and makes no outer success claim. Ctrl-C stops observation only; use the existin
 stdout and error semantics. A percentage is shown only for a known, nonzero,
 consistent stage denominator; estimates remain labelled, reused stages do not
 replay a percentage, and no weighted overall percentage is invented.
-
-This change is source-only. Central Weft pin/lock assembly, normal protocol
-generation, targeted contracts and strict checking have not run for this source.
 
 ## Account-private credentials
 

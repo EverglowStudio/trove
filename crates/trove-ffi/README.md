@@ -59,6 +59,16 @@ and lifecycle execution. The dedicated `library_capture` contract includes real
 Host lifecycle source and ignored production-browser and
 provisioned-Pair cases; their presence is not runtime verification.
 
+## Local Library job progress
+
+`TroveLibrary::watch_job_progress(command_id)` returns a UniFFI stream of
+`LibraryJobProgress` for a native Local Library. The command must belong to the
+Library's workspace. Each update includes the phase, cumulative unique bytes,
+repeated bytes, optional exact or estimated total, file counts and discovery
+completion. A known percentage reaches 100 when the job finishes. Reopening
+the Library can return a terminal snapshot with `restored` set, including after
+the target details have been compacted. Closing the Library ends observation.
+
 ## Frozen interface
 
 The authoritative declarations are `src/lib.rs`, `src/types.rs`, `src/source.rs`
