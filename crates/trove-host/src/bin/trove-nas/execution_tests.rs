@@ -210,14 +210,14 @@ async fn sqlite_services(root: &Path) -> Services {
     let logging = Arc::new(Logging::open(root.join("logs"), "warn").unwrap());
     let mut store = ManagementStore::open(&platform).await.unwrap();
     store.attach_owner(&owner);
-    let management = Arc::new(Management::new(
+    let management = Management::new(
         store,
         platform.clone(),
         ingest.clone(),
         plugins.clone(),
         None,
         logging.clone(),
-    ));
+    );
     Services {
         platform: Some(platform),
         owner: Some(owner),

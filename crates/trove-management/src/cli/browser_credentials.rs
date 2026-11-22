@@ -345,14 +345,14 @@ mod tests {
         );
         let host = Arc::new(Host::new());
         let logging = Arc::new(Logging::open(root.path().join("logs"), "off").unwrap());
-        let management = Arc::new(Management::new(
+        let management = Management::new(
             store,
             platform.clone(),
             ingest.clone(),
             host.clone(),
             None,
             logging.clone(),
-        ));
+        );
         let account = api::Account {
             id: uuid::Uuid::now_v7().to_string(),
             provider: "trove.alpha".into(),

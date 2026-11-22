@@ -87,6 +87,28 @@ impl ExecutionPlacement {
         Ok(self)
     }
 
+    /// Replay admitted placements only once this host's CAS and requested processor are ready.
+    pub async fn enable_recovery(&self) -> Result<()> {
+        let processor = self.processor.clone();
+        let replication = self.replication.as_ref().map(Arc::downgrade);
+        let files = processor.owner.files().map_err(|error| {
+            trove_management::Error::Plugin(weft_plugin_host::Error::Rpc(Arc::new(error)))
+        })?;
+        self.management
+            .set_placement_recovery(Arc::new(move |snapshot| {
+                processor
+                    .check_capability(&snapshot.intent.processing)
+                    .ok()?;
+                let selected: Arc<dyn trove_management::placement::PlacementProcessor> =
+                    match &replication {
+                        Some(replication) => replication.upgrade()?,
+                        None => processor.clone(),
+                    };
+                Some((selected, files.clone()))
+            }))
+            .await
+    }
+
     pub async fn submit(&self, intent: PlacementIntent) -> Result<PlacementSnapshot> {
         if intent.key.execution_node_id != self.processor.owner.identity() {
             return Err(trove_management::Error::Conflict);

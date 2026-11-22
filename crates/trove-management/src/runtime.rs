@@ -4,6 +4,7 @@ pub use scans::ScanExecution;
 mod browser_credentials;
 mod capture;
 mod controls;
+mod dispatch;
 pub(crate) mod execution;
 mod external;
 mod processing;
@@ -114,6 +115,10 @@ struct RegisteredPlugin {
 pub struct Management {
     pub store: ManagementStore,
     processing: Arc<processing::ProcessingQueue>,
+    dispatcher: tokio::sync::mpsc::Sender<dispatch::Command>,
+    dispatcher_task: std::sync::OnceLock<Completion<()>>,
+    pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
+    admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<Completion<()>>>,
     platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
@@ -135,9 +140,14 @@ impl Management {
         host: Arc<Host>,
         routes: Option<Arc<RouteRuntime>>,
         logging: Arc<Logging>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        let (dispatcher, receiver) = tokio::sync::mpsc::channel(128);
+        let this = Arc::new(Self {
             store,
+            dispatcher,
+            dispatcher_task: Default::default(),
+            placement_recovery: Default::default(),
+            admitted: tokio::sync::watch::channel(()).0,
             scheduler: Mutex::new(None),
             processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
@@ -156,7 +166,14 @@ impl Management {
             stop: CancellationToken::new(),
             first_failure: Default::default(),
             browser_credential_states: Mutex::new(None),
-        }
+        });
+        let _ = this.dispatcher_task.set(owned(
+            dispatch::run(Arc::downgrade(&this), this.stop.clone(), receiver),
+            "dispatch_jobs",
+            &this.logging,
+            this.first_failure.clone(),
+        ));
+        this
     }
     pub async fn register(
         &self,
@@ -268,7 +285,7 @@ impl Management {
     }
 
     async fn activate_plugin(&self, id: &str) -> Result<()> {
-        self.recover_plugin(id).await?;
+        self.dispatch_recovery(Some(id.to_owned())).await?;
         self.store.schedule_changed.notify_one();
         self.store.notify_storage_changed().await
     }
@@ -317,90 +334,21 @@ impl Management {
             .ok_or(Error::NotFound)
     }
     pub async fn submit(&self, input: Submit) -> Result<Job> {
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
-        }
-        let binding = self.store.bind_job(input).await?;
-        let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
-        if binding.start_on_submit && snapshot.state() == JobState::Pending {
-            self.start_requested(&binding).await?;
-        }
-        self.job(&binding.request.key.command_id).await
-    }
-    async fn start_requested(&self, binding: &Binding) -> Result<()> {
-        let id = &binding.request.key.command_id;
-        if self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(id)
-            .is_some_and(|e| e.done.clone().now_or_never().is_none())
-        {
-            return Ok(());
-        }
-        if !self
-            .plugins
-            .lock()
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.dispatcher
+            .send(dispatch::Command::Submit(input, reply))
             .await
-            .contains_key(&binding.request.plugin_id)
-        {
-            return Ok(());
-        }
-        let start = binding.recovery_start.clone().unwrap_or_else(|| Start {
-            command_id: id.clone(),
-            anonymous: true,
-            route: Some(RouteChoice {
-                selection: Some(if binding.request.plugin_id == "weft.local-import" {
-                    route_choice::Selection::Local(true)
-                } else {
-                    route_choice::Selection::Direct(true)
-                }),
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        });
-        match self.start_file(start, None, false).await {
-            Err(Error::Conflict)
-                if self
-                    .admission
-                    .lock()
-                    .expect("management admission")
-                    .executions
-                    .contains_key(id) =>
-            {
-                Ok(())
-            }
-            result => result.map(|_| ()),
-        }
+            .map_err(|_| Error::Closed)?;
+        response.await.map_err(|_| Error::Closed)?
     }
 
-    async fn recover_plugin(&self, plugin: &str) -> Result<()> {
-        let mut after = String::new();
-        loop {
-            let page = self.store.binding_ids(&after, 128).await?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            after.clone_from(last);
-            for id in page {
-                let binding = self.store.binding(&id).await?;
-                if binding.request.plugin_id != plugin
-                    || binding.placement.is_some()
-                    || !(binding.start_on_submit || binding.recovery_start.is_some())
-                {
-                    continue;
-                }
-                if let JobRecord::Full(snapshot) =
-                    self.ingest.jobs().query(&binding.request.key).await?
-                    && !snapshot.paused_by_user
-                    && matches!(snapshot.state, JobState::Pending | JobState::Paused)
-                {
-                    self.start_requested(&binding).await?;
-                }
-            }
-        }
+    pub(crate) async fn dispatch_recovery(&self, plugin: Option<String>) -> Result<()> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.dispatcher
+            .send(dispatch::Command::Recover(plugin, reply))
+            .await
+            .map_err(|_| Error::Closed)?;
+        response.await.map_err(|_| Error::Closed)?
     }
 
     pub async fn pause(&self, id: &str) -> Result<Job> {
@@ -552,28 +500,46 @@ impl Management {
             .await
     }
     pub async fn wait(&self, command_id: &str) -> std::result::Result<Job, Failure> {
-        let execution = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(command_id)
-            .cloned();
-        match execution {
-            Some(execution) => execution.wait().await,
-            None => self
+        let mut admitted = self.admitted.subscribe();
+        loop {
+            let execution = self
+                .admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .get(command_id)
+                .cloned();
+            if let Some(execution) = execution {
+                return execution.wait().await;
+            }
+            let job = self
                 .job(command_id)
                 .await
-                .and_then(|job| {
-                    if matches!(job.state.as_str(), "completed" | "cancelled" | "paused") {
-                        Ok(job)
-                    } else {
-                        Err(Error::Invalid(
-                            "job has no local execution; explicitly start it",
-                        ))
-                    }
-                })
-                .map_err(|e| Failure::record(e, "get_job")),
+                .map_err(|e| Failure::record(e, "get_job"))?;
+            if matches!(job.state.as_str(), "completed" | "cancelled" | "paused") {
+                return Ok(job);
+            }
+            let binding = self
+                .store
+                .binding(command_id)
+                .await
+                .map_err(|e| Failure::record(e, "get_job"))?;
+            if binding.recovery_start.is_none()
+                || !self
+                    .plugins
+                    .lock()
+                    .await
+                    .contains_key(&binding.request.plugin_id)
+            {
+                return Err(Failure::record(
+                    Error::Invalid("job has no local execution; explicitly start it"),
+                    "get_job",
+                ));
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err(Failure::record(Error::Closed, "get_job")),
+                _ = admitted.changed() => {}
+            }
         }
     }
     pub async fn cancel(&self, command_id: &str) -> std::result::Result<Job, Failure> {
@@ -596,6 +562,9 @@ impl Management {
         };
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
+        if let Some(dispatcher) = self.dispatcher_task.get() {
+            let _ = dispatcher.clone().await;
+        }
         let scheduler = self
             .scheduler
             .lock()

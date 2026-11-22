@@ -343,14 +343,14 @@ inside the provider plugin.
 ```rust,ignore
 let mut management_store = trove_management::ManagementStore::open(&platform).await?;
 management_store.attach_owner(&owner); // Existing Arc<weft_core::service::Owner>, same DB
-let management = std::sync::Arc::new(trove_management::Management::new(
+let management = trove_management::Management::new(
     management_store,
     platform.clone(), // Arc<weft_storage::Store>
     ingest.clone(),   // Arc<weft_ingest::IngestRuntime>, same DB/CAS/node
     host.clone(),     // Arc<weft_plugin_host::Host>
     Some(routes.clone()), // Arc<weft_core::routes::RouteRuntime>
     logging.clone(),  // Arc<weft_host_logging::Logging>, the one host output
-));
+);
 management.attach_plugin(already_registered_handle, None).await?; // No browser capability
 ```
 
@@ -376,11 +376,17 @@ changes wake that owner's observers without starting another worker or pool.
 | `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
 | `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. While running, the returned status also requests a shared diagnostic snapshot through this logger's dispatch. |
 
-Management uses one timer and a min-heap of subscription deadlines. An enabled
-association makes its subscription due immediately. A check uses a stable
-command ID for each association and occurrence. On registration the host
-resumes eligible pending and interrupted jobs. A user pause persists until a
-manual Start. Transient captured-input credentials remain outside recovery.
+Management uses one timer and a min-heap of subscription deadlines. Enabling an
+association schedules its first check at the requested future time, or immediately
+when that time has passed. A failed subscription retries its original occurrence
+independently. Each association keeps the same command ID across that retry.
+
+The dispatcher owns each accepted submission through its SQL commit and retries
+when execution capacity becomes available. An admitted Start records its account
+and route for restart. A per-call context or capture clears the saved selectors.
+A user pause persists until an explicit Start. On restart an admitted placement
+resumes its download or unpublished derivation when its host processor is ready.
+A placement created without Run waits for its first explicit admission.
 
 Records contain business identities only. The change journal replays typed
 business commands through `mutate`; a consumer advances its own change cursor

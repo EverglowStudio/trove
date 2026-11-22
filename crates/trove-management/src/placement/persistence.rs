@@ -5,6 +5,11 @@ use std::sync::Arc;
 use weft_storage::jobs::{JobRecord, JobState, JobStore};
 
 impl Management {
+    pub async fn set_placement_recovery(&self, processor: PlacementRecovery) -> Result<()> {
+        *self.placement_recovery.lock().expect("placement recovery") = Some(processor);
+        self.dispatch_recovery(None).await
+    }
+
     pub async fn cancel_placement(
         &self,
         key: &PlacementKey,

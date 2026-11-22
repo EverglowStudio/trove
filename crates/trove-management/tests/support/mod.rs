@@ -496,14 +496,14 @@ impl Harness {
             })
             .await
             .unwrap();
-        let management = Arc::new(Management::new(
+        let management = Management::new(
             store,
             platform.clone(),
             ingest.clone(),
             host.clone(),
             Some(routes.clone()),
             logging.clone(),
-        ));
+        );
         management.attach_plugin(plugin, None).await.unwrap();
         let socket = root.path().join("management.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();

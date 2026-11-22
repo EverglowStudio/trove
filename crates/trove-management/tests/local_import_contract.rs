@@ -50,7 +50,7 @@ struct Harness {
     host: Arc<Host>,
     plugin: PluginHandle,
     logging: Arc<Logging>,
-    management: Management,
+    management: Arc<Management>,
 }
 
 impl Harness {

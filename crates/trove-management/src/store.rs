@@ -235,6 +235,7 @@ impl ManagementStore {
             result.duplicate = true;
             return Ok(result);
         }
+        let mut association_due = None;
         if let Some(record::Value::Association(association)) = &value.value {
             let subscription = read(tx, "subscription", &association.subscription_id).await?;
             let source = read(tx, "source", &association.source_id).await?;
@@ -247,6 +248,11 @@ impl ManagementStore {
             };
             if subscription.workspace_id != source.workspace_id {
                 return Err(Error::Conflict);
+            }
+            if association.enabled && subscription.enabled {
+                let now = crate::runtime::scheduler::now_ms();
+                association_due =
+                    Some(Ord::max(subscription.first_check_at_ms.unwrap_or(now), now));
             }
             identity.workspace = source.workspace_id.clone();
         }
@@ -325,13 +331,10 @@ impl ManagementStore {
             .exec_without_returning(tx)
             .await?;
         if let Some(record::Value::Association(association)) = &value.value
-            && association.enabled
+            && let Some(due) = association_due
         {
             rows::Entity::update_many()
-                .col_expr(
-                    rows::Column::NextCheckAtMs,
-                    Expr::val(crate::runtime::scheduler::now_ms()),
-                )
+                .col_expr(rows::Column::NextCheckAtMs, Expr::val(due))
                 .filter(rows::Column::Id.eq(&association.subscription_id))
                 .filter(rows::Column::NextCheckAtMs.is_not_null())
                 .exec(tx)

@@ -312,3 +312,90 @@ async fn lost_remux_response_recovers_original_derived_job_without_provider_prob
     assert_eq!(fixed.release, ReleaseState::Pending);
     reopened.close().await.unwrap();
 }
+
+struct InterruptedTail;
+
+impl PlacementProcessor for InterruptedTail {
+    fn process(
+        &self,
+        _: ManagementStore,
+        _: PlacementSnapshot,
+        _: CancellationToken,
+        _: CancellationToken,
+    ) -> BoxFuture<'static, trove_management::Result<()>> {
+        async { Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()) }.boxed()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned synthetic media corpus and real media tools"]
+async fn interrupted_derivation_resumes_when_processor_is_ready_after_reopen() {
+    let _media_guard = media::TEST_LOCK.lock().await;
+    let h = Harness::open(&media::sample()).await;
+    let intent = h
+        .intent(
+            "file",
+            Processing::Mp4StreamCopy {
+                streams: vec![0, 1],
+            },
+        )
+        .await;
+    let key = &intent.key;
+    let m = h.host.management();
+    m.submit_placement(intent.clone()).await.unwrap();
+    let guard = h.host.files().files().acquire_use().await.unwrap();
+    assert!(
+        m.start_placement(key, start(key), (Arc::new(InterruptedTail), guard))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .is_err()
+    );
+    assert_eq!(m.job(&key.job.command_id).await.unwrap().state, "completed");
+    assert_eq!(
+        m.store.placement(key).await.unwrap().processing,
+        ProcessingState::Pending
+    );
+    let original_events = std::fs::read(&h.events).unwrap();
+    assert!(h.host.close().await.is_err());
+    let reopened = trove_host::TroveHost::open(config(&h.root.path().join("host")))
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .execution_placement()
+            .unwrap()
+            .snapshot(key)
+            .await
+            .unwrap()
+            .artifact()
+            .is_none()
+    );
+    let tools = media::tools(&reopened).await;
+    tokio::time::timeout(
+        CONTROL_TIMEOUT * 2,
+        reopened.management().wait(&key.job.command_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let fixed = reopened
+        .execution_placement()
+        .unwrap()
+        .snapshot(key)
+        .await
+        .unwrap();
+    let artifact = fixed.artifact().unwrap();
+    assert_ne!(artifact.original.file.hash, artifact.output.file.hash);
+    assert_eq!(artifact.remux.as_ref().unwrap().streams, vec![0, 1]);
+    assert_eq!(std::fs::read(&h.events).unwrap(), original_events);
+    reopened
+        .files()
+        .files()
+        .ready_path(&artifact.output.file.hash)
+        .await
+        .unwrap();
+    tools.close().await.unwrap();
+    reopened.close().await.unwrap();
+}

@@ -28,3 +28,14 @@ pub trait PlacementProcessor: Send + Sync {
         shutdown: CancellationToken,
     ) -> BoxFuture<'static, crate::Result<()>>;
 }
+
+/// A ready host processor and its matching CAS owner for replay of a frozen placement.
+pub type PlacementRecovery = std::sync::Arc<
+    dyn Fn(
+            &PlacementSnapshot,
+        ) -> Option<(
+            std::sync::Arc<dyn PlacementProcessor>,
+            std::sync::Arc<weft_core::managed_files::ManagedFiles>,
+        )> + Send
+        + Sync,
+>;

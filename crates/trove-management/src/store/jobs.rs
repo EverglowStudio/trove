@@ -16,6 +16,23 @@ pub(crate) struct Binding {
     pub request: SubmitJob,
     pub placement: Option<crate::placement::PlacementSnapshot>,
 }
+fn anonymous_start(command_id: &str, provider: &str) -> Start {
+    Start {
+        command_id: command_id.to_owned(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(if provider == "weft.local-import" {
+                route_choice::Selection::Local(true)
+            } else {
+                route_choice::Selection::Direct(true)
+            }),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn publication_scope(source: &Source) -> Result<String> {
     Ok(blake3::hash(&encode(&(
         "trove.management-file.scope.v1",
@@ -127,7 +144,8 @@ impl ManagementStore {
             let publication_scope = publication_scope(&source)?;
             let mut binding = Binding {
                 start_on_submit,
-                recovery_start: None,
+                recovery_start: start_on_submit
+                    .then(|| anonymous_start(&submit.command_id, &source.provider)),
                 source_id: source.id,
                 source_revision: revision,
                 association_id: submit.association_id,
@@ -186,10 +204,14 @@ impl ManagementStore {
     }
     /// Only selectors are restartable. Browser envelopes and per-call plugin
     /// context stay in the live capture owner and are never written to SQL.
-    pub(crate) async fn remember_start(&self, start: &Start) -> Result<()> {
-        let persist_selectors = !start.captured_file.is_set() && start.context_json.is_empty();
-        let mut start = start.clone();
-        start.return_on_admission = false;
+    pub(crate) async fn remember_start(&self, start: &Start, captured: bool) -> Result<()> {
+        let selectors = if captured || !start.context_json.is_empty() {
+            None
+        } else {
+            let mut selectors = start.clone();
+            selectors.return_on_admission = false;
+            Some(selectors)
+        };
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -200,13 +222,10 @@ impl ManagementStore {
             let mut binding = binding_projection::decode(&row)?;
             weft_storage::jobs::JobStore::resume_by_user_in_transaction(&tx, &binding.request.key)
                 .await?;
-            if !persist_selectors
-                || binding.placement.is_some()
-                || binding.recovery_start.as_ref() == Some(&start)
-            {
+            if binding.recovery_start == selectors {
                 return Ok(());
             }
-            binding.recovery_start = Some(start);
+            binding.recovery_start = selectors;
             let mut active: binding::ActiveModel = row.into();
             binding_projection::set(&mut active, &binding)?;
             active.update(&tx).await?;

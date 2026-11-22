@@ -115,14 +115,23 @@ impl TroveHost {
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
                 let routes = owner.attach_routes(config.routes).await?;
-                let management = Arc::new(Management::new(
+                let management = Management::new(
                     store,
                     platform,
                     files.ingest(),
                     files.plugins(),
                     Some(routes),
                     files.logging(),
-                ));
+                );
+                execution_placement::ExecutionPlacement::new(
+                    management.clone(),
+                    files.owner(),
+                    files.ingest(),
+                    None,
+                    cas_origin,
+                )
+                .enable_recovery()
+                .await?;
                 management.start_scheduler();
                 Ok::<_, Error>(management)
             }
@@ -258,6 +267,7 @@ impl TroveHost {
             .initialized()
             .await
             .map_err(remote_remux::host_error)?;
+        self.execution_placement()?.enable_recovery().await?;
         Ok(remux)
     }
 

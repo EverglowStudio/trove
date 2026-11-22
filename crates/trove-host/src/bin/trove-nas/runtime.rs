@@ -275,14 +275,14 @@ impl Services {
         let routes = owner.attach_routes(engine).await?;
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
-        self.management = Some(Arc::new(Management::new(
+        self.management = Some(Management::new(
             store,
             platform.clone(),
             self.ingest.as_ref().expect("opened ingest").clone(),
             self.plugins.as_ref().expect("opened plugins").clone(),
             Some(routes),
             logging.clone(),
-        )));
+        ));
         if !initialize {
             self.management
                 .as_ref()
@@ -398,6 +398,11 @@ impl Services {
                     self.remux.clone(),
                     &self.execution_pairs,
                 )?);
+                self.execution
+                    .as_ref()
+                    .expect("assembled execution")
+                    .enable_recovery()
+                    .await?;
                 Some(
                     execution.controls(
                         self.execution

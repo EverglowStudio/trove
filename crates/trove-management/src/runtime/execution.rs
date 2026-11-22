@@ -4,6 +4,7 @@ use context::Preparation;
 use weft_core::routes::RouteError;
 
 pub(super) struct Control {
+    pub(super) wait_for_capacity: bool,
     pub(super) shutdown: CancellationToken,
     pub(super) cancel: CancellationToken,
     pub(super) progress: super::progress::ProgressState,
@@ -96,9 +97,6 @@ impl Management {
         {
             return Err(Error::Conflict);
         }
-        if explicit_start && captured.is_none() {
-            self.store.remember_start(&request).await?;
-        }
         let processing = self.processing.clone();
         let store = self.store.clone();
         let ingest = self.ingest.clone();
@@ -110,88 +108,103 @@ impl Management {
             progress.restore(record, transfer);
         }
         let control = Control {
+            wait_for_capacity: !explicit_start,
             shutdown: self.stop.clone(),
             cancel: cancel.clone(),
             progress: progress.clone(),
         };
-        let mut admission = self.admission.lock().expect("management admission");
-        if admission.closed {
-            return Err(Error::Closed);
-        }
-        if admission
-            .executions
-            .get(&request.command_id)
-            .is_some_and(|e| e.done.clone().now_or_never().is_none())
-        {
-            return Err(Error::Conflict);
-        }
-        if captured.is_some()
-            && let Some(previous) = admission.executions.get(&request.command_id)
-        {
-            match previous.done.clone().now_or_never() {
-                Some(Ok(job)) if matches!(job.state.as_str(), "completed" | "cancelled") => {
-                    return Ok(previous.clone());
-                }
-                _ => return Err(Error::Conflict),
+        let (saved, persisted) = tokio::sync::oneshot::channel();
+        let execution = {
+            let mut admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                return Err(Error::Closed);
             }
-        }
-        admission.execution_capacity(&request.command_id)?;
-        let id = request.command_id.clone();
-        let execution = Execution {
-            done: owned(
-                async move {
-                    // This pair is already captured before the owned task's first poll.
-                    // Retain the guard through run/route cleanup and the entire tail.
-                    let (processor, _file_use) = match processor {
-                        Some((processor, file_use)) => (Some(processor), Some(file_use)),
-                        None => (None, None),
-                    };
-                    let placement = binding.placement.clone();
-                    let processing_cancel = control.cancel.clone();
-                    let processing_shutdown = control.shutdown.clone();
-                    let processing_store = store.clone();
-                    let job = run(
-                        store,
-                        ingest,
-                        routes,
-                        plugin,
-                        binding,
-                        Input {
-                            start: request,
-                            captured,
-                        },
-                        control,
-                    )
-                    .await?;
-                    if (job.state == "completed"
-                        || recover_cancelled_original
-                            && job.state == "cancelled"
-                            && !processing_cancel.is_cancelled()
-                            && !processing_shutdown.is_cancelled())
-                        && let (Some(processor), Some(placement)) = (processor, placement)
-                    {
-                        let _slot = processing
-                            .acquire(&processing_cancel, &processing_shutdown)
-                            .await?;
-                        processor
-                            .process(
-                                processing_store,
-                                placement,
-                                processing_cancel,
-                                processing_shutdown,
-                            )
-                            .await?;
+            if admission
+                .executions
+                .get(&request.command_id)
+                .is_some_and(|e| e.done.clone().now_or_never().is_none())
+            {
+                return Err(Error::Conflict);
+            }
+            if captured.is_some()
+                && let Some(previous) = admission.executions.get(&request.command_id)
+            {
+                match previous.done.clone().now_or_never() {
+                    Some(Ok(job)) if matches!(job.state.as_str(), "completed" | "cancelled") => {
+                        return Ok(previous.clone());
                     }
-                    Ok(job)
-                },
-                "run_job",
-                &self.logging,
-                self.first_failure.clone(),
-            ),
-            cancel,
-            progress,
+                    _ => return Err(Error::Conflict),
+                }
+            }
+            admission.execution_capacity(&request.command_id)?;
+            let id = request.command_id.clone();
+            let execution = Execution {
+                done: owned(
+                    async move {
+                        // This pair is already captured before the owned task's first poll.
+                        // Retain the guard through run/route cleanup and the entire tail.
+                        let (processor, _file_use) = match processor {
+                            Some((processor, file_use)) => (Some(processor), Some(file_use)),
+                            None => (None, None),
+                        };
+                        if explicit_start {
+                            let result = store.remember_start(&request, captured.is_some()).await;
+                            let _ = saved.send(result.clone());
+                            result?;
+                        }
+                        let placement = binding.placement.clone();
+                        let processing_cancel = control.cancel.clone();
+                        let processing_shutdown = control.shutdown.clone();
+                        let processing_store = store.clone();
+                        let job = run(
+                            store,
+                            ingest,
+                            routes,
+                            plugin,
+                            binding,
+                            Input {
+                                start: request,
+                                captured,
+                            },
+                            control,
+                        )
+                        .await?;
+                        if (job.state == "completed"
+                            || recover_cancelled_original
+                                && job.state == "cancelled"
+                                && !processing_cancel.is_cancelled()
+                                && !processing_shutdown.is_cancelled())
+                            && let (Some(processor), Some(placement)) = (processor, placement)
+                        {
+                            let _slot = processing
+                                .acquire(&processing_cancel, &processing_shutdown)
+                                .await?;
+                            processor
+                                .process(
+                                    processing_store,
+                                    placement,
+                                    processing_cancel,
+                                    processing_shutdown,
+                                )
+                                .await?;
+                        }
+                        Ok(job)
+                    },
+                    "run_job",
+                    &self.logging,
+                    self.first_failure.clone(),
+                ),
+                cancel,
+                progress,
+            };
+            admission.executions.insert(id, execution.clone());
+            self.admitted.send_replace(());
+            execution
         };
-        admission.executions.insert(id, execution.clone());
+        if explicit_start {
+            // The owner persists intent even if its caller disconnects during admission.
+            persisted.await.map_err(|_| Error::Closed)??;
+        }
         Ok(execution)
     }
 
@@ -311,12 +324,21 @@ async fn execute(
         .await;
     }
     // Admission owns its SQL even if cancel or close arrives while it waits.
-    let handle = match ingest
-        .start_with_context(&binding.request.key, plugin, prepared.callback())
-        .await
-    {
-        Ok(handle) => handle,
-        Err(error) => return normalize(ingest, binding, Err(error.into())).await,
+    let handle = loop {
+        match ingest
+            .start_with_context(&binding.request.key, plugin.clone(), prepared.callback())
+            .await
+        {
+            Ok(handle) => break handle,
+            Err(weft_ingest::Error::Capacity) if control.wait_for_capacity => {
+                tokio::select! {
+                    _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
+                    _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+            Err(error) => return normalize(ingest, binding, Err(error.into())).await,
+        }
     };
     let waiting = async {
         tokio::select! { biased;

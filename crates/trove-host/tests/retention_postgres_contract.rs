@@ -56,14 +56,14 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     let plugins = Arc::new(weft_plugin_host::Host::new());
     let logging =
         Arc::new(weft_host_logging::Logging::open(root.path().join("logs"), "warn").unwrap());
-    let management = Arc::new(Management::new(
+    let management = Management::new(
         ManagementStore::open(&platform).await.unwrap(),
         platform.clone(),
         ingest,
         plugins.clone(),
         None,
         logging.clone(),
-    ));
+    );
 
     let e = Harness::open(&content()).await;
     let mut intent = e.intent("pg-fixed", Processing::Original).await;

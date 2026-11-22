@@ -5,7 +5,7 @@ use crate::store::entities::record as rows;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr};
 use std::{
     cmp::Reverse,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -28,7 +28,8 @@ impl Management {
         let weak = Arc::downgrade(self);
         *slot = Some(owned(
             async move {
-                let mut heap = BinaryHeap::<Reverse<(i64, String)>>::new();
+                let mut heap = BinaryHeap::<Reverse<(i64, i64, String)>>::new();
+                let mut retries = HashMap::<String, (i64, i64)>::new();
                 let mut reload = true;
                 loop {
                     if lifetime.is_cancelled() {
@@ -42,21 +43,54 @@ impl Management {
                             .filter(rows::Column::NextCheckAtMs.is_not_null())
                             .into_tuple::<(i64, String)>()
                             .all(&store.connection)
-                            .await?;
-                        heap = due.into_iter().map(Reverse).collect();
+                            .await;
+                        let due = match due {
+                            Ok(due) => due,
+                            Err(error) => {
+                                Failure::record(error.into(), "load_subscription_schedule");
+                                tokio::select! {
+                                    _ = lifetime.cancelled() => return Ok(()),
+                                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                                }
+                            }
+                        };
+                        let mut next_retries = HashMap::new();
+                        heap = due
+                            .into_iter()
+                            .map(|(due, id)| {
+                                let mut wake = due;
+                                if let Some((occurrence, retry)) = retries.remove(&id)
+                                    && occurrence == due
+                                {
+                                    wake = retry;
+                                    next_retries.insert(id.clone(), (due, retry));
+                                }
+                                Reverse((wake, due, id))
+                            })
+                            .collect();
+                        retries = next_retries;
                         reload = false;
                     }
-                    let deadline = heap.peek().map(|Reverse((due, _))| {
+                    let deadline = heap.peek().map(|Reverse((due, _, _))| {
                         Duration::from_millis((*due - now_ms()).max(0) as u64)
                     });
                     tokio::select! { biased;
                         _ = lifetime.cancelled() => return Ok(()),
                         _ = store.schedule_changed.notified() => { reload = true; }
                         _ = async { match deadline { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } } => {
-                            let Some(Reverse((due,id))) = heap.pop() else { continue };
+                            let Some(Reverse((_,due,id))) = heap.pop() else { continue };
                             let Some(management) = weak.upgrade() else { return Ok(()) };
-                            if let Some(next) = management.check_subscription(&id, due).await? {
-                                heap.push(Reverse((next,id)));
+                            retries.remove(&id);
+                            match management.check_subscription(&id, due).await {
+                                Ok(Some(next)) => heap.push(Reverse((next, next, id))),
+                                Ok(None) | Err(Error::NotFound | Error::Disabled) => {}
+                                Err(error) => {
+                                    Failure::record(error, "check_subscription");
+                                    // Keep the occurrence key for idempotent replay after partial submission.
+                                    let retry = now_ms().saturating_add(2_000);
+                                    retries.insert(id.clone(), (due, retry));
+                                    heap.push(Reverse((retry, due, id)));
+                                }
                             }
                         }
                     }

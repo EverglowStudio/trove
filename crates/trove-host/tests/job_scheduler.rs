@@ -189,16 +189,148 @@ async fn host_worker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "SIGKILLs a host with an admitted placement and a created-only placement"]
+async fn interrupted_placement_recovers_after_real_host_kill() {
+    let root = tempfile::Builder::new()
+        .prefix("s1-p-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    kill_restart(
+        root.path(),
+        "placement_worker",
+        "PLACEMENT_RUNNING",
+        "PLACEMENT_RECOVERED",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "owned child for the placement restart contract"]
+async fn placement_worker() {
+    use trove_management::placement::{PlacementIntent, PlacementKey, Processing};
+    use weft_storage::jobs::{JobKey, SourceTarget};
+    let root = PathBuf::from(std::env::var_os("TROVE_SCHEDULER_ROOT").unwrap());
+    let path = root.join("gate");
+    let holding = std::env::var("TROVE_SCHEDULER_PASS").unwrap() == "first";
+    let gate = holding.then(|| tokio::net::UnixListener::bind(&path).unwrap());
+    let host = open(&root, holding, holding.then_some(path.as_path())).await;
+    let m = host.management();
+    let placement = host.execution_placement().unwrap();
+    let keys = root.join("placement-keys.json");
+    if let Some(gate) = gate {
+        let node = host.files().owner().identity().to_owned();
+        let key = PlacementKey {
+            execution_node_id: node.clone(),
+            job: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+        };
+        let mut intent = PlacementIntent {
+            key: key.clone(),
+            source_id: source(&host, 0).await,
+            expected_source_revision: 1,
+            association_id: None,
+            artifact: "fixture-v1".into(),
+            max_file_bytes: 1 << 20,
+            expected_root: SourceTarget {
+                id: "file-0".into(),
+                name: "File 0".into(),
+                version: "synthetic-v1".into(),
+                size: Some(65536),
+                directory: false,
+            },
+            save_node_ids: vec![node],
+            processing: Processing::Original,
+        };
+        placement.submit(intent.clone()).await.unwrap();
+        intent.key.job.command_id = id();
+        placement.submit(intent.clone()).await.unwrap();
+        placement
+            .run(
+                &key,
+                Start {
+                    command_id: key.job.command_id.clone(),
+                    anonymous: true,
+                    route: Some(RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (mut socket, _) = tokio::time::timeout(WAIT, gate.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(socket.read_u64().await.unwrap(), 65536);
+        std::fs::write(keys, serde_json::to_vec(&[key, intent.key]).unwrap()).unwrap();
+        println!("PLACEMENT_RUNNING");
+        std::future::pending::<()>().await;
+    } else {
+        let [admitted, created]: [PlacementKey; 2] =
+            serde_json::from_slice(&std::fs::read(keys).unwrap()).unwrap();
+        let job = tokio::time::timeout(WAIT, m.wait(&admitted.job.command_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (job.state.as_str(), job.attempt, job.published_files),
+            ("completed", Some(2), 1)
+        );
+        assert!(
+            placement
+                .snapshot(&admitted)
+                .await
+                .unwrap()
+                .artifact()
+                .is_some()
+        );
+        let pending = m.job(&created.job.command_id).await.unwrap();
+        assert_eq!(
+            (pending.state.as_str(), pending.attempt),
+            ("pending", Some(0))
+        );
+        assert!(
+            placement
+                .snapshot(&created)
+                .await
+                .unwrap()
+                .artifact()
+                .is_none()
+        );
+        println!("PLACEMENT_RECOVERED");
+        host.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "SIGKILLs an isolated native Trove host with three live provider reads"]
 async fn three_running_jobs_recover_after_real_host_kill_and_manual_pause_survives() {
     let root = tempfile::Builder::new()
         .prefix("s1-r-")
         .tempdir_in("/tmp")
         .unwrap();
+    let seconds = kill_restart(
+        root.path(),
+        "host_worker",
+        "THREE_RUNNING",
+        "THREE_RECOVERED",
+    )
+    .await;
+    println!(
+        "HOST_RECOVERY killed_running=3 recovered_attempt_2=3 user_paused=1 seconds={seconds:.4}"
+    );
+}
+
+async fn kill_restart(root: &Path, worker: &str, ready: &str, recovered: &str) -> f64 {
     let launch = |pass: &str| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "host_worker", "--ignored", "--nocapture"])
-            .env("TROVE_SCHEDULER_ROOT", root.path())
+        cmd.args(["--exact", worker, "--ignored", "--nocapture"])
+            .env("TROVE_SCHEDULER_ROOT", root)
             .env("TROVE_SCHEDULER_PASS", pass)
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -214,7 +346,7 @@ async fn three_running_jobs_recover_after_real_host_kill_and_manual_pause_surviv
                 .await
                 .unwrap()
                 .expect("first host exited without active reads");
-            if line == "THREE_RUNNING" {
+            if line == ready {
                 break;
             }
         }
@@ -233,7 +365,7 @@ async fn three_running_jobs_recover_after_real_host_kill_and_manual_pause_surviv
                 .await
                 .unwrap()
                 .expect("restarted host did not recover the work");
-            if line == "THREE_RECOVERED" {
+            if line == recovered {
                 break;
             }
         }
@@ -242,9 +374,7 @@ async fn three_running_jobs_recover_after_real_host_kill_and_manual_pause_surviv
     .unwrap();
     let seconds = restart.elapsed().as_secs_f64();
     assert!(second.wait().await.unwrap().success());
-    println!(
-        "HOST_RECOVERY killed_running=3 recovered_attempt_2=3 user_paused=1 seconds={seconds:.4}"
-    );
+    seconds
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
