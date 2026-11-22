@@ -459,6 +459,7 @@ impl<'a> Node<'a> {
                     E::Capacity => "item.capacity",
                     E::Schema => "item.schema",
                     E::SchemaViolation => "item.schema_violation",
+                    E::RebuildRequired => "item.rebuild_required",
                     E::PropertyNotIndexed { .. } => "item.property_not_indexed",
                     E::Crdt => "item.crdt",
                     E::Database(error) => return Leaf(Cause::database("item.database", error)),
