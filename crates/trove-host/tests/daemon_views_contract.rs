@@ -1,7 +1,7 @@
 //! Central-only production CLI/FSKit contract. Requires signed, installed,
 //! enabled production WeftFSKit (`weftfs`) and explicit native mount authority.
 //! Set TROVE_DAEMON_VIEW_RUN_ROOT to an existing short absolute directory, e.g.
-//! /private/tmp/trove-views. Every UUID run is retained for central cleanup, even on
+//! /private/tmp/trove-views. Each private run is retained for central cleanup, even on
 //! success; this test never deletes a mount directory or force-stops a process.
 #![cfg(target_os = "macos")]
 
@@ -12,7 +12,10 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    },
     path::PathBuf,
     time::Duration,
 };
@@ -57,7 +60,11 @@ impl Fixture {
             base.is_absolute() && base.is_dir(),
             "run root must be an existing absolute directory",
         )?;
-        let run = fs::canonicalize(base)?.join(uuid::Uuid::now_v7().to_string());
+        let directory = tempfile::Builder::new()
+            .prefix("v-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(fs::canonicalize(base)?)?;
+        let run = directory.path();
         // Darwin sockaddr_un.sun_path is 104 bytes including the terminator.
         for socket in ["library/management.sock", "library/platform.sock"] {
             check(
@@ -69,7 +76,6 @@ impl Fixture {
             run.to_str().is_some(),
             "native mount requires a UTF-8 run path",
         )?;
-        fs::DirBuilder::new().mode(0o700).create(&run)?;
         let fixture = Self {
             library: run.join("library"),
             cas: run.join("cas"),
@@ -78,7 +84,7 @@ impl Fixture {
             workspace: uuid::Uuid::now_v7().to_string(),
             mount_id: uuid::Uuid::now_v7().to_string(),
             volume: format!("Trove daemon-views {}", uuid::Uuid::now_v7().simple()),
-            run,
+            run: directory.keep(),
         };
         for path in [&fixture.mount, &fixture.native] {
             fs::DirBuilder::new().mode(0o700).create(path)?;
