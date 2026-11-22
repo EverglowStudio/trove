@@ -58,20 +58,25 @@ impl Management {
         if binding.placement.is_some() != processor.is_some() {
             return Err(Error::Conflict);
         }
-        let previous = match self.ingest.jobs().query(&binding.request.key).await {
+        let previous = match self
+            .ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await
+        {
             Ok(job) => Some(job),
             Err(weft_storage::jobs::JobError::NotFound) => None,
             Err(error) => return Err(error.into()),
         };
         let published = processor.is_some()
-            && previous.as_ref().is_some_and(|job| {
+            && previous.as_ref().is_some_and(|(job, _)| {
                 matches!(job.state(), JobState::Completed | JobState::Cancelled)
             });
         // Only a new explicit Run may recover a previously cancelled Original.
         // Counts admit proof verification; they never stand in for that proof.
         let recover_cancelled_original = matches!(
             &previous,
-            Some(JobRecord::Full(job))
+            Some((JobRecord::Full(job), _))
                 if job.state == JobState::Cancelled
                     && job.targets == 1 && job.published_files == 1
         ) && binding.placement.as_ref().is_some_and(|placement| {
@@ -96,9 +101,8 @@ impl Management {
         let cancel = CancellationToken::new();
         let progress =
             super::progress::ProgressState::new(&binding.request.key, &binding.request.target_node);
-        if let Some(record) = previous.as_ref() {
-            self.restore_projection(&progress, record, &binding.request)
-                .await?;
+        if let Some((record, transfer)) = previous.as_ref() {
+            progress.restore(record, transfer);
         }
         let control = Control {
             shutdown: self.stop.clone(),

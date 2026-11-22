@@ -367,12 +367,6 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
         placements: 0,
         published_files: 1,
         published_bytes: file.file.size,
-        transfer: weft_storage::jobs::JobTransfer {
-            bytes_done_total: file.file.size,
-            known_bytes: file.file.size,
-            files_known: 1,
-            ..Default::default()
-        },
         failure: None,
     };
     let completed = CompletedJobReceipt {

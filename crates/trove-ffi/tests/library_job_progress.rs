@@ -211,6 +211,20 @@ async fn write_to_native_progress_stream_latency() {
         )
     );
     assert!(observed.next().await.is_none());
+    let wire = management.progress(&command).await.unwrap();
+    let key = weft_ingest::JobKey {
+        namespace: wire.namespace,
+        command_id: wire.command_id,
+    };
+    let ingest = host.files().ingest();
+    let (record, counters) = ingest.jobs().query_with_transfer(&key).await.unwrap();
+    assert!(matches!(record, weft_ingest::JobRecord::Full(_)));
+    let receipt = ingest.compact_completed(&key).await.unwrap();
+    assert_eq!(
+        ingest.jobs().query_with_transfer(&key).await.unwrap(),
+        (weft_ingest::JobRecord::Compacted(receipt), counters)
+    );
+    drop(ingest);
     samples.sort_unstable();
     let p95 = samples[94];
     println!(
