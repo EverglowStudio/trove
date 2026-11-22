@@ -349,6 +349,25 @@ async fn cancelled_owned_child_is_reaped_even_when_its_first_observer_is_dropped
 }
 
 #[tokio::test]
+async fn ordinary_unmount_retries_only_the_darwin_busy_diagnostic() {
+    for (message, busy) in [
+        ("umount(private): Resource busy", true),
+        (
+            "umount(private): Resource busy -- try 'diskutil unmount'",
+            true,
+        ),
+        ("umount(private): Operation not permitted", false),
+        ("umount(Resource busy): Invalid argument", false),
+    ] {
+        let mut child = tokio::process::Command::new("/bin/sh");
+        child.args(["-c", "echo \"$1\" >&2; exit 1", "fixture", message]);
+        let output = command::run(child, None).await.unwrap();
+        assert_eq!(output.resource_busy(), busy);
+        assert!(output.success("unmount").is_err());
+    }
+}
+
+#[tokio::test]
 async fn real_child_failure_and_private_output_survive_observer_drop() {
     let mut child = tokio::process::Command::new("/bin/sh");
     child.args([

@@ -14,11 +14,16 @@ const OUTPUT_LIMIT: usize = 1024 * 1024;
 pub(super) struct Output {
     pub(super) status: ExitStatus,
     pub(super) stdout: Vec<u8>,
+    busy: bool,
     overflow: bool,
     cancelled: bool,
 }
 
 impl Output {
+    pub(super) fn resource_busy(&self) -> bool {
+        self.busy && !self.status.success() && !self.cancelled && !self.overflow
+    }
+
     pub(super) fn success(&self, operation: &'static str) -> Result<()> {
         if self.cancelled {
             Err(Error::MountCancelled)
@@ -76,10 +81,18 @@ pub(super) fn run(
         // Join both pipes and the actual child even after cancellation/read failure.
         let (status, cancelled) = waited?;
         let (stdout, out_overflow) = out?;
-        let (_, err_overflow) = err?;
+        let (stderr, err_overflow) = err?;
+        // Darwin umount includes the private mount identity in stderr. Keep
+        // only the LC_ALL=C errno classification after draining the child.
+        let busy = stderr.split(|byte| *byte == b'\n').any(|line| {
+            line.strip_suffix(b" -- try 'diskutil unmount'")
+                .unwrap_or(line)
+                .ends_with(b": Resource busy")
+        });
         Ok(Output {
             status,
             stdout,
+            busy,
             overflow: out_overflow || err_overflow,
             cancelled,
         })

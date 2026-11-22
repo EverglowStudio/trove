@@ -523,7 +523,7 @@ error while attempting cleanup of any actual volume it installed. Preparation
 errors are retained in the same error chain and still lead to the exact owned
 OS unmount attempt and the remaining drain steps.
 
-Failed/busy unmount is an error, not permission to stop HTTP. If Bootstrap
+An ordinary unmount reporting a busy FSKit volume retries for up to five seconds, checking ownership each time. A still-busy volume returns the unmount error and keeps HTTP available for native drainage. If Bootstrap
 occurred without an OS mount, or native quiescence cannot yet be established,
 close remains pending until the original native session reports Detach or its
 registered OS exit is observed. Socket loss, elapsed time and an absent mount

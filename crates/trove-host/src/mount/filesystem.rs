@@ -166,27 +166,32 @@ pub(super) async fn mount(path: &Path, resource: &Resource, stop: CancellationTo
 }
 
 pub(super) async fn unmount_owned(path: &Path, resource: &Resource) -> Result<()> {
-    if !owned(&table().await?, path, resource)? {
-        // Absence from the table is not Detach/exit evidence; MountHost.close
-        // still joins the native session independently after this returns.
-        return Ok(());
+    let timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut delay = std::time::Duration::from_millis(100);
+    // FSKit can keep the volume busy briefly after the publisher releases its
+    // last vnode. Recheck the exact resource and nested mounts on each attempt.
+    while owned(&table().await?, path, resource)? {
+        let mut command = Command::new("/sbin/umount");
+        command.arg(path).env("LC_ALL", "C");
+        let output = command::run(command, None).await?;
+        let now = tokio::time::Instant::now();
+        if output.resource_busy() && now < timeout {
+            tokio::time::sleep_until((now + delay).min(timeout)).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(1));
+            continue;
+        }
+        let result = output.success("unmount");
+        let gone = table()
+            .await
+            .and_then(|table| match owned(&table, path, resource) {
+                Ok(false) => Ok(()),
+                Ok(true) => Err(Error::Invalid("owned OS mount remains after unmount")),
+                Err(error) => Err(error),
+            });
+        return Error::combine(result, gone);
     }
-    // Startup already verified this canonical directory. A failed mount service
-    // can reject lstat/realpath/statfs, so cleanup uses only the exact private
-    // resource, path and kind in the OS table, including the nested-mount guard.
-    let mut command = Command::new("/sbin/umount");
-    command.arg(path).env("LC_ALL", "C");
-    let result = command::run(command, None)
-        .await
-        .and_then(|output| output.success("unmount"));
-    let gone = table()
-        .await
-        .and_then(|table| match owned(&table, path, resource) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(Error::Invalid("owned OS mount remains after unmount")),
-            Err(error) => Err(error),
-        });
-    Error::combine(result, gone)
+    // MountHost.close still awaits the native Detach/exit proof.
+    Ok(())
 }
 
 #[cfg(test)]
