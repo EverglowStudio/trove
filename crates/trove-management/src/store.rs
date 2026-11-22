@@ -446,6 +446,9 @@ fn from_row(row: rows::Model) -> Result<Record> {
     }
     Ok(value)
 }
-pub(crate) async fn finish<T>(tx: DatabaseTransaction, result: Result<T>) -> Result<T> {
-    ledger::finish(tx, result, Error::from, Error::from).await
+pub(crate) fn finish<T>(
+    tx: DatabaseTransaction,
+    result: Result<T>,
+) -> impl Future<Output = Result<T>> {
+    ledger::finish(tx, result, Error::from, Error::from)
 }
