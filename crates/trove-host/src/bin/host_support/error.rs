@@ -15,7 +15,7 @@ pub enum Error {
         source: Arc<std::io::Error>,
     },
     #[error("database operation failed")]
-    Database(#[source] Arc<weft_storage::sea_orm::DbErr>),
+    Database(#[from] weft_storage::DatabaseError),
     #[error("platform store operation failed")]
     Store(#[source] Arc<weft_storage::StoreError>),
     #[error("platform request failed")]
@@ -92,7 +92,12 @@ macro_rules! from {
         }
     };
 }
-from!(weft_storage::sea_orm::DbErr, Database);
+impl From<weft_storage::sea_orm::DbErr> for Error {
+    fn from(error: weft_storage::sea_orm::DbErr) -> Self {
+        Self::Database(error.into())
+    }
+}
+
 from!(weft_storage::StoreError, Store);
 from!(weft_core::ConnectError, Connect);
 from!(weft_core::files::FileError, Files);
@@ -107,3 +112,20 @@ from!(weft_host_logging::Failure, Logging);
 from!(trove_host::Error, Host);
 from!(weft_file_host::Error, FileHost);
 from!(tokio::task::JoinError, Task);
+
+#[cfg(test)]
+#[test]
+fn database_cause_exposes_only_the_shared_category() {
+    use std::error::Error as _;
+    let error = Error::from(weft_storage::sea_orm::DbErr::Custom(
+        "https://private.invalid/driver-detail".into(),
+    ));
+    let cause = error.source().unwrap();
+    let database = cause.downcast_ref::<weft_storage::DatabaseError>().unwrap();
+    assert_eq!(
+        database.category(),
+        weft_storage::DatabaseCategory::Internal
+    );
+    assert!(cause.source().is_none());
+    assert!(!format!("{error:?} {cause} {cause:?}").contains("private.invalid"));
+}

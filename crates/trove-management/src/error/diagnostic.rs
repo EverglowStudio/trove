@@ -3,13 +3,11 @@ use super::Error;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    fmt,
-    fmt::Write,
-    io,
+    fmt, io,
     sync::{OnceLock, RwLock},
 };
 use trove_core::library::views::ProviderDiagnosticRule;
-use weft_host_logging::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
+use weft_host_logging::diagnostic::{Diagnostic, Step as SharedStep};
 use weft_storage::{DatabaseCategory, DatabaseCode, DatabaseError};
 
 static PROVIDER_DIAGNOSTICS: OnceLock<RwLock<BTreeMap<String, Vec<ProviderDiagnosticRule>>>> =
@@ -35,30 +33,6 @@ pub(crate) fn unregister_provider_diagnostics(plugin_id: &str) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.remove(plugin_id);
-}
-
-pub(super) struct Diagnostic {
-    pub primary: String,
-    pub cleanup: String,
-    pub truncated: bool,
-}
-
-struct Field(String);
-
-impl Field {
-    fn new() -> Self {
-        Self(String::with_capacity(MAX_FIELD_BYTES))
-    }
-}
-
-impl fmt::Write for Field {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
-        if value.len() > MAX_FIELD_BYTES.saturating_sub(self.0.len()) {
-            return Err(fmt::Error);
-        }
-        self.0.push_str(value);
-        Ok(())
-    }
 }
 
 struct Cause {
@@ -587,77 +561,15 @@ impl<'a> Node<'a> {
     }
 }
 
-struct Walk {
-    result: Diagnostic,
-    remaining: usize,
-}
-
-impl Walk {
-    fn visit(&mut self, node: Node<'_>, branch: Option<&'static str>, prefix: &str) {
-        if self.remaining == 0 {
-            self.result.truncated = true;
-            return;
-        }
-        // Both branches share the existing depth budget; fan-out cannot multiply work.
-        self.remaining -= 1;
-        match node.step() {
-            Step::Next(node) => self.visit(node, branch, prefix),
-            Step::Label(stage, state, source) => {
-                let mut label = Field::new();
-                if write!(label, "{prefix}file.release/{stage}/{state}:").is_err() {
-                    self.result.truncated = true;
-                    return;
-                }
-                self.visit(source, branch, &label.0);
-            }
-            Step::Pair(cause, layer, cleanup) => {
-                self.visit(cause, branch, prefix);
-                self.visit(cleanup, Some(layer), "");
-            }
-            Step::Leaf(cause) => {
-                let mut field = Field::new();
-                let formatted = match branch {
-                    None => write!(field, "{prefix}{cause}"),
-                    Some(layer) => write!(field, "{layer}={prefix}{cause}"),
-                };
-                if formatted.is_err() {
-                    self.result.truncated = true;
-                    return;
-                }
-                match branch {
-                    None => self.result.primary = field.0,
-                    Some(_) => {
-                        let separator = if self.result.cleanup.is_empty() {
-                            ""
-                        } else {
-                            ";"
-                        };
-                        if field.0.len() + separator.len()
-                            > MAX_FIELD_BYTES.saturating_sub(self.result.cleanup.len())
-                        {
-                            self.result.truncated = true;
-                            return;
-                        }
-                        self.result.cleanup.push_str(separator);
-                        self.result.cleanup.push_str(&field.0);
-                    }
-                }
-            }
-        }
-    }
-}
-
 pub(super) fn project(error: &Error) -> Diagnostic {
-    let mut walk = Walk {
-        result: Diagnostic {
-            primary: "diagnostic.truncated".into(),
-            cleanup: String::with_capacity(MAX_FIELD_BYTES),
-            truncated: false,
-        },
-        remaining: MAX_ERROR_DEPTH,
-    };
-    walk.visit(Node::Management(error), None, "");
-    walk.result
+    Diagnostic::project(Node::Management(error), |node| match node.step() {
+        Step::Leaf(cause) => SharedStep::Leaf(cause.to_string().into()),
+        Step::Next(next) => SharedStep::Next(next),
+        Step::Label(stage, state, next) => {
+            SharedStep::Label(format!("file.release/{stage}/{state}:"), next)
+        }
+        Step::Pair(cause, layer, cleanup) => SharedStep::Pair(cause, layer, cleanup),
+    })
 }
 
 #[cfg(test)]
@@ -666,7 +578,10 @@ mod tests {
     use crate::Failure;
     use serde_json::Value;
     use std::{fs, sync::Arc, time::Duration};
-    use weft_host_logging::{ACTIVE_FILE, Counts, Logging, MAX_FIELDS, MAX_RECORD_BYTES};
+    use weft_host_logging::{
+        ACTIVE_FILE, Counts, Logging, MAX_ERROR_DEPTH, MAX_FIELD_BYTES, MAX_FIELDS,
+        MAX_RECORD_BYTES,
+    };
 
     const SECRET: &str = "DIAGNOSTIC_SECRET_Bearer_password=https://credential.invalid/private";
     // Same close deadline as the existing public host-logging contracts.

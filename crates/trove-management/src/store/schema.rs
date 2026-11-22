@@ -13,6 +13,27 @@ const COMMON_TABLES: [&str; 6] = [
     crate::placement::retention::schema::TABLE,
 ];
 
+const MANAGEMENT_SCHEMA_VERSION: i32 = 6;
+
+// Scan, retention and external tables have their own product-specific constraints.
+// The shared schema owns the metadata table and its singleton version row.
+fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::ProductSchema {
+    weft_storage::schema::ProductSchema::new(
+        connection.get_database_backend(),
+        "trove_management_metadata",
+        MANAGEMENT_SCHEMA_VERSION,
+        metadata::Entity,
+        "schema_version",
+    )
+}
+
+fn schema_error(error: weft_storage::StoreError) -> Error {
+    match error {
+        weft_storage::StoreError::Schema => Error::Schema,
+        error => error.into(),
+    }
+}
+
 async fn table_names(connection: &impl ConnectionTrait) -> Result<Vec<String>> {
     let mut query = Query::select();
     if connection.get_database_backend() == DbBackend::Sqlite {
@@ -53,11 +74,15 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
     {
         return Err(Error::Schema);
     }
+    metadata_schema(connection)
+        .validate(connection)
+        .await
+        .map_err(schema_error)?;
     let state = metadata::Entity::find_by_id(1)
         .one(connection)
         .await?
         .ok_or(Error::Schema)?;
-    if state.schema_version != 6 || state.sequence < 0 {
+    if state.sequence < 0 {
         return Err(Error::Schema);
     }
     // Opening an existing layout never repairs missing columns/tables.
@@ -275,9 +300,12 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             crate::placement::retention::schema::check(&tx, Some(&store.node_id)).await?;
             return Ok(());
         }
+        metadata_schema(&tx)
+            .initialize(&tx, &[("sequence", 0i64.into())])
+            .await
+            .map_err(schema_error)?;
         let schema = Schema::new(tx.get_database_backend());
         for table in [
-            schema.create_table_from_entity(metadata::Entity),
             schema.create_table_from_entity(rows::Entity),
             schema.create_table_from_entity(receipt::Entity),
             schema.create_table_from_entity(binding::Entity),
@@ -289,13 +317,6 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
         ] {
             tx.execute(&table).await?;
         }
-        metadata::Entity::insert(metadata::ActiveModel {
-            id: Set(1),
-            schema_version: Set(6),
-            sequence: Set(0),
-        })
-        .exec_without_returning(&tx)
-        .await?;
         for (name, columns, unique) in [
             (
                 "trove_management_identity",
