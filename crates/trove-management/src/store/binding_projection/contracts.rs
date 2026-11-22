@@ -573,7 +573,7 @@ async fn sqlite_complete_hash_query_is_not_limited_to_the_first_binding_page() {
     for n in 1..=129 {
         let mut submit = intent.submit();
         submit.command_id = ordered_command_id(n);
-        let ordinary = management.bind_job(submit.clone()).await.unwrap();
+        let (ordinary, _) = management.bind_job(submit.clone()).await.unwrap();
         assert!(ordinary.placement.is_none());
         management.binding(&submit.command_id).await.unwrap();
     }

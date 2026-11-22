@@ -43,6 +43,7 @@ impl Management {
         }
         admission.execution_capacity(&key.job.command_id)?;
         let execution = Execution {
+            recovered_placement: None,
             done: owned(
                 async move {
                     let (worker, file_use) = work;

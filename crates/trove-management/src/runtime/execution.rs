@@ -11,6 +11,7 @@ pub(super) struct Control {
 }
 
 struct Input {
+    snapshot: Option<JobRecord>,
     start: Start,
     captured: Option<super::capture::Input>,
 }
@@ -19,8 +20,9 @@ impl Management {
     /// Admission owns the complete future, including route acquisition/release.
     /// Credentials are read afresh inside each explicitly requested attempt.
     pub async fn start(&self, request: Start) -> Result<Execution> {
-        self.start_file(request, None, true).await
+        self.start_file(request, None, None, None).await
     }
+
     pub(crate) async fn start_file(
         &self,
         mut request: Start,
@@ -28,7 +30,8 @@ impl Management {
             Arc<dyn crate::placement::PlacementProcessor>,
             weft_core::files::FileUse,
         )>,
-        explicit_start: bool,
+        binding: Option<Binding>,
+        dispatched: Option<(JobRecord, weft_storage::jobs::JobTransfer)>,
     ) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
@@ -53,22 +56,31 @@ impl Management {
         if !request.context_json.is_empty() {
             store::json_context(&request.context_json)?;
         }
-        let binding = self.store.binding(&request.command_id).await?;
+        // The RPC owner chooses when to return. This flag is not an execution selector.
+        request.return_on_admission = false;
+        let binding = match binding {
+            Some(binding) => binding,
+            None => self.store.binding(&request.command_id).await?,
+        };
         if let Some(input) = &captured {
             input.check_binding(&self.store, &binding).await?;
         }
         if binding.placement.is_some() != processor.is_some() {
             return Err(Error::Conflict);
         }
-        let previous = match self
-            .ingest
-            .jobs()
-            .query_with_transfer(&binding.request.key)
-            .await
-        {
-            Ok(job) => Some(job),
-            Err(weft_storage::jobs::JobError::NotFound) => None,
-            Err(error) => return Err(error.into()),
+        let explicit_start = dispatched.is_none();
+        let previous = match dispatched {
+            Some(job) => Some(job),
+            None => match self
+                .ingest
+                .jobs()
+                .query_with_transfer(&binding.request.key)
+                .await
+            {
+                Ok(job) => Some(job),
+                Err(weft_storage::jobs::JobError::NotFound) => None,
+                Err(error) => return Err(error.into()),
+            },
         };
         let published = processor.is_some()
             && previous.as_ref().is_some_and(|(job, _)| {
@@ -119,11 +131,17 @@ impl Management {
             if admission.closed {
                 return Err(Error::Closed);
             }
-            if admission
-                .executions
-                .get(&request.command_id)
-                .is_some_and(|e| e.done.clone().now_or_never().is_none())
+            if let Some(active) = admission.executions.get(&request.command_id)
+                && active.done.clone().now_or_never().is_none()
             {
+                // An explicit retry can race the startup replay of this same
+                // frozen placement. Join its owner before launching any worker.
+                if processor.is_some()
+                    && captured.is_none()
+                    && active.recovered_placement.as_ref() == Some(&request)
+                {
+                    return Ok(active.clone());
+                }
                 return Err(Error::Conflict);
             }
             if captured.is_some()
@@ -139,6 +157,8 @@ impl Management {
             admission.execution_capacity(&request.command_id)?;
             let id = request.command_id.clone();
             let execution = Execution {
+                recovered_placement: (!explicit_start && processor.is_some() && published)
+                    .then(|| request.clone()),
                 done: owned(
                     async move {
                         // This pair is already captured before the owned task's first poll.
@@ -163,6 +183,7 @@ impl Management {
                             plugin,
                             binding,
                             Input {
+                                snapshot: previous.map(|(record, _)| record),
                                 start: request,
                                 captured,
                             },
@@ -235,6 +256,7 @@ impl Management {
         let progress = super::progress::ProgressState::new(&store::job_key(id)?, &store.node_id);
         let retained_progress = progress.clone();
         let execution = Execution {
+            recovered_placement: None,
             done: owned(
                 async move {
                     let binding = store.binding(&command_id).await?;
@@ -268,9 +290,11 @@ async fn run(
     if control.shutdown.is_cancelled() {
         return Err(Error::Closed);
     }
-    // Never select away from this owned SQL operation. A cancellation accepted
-    // while it waits must withdraw the resulting durable job before completion.
-    let snapshot = ingest.submit(binding.request.clone()).await?;
+    let snapshot = match input.snapshot {
+        Some(record) if record.request_digest() == binding.request.digest()? => record,
+        Some(_) => return Err(Error::Conflict),
+        None => ingest.submit(binding.request.clone()).await?,
+    };
     control.progress.durable(&snapshot);
     if snapshot.state() == JobState::Completed {
         return job_wire(&binding, &snapshot);
@@ -285,7 +309,6 @@ async fn run(
     let plugin = plugin.ok_or(Error::Conflict)?;
     if let Some(captured) = input.captured {
         if !matches!(&snapshot, JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0)
-            || snapshot.request_digest() != binding.request.digest()?
         {
             return Err(Error::Conflict);
         }

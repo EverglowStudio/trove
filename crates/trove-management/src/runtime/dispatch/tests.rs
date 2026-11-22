@@ -284,6 +284,7 @@ async fn dropped_submit_and_released_capacity_dispatch_without_another_submit() 
             admission.executions.insert(
                 reservation.clone(),
                 Execution {
+                    recovered_placement: None,
                     done: futures::future::pending().boxed().shared(),
                     cancel: CancellationToken::new(),
                     progress: progress::ProgressState::new(&key, &f.manager.store.node_id),

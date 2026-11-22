@@ -113,12 +113,13 @@ async fn actual_single_input_remux_publishes_one_output_preserves_original_and_r
 /// The test stops after real remux publication and before the placement final
 /// checkpoint, leaving only genuine OriginalReady/Prepared/weft-ingest evidence. This
 /// injects response loss without a production switch or synthetic success row.
-struct LosePublishedResponse {
+struct InterruptRemux {
+    publish_before_interrupt: bool,
     host: Arc<trove_host::TroveHost>,
     service: Arc<trove_host::remote_remux::RemoteRemux>,
 }
 
-impl PlacementProcessor for LosePublishedResponse {
+impl PlacementProcessor for InterruptRemux {
     fn process(
         &self,
         store: ManagementStore,
@@ -128,6 +129,7 @@ impl PlacementProcessor for LosePublishedResponse {
     ) -> BoxFuture<'static, trove_management::Result<()>> {
         let host = self.host.clone();
         let service = self.service.clone();
+        let publish = self.publish_before_interrupt;
         async move {
             let key = placement.intent.key.clone();
             let original = media::original(&host, &key).await;
@@ -183,6 +185,9 @@ impl PlacementProcessor for LosePublishedResponse {
                     },
                 )
                 .await?;
+            if !publish {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+            }
             let RemoteRemuxResult::Ready(ready) =
                 service.remux(request).await.unwrap().wait().await.unwrap()
             else {
@@ -242,7 +247,8 @@ async fn lost_remux_response_recovers_original_derived_job_without_provider_prob
             &intent.key,
             start(&intent.key),
             (
-                Arc::new(LosePublishedResponse {
+                Arc::new(InterruptRemux {
+                    publish_before_interrupt: true,
                     host: h.host.clone(),
                     service: service.clone(),
                 }),
@@ -310,6 +316,125 @@ async fn lost_remux_response_recovers_original_derived_job_without_provider_prob
     );
     assert_eq!(std::fs::read(&h.events).unwrap(), before);
     assert_eq!(fixed.release, ReleaseState::Pending);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned media corpus and real local tools"]
+async fn prepared_without_peer_joins_local_recovery_and_closes_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let _media_guard = media::TEST_LOCK.lock().await;
+    let h = Harness::open(&media::sample()).await;
+    let service = media::tools(&h.host).await;
+    let intent = h
+        .intent(
+            "file",
+            Processing::Mp4StreamCopy {
+                streams: vec![0, 1],
+            },
+        )
+        .await;
+    let key = &intent.key;
+    let manager = h.host.management();
+    manager.submit_placement(intent.clone()).await.unwrap();
+    let guard = h.host.files().files().acquire_use().await.unwrap();
+    let interrupted = manager
+        .start_placement(
+            key,
+            start(key),
+            (
+                Arc::new(InterruptRemux {
+                    publish_before_interrupt: false,
+                    host: h.host.clone(),
+                    service,
+                }),
+                guard,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(interrupted.wait().await.is_err());
+    let ProcessingState::RemuxPrepared { prepared } =
+        manager.store.placement(key).await.unwrap().processing
+    else {
+        panic!("expected the committed prepared recipe");
+    };
+    assert!(matches!(
+        h.host
+            .files()
+            .ingest()
+            .jobs()
+            .query(&prepared.publication.key)
+            .await,
+        Err(weft_storage::jobs::JobError::NotFound)
+    ));
+    assert!(h.host.close().await.is_err());
+
+    let root = h.root.path();
+    let gate = tokio::net::UnixListener::bind(root.join("worker-gate")).unwrap();
+    let wrapper = root.join("local-derive");
+    let python = media::path("WEFT_M10_PYTHON");
+    std::os::unix::fs::symlink(
+        media::path("WEFT_M12_DERIVE_EXECUTABLE"),
+        root.join("derive-bin"),
+    )
+    .unwrap();
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!{}
+import os, pathlib, socket, sys
+root = pathlib.Path(__file__).parent
+with (root / "worker-pids").open("a") as log:
+    print(os.getpid(), file=log)
+try:
+    (root / "first-worker").touch(exist_ok=False)
+except FileExistsError:
+    pass
+else:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate:
+        gate.connect(str(root / "worker-gate"))
+        assert gate.recv(1) == b"!"
+os.execv(root / "derive-bin", [str(root / "derive-bin"), *sys.argv[1:]])
+"#,
+            python.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let reopened = trove_host::TroveHost::open(config(&root.join("host")))
+        .await
+        .unwrap();
+    let remux = reopened
+        .enable_remote_remux(trove_host::remote_remux::TrustedVideoTools {
+            worker_executable: wrapper,
+            ffmpeg: media::path("WEFT_M10_FFMPEG"),
+            ffprobe: media::path("WEFT_M10_FFPROBE"),
+        })
+        .await
+        .unwrap();
+    let (mut first_worker, _) = tokio::time::timeout(CONTROL_TIMEOUT, gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = reopened.execution_placement().unwrap();
+    let observer = placement.run(key, start(key)).await.unwrap();
+    first_worker.write_all(b"!").await.unwrap();
+    observer.wait().await.unwrap();
+    let done = placement.snapshot(key).await.unwrap();
+    let output = done.artifact().unwrap();
+    assert_eq!(output.output.publication, prepared.publication);
+    assert!(!output.remux.as_ref().unwrap().reused);
+    assert!(
+        std::fs::read_to_string(root.join("worker-pids"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 2
+    );
+    remux.close().await.unwrap();
     reopened.close().await.unwrap();
 }
 

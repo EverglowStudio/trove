@@ -80,6 +80,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
     let progress = ProgressState::new(&input.job, "node");
     let (release, route_finished) = tokio::sync::oneshot::channel::<()>();
     let execution = Execution {
+        recovered_placement: None,
         done: owned(
             async move {
                 route_finished.await.unwrap();
@@ -143,6 +144,7 @@ async fn slow_reader_coalesces_and_a_new_execution_cannot_rewrite_an_old_stream(
     let progress = ProgressState::new(&first.job, "node");
     let (finish, finished) = tokio::sync::oneshot::channel();
     let execution = Execution {
+        recovered_placement: None,
         done: async move { finished.await.unwrap() }.boxed().shared(),
         cancel: CancellationToken::new(),
         progress: progress.clone(),

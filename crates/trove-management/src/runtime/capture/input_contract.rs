@@ -98,7 +98,7 @@ async fn put_source(store: &ManagementStore, source: &Source, expected_revision:
 
 async fn bind(store: &ManagementStore, source: &Source) -> Binding {
     let command_id = id();
-    let original = store
+    let (original, _) = store
         .bind_job(Submit {
             start: Some(false),
             command_id: command_id.clone(),

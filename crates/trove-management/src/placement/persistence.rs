@@ -20,8 +20,7 @@ impl Management {
             .map_err(|error| crate::Failure::record(error, "cancel_placement"))?;
         self.cancel(&key.job.command_id).await
     }
-    /// Freeze the original file binding and placement in one transaction, then
-    /// idempotently submit exactly that pinned weft-ingest request. No provider is run.
+    /// Freeze the binding, placement and idempotent ingest submission in one transaction.
     pub async fn submit_placement(&self, intent: PlacementIntent) -> Result<PlacementSnapshot> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -31,7 +30,6 @@ impl Management {
             .store
             .bind_file_job(intent.submit(), Some(intent))
             .await?;
-        self.ingest.submit(binding.request.clone()).await?;
         binding.placement.ok_or(Error::Schema)
     }
 
@@ -42,11 +40,12 @@ impl Management {
         start: crate::api::Start,
         processor: (Arc<dyn PlacementProcessor>, weft_core::files::FileUse),
     ) -> Result<crate::Execution> {
-        let placement = self.store.placement(key).await?;
-        if placement.intent.key.job.command_id != start.command_id {
+        let binding = self.store.placement_binding(key).await?;
+        if binding.request.key.command_id != start.command_id {
             return Err(Error::Conflict);
         }
-        self.start_file(start, Some(processor), true).await
+        self.start_file(start, Some(processor), Some(binding), None)
+            .await
     }
 }
 
@@ -54,12 +53,18 @@ impl ManagementStore {
     /// Fence a new processing attempt against the frozen Source revision.
     /// Recovery of an already published artifact does not call this entry.
     pub async fn require_placement_source(&self, key: &PlacementKey) -> Result<()> {
-        self.placement(key).await?;
-        let binding = self.binding(&key.job.command_id).await?;
+        let binding = self.placement_binding(key).await?;
         self.check_placement_source(&binding).await
     }
 
     pub async fn placement(&self, key: &PlacementKey) -> Result<PlacementSnapshot> {
+        self.placement_binding(key)
+            .await?
+            .placement
+            .ok_or(Error::Conflict)
+    }
+
+    async fn placement_binding(&self, key: &PlacementKey) -> Result<store::Binding> {
         key.validate()?;
         if key.execution_node_id != self.node_id {
             return Err(Error::Conflict);
@@ -70,7 +75,7 @@ impl ManagementStore {
         if &placement.intent.key != key {
             return Err(Error::Conflict);
         }
-        Ok(placement.clone())
+        Ok(binding)
     }
 
     /// Check immediately inside the original admitted future, before any new

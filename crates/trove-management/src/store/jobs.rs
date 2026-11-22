@@ -2,7 +2,7 @@ use super::{entities::binding, *};
 use sea_orm::ActiveModelTrait;
 use weft_storage::{
     items::ItemSpaceKey,
-    jobs::{JobKey as DurableKey, SubmitJob},
+    jobs::{JobKey as DurableKey, JobRecord, SubmitJob},
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -55,14 +55,24 @@ pub(crate) fn job_key(command_id: &str) -> Result<DurableKey> {
 }
 impl ManagementStore {
     /// Persist the product binding and its ingest submission in one transaction.
-    pub(crate) async fn bind_job(&self, submit: Submit) -> Result<Binding> {
-        self.bind_file_job(submit, None).await
+    pub(crate) async fn bind_job(&self, submit: Submit) -> Result<(Binding, JobRecord)> {
+        self.bind_submission(submit, None).await
     }
     pub(crate) async fn bind_file_job(
         &self,
-        mut submit: Submit,
+        submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
     ) -> Result<Binding> {
+        self.bind_submission(submit, placement)
+            .await
+            .map(|(binding, _)| binding)
+    }
+
+    async fn bind_submission(
+        &self,
+        mut submit: Submit,
+        placement: Option<crate::placement::PlacementIntent>,
+    ) -> Result<(Binding, JobRecord)> {
         let key = job_key(&submit.command_id)?;
         uuid(&submit.source_id)?;
         text(&submit.artifact, 256)?;
@@ -196,7 +206,7 @@ impl ManagementStore {
                 self.job_budget,
             )
             .await
-            .map(|_| binding)
+            .map(|record| (binding, record))
             .map_err(Error::from),
             Err(error) => Err(error),
         };

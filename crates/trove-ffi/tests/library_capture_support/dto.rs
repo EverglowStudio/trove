@@ -56,6 +56,7 @@ fn transfer(outcome: host::Outcome) -> host::Transfer {
             remote_id: Some("remote".into()),
             mapping: Some(mapping()),
             ready: None,
+            progress: None,
             failure: None,
         }),
     }

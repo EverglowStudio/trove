@@ -31,7 +31,7 @@ pub(super) async fn run(
                     }
                     let attempt = async {
                         let binding = manager.store.binding(&id).await?;
-                        dispatch(&manager, &binding, &mut pending).await
+                        dispatch(&manager, &binding, None, &mut pending).await
                     }.await;
                     if let Err(error) = attempt {
                         Failure::record(error, "retry_job_admission");
@@ -43,11 +43,11 @@ pub(super) async fn run(
                 match command {
                     Command::Submit(input, reply) => {
                         let result = async {
-                            let binding = manager.store.bind_job(input).await?;
+                            let (binding, record) = manager.store.bind_job(input).await?;
                             if binding.start_on_submit {
-                                dispatch(&manager, &binding, &mut pending).await?;
+                                dispatch(&manager, &binding, Some(&record), &mut pending).await?;
                             }
-                            manager.job(&binding.request.key.command_id).await
+                            manager.job_receipt(&binding, &record)
                         }.await;
                         let _ = reply.send(result);
                     }
@@ -79,7 +79,7 @@ async fn recover(
                 if plugin.map_or(binding.placement.is_some(), |plugin| {
                     plugin == binding.request.plugin_id
                 }) {
-                    dispatch(manager, &binding, pending).await?;
+                    dispatch(manager, &binding, None, pending).await?;
                 }
                 Ok(())
             }
@@ -94,6 +94,7 @@ async fn recover(
 async fn dispatch(
     manager: &Management,
     binding: &Binding,
+    submitted: Option<&JobRecord>,
     pending: &mut BTreeSet<String>,
 ) -> Result<()> {
     let Some(start) = &binding.recovery_start else {
@@ -110,7 +111,21 @@ async fn dispatch(
     {
         return Ok(());
     }
-    let JobRecord::Full(snapshot) = manager.ingest.jobs().query(&binding.request.key).await? else {
+    // An unclaimed initial row has no transfer history. Readmission restores
+    // the actual counters and state from a single versioned row.
+    let previous = match submitted {
+        Some(record @ JobRecord::Full(job)) if job.attempt == 0 && job.revision == 1 => {
+            (record.clone(), weft_storage::jobs::JobTransfer::default())
+        }
+        _ => {
+            manager
+                .ingest
+                .jobs()
+                .query_with_transfer(&binding.request.key)
+                .await?
+        }
+    };
+    let JobRecord::Full(snapshot) = &previous.0 else {
         return Ok(());
     };
     if snapshot.paused_by_user {
@@ -153,7 +168,15 @@ async fn dispatch(
     } else {
         None
     };
-    match manager.start_file(start.clone(), processor, false).await {
+    match manager
+        .start_file(
+            start.clone(),
+            processor,
+            Some(binding.clone()),
+            Some(previous),
+        )
+        .await
+    {
         Ok(_) => Ok(()),
         Err(Error::Capacity) => {
             pending.insert(id.to_owned());

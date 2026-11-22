@@ -37,6 +37,7 @@ use weft_storage::Store;
 /// Shared observation of one owned execution. Dropping it never drops the work.
 #[derive(Clone)]
 pub struct Execution {
+    recovered_placement: Option<Start>,
     done: Completion<Job>,
     cancel: CancellationToken,
     progress: progress::ProgressState,
@@ -360,13 +361,17 @@ impl Management {
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         let binding = self.store.binding(command_id).await?;
         let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
-        let mut value = job_wire(&binding, &snapshot)?;
+        self.job_receipt(&binding, &snapshot)
+    }
+
+    fn job_receipt(&self, binding: &Binding, snapshot: &JobRecord) -> Result<Job> {
+        let mut value = job_wire(binding, snapshot)?;
         if let Some(execution) = self
             .admission
             .lock()
             .expect("management admission")
             .executions
-            .get(command_id)
+            .get(&binding.request.key.command_id)
             && let Some(Err(failure)) = execution.done.clone().now_or_never()
         {
             value.error_id = Some(failure.id);
