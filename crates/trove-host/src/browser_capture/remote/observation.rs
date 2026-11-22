@@ -3,56 +3,81 @@ use weft_core::items::{GetItem, ItemChildrenAnchor, ItemContentKind, LocalFileSt
 
 impl Remote {
     pub(super) async fn observe(&self, id: &str) -> Result<()> {
-        tokio::time::timeout(OBSERVATION_WINDOW, self.observe_until_settled(id))
-            .await
-            .map_err(|_| {
-                Error::from(connectrpc::ConnectError::deadline_exceeded(
-                    "capture observation window ended; query the same command",
-                ))
-            })?
-    }
-
-    async fn observe_until_settled(&self, id: &str) -> Result<()> {
         let transfer = self.transfer(id)?;
         let key = api::JobKey {
-            command_id: transfer.command_id,
+            command_id: transfer.command_id.clone(),
+            workspace_id: Some(self.destination.workspace_id.clone()),
             ..Default::default()
         };
+        let lifetime = self.client.lifetime();
+        let mut stream = self
+            .call(PairedJobWatch::open(&self.rpc, key.clone()))
+            .await?;
+        let mut settled = None;
         loop {
-            let job = self.call(self.rpc.get_job(key.clone())).await?.into_owned();
-            self.record_job(id, job.clone())?;
-            if matches!(
-                job.state.as_str(),
-                "completed" | "cancelled" | "paused" | "failed"
-            ) || job.error_id.is_some()
-            {
-                // GetJob is a SQL snapshot, not an execution-cleanup join. WaitJob
-                // retains the server's typed failure instead of flattening it.
-                let settled = self
-                    .call(self.rpc.wait_job(key.clone()))
-                    .await?
-                    .into_owned();
-                self.record_job(id, settled.clone())?;
-                let ready = if settled.state == "completed" {
-                    Some(self.ready(id, &settled).await?)
-                } else {
-                    None
-                };
-                self.update(id, |t| {
-                    let remote = t.remote.as_mut().expect("remote transfer");
-                    remote.stage = RemoteStage::Settled;
-                    remote.ready = ready;
-                    t.outcome = Some(Outcome::Job(Box::new(settled)));
-                });
-                return Ok(());
-            }
-            let lifetime = self.client.lifetime();
-            tokio::select! { biased;
+            let update = tokio::select! { biased;
                 _ = self.stop.cancelled() => return Err(connectrpc::ConnectError::canceled("capture observation closed").into()),
                 _ = lifetime.cancelled() => return Err(connectrpc::ConnectError::canceled("borrowed Library client closed").into()),
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                update = stream.message() => update?,
+            };
+            let Some(update) = update else { break };
+            if update.command_id != transfer.command_id
+                || update.execution_node_id != self.node
+                || settled.is_some()
+            {
+                return Err(Error::Invalid(
+                    "NAS returned an unexpected capture progress frame",
+                ));
             }
+            match &update.result {
+                Some(api::job_progress::Result::Job(job)) => settled = Some((**job).clone()),
+                Some(api::job_progress::Result::Failure(code)) => {
+                    let code = connectrpc::ErrorCode::from_grpc_code(code.to_i32() as u32)
+                        .ok_or(Error::Invalid("NAS returned an invalid capture error code"))?;
+                    let id = update
+                        .error_id
+                        .as_deref()
+                        .ok_or(Error::Invalid("NAS omitted the capture error identity"))?;
+                    return Err(connectrpc::ConnectError::new(
+                        code,
+                        format!("operation failed; error_id={id}"),
+                    )
+                    .into());
+                }
+                None if update.state == api::TaskState::Unobserved => {
+                    // A query after host restart can only see the durable job record.
+                    let job = self.call(self.rpc.get_job(key.clone())).await?.into_owned();
+                    if !matches!(
+                        job.state.as_str(),
+                        "completed" | "cancelled" | "paused" | "failed"
+                    ) {
+                        return Err(connectrpc::ConnectError::unavailable(
+                            "capture execution is not currently observed",
+                        )
+                        .into());
+                    }
+                    settled = Some(job);
+                }
+                None => {}
+            }
+            self.update(id, |t| {
+                t.remote.as_mut().expect("remote transfer").progress = Some(update)
+            });
         }
+        let job = settled.ok_or(Error::Invalid("capture progress ended before settlement"))?;
+        self.record_job(id, job.clone())?;
+        let ready = if job.state == "completed" {
+            Some(self.ready(id, &job).await?)
+        } else {
+            None
+        };
+        self.update(id, |t| {
+            let remote = t.remote.as_mut().expect("remote transfer");
+            remote.stage = RemoteStage::Settled;
+            remote.ready = ready;
+            t.outcome = Some(Outcome::Job(Box::new(job)));
+        });
+        Ok(())
     }
 
     pub(super) fn record_job(&self, id: &str, job: Job) -> Result<()> {

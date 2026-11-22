@@ -583,19 +583,31 @@ impl ManagementService for Rpc {
         request: ServiceRequest<'_, Start>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
         (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let admission_receipt = request
+            .return_on_admission
+            .then(|| request.command_id.clone());
         let execution = self
-            .finish(
-                "start_job",
-                self.management.start(request.to_owned_message()),
-            )
+            .finish("start_job", self.management.start(request))
             .await?
             .body;
+        if let Some(command) = admission_receipt {
+            return self
+                .finish("start_job", self.management.job(&command))
+                .await;
+        }
         execution
             .wait()
             .await
             .map(Response::new)
             .map_err(|e| e.connect_error())
     }
+    unary!(
+        pause_job,
+        JobKey,
+        Job,
+        |m: Arc<Management>, r: JobKey| async move { m.pause(&r.command_id).await }
+    );
     async fn wait_job<'a>(
         &'a self,
         context: RequestContext,
@@ -640,12 +652,21 @@ impl ManagementService for Rpc {
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<connectrpc::ServiceStream<impl Encodable<JobProgress> + Send + use<>>> {
         (self.authorize)(&context)?;
-        let command_id = request.to_owned_message().command_id;
+        let key = request.to_owned_message();
         let stream = self
-            .finish(
-                "watch_job_progress",
-                self.management.watch_progress(&command_id),
-            )
+            .finish("watch_job_progress", async {
+                if let Some(workspace_id) = key.workspace_id {
+                    let space = weft_storage::items::ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id,
+                    };
+                    self.management
+                        .watch_workspace_progress(&key.command_id, &space)
+                        .await
+                } else {
+                    self.management.watch_progress(&key.command_id).await
+                }
+            })
             .await?
             .body;
         Response::stream_ok(futures::stream::unfold(stream, |mut stream| async move {

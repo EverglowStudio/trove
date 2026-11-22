@@ -1,10 +1,12 @@
 mod scans;
+pub(crate) mod scheduler;
 pub use scans::ScanExecution;
 mod browser_credentials;
 mod capture;
 mod controls;
 pub(crate) mod execution;
 mod external;
+mod processing;
 mod progress;
 #[path = "placement/release/admission.rs"]
 mod release_admission;
@@ -111,6 +113,8 @@ struct RegisteredPlugin {
 /// and finally its single logging owner.
 pub struct Management {
     pub store: ManagementStore,
+    processing: Arc<processing::ProcessingQueue>,
+    scheduler: Mutex<Option<Completion<()>>>,
     platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
     host: Arc<Host>,
@@ -134,6 +138,8 @@ impl Management {
     ) -> Self {
         Self {
             store,
+            scheduler: Mutex::new(None),
+            processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
             ingest,
             host,
@@ -203,7 +209,9 @@ impl Management {
             },
         );
         drop(plugins);
-        self.store.notify_storage_changed().await?;
+        if let Err(error) = self.activate_plugin(&result.plugin_id).await {
+            return Error::combine(Err(error), self.remove_plugin(&result.plugin_id).await);
+        }
         Ok(result)
     }
     /// Attach a handle already registered by host without owning another host.
@@ -243,7 +251,7 @@ impl Management {
         }
         crate::error::register_provider_diagnostics(&id, metadata.diagnostics.clone());
         plugins.insert(
-            id,
+            id.clone(),
             RegisteredPlugin {
                 handle: plugin,
                 browser_credentials,
@@ -251,6 +259,17 @@ impl Management {
             },
         );
         drop(plugins);
+        if let Err(error) = self.activate_plugin(&id).await {
+            self.plugins.lock().await.remove(&id);
+            crate::error::unregister_provider_diagnostics(&id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn activate_plugin(&self, id: &str) -> Result<()> {
+        self.recover_plugin(id).await?;
+        self.store.schedule_changed.notify_one();
         self.store.notify_storage_changed().await
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
@@ -302,9 +321,94 @@ impl Management {
             return Err(Error::Closed);
         }
         let binding = self.store.bind_job(input).await?;
-        let snapshot = self.ingest.submit(binding.request.clone()).await?;
-        job_wire(&binding, &snapshot)
+        let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
+        if binding.start_on_submit && snapshot.state() == JobState::Pending {
+            self.start_requested(&binding).await?;
+        }
+        self.job(&binding.request.key.command_id).await
     }
+    async fn start_requested(&self, binding: &Binding) -> Result<()> {
+        let id = &binding.request.key.command_id;
+        if self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(id)
+            .is_some_and(|e| e.done.clone().now_or_never().is_none())
+        {
+            return Ok(());
+        }
+        if !self
+            .plugins
+            .lock()
+            .await
+            .contains_key(&binding.request.plugin_id)
+        {
+            return Ok(());
+        }
+        let start = binding.recovery_start.clone().unwrap_or_else(|| Start {
+            command_id: id.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(if binding.request.plugin_id == "weft.local-import" {
+                    route_choice::Selection::Local(true)
+                } else {
+                    route_choice::Selection::Direct(true)
+                }),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        });
+        match self.start_file(start, None, false).await {
+            Err(Error::Conflict)
+                if self
+                    .admission
+                    .lock()
+                    .expect("management admission")
+                    .executions
+                    .contains_key(id) =>
+            {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
+    async fn recover_plugin(&self, plugin: &str) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let page = self.store.binding_ids(&after, 128).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after.clone_from(last);
+            for id in page {
+                let binding = self.store.binding(&id).await?;
+                if binding.request.plugin_id != plugin
+                    || binding.placement.is_some()
+                    || !(binding.start_on_submit || binding.recovery_start.is_some())
+                {
+                    continue;
+                }
+                if let JobRecord::Full(snapshot) =
+                    self.ingest.jobs().query(&binding.request.key).await?
+                    && !snapshot.paused_by_user
+                    && matches!(snapshot.state, JobState::Pending | JobState::Paused)
+                {
+                    self.start_requested(&binding).await?;
+                }
+            }
+        }
+    }
+
+    pub async fn pause(&self, id: &str) -> Result<Job> {
+        let binding = self.store.binding(id).await?;
+        let record = self.ingest.pause_by_user(&binding.request.key).await?;
+        job_wire(&binding, &record)
+    }
+
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         let binding = self.store.binding(command_id).await?;
         let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
@@ -492,6 +596,14 @@ impl Management {
         };
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
+        let scheduler = self
+            .scheduler
+            .lock()
+            .expect("subscription scheduler")
+            .clone();
+        if let Some(scheduler) = scheduler {
+            let _ = scheduler.await;
+        }
         self.close_scans().await;
         self.close_external().await;
         self.close_retentions().await;
@@ -584,6 +696,7 @@ fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
     };
     match record {
         JobRecord::Full(snapshot) => {
+            value.paused_by_user = snapshot.paused_by_user;
             value.attempt = Some(snapshot.attempt);
             value.revision = Some(snapshot.revision);
             value.targets = snapshot.targets;

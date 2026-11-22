@@ -45,6 +45,7 @@ pub struct ManagementStore {
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
     job_budget: JobBudget,
+    pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 impl ManagementStore {
     /// Check the current product schema, record/intent envelopes and SQL
@@ -83,6 +84,7 @@ impl ManagementStore {
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
             owner: None,
+            schedule_changed: Default::default(),
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
@@ -115,6 +117,7 @@ impl ManagementStore {
     ) -> Result<Self> {
         let this = Self {
             owner: None,
+            schedule_changed: Default::default(),
             job_budget,
             connection: store.connection().clone(),
             node_id: store.identity().await?,
@@ -185,6 +188,16 @@ impl ManagementStore {
                 .is_some_and(|record| matches!(&record.value, Some(record::Value::Account(_))))
         {
             self.notify_storage_changed().await?;
+        }
+        if !receipt.duplicate
+            && receipt.record.as_option().is_some_and(|r| {
+                matches!(
+                    r.value,
+                    Some(record::Value::Subscription(_) | record::Value::Association(_))
+                )
+            })
+        {
+            self.schedule_changed.notify_one();
         }
         Ok(receipt)
     }
@@ -276,7 +289,19 @@ impl ManagementStore {
         }
         let sequence = state.sequence.checked_add(1).ok_or(Error::Capacity)?;
         value.revision = command.expected_revision + 1;
+        let due = match &value.value {
+            Some(record::Value::Subscription(sub)) if sub.enabled => Some(
+                old.as_ref()
+                    .and_then(|r| r.next_check_at_ms)
+                    .unwrap_or_else(|| {
+                        sub.first_check_at_ms
+                            .unwrap_or_else(crate::runtime::scheduler::now_ms)
+                    }),
+            ),
+            _ => None,
+        };
         let model = rows::ActiveModel {
+            next_check_at_ms: Set(due),
             id: Set(identity.id),
             kind: Set(identity.kind.into()),
             workspace: Set(identity.workspace),
@@ -290,11 +315,28 @@ impl ManagementStore {
         rows::Entity::insert(model)
             .on_conflict(
                 OnConflict::column(rows::Column::Id)
-                    .update_columns([rows::Column::Revision, rows::Column::Payload])
+                    .update_columns([
+                        rows::Column::Revision,
+                        rows::Column::Payload,
+                        rows::Column::NextCheckAtMs,
+                    ])
                     .to_owned(),
             )
             .exec_without_returning(tx)
             .await?;
+        if let Some(record::Value::Association(association)) = &value.value
+            && association.enabled
+        {
+            rows::Entity::update_many()
+                .col_expr(
+                    rows::Column::NextCheckAtMs,
+                    Expr::val(crate::runtime::scheduler::now_ms()),
+                )
+                .filter(rows::Column::Id.eq(&association.subscription_id))
+                .filter(rows::Column::NextCheckAtMs.is_not_null())
+                .exec(tx)
+                .await?;
+        }
         if let Some(record::Value::Account(account)) = &value.value {
             private_ensure_scope_in(
                 tx,

@@ -98,6 +98,11 @@ pub(super) fn record(value: &mut Record) -> Result<Identity> {
             identity.remote_key = Some(blake3::hash(v.remote_id.as_bytes()).to_hex().to_string());
         }
         record::Value::Subscription(v) => {
+            if v.check_interval_seconds == Some(0)
+                || v.first_check_at_ms.is_some_and(|time| time < 0)
+            {
+                return Err(Error::Invalid("invalid subscription schedule"));
+            }
             uuid(&v.id)?;
             text(&v.workspace_id, 256)?;
             text(&v.label, 512)?;

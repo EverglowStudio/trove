@@ -3,9 +3,13 @@
 mod execution;
 mod failure;
 mod operation;
+#[cfg(not(target_os = "ios"))]
+mod prepared;
 mod rpc;
 mod tools;
 mod verify;
+#[cfg(not(target_os = "ios"))]
+pub(crate) use tools::producer;
 
 pub use failure::host_error;
 pub use operation::RemoteRemuxRun;
@@ -26,7 +30,7 @@ type Result<T> = std::result::Result<T, PreviewFailure>;
 type Startup = weft_core::task::Owned<Result<CheckedTools>>;
 type Close = weft_core::task::Owned<Result<()>>;
 
-/// One active operation and one retained terminal; no pending work queue.
+/// A single media worker with 32 waiting operations and the latest terminal receipt.
 pub struct RemoteRemux {
     owner: Arc<Owner>,
     ingest: Arc<IngestRuntime>,
@@ -99,6 +103,24 @@ impl RemoteRemux {
         rpc::register(self.clone(), router)
     }
 
+    /// Placement can pin the configured producer before admission. The remux
+    /// operation itself probes the exact source and validates every stream.
+    pub(crate) async fn local_request(
+        &self,
+        source: VideoSourceRequest,
+        streams: Vec<u32>,
+    ) -> Result<RemuxRequest> {
+        let request = RemuxRequest {
+            source,
+            expected_producer: self.startup.clone().await?.producer,
+            streams,
+        };
+        request
+            .validate()
+            .map_err(|_| failure(Code::InvalidInput))?;
+        Ok(request)
+    }
+
     pub async fn probe(&self, request: VideoSourceRequest) -> Result<RemoteRemuxRun> {
         self.prepare(RemoteRemuxRequest::Probe(request)).await
     }
@@ -159,7 +181,7 @@ impl RemoteRemux {
     pub fn begin_close(&self) {
         let mut state = self.state.lock().expect("remux admission");
         state.closing = true;
-        if let Some(active) = &state.active {
+        for active in &state.active {
             active.stop.cancel();
         }
     }
@@ -175,7 +197,7 @@ impl RemoteRemux {
         }
         state.closing = true;
         let active = state.work_for_close();
-        if let Some(active) = &active {
+        for active in &active {
             active.stop.cancel();
         }
         let startup = self.startup.clone();

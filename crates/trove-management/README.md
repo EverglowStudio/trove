@@ -309,7 +309,7 @@ remain required. They do not establish actual MV3 permission or NAS acceptance.
 Create the existing platform services once. Pass the **same database and node**
 to every service; the product store borrows the platform pool and does not close
 it. Provision PostgreSQL through the platform's explicit entry point.
-`ManagementStore::open` initializes Management schema **7**, including the local
+`ManagementStore::open` initializes Management schema **8**, including the local
 browser-watch table and durable UUIDv7 reservations for mount and import
 identities, on the platform Store with account-private storage.
 These are separate version checks. Existing incomplete or older layouts are
@@ -368,13 +368,19 @@ changes wake that owner's observers without starting another worker or pool.
 | `management.store.mutate(api::Mutation)` | Canonical nonnil UUID identities; create at revision zero, otherwise exact revision. Same command/input returns its original receipt; changed input conflicts. |
 | `get`, `lookup_remote`, `list`, `changes` | Fixed account/source/subscription/association records, provider remote-identity lookup and live keyset pages of 1–128 records. |
 | `put_credential`, `resolve_credential`, `restore_credential`, `delete_credential`, `credential_state` | Same-database private projection with exact local revision and command UUID. Content changes advance revision; canonical no-ops do not. Public status contains phase/sync metadata, never the bounded 64 KiB payload. |
-| `submit(api::Submit)` | Atomically freezes the product source/association intent, then explicitly dispatches to real `IngestRuntime::submit`. An interrupted dispatch leaves a replayable intent, not a successful ingest result. |
+| `submit(api::Submit)` | Commits the product source/association intent, ingest job and start policy in one transaction. Omitted `start` means true. Use false to defer dispatch until Start supplies its route and account. |
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
-| `Execution::wait`, `wait`, `job`, `jobs`, `cancel` | Real weft-ingest attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed weft-ingest submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
+| `Execution::wait`, `wait`, `job`, `jobs`, `pause`, `cancel` | Real weft-ingest attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed weft-ingest submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
 | `mappings(api::MappingPage)` | Pages weft-ingest's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
 | `resolve_local_source(api::ResolveLocal)` | Calls real `weft.local-import` resolve with an empty target and `{"root":"/absolute/path"}` to persist the plugin's stable target ID. |
 | `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
 | `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. While running, the returned status also requests a shared diagnostic snapshot through this logger's dispatch. |
+
+Management uses one timer and a min-heap of subscription deadlines. An enabled
+association makes its subscription due immediately. A check uses a stable
+command ID for each association and occurrence. On registration the host
+resumes eligible pending and interrupted jobs. A user pause persists until a
+manual Start. Transient captured-input credentials remain outside recovery.
 
 Records contain business identities only. The change journal replays typed
 business commands through `mutate`; a consumer advances its own change cursor

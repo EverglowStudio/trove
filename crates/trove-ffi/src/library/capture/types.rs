@@ -212,6 +212,7 @@ pub struct CaptureRemoteObservation {
     pub remote_id: Option<String>,
     pub mapping: Option<CaptureMapping>,
     pub ready: Option<CaptureReadyFile>,
+    pub progress: Option<crate::library::LibraryJobProgress>,
     pub failure: Option<CaptureError>,
 }
 

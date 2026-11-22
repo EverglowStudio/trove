@@ -114,6 +114,7 @@ impl Fixture {
         let command_id = id();
         management
             .submit(Submit {
+                start: Some(false),
                 command_id: command_id.clone(),
                 source_id,
                 artifact: plugin.manifest().artifact.clone(),

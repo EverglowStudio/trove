@@ -24,7 +24,7 @@ pub(super) struct CheckedTools {
     pub identity: ToolIdentity,
     pub producer: VideoProducer,
     #[cfg(not(target_os = "ios"))]
-    worker_sha256: [u8; 32],
+    worker_digest: blake3::Hash,
 }
 
 impl TrustedVideoTools {
@@ -62,7 +62,7 @@ impl TrustedVideoTools {
             paths,
             identity,
             producer,
-            worker_sha256: before,
+            worker_digest: before,
         })
     }
 }
@@ -73,14 +73,14 @@ impl CheckedTools {
     pub(super) async fn revalidate(&self) -> Result<()> {
         let expected = self.clone();
         tokio::task::spawn_blocking(move || {
-            if worker_hash(&expected.executable)? != expected.worker_sha256 {
+            if worker_hash(&expected.executable)? != expected.worker_digest {
                 return Err(failure(Code::VersionChanged));
             }
             let actual = weft_media_derive::inspect_tools(&expected.paths)
                 .map_err(super::failure::derivation)?
                 .video;
             if actual.as_ref() != Some(&expected.identity)
-                || worker_hash(&expected.executable)? != expected.worker_sha256
+                || worker_hash(&expected.executable)? != expected.worker_digest
             {
                 return Err(failure(Code::VersionChanged));
             }
@@ -97,7 +97,7 @@ impl CheckedTools {
 }
 
 #[cfg(not(target_os = "ios"))]
-fn producer(identity: &ToolIdentity) -> Result<VideoProducer> {
+pub(crate) fn producer(identity: &ToolIdentity) -> Result<VideoProducer> {
     let ToolIdentity::Ffmpeg { ffmpeg, ffprobe } = identity else {
         return Err(failure(Code::Unsupported));
     };
@@ -120,8 +120,7 @@ fn producer(identity: &ToolIdentity) -> Result<VideoProducer> {
 }
 
 #[cfg(not(target_os = "ios"))]
-fn worker_hash(path: &std::path::Path) -> Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
+fn worker_hash(path: &std::path::Path) -> Result<blake3::Hash> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut file = std::fs::File::open(path).map_err(|_| failure(Code::Io))?;
     let before = file.metadata().map_err(|_| failure(Code::Io))?;
@@ -132,7 +131,7 @@ fn worker_hash(path: &std::path::Path) -> Result<[u8; 32]> {
     if before.len() > weft_media_derive::MAX_SOURCE_BYTES {
         return Err(failure(Code::Busy));
     }
-    let mut digest = Sha256::new();
+    let mut digest = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0_u64;
     loop {
@@ -158,5 +157,5 @@ fn worker_hash(path: &std::path::Path) -> Result<[u8; 32]> {
     {
         return Err(failure(Code::VersionChanged));
     }
-    Ok(digest.finalize().into())
+    Ok(digest.finalize())
 }

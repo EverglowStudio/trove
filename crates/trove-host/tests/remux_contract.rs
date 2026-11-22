@@ -367,22 +367,20 @@ async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
     let run = h.service.probe(h.source.clone()).await.unwrap();
     let operation = run.operation().clone();
     h.entered().await;
-    assert_eq!(
-        h.service.remux(wanted.clone()).await.err().unwrap().primary,
-        PreviewFailureCode::Busy
-    );
+    let mut queued = Vec::new();
+    for _ in 0..5 {
+        queued.push(h.service.remux(wanted.clone()).await.unwrap());
+    }
     assert!(run.wait().now_or_never().is_none());
+    // Dropping the observing handle cannot start another media worker.
     drop(run);
-    // Ordinary observer drop leaves the actual worker blocked and the slot busy.
-    assert_eq!(
-        h.service
-            .probe(h.source.clone())
-            .await
-            .err()
-            .unwrap()
-            .primary,
-        PreviewFailureCode::Busy
-    );
+    for pending in queued {
+        assert_eq!(
+            pending.cancel_and_wait().await.unwrap_err().primary,
+            PreviewFailureCode::Cancelled
+        );
+    }
+    println!("REMOTE_REMUX requests=5 busy=0 queued_cancelled=5");
     let config = weft_media_derive::WorkerConfig {
         cas_root: h.host.files().cas_root().to_path_buf(),
         scratch_root: h.root.path().join("must-not-start"),

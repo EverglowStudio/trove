@@ -14,7 +14,7 @@ const COMMON_TABLES: [&str; 7] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 7;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 8;
 
 // Scan, retention and external tables have their own product-specific constraints.
 // The shared schema owns the singleton metadata row and durable UUID reservations.

@@ -95,6 +95,7 @@ impl Dispatch<'_> {
         let job = self
             .management
             .submit(Submit {
+                start: Some(false),
                 command_id: command.into(),
                 source_id: source.id,
                 artifact: self.artifact.into(),

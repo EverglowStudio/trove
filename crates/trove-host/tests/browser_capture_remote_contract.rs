@@ -30,7 +30,7 @@ use browser_capture_remote_support::*;
 use std::sync::atomic::Ordering;
 use trove_host::{
     Error,
-    browser_capture::{BrowserCapture, Outcome, RemoteConfig, RemoteStage},
+    browser_capture::{BrowserCapture, Outcome, RemoteConfig},
 };
 use trove_management::api::*;
 use weft_core::{ErrorCode, client::Client, items::*};
@@ -214,7 +214,7 @@ async fn direct_nas_capture_keeps_one_command_ready_authority_and_detached_execu
 
     local_close_does_not_cancel(&client, &rpc).await;
     borrowed_client_close_does_not_cancel(&input, &nas, &rpc).await;
-    start_deadline_and_dropped_query_keep_the_original_command(&client, &rpc).await;
+    stream_lives_past_three_minutes_on_the_capture_clock(&client, &rpc).await;
     explicit_cancel(&client).await;
     remote_window_never_evicts_the_original_receipts(&client).await;
 
@@ -339,7 +339,7 @@ async fn borrowed_client_close_does_not_cancel(input: &Input, nas: &runtime::Nas
     media.close().await;
 }
 
-async fn start_deadline_and_dropped_query_keep_the_original_command(client: &Client, rpc: &Rpc) {
+async fn stream_lives_past_three_minutes_on_the_capture_clock(client: &Client, rpc: &Rpc) {
     let media = Media::open(true).await;
     let service = session(client, None).await;
     let envelope = capture(&media.origin);
@@ -352,41 +352,67 @@ async fn start_deadline_and_dropped_query_keep_the_original_command(client: &Cli
     tokio::time::timeout(WAIT, media.entered.cancelled())
         .await
         .unwrap();
-    let uncertain = observe(&service, |s| {
-        s.transfers
-            .first()
-            .is_some_and(|t| matches!(t.outcome, Some(Outcome::Unconfirmed(_))))
+    let command = service.snapshot().transfers[0].command_id.clone();
+    let capture_rpc =
+        trove_host::browser_capture::paired_management_client(client, MANAGEMENT_TOKEN).unwrap();
+    let mut watch = trove_host::browser_capture::PairedJobWatch::open(
+        &capture_rpc,
+        JobKey {
+            command_id: command.clone(),
+            workspace_id: Some(auth_support::WORKSPACE.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let first = watch.message().await.unwrap().unwrap();
+    assert_eq!(first.state, TaskState::Running);
+    let release = media.release.clone();
+    // Advance the real paired capture/FFI stream reader. The NAS, its leases,
+    // and the separate unary Ready proof keep their own clocks.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(181)).await;
+                tokio::time::resume();
+                release.cancel();
+                let mut last = first;
+                while let Some(frame) = watch.message().await.unwrap() {
+                    assert!(frame.sequence >= last.sequence);
+                    last = frame;
+                }
+                assert_eq!(
+                    (last.state, last.phase, last.percent),
+                    (
+                        TaskState::Succeeded.into(),
+                        TaskPhase::Done.into(),
+                        Some(100)
+                    )
+                );
+                assert_eq!(last.bytes_total, Some(last.bytes_done_total));
+                assert_eq!(
+                    (last.targets_done, last.targets_known, last.targets_final),
+                    (1, 1, true)
+                );
+            })
     })
-    .await;
-    let command = uncertain.transfers[0].command_id.clone();
+    .await
+    .unwrap();
+    let settled = observe(&service, |s| s.transfers[0].outcome.is_some()).await;
     assert!(
-        uncertain.transfers[0]
+        settled.transfers[0]
             .remote
             .as_ref()
             .unwrap()
             .ready
-            .is_none()
+            .is_some()
     );
-    let observer = tokio::spawn({
-        let service = service.clone();
-        let id = envelope.capture_id.clone();
-        async move { service.query(&id).await }
-    });
-    observe(&service, |s| {
-        s.transfers[0].remote.as_ref().unwrap().stage == RemoteStage::Observing
-    })
-    .await;
-    observer.abort();
-    let _ = observer.await;
-    media.release.cancel();
-    let ready = observe(&service, |s| {
-        s.transfers[0].remote.as_ref().unwrap().ready.is_some()
-    })
-    .await;
-    assert_eq!(ready.transfers[0].command_id, command);
-    assert!(
-        matches!(ready.transfers[0].remote.as_ref().unwrap().failure, Some(Error::Core(ref e)) if e.code == ErrorCode::DeadlineExceeded)
-    );
+    assert_eq!(settled.transfers[0].command_id, command);
+    service.close().await.unwrap();
     let job = rpc
         .get_job(JobKey {
             command_id: command,
@@ -397,7 +423,7 @@ async fn start_deadline_and_dropped_query_keep_the_original_command(client: &Cli
         .into_owned();
     assert_eq!((job.state.as_str(), job.attempt), ("completed", Some(1)));
     assert_eq!(media.gets.load(Ordering::SeqCst), 1);
-    assert!(service.close().await.is_err()); // First uncertainty is retained after recovery.
+    println!("MAC_REMOTE_WATCH idle_clock_seconds=181 commands=1 http_gets=1 terminal=ready");
     media.close().await;
 }
 

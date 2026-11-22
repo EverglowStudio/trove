@@ -11,8 +11,8 @@ the shared strict existing open, requires Management's metadata table, and lets 
 validate all its tables/version. An existing shared-only library is rejected,
 not silently converted into a Trove library. Config contains the shared file
 host config and an optional verified route engine `RouteEngineConfig`. None uses the
-existing direct runtime; proxy routes require the pinned engine. No provider,
-account, fallback route or recovery attempt is chosen automatically.
+existing direct runtime. Proxy routes require the pinned engine. Eligible jobs
+resume when their registered provider becomes available.
 
 `files()` and `management()` return the same service instances. Register the
 real local-import plugin on `files()` and attach its handle to management.
@@ -168,7 +168,9 @@ supplied through Management's existing stdin interface, never daemon arguments o
 logs. Its CLI documents `resolve-local`, `job submit`, `job start --anonymous
 --local --context-stdin`, `job wait`, `job cancel` and `job mappings`. Reopen
 preserves state. Provider registration can be restored from the explicit startup
-manifest below; job start still requires an explicit request with fresh context.
+manifest below. Submission starts a job by default. Set `start = false` to
+supply an explicit route, account or one-shot execution context via Start.
+User-paused jobs stay paused when the host reopens.
 `--staging-bytes` is the raw staging budget; CAS copies require
 additional disk space. `--mihomo-archive` enables the existing pinned engine
 on its supported platform; it does not download or replace that engine.
@@ -748,9 +750,9 @@ stream-copy and publishes through weft-ingest. Completed reuse is accepted only 
 the unique target, exact Item metadata, local Ready and whole CAS bytes pass;
 Compacting/Compacted are not Ready. The original source and trusted tools/worker
 are checked before and after work. Published MIME stays exactly as weft-ingest stored it.
-There is no automatic fallback, original Item replacement or media budget change.
 
-One active operation and the latest terminal are retained, with no pending queue.
+One active operation runs per node. Up to 32 additional requests wait in FIFO
+order. The latest terminal receipt is retained.
 `RemoteRemuxRun` is a cloneable observer: dropping it or a wait future detaches
 without cancellation. Dropping an RPC event stream signals cancellation; the
 owned completion still joins media derivation/weft-ingest cleanup. CancelAndWait matches the entire
@@ -760,6 +762,43 @@ host closes ingest/CAS. Repeated waits and close share the retained result.
 The original 16 KiB control, 32 KiB frame, two events, 240 second deadline and
 32 wire causes remain; oversize errors are rejected, never truncated into a
 false completion. Deadline expiry signals cancellation and still drains.
+
+
+### Paired processing for NAS placements
+
+The NAS publishes the downloaded original in its own CAS and releases its
+download and route slots before submitting a remux to the node processing
+queue. Two placements can process concurrently, with up to 32 waiting. An
+`Mp4StreamCopy` placement first offers the pinned original and selected streams
+to the Mac configured in `execution.processing_pair_file`. The file uses the
+regular HTTPS Pair format and belongs to the same workspace.
+
+Run `trove-processing-worker --config /private/path/worker.json` on the Mac.
+The owner-only JSON file has the following shape.
+
+```json
+{
+  "workspace_id": "library",
+  "nas_pair_file": "/private/trove/nas-pair.json",
+  "scratch_root": "/private/trove/processing",
+  "listen": "0.0.0.0:8788",
+  "tls_cert_file": "/private/trove/mac.pem",
+  "tls_key_file": "/private/trove/mac-key.pem",
+  "token_file": "/private/trove/processing-token",
+  "ffmpeg": "/opt/homebrew/bin/ffmpeg",
+  "ffprobe": "/opt/homebrew/bin/ffprobe"
+}
+```
+
+The NAS Pair on the Mac grants access to Item metadata and CAS Range reads.
+The processing Pair on the NAS pins the Mac certificate and uses its processing
+bearer token. The Mac admits one render at a time, verifies the original,
+runs stream copy and verifies the output. The NAS validates the returned
+recipe, length and digest, then publishes the derived Item through its own
+durable ingest job. A completed receipt can resume publication after restart.
+An occupied or disconnected worker yields to the NAS remux queue. The NAS
+allows three seconds for admission and ten seconds between processing frames.
+Cancellation releases temporary reads and renders on both nodes.
 
 `remux_contract` contains centrally selected real TLS, fixed media fixture video, weft-ingest,
 whole-CAS corruption/reuse, source/tool change and process drainage contracts.

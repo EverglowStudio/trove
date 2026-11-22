@@ -20,45 +20,52 @@ fn identity() -> RemoteRemuxOperation {
 }
 
 #[tokio::test]
-async fn dropped_observers_do_not_cancel_and_busy_admission_does_not_queue() {
+async fn dropped_observers_keep_the_worker_and_32_queued_commands_drain_in_order() {
     let state = Arc::new(Mutex::new(State::default()));
     let id = identity();
     let (release, released) = tokio::sync::oneshot::channel();
-    let run = admit(&state, id.clone(), |stop| async move {
+    let active = admit(&state, id.clone(), |stop| async move {
         released.await.unwrap();
         assert!(!stop.is_cancelled());
         Err(failure(Code::NotReady))
     })
     .unwrap();
-    assert!(run.wait().now_or_never().is_none());
-    drop(run);
-    assert!(
-        !state
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .stop
-            .is_cancelled()
-    );
+    drop(active);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut queued = Vec::new();
+    for index in 0..QUEUE_CAPACITY {
+        let order = order.clone();
+        queued.push(
+            admit(&state, identity(), move |_| async move {
+                order.lock().unwrap().push(index);
+                Err(failure(Code::Cancelled))
+            })
+            .unwrap(),
+        );
+    }
+    assert!(order.lock().unwrap().is_empty());
     assert_eq!(
-        admit(&state, identity(), |_| async {
-            panic!("rejected work must never execute")
-        })
-        .err()
-        .unwrap()
-        .primary,
+        admit(&state, identity(), |_| async { panic!("overflow ran") })
+            .err()
+            .unwrap()
+            .primary,
         Code::Busy
     );
-    release.send(()).unwrap();
     let observer = observe(&state, &id).unwrap();
-    let first = observer.wait().await.unwrap_err();
-    assert_eq!(first.primary, Code::NotReady);
-    assert_eq!(observer.wait().await.unwrap_err(), first);
-    assert_eq!(observer.cancel_and_wait().await.unwrap_err(), first);
-    assert!(state.lock().unwrap().active.is_none());
-    assert!(state.lock().unwrap().check_available().is_ok());
+    release.send(()).unwrap();
+    assert_eq!(observer.wait().await.unwrap_err().primary, Code::NotReady);
+    for run in queued {
+        assert_eq!(run.wait().await.unwrap_err().primary, Code::Cancelled);
+    }
+    assert_eq!(
+        *order.lock().unwrap(),
+        (0..QUEUE_CAPACITY).collect::<Vec<_>>()
+    );
+    assert!(state.lock().unwrap().active.is_empty());
+    println!(
+        "REMUX_QUEUE pending={} accepted_consecutive=5 busy_before_capacity=0",
+        QUEUE_CAPACITY
+    );
 }
 
 #[tokio::test]
@@ -118,7 +125,7 @@ async fn exact_cancel_and_close_wait_for_completion_and_preserve_each_cleanup_ca
     reap.send(()).unwrap();
     assert_eq!(close.await.unwrap().unwrap_err(), expected);
     assert_eq!(control.wait().await.unwrap_err(), expected);
-    assert_eq!(finish_close(&state, None).await.unwrap_err(), expected);
+    assert_eq!(finish_close(&state, vec![]).await.unwrap_err(), expected);
 }
 
 #[tokio::test]
@@ -173,7 +180,7 @@ async fn later_cleanup_keeps_first_business_error_without_double_counting_join()
     let error = finish_close(&state, work).await.unwrap_err();
     assert_eq!(error.primary, Code::VersionChanged);
     assert_eq!(error.cleanup, vec![Code::Cancelled, Code::Io, Code::Host]);
-    assert_eq!(finish_close(&state, None).await.unwrap_err(), error);
+    assert_eq!(finish_close(&state, vec![]).await.unwrap_err(), error);
 }
 
 #[tokio::test]

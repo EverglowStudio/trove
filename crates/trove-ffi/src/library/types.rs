@@ -74,3 +74,46 @@ pub struct LibraryCloseReport {
     /// None for an embedded Library whose outer Rust owner closes the shared Host.
     pub host_closed: Option<bool>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LibraryJobTotalKind {
+    Unknown,
+    Estimated,
+    Exact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LibraryJobPhase {
+    Queued,
+    Discover,
+    Resolve,
+    Probe,
+    SourceDownload,
+    Remux,
+    Transcode,
+    Transfer,
+    Verify,
+    Seal,
+    Publish,
+    Cleanup,
+    Done,
+    Paused,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryJobProgress {
+    pub command_id: String,
+    pub sequence: u64,
+    pub bytes_done_total: u64,
+    pub bytes_retried: u64,
+    pub bytes_total: Option<u64>,
+    pub total_kind: LibraryJobTotalKind,
+    pub targets_done: u64,
+    pub targets_known: u64,
+    pub targets_final: bool,
+    pub restored: bool,
+    pub percent: Option<u8>,
+    pub phase: LibraryJobPhase,
+}

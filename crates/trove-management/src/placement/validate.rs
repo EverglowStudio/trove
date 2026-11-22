@@ -91,6 +91,7 @@ impl PlacementIntent {
             association_id: self.association_id.clone(),
             artifact: self.artifact.clone(),
             max_file_bytes: self.max_file_bytes,
+            start: Some(false),
             ..Default::default()
         }
     }

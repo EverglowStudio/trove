@@ -51,6 +51,10 @@ buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-
 uuid.workspace = true
 trove-core = { path = "../trove-core" }
 weft-media-derive.workspace = true
+weft-file-cache.workspace = true
+blake3 = "1"
+tempfile = "3"
+async-stream = "0.3"
 trove-management = { path = "../trove-management" }
 trove-browser-helper = { path = "../../browser-helper/receiver" }
 weft-file-host.workspace = true
@@ -78,20 +82,17 @@ clap = { version = "4.6", features = ["derive"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 weft-mount-bridge.workspace = true
 weft-mount-catalog.workspace = true
-weft-file-cache.workspace = true
 weft-writeback.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", features = ["time", "signal", "process"] }
+tokio = { workspace = true, features = ["test-util"] }
 weft-archive.workspace = true
 weft-media.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 weft-plugin-sdk.workspace = true
-async-stream = "0.3"
-tempfile = "3"
 uuid.workspace = true
-blake3 = "1"
-weft-file-cache.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 bytes = "1"
 http-body-util = "0.1"

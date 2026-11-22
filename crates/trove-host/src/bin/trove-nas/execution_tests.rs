@@ -32,6 +32,7 @@ fn grant(node: &str) -> execution::Config {
         execution_node_id: node.into(),
         workspace_id: "p25".into(),
         save_targets: vec![execution::SaveTarget::Local {}],
+        processing_pair_file: None,
     }
 }
 

@@ -1,4 +1,11 @@
 fn main() {
+    println!("cargo:rerun-if-changed=proto/processing.proto");
+    connectrpc_build::Config::new()
+        .files(&["proto/processing.proto"])
+        .includes(&["proto"])
+        .include_file("processing_modules.rs")
+        .compile()
+        .expect("generate processing worker protocol");
     println!("cargo:rerun-if-changed=proto/writeback.proto");
     connectrpc_build::Config::new()
         .files(&["proto/writeback.proto"])

@@ -213,6 +213,27 @@ enum Command {
 
 impl Runtime {
     #[cfg(unix)]
+    pub(super) fn paired_job_observer(
+        &self,
+        token: &str,
+    ) -> Result<(
+        trove_management::api::ManagementServiceClient<weft_core::transport::Transport>,
+        ItemSpaceKey,
+        CancellationToken,
+    )> {
+        self.shared.lock().ensure_open()?;
+        if !matches!(
+            self.backing.native()?.location,
+            super::LibraryLocation::Pair { .. }
+        ) {
+            return Err(LibraryError::Unsupported);
+        }
+        let rpc = trove_host::browser_capture::paired_management_client(&self.client, token)
+            .map_err(|_| LibraryError::InvalidInput)?;
+        Ok((rpc, self.space.clone(), self.shared.stop.clone()))
+    }
+
+    #[cfg(unix)]
     pub(super) fn local_job_observer(
         &self,
     ) -> Result<(

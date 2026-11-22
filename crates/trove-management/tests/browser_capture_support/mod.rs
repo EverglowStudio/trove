@@ -120,6 +120,7 @@ pub async fn submit(h: &Harness, capture: &Capture, artifact: &str) -> (Source, 
     let command_id = support::id();
     h.management
         .submit(Submit {
+            start: Some(false),
             command_id: command_id.clone(),
             source_id: source.id.clone(),
             artifact: artifact.into(),

@@ -57,6 +57,7 @@ fn source(source_id: &str, node: &str) -> Mutation {
 
 fn submit(source_id: &str) -> Submit {
     Submit {
+        start: Some(false),
         command_id: id(),
         source_id: source_id.into(),
         artifact: "fixture:job-budget-contract".into(),

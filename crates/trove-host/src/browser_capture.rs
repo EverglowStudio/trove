@@ -3,7 +3,10 @@
 mod dispatch;
 mod remote;
 
-pub use remote::{ReadyFile, RemoteConfig, RemoteObservation, RemoteStage};
+pub use remote::{
+    PairedJobWatch, ReadyFile, RemoteConfig, RemoteObservation, RemoteStage,
+    paired_management_client,
+};
 
 use crate::{Completion, Error, Result, TroveHost};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};

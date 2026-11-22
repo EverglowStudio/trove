@@ -7,6 +7,8 @@ pub mod execution_placement;
 pub mod image_preview;
 #[cfg(target_os = "macos")]
 pub mod mount;
+#[cfg(not(target_os = "ios"))]
+pub mod processing_worker;
 pub mod product_runtime;
 pub mod remote_remux;
 pub mod startup;
@@ -113,14 +115,16 @@ impl TroveHost {
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
                 let routes = owner.attach_routes(config.routes).await?;
-                Ok::<_, Error>(Arc::new(Management::new(
+                let management = Arc::new(Management::new(
                     store,
                     platform,
                     files.ingest(),
                     files.plugins(),
                     Some(routes),
                     files.logging(),
-                )))
+                ));
+                management.start_scheduler();
+                Ok::<_, Error>(management)
             }
             .await;
             match opened {

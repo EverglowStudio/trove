@@ -17,6 +17,8 @@ use weft_ingest::IngestRuntime;
 pub(super) struct Processor {
     pub(super) owner: Arc<Owner>,
     pub(super) ingest: Arc<IngestRuntime>,
+    #[cfg(not(target_os = "ios"))]
+    pub(super) processing_peer: Option<Arc<crate::processing_worker::ProcessingPeer>>,
     pub(super) remux: Option<Arc<crate::remote_remux::RemoteRemux>>,
 }
 
@@ -123,6 +125,17 @@ impl Processor {
             _ => {
                 self.process_remux(&store, placement, &cancel, &shutdown)
                     .await?
+            }
+        }
+        // A crash after recording Fixed may leave its received scratch candidate.
+        // Reopening an already Fixed placement performs the same cleanup.
+        #[cfg(not(target_os = "ios"))]
+        if let Some(remux) = &self.remux {
+            let path = remux.candidate_directory(&key.job.command_id);
+            match tokio::fs::remove_dir_all(path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         drop(original_pin);

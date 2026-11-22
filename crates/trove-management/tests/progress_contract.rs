@@ -158,6 +158,7 @@ async fn submit(h: &Harness, remote: &str) -> String {
     let command = id();
     h.management
         .submit(Submit {
+            start: Some(false),
             command_id: command.clone(),
             source_id: source.id,
             artifact: "v1".into(),

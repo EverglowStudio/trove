@@ -141,6 +141,7 @@ impl Harness {
         let job = self
             .management
             .submit(Submit {
+                start: Some(false),
                 command_id: command.clone(),
                 source_id: source.id.clone(),
                 artifact: self.plugin.manifest().artifact.clone(),
@@ -483,8 +484,7 @@ async fn rejected_local_source_and_parent_do_not_create_library_items() {
     temporary.close().unwrap();
 }
 
-// Reuse the original Library cancellation contract's occupied file-queue boundary.
-// This unrelated transfer never supplies imported bytes; local-import does that.
+// Hold each CAS writer at its manifest read while local-import supplies the original.
 struct PausedCas {
     entered: Notify,
 }
@@ -608,15 +608,18 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
     let remote = Arc::new(PausedCas {
         entered: Notify::new(),
     });
-    let blocker = h
-        .files
-        .download(remote.clone(), &"a".repeat(64))
-        .await
-        .unwrap();
-    let blocker_states = blocker.states();
-    tokio::time::timeout(WAIT, remote.entered.notified())
-        .await
-        .unwrap();
+    let mut blockers = Vec::new();
+    for digit in ["a", "b", "c", "d"] {
+        let transfer = h
+            .files
+            .download(remote.clone(), &digit.repeat(64))
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, remote.entered.notified())
+            .await
+            .unwrap();
+        blockers.push(transfer);
+    }
     for read in &mut held_reads {
         read.cancel_and_wait().await.unwrap();
     }
@@ -695,12 +698,15 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
         published
     );
 
-    blocker.cancel();
-    assert!(matches!(
-        tokio::time::timeout(WAIT, blocker.wait()).await.unwrap(),
-        Err(ManagedFileError::File(FileError::Cancelled))
-    ));
-    assert_eq!(blocker_states.borrow().phase, TransferPhase::Cancelled);
+    for blocker in blockers {
+        let states = blocker.states();
+        blocker.cancel();
+        assert!(matches!(
+            tokio::time::timeout(WAIT, blocker.wait()).await.unwrap(),
+            Err(ManagedFileError::File(FileError::Cancelled))
+        ));
+        assert_eq!(states.borrow().phase, TransferPhase::Cancelled);
+    }
     let cancelled = tokio::time::timeout(WAIT, cancelling)
         .await
         .unwrap()
@@ -775,11 +781,12 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
             if error.kind() == std::io::ErrorKind::NotFound
     ));
     assert!(!scratch.exists());
-    assert!(
-        fs::read_dir(temporary.path().join("staging"))
-            .unwrap()
-            .all(|entry| entry.unwrap().file_name() == "writer.lock")
-    );
+    let mut staging_entries: Vec<_> = fs::read_dir(temporary.path().join("staging"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    staging_entries.sort();
+    assert_eq!(staging_entries, ["owner-id", "writer.lock"]);
     assert_eq!(
         fs::read_dir(temporary.path().join("cas/staging"))
             .unwrap()

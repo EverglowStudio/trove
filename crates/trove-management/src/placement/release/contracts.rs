@@ -358,6 +358,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
         request: file.publication.clone(),
         request_digest: file.publication.digest().unwrap(),
         state: JobState::Completed,
+        paused_by_user: false,
         attempt: 1,
         worker_id: None,
         lease_until_ms: None,
@@ -501,6 +502,8 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
             ReleaseRecord::from_ensures(&p, epoch.clone(), records(&p, &epoch)).unwrap(),
         ));
         let value = store::Binding {
+            start_on_submit: false,
+            recovery_start: None,
             source_id: p.intent.source_id.clone(),
             source_revision: p.intent.expected_source_revision,
             association_id: None,

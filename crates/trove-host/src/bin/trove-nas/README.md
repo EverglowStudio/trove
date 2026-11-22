@@ -151,9 +151,10 @@ Read the [Management API/CLI contract](../../../../trove-management/README.md) f
 typed inputs. The Source has the explicitly resolved remote video/directory ID,
 workspace and existing Item graph mount-root Item as `parent_item_id`. Submit a bounded
 `max_file_bytes`; first run one video, not an account-wide crawl. Credentials and
-route/account policy remain in Management. Plugin registration is process-local: repeat
-it after host restart and explicitly resume/start durable jobs. This role does
-not add an unattended scheduler or auto-import.
+route/account policy remain in Management. On restart, register the provider
+again to resume eligible durable jobs. The node scheduler submits enabled
+subscription occurrences and preserves user pauses. Paired processing setup
+is documented in the [host README](../../../README.md#paired-processing-for-nas-placements).
 
 weft-ingest completes controlled CAS publication before its completion callback wakes
 the Owner's formal organization sync using `storage_write`. File hash/size and

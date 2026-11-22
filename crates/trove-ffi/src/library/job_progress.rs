@@ -1,103 +1,46 @@
 //! Typed progress on the existing native Library and its workspace-scoped Management owner.
-use super::{LibraryError, TroveLibrary};
+use super::{LibraryError, LibraryJobPhase, LibraryJobProgress, LibraryJobTotalKind, TroveLibrary};
 use futures::{TryStreamExt, stream};
-use trove_management::api::{DurableJobState, JobProgress, TaskPhase, TaskState};
+use trove_management::api::{JobProgress, TaskPhase, TaskTotalKind};
 use uniffi::async_runtime::BoxStream;
-use weft_ingest::{ProgressSnapshot, ProgressTotalKind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum LibraryJobTotalKind {
-    Unknown,
-    Estimated,
-    Exact,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum LibraryJobPhase {
-    Queued,
-    Discover,
-    Resolve,
-    Probe,
-    SourceDownload,
-    Remux,
-    Transcode,
-    Transfer,
-    Verify,
-    Seal,
-    Publish,
-    Cleanup,
-    Done,
-    Paused,
-    Cancelled,
-    Failed,
-}
-
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct LibraryJobProgress {
-    pub command_id: String,
-    pub sequence: u64,
-    pub bytes_done_total: u64,
-    pub bytes_retried: u64,
-    pub bytes_total: Option<u64>,
-    pub total_kind: LibraryJobTotalKind,
-    pub targets_done: u64,
-    pub targets_known: u64,
-    pub targets_final: bool,
-    pub restored: bool,
-    pub percent: Option<u8>,
-    pub phase: LibraryJobPhase,
-}
-
-impl LibraryJobProgress {
-    fn from_delivery(job: JobProgress, transfer: Option<ProgressSnapshot>) -> Self {
+impl From<JobProgress> for LibraryJobProgress {
+    fn from(job: JobProgress) -> Self {
         use LibraryJobPhase as Phase;
-        let phase = match (
-            job.state.as_known(),
-            job.durable_state.and_then(|s| s.as_known()),
-        ) {
-            (Some(TaskState::Failed), _) | (_, Some(DurableJobState::Failed)) => Phase::Failed,
-            (Some(TaskState::Cancelled), _) | (_, Some(DurableJobState::Cancelled)) => {
-                Phase::Cancelled
-            }
-            (Some(TaskState::Paused), _) | (_, Some(DurableJobState::Paused)) => Phase::Paused,
-            (Some(TaskState::Succeeded), _)
-            | (Some(TaskState::Unobserved), Some(DurableJobState::Completed)) => Phase::Done,
-            _ => match job.stage.as_option().and_then(|s| s.phase.as_known()) {
-                Some(TaskPhase::Discover) => Phase::Discover,
-                Some(TaskPhase::Resolve) => Phase::Resolve,
-                Some(TaskPhase::Probe) => Phase::Probe,
-                Some(TaskPhase::SourceDownload) => Phase::SourceDownload,
-                Some(TaskPhase::Remux) => Phase::Remux,
-                Some(TaskPhase::Transcode) => Phase::Transcode,
-                Some(TaskPhase::Transfer) => Phase::Transfer,
-                Some(TaskPhase::Verify) => Phase::Verify,
-                Some(TaskPhase::Seal) => Phase::Seal,
-                Some(TaskPhase::Publish) => Phase::Publish,
-                Some(TaskPhase::Cleanup) => Phase::Cleanup,
-                _ => Phase::Queued,
-            },
+        let phase = match job.phase.as_known() {
+            Some(TaskPhase::Discover) => Phase::Discover,
+            Some(TaskPhase::Resolve) => Phase::Resolve,
+            Some(TaskPhase::Probe) => Phase::Probe,
+            Some(TaskPhase::SourceDownload) => Phase::SourceDownload,
+            Some(TaskPhase::Remux) => Phase::Remux,
+            Some(TaskPhase::Transcode) => Phase::Transcode,
+            Some(TaskPhase::Transfer) => Phase::Transfer,
+            Some(TaskPhase::Verify) => Phase::Verify,
+            Some(TaskPhase::Seal) => Phase::Seal,
+            Some(TaskPhase::Publish) => Phase::Publish,
+            Some(TaskPhase::Cleanup) => Phase::Cleanup,
+            Some(TaskPhase::Done) => Phase::Done,
+            Some(TaskPhase::Paused) => Phase::Paused,
+            Some(TaskPhase::Cancelled) => Phase::Cancelled,
+            Some(TaskPhase::Failed) => Phase::Failed,
+            _ => Phase::Queued,
         };
-        let snapshot = transfer.as_ref();
         Self {
             command_id: job.command_id,
             sequence: job.sequence,
-            bytes_done_total: snapshot.map_or(0, |s| s.bytes_done_total),
-            bytes_retried: snapshot.map_or(0, |s| s.bytes_retried),
-            bytes_total: snapshot.and_then(|s| s.bytes_total),
-            total_kind: match snapshot.map(|s| s.total_kind) {
-                Some(ProgressTotalKind::Exact) => LibraryJobTotalKind::Exact,
-                Some(ProgressTotalKind::Estimated) => LibraryJobTotalKind::Estimated,
+            bytes_done_total: job.bytes_done_total,
+            bytes_retried: job.bytes_retried,
+            bytes_total: job.bytes_total,
+            total_kind: match job.total_kind.as_known() {
+                Some(TaskTotalKind::Exact) => LibraryJobTotalKind::Exact,
+                Some(TaskTotalKind::Estimated) => LibraryJobTotalKind::Estimated,
                 _ => LibraryJobTotalKind::Unknown,
             },
-            targets_done: snapshot.map_or(0, |s| s.targets_done),
-            targets_known: snapshot.map_or(0, |s| s.targets_known),
-            targets_final: snapshot.is_some_and(|s| s.targets_final),
-            restored: snapshot.is_some_and(|s| s.restored),
-            percent: if phase == Phase::Done {
-                Some(100)
-            } else {
-                snapshot.and_then(|s| s.percent).map(|p| p.min(99))
-            },
+            targets_done: job.targets_done,
+            targets_known: job.targets_known,
+            targets_final: job.targets_final,
+            restored: job.restored,
+            percent: job.percent.and_then(|p| u8::try_from(p).ok()),
             phase,
         }
     }
@@ -105,6 +48,33 @@ impl LibraryJobProgress {
 
 #[uniffi::export]
 impl TroveLibrary {
+    /// Observe one job on this paired Library with explicit NAS Management authority.
+    pub fn watch_paired_job_progress(
+        &self,
+        command_id: String,
+        management_token: String,
+    ) -> BoxStream<'static, Result<LibraryJobProgress, LibraryError>> {
+        let connection = self.inner.paired_job_observer(&management_token);
+        Box::pin(stream::once(async move {
+            let (client, space, stop) = connection?;
+            let request = trove_management::api::JobKey {
+                command_id, workspace_id: Some(space.workspace_id), ..Default::default()
+            };
+            let stream = tokio::select! { biased;
+                _ = stop.cancelled() => return Err(LibraryError::Closed),
+                result = trove_host::browser_capture::PairedJobWatch::open(&client, request) => result.map_err(LibraryError::from)?,
+            };
+            Ok(stream::try_unfold((stream, stop), |(mut stream, stop)| async move {
+                let message = tokio::select! { biased;
+                    _ = stop.cancelled() => return Ok(None),
+                    update = stream.message() => update.map_err(LibraryError::from)?,
+                };
+                let Some(message) = message else { return Ok(None) };
+                Ok(Some((LibraryJobProgress::from(message), (stream, stop))))
+            }))
+        }).try_flatten())
+    }
+
     /// Observe one job on this Library's local workspace. Closing the Library stops observation.
     pub fn watch_job_progress(
         &self,
@@ -124,12 +94,12 @@ impl TroveLibrary {
                 })?,
             };
             Ok(stream::unfold((stream, stop), |(mut stream, stop)| async move {
-                let (job, transfer) = tokio::select! {
+                let job = tokio::select! {
                     biased;
                     _ = stop.cancelled() => return None,
-                    value = stream.message_with_transfer() => value?,
+                    value = stream.message() => value?,
                 };
-                Some((Ok(LibraryJobProgress::from_delivery(job, transfer)), (stream, stop)))
+                Some((Ok(LibraryJobProgress::from(job)), (stream, stop)))
             }))
         }).try_flatten())
     }

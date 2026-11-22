@@ -139,6 +139,7 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
     // metadata synchronization is already connected when weft-ingest publishes genuinely new Items.
     let command = id();
     rpc.submit_job(Submit {
+        start: Some(false),
         command_id: command.clone(),
         source_id,
         artifact,

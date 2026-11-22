@@ -1468,8 +1468,8 @@ async fn management_current_version_is_explicit_and_previous_schema_is_not_repai
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.schema_version, 7);
-    for previous in [1, 2, 3, 4, 5, 6, 8] {
+    assert_eq!(current.schema_version, 8);
+    for previous in [1, 2, 3, 4, 5, 6, 7, 9] {
         let mut old = current.clone().into_active_model();
         old.schema_version = Set(previous);
         old.update(&db.store.connection).await.unwrap();

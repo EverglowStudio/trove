@@ -18,7 +18,7 @@ impl Management {
     /// Admission owns the complete future, including route acquisition/release.
     /// Credentials are read afresh inside each explicitly requested attempt.
     pub async fn start(&self, request: Start) -> Result<Execution> {
-        self.start_file(request, None).await
+        self.start_file(request, None, true).await
     }
     pub(crate) async fn start_file(
         &self,
@@ -27,6 +27,7 @@ impl Management {
             Arc<dyn crate::placement::PlacementProcessor>,
             weft_core::files::FileUse,
         )>,
+        explicit_start: bool,
     ) -> Result<Execution> {
         store::uuid(&request.command_id)?;
         if request.anonymous == request.account_id.is_some() {
@@ -95,6 +96,10 @@ impl Management {
         {
             return Err(Error::Conflict);
         }
+        if explicit_start && captured.is_none() {
+            self.store.remember_start(&request).await?;
+        }
+        let processing = self.processing.clone();
         let store = self.store.clone();
         let ingest = self.ingest.clone();
         let routes = self.routes.clone();
@@ -165,6 +170,9 @@ impl Management {
                             && !processing_shutdown.is_cancelled())
                         && let (Some(processor), Some(placement)) = (processor, placement)
                     {
+                        let _slot = processing
+                            .acquire(&processing_cancel, &processing_shutdown)
+                            .await?;
                         processor
                             .process(
                                 processing_store,

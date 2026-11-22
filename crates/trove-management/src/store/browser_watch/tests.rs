@@ -437,7 +437,7 @@ async fn configuration_requires_existing_accounts_and_one_identity_and_extension
 }
 
 #[tokio::test]
-async fn schema_six_requires_watch_table_without_repair() {
+async fn current_schema_requires_watch_table_without_repair() {
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
     assert_eq!(
@@ -447,7 +447,7 @@ async fn schema_six_requires_watch_table_without_repair() {
             .unwrap()
             .unwrap()
             .schema_version,
-        7
+        8
     );
     store
         .connection

@@ -107,7 +107,7 @@ async fn serve(
                         remote.update(&id, |t| t.remote = Some(RemoteObservation {
                             stage: RemoteStage::Preparing, node_id: remote.node.clone(),
                             service_generation: remote.generation.clone(), remote_id: None,
-                            mapping: None, ready: None, failure: None,
+                            mapping: None, ready: None, progress: None, failure: None,
                         }));
                         automatic.insert(id.clone());
                         let task = remote.clone();

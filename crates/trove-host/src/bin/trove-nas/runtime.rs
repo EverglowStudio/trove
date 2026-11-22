@@ -283,6 +283,12 @@ impl Services {
             Some(routes),
             logging.clone(),
         )));
+        if !initialize {
+            self.management
+                .as_ref()
+                .expect("opened management")
+                .start_scheduler();
+        }
         if initialize {
             let layout = layout.clone();
             tokio::task::spawn_blocking(move || layout.finish_initialize(identity)).await??;

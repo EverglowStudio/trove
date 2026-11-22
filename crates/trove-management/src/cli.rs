@@ -249,7 +249,7 @@ enum PrivateCredentialCommand {
 }
 #[derive(Subcommand)]
 enum JobCommand {
-    #[command(about = "stdin 读取 Submit JSON；只提交持久任务，不自动执行")]
+    #[command(about = "从 stdin 读取 Submit JSON，默认立即启动；start=false 可延后启动")]
     Submit,
     Start(StartArgs),
     #[command(about = "观察当前执行；阶段写 stderr、最终 Job JSON 写 stdout；中断只停止观察")]
@@ -264,6 +264,10 @@ enum JobCommand {
         command_id: String,
     },
     Wait {
+        command_id: String,
+    },
+    #[command(about = "暂停任务并保留进度，手动启动后恢复")]
+    Pause {
         command_id: String,
     },
     Cancel {
@@ -1037,6 +1041,13 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         ),
         Command::Job(JobCommand::Wait { command_id }) => call!(
             wait_job,
+            JobKey {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Job(JobCommand::Pause { command_id }) => call!(
+            pause_job,
             JobKey {
                 command_id,
                 ..Default::default()

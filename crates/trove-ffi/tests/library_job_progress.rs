@@ -104,6 +104,7 @@ async fn write_to_native_progress_stream_latency() {
     let command = id();
     management
         .submit(Submit {
+            start: Some(false),
             command_id: command.clone(),
             source_id,
             artifact: "fixture-v1".into(),
@@ -211,6 +212,7 @@ async fn write_to_native_progress_stream_latency() {
         )
     );
     assert!(observed.next().await.is_none());
+    assert_paired_observation(&host, root.path(), workspace, &command, &done).await;
     let wire = management.progress(&command).await.unwrap();
     let key = weft_ingest::JobKey {
         namespace: wire.namespace,
@@ -268,4 +270,127 @@ async fn write_to_native_progress_stream_latency() {
             .unwrap();
         assert!(status.success());
     }
+}
+
+async fn assert_paired_observation(
+    authority: &std::sync::Arc<trove_host::TroveHost>,
+    root: &std::path::Path,
+    workspace: &str,
+    command: &str,
+    expected: &trove_ffi::LibraryJobProgress,
+) {
+    use std::sync::Arc;
+    use trove_ffi::LibraryError;
+    use trove_management::api::ManagementServiceExt;
+    use weft_core::{
+        lan,
+        proto::weft::items::v1::{ItemSpaceKey, PairRequest},
+        rpc,
+    };
+
+    const LIBRARY: &str = "paired-library-test-0123456789abcdef";
+    const MANAGEMENT: &str = "paired-progress-test-0123456789abcdef";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert = certificate.cert.pem();
+    let tls = lan::LanConfig::from_pem(
+        cert.as_bytes(),
+        certificate.signing_key.serialize_pem().as_bytes(),
+        LIBRARY,
+    )
+    .unwrap();
+    let router = rpc::router(rpc::Handler::Owner {
+        owner: authority.files().owner(),
+        allow_proxy: false,
+    });
+    let rpc = trove_management::rpc::Rpc::new(
+        authority.management(),
+        Arc::new(|cx| {
+            if cx
+                .header("x-trove-management")
+                .and_then(|h| h.to_str().ok())
+                == Some(MANAGEMENT)
+            {
+                Ok(())
+            } else {
+                Err(weft_core::ConnectError::permission_denied(
+                    "Management proof required",
+                ))
+            }
+        }),
+    );
+    let stop = weft_core::CancellationToken::new();
+    let task = tokio::spawn(lan::serve_lan_service(
+        listener,
+        rpc::configured_service(Arc::new(rpc).register(router)),
+        stop.clone(),
+        tls,
+    ));
+    let mac = trove_host::TroveHost::initialize(trove_host::Config {
+        files: weft_file_host::Config {
+            data_root: root.join("paired-client"),
+            log_filter: "warn".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(20),
+                max_staging_bytes: 2 << 20,
+            },
+        },
+        routes: None,
+    })
+    .await
+    .unwrap();
+    for space in [workspace, "other-workspace"] {
+        mac.files()
+            .owner()
+            .item_pair(PairRequest {
+                pairing_id: "authority".into(),
+                scope: Some(ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: space.into(),
+                    ..Default::default()
+                })
+                .into(),
+                base_url: origin.clone(),
+                trusted_cert_pem: cert.clone(),
+                bearer_token: LIBRARY.into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let lib = TroveLibrary::from_host(
+            mac.clone(),
+            space.into(),
+            LibraryLocation::Pair {
+                pairing_id: "authority".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut denied = lib.watch_paired_job_progress(command.into(), LIBRARY.into());
+        assert_eq!(
+            denied.next().await.unwrap().unwrap_err(),
+            LibraryError::PermissionDenied
+        );
+        let mut watch = lib.watch_paired_job_progress(command.into(), MANAGEMENT.into());
+        if space == workspace {
+            assert_eq!(watch.next().await.unwrap().unwrap(), *expected);
+            assert!(watch.next().await.is_none());
+        } else {
+            assert_eq!(
+                watch.next().await.unwrap().unwrap_err(),
+                LibraryError::NotFound
+            );
+        }
+        drop((denied, watch));
+        lib.close().await;
+    }
+    mac.close().await.unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    println!(
+        "PAIRED_FFI authorized_fields_match=true wrong_token=PermissionDenied cross_workspace=NotFound"
+    );
 }

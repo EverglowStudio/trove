@@ -26,26 +26,52 @@ impl Processor {
             };
             let service = self.remux.as_ref().ok_or(Error::Schema)?;
             check_stop(cancel, shutdown)?;
-            // Admission itself is awaited to completion; cancellation then joins
-            // the accepted run instead of dropping a possibly accepted future.
-            let run = service
-                .probe(VideoSourceRequest {
-                    workspace_id: original.space().workspace_id.clone(),
-                    source_item_id: original.item_id.clone(),
-                    expected: original.file.clone(),
-                })
-                .await
-                .map_err(media)?;
-            let RemoteRemuxResult::Probed(probe) = wait(run, cancel, shutdown).await? else {
-                return Err(Error::Schema);
+            let source = VideoSourceRequest {
+                workspace_id: original.space().workspace_id.clone(),
+                source_item_id: original.item_id.clone(),
+                expected: original.file.clone(),
             };
-            check_stop(cancel, shutdown)?;
-            let request = RemuxRequest {
-                source: probe.source.clone(),
-                expected_producer: probe.producer.clone(),
-                streams: streams.clone(),
+            #[cfg(not(target_os = "ios"))]
+            let remote_request = {
+                use crate::processing_worker::Candidate;
+                let path = service.candidate_directory(&key.job.command_id);
+                let existing = Candidate::load(&path, &source, streams)
+                    .await
+                    .map_err(rpc)?;
+                let received = match (existing, &self.processing_peer) {
+                    (Some(c), _) => Some(c),
+                    (None, Some(peer)) => {
+                        Candidate::receive(peer, &path, &source, streams, cancel, shutdown)
+                            .await
+                            .map_err(rpc)?
+                    }
+                    (None, None) => None,
+                };
+                received
+                    .map(|c| {
+                        crate::remote_remux::producer(&c.report.request.tools).map(|producer| {
+                            RemuxRequest {
+                                source: source.clone(),
+                                expected_producer: producer,
+                                streams: streams.clone(),
+                            }
+                        })
+                    })
+                    .transpose()
+                    .map_err(media)?
             };
-            request.validate_for(&probe).map_err(rpc)?;
+            #[cfg(target_os = "ios")]
+            let remote_request: Option<RemuxRequest> = None;
+            let request = match remote_request {
+                Some(request) => request,
+                None => {
+                    check_stop(cancel, shutdown)?;
+                    service
+                        .local_request(source, streams.clone())
+                        .await
+                        .map_err(media)?
+                }
+            };
             let recipe = recipe(&request)?;
             let publication = recipe
                 .submit(
@@ -103,17 +129,51 @@ impl Processor {
                 {
                     return Err(Error::Conflict);
                 }
-                let run = self
-                    .remux
-                    .as_ref()
-                    .ok_or(Error::Schema)?
-                    .remux(prepared.request.clone())
+                let service = self.remux.as_ref().ok_or(Error::Schema)?;
+                #[cfg(not(target_os = "ios"))]
+                let remote_ready = if let Some(candidate) =
+                    crate::processing_worker::Candidate::load(
+                        &service.candidate_directory(&key.job.command_id),
+                        &prepared.request.source,
+                        &prepared.request.streams,
+                    )
                     .await
-                    .map_err(media)?;
-                let RemoteRemuxResult::Ready(ready) = wait(run, cancel, shutdown).await? else {
-                    return Err(Error::Schema);
+                    .map_err(rpc)?
+                {
+                    if candidate.report.request != recipe {
+                        return Err(Error::Conflict);
+                    }
+                    Some(
+                        service
+                            .publish_candidate(
+                                &candidate,
+                                &prepared.request,
+                                prepared.publication.clone(),
+                                cancel,
+                                shutdown,
+                            )
+                            .await
+                            .map_err(media)?,
+                    )
+                } else {
+                    None
                 };
-                ready
+                #[cfg(target_os = "ios")]
+                let remote_ready: Option<ReadyRemux> = None;
+                match remote_ready {
+                    Some(ready) => ready,
+                    None => {
+                        let run = service
+                            .remux(prepared.request.clone())
+                            .await
+                            .map_err(media)?;
+                        let RemoteRemuxResult::Ready(ready) = wait(run, cancel, shutdown).await?
+                        else {
+                            return Err(Error::Schema);
+                        };
+                        ready
+                    }
+                }
             }
             Ok(_) => {
                 return Err(Error::Evidence(

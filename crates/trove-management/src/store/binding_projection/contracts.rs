@@ -417,7 +417,9 @@ async fn sqlite_processing_failure_preserves_pending_and_save_preserves_both_rol
                 }
             )
             .await,
-        Err(Error::Job(weft_storage::jobs::JobError::NotFound))
+        Err(Error::Evidence(
+            "placement publication is not one terminal exact file"
+        ))
     ));
     assert_eq!(
         management.placement(&fixed.key).await.unwrap().processing,
@@ -616,7 +618,7 @@ async fn sqlite_complete_hash_query_is_not_limited_to_the_first_binding_page() {
 }
 
 #[tokio::test]
-async fn sqlite_management_five_creates_indexes_and_rejects_four_without_migration() {
+async fn sqlite_management_creates_indexes_and_rejects_previous_schema() {
     let (_root, platform, management) = database().await;
     let indexes = platform
         .connection()
@@ -641,9 +643,9 @@ async fn sqlite_management_five_creates_indexes_and_rejects_four_without_migrati
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(state.schema_version, 7);
+    assert_eq!(state.schema_version, 8);
     let mut state = state.into_active_model();
-    state.schema_version = Set(5);
+    state.schema_version = Set(6);
     state.update(&tx).await.unwrap();
     tx.commit().await.unwrap();
     assert!(matches!(
@@ -657,7 +659,7 @@ async fn sqlite_management_five_creates_indexes_and_rejects_four_without_migrati
             .unwrap()
             .unwrap()
             .schema_version,
-        5
+        6
     );
     drop(management);
     platform.close().await.unwrap();

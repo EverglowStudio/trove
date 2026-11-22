@@ -1,18 +1,20 @@
 use super::{Close, Result, failure::failure};
 use futures::FutureExt;
-use std::{future::Future, panic::AssertUnwindSafe, sync::Arc, sync::Mutex};
+use std::{collections::VecDeque, future::Future, panic::AssertUnwindSafe, sync::Arc, sync::Mutex};
 use trove_core::library::remux::{
     CONTROL_TIMEOUT, PreviewFailure, PreviewFailureCode as Code, RemoteRemuxFinished,
     RemoteRemuxOperation, RemoteRemuxResult,
 };
 use weft_core::{CancellationToken, ConnectError};
 
+const QUEUE_CAPACITY: usize = 32;
+
 type Completion = weft_core::task::Owned<Result<RemoteRemuxResult>>;
 
 #[derive(Default)]
 pub(super) struct State {
     pub closing: bool,
-    pub active: Option<Arc<Work>>,
+    pub active: VecDeque<Arc<Work>>,
     terminal: Option<Arc<Work>>,
     failure: Option<PreviewFailure>,
     failure_operation: Option<String>,
@@ -20,14 +22,18 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn work_for_close(&self) -> Option<Arc<Work>> {
-        self.active.clone().or_else(|| self.terminal.clone())
+    pub fn work_for_close(&self) -> Vec<Arc<Work>> {
+        if self.active.is_empty() {
+            self.terminal.iter().cloned().collect()
+        } else {
+            self.active.iter().cloned().collect()
+        }
     }
 
     pub fn check_available(&self) -> Result<()> {
         if self.closing {
             Err(failure(Code::Closed))
-        } else if self.active.is_some() {
+        } else if self.active.len() > QUEUE_CAPACITY {
             Err(failure(Code::Busy))
         } else {
             Ok(())
@@ -38,6 +44,7 @@ impl State {
 pub(super) struct Work {
     operation: RemoteRemuxOperation,
     pub stop: CancellationToken,
+    turn: Arc<tokio::sync::Notify>,
     done: Completion,
 }
 
@@ -87,11 +94,20 @@ where
     state.check_available()?;
     let stop = CancellationToken::new();
     let cancelled = stop.clone();
+    let turn = Arc::new(tokio::sync::Notify::new());
+    let ready = turn.clone();
+    if state.active.is_empty() {
+        turn.notify_one();
+    }
     let owned = shared.clone();
     let identity = operation.clone();
     // Registration holds the lock until the independently owned join is saved.
     let task = tokio::spawn(async move {
         let result = AssertUnwindSafe(async move {
+            tokio::select! { biased;
+                _ = ready.notified() => {}
+                _ = cancelled.cancelled() => return Err(failure(Code::Cancelled)),
+            }
             let future = execute(cancelled.clone());
             tokio::pin!(future);
             tokio::select! { biased;
@@ -123,6 +139,9 @@ where
                 state.failure = super::failure::combine(previous, Err(error.clone())).err();
                 state.failure_operation = Some(identity.operation_id.clone());
                 state.closing = true;
+                for work in &state.active {
+                    work.stop.cancel();
+                }
             } else if state.failure.is_none() {
                 state.failure = Some(error.clone());
                 state.failure_operation = Some(identity.operation_id.clone());
@@ -130,24 +149,26 @@ where
         }
         // Exactly one terminal is retained. Existing observers own their joins,
         // so replacing this lookup entry cannot detach or cancel them.
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|work| work.operation == identity)
-        {
-            state.terminal = state.active.take();
+        if let Some(index) = state.active.iter().position(|w| w.operation == identity) {
+            state.terminal = state.active.remove(index);
+            if index == 0
+                && let Some(next) = state.active.front()
+            {
+                next.turn.notify_one();
+            }
         }
         result
     });
     let work = Arc::new(Work {
         operation,
         stop,
+        turn,
         done: weft_core::task::Owned::observe(
             async move { task.await.map_err(|_| failure(Code::Worker))? },
             || Err(failure(Code::Worker)),
         ),
     });
-    state.active = Some(work.clone());
+    state.active.push_back(work.clone());
     Ok(RemoteRemuxRun { work })
 }
 
@@ -165,28 +186,23 @@ pub(super) fn observe(
     Ok(RemoteRemuxRun { work: work.clone() })
 }
 
-pub(super) async fn finish_close(
-    shared: &Arc<Mutex<State>>,
-    active: Option<Arc<Work>>,
-) -> Result<()> {
-    let terminal = match &active {
-        Some(work) => match work.done.clone().await {
-            Ok(_) => Ok(()),
-            Err(error) if super::failure::bare_cancel(&error) => Ok(()),
-            Err(error) => Err(error),
-        },
-        None => Ok(()),
-    };
-    let state = shared.lock().expect("remux admission");
-    let retained = state.failure.clone().map_or(Ok(()), Err);
-    if active
-        .as_ref()
-        .is_some_and(|work| state.failure_operation.as_ref() == Some(&work.operation.operation_id))
-    {
-        retained
-    } else {
-        super::failure::combine(retained, terminal)
+pub(super) async fn finish_close(shared: &Arc<Mutex<State>>, active: Vec<Arc<Work>>) -> Result<()> {
+    let mut settled = Vec::with_capacity(active.len());
+    for work in active {
+        let result = work.done.clone().await;
+        settled.push((work.operation.operation_id.clone(), result));
     }
+    let state = shared.lock().expect("remux admission");
+    let mut result = state.failure.clone().map_or(Ok(()), Err);
+    for (id, outcome) in settled {
+        if let Err(error) = outcome
+            && !super::failure::bare_cancel(&error)
+            && state.failure_operation.as_ref() != Some(&id)
+        {
+            result = super::failure::combine(result, Err(error));
+        }
+    }
+    result
 }
 
 #[cfg(test)]

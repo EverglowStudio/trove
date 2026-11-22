@@ -187,6 +187,7 @@ async fn new_json_provider_account_cas_flows_into_original_start_and_preserves_s
     let command_id = id();
     client
         .submit_job(Submit {
+            start: Some(false),
             command_id: command_id.clone(),
             source_id: source.id,
             artifact: ARTIFACT.into(),

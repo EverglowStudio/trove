@@ -41,7 +41,7 @@ struct Args {
 enum Command {
     /// Explicitly initialize a new library; never replace or repair one.
     Init,
-    /// Validate and run an existing library. Recovery requires an explicit job start.
+    /// Validate and run an existing library, restoring eligible jobs as their providers register.
     Run(RunArgs),
     /// Initialize a new mount domain in an existing library, then mount it.
     #[cfg(target_os = "macos")]

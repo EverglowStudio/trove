@@ -87,6 +87,7 @@ async fn trove_management_connect_imports_reads_and_reopens_real_local_files() {
     };
     let command = id();
     let submit = Submit {
+        start: Some(false),
         command_id: command.clone(),
         source_id: source_id.clone(),
         artifact: artifact.clone(),

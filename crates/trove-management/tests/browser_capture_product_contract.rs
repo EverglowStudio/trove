@@ -159,6 +159,7 @@ async fn typed_capture_actual_claim_publishes_one_file_and_retains_route_through
     let normal = id();
     h.management
         .submit(Submit {
+            start: Some(false),
             command_id: normal.clone(),
             source_id: ordinary.id,
             artifact: "v1".into(),
@@ -427,6 +428,7 @@ async fn invalid_capture_combinations_and_changed_bindings_never_start_a_claim()
     let mismatched = id();
     h.management
         .submit(Submit {
+            start: Some(false),
             command_id: mismatched.clone(),
             source_id: source.id,
             artifact: "different-artifact".into(),

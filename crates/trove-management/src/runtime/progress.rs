@@ -7,7 +7,7 @@ use weft_storage::jobs::JobTransfer;
 #[derive(Clone)]
 struct Projection {
     value: JobProgress,
-    ingest: Option<ProgressSnapshot>,
+    ingest_sequence: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -18,11 +18,13 @@ impl ProgressState {
         self.0.send_modify(|projection| {
             projection.value.durable_state = Some(durable(record.state()).into());
             projection.value.sequence += 1;
-            projection.ingest = Some(ProgressSnapshot::restored(
+            let restored = ProgressSnapshot::restored(
                 record,
                 projection.value.execution_node_id.clone(),
                 transfer,
-            ));
+            );
+            transfer_fields(&mut projection.value, &restored);
+            projection.ingest_sequence = Some(restored.sequence);
         });
     }
 
@@ -34,10 +36,12 @@ impl ProgressState {
                     command_id: key.command_id.clone(),
                     execution_node_id: node.into(),
                     state: TaskState::Running.into(),
+                    phase: TaskPhase::Queued.into(),
+                    total_kind: TaskTotalKind::Unknown.into(),
                     p12_state: IngestState::Unobserved.into(),
                     ..Default::default()
                 },
-                ingest: None,
+                ingest_sequence: None,
             })
             .0,
         )
@@ -68,9 +72,8 @@ impl ProgressState {
                 || input.job.command_id != current.command_id
                 || input.execution_node_id != current.execution_node_id
                 || projection
-                    .ingest
-                    .as_ref()
-                    .is_some_and(|previous| previous.sequence >= input.sequence)
+                    .ingest_sequence
+                    .is_some_and(|previous| previous >= input.sequence)
                 || current
                     .attempt
                     .is_some_and(|previous| input.attempt.is_none_or(|attempt| attempt < previous))
@@ -100,7 +103,8 @@ impl ProgressState {
                 current.state = TaskState::Draining.into();
             }
             current.sequence += 1;
-            projection.ingest = Some(input);
+            transfer_fields(current, &input);
+            projection.ingest_sequence = Some(input.sequence);
             true
         });
     }
@@ -154,17 +158,33 @@ impl JobProgressStream {
         {
             completion(&mut value, result);
         }
+        value.phase = match (
+            value.state.as_known(),
+            value.durable_state.and_then(|s| s.as_known()),
+        ) {
+            (Some(TaskState::Failed), _) | (_, Some(DurableJobState::Failed)) => TaskPhase::Failed,
+            (Some(TaskState::Cancelled), _) | (_, Some(DurableJobState::Cancelled)) => {
+                TaskPhase::Cancelled
+            }
+            (Some(TaskState::Paused), _) | (_, Some(DurableJobState::Paused)) => TaskPhase::Paused,
+            (Some(TaskState::Succeeded), _)
+            | (Some(TaskState::Unobserved), Some(DurableJobState::Completed)) => TaskPhase::Done,
+            _ => value
+                .stage
+                .as_option()
+                .and_then(|s| s.phase.as_known())
+                .unwrap_or(TaskPhase::Queued),
+        }
+        .into();
+        value.percent = if value.phase == TaskPhase::Done {
+            Some(100)
+        } else {
+            value.percent.map(|p| p.min(99))
+        };
         value
     }
 
     pub async fn message(&mut self) -> Option<JobProgress> {
-        self.message_with_transfer().await.map(|(job, _)| job)
-    }
-
-    /// Consume the same watch delivery together with its original transfer counters.
-    pub async fn message_with_transfer(
-        &mut self,
-    ) -> Option<(JobProgress, Option<ProgressSnapshot>)> {
         if self.terminal {
             return None;
         }
@@ -182,7 +202,7 @@ impl JobProgressStream {
         let projection = self.latest.borrow_and_update().clone();
         let value = self.with_completion(projection.value);
         self.terminal = terminal(&value);
-        Some((value, projection.ingest))
+        Some(value)
     }
 }
 
@@ -271,6 +291,25 @@ impl Management {
             terminal: false,
         })
     }
+}
+
+fn transfer_fields(value: &mut JobProgress, input: &ProgressSnapshot) {
+    value.bytes_done_total = input.bytes_done_total;
+    value.bytes_retried = input.bytes_retried;
+    value.bytes_total = input.bytes_total;
+    value.total_kind = match input.total_kind {
+        weft_ingest::ProgressTotalKind::Unknown | weft_ingest::ProgressTotalKind::Unspecified => {
+            TaskTotalKind::Unknown
+        }
+        weft_ingest::ProgressTotalKind::Estimated => TaskTotalKind::Estimated,
+        weft_ingest::ProgressTotalKind::Exact => TaskTotalKind::Exact,
+    }
+    .into();
+    value.targets_done = input.targets_done;
+    value.targets_known = input.targets_known;
+    value.targets_final = input.targets_final;
+    value.restored = input.restored;
+    value.percent = input.percent.map(u32::from);
 }
 
 fn terminal(value: &JobProgress) -> bool {

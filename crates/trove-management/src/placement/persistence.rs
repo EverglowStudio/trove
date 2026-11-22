@@ -41,7 +41,7 @@ impl Management {
         if placement.intent.key.job.command_id != start.command_id {
             return Err(Error::Conflict);
         }
-        self.start_file(start, Some(processor)).await
+        self.start_file(start, Some(processor), true).await
     }
 }
 

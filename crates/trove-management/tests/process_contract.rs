@@ -26,6 +26,7 @@ fn source(remote: &str, execution_node_id: String) -> Source {
 
 fn submit(source: &Source) -> Submit {
     Submit {
+        start: Some(false),
         command_id: id(),
         source_id: source.id.clone(),
         artifact: "v1".into(),
@@ -786,13 +787,13 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
         .start(start(&request.command_id))
         .await
         .unwrap();
-    route_counts(&h, 2, 1).await;
-    // Route preparation uses the durable ingest claim before any provider call.
+    route_counts(&h, 2, 0).await;
+    // The plugin limit holds this job before its durable claim or route request.
     let queued = h.management.job(&request.command_id).await.unwrap();
-    assert_eq!(queued.state, "running");
+    assert_eq!(queued.state, "pending");
     assert_eq!(
         (queued.attempt, queued.targets, queued.published_files),
-        (Some(1), 0, 0)
+        (Some(0), 0, 0)
     );
     let client = rpc::connect(&h.socket).await.unwrap();
     let cancelled = tokio::time::timeout(
@@ -1233,6 +1234,7 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_ingest_rows()
         assert_eq!(listed.jobs, vec![actual]);
     }
     let second = Submit {
+        start: Some(false),
         command_id: id(),
         artifact: "v2".into(),
         max_file_bytes: 2 * 1024 * 1024,

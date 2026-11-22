@@ -12,6 +12,7 @@ pub mod record {
         pub provider: String,
         pub remote_key: Option<String>,
         pub subscription_id: String,
+        pub next_check_at_ms: Option<i64>,
         pub source_id: String,
         pub revision: i64,
         pub payload: Vec<u8>,

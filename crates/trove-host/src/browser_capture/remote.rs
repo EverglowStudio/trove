@@ -11,7 +11,6 @@ use weft_core::{client::Client, peer::PeerScope, transport::Transport};
 
 const MANAGEMENT_HEADER: &str = "x-trove-management";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const OBSERVATION_WINDOW: Duration = Duration::from_secs(60);
 
 /// Host-only, ephemeral authorization. Never put this in an extension/FFI DTO.
 /// Intentionally has no Debug/Serialize or secret accessor.
@@ -21,19 +20,103 @@ pub struct RemoteConfig {
 }
 impl RemoteConfig {
     pub fn new(capture: Config, management_token: &str) -> Result<Self> {
-        weft_core::lan::AccessConfig::new(management_token)
-            .map_err(|_| Error::Invalid("invalid NAS management authorization"))?;
-        let token = management_token
-            .strip_suffix("\r\n")
-            .or_else(|| management_token.strip_suffix('\n'))
-            .unwrap_or(management_token);
-        let mut management = http::HeaderValue::from_str(token)
-            .map_err(|_| Error::Invalid("invalid NAS management authorization"))?;
-        management.set_sensitive(true);
+        let management = management_header(management_token)?;
         Ok(Self {
             capture,
             management,
         })
+    }
+}
+
+fn management_header(management_token: &str) -> Result<http::HeaderValue> {
+    weft_core::lan::AccessConfig::new(management_token)
+        .map_err(|_| Error::Invalid("invalid NAS management authorization"))?;
+    let token = management_token
+        .strip_suffix("\r\n")
+        .or_else(|| management_token.strip_suffix('\n'))
+        .unwrap_or(management_token);
+    let mut management = http::HeaderValue::from_str(token)
+        .map_err(|_| Error::Invalid("invalid NAS management authorization"))?;
+    management.set_sensitive(true);
+    Ok(management)
+}
+
+/// Open scoped observation on an explicitly authorized paired Library connection.
+pub fn paired_management_client(
+    client: &Client,
+    management_token: &str,
+) -> Result<ManagementServiceClient<Transport>> {
+    management_client(client, management_header(management_token)?)
+}
+
+fn management_client(
+    client: &Client,
+    management: http::HeaderValue,
+) -> Result<ManagementServiceClient<Transport>> {
+    let (transport, library_config) = client.connection().ok_or(Error::Invalid(
+        "remote capture requires a direct NAS connection",
+    ))?;
+    if !matches!(&transport, Transport::Http(_))
+        || library_config.base_uri().scheme_str() != Some("https")
+        || !library_config
+            .default_headers()
+            .contains_key("authorization")
+        || library_config
+            .default_headers()
+            .contains_key(MANAGEMENT_HEADER)
+        || library_config.default_headers().contains_key("x-weft-pair")
+        || library_config
+            .default_headers()
+            .contains_key("x-weft-remote")
+    {
+        return Err(Error::Invalid(
+            "remote capture requires a direct authenticated TLS Library client",
+        ));
+    }
+    // Append only to this fresh Management config; leave TLS, Library bearer
+    // and the borrowed Client unchanged. Forwarding is never stripped.
+    let management_config = library_config
+        .with_default_header(MANAGEMENT_HEADER, management)
+        .with_default_max_message_size(trove_management::rpc::MAX_CONTROL_BYTES * 2)
+        .with_default_element_memory_limit(trove_management::rpc::MAX_CONTROL_BYTES * 4);
+    Ok(ManagementServiceClient::new(transport, management_config))
+}
+
+/// One cancellable workspace-scoped subscription shared by capture and native FFI.
+pub struct PairedJobWatch {
+    stream:
+        connectrpc::client::ServerStream<weft_core::transport::Body, api::JobProgressView<'static>>,
+    command_id: String,
+}
+
+impl PairedJobWatch {
+    pub async fn open(
+        rpc: &ManagementServiceClient<Transport>,
+        key: api::JobKey,
+    ) -> std::result::Result<Self, connectrpc::ConnectError> {
+        let command_id = key.command_id.clone();
+        if key.workspace_id.is_none() {
+            return Err(connectrpc::ConnectError::invalid_argument(
+                "workspace is required",
+            ));
+        }
+        let stream = rpc.watch_job_progress(key).await?;
+        Ok(Self { stream, command_id })
+    }
+
+    pub async fn message(
+        &mut self,
+    ) -> std::result::Result<Option<api::JobProgress>, connectrpc::ConnectError> {
+        let Some(message) = self.stream.message().await? else {
+            return Ok(None);
+        };
+        let progress = message.to_owned_message();
+        if progress.command_id != self.command_id {
+            return Err(connectrpc::ConnectError::data_loss(
+                "progress command identity changed",
+            ));
+        }
+        Ok(Some(progress))
     }
 }
 
@@ -67,6 +150,7 @@ pub struct RemoteObservation {
     pub remote_id: Option<String>,
     pub mapping: Option<Mapping>,
     pub ready: Option<ReadyFile>,
+    pub progress: Option<api::JobProgress>,
     /// Retains the first typed failure, including any embedded cleanup branch.
     pub failure: Option<Error>,
 }
@@ -150,34 +234,7 @@ impl Remote {
         state: watch::Sender<Snapshot>,
     ) -> Result<Self> {
         super::dispatch::validate_destination(&config.capture.destination)?;
-        let (transport, library_config) = client.connection().ok_or(Error::Invalid(
-            "remote capture requires a direct NAS connection",
-        ))?;
-        if !matches!(&transport, Transport::Http(_))
-            || library_config.base_uri().scheme_str() != Some("https")
-            || !library_config
-                .default_headers()
-                .contains_key("authorization")
-            || library_config
-                .default_headers()
-                .contains_key(MANAGEMENT_HEADER)
-            || library_config.default_headers().contains_key("x-weft-pair")
-            || library_config
-                .default_headers()
-                .contains_key("x-weft-remote")
-        {
-            return Err(Error::Invalid(
-                "remote capture requires a direct authenticated TLS Library client",
-            ));
-        }
-        // Append only to this fresh Management config; leave TLS, Library bearer
-        // and the borrowed Client unchanged. Forwarding is never stripped.
-        let management_config = library_config
-            .with_default_header(MANAGEMENT_HEADER, config.management.clone())
-            .with_default_timeout(CALL_TIMEOUT)
-            .with_default_max_message_size(trove_management::rpc::MAX_CONTROL_BYTES * 2)
-            .with_default_element_memory_limit(trove_management::rpc::MAX_CONTROL_BYTES * 4);
-        let rpc = ManagementServiceClient::new(transport, management_config);
+        let rpc = management_client(&client, config.management.clone())?;
         let destination = config.capture.destination.clone();
         let peer = bounded(
             &client,

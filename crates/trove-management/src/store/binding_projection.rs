@@ -110,6 +110,7 @@ pub(crate) fn decode(row: &binding::Model) -> Result<Binding> {
                 association_id: value.association_id.clone(),
                 artifact: value.request.artifact.clone(),
                 max_file_bytes: value.request.max_file_bytes,
+                start: Some(value.start_on_submit),
                 ..Default::default()
             };
             blake3::hash(&encode(&submit).map_err(|_| Error::Schema)?)

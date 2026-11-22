@@ -151,6 +151,7 @@ impl From<host::RemoteObservation> for CaptureRemoteObservation {
             remote_id: v.remote_id,
             mapping: v.mapping.map(Into::into),
             ready: v.ready.map(Into::into),
+            progress: v.progress.map(Into::into),
             failure: v.failure.map(Into::into),
         }
     }

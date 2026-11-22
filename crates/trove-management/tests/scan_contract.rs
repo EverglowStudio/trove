@@ -576,6 +576,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     };
     let submitted = client
         .submit_job(api::Submit {
+            start: Some(false),
             command_id: command_id.clone(),
             source_id: request.execution.binding.source.id.to_string(),
             artifact: request.execution.binding.provider.artifact.clone(),

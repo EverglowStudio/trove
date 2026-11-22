@@ -1,4 +1,5 @@
 use super::{entities::binding, *};
+use sea_orm::ActiveModelTrait;
 use weft_storage::{
     items::ItemSpaceKey,
     jobs::{JobKey as DurableKey, SubmitJob},
@@ -7,6 +8,8 @@ use weft_storage::{
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
+    pub start_on_submit: bool,
+    pub recovery_start: Option<Start>,
     pub source_id: String,
     pub source_revision: u64,
     pub association_id: Option<String>,
@@ -34,15 +37,13 @@ pub(crate) fn job_key(command_id: &str) -> Result<DurableKey> {
     })
 }
 impl ManagementStore {
-    /// Freeze one product intent in a real transaction. The ingest submission
-    /// follows explicitly and idempotently; an interrupted dispatch leaves this
-    /// intent available for replay, never a fabricated successful ingest receipt.
+    /// Persist the product binding and its ingest submission in one transaction.
     pub(crate) async fn bind_job(&self, submit: Submit) -> Result<Binding> {
         self.bind_file_job(submit, None).await
     }
     pub(crate) async fn bind_file_job(
         &self,
-        submit: Submit,
+        mut submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
     ) -> Result<Binding> {
         let key = job_key(&submit.command_id)?;
@@ -51,6 +52,8 @@ impl ManagementStore {
         if let Some(id) = &submit.association_id {
             uuid(id)?;
         }
+        let start_on_submit = submit.start.unwrap_or(true);
+        submit.start = Some(start_on_submit);
         let placement = placement.map(|intent| intent.canonical()).transpose()?;
         if let Some(intent) = &placement
             && (intent.submit() != submit || intent.key.execution_node_id != self.node_id)
@@ -123,6 +126,8 @@ impl ManagementStore {
             }
             let publication_scope = publication_scope(&source)?;
             let mut binding = Binding {
+                start_on_submit,
+                recovery_start: None,
                 source_id: source.id,
                 source_revision: revision,
                 association_id: submit.association_id,
@@ -166,8 +171,51 @@ impl ManagementStore {
             Ok(binding)
         }
         .await;
+        let result = match result {
+            Ok(binding) => weft_storage::jobs::JobStore::submit_in_transaction(
+                &tx,
+                &binding.request,
+                self.job_budget,
+            )
+            .await
+            .map(|_| binding)
+            .map_err(Error::from),
+            Err(error) => Err(error),
+        };
         finish(tx, result).await
     }
+    /// Only selectors are restartable. Browser envelopes and per-call plugin
+    /// context stay in the live capture owner and are never written to SQL.
+    pub(crate) async fn remember_start(&self, start: &Start) -> Result<()> {
+        let persist_selectors = !start.captured_file.is_set() && start.context_json.is_empty();
+        let mut start = start.clone();
+        start.return_on_admission = false;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let row = binding::Entity::find_by_id(start.command_id.clone())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut binding = binding_projection::decode(&row)?;
+            weft_storage::jobs::JobStore::resume_by_user_in_transaction(&tx, &binding.request.key)
+                .await?;
+            if !persist_selectors
+                || binding.placement.is_some()
+                || binding.recovery_start.as_ref() == Some(&start)
+            {
+                return Ok(());
+            }
+            binding.recovery_start = Some(start);
+            let mut active: binding::ActiveModel = row.into();
+            binding_projection::set(&mut active, &binding)?;
+            active.update(&tx).await?;
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     /// Page this product's file intents; scan/external jobs share the weft-ingest
     /// namespace but have their own typed Management queries and receipts.
     pub(crate) async fn binding_ids(&self, after: &str, limit: u32) -> Result<Vec<String>> {

@@ -153,13 +153,17 @@ async fn original_binding_transaction_freezes_pin_and_both_digests_on_reopen() {
         management.bind_job(input.submit()).await,
         Err(Error::Conflict)
     ));
-    // No weft-ingest success is manufactured by an accepted unsubmitted intent.
-    assert!(matches!(
-        weft_storage::jobs::JobStore::new(&platform)
-            .query(&input.key.job)
-            .await,
-        Err(weft_storage::jobs::JobError::NotFound)
-    ));
+    let job = weft_storage::jobs::JobStore::new(&platform)
+        .query(&input.key.job)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(job.request_digest, saved.p12_digest);
+    assert_eq!(
+        (job.state, job.attempt, job.published_files),
+        (weft_storage::jobs::JobState::Pending, 0, 0)
+    );
     ManagementStore::check_offline(platform.connection())
         .await
         .unwrap();

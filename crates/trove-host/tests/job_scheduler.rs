@@ -1,0 +1,347 @@
+#![cfg(unix)]
+use nix::{
+    sys::signal::{Signal, killpg},
+    time::{ClockId, clock_gettime},
+    unistd::Pid,
+};
+use std::{
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::Command,
+};
+use trove_host::{Config, TroveHost};
+use trove_management::{Management, api::*};
+use weft_plugin_host::{Endpoint, Executable, Registration};
+
+const WAIT: Duration = Duration::from_secs(15);
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+async fn open(root: &Path, initialize: bool, gate: Option<&Path>) -> std::sync::Arc<TroveHost> {
+    let config = Config {
+        files: weft_file_host::Config {
+            data_root: root.join("library"),
+            log_filter: "warn".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(90),
+                max_staging_bytes: 32 << 20,
+            },
+        },
+        routes: None,
+    };
+    let host = if initialize {
+        TroveHost::initialize(config).await
+    } else {
+        TroveHost::open(config).await
+    }
+    .unwrap();
+    if initialize {
+        host.management()
+            .enable_route(RouteEnable {
+                node_id: "direct".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    for provider in ["scheduler-a", "scheduler-b"] {
+        let mut exe = Executable::new(
+            std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").expect("protocol fixture binary"),
+        );
+        exe.env.insert("WEFT_FIXTURE_ID".into(), provider.into());
+        exe.env
+            .insert("WEFT_FIXTURE_FILE_BYTES".into(), "65536".into());
+        if let Some(gate) = gate {
+            exe.env
+                .insert("WEFT_FIXTURE_FRAME_GATE".into(), gate.as_os_str().into());
+        }
+        host.management()
+            .register(
+                Registration {
+                    plugin_id: provider.into(),
+                    artifact: "fixture-v1".into(),
+                    endpoint: Endpoint::Executable(exe),
+                    startup_timeout: WAIT,
+                    shutdown_timeout: WAIT,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    host
+}
+async fn mutate(m: &Management, value: record::Value) {
+    m.store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(value),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+async fn source(host: &TroveHost, index: usize) -> String {
+    let source = Source {
+        id: id(),
+        workspace_id: "scheduler".into(),
+        provider: if index % 2 == 0 {
+            "scheduler-a".into()
+        } else {
+            "scheduler-b".into()
+        },
+        execution_node_id: host.files().owner().identity().to_owned(),
+        remote_id: format!("file-{index}"),
+        label: format!("File {index}"),
+        entry_name: format!("file-{index}"),
+        enabled: true,
+        ..Default::default()
+    };
+    let key = source.id.clone();
+    mutate(&host.management(), record::Value::Source(source.into())).await;
+    key
+}
+fn submit(source: String, start: Option<bool>) -> Submit {
+    Submit {
+        command_id: id(),
+        source_id: source,
+        artifact: "fixture-v1".into(),
+        max_file_bytes: 1 << 20,
+        start,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "owned subprocess for the native crash recovery contract"]
+async fn host_worker() {
+    let root = PathBuf::from(std::env::var_os("TROVE_SCHEDULER_ROOT").unwrap());
+    let path = root.join("gate");
+    let holding = std::env::var("TROVE_SCHEDULER_PASS").unwrap() == "first";
+    let gate = if holding {
+        Some(tokio::net::UnixListener::bind(&path).unwrap())
+    } else {
+        None
+    };
+    let host = open(&root, holding, holding.then_some(path.as_path())).await;
+    let management = host.management();
+    if let Some(gate) = gate {
+        let mut commands = Vec::new();
+        for index in 0..4 {
+            let request = submit(source(&host, index).await, (index == 3).then_some(false));
+            commands.push(request.command_id.clone());
+            management.submit(request).await.unwrap();
+        }
+        let paused = management.pause(&commands[3]).await.unwrap();
+        assert!(paused.paused_by_user);
+        assert_eq!(paused.state, "paused");
+        let mut parked = Vec::new();
+        for _ in 0..3 {
+            let (mut socket, _) = tokio::time::timeout(WAIT, gate.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(socket.read_u64().await.unwrap() > 0);
+            parked.push(socket);
+        }
+        for id in &commands[..3] {
+            assert_eq!(management.job(id).await.unwrap().state, "running");
+        }
+        std::fs::write(
+            root.join("commands.json"),
+            serde_json::to_vec(&commands).unwrap(),
+        )
+        .unwrap();
+        println!("THREE_RUNNING");
+        std::future::pending::<()>().await;
+    } else {
+        let commands: Vec<String> =
+            serde_json::from_slice(&std::fs::read(root.join("commands.json")).unwrap()).unwrap();
+        for id in &commands[..3] {
+            let job = tokio::time::timeout(WAIT, management.wait(id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (job.state.as_str(), job.attempt, job.published_files),
+                ("completed", Some(2), 1)
+            );
+        }
+        let paused = management.job(&commands[3]).await.unwrap();
+        assert_eq!(
+            (paused.state.as_str(), paused.paused_by_user, paused.attempt),
+            ("paused", true, Some(0))
+        );
+        println!("THREE_RECOVERED");
+        host.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "SIGKILLs an isolated native Trove host with three live provider reads"]
+async fn three_running_jobs_recover_after_real_host_kill_and_manual_pause_survives() {
+    let root = tempfile::Builder::new()
+        .prefix("s1-r-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let launch = |pass: &str| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "host_worker", "--ignored", "--nocapture"])
+            .env("TROVE_SCHEDULER_ROOT", root.path())
+            .env("TROVE_SCHEDULER_PASS", pass)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd.as_std_mut().process_group(0);
+        cmd.spawn().unwrap()
+    };
+    let mut first = launch("first");
+    let mut lines = BufReader::new(first.stdout.take().unwrap()).lines();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("first host exited without active reads");
+            if line == "THREE_RUNNING" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    killpg(Pid::from_raw(first.id().unwrap() as i32), Signal::SIGKILL).unwrap();
+    assert!(!first.wait().await.unwrap().success());
+    let restart = Instant::now();
+    let mut second = launch("second");
+    let mut lines = BufReader::new(second.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("restarted host did not recover the work");
+            if line == "THREE_RECOVERED" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let seconds = restart.elapsed().as_secs_f64();
+    assert!(second.wait().await.unwrap().success());
+    println!(
+        "HOST_RECOVERY killed_running=3 recovered_attempt_2=3 user_paused=1 seconds={seconds:.4}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures a native management host with 1000 real idle subscriptions"]
+async fn subscription_auto_download_and_idle_cpu() {
+    use nix::sys::time::TimeValLike;
+    let root = tempfile::Builder::new()
+        .prefix("s1-h-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let host = open(root.path(), true, None).await;
+    let m = host.management();
+    let source_id = source(&host, 0).await;
+    let subscription_id = id();
+    let start = Instant::now();
+    mutate(
+        &m,
+        record::Value::Subscription(
+            Subscription {
+                id: subscription_id.clone(),
+                workspace_id: "scheduler".into(),
+                label: "Active".into(),
+                enabled: true,
+                ..Default::default()
+            }
+            .into(),
+        ),
+    )
+    .await;
+    mutate(
+        &m,
+        record::Value::Association(
+            Association {
+                id: id(),
+                source_id,
+                subscription_id,
+                enabled: true,
+                ..Default::default()
+            }
+            .into(),
+        ),
+    )
+    .await;
+    let job = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = m
+                .jobs(JobPage {
+                    limit: 4,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if let Some(job) = page.jobs.into_iter().find(|j| j.state == "completed") {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job.published_files, 1);
+    let immediate = start.elapsed().as_secs_f64() * 1000.0;
+    let future = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 3_600_000;
+    for i in 0..1000 {
+        mutate(
+            &m,
+            record::Value::Subscription(
+                Subscription {
+                    id: id(),
+                    workspace_id: "scheduler".into(),
+                    label: format!("Idle {i}"),
+                    enabled: true,
+                    first_check_at_ms: Some(future),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let clock = || {
+        clock_gettime(ClockId::CLOCK_PROCESS_CPUTIME_ID)
+            .unwrap()
+            .num_nanoseconds()
+    };
+    let baseline = clock();
+    let wall = Instant::now();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let percent = (clock() - baseline) as f64 / (wall.elapsed().as_secs_f64() * 1e9) * 100.0;
+    println!(
+        "SUBSCRIPTION first_completed_ms={immediate:.3} idle_subscriptions=1000 process_cpu_percent={percent:.4}"
+    );
+    assert!(percent < 1.0);
+    host.close().await.unwrap();
+}

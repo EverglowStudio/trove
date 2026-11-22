@@ -25,6 +25,8 @@ message Subscription {
   string workspace_id = 2;
   string label = 3;
   bool enabled = 4;
+  optional uint32 check_interval_seconds = 5;
+  optional int64 first_check_at_ms = 6;
 }
 message Association {
   string id = 1;
@@ -267,8 +269,12 @@ message Submit {
   optional string association_id = 3;
   string artifact = 4;
   uint64 max_file_bytes = 5;
+  optional bool start = 6; // Omission requests immediate execution.
 }
-message JobKey { string command_id = 1; }
+message JobKey {
+  string command_id = 1;
+  optional string workspace_id = 2; // Restrict progress observation to the owning Library workspace.
+}
 message JobPage { string after = 1; uint32 limit = 2; }
 message Job {
   string command_id = 1;
@@ -286,6 +292,7 @@ message Job {
     PublicationCompleted compacted = 12;
   }
   PublicationFailure failure = 13;
+  bool paused_by_user = 14;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
@@ -336,6 +343,10 @@ enum TaskPhase {
   TASK_PHASE_SEAL = 10;
   TASK_PHASE_PUBLISH = 11;
   TASK_PHASE_CLEANUP = 12;
+  TASK_PHASE_DONE = 13;
+  TASK_PHASE_PAUSED = 14;
+  TASK_PHASE_CANCELLED = 15;
+  TASK_PHASE_FAILED = 16;
 }
 enum TaskUnit {
   TASK_UNIT_UNSPECIFIED = 0;
@@ -414,6 +425,16 @@ message JobProgress {
   IngestState p12_state = 12;
   TaskState state = 13;
   optional string error_id = 14; // The original retained Management Failure.
+  uint64 bytes_done_total = 17;
+  uint64 bytes_retried = 18;
+  optional uint64 bytes_total = 19;
+  TaskTotalKind total_kind = 20;
+  uint64 targets_done = 21;
+  uint64 targets_known = 22;
+  bool targets_final = 23;
+  TaskPhase phase = 24;
+  optional uint32 percent = 25;
+  bool restored = 26;
   // Set only from this stream's original owned completion. Absent while running
   // or Unobserved; a terminal failure always carries the original error_id.
   oneof result {
@@ -441,6 +462,7 @@ message Start {
   bool anonymous = 3;
   RouteChoice route = 4;
   bytes context_json = 5; // Per-call non-account context, read from stdin by CLI.
+  bool return_on_admission = 7; // Acknowledge ownership so a caller can subscribe immediately.
   CapturedFileInput captured_file = 6; // Provider matches Source/plugin as trove.<provider>; explicit route.
 }
 message MappingPage { string command_id = 1; string after = 2; uint32 limit = 3; }
@@ -605,6 +627,7 @@ service ManagementService {
   rpc GetBrowserWatchLiveStatus(Empty) returns (BrowserWatchLiveStatus);
   rpc SubmitJob(Submit) returns (Job);
   rpc StartJob(Start) returns (Job);
+  rpc PauseJob(JobKey) returns (Job);
   rpc WaitJob(JobKey) returns (Job);
   rpc CancelJob(JobKey) returns (Job);
   rpc GetJob(JobKey) returns (Job);

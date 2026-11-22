@@ -512,6 +512,7 @@ mod receipt_contracts {
         };
         ReadyDerivation {
             job: JobSnapshot {
+                paused_by_user: false,
                 request_digest: submitted.digest().unwrap(),
                 request: submitted,
                 state: JobState::Completed,

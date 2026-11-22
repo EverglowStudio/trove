@@ -25,6 +25,8 @@ pub struct Config {
     pub execution_node_id: String,
     pub workspace_id: String,
     pub save_targets: Vec<SaveTarget>,
+    /// An explicitly trusted processing-only Pair. Its endpoint owns no NAS Items.
+    pub processing_pair_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -43,6 +45,13 @@ impl Config {
         }
         if self.save_targets.is_empty() || self.save_targets.len() > MAX_SAVE_NODES {
             return Err(Error::Invalid("execution requires 1 to 8 save targets"));
+        }
+        if self
+            .processing_pair_file
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::Invalid("processing Pair requires an absolute file"));
         }
         let mut nodes = BTreeSet::new();
         let mut paths = BTreeSet::new();
@@ -124,6 +133,13 @@ impl Config {
             }
             pair.save(owner).await?;
         }
+        if let Some(path) = self.processing_pair_file.clone() {
+            let workspace = self.workspace_id.clone();
+            let pair =
+                tokio::task::spawn_blocking(move || crate::pair::Pair::read(&path, &workspace))
+                    .await??;
+            pairs.push(pair);
+        }
         Ok(())
     }
 
@@ -166,14 +182,19 @@ impl Config {
                 )?),
             });
         }
+        let mut placement = ExecutionPlacement::for_nas(management, owner, ingest, remux);
+        if self.processing_pair_file.is_some() {
+            let peer = pairs
+                .next()
+                .ok_or(Error::Invalid("missing processing Pair"))?
+                .client();
+            placement = placement.with_processing_peer(peer);
+        }
         if pairs.next().is_some() {
             return Err(Error::Invalid("unexpected execution Pair"));
         }
         // NAS provenance keeps source release closed, even with local retention.
-        Ok(Arc::new(
-            ExecutionPlacement::for_nas(management, owner, ingest, remux)
-                .with_retention_targets(targets)?,
-        ))
+        Ok(Arc::new(placement.with_retention_targets(targets)?))
     }
 
     pub fn controls(

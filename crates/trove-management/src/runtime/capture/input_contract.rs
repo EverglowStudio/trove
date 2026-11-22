@@ -100,6 +100,7 @@ async fn bind(store: &ManagementStore, source: &Source) -> Binding {
     let command_id = id();
     let original = store
         .bind_job(Submit {
+            start: Some(false),
             command_id: command_id.clone(),
             source_id: source.id.clone(),
             artifact: "capture-input-contract-v1".into(),

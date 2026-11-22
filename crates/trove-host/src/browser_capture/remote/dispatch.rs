@@ -31,6 +31,7 @@ impl Remote {
         self.stage(id, RemoteStage::Submitting);
         let job = self
             .call(self.rpc.submit_job(Submit {
+                start: Some(false),
                 command_id: command.clone(),
                 source_id: source.id,
                 artifact: self.artifact.clone(),
@@ -41,32 +42,27 @@ impl Remote {
             .into_owned();
         self.record_job(id, job)?;
         self.stage(id, RemoteStage::Starting);
-        // A single future, polled exactly once as an invocation, never recreated.
-        // The server awaits Execution::wait; dropping this observer is not cancel.
-        let start = self.call(
-            self.rpc.start_job(Start {
-                command_id: command,
-                anonymous: true,
-                route: Some(self.destination.route.clone()).into(),
-                captured_file: Some(CapturedFileInput {
-                    capture_v1_json: bytes,
-                    media_id: remote_id,
+        let admitted = self
+            .call(
+                self.rpc.start_job(Start {
+                    command_id: command,
+                    anonymous: true,
+                    return_on_admission: true,
+                    route: Some(self.destination.route.clone()).into(),
+                    captured_file: Some(CapturedFileInput {
+                        capture_v1_json: bytes,
+                        media_id: remote_id,
+                        ..Default::default()
+                    })
+                    .into(),
                     ..Default::default()
-                })
-                .into(),
-                ..Default::default()
-            }),
-        );
-        let observe = self.observe(id);
-        tokio::pin!(start, observe);
-        tokio::select! { biased;
-            result = &mut start => {
-                self.record_job(id, result?.into_owned())?;
-                // Even a successful Start response is not a file availability fact.
-                observe.await
-            },
-            result = &mut observe => result,
-        }
+                }),
+            )
+            .await?
+            .into_owned();
+        self.record_job(id, admitted)?;
+        self.stage(id, RemoteStage::Observing);
+        self.observe(id).await
     }
 
     async fn source(&self, remote_id: &str, title: &str) -> Result<Source> {
