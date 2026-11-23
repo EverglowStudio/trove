@@ -644,6 +644,8 @@ pub(super) async fn publish(
         .await
         .map_err(|_| Failure("local_submit_identity"))?;
     let submit = Submit {
+        // This caller supplies the pinned file context to the explicit start below.
+        start: Some(false),
         command_id: command.clone(),
         source_id: source_record.id.clone(),
         artifact: artifact.into(),
