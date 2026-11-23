@@ -126,6 +126,11 @@ os.execv(real,[real])
 exec {python} -c '
 import json,os,pathlib,sys,time
 root=pathlib.Path(sys.argv[1]); real=sys.argv[2]; args=sys.argv[3:]
+if args == ["-version"] and (root/"alternate-build").exists():
+    import subprocess
+    subprocess.run([real]+args,check=True)
+    print("alternate linked build configuration")
+    sys.exit(0)
 if "-show_streams" in args:
     temporary=root/"probe.tmp"
     temporary.write_text(json.dumps({{"pid":os.getpid(),"args":args}}))

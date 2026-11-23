@@ -100,15 +100,16 @@ impl Processor {
             return Err(Error::Schema);
         };
         check_stop(cancel, shutdown)?;
-        let ready = match self.ingest.jobs().query(&prepared.publication.key).await {
+        let previous = self.ingest.jobs().query(&prepared.publication.key).await;
+        let (ready, checked_output) = match previous {
             Ok(JobRecord::Full(job)) if job.state == JobState::Completed => {
                 if job.request != prepared.publication {
                     return Err(Error::Conflict);
                 }
                 let output = self.publication(&prepared.publication, false).await?;
-                // Recovery uses the actual original recipe/weft-ingest/Item/CAS. No new
-                // probe, worker admission or provider call is needed here.
-                recovered(prepared, &output)
+                // Build the recovery receipt from the same verified Job, Item and CAS
+                // bytes that will be recorded in the fixed artifact.
+                (recovered(prepared, &output), Some(output))
             }
             Ok(record) if record.state() == JobState::Cancelled => {
                 return Err(Error::Ingest(weft_ingest::Error::Cancelled));
@@ -160,7 +161,7 @@ impl Processor {
                 };
                 #[cfg(target_os = "ios")]
                 let remote_ready: Option<ReadyRemux> = None;
-                match remote_ready {
+                let ready = match remote_ready {
                     Some(ready) => ready,
                     None => {
                         let run = service
@@ -173,7 +174,8 @@ impl Processor {
                         };
                         ready
                     }
-                }
+                };
+                (ready, None)
             }
             Ok(_) => {
                 return Err(Error::Evidence(
@@ -183,7 +185,10 @@ impl Processor {
             Err(error) => return Err(error.into()),
         };
         ready.validate().map_err(rpc)?;
-        let output = self.publication(&prepared.publication, false).await?;
+        let output = match checked_output {
+            Some(output) => output,
+            None => self.publication(&prepared.publication, false).await?,
+        };
         if ready.output_item_id != output.item_id
             || ready.published_file != output.file
             || ready.producer != prepared.request.expected_producer

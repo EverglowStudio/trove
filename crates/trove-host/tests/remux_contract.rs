@@ -474,7 +474,7 @@ async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue only: trusted worker replacement and real original CAS guard"]
 async fn changed_worker_and_corrupt_original_cannot_start_publication() {
-    for changed in ["worker", "ffprobe", "source"] {
+    for changed in ["worker", "ffprobe", "version output", "source"] {
         let h = Harness::open().await;
         let probe = h.probe().await;
         let wanted = request(&probe);
@@ -485,7 +485,10 @@ async fn changed_worker_and_corrupt_original_cannot_start_publication() {
                 None,
             )
             .unwrap();
-        if changed != "source" {
+        if changed == "version output" {
+            // Change a build-detail line while keeping the wrapper and first version line intact.
+            std::fs::write(h.control.join("alternate-build"), b"").unwrap();
+        } else if changed != "source" {
             let path = if changed == "worker" {
                 &h.worker
             } else {
@@ -517,15 +520,10 @@ async fn changed_worker_and_corrupt_original_cannot_start_publication() {
                 PreviewFailureCode::NotReady
             }
         );
-        assert!(
-            h.host
-                .files()
-                .ingest()
-                .jobs()
-                .query(&submitted.key)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            h.host.files().ingest().jobs().query(&submitted.key).await,
+            Err(weft_storage::jobs::JobError::NotFound)
+        ));
         h.reaped();
         assert_eq!(h.service.close().await.unwrap_err(), error);
         assert!(h.host.close().await.is_err());
