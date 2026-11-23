@@ -207,7 +207,7 @@ async fn execute_replacement_preserves_pending_barrier_and_resumes_original_byte
             .unwrap();
         let (pending, _) = batch.take().unwrap();
         assert_eq!(through.seen, 9);
-        assert_eq!(pending.mutations.len(), 8);
+        assert_eq!(pending.record_mutations().unwrap().len(), 8);
         engine.journal.prepare(&pending).await.unwrap();
         if committed_before_restart {
             engine.apply_pending(&pending).await.unwrap();

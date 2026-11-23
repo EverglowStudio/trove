@@ -18,6 +18,22 @@ use weft_core::items::{
 
 pub const ASSERTION_KEY: &str = "file-store:assertion";
 
+/// Source evidence and normalized fact bundles are replaced as whole observations.
+/// Other properties, including custom editable metadata, retain their normal CRDT trees.
+pub fn initial_property_registers() -> ItemMutation {
+    ItemMutation::InitialAtomicProperties {
+        keys: [
+            super::source_records::ROW_KEY,
+            super::source_records::RECORD_KEY,
+            DATE_FACTS,
+            PRESENTATION_FACTS,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    }
+}
+
 fn source_facts(source_id: &str, row: &Row) -> Result<SourceFacts> {
     Ok(SourceFacts {
         provider: row

@@ -273,7 +273,7 @@ mod batching {
                 through: None,
                 command_id: format!("{COMMAND_PREFIX}{}", "0".repeat(64)),
                 expected_version: None::<ItemVersion>,
-                mutations: Vec::new(),
+                mutations: vec![super::mapping::initial_property_registers()],
                 records: Vec::new(),
             };
             let empty_bytes = command_len(&pending)?;
@@ -288,7 +288,7 @@ mod batching {
         }
 
         pub fn is_empty(&self) -> bool {
-            self.pending.mutations.is_empty()
+            self.pending.records.is_empty()
         }
 
         pub fn contains(&self, phase: &str, table: &str, key: &str) -> bool {
@@ -313,10 +313,10 @@ mod batching {
             ) {
                 return Err(Failure("duplicate_source_phase"));
             }
-            if self.pending.mutations.len() == self.target {
+            if self.pending.records.len() == self.target {
                 return Ok(Some(plan));
             }
-            plan.rename(format!("m{}", self.pending.mutations.len()));
+            plan.rename(format!("m{}", self.pending.records.len()));
             let bytes = encoded_len(&plan.mutation, MAX_ITEM_COMMAND_BYTES)?;
             let commas = self.pending.mutations.len();
             if self.empty_bytes + self.mutation_bytes + bytes + commas > MAX_ITEM_COMMAND_BYTES {
@@ -348,7 +348,7 @@ mod batching {
                     &batch.pending.source_id,
                     &batch.pending.space,
                     &batch.pending.records,
-                    &batch.pending.mutations,
+                    batch.pending.record_mutations()?,
                 ))?
             );
             // The digest replaces the fixed-width placeholder. try_push already
@@ -674,7 +674,7 @@ impl Engine<'_> {
             space: self.library.space(),
             command_id: self.command(row, phase)?,
             expected_version: None,
-            mutations: vec![mutation],
+            mutations: vec![mapping::initial_property_registers(), mutation],
             records: vec![PendingRecord {
                 phase: phase.into(),
                 source_table: row.table.name.into(),
@@ -721,17 +721,17 @@ impl Engine<'_> {
         metrics.apply_calls += 1;
         metrics.entity_batches += u64::from(entities != 0);
         metrics.edge_batches += u64::from(edges != 0);
-        metrics.max_mutations = metrics.max_mutations.max(pending.mutations.len() as u64);
+        metrics.max_mutations = metrics.max_mutations.max(pending.records.len() as u64);
         let start = Instant::now();
         let applied = self.apply_pending(pending).await;
         metrics.apply_seconds += start.elapsed().as_secs_f64();
         let result = applied?;
         if result.receipt.duplicate {
             metrics.duplicate_batches += 1;
-            metrics.duplicate_mutations += pending.mutations.len() as u64;
+            metrics.duplicate_mutations += pending.records.len() as u64;
         } else {
             metrics.applied_batches += 1;
-            metrics.applied_mutations += pending.mutations.len() as u64;
+            metrics.applied_mutations += pending.records.len() as u64;
             metrics.applied_entities += entities;
             metrics.applied_edges += edges;
         }
@@ -815,11 +815,11 @@ impl Engine<'_> {
             .finish_measured(&pending, &result, source_check.is_err(), metrics)
             .await?;
         source_check?;
-        if saved.len() != pending.mutations.len() || samples.len() != saved.len() {
+        if saved.len() != pending.records.len() || samples.len() != saved.len() {
             return Err(Failure("command_receipt"));
         }
         for (((mutation, saved), record), sample) in pending
-            .mutations
+            .record_mutations()?
             .iter()
             .zip(&saved)
             .zip(&pending.records)

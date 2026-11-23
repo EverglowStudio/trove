@@ -1735,7 +1735,7 @@ async fn blob_pending(
         space: open.library.space(),
         command_id: command.into(),
         expected_version: None,
-        mutations: Vec::new(),
+        mutations: vec![mapping::initial_property_registers()],
         records: Vec::new(),
     };
     for slot in slots {

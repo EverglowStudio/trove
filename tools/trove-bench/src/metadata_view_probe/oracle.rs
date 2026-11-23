@@ -1,6 +1,6 @@
 //! Independent raw-row oracle. No view query, mapping plan or path-proof helper
 //! contributes expected membership. The caller owns the frozen source and the
-//! normally closed v8 destination, including their validation and shutdown.
+//! normally closed current-format destination, including their validation and shutdown.
 use crate::{Failure, Result, journal, source};
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{ItemContentKind, Library};

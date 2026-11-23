@@ -382,7 +382,7 @@ async fn duplicate_exact_paths_are_rejected_and_unproven_assertions_remain_count
 }
 
 #[test]
-fn old_progress_cannot_replay_or_be_reinterpreted_as_v9() {
+fn old_progress_cannot_replay_or_be_reinterpreted_as_current_format() {
     let mut scope = progress::Scope {
         source_id: "fixture".into(),
         source_evidence: "a".repeat(64),
@@ -393,12 +393,12 @@ fn old_progress_cannot_replay_or_be_reinterpreted_as_v9() {
         mapping_version: 6,
         limit: None,
     };
-    for old in [6, 7, 8] {
+    for old in [6, 7, 8, 9] {
         scope.mapping_version = old;
         assert_eq!(scope.validate().unwrap_err().0, "journal_scope");
     }
-    assert_eq!(crate::FORMAT, "trove-file-store-metadata-v9");
-    assert_eq!(progress::MAPPING_VERSION, 9);
+    assert_eq!(crate::FORMAT, "trove-file-store-metadata-v10");
+    assert_eq!(progress::MAPPING_VERSION, 10);
 }
 
 #[tokio::test]

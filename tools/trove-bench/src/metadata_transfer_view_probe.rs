@@ -1,4 +1,4 @@
-//! Explicit product reads over a completed raw-transfer replica. Original v8
+//! Explicit product reads over a completed raw-transfer replica. Original current-format
 //! source/journal rows supply the oracle; its SQL10 library is never opened.
 //! No importer engine, mutation, refresh, mount, or private-value logging is used.
 #![forbid(unsafe_code)]
@@ -63,7 +63,10 @@ fn digest(value: &impl Serialize) -> Result<String> {
     about = "用原始来源 oracle 核验完整同步副本的产品视图"
 )]
 struct Args {
-    #[arg(long, help = "原始 v8 导入绝对目录；只读 marker/journal，不打开其库")]
+    #[arg(
+        long,
+        help = "原始当前格式导入绝对目录；只读 marker/journal，不打开其库"
+    )]
     import_root: PathBuf,
     #[arg(long, help = "同一冻结源 SQLite 的绝对路径")]
     source: PathBuf,

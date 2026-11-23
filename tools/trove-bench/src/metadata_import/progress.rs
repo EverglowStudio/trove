@@ -3,9 +3,9 @@ use super::{Failure, Result, digest, source::TABLES};
 use serde::{Deserialize, Serialize};
 use trove_core::library::ItemSpaceKey;
 
-// V9 assigns the directory role to source view nodes with child entries.
-pub const FORMAT: &str = "trove-file-store-metadata-v9";
-pub const MAPPING_VERSION: u32 = 9;
+// V10 records the initial atomic source/fact registers in the durable command.
+pub const FORMAT: &str = "trove-file-store-metadata-v10";
+pub const MAPPING_VERSION: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

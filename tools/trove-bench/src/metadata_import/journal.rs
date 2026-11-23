@@ -96,6 +96,15 @@ pub enum Output {
 }
 
 impl Pending {
+    pub(super) fn record_mutations(&self) -> Result<&[ItemMutation]> {
+        match self.mutations.split_first() {
+            Some((ItemMutation::InitialAtomicProperties { keys }, records)) if !keys.is_empty() => {
+                Ok(records)
+            }
+            _ => Err(Failure("journal_pending")),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         self.scope.validate()?;
         if self.scope.source_id != self.source_id || self.scope.space != self.space {
@@ -114,16 +123,16 @@ impl Pending {
                 return Err(Failure("journal_progress"));
             }
         }
-        if self.mutations.is_empty()
-            || self.mutations.len() > MAX_ITEM_MUTATIONS
-            || self.records.is_empty()
-            || self.records.len() != self.mutations.len()
+        let mutations = self.record_mutations()?;
+        if self.records.is_empty()
+            || self.records.len() > MAX_ITEM_MUTATIONS
+            || self.records.len() != mutations.len()
         {
             return Err(Failure("journal_pending"));
         }
         let mut identities = BTreeSet::new();
         let mut temps = BTreeSet::new();
-        for (record, mutation) in self.records.iter().zip(&self.mutations) {
+        for (record, mutation) in self.records.iter().zip(mutations) {
             if !identities.insert((&record.phase, &record.source_table, &record.source_key)) {
                 return Err(Failure("duplicate_source_phase"));
             }

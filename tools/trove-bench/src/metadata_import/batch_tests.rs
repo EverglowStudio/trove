@@ -108,7 +108,7 @@ async fn perf_batch_entities_span_pages_and_retry_with_different_pages() {
 }
 
 async fn prepare_resource_batch(open: &Opened) -> Pending {
-    let mut mutations = Vec::new();
+    let mut mutations = vec![mapping::initial_property_registers()];
     let mut records = Vec::new();
     for id in [7, 8] {
         let row = open.source.by_id("resources", id).await.unwrap();
@@ -423,7 +423,7 @@ async fn perf_batch_edge_outputs_recover_together_after_one_source_disappears() 
         space: open.library.space(),
         command_id: "synthetic-edge-batch".into(),
         expected_version: None,
-        mutations: Vec::new(),
+        mutations: vec![mapping::initial_property_registers()],
         records: Vec::new(),
     };
     for relation in ["related", "implies"] {

@@ -1,4 +1,4 @@
-//! Read-only interaction evidence for an explicitly completed v8 metadata import.
+//! Read-only interaction evidence for an explicitly completed current-format metadata import.
 //! No importer engine, mutation, refresh, mount, or private-value logging is used.
 #![forbid(unsafe_code)]
 
@@ -50,10 +50,10 @@ fn digest(value: &impl Serialize) -> Result<String> {
 #[derive(Parser)]
 #[command(
     name = "metadata_view_probe",
-    about = "只读核验已完成 v8 导入库的真实视图交互"
+    about = "只读核验已完成导入的新格式库的真实视图交互"
 )]
 struct Args {
-    #[arg(long, help = "已正常关闭的 v8 目标绝对目录")]
+    #[arg(long, help = "已正常关闭的当前格式目标绝对目录")]
     data_root: PathBuf,
     #[arg(long, help = "同一冻结源 SQLite 的绝对路径")]
     source: PathBuf,
