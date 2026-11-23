@@ -10,7 +10,10 @@ mod tests;
 mod transport;
 
 use crate::{Completion, Error, Result, TroveHost};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 pub use weft_file_cache::CacheLimits;
@@ -110,6 +113,11 @@ pub(crate) struct Lifetime {
     mounted: watch::Receiver<Option<Arc<MountHost>>>,
 }
 
+struct MountCommands<M, U> {
+    mount: M,
+    unmount: U,
+}
+
 struct Signals {
     ready: oneshot::Sender<Result<Mounted>>,
     failure: watch::Sender<Option<Error>>,
@@ -118,25 +126,38 @@ struct Signals {
 
 impl Lifetime {
     fn start(files: Arc<FileHost>, config: Config, initialize: bool) -> Self {
+        Self::spawn(move |stop, signals| async move {
+            run(
+                &files,
+                config,
+                initialize,
+                stop,
+                signals,
+                MountCommands {
+                    mount: filesystem::mount,
+                    unmount: filesystem::unmount_owned,
+                },
+                crate::transport::file_services_failure(&files),
+            )
+            .await
+        })
+    }
+
+    fn spawn<F: Future<Output = Result<()>> + Send + 'static>(
+        worker: impl FnOnce(CancellationToken, Signals) -> F,
+    ) -> Self {
         let stop = CancellationToken::new();
         let (ready, opening) = oneshot::channel();
         let (failure, failed) = watch::channel(None);
         let (mounted, attached) = watch::channel(None);
-        let cancelled = stop.clone();
-        let task = tokio::spawn(async move {
-            run(
-                files,
-                config,
-                initialize,
-                cancelled,
-                Signals {
-                    ready,
-                    failure,
-                    mounted,
-                },
-            )
-            .await
-        });
+        let task = tokio::spawn(worker(
+            stop.clone(),
+            Signals {
+                ready,
+                failure,
+                mounted,
+            },
+        ));
         Self {
             opening: weft_core::task::Owned::observe(
                 async move {
@@ -254,7 +275,7 @@ impl TroveHost {
             .ok_or(Error::Invalid("mount has not started"))?;
         tokio::select! {
             result = mount.wait_stopped() => result,
-            error = self.files.wait_failure() => Err(error.into()),
+            error = crate::transport::file_services_failure(&self.files) => Err(error),
         }
     }
 }
@@ -267,13 +288,20 @@ fn cancelled(stop: &CancellationToken) -> Result<()> {
     }
 }
 
-async fn run(
-    files: Arc<FileHost>,
+async fn run<M, U>(
+    files: &FileHost,
     config: Config,
     initialize: bool,
     stop: CancellationToken,
     signals: Signals,
-) -> Result<()> {
+    commands: MountCommands<M, U>,
+    service_failure: impl Future<Output = Error>,
+) -> Result<()>
+where
+    M: AsyncFnOnce(&Path, &transport::Resource, CancellationToken) -> Result<()>,
+    U: AsyncFnOnce(&Path, &transport::Resource) -> Result<()>,
+{
+    tokio::pin!(service_failure);
     let Signals {
         ready,
         failure,
@@ -310,29 +338,30 @@ async fn run(
         filesystem::require_unmounted(&config.path).await?;
         cancelled(&stop)?;
         attempted = true;
-        let mounting = filesystem::mount(&config.path, &connection.resource, stop.clone());
+        let mounting = (commands.mount)(&config.path, &connection.resource, stop.clone());
         tokio::pin!(mounting);
-        tokio::select! {
-            result = &mut mounting => result?,
-            result = connection.done.clone() => {
-                stop.cancel();
-                let failure = result.err().unwrap_or(Error::Invalid("mount listener stopped unexpectedly"));
-                return Error::combine(Err(failure), mounting.await);
-            },
-            error = files.wait_failure() => {
-                stop.cancel();
-                return Error::combine(Err(error.into()), mounting.await);
-            },
+        let fault = tokio::select! { biased;
+            error = &mut service_failure => Some(error),
+            result = &mut mounting => { result?; None },
+            result = connection.done.clone() =>
+                Some(result.err().unwrap_or(Error::Invalid("mount listener stopped unexpectedly"))),
+        };
+        if let Some(error) = fault {
+            stop.cancel();
+            return match mounting.await {
+                Ok(()) | Err(Error::MountCancelled) => Err(error),
+                Err(cleanup) => Error::combine(Err(error), Err(cleanup)),
+            };
         }
         filesystem::require_owned(&config.path, &connection.resource).await?;
         cancelled(&stop)?;
         // The owner-only API recovers the exact Bootstrap PID/start/nonce. A
         // second synthetic bootstrap or process identity is never manufactured.
-        let info = tokio::select! {
+        let info = tokio::select! { biased;
+            error = &mut service_failure => return Err(error),
             result = mounted.attach_mounted(config.path.clone()) => result?,
             _ = stop.cancelled() => return Err(Error::MountCancelled),
             result = connection.done.clone() => return Err(result.err().unwrap_or(Error::Invalid("mount listener stopped unexpectedly"))),
-            error = files.wait_failure() => return Err(error.into()),
         };
         cancelled(&stop)?;
         Ok(Mounted { path: config.path.clone(), info })
@@ -352,14 +381,14 @@ async fn run(
                     // A rejected candidate leaves the published generation open.
                     tracing::warn!(target: "trove::views", category = "derived_candidate_failed");
                 }
-                tokio::select! {
+                tokio::select! { biased;
+                    error = &mut service_failure => break Err(error),
                     _ = stop.cancelled() => break Ok(()),
                     error = mounted.wait_failure() => break Err(error.into()),
                     result = connection.done.clone() => break match result {
                         Err(error) => Err(error),
                         Ok(()) => Err(Error::Invalid("mount listener stopped unexpectedly")),
                     },
-                    error = files.wait_failure() => break Err(error.into()),
                     changed = derived.changed() => {
                         if changed.is_err() {
                             break Err(Error::Invalid("derived failure stream closed"));
@@ -384,7 +413,7 @@ async fn run(
         // resource in the actual table is the authority for our cleanup scope.
         result = Error::combine(
             result,
-            filesystem::unmount_owned(&config.path, &connection.resource).await,
+            (commands.unmount)(&config.path, &connection.resource).await,
         );
         retain_failure(&failure, &result);
     }

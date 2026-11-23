@@ -96,7 +96,7 @@ async fn source(host: &TroveHost, index: usize) -> String {
     let source = Source {
         id: id(),
         workspace_id: "scheduler".into(),
-        provider: if index % 2 == 0 {
+        provider: if index.is_multiple_of(2) {
             "scheduler-a".into()
         } else {
             "scheduler-b".into()

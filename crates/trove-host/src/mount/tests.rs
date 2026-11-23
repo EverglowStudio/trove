@@ -213,6 +213,121 @@ async fn every_real_loopback_rpc_requires_this_listener_credential_including_com
 }
 
 #[tokio::test]
+async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let path = base.join("mount");
+    std::fs::create_dir(&path).unwrap();
+    let host = TroveHost::initialize(library(&base.join("library")))
+        .await
+        .unwrap();
+    let config = config(&host, path.clone()).await;
+    assert!(host.admission.lock().unwrap().transport.is_none());
+
+    let (started, mounting) = oneshot::channel();
+    let (exit, exited) = oneshot::channel();
+    let (cancelled, cancellation) = oneshot::channel();
+    let (release, drain) = oneshot::channel();
+    let (unmounted, unmount) = oneshot::channel();
+    let files = host.files();
+    let lifetime = Lifetime::spawn(move |stop, signals| async move {
+        // Hold the OS mount command in flight. The ordinary worker owns the
+        // real catalog, MountHost and authenticated listener.
+        let commands = MountCommands {
+            mount: async move |_: &Path,
+                               resource: &transport::Resource,
+                               stop: CancellationToken| {
+                started.send(resource.address).unwrap();
+                stop.cancelled().await;
+                cancelled.send(()).unwrap();
+                drain.await.unwrap();
+                Err(Error::MountCancelled)
+            },
+            unmount: async move |path: &Path, resource: &transport::Resource| {
+                filesystem::unmount_owned(path, resource).await?;
+                unmounted.send(resource.address).unwrap();
+                Ok(())
+            },
+        };
+        let route_failure = async move {
+            exited.await.unwrap();
+            let status = tokio::process::Command::new("/usr/bin/false")
+                .status()
+                .await
+                .unwrap();
+            assert!(!status.success());
+            weft_core::ConnectError::unavailable(weft_route::RouteError::Engine.to_string()).into()
+        };
+        run(&files, config, true, stop, signals, commands, route_failure).await
+    });
+    host.admission.lock().unwrap().mount = Some(lifetime.clone());
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let address = mounting.await.unwrap();
+        exit.send(()).unwrap();
+        cancellation.await.unwrap();
+        assert!(lifetime.done.completed().is_none());
+        release.send(()).unwrap();
+        let error = host.wait_mount_stopped().await.unwrap_err();
+        assert!(matches!(error, Error::Core(ref cause)
+            if cause.code == weft_core::ErrorCode::Unavailable
+                && cause.message.as_deref() == Some("route engine failed")));
+        assert_eq!(unmount.await.unwrap(), address);
+        lifetime.done.await.unwrap_err();
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        filesystem::require_unmounted(&path).await.unwrap();
+        host.close().await.unwrap_err();
+    })
+    .await
+    .expect("route failure must drain a standalone mount");
+}
+
+#[tokio::test]
+async fn standalone_wait_observes_the_owner_route_worker_before_mount_drain() {
+    use weft_storage::sea_orm::ConnectionTrait;
+
+    let temp = tempfile::tempdir().unwrap();
+    let host = TroveHost::initialize(library(&temp.path().join("library")))
+        .await
+        .unwrap();
+    let mount = Lifetime::spawn(|stop, signals| async move {
+        stop.cancelled().await;
+        drop(signals);
+        Ok(())
+    });
+    host.admission.lock().unwrap().mount = Some(mount.clone());
+    // A failed durable attempt ends the real, attached route supervisor while
+    // this standalone mount's completion is still pending.
+    let files = host.files();
+    files.platform().connection()
+        .execute_unprepared("CREATE TRIGGER reject_route BEFORE INSERT ON weft_route_attempt BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .await.unwrap();
+    let routes = weft_route::routes(&files.owner()).unwrap();
+    let request = weft_route::AcquireRoute {
+        plugin_id: "provider".into(),
+        request_id: "request".into(),
+        attempt: 1,
+        selection: weft_route::RouteSelection::Direct,
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        assert!(
+            routes
+                .acquire(request, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        let error = host.wait_mount_stopped().await.unwrap_err();
+        assert!(matches!(error, Error::Core(ref cause)
+            if cause.code == weft_core::ErrorCode::Unavailable
+                && cause.message.as_deref() == Some("route persistence failed")));
+        assert!(mount.done.completed().is_none());
+        host.close().await.unwrap_err();
+    })
+    .await
+    .expect("standalone wait must observe the route worker");
+}
+
+#[tokio::test]
 async fn dropped_startup_and_close_observers_still_close_owner_without_creating_a_mount_domain() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");

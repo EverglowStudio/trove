@@ -1,11 +1,20 @@
 use crate::{Error, Result, TroveHost};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tracing::instrument::WithSubscriber;
+use weft_file_host::FileHost;
 
 #[derive(Clone, Debug)]
 pub struct Endpoints {
     pub management: PathBuf,
     pub platform: PathBuf,
+}
+
+pub(crate) async fn file_services_failure(files: &FileHost) -> Error {
+    let owner = files.owner();
+    tokio::select! {
+        error = weft_route::route_worker_failure(&owner) => error.into(),
+        error = files.wait_failure() => error.into(),
+    }
 }
 
 impl TroveHost {
@@ -127,10 +136,8 @@ impl TroveHost {
             .transport
             .clone()
             .ok_or(Error::Invalid("listeners have not started"))?;
-        let owner = self.files.owner();
         tokio::select! {
             result = done => result,
-            error = weft_route::route_worker_failure(&owner) => Err(error.into()),
             result = async move {
                 match automatic {
                     Some(automatic) => automatic.wait_stopped().await.map_err(Error::from),
@@ -143,7 +150,7 @@ impl TroveHost {
                     None => futures::future::pending::<Result<()>>().await,
                 }
             } => result,
-            error = self.files.wait_failure() => Err(error.into()),
+            error = file_services_failure(&self.files) => Err(error),
             result = async move {
                 #[cfg(target_os = "macos")]
                 if let Some(mount) = mount {
