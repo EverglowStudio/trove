@@ -63,6 +63,7 @@ async fn committed_prefix_seeks_after_reopen_but_completed_retry_and_audit_read_
             &page,
             &mut through,
             true,
+            true,
             &mut batch,
             &mut report,
             &mut metrics,
@@ -121,6 +122,7 @@ async fn original_pending_payload_and_watermark_recover_before_a_new_limit_and_b
         .entities_page(
             &table_page(&open, "resources", 3).await,
             &mut through,
+            true,
             true,
             &mut batch,
             &mut TableReport::default(),
@@ -196,6 +198,7 @@ async fn changed_source_keeps_original_pending_and_never_advances_its_watermark(
         .entities_page(
             &table_page(&open, "resources", 1).await,
             &mut through,
+            true,
             true,
             &mut batch,
             &mut TableReport::default(),
@@ -283,17 +286,16 @@ async fn partial_row_replays_all_output_slots_without_advancing_until_the_last_s
     let mut through = Progress::new(true, "provider_tag_mappings");
     let mut report = TableReport::default();
     let mut metrics = BatchMetrics::default();
+    let mut window = EdgeWindow::new(&scope);
     engine
-        .links_page(
-            &page,
-            &mut through,
-            true,
-            &mut batch,
-            &mut report,
-            &mut metrics,
-        )
+        .links_page(&page, &mut through, true, &mut window, &mut report)
         .await
         .unwrap();
+    engine
+        .queue_edges(window.drain(), &mut batch, &mut report, &mut metrics)
+        .await
+        .unwrap();
+    batch.through(through);
     assert_eq!(metrics.apply_calls, 2);
     assert!(
         open.journal
@@ -335,6 +337,7 @@ async fn batch_sql_conflict_rolls_back_all_new_mappings_and_progress() {
         .entities_page(
             &table_page(&open, "resources", 100).await,
             &mut through,
+            true,
             true,
             &mut batch,
             &mut TableReport::default(),
@@ -613,5 +616,146 @@ async fn complete_command_bytes_flush_before_mutation_target_and_reject_oversize
         Planned::new(&row, "entity", mutation, false),
         Err(Failure("source_capacity"))
     ));
+    open.close().await;
+}
+
+#[tokio::test]
+async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefix() {
+    let fixture = Fixture::new().await;
+    resources(&fixture, 33).await;
+    let db = source::connect(&fixture.source_path, false).await.unwrap();
+    for parent in 1_i64..=32 {
+        insert(
+            &db,
+            "resource_edges",
+            &[
+                ("parent_resource_id", parent.into()),
+                ("child_resource_id", 33_i64.into()),
+                ("edge_kind", "related".into()),
+            ],
+        )
+        .await;
+    }
+    db.close().await.unwrap();
+
+    let open = fixture.open(false).await;
+    let engine = open.engine(true, None);
+    let scope = engine.scope().unwrap();
+    open.journal.scope_progress(&scope, true).await.unwrap();
+    let mut metrics = BatchMetrics::default();
+    let mut report = TableReport::default();
+    let mut entities = Batch::new(scope.clone(), 1024).unwrap();
+    engine
+        .entities_page(
+            &table_page(&open, "resources", 33).await,
+            &mut Progress::new(false, "resources"),
+            false,
+            false,
+            &mut entities,
+            &mut report,
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+    engine
+        .flush(&mut entities, &mut report, &mut metrics)
+        .await
+        .unwrap();
+    let source_edges = table_page(&open, "resource_edges", 32).await;
+    let mut small = open.engine(true, None);
+    small.batch_target = 2;
+    let mut by_page_size = Vec::new();
+    for page_size in [3, 11] {
+        let mut window = EdgeWindow::new(&scope);
+        let mut through = Progress::new(true, "resource_edges");
+        let mut commands = Vec::new();
+        for page in source_edges.chunks(page_size) {
+            for (marker, plans) in small
+                .links_page(page, &mut through, false, &mut window, &mut report)
+                .await
+                .unwrap()
+            {
+                let mut batch = Batch::new(scope.clone(), small.batch_target).unwrap();
+                for plan in plans {
+                    if let Some(plan) = batch.try_push(plan).unwrap() {
+                        commands.push(batch.take().unwrap().0.command_id);
+                        assert!(batch.try_push(plan).unwrap().is_none());
+                    }
+                }
+                batch.through(marker);
+                commands.push(batch.take().unwrap().0.command_id);
+            }
+        }
+        assert!(window.is_empty());
+        assert_eq!(commands.len(), 16);
+        by_page_size.push(commands);
+    }
+    assert_eq!(by_page_size[0], by_page_size[1]);
+    let mut through = Progress::new(true, "resource_edges");
+    let mut window = EdgeWindow::new(&scope);
+    for rows in source_edges.chunks(3) {
+        engine
+            .links_page(rows, &mut through, false, &mut window, &mut report)
+            .await
+            .unwrap();
+    }
+    let mut first = Batch::new(scope.clone(), 16).unwrap();
+    for plan in window.drain().take(16) {
+        assert!(first.try_push(plan).unwrap().is_none());
+    }
+    let (pending, _) = first.take().unwrap();
+    assert!(pending.through.is_none());
+    open.journal.prepare(&pending).await.unwrap();
+    let applied = engine.apply_pending(&pending).await.unwrap();
+    assert_eq!(applied.created_edges.len(), 16);
+    assert_eq!(open.journal.counts().await.unwrap(), (33, 0));
+    open.close().await;
+
+    let open = fixture.open(true).await;
+    let mut engine = open.engine(true, None);
+    engine.page_size = 7;
+    engine.batch_target = 9;
+    let mut reports = open.reports();
+    let mut timings = Metrics::default();
+    engine
+        .run_measured(&mut reports, &mut timings)
+        .await
+        .unwrap();
+    assert_eq!(timings.recovery.duplicate_mutations, 16);
+    assert_eq!(reports["resource_edges"].edges_reused, 16);
+    assert_eq!(reports["resource_edges"].edges_created, 16);
+    assert_eq!(reports["resource_edges"].selected, 32);
+    assert_eq!(timings.tables["entities/resource_edges"].source_pages, 0);
+    assert_eq!(timings.tables["edges/resources"].source_pages, 0);
+    let progress = open.journal.scope_progress(&scope, false).await.unwrap();
+    for (phase, table, seen, cursor) in [
+        (false, "resource_edges", 32, "[32,33,\"related\"]"),
+        (true, "resources", 33, "[33]"),
+    ] {
+        let marker = &progress[&(phase, table.into())];
+        assert!(marker.done);
+        assert_eq!(marker.seen, seen);
+        assert_eq!(marker.cursor.as_deref(), Some(cursor));
+    }
+    for record in &pending.records {
+        let Output::Edge { temp_id, .. } = &record.output else {
+            panic!("expected edge")
+        };
+        let saved = open
+            .journal
+            .get(&record.phase, &record.source_table, &record.source_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.id, applied.created_edges[temp_id]);
+    }
+    assert_eq!(open.journal.counts().await.unwrap(), (33, 32));
+    assert!(open.journal.next_pending().await.unwrap().is_none());
+    open.close().await;
+    let open = fixture.open(true).await;
+    let mut reports = open.reports();
+    open.engine(false, None).run(&mut reports).await.unwrap();
+    assert_eq!(reports["resource_edges"].edges_reused, 32);
+    assert_eq!(reports["resource_edges"].edges_sampled, SAMPLES_PER_TABLE);
     open.close().await;
 }

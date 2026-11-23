@@ -1,7 +1,7 @@
 //! A metadata-only file-store importer using Trove's catalog and real Item commands.
 //!
 //! CLI: inspect|import|audit|reopen --source PATH [--data-root PATH]
-//!      [--page-size 64] [--batch-size 512] [--limit N]. Limit applies independently to each source table.
+//!      [--page-size 64] [--batch-size 1024] [--limit N]. Limit applies independently to each source table.
 //! Stdout is one redacted JSON receipt; help and generic diagnostics use stderr.
 //! Existing destinations require this importer's source-bound ownership marker.
 //! No Management, CAS, provider, mount, byte reader or availability writer is started.
@@ -62,7 +62,7 @@ struct Args {
     data_root: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=128), help = "每页记录数，范围 1..128")]
     page_size: u32,
-    #[arg(long, global = true, default_value_t = 512, value_parser = parse_batch_size, help = "每命令 mutation 目标数：1..1024，默认512；仍受完整命令字节上限约束")]
+    #[arg(long, global = true, default_value_t = 1024, value_parser = parse_batch_size, help = "每命令 mutation 目标数：1..1024，默认1024；仍受完整命令字节上限约束")]
     batch_size: usize,
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..), help = "每张表的稳定键前 N 行；仅用于有限范围验证")]
     limit: Option<u64>,
@@ -525,9 +525,9 @@ async fn execute(
             return Err(Failure("source_changed"));
         }
     }
-    resources.journal = Some(journal::Journal {
-        connection: source::connect(&root.join("import.sqlite"), !write).await?,
-    });
+    resources.journal = Some(journal::Journal::new(
+        source::connect(&root.join("import.sqlite"), !write).await?,
+    ));
     let journal = resources.journal.as_ref().ok_or(Failure("journal_open"))?;
     if schema_complete.is_none() {
         journal.initialize().await?;

@@ -435,9 +435,9 @@ async fn execute(
     let journal_evidence = journal_guard.evidence()?;
     resources.journal_guard = Some(journal_guard);
     budget.check()?;
-    resources.journal = Some(journal::Journal {
-        connection: source::connect(&args.import_root.join("import.sqlite"), true).await?,
-    });
+    resources.journal = Some(journal::Journal::new(
+        source::connect(&args.import_root.join("import.sqlite"), true).await?,
+    ));
     let journal = resources.journal.as_ref().ok_or(Failure("journal_open"))?;
     if budget.read(journal.next_pending()).await?.is_some() {
         return Err(Failure("source_pending_import"));

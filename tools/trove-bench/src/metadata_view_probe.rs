@@ -350,9 +350,9 @@ async fn execute(args: &Args, resources: &mut Resources, report: &mut Value) -> 
     let mut journal_guard = frozen::Frozen::open(&args.data_root.join("import.sqlite"))?;
     let journal_evidence = journal_guard.evidence()?;
     resources.journal_guard = Some(journal_guard);
-    resources.journal = Some(journal::Journal {
-        connection: source::connect(&args.data_root.join("import.sqlite"), true).await?,
-    });
+    resources.journal = Some(journal::Journal::new(
+        source::connect(&args.data_root.join("import.sqlite"), true).await?,
+    ));
     let journal = resources.journal.as_ref().ok_or(Failure("journal_open"))?;
     if journal.next_pending().await?.is_some() {
         return Err(Failure("target_pending_import"));

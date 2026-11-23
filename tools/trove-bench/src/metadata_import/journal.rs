@@ -4,14 +4,18 @@ use super::{
     progress::{Progress, Scope},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 use trove_core::library::{ItemMutation, ItemMutationResult, ItemRef, ItemSpaceKey, ItemVersion};
 use weft_storage::{
     items::MAX_ITEM_MUTATIONS,
     sea_orm::{
         ConnectionTrait, DatabaseConnection, TransactionTrait,
         sea_query::{
-            Alias, Asterisk, ColumnDef, Condition, Expr, ExprTrait, Index, Order, Query, Table,
+            Alias, Asterisk, ColumnDef, Condition, Expr, ExprTrait, Index, OnConflict, Order,
+            Query, Table,
         },
     },
 };
@@ -20,11 +24,11 @@ const TABLE: &str = "import_receipts";
 const PENDING: &str = "import_pending";
 const IDENTITY: &str = "import_identity";
 const PROGRESS: &str = "import_progress";
-// 3 lookup or 4 insert bindings per row, below SQLite's conservative 999 budget.
-const SQL_ROWS: usize = 80;
+// Four insert bindings per row, within SQLite's conservative 999 budget.
+const SQL_ROWS: usize = 240;
 const MAX_LOOKUP_KEYS: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key {
     pub phase: String,
     pub table: String,
@@ -198,6 +202,8 @@ impl PendingRecord {
 
 pub struct Journal {
     pub connection: DatabaseConnection,
+    // Canonical receipts are immutable. Only bounded entity keys are retained.
+    entity_cache: RefCell<HashMap<Key, Saved>>,
 }
 
 async fn read_many(
@@ -207,54 +213,43 @@ async fn read_many(
     if keys.len() > MAX_LOOKUP_KEYS {
         return Err(Failure("journal_capacity"));
     }
-    let keys = keys
-        .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mut groups = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
+    for key in keys {
+        groups
+            .entry((&key.phase, &key.table))
+            .or_default()
+            .insert(&key.key);
+    }
     let mut saved = BTreeMap::new();
-    for chunk in keys.chunks(SQL_ROWS) {
-        let mut condition = Condition::any();
-        for key in chunk {
-            condition = condition.add(
-                Condition::all()
-                    .add(Expr::col(Alias::new("phase")).eq(key.phase.clone()))
-                    .add(Expr::col(Alias::new("source_table")).eq(key.table.clone()))
-                    .add(Expr::col(Alias::new("source_key")).eq(key.key.clone())),
-            );
-        }
-        let query = Query::select()
-            .columns([
-                Alias::new("phase"),
-                Alias::new("source_table"),
-                Alias::new("source_key"),
-                Alias::new("receipt"),
-            ])
-            .from(Alias::new(TABLE))
-            .cond_where(condition)
-            .to_owned();
-        for row in connection
-            .query_all(&query)
-            .await
-            .map_err(|_| Failure("journal_read"))?
-        {
-            let key = Key {
-                phase: row
-                    .try_get("", "phase")
-                    .map_err(|_| Failure("journal_read"))?,
-                table: row
-                    .try_get("", "source_table")
-                    .map_err(|_| Failure("journal_read"))?,
-                key: row
-                    .try_get("", "source_key")
-                    .map_err(|_| Failure("journal_read"))?,
-            };
-            let text: String = row
-                .try_get("", "receipt")
-                .map_err(|_| Failure("journal_read"))?;
-            let value = serde_json::from_str(&text).map_err(|_| Failure("journal_receipt"))?;
-            if saved.insert(key, value).is_some() {
-                return Err(Failure("journal_conflict"));
+    for ((phase, table), keys) in groups {
+        let keys = keys.into_iter().collect::<Vec<_>>();
+        for chunk in keys.chunks(SQL_ROWS) {
+            let query = Query::select()
+                .columns([Alias::new("source_key"), Alias::new("receipt")])
+                .from(Alias::new(TABLE))
+                .and_where(Expr::col(Alias::new("phase")).eq(phase))
+                .and_where(Expr::col(Alias::new("source_table")).eq(table))
+                .and_where(Expr::col(Alias::new("source_key")).is_in(chunk.iter().copied()))
+                .to_owned();
+            for row in connection
+                .query_all(&query)
+                .await
+                .map_err(|_| Failure("journal_read"))?
+            {
+                let key = Key {
+                    phase: phase.into(),
+                    table: table.into(),
+                    key: row
+                        .try_get("", "source_key")
+                        .map_err(|_| Failure("journal_read"))?,
+                };
+                let text: String = row
+                    .try_get("", "receipt")
+                    .map_err(|_| Failure("journal_read"))?;
+                let value = serde_json::from_str(&text).map_err(|_| Failure("journal_receipt"))?;
+                if saved.insert(key, value).is_some() {
+                    return Err(Failure("journal_conflict"));
+                }
             }
         }
     }
@@ -325,7 +320,66 @@ async fn save_progress(
 }
 
 impl Journal {
+    pub fn new(connection: DatabaseConnection) -> Self {
+        Self {
+            connection,
+            entity_cache: RefCell::default(),
+        }
+    }
+
+    fn cache_entity(&self, key: &Key, value: &Saved) {
+        if key.phase != "entity" || key.key.len() > 128 {
+            return;
+        }
+        const MAX_ENTITIES: usize = 131_072;
+        let mut cache = self.entity_cache.borrow_mut();
+        if cache.len() == MAX_ENTITIES {
+            cache.clear();
+        }
+        cache.insert(key.clone(), value.clone());
+    }
+
+    pub async fn has_receipts(&self) -> Result<bool> {
+        let query = Query::select()
+            .expr(Expr::val(1))
+            .from(Alias::new(TABLE))
+            .limit(1)
+            .to_owned();
+        Ok(self
+            .connection
+            .query_one(&query)
+            .await
+            .map_err(|_| Failure("journal_read"))?
+            .is_some())
+    }
+
+    pub async fn link_receipts(&self, keys: &[Key]) -> Result<BTreeMap<Key, Saved>> {
+        let mut saved = BTreeMap::new();
+        let mut missing = Vec::new();
+        {
+            let cache = self.entity_cache.borrow();
+            for key in keys {
+                if let Some(value) = cache.get(key) {
+                    saved.insert(key.clone(), value.clone());
+                } else {
+                    missing.push(key.clone());
+                }
+            }
+        }
+        for (key, value) in read_many(&self.connection, &missing).await? {
+            self.cache_entity(&key, &value);
+            saved.insert(key, value);
+        }
+        Ok(saved)
+    }
+
     pub async fn initialize(&self) -> Result<()> {
+        // WAL keeps each FULL-synchronous prepare durable with a single log sync.
+        // journal_mode is a SQLite pragma with no SeaQuery statement form.
+        self.connection
+            .execute_unprepared("PRAGMA journal_mode=WAL")
+            .await
+            .map_err(|_| Failure("journal_schema"))?;
         let receipts = Table::create()
             .table(Alias::new(TABLE))
             .if_not_exists()
@@ -507,15 +561,11 @@ impl Journal {
                     .into(),
             ])
             .map_err(|_| Failure("journal_prepare"))?;
-        let tx = self
-            .connection
-            .begin()
+        self.connection
+            .execute(&statement)
             .await
             .map_err(|_| Failure("journal_prepare"))?;
-        tx.execute(&statement)
-            .await
-            .map_err(|_| Failure("journal_prepare"))?;
-        tx.commit().await.map_err(|_| Failure("journal_prepare"))
+        Ok(())
     }
 
     /// Discovery is independent of source pages, their limit and even row existence.
@@ -581,18 +631,12 @@ impl Journal {
             .iter()
             .map(|record| Key::new(&record.phase, &record.source_table, &record.source_key))
             .collect::<Vec<_>>();
-        let existing = read_many(&tx, &keys).await?;
-        let mut missing = Vec::new();
-        for ((record, saved), key) in pending.records.iter().zip(&saved).zip(&keys) {
-            if let Some(previous) = existing.get(key) {
-                if previous != saved {
-                    return Err(Failure("journal_conflict"));
-                }
-            } else {
-                missing.push((record, saved));
-            }
-        }
-        for chunk in missing.chunks(SQL_ROWS) {
+        for ((records, values), keys) in pending
+            .records
+            .chunks(SQL_ROWS)
+            .zip(saved.chunks(SQL_ROWS))
+            .zip(keys.chunks(SQL_ROWS))
+        {
             let mut statement = Query::insert();
             statement.into_table(Alias::new(TABLE)).columns([
                 Alias::new("phase"),
@@ -600,21 +644,41 @@ impl Journal {
                 Alias::new("source_key"),
                 Alias::new("receipt"),
             ]);
-            for (record, saved) in chunk {
+            for (record, value) in records.iter().zip(values) {
                 statement
                     .values([
                         record.phase.clone().into(),
                         record.source_table.clone().into(),
                         record.source_key.clone().into(),
-                        serde_json::to_string(saved)
+                        serde_json::to_string(value)
                             .map_err(|_| Failure("encoding"))?
                             .into(),
                     ])
                     .map_err(|_| Failure("journal_write"))?;
             }
-            tx.execute(&statement)
+            statement.on_conflict(
+                OnConflict::columns([
+                    Alias::new("phase"),
+                    Alias::new("source_table"),
+                    Alias::new("source_key"),
+                ])
+                .do_nothing()
+                .to_owned(),
+            );
+            let inserted = tx
+                .execute(&statement)
                 .await
                 .map_err(|_| Failure("journal_write"))?;
+            if inserted.rows_affected() != keys.len() as u64 {
+                let existing = read_many(&tx, keys).await?;
+                if keys
+                    .iter()
+                    .zip(values)
+                    .any(|(key, value)| existing.get(key) != Some(value))
+                {
+                    return Err(Failure("journal_conflict"));
+                }
+            }
         }
         if !retain_pending {
             if let Some(through) = &pending.through {
@@ -635,6 +699,9 @@ impl Journal {
             }
         }
         tx.commit().await.map_err(|_| Failure("journal_write"))?;
+        for (key, value) in keys.iter().zip(&saved) {
+            self.cache_entity(key, value);
+        }
         Ok(saved)
     }
 

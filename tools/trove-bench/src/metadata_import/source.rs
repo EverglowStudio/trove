@@ -18,8 +18,16 @@ use weft_storage::sea_orm::{
 #[derive(Clone, Copy)]
 pub struct Table {
     pub name: &'static str,
+    phases: Phases,
     fields: &'static str,
     keys: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Phases {
+    Entities,
+    Links,
+    Both,
 }
 
 // No arbitrary provider JSON, locators, body, credentials or management tables.
@@ -87,116 +95,139 @@ const ARTIFACT_POINTERS: &[(&str, &str)] = &[
 pub const TABLES: &[Table] = &[
     Table {
         name: "persons",
+        phases: Phases::Entities,
         fields: "id:i preferred_name:t created_at:t updated_at:t",
         keys: "id",
     },
     Table {
         name: "actor_accounts",
+        phases: Phases::Both,
         fields: "id:i provider_id:t account_kind:t account_key:t identity_state:t merged_into_actor_account_id:i provider_account_id:t username:t display_name:t created_at:t updated_at:t",
         keys: "id",
     },
     Table {
         name: "resources",
+        phases: Phases::Entities,
         fields: "id:i provider_id:t kind:t stable_key:t title:t published_at:t remote_created_at:t remote_updated_at:t created_at:t updated_at:t",
         keys: "id",
     },
     Table {
         name: "tag_concepts",
+        phases: Phases::Entities,
         fields: "id:i kind:t slug:t label:t",
         keys: "id",
     },
     Table {
         name: "provider_tags",
+        phases: Phases::Entities,
         fields: "id:i provider_id:t namespace:t raw_name:t normalized_name:t display_name:t language:t translated_name:t provider_tag_id:t",
         keys: "id",
     },
     Table {
         name: "tag_aliases",
+        phases: Phases::Both,
         fields: "concept_id:i alias:t language:t provider_id:t namespace:t source:t confidence:r",
         keys: "concept_id alias ?provider_id ?namespace",
     },
     Table {
         name: "blobs",
+        phases: Phases::Entities,
         fields: "hash:b size_bytes:i created_at:t",
         keys: "hash",
     },
     Table {
         name: "artifacts",
+        phases: Phases::Both,
         fields: "id:i resource_id:i kind:t asset_key:t ordinal:i original_filename:t mime_type:t size_bytes:i width:i height:i duration_ms:i review_state:t created_at:t updated_at:t",
         keys: "id",
     },
     Table {
         name: "artifact_variants",
+        phases: Phases::Both,
         fields: "id:i artifact_id:i variant_key:t quality:t provider_file_id:t mime_type:t size_bytes:i width:i height:i duration_ms:i",
         keys: "id",
     },
     Table {
         name: "views",
+        phases: Phases::Entities,
         fields: "id:i name:t kind:t created_at:t updated_at:t",
         keys: "id",
     },
     Table {
         name: "view_nodes",
+        phases: Phases::Both,
         fields: "id:i view_id:i node_kind:t target_type:t target_id:i default_name:t",
         keys: "id",
     },
     Table {
         name: "artifact_sources",
+        phases: Phases::Both,
         fields: "id:i artifact_id:i source_view_id:i source_view:t rel_path:t rel_path_hash:b owner_kind:t owner_key:t cardinality:t created_at:t updated_at:t",
         keys: "id",
     },
     Table {
         name: "artifact_blobs",
+        phases: Phases::Links,
         fields: "id:i artifact_id:i variant_id:i blob_hash:b role:t imported_at:t verified_state:t",
         keys: "id",
     },
     Table {
         name: "artifact_links",
+        phases: Phases::Links,
         fields: "left_artifact_id:i right_artifact_id:i relation:t confidence:r source:t",
         keys: "left_artifact_id right_artifact_id relation",
     },
     Table {
         name: "resource_edges",
+        phases: Phases::Links,
         fields: "parent_resource_id:i child_resource_id:i edge_kind:t position:i",
         keys: "parent_resource_id child_resource_id edge_kind",
     },
     Table {
         name: "person_actor_links",
+        phases: Phases::Links,
         fields: "person_id:i actor_account_id:i relation:t confidence:r source:t",
         keys: "person_id actor_account_id relation",
     },
     Table {
         name: "resource_actor_roles",
+        phases: Phases::Links,
         fields: "resource_id:i actor_account_id:i role:t confidence:r source:t provider_tag_id:i",
         keys: "resource_id actor_account_id role",
     },
     Table {
         name: "provider_tag_mappings",
+        phases: Phases::Both,
         fields: "provider_tag_id:i concept_id:i scope_concept_id:i status:t confidence:r source:t",
         keys: "provider_tag_id ?concept_id ?scope_concept_id",
     },
     Table {
         name: "tag_edges",
+        phases: Phases::Links,
         fields: "parent_concept_id:i child_concept_id:i relation:t",
         keys: "parent_concept_id child_concept_id relation",
     },
     Table {
         name: "taggings",
+        phases: Phases::Links,
         fields: "id:i target_type:t target_id:i concept_id:i scope_concept_id:i provider_tag_id:i confidence:r source:t observed_at:t",
         keys: "id",
     },
     Table {
         name: "view_edges",
+        phases: Phases::Links,
         fields: "id:i view_id:i parent_node_id:i child_node_id:i name:t edge_kind:t sort_order:i",
         keys: "id",
     },
     Table {
         name: "view_edge_sources",
+        phases: Phases::Links,
         fields: "edge_id:i source_id:i",
         keys: "edge_id source_id",
     },
     Table {
         name: "view_paths",
+        phases: Phases::Both,
         fields: "id:i view_id:i node_id:i parent_path_id:i edge_id:i rel_path:t rel_path_hash:b artifact_id:i blob_hash:b materialize_role:t",
         keys: "id",
     },
@@ -480,6 +511,33 @@ impl Source {
             .collect()
     }
 
+    /// The selected prefix of an output-free phase needs only its durable end key.
+    pub async fn last_selected_key(&self, table: Table, selected: u64) -> Result<Option<String>> {
+        if selected == 0 {
+            return Ok(None);
+        }
+        let full = self.counts.get(table.name) == Some(&selected);
+        let mut query = Query::select();
+        query.from(Alias::new(table.name)).limit(1);
+        if !full {
+            query.offset(selected - 1);
+        }
+        table.select_columns(&mut query);
+        for key in table.keys() {
+            query.order_by_expr(
+                table.key_expr(key)?,
+                if full { Order::Desc } else { Order::Asc },
+            );
+        }
+        let row = self
+            .tx()?
+            .query_one(&query)
+            .await
+            .map_err(|_| Failure("source_page"))?
+            .ok_or(Failure("source_pagination"))?;
+        Ok(Some(table.decode(&row)?.key))
+    }
+
     pub async fn by_ids(&self, table_name: &str, ids: &[i64]) -> Result<BTreeMap<i64, Row>> {
         if ids.len() > 128 {
             return Err(Failure("source_capacity"));
@@ -637,6 +695,14 @@ impl Source {
 }
 
 impl Table {
+    pub(super) fn produces(self, links: bool) -> bool {
+        match self.phases {
+            Phases::Entities => !links,
+            Phases::Links => links,
+            Phases::Both => true,
+        }
+    }
+
     pub(super) fn metadata_pointers(self) -> &'static [(&'static str, &'static str)] {
         match self.name {
             "artifacts" => ARTIFACT_POINTERS,

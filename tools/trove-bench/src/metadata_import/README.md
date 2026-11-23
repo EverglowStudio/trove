@@ -3,17 +3,17 @@
 `metadata_import` is a Unix validation example for importing the allowlisted content metadata from a file-store SQLite database into an independent Trove Library. It opens a consistent read-only source transaction and does not read CAS bytes, credentials or provider state. Imported File Items are not marked locally ready.
 
 ```sh
-cargo run --locked --release -p trove-host --example metadata_import -- \
+cargo run --locked --release --manifest-path tools/trove-bench/Cargo.toml --bin metadata_import -- \
   inspect --source /path/to/source.sqlite3
-cargo run --locked --release -p trove-host --example metadata_import -- \
-  import --source /path/to/source.sqlite3 --data-root /path/to/new-library --page-size 128 --batch-size 512
-cargo run --locked --release -p trove-host --example metadata_import -- \
+cargo run --locked --release --manifest-path tools/trove-bench/Cargo.toml --bin metadata_import -- \
+  import --source /path/to/source.sqlite3 --data-root /path/to/new-library --page-size 128 --batch-size 1024
+cargo run --locked --release --manifest-path tools/trove-bench/Cargo.toml --bin metadata_import -- \
   audit --source /path/to/source.sqlite3 --data-root /path/to/new-library
-cargo run --locked --release -p trove-host --example metadata_import -- \
+cargo run --locked --release --manifest-path tools/trove-bench/Cargo.toml --bin metadata_import -- \
   reopen --source /path/to/source.sqlite3 --data-root /path/to/new-library
 ```
 
-Reusing the same frozen source and data root resumes the persisted journal with its original commands, payloads and expected versions. Source reads remain bounded to `--page-size 1..128`; commands aggregate across pages within one table, targeting `--batch-size 512` (default), with `1..1024` accepted and `1024` available as the larger candidate. Actual command JSON remains bounded to 4 MiB and the platform keeps its existing mutation, shard and assembly limits. Tables, entity/relation phases and canonical-reference dependencies flush in order. A prepared command is never split or assigned a new ID after an unknown result. A retry after completion creates no new Items or Edges. Cancellation joins accepted operations and closes the Store, source transaction, journal and lock; the JSON receipt reports operation and cleanup outcomes separately. `--limit` selects a prefix of each source table for limited checks. Such prefixes can omit relation endpoints; they are not a complete import or a representative sample.
+Reusing the same frozen source and data root resumes the persisted journal with its original commands, payloads and expected versions. Source reads remain bounded to `--page-size 1..128`; commands aggregate across pages within one table, targeting `--batch-size 1024` (default), with `1..1024` accepted. Actual command JSON remains bounded to 4 MiB and the platform keeps its existing mutation, shard and assembly limits. Tables, entity/relation phases and canonical-reference dependencies flush in order. A prepared command is never split or assigned a new ID after an unknown result. A retry after completion creates no new Items or Edges. Cancellation joins accepted operations and closes the Store, source transaction, journal and lock; the JSON receipt reports operation and cleanup outcomes separately. `--limit` selects a prefix of each source table for limited checks. Such prefixes can omit relation endpoints; they are not a complete import or a representative sample.
 
 ## One source record per row
 
@@ -51,9 +51,9 @@ A checkpoint binds the source identity, actual SHA-256 evidence of the database 
 
 Startup first replays every original v8 pending command, even if the requested page size, batch target or limit changed. Only then does it validate the new source and scope. A mismatched source keeps the original pending payload as a barrier after preserving its canonical result. New plans cannot pass that barrier.
 
-Watermarks contain the complete stable source key, phase/table and cumulative completed-row counts. A row advances only after all its output slots finish; receipt mappings, command retirement and the watermark commit in one journal transaction. A partially finished row is reread and its earlier slots reuse their receipts. Zero-output and fully reused prefixes commit progress explicitly. Limited scopes have independent watermarks, so skipped endpoints never advance a full import. Receipts report resumed rows and entities/edges separately from this invocation's creates and reuse checks.
+Watermarks contain the complete stable source key, phase/table and cumulative completed-row counts. For edges, a window groups eight command targets or 8 MiB of properties, checking the bound after each complete row. It preserves each parent’s append order and keeps sampled source anchors first. Its watermark advances only with the last durable command after every slot in the window finishes. Earlier batches leave immutable receipt mappings for replay. For entities, receipt mappings, command retirement and the watermark commit in one journal transaction. A partially finished row is reread and its earlier slots reuse their receipts. A table whose mapping has no output in a phase uses the inspected selection count and exact final stable key. Fully reused prefixes also commit progress explicitly. Limited scopes have independent watermarks, so skipped endpoints never advance a full import. Receipts report resumed rows and entities/edges separately from this invocation's creates and reuse checks.
 
-An unfinished import seeks from its watermarks and rechecks the original bounded audit sample. A completed retry, `audit` and `reopen` still traverse and verify every selected source row and receipt, together with the existing full-count and bounded content/relationship audits. Watermarks do not replace those checks. Cancellation discards unprepared work and drains each accepted prepare/apply/finish sequence.
+An unfinished import seeks from its watermarks and rechecks the original bounded audit sample. A completed retry, `audit` and `reopen` verify every selected source row and receipt in its output-producing phases, together with the existing full-count and bounded content/relationship audits. Watermarks do not replace those checks. Cancellation discards unprepared work and drains each accepted prepare/apply/finish sequence.
 
 ## Apply diagnostics
 

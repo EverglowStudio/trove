@@ -178,9 +178,7 @@ impl Fixture {
     async fn open(&self, existing: bool) -> Opened {
         let mut source = Source::open(&self.source_path).await.unwrap();
         source.inspect(&self.source_path).await.unwrap();
-        let journal = Journal {
-            connection: source::connect(&self.journal_path, false).await.unwrap(),
-        };
+        let journal = Journal::new(source::connect(&self.journal_path, false).await.unwrap());
         let url = format!("sqlite:{}", self.store_path.display());
         let owner = if existing {
             Owner::open_existing(&url).await.unwrap()

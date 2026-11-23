@@ -198,6 +198,7 @@ async fn execute_replacement_preserves_pending_barrier_and_resumes_original_byte
                 &rows,
                 &mut through,
                 true,
+                true,
                 &mut batch,
                 &mut TableReport::default(),
                 &mut BatchMetrics::default(),
@@ -259,11 +260,11 @@ async fn execute_replacement_preserves_pending_barrier_and_resumes_original_byte
         let replaced = snapshot(&fixture.source_path).await;
         assert_eq!(replaced.0, scope.source_id);
         assert_ne!(replaced.1, scope.source_evidence);
-        let journal = Journal {
-            connection: source::connect(&root.join("import.sqlite"), false)
+        let journal = Journal::new(
+            source::connect(&root.join("import.sqlite"), false)
                 .await
                 .unwrap(),
-        };
+        );
         let mut replacement_scope = scope.clone();
         replacement_scope.source_evidence = replaced.1;
         assert_eq!(
