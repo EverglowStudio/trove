@@ -340,10 +340,12 @@ pub fn entity(source_id: &str, row: &Row) -> Result<Option<ItemMutation>> {
         ),
         "view_nodes" => {
             let mut types = vec!["file-store:view_node"];
-            if matches!(
-                row.text("node_kind"),
-                Some("virtual_dir" | "collection" | "query")
-            ) {
+            if row.has_view_children
+                || matches!(
+                    row.text("node_kind"),
+                    Some("virtual_dir" | "collection" | "query")
+                )
+            {
                 types.extend([DIRECTORY_TYPE, "trove:folder"]);
             }
             (types, row.text("default_name").unwrap_or(""), None)
@@ -1039,6 +1041,7 @@ mod presentation_tests {
                 .unwrap(),
             key: "fixture".into(),
             fingerprint: "fixture".into(),
+            has_view_children: false,
             fields: [
                 ("kind".into(), json!(kind)),
                 ("ordinal".into(), json!(0)),
@@ -1058,6 +1061,7 @@ mod presentation_tests {
                 .unwrap(),
             key: "fixture".into(),
             fingerprint: "fixture".into(),
+            has_view_children: false,
             fields: fields
                 .as_object()
                 .unwrap()

@@ -25,6 +25,7 @@ mod source;
 mod source_records;
 
 use clap::{Parser, Subcommand};
+use progress::FORMAT;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,6 +36,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Instant,
 };
 use trove_core::library::{ItemMutationResult, Library};
 use weft_core::{items::schema::SchemaSet, service::Owner};
@@ -187,9 +189,6 @@ struct Marker {
 }
 
 const MARKER: &str = "metadata-import.json";
-// V7 adds exact Source -> Path ownership and the indexed original source path.
-// Earlier destinations/pending payloads are rejected, never amended in place.
-const FORMAT: &str = "trove-file-store-metadata-v8";
 
 fn parse_batch_size(value: &str) -> std::result::Result<usize, String> {
     value
@@ -210,10 +209,14 @@ struct Resources {
 
 impl Resources {
     async fn close(&mut self, report: &mut Report) {
+        let cleanup_start = Instant::now();
         if let Some(owner) = self.owner.take() {
+            let owner_start = Instant::now();
+            let closed = owner.close().await;
+            report.metrics.owner_close_seconds = owner_start.elapsed().as_secs_f64();
             report.close.insert(
                 "owner",
-                Outcome::from_result(owner.close().await.map_err(|_| Failure("owner_close"))),
+                Outcome::from_result(closed.map_err(|_| Failure("owner_close"))),
             );
         }
         if let Some(journal) = self.journal.take() {
@@ -257,6 +260,7 @@ impl Resources {
                 Outcome::from_result(lock.unlock().map_err(|_| Failure("lock_close"))),
             );
         }
+        report.metrics.cleanup_seconds = cleanup_start.elapsed().as_secs_f64();
     }
 }
 
@@ -458,6 +462,18 @@ async fn initialize_schema(library: &Library) -> Result<u64> {
 }
 
 async fn execute(
+    args: &Args,
+    resources: &mut Resources,
+    report: &mut Report,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let started = Instant::now();
+    let result = execute_operation(args, resources, report, cancel).await;
+    report.metrics.operation_seconds = started.elapsed().as_secs_f64();
+    result
+}
+
+async fn execute_operation(
     args: &Args,
     resources: &mut Resources,
     report: &mut Report,

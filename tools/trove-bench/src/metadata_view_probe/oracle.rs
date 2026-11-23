@@ -130,9 +130,9 @@ fn provider(value: &str) -> Option<&str> {
     if !value.is_empty()
         && value.len() <= 64
         && !matches!(value, "local" | "other")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.'))
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        })
     {
         Some(value)
     } else {

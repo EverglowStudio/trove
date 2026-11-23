@@ -22,6 +22,35 @@ use weft_storage::sea_orm::{
 type Cell = weft_storage::sea_orm::Value;
 
 #[test]
+fn command_apply_reports_only_static_item_or_connect_categories() {
+    use weft_core::ConnectError;
+    use weft_storage::items::ItemError;
+
+    for (error, expected) in [
+        (
+            ConnectError::invalid_argument("private").with_source(ItemError::SchemaViolation),
+            "command_apply:schema_violation",
+        ),
+        (
+            ConnectError::failed_precondition("private").with_source(
+                ItemError::PropertyNotIndexed {
+                    property: "private".into(),
+                },
+            ),
+            "command_apply:property_not_indexed",
+        ),
+        (
+            ConnectError::unavailable("private"),
+            "command_apply:unavailable",
+        ),
+    ] {
+        let outcome = crate::Outcome::from_result(Err(command_apply_failure(error)));
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error, Some(expected));
+    }
+}
+
+#[test]
 fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage() {
     for format in [
         "trove-file-store-metadata-v3",
@@ -29,6 +58,7 @@ fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage
         "trove-file-store-metadata-v5",
         "trove-file-store-metadata-v6",
         "trove-file-store-metadata-v7",
+        "trove-file-store-metadata-v8",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("old-destination");

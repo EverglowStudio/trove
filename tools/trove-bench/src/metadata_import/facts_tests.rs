@@ -658,8 +658,20 @@ fn provider_boundary_seeds() -> Vec<Seed> {
         seed("shared-blob", "blobs", json!({"size_bytes":4096})),
     ];
     for (id, artifact, variant, work, provider) in [
-        (1, "local-artifact", "local-variant", 1, Some("remote-provider")),
-        (2, "same-artifact", "same-variant", 2, Some("remote-provider")),
+        (
+            1,
+            "local-artifact",
+            "local-variant",
+            1,
+            Some("remote-provider"),
+        ),
+        (
+            2,
+            "same-artifact",
+            "same-variant",
+            2,
+            Some("remote-provider"),
+        ),
         (3, "absent-artifact", "absent-variant", 2, None),
     ] {
         let mut metadata = json!({
@@ -729,7 +741,10 @@ async fn provider_mismatch_preserves_library_owners_and_full_retry_after_reopen(
     let items = imported_items(&open.library, &open.source.source_id, &rows).await;
     assert_eq!(items.len(), 9);
     assert_eq!(items["local-work"].properties[SOURCE_PROVIDER], "local");
-    assert_eq!(items["remote-work"].properties[SOURCE_PROVIDER], "remote-provider");
+    assert_eq!(
+        items["remote-work"].properties[SOURCE_PROVIDER],
+        "remote-provider"
+    );
     assert_ne!(
         items["local-work"].summary.id,
         items["remote-work"].summary.id

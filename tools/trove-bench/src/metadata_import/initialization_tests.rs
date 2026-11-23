@@ -30,7 +30,7 @@ pub(crate) fn checkpoint(point: Checkpoint) -> crate::Result<()> {
         .unwrap_or(Ok(()))
 }
 
-async fn execute_command(
+pub(super) async fn execute_command(
     fixture: &Fixture,
     root: &Path,
     command: Command,

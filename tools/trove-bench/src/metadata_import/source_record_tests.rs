@@ -711,6 +711,95 @@ async fn imported_fixture() -> (Fixture, Opened, BTreeMap<&'static str, Row>, Gr
     (fixture, open, rows, graph)
 }
 
+fn resource_view_seeds(parent_view: i64) -> [Seed; 6] {
+    [
+        seed("work", "resources", json!({})),
+        seed("view", "views", json!({})),
+        seed("other-view", "views", json!({"id": 2})),
+        seed(
+            "parent",
+            "view_nodes",
+            json!({"view_id": parent_view, "node_kind": "resource", "target_type": "resource"}),
+        ),
+        seed(
+            "child",
+            "view_nodes",
+            json!({"id": 2, "node_kind": "resource", "target_type": "resource"}),
+        ),
+        seed(
+            "entry",
+            "view_edges",
+            json!({"child_node_id": 2, "name": "child"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn resource_view_nodes_own_directory_roles_only_when_they_have_entries() {
+    let fixture = Fixture::new().await;
+    let seeds = resource_view_seeds(1);
+    insert_seeds(&fixture, &seeds).await;
+    for reopen in [false, true] {
+        let open = fixture.open(reopen).await;
+        let mut reports = open.reports();
+        open.engine(!reopen, None).run(&mut reports).await.unwrap();
+        assert_eq!(reports["view_edges"].edges_sampled, 1);
+        let rows = read_rows(&open, &seeds).await;
+        assert!(rows["parent"].has_view_children);
+        assert!(!rows["child"].has_view_children);
+        let items = imported_items(&open.library, &open.source.source_id, &rows).await;
+        let parent = &items["parent"].summary;
+        let child = &items["child"].summary;
+        let mut types = parent.types.clone();
+        types.sort();
+        assert_eq!(
+            types,
+            ["file-store:view_node", "trove:folder", "weft:directory"]
+        );
+        assert_eq!(child.types, ["file-store:view_node"]);
+        let entries = edges(&open, &parent.id, "weft:directory_entry").await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].item.id, child.id);
+        let issues = open.library.schema_issues(String::new(), 1).await.unwrap();
+        assert!(issues.entries.is_empty() && !issues.has_more);
+        open.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cross_view_edge_reports_schema_violation_and_independent_close_timing() {
+    let fixture = Fixture::new().await;
+    let seeds = resource_view_seeds(2);
+    insert_seeds(&fixture, &seeds).await;
+    let timing = crate::apply_timing::Collector::default();
+    let _subscriber = tracing::subscriber::set_default(timing.subscriber());
+    let report = initialization_tests::execute_command(
+        &fixture,
+        &fixture._directory.path().join("destination"),
+        crate::Command::Import,
+        None,
+    )
+    .await;
+    assert_eq!(
+        report.operation.error,
+        Some("command_apply:schema_violation")
+    );
+    assert!(report.metrics.operation_seconds > 0.0);
+    assert!(report.metrics.owner_close_seconds > 0.0);
+    assert!(report.metrics.cleanup_seconds >= report.metrics.owner_close_seconds);
+    assert!(report.close["owner"].ok);
+    let trace = crate::apply_timing::report(Some(&timing));
+    assert_eq!(trace["enabled"], true);
+    let phases = trace["phases"].as_array().unwrap();
+    for outcome in ["transaction_commit", "transaction_rollback"] {
+        let entry = phases
+            .iter()
+            .find(|entry| entry["phase"] == outcome)
+            .unwrap();
+        assert!(entry["count"].as_u64().unwrap() > 0, "{outcome}");
+    }
+}
+
 #[tokio::test]
 async fn all_tables_resolve_complete_rows_once_without_journal_after_reopen() {
     let (fixture, open, rows, graph) = imported_fixture().await;

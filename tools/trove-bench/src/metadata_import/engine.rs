@@ -28,6 +28,9 @@ use serde::Serialize;
 
 #[derive(Default, Debug, Serialize)]
 pub struct Metrics {
+    pub operation_seconds: f64,
+    pub owner_close_seconds: f64,
+    pub cleanup_seconds: f64,
     pub normal: BatchMetrics,
     pub recovery: BatchMetrics,
     pub tables: BTreeMap<String, TableTiming>,
@@ -367,6 +370,55 @@ pub struct Engine<'a> {
     pub cancel: &'a tokio_util::sync::CancellationToken,
 }
 
+fn command_apply_failure(error: weft_core::ConnectError) -> Failure {
+    use std::error::Error;
+    use weft_core::ErrorCode;
+    use weft_storage::items::ItemError;
+
+    // Connect's message and the contents of ItemError can include source data.
+    if let Some(cause) = error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<ItemError>())
+    {
+        return Failure(match cause {
+            ItemError::InvalidKey => "command_apply:invalid_key",
+            ItemError::InvalidMutation => "command_apply:invalid_mutation",
+            ItemError::InvalidVersion => "command_apply:invalid_version",
+            ItemError::InvalidBatch => "command_apply:invalid_batch",
+            ItemError::InvalidPage => "command_apply:invalid_page",
+            ItemError::NotFound => "command_apply:not_found",
+            ItemError::Conflict => "command_apply:conflict",
+            ItemError::BodyNotReady => "command_apply:body_not_ready",
+            ItemError::StaleVersion => "command_apply:stale_version",
+            ItemError::Capacity => "command_apply:capacity",
+            ItemError::Schema => "command_apply:schema",
+            ItemError::SchemaViolation => "command_apply:schema_violation",
+            ItemError::PropertyNotIndexed { .. } => "command_apply:property_not_indexed",
+            ItemError::RebuildRequired => "command_apply:rebuild_required",
+            ItemError::Crdt => "command_apply:crdt",
+            ItemError::Database(_) => "command_apply:database",
+        });
+    }
+    Failure(match error.code {
+        ErrorCode::Canceled => "command_apply:cancelled",
+        ErrorCode::InvalidArgument => "command_apply:invalid_argument",
+        ErrorCode::DeadlineExceeded => "command_apply:deadline_exceeded",
+        ErrorCode::NotFound => "command_apply:not_found",
+        ErrorCode::AlreadyExists => "command_apply:already_exists",
+        ErrorCode::PermissionDenied => "command_apply:permission_denied",
+        ErrorCode::ResourceExhausted => "command_apply:resource_exhausted",
+        ErrorCode::FailedPrecondition => "command_apply:failed_precondition",
+        ErrorCode::Aborted => "command_apply:aborted",
+        ErrorCode::OutOfRange => "command_apply:out_of_range",
+        ErrorCode::Unimplemented => "command_apply:unimplemented",
+        ErrorCode::Internal => "command_apply:internal",
+        ErrorCode::Unavailable => "command_apply:unavailable",
+        ErrorCode::DataLoss => "command_apply:data_loss",
+        ErrorCode::Unauthenticated => "command_apply:unauthenticated",
+        _ => "command_apply:unknown",
+    })
+}
+
 impl Engine<'_> {
     #[cfg(test)]
     pub async fn run(&self, reports: &mut BTreeMap<String, TableReport>) -> Result<()> {
@@ -648,7 +700,7 @@ impl Engine<'_> {
                 pending.mutations.clone(),
             )
             .await
-            .map_err(|_| Failure("command_apply"))?;
+            .map_err(command_apply_failure)?;
         if !result.receipt.durable || !result.receipt.applied {
             return Err(Failure("command_receipt"));
         }

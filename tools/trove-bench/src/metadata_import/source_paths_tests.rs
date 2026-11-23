@@ -382,7 +382,7 @@ async fn duplicate_exact_paths_are_rejected_and_unproven_assertions_remain_count
 }
 
 #[test]
-fn old_progress_cannot_replay_or_be_reinterpreted_as_v8() {
+fn old_progress_cannot_replay_or_be_reinterpreted_as_v9() {
     let mut scope = progress::Scope {
         source_id: "fixture".into(),
         source_evidence: "a".repeat(64),
@@ -393,12 +393,12 @@ fn old_progress_cannot_replay_or_be_reinterpreted_as_v8() {
         mapping_version: 6,
         limit: None,
     };
-    for old in [6, 7] {
+    for old in [6, 7, 8] {
         scope.mapping_version = old;
         assert_eq!(scope.validate().unwrap_err().0, "journal_scope");
     }
-    assert_eq!(crate::FORMAT, "trove-file-store-metadata-v8");
-    assert_eq!(progress::MAPPING_VERSION, 8);
+    assert_eq!(crate::FORMAT, "trove-file-store-metadata-v9");
+    assert_eq!(progress::MAPPING_VERSION, 9);
 }
 
 #[tokio::test]
@@ -417,6 +417,7 @@ async fn component_projection_over_full_owner_budget_fails_without_truncation_or
         fields: source.fields.clone(),
         key: "[1]".into(),
         fingerprint: "a".repeat(64),
+        has_view_children: false,
     };
     // Find an original complete owner that fitted v7, but whose required new
     // component array crosses the unchanged compact-JSON 16 KiB boundary.

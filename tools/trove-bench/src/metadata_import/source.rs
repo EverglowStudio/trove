@@ -239,6 +239,8 @@ pub struct Row {
     pub fields: Map<String, Value>,
     pub key: String,
     pub fingerprint: String,
+    // Derived from edges in the same frozen transaction, outside the source row fingerprint.
+    pub has_view_children: bool,
 }
 
 impl Row {
@@ -713,6 +715,18 @@ impl Table {
 
     fn select_columns(self, query: &mut SelectStatement) {
         query.columns(self.columns().iter().map(|(name, _)| Alias::new(*name)));
+        if self.name == "view_nodes" {
+            // Each page query probes the (view_id, parent_node_id) index and
+            // stops at the first child for each node.
+            let node = |field| Expr::col((Alias::new("view_nodes"), Alias::new(field)));
+            let children = Query::select()
+                .expr(Expr::val(1))
+                .from(Alias::new("view_edges"))
+                .and_where(Expr::col(Alias::new("view_id")).eq(node("view_id")))
+                .and_where(Expr::col(Alias::new("parent_node_id")).eq(node("id")))
+                .to_owned();
+            query.expr_as(Expr::exists(children), Alias::new("has_view_children"));
+        }
         for (pointer, path) in self.metadata_pointers() {
             // SQLite -> returns JSON text, preserving exact i64s, booleans and
             // explicit null versus an absent pointer. Bind paths with SeaQuery;
@@ -880,6 +894,10 @@ impl Table {
             table: self,
             key: self.field_key(&fields)?,
             fingerprint: digest(&fields)?,
+            has_view_children: self.name == "view_nodes"
+                && result
+                    .try_get("", "has_view_children")
+                    .map_err(|_| Failure("source_value"))?,
             fields,
         })
     }

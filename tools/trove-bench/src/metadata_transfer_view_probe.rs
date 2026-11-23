@@ -405,7 +405,7 @@ async fn execute(
     }
     let marker_bytes = read_bounded(&args.import_root.join("metadata-import.json"), 4096)?;
     let marker: Marker = serde_json::from_slice(&marker_bytes).map_err(|_| Failure("marker"))?;
-    if marker.format != "trove-file-store-metadata-v8"
+    if marker.format != progress::FORMAT
         || marker.schema_items.is_none()
         || marker.source_id != marker.workspace_id
         || marker.workspace_id != binding.state.key.workspace_id
@@ -446,7 +446,7 @@ async fn execute(
         source_id: marker.source_id.clone(),
         source_evidence: evidence.clone(),
         space: binding.state.key.clone(),
-        mapping_version: 8,
+        mapping_version: progress::MAPPING_VERSION,
         limit: None,
     };
     let identity = Query::select()
