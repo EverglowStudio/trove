@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -36,8 +36,8 @@ use std::{
     process::ExitCode,
     sync::Arc,
 };
-use trove_core::library::Library;
-use weft_core::service::Owner;
+use trove_core::library::{ItemMutationResult, Library};
+use weft_core::{items::schema::SchemaSet, service::Owner};
 
 #[derive(Clone, Copy, Debug)]
 struct Failure(&'static str);
@@ -396,6 +396,67 @@ fn destination(
     Ok((root, existing))
 }
 
+async fn directory_schema_receipt(library: &Library) -> Result<ItemMutationResult> {
+    let failure = Failure("directory_initialize");
+    let command = SchemaSet::directories()
+        .command(library.space())
+        .map_err(|_| failure)?;
+    // Catalog initialization commits this command separately. Its replay returns
+    // the original Item IDs without applying the schema again.
+    let receipt = library
+        .apply(
+            command.command_id,
+            command.expected_version,
+            command.mutations,
+        )
+        .await
+        .map_err(|_| failure)?;
+    if !receipt.receipt.duplicate {
+        return Err(failure);
+    }
+    Ok(receipt)
+}
+
+fn confirm_schema_items(
+    item_ids: &mut BTreeSet<String>,
+    result: &ItemMutationResult,
+    failure: Failure,
+) -> Result<()> {
+    if !result.receipt.durable
+        || !result.receipt.applied
+        || result.created_items.is_empty()
+        || !result.created_edges.is_empty()
+    {
+        return Err(failure);
+    }
+    item_ids.extend(result.created_items.values().cloned());
+    Ok(())
+}
+
+async fn initialize_schema(library: &Library) -> Result<u64> {
+    let mut item_ids = BTreeSet::new();
+    let catalog_failure = Failure("catalog_initialize");
+    let catalog = library
+        .catalog()
+        .initialize()
+        .await
+        .map_err(|_| catalog_failure)?;
+    confirm_schema_items(&mut item_ids, &catalog, catalog_failure)?;
+    let directory = directory_schema_receipt(library).await?;
+    confirm_schema_items(&mut item_ids, &directory, Failure("directory_initialize"))?;
+    #[cfg(test)]
+    engine::tests::initialization_tests::checkpoint(
+        engine::tests::initialization_tests::Checkpoint::CatalogInitialized,
+    )?;
+    let assertion = source_records::initialize(library).await?;
+    confirm_schema_items(&mut item_ids, &assertion, Failure("assertion_initialize"))?;
+    #[cfg(test)]
+    engine::tests::initialization_tests::checkpoint(
+        engine::tests::initialization_tests::Checkpoint::SchemaInitialized,
+    )?;
+    Ok(item_ids.len() as u64)
+}
+
 async fn execute(
     args: &Args,
     resources: &mut Resources,
@@ -486,25 +547,7 @@ async fn execute(
     let schema_items = if let Some(schema_items) = schema_complete {
         schema_items
     } else {
-        let receipt = library
-            .catalog()
-            .initialize()
-            .await
-            .map_err(|_| Failure("catalog_initialize"))?;
-        if !receipt.receipt.durable || !receipt.receipt.applied {
-            return Err(Failure("catalog_initialize"));
-        }
-        #[cfg(test)]
-        engine::tests::initialization_tests::checkpoint(
-            engine::tests::initialization_tests::Checkpoint::CatalogInitialized,
-        )?;
-        let assertion = source_records::initialize(&library).await?;
-        #[cfg(test)]
-        engine::tests::initialization_tests::checkpoint(
-            engine::tests::initialization_tests::Checkpoint::SchemaInitialized,
-        )?;
-        let schema_items =
-            receipt.created_items.len() as u64 + assertion.created_items.len() as u64;
+        let schema_items = initialize_schema(&library).await?;
         let mut marker = marker.unwrap_or_else(|| Marker {
             format: FORMAT.into(),
             source_id: source_id.clone(),

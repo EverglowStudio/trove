@@ -189,15 +189,13 @@ impl Fixture {
             Owner::open(&url).await.unwrap()
         };
         let library = Library::local(owner.clone(), source.source_id.clone());
-        let schema = library.catalog().initialize().await.unwrap();
-        assert!(schema.receipt.durable && schema.receipt.applied);
-        let assertion = source_records::initialize(&library).await.unwrap();
+        let schema_items = crate::initialize_schema(&library).await.unwrap();
         Opened {
             source,
             journal,
             library,
             owner,
-            schema_items: (schema.created_items.len() + assertion.created_items.len()) as u64,
+            schema_items,
             cancel: Default::default(),
         }
     }

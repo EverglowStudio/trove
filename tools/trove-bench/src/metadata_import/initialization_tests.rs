@@ -2,7 +2,8 @@
 #![cfg(test)]
 
 use super::*;
-use std::path::Path;
+use crate::Command;
+use std::{collections::BTreeSet, path::Path};
 use weft_core::items::ItemSpaceState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,13 +30,14 @@ pub(crate) fn checkpoint(point: Checkpoint) -> crate::Result<()> {
         .unwrap_or(Ok(()))
 }
 
-async fn execute_import(
+async fn execute_command(
     fixture: &Fixture,
     root: &Path,
+    command: Command,
     interrupt: Option<Checkpoint>,
 ) -> crate::Report {
     let args = crate::Args {
-        command: crate::Command::Import,
+        command,
         source: Some(fixture.source_path.clone()),
         data_root: Some(root.to_owned()),
         page_size: 1,
@@ -106,16 +108,14 @@ async fn execute_import(
 struct SchemaSnapshot {
     state: ItemSpaceState,
     catalog: ItemMutationResult,
+    directory: ItemMutationResult,
     assertion: Option<ItemMutationResult>,
+    item_ids: BTreeSet<String>,
 }
 
 impl SchemaSnapshot {
     fn item_count(&self) -> u64 {
-        self.catalog.created_items.len() as u64
-            + self
-                .assertion
-                .as_ref()
-                .map_or(0, |receipt| receipt.created_items.len() as u64)
+        self.item_ids.len() as u64
     }
 }
 
@@ -142,6 +142,7 @@ async fn schema_snapshot(
     // Requiring duplicate receipts and an unchanged state prevents this observer
     // from silently filling in a missing initialization command.
     let catalog = library.catalog().initialize().await;
+    let directory = crate::directory_schema_receipt(&library).await;
     let assertion = if point == Checkpoint::SchemaInitialized {
         Some(source_records::initialize(&library).await)
     } else {
@@ -155,19 +156,21 @@ async fn schema_snapshot(
     assert_eq!(state, after.unwrap());
     assert_eq!(state.key.workspace_id, workspace_id);
     assert_eq!(state.pending, 0);
-    assert_eq!(state.edge_count, 0);
     let catalog = catalog.unwrap();
+    let directory = directory.unwrap();
     let assertion = assertion.map(|result| result.unwrap());
-    for receipt in std::iter::once(&catalog).chain(assertion.iter()) {
-        assert!(receipt.receipt.durable && receipt.receipt.applied);
+    let mut item_ids = BTreeSet::new();
+    for receipt in [&catalog, &directory].into_iter().chain(assertion.iter()) {
         assert!(receipt.receipt.duplicate);
-        assert!(!receipt.created_items.is_empty());
-        assert!(receipt.created_edges.is_empty());
+        crate::confirm_schema_items(&mut item_ids, receipt, crate::Failure("schema_receipt"))
+            .unwrap();
     }
     Some(SchemaSnapshot {
         state,
         catalog,
+        directory,
         assertion,
+        item_ids,
     })
 }
 
@@ -188,7 +191,7 @@ async fn initialization_case(point: Checkpoint) {
     assert_ne!(source_a.source_path, source_b.source_path);
     let root = source_a._directory.path().join("imported");
 
-    let interrupted = execute_import(&source_a, &root, Some(point)).await;
+    let interrupted = execute_command(&source_a, &root, Command::Import, Some(point)).await;
     assert!(!interrupted.operation.ok);
     assert_eq!(
         interrupted.operation.error,
@@ -205,9 +208,18 @@ async fn initialization_case(point: Checkpoint) {
     let original_schema = schema_snapshot(&root, source_id, point).await;
     if let Some(schema) = &original_schema {
         assert_eq!(schema.state.item_count, schema.item_count());
+        assert_eq!(schema.state.edge_count, 0);
     }
 
-    let rejected = execute_import(&source_b, &root, None).await;
+    for command in [Command::Audit, Command::Reopen] {
+        let incomplete = execute_command(&source_a, &root, command, None).await;
+        assert_eq!(incomplete.operation.error, Some("destination_incomplete"));
+        assert!(incomplete.audit.is_none());
+        assert!(!incomplete.close.contains_key("owner"));
+        assert!(!incomplete.close.contains_key("journal"));
+    }
+
+    let rejected = execute_command(&source_b, &root, Command::Import, None).await;
     assert!(!rejected.operation.ok);
     assert_eq!(rejected.operation.error, Some("source_changed"));
     assert_ne!(rejected.source_id.as_ref().unwrap(), source_id);
@@ -224,7 +236,7 @@ async fn initialization_case(point: Checkpoint) {
         original_schema
     );
 
-    let resumed = execute_import(&source_a, &root, None).await;
+    let resumed = execute_command(&source_a, &root, Command::Import, None).await;
     assert!(resumed.operation.ok, "{:?}", resumed.operation.error);
     assert_eq!(resumed.source_id.as_ref(), Some(source_id));
     assert_eq!(resumed.workspace_id.as_ref(), Some(source_id));
@@ -237,6 +249,7 @@ async fn initialization_case(point: Checkpoint) {
     assert_eq!(complete.state.item_count, schema_items + 1);
     if let Some(schema) = &original_schema {
         assert_same_receipt(&schema.catalog, &complete.catalog);
+        assert_same_receipt(&schema.directory, &complete.directory);
         if let Some(assertion) = &schema.assertion {
             assert_same_receipt(assertion, complete.assertion.as_ref().unwrap());
         }
@@ -252,7 +265,7 @@ async fn initialization_case(point: Checkpoint) {
     assert_eq!(marker.workspace_id, original.workspace_id);
     assert_eq!(marker.schema_items, Some(schema_items));
 
-    let retried = execute_import(&source_a, &root, None).await;
+    let retried = execute_command(&source_a, &root, Command::Import, None).await;
     assert!(retried.operation.ok, "{:?}", retried.operation.error);
     assert_eq!(retried.tables["resources"].entities_created, 0);
     assert_eq!(retried.tables["resources"].entities_reused, 1);
@@ -269,6 +282,50 @@ async fn initialization_case(point: Checkpoint) {
             .await
             .unwrap(),
         complete
+    );
+}
+
+#[tokio::test]
+async fn fresh_import_audits_and_reopens_with_all_schema_items() {
+    let fixture = Fixture::new().await;
+    add_tags(&fixture).await;
+    let root = fixture._directory.path().join("imported");
+    let imported = execute_command(&fixture, &root, Command::Import, None).await;
+    assert!(imported.operation.ok, "{:?}", imported.operation.error);
+    let schema = schema_snapshot(
+        &root,
+        imported.workspace_id.as_ref().unwrap(),
+        Checkpoint::SchemaInitialized,
+    )
+    .await
+    .unwrap();
+    let schema_items = schema.item_count();
+    assert_eq!(schema.state.item_count, schema_items + 2);
+    assert_eq!(schema.state.edge_count, 4);
+
+    let marker_bytes = std::fs::read(root.join(crate::MARKER)).unwrap();
+    let marker: crate::Marker = serde_json::from_slice(&marker_bytes).unwrap();
+    assert_eq!(marker.schema_items, Some(schema_items));
+
+    let audited = execute_command(&fixture, &root, Command::Audit, None).await;
+    let reopened = execute_command(&fixture, &root, Command::Reopen, None).await;
+    for report in [imported, audited, reopened] {
+        assert!(report.operation.ok, "{:?}", report.operation.error);
+        let audit = report.audit.unwrap();
+        assert_eq!(audit.schema_items, schema_items);
+        assert_eq!(audit.items, schema.state.item_count);
+        assert_eq!(audit.edges, schema.state.edge_count);
+        assert_eq!(audit.ready_files, Some(0));
+    }
+    assert_eq!(
+        std::fs::read(root.join(crate::MARKER)).unwrap(),
+        marker_bytes
+    );
+    assert_eq!(
+        schema_snapshot(&root, &marker.workspace_id, Checkpoint::SchemaInitialized)
+            .await
+            .unwrap(),
+        schema
     );
 }
 
