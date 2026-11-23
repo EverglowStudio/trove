@@ -74,7 +74,7 @@ impl ManagementStore {
             crate::placement::check_processing(&tx, expected).await?;
             let state = Store::item_state_in_transaction(&tx, record.output.space())
                 .await
-                .map_err(weft_storage::jobs::JobError::from)?;
+                .map_err(weft_ingest::jobs::JobError::from)?;
             if state.epoch != record.space_epoch
                 || !covers(&state.applied_version, &record.output.required_applied)
             {
@@ -194,7 +194,7 @@ impl PreparedRecoveryTransaction {
                         false,
                     )
                     .await
-                    .map_err(weft_storage::jobs::JobError::from)?;
+                    .map_err(weft_ingest::jobs::JobError::from)?;
                 let local = local.ok_or(Error::Conflict)?;
                 if local.item_id != file.item_id
                     || local.hash != file.file.hash

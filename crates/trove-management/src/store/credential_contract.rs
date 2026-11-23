@@ -275,7 +275,9 @@ async fn credential_contract(url: &str) {
         .await
         .unwrap();
     schema::check_offline(&store.connection).await.unwrap();
-    private_check_schema_in(&store.connection).await.unwrap();
+    weft_account_private::validate_schema(&store.connection)
+        .await
+        .unwrap();
     drop(second);
     second_platform.close().await.unwrap();
     drop(store);

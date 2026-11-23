@@ -3,8 +3,8 @@ use super::{execution, *};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use trove_browser_contract::{Capture, encode_ingest_context, media_id, unix_ms};
-use weft_core::routes::{AcquireRoute, RouteError, RoutePermit, RouteSelection};
 use weft_plugin_host::Attempt;
+use weft_route::{AcquireRoute, RouteError, RoutePermit, RouteSelection};
 
 // No Debug and no serialized product record: these fields contain upstream
 // authorization material, not node Account credentials or durable job input.

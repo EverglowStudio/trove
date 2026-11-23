@@ -30,7 +30,7 @@ pub(super) async fn require(
     }
     let row = connection.query_one(&query).await?.ok_or(Error::NotFound)?;
     let bytes: Vec<u8> = row.try_get("", "applied_version")?;
-    if bytes.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+    if bytes.len() > weft_ingest::jobs::MAX_CONTROL_BYTES {
         return Err(Error::Schema);
     }
     let applied: ItemVersion = serde_json::from_slice(&bytes).map_err(|_| Error::Schema)?;

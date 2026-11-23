@@ -67,6 +67,9 @@ async fn table_names(connection: &impl ConnectionTrait) -> Result<Vec<String>> {
 }
 
 pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Result<()> {
+    weft_ingest::jobs::JobStore::validate_schema(connection).await?;
+    weft_route::validate_schema(connection).await?;
+    weft_account_private::validate_schema(connection).await?;
     let tables = COMMON_TABLES
         .iter()
         .copied()
@@ -215,7 +218,7 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
             }
             // A bind can precede submission; absence is a durable dispatch
             // intent, not a successful job. Existing submissions must match.
-            match weft_storage::jobs::JobStore::query_connection(connection, &value.request.key)
+            match weft_ingest::jobs::JobStore::query_connection(connection, &value.request.key)
                 .await
             {
                 Ok(job) => {
@@ -225,7 +228,7 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                         return Err(Error::Schema);
                     }
                 }
-                Err(weft_storage::jobs::JobError::NotFound) => {}
+                Err(weft_ingest::jobs::JobError::NotFound) => {}
                 Err(error) => return Err(error.into()),
             }
             after = row.command_id;
@@ -233,8 +236,6 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
     }
     check_receipts(connection).await?;
     browser_watch::check(connection).await?;
-    // Weft owns private rows and their schema. This check never loads payloads.
-    weft_storage::account_private::private_check_schema_in(connection).await?;
     Ok(())
 }
 
@@ -309,6 +310,9 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             crate::placement::retention::schema::check(&tx, Some(&store.node_id)).await?;
             return Ok(());
         }
+        weft_ingest::jobs::JobStore::ensure_schema(&tx).await?;
+        weft_route::ensure_schema(&tx).await?;
+        weft_account_private::ensure_schema(&tx).await?;
         metadata_schema(&tx)
             .initialize(&tx, &[("sequence", 0i64.into())])
             .await

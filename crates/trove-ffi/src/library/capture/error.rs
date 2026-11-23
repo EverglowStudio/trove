@@ -126,8 +126,8 @@ fn management(error: &trove_management::Error, out: &mut Vec<CaptureFailure>) {
     }
 }
 
-fn private(error: &weft_core::account_private::PrivateError, out: &mut Vec<CaptureFailure>) {
-    use weft_core::account_private::PrivateError as E;
+fn private(error: &weft_account_private::PrivateError, out: &mut Vec<CaptureFailure>) {
+    use weft_account_private::PrivateError as E;
     // Keep Management's classification; private material never crosses this boundary.
     let kind = match error {
         E::Invalid => Kind::InvalidArgument,

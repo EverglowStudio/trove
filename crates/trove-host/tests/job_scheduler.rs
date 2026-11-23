@@ -208,7 +208,7 @@ async fn interrupted_placement_recovers_after_real_host_kill() {
 #[ignore = "owned child for the placement restart contract"]
 async fn placement_worker() {
     use trove_management::placement::{PlacementIntent, PlacementKey, Processing};
-    use weft_storage::jobs::{JobKey, SourceTarget};
+    use weft_ingest::jobs::{JobKey, SourceTarget};
     let root = PathBuf::from(std::env::var_os("TROVE_SCHEDULER_ROOT").unwrap());
     let path = root.join("gate");
     let holding = std::env::var("TROVE_SCHEDULER_PASS").unwrap() == "first";

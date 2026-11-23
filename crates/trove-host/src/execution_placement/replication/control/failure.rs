@@ -51,7 +51,7 @@ fn flatten(error: &Error, codes: &mut Vec<F>) -> Result<(), ConnectError> {
             flatten(&Error::Plugin(error.clone()), codes)
         }
         Error::Ingest(weft_ingest::Error::Job(error)) => flatten(&Error::Job(error.clone()), codes),
-        Error::Job(weft_storage::jobs::JobError::Cleanup { primary, cleanup }) => {
+        Error::Job(weft_ingest::jobs::JobError::Cleanup { primary, cleanup }) => {
             flatten(&Error::Job(primary.as_ref().clone()), codes)?;
             flatten(&Error::Job(cleanup.as_ref().clone()), codes)
         }

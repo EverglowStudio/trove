@@ -1,8 +1,6 @@
 use super::*;
-use weft_storage::{
-    items::ItemSpaceKey,
-    jobs::{JobKey, SubmitJob},
-};
+use weft_ingest::jobs::{JobKey, SubmitJob};
+use weft_storage::items::ItemSpaceKey;
 
 pub(super) async fn page_row(
     tx: &DatabaseTransaction,
@@ -269,7 +267,7 @@ pub(super) async fn decision(
             }
             let (source, _) = guard_binding(store, tx, &request.execution).await?;
             let scope = publication_scope(&request.execution)?;
-            let reference = weft_storage::jobs::SourceTarget {
+            let reference = weft_ingest::jobs::SourceTarget {
                 id: target.id.clone(),
                 name: target.display_name.clone(),
                 version: target.version.clone(),

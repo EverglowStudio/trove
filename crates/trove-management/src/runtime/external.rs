@@ -10,8 +10,8 @@ use crate::external::{api::*, codec::*, entities::operation};
 use trove_integration_protocol as wire;
 use trove_integration_sdk::{CallError, Client};
 use uuid::Uuid;
-use weft_core::routes::{AcquireRoute, RoutePermit, RouteSelection};
 use weft_plugin_host::Attempt;
+use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 
 #[derive(Clone)]
 enum Reply {

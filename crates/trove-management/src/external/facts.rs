@@ -155,11 +155,9 @@ pub(crate) async fn validate_references(
     row: &operation::Model,
     executing: bool,
 ) -> Result<()> {
-    let credential = weft_storage::account_private::private_read_in(
-        db,
-        &crate::account_private::key(&row.account_id),
-    )
-    .await?;
+    let credential =
+        weft_account_private::private_read_in(db, &crate::account_private::key(&row.account_id))
+            .await?;
     if credential.revision < row.credential_revision as u64
         || credential.revision == row.credential_revision as u64
             && credential
@@ -197,7 +195,7 @@ pub(crate) async fn validate_references(
         return Err(Error::Conflict);
     }
     if credential.state.binding != crate::account_private::identity(&account) {
-        return Err(weft_storage::account_private::PrivateError::BindingMismatch.into());
+        return Err(weft_account_private::PrivateError::BindingMismatch.into());
     }
     if executing && (!source.enabled || !account.enabled) {
         return Err(Error::Disabled);

@@ -176,6 +176,9 @@ impl PreviewFixture {
         );
         Owner::migrate(&url).await.unwrap();
         let platform = Arc::new(Store::open_existing(&url).await.unwrap());
+        weft_ingest::JobStore::ensure_schema(platform.connection())
+            .await
+            .unwrap();
         let owner = Owner::open_existing(&url).await.unwrap();
         owner.attach_files(cas.store.clone()).unwrap();
         let ingest = Arc::new(

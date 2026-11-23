@@ -3,15 +3,13 @@
 use super::obligations;
 use super::*;
 use crate::placement::*;
-use weft_storage::{
-    items::*,
-    jobs::{
-        CompletedJobReceipt, JobFileObligations, JobKey, JobRecord, JobSnapshot, JobState,
-        JobTargetFileObligation, JobTargetFileRole, PublicationEffect, PublicationFileObligation,
-        PublicationObject, PublicationReceipt, PublicationRef, PublishIntent, SourceTarget,
-        SubmitJob, TargetSnapshot,
-    },
+use weft_ingest::jobs::{
+    CompletedJobReceipt, JobFileObligations, JobKey, JobRecord, JobSnapshot, JobState,
+    JobTargetFileObligation, JobTargetFileRole, PublicationEffect, PublicationFileObligation,
+    PublicationObject, PublicationReceipt, PublicationRef, PublishIntent, SourceTarget, SubmitJob,
+    TargetSnapshot,
 };
+use weft_storage::items::*;
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()

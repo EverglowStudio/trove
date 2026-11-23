@@ -28,10 +28,10 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::rules::{Declaration, ValidatedDeclaration};
 use trove_core::library::views::{ProviderManifestMetadata, ProviderViewSpec};
-use weft_core::routes::RouteRuntime;
 use weft_host_logging::Logging;
 use weft_ingest::{IngestRuntime, JobRecord, JobState};
 use weft_plugin_host::{Host, PluginHandle, Registration};
+use weft_route::RouteRuntime;
 use weft_storage::Store;
 
 /// Shared observation of one owned execution. Dropping it never drops the work.
@@ -94,7 +94,7 @@ impl Admission {
             + self.retentions.active()
             >= 136
             || !self.executions.contains_key(id)
-                && self.executions.len() >= weft_storage::jobs::MAX_JOBS as usize
+                && self.executions.len() >= weft_ingest::jobs::MAX_JOBS as usize
         {
             return Err(Error::Capacity);
         }
@@ -395,7 +395,7 @@ impl Management {
                 Ok(record) => record,
                 // Persisted intent may precede weft-ingest submission. Advance the
                 // intent cursor without inventing a job or a successful result.
-                Err(weft_storage::jobs::JobError::NotFound) => continue,
+                Err(weft_ingest::jobs::JobError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
             jobs.push(job_wire(&binding, &record)?);

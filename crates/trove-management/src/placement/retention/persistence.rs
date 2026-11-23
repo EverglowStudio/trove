@@ -97,7 +97,7 @@ impl ManagementStore {
                 }
                 return Ok(old);
             }
-            if row::Entity::find().count(&tx).await? >= u64::from(weft_storage::jobs::MAX_JOBS) {
+            if row::Entity::find().count(&tx).await? >= u64::from(weft_ingest::jobs::MAX_JOBS) {
                 return Err(Error::Capacity);
             }
             let record = RetentionRecord {

@@ -99,8 +99,8 @@ fn host(error: &weft_plugin_host::Error, causes: &mut Vec<Code>) {
     }
 }
 
-fn job(error: &weft_storage::jobs::JobError, causes: &mut Vec<Code>) {
-    if let weft_storage::jobs::JobError::Cleanup { primary, cleanup } = error {
+fn job(error: &weft_ingest::jobs::JobError, causes: &mut Vec<Code>) {
+    if let weft_ingest::jobs::JobError::Cleanup { primary, cleanup } = error {
         job(primary, causes);
         job(cleanup, causes);
     } else {

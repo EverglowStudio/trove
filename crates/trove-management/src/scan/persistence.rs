@@ -162,7 +162,7 @@ impl ManagementStore {
         command_id: Uuid,
         record_ordinal: u64,
     ) -> Result<ScanPublication> {
-        use weft_storage::jobs::{JobError, JobRecord, JobStore, SubmitJob};
+        use weft_ingest::jobs::{JobError, JobRecord, JobStore, SubmitJob};
         let db = &self.connection;
         let run = load_run(db, &command_id.to_string()).await?;
         let scan = snapshot(&run)?;

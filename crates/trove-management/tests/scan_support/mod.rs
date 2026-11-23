@@ -9,13 +9,12 @@ use trove_integration_protocol as p;
 use trove_integration_sdk::Integration;
 use trove_management::{Management, ManagementStore, api, scan};
 use uuid::Uuid;
-use weft_core::{
-    files::FileStore, managed_files::ManagedFiles, routes::RouteRuntime, service::Owner,
-};
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
 use weft_ingest::{Config, IngestRuntime};
 use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 use weft_plugin_sdk::*;
+use weft_route::RouteRuntime;
 use weft_storage::Store;
 
 pub const CONTENT: &[u8] = b"actual recursive scan publication bytes";
@@ -70,13 +69,13 @@ impl Integration for Provider {
         context: Vec<u8>,
     ) -> Result<p::ScanStepResponse, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&context).unwrap();
-        let route: weft_core::routes::RouteLease =
+        let route: weft_route::RouteLease =
             serde_json::from_value(context["route"].clone()).unwrap();
         route.validate().unwrap();
         assert_eq!(route.plugin_id, "scan-contract");
         assert_eq!(route.request_id, call.invocation.request_id);
         assert_eq!(route.attempt, call.invocation.attempt);
-        assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+        assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
         if context["mode"] == "owned_error" {
             self.failing
                 .lock()
@@ -331,7 +330,7 @@ impl Harness {
         let platform = Arc::new(Store::open(&url).await.unwrap());
         let store = ManagementStore::open(&platform).await.unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
-        let routes = route_owner.attach_routes(None).await.unwrap();
+        let routes = weft_route::attach_routes(&route_owner, None).await.unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));

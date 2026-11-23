@@ -108,7 +108,7 @@ pub async fn run() -> Result<(), String> {
     scope.validate().map_err(|_| "无效执行节点或 workspace")?;
     let key = PlacementKey {
         execution_node_id: scope.execution_node_id.clone(),
-        job: weft_storage::jobs::JobKey {
+        job: weft_ingest::jobs::JobKey {
             namespace: "trove".into(),
             command_id: cli.command_id,
         },
@@ -138,7 +138,7 @@ async fn execute(
                 association_id: s.association_id,
                 artifact: s.artifact,
                 max_file_bytes: s.max_file_bytes,
-                expected_root: weft_storage::jobs::SourceTarget {
+                expected_root: weft_ingest::jobs::SourceTarget {
                     id: s.target_id,
                     name: s.target_name,
                     version: s.target_version,

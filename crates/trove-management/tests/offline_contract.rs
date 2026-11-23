@@ -17,13 +17,13 @@ use tokio::io::AsyncWriteExt;
 use trove_integration_protocol as protocol;
 use trove_integration_sdk::Integration;
 use trove_management::{ManagementStore, scan::ScanState};
+use weft_ingest::jobs::JobRecord;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 use weft_plugin_sdk::{
     ActionRequest, ActionResponse, Call, CancellationToken, ConnectError, DiscoverRequest,
     DiscoverResponse, Manifest, Plugin, PluginStream, ReadRequest, ResolveRequest, ResolveResponse,
     Server,
 };
-use weft_storage::jobs::JobRecord;
 
 #[test]
 #[ignore = "existing SDK fixture subprocess entrypoint"]
@@ -55,13 +55,13 @@ impl Integration for OfflineScanFixture {
     ) -> Result<protocol::ScanStepResponse, ConnectError> {
         let value: serde_json::Value = serde_json::from_slice(&context).unwrap();
         if value["mode"] == "blocked_observe" {
-            let route: weft_core::routes::RouteLease =
+            let route: weft_route::RouteLease =
                 serde_json::from_value(value["route"].clone()).unwrap();
             route.validate().unwrap();
             assert_eq!(route.plugin_id, "scan-contract");
             assert_eq!(route.request_id, call.invocation.request_id);
             assert_eq!(route.attempt, call.invocation.attempt);
-            assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+            assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
             let mut event =
                 tokio::net::UnixStream::connect(std::env::var_os("TROVE_SCAN_EVENTS").unwrap())
                     .await

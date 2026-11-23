@@ -1,9 +1,7 @@
 use super::{entities::binding, *};
 use sea_orm::ActiveModelTrait;
-use weft_storage::{
-    items::ItemSpaceKey,
-    jobs::{JobKey as DurableKey, JobRecord, SubmitJob},
-};
+use weft_ingest::jobs::{JobKey as DurableKey, JobRecord, SubmitJob};
+use weft_storage::items::ItemSpaceKey;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,7 +201,7 @@ impl ManagementStore {
         }
         .await;
         let result = match result {
-            Ok(binding) => weft_storage::jobs::JobStore::submit_in_transaction(
+            Ok(binding) => weft_ingest::jobs::JobStore::submit_in_transaction(
                 &tx,
                 &binding.request,
                 self.job_budget,
@@ -233,7 +231,7 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::NotFound)?;
             let mut binding = binding_projection::decode(&row)?;
-            weft_storage::jobs::JobStore::resume_by_user_in_transaction(&tx, &binding.request.key)
+            weft_ingest::jobs::JobStore::resume_by_user_in_transaction(&tx, &binding.request.key)
                 .await?;
             if binding.recovery_start == selectors {
                 return Ok(());
@@ -303,13 +301,13 @@ pub(crate) fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
         return encode(binding);
     }
     let bytes = serde_json::to_vec(binding).map_err(|_| Error::Schema)?;
-    if bytes.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+    if bytes.len() > weft_ingest::jobs::MAX_CONTROL_BYTES {
         return Err(Error::Capacity);
     }
     Ok(bytes)
 }
 pub(crate) fn decode_binding(bytes: &[u8]) -> Result<Binding> {
-    if bytes.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+    if bytes.len() > weft_ingest::jobs::MAX_CONTROL_BYTES {
         return Err(Error::Schema);
     }
     let binding: Binding = serde_json::from_slice(bytes).map_err(|_| Error::Schema)?;

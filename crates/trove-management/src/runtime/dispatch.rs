@@ -115,7 +115,7 @@ async fn dispatch(
     // the actual counters and state from a single versioned row.
     let previous = match submitted {
         Some(record @ JobRecord::Full(job)) if job.attempt == 0 && job.revision == 1 => {
-            (record.clone(), weft_storage::jobs::JobTransfer::default())
+            (record.clone(), weft_ingest::jobs::JobTransfer::default())
         }
         _ => {
             manager

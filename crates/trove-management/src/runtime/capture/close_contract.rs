@@ -5,7 +5,17 @@ use weft_core::service::Owner;
 
 async fn direct_permit(caller: &CancellationToken) -> (Arc<Owner>, Arc<RouteRuntime>, RoutePermit) {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
-    let routes = owner.attach_routes(None).await.unwrap();
+    owner
+        .storage(|s| {
+            Box::pin(async move {
+                weft_route::ensure_schema(s.connection())
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    let routes = weft_route::attach_routes(&owner, None).await.unwrap();
     let permit = routes
         .acquire(
             AcquireRoute {
@@ -191,7 +201,7 @@ fn close_and_revocation_preserve_provider_cleanup_sql_and_release_errors() {
             },
         )),
         cleanup: Arc::new(weft_ingest::Error::Job(
-            weft_storage::jobs::JobError::Database(sql.clone()),
+            weft_ingest::jobs::JobError::Database(sql.clone()),
         )),
     });
     for reason in [Stop::Shutdown, Stop::Revoked] {
@@ -211,7 +221,7 @@ fn close_and_revocation_preserve_provider_cleanup_sql_and_release_errors() {
         let Error::Ingest(weft_ingest::Error::Cleanup { cause, cleanup }) = cause.as_ref() else {
             panic!("original Ingest error branches must be retained");
         };
-        let weft_ingest::Error::Job(weft_storage::jobs::JobError::Database(actual)) =
+        let weft_ingest::Error::Job(weft_ingest::jobs::JobError::Database(actual)) =
             cleanup.as_ref()
         else {
             panic!("SQL cause must retain its type");

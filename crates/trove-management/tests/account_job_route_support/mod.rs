@@ -12,9 +12,9 @@ use tokio::{
     sync::Semaphore,
 };
 use trove_management::{Execution, api};
-use weft_core::routes::{RouteEndpoint, RouteLease};
 use weft_plugin_host::{Endpoint, Executable, Registration};
 use weft_plugin_sdk::*;
+use weft_route::{RouteEndpoint, RouteLease};
 
 pub const PROVIDER: &str = "trove.session";
 pub const TARGET: &str = "file:8827891";
@@ -475,13 +475,12 @@ pub fn serve(plugin: impl Plugin) {
 pub struct TypedProvider;
 fn current_route(bytes: &[u8], call: &Call) {
     let context: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    let route: weft_core::routes::RouteLease =
-        serde_json::from_value(context["route"].clone()).unwrap();
+    let route: weft_route::RouteLease = serde_json::from_value(context["route"].clone()).unwrap();
     route.validate().unwrap();
     assert_eq!(route.plugin_id, "management-fixture");
     assert_eq!(route.request_id, call.invocation.request_id);
     assert_eq!(route.attempt, call.invocation.attempt);
-    assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+    assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
 }
 impl Plugin for TypedProvider {
     fn manifest(&self) -> Manifest {

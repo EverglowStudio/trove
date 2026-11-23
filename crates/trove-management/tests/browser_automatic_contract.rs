@@ -32,11 +32,12 @@ use trove_management::{
     browser_credentials::{AutomaticCollection as Collection, AutomaticSession, AutomaticSnapshot},
     browser_watch::{BrowserWatchBinding, BrowserWatchBindingRecord},
 };
+use weft_account_private::*;
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
 use weft_ingest::{Config as IngestConfig, IngestRuntime};
 use weft_plugin_host::Host;
-use weft_storage::{Store, account_private::*, items::ItemSpaceKey};
+use weft_storage::{Store, items::ItemSpaceKey};
 
 const WAIT: Duration = Duration::from_secs(5);
 const ORIGIN: &str = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

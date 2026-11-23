@@ -1,5 +1,5 @@
 use super::*;
-use weft_storage::jobs::{JobRecord, JobState};
+use weft_ingest::jobs::{JobRecord, JobState};
 
 impl Worker {
     pub(super) async fn publish(

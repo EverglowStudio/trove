@@ -234,7 +234,7 @@ impl Management {
             page.validate()?;
         }
         let mut publication = self.store.scan_publication(id, record_ordinal).await?;
-        if let (Some(page), Some(weft_storage::jobs::JobRecord::Full(job))) =
+        if let (Some(page), Some(weft_ingest::jobs::JobRecord::Full(job))) =
             (targets, &publication.job)
         {
             publication.targets = Some(
@@ -433,7 +433,7 @@ async fn call_owned<T>(
     tokio::select! { biased;
         _ = stop.cancelled() => { attempt.cancel(); Error::combine(call.await.map_err(Error::from), Err(Error::Closed)) },
         _ = cancel.cancelled() => { attempt.cancel(); Error::combine(call.await.map_err(Error::from), Err(Error::Plugin(weft_plugin_host::Error::Cancelled))) },
-        _ = revoked => { attempt.cancel(); Error::combine(call.await.map_err(Error::from), Err(Error::Route(weft_core::routes::RouteError::Cancelled))) },
+        _ = revoked => { attempt.cancel(); Error::combine(call.await.map_err(Error::from), Err(Error::Route(weft_route::RouteError::Cancelled))) },
         result = &mut call => result.map_err(Error::from),
     }
 }

@@ -2,13 +2,13 @@
 use super::{OBLIGATION_LIMIT, Refusal};
 use crate::{Error, ManagementStore, Result, placement::*};
 use sea_orm::DatabaseTransaction;
+use weft_ingest::jobs::{
+    JobFileObligations, JobRecord, JobState, JobStore, JobTargetFileObligation, JobTargetFileRole,
+    PublicationObject,
+};
 use weft_storage::{
     Store,
     items::{Item, ItemContentKind, ItemFileObligations, LocalFileStatus},
-    jobs::{
-        JobFileObligations, JobRecord, JobState, JobStore, JobTargetFileObligation,
-        JobTargetFileRole, PublicationObject,
-    },
 };
 
 pub(super) async fn check(
@@ -32,7 +32,7 @@ pub(super) async fn check(
     }
     let items = Store::item_file_obligations_in_transaction(tx, &file.file.hash, OBLIGATION_LIMIT)
         .await
-        .map_err(weft_storage::jobs::JobError::from)?;
+        .map_err(weft_ingest::jobs::JobError::from)?;
     check_items(file, &items).map_err(Refusal::error)?;
     let jobs =
         JobStore::file_obligations_in_transaction(tx, &file.file.hash, OBLIGATION_LIMIT).await?;

@@ -7,13 +7,12 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_management::{Management, ManagementStore, api};
-use weft_core::{
-    files::FileStore, managed_files::ManagedFiles, routes::RouteRuntime, service::Owner,
-};
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
 use weft_ingest::{Config, IngestRuntime};
 use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 use weft_plugin_sdk::*;
+use weft_route::RouteRuntime;
 use weft_storage::Store;
 pub const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
 pub const QUERY_TARGET: &str = "account-query-gated";
@@ -23,7 +22,7 @@ pub const QUERY_CONTEXT: &[u8] =
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct QueryObservation {
     pub invocation: Invocation,
-    pub route: weft_core::routes::RouteLease,
+    pub route: weft_route::RouteLease,
     pub target: String,
 }
 
@@ -54,13 +53,12 @@ async fn query_resolve(
 ) -> Result<ResolveResponse, ConnectError> {
     assert_eq!(request.invocation.as_option(), Some(&call.invocation));
     let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
-    let route: weft_core::routes::RouteLease =
-        serde_json::from_value(context["route"].clone()).unwrap();
+    let route: weft_route::RouteLease = serde_json::from_value(context["route"].clone()).unwrap();
     route.validate().unwrap();
     assert_eq!(route.plugin_id, "management-fixture");
     assert_eq!(route.request_id, call.invocation.request_id);
     assert_eq!(route.attempt, call.invocation.attempt);
-    assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+    assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
     let mut expected: serde_json::Value = serde_json::from_slice(QUERY_CONTEXT).unwrap();
     expected["route"] = serde_json::to_value(&route).unwrap();
     assert_eq!(context, expected);
@@ -182,13 +180,13 @@ impl Plugin for Fixture {
             return query_resolve(call, request).await;
         }
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
-        let route: weft_core::routes::RouteLease =
+        let route: weft_route::RouteLease =
             serde_json::from_value(context["route"].clone()).unwrap();
         route.validate().unwrap();
         assert_eq!(route.plugin_id, "management-fixture");
         assert_eq!(route.request_id, call.invocation.request_id);
         assert_eq!(route.attempt, call.invocation.attempt);
-        assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+        assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
         if request.target == "progress-gated" {
             progress_stages(&call).await?;
         }
@@ -444,7 +442,7 @@ impl Harness {
         let mut store = ManagementStore::open(&platform).await.unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
         store.attach_owner(&route_owner);
-        let routes = route_owner.attach_routes(None).await.unwrap();
+        let routes = weft_route::attach_routes(&route_owner, None).await.unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));

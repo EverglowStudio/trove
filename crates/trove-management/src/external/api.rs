@@ -147,9 +147,9 @@ pub struct Operations {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationPublication {
-    pub request: weft_storage::jobs::SubmitJob,
+    pub request: weft_ingest::jobs::SubmitJob,
     pub ready: wire::ReadyVersion,
-    pub job: Option<weft_storage::jobs::JobRecord>,
-    pub proof: Option<weft_storage::jobs::TargetSnapshot>,
-    pub completed: Option<weft_storage::jobs::CompletedJobReceipt>,
+    pub job: Option<weft_ingest::jobs::JobRecord>,
+    pub proof: Option<weft_ingest::jobs::TargetSnapshot>,
+    pub completed: Option<weft_ingest::jobs::CompletedJobReceipt>,
 }

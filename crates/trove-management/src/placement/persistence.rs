@@ -2,7 +2,7 @@ use super::*;
 use crate::{Error, Management, ManagementStore, Result, api::record, store};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
 use std::sync::Arc;
-use weft_storage::jobs::{JobRecord, JobState, JobStore};
+use weft_ingest::jobs::{JobRecord, JobState, JobStore};
 
 impl Management {
     pub async fn set_placement_recovery(&self, processor: PlacementRecovery) -> Result<()> {

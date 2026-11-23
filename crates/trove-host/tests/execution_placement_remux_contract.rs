@@ -368,7 +368,7 @@ async fn prepared_without_peer_joins_local_recovery_and_closes_cleanly() {
             .jobs()
             .query(&prepared.publication.key)
             .await,
-        Err(weft_storage::jobs::JobError::NotFound)
+        Err(weft_ingest::jobs::JobError::NotFound)
     ));
     assert!(h.host.close().await.is_err());
 

@@ -242,12 +242,12 @@ enum Node<'a> {
     Management(&'a Error),
     Ingest(&'a weft_ingest::Error),
     Plugin(&'a weft_plugin_host::Error),
-    Job(&'a weft_storage::jobs::JobError),
+    Job(&'a weft_ingest::jobs::JobError),
     Store(&'a weft_storage::StoreError),
     Item(&'a weft_storage::items::ItemError),
     ManagedFile(&'a weft_core::managed_files::ManagedFileError),
     File(&'a weft_core::files::FileError),
-    Route(&'a weft_core::routes::RouteError),
+    Route(&'a weft_route::RouteError),
     Protocol(&'a trove_integration_protocol::Error),
     Log(&'a weft_host_logging::InitError),
     Leaf(Cause),
@@ -291,39 +291,27 @@ impl<'a> Node<'a> {
                 })),
                 Error::PrivateWake(_) => Leaf(Cause::plain("management.private.wake_after_commit")),
                 Error::Private(error) => Leaf(Cause::plain(match error {
-                    weft_storage::account_private::PrivateError::Invalid => {
-                        "management.private.invalid"
-                    }
-                    weft_storage::account_private::PrivateError::Capacity => {
-                        "management.private.capacity"
-                    }
-                    weft_storage::account_private::PrivateError::Conflict => {
-                        "management.private.conflict"
-                    }
-                    weft_storage::account_private::PrivateError::BindingMismatch => {
+                    weft_account_private::PrivateError::Invalid => "management.private.invalid",
+                    weft_account_private::PrivateError::Capacity => "management.private.capacity",
+                    weft_account_private::PrivateError::Conflict => "management.private.conflict",
+                    weft_account_private::PrivateError::BindingMismatch => {
                         "management.private.binding_mismatch"
                     }
-                    weft_storage::account_private::PrivateError::PermissionDenied => {
+                    weft_account_private::PrivateError::PermissionDenied => {
                         "management.private.permission_denied"
                     }
-                    weft_storage::account_private::PrivateError::NotFound => {
-                        "management.private.not_found"
-                    }
-                    weft_storage::account_private::PrivateError::InvalidPhase => {
+                    weft_account_private::PrivateError::NotFound => "management.private.not_found",
+                    weft_account_private::PrivateError::InvalidPhase => {
                         "management.private.invalid_phase"
                     }
-                    weft_storage::account_private::PrivateError::Bootstrapping => {
+                    weft_account_private::PrivateError::Bootstrapping => {
                         "management.private.bootstrapping"
                     }
-                    weft_storage::account_private::PrivateError::CommandMismatch => {
+                    weft_account_private::PrivateError::CommandMismatch => {
                         "management.private.command_mismatch"
                     }
-                    weft_storage::account_private::PrivateError::Schema => {
-                        "management.private.schema"
-                    }
-                    weft_storage::account_private::PrivateError::Database => {
-                        "management.private.database"
-                    }
+                    weft_account_private::PrivateError::Schema => "management.private.schema",
+                    weft_account_private::PrivateError::Database => "management.private.database",
                 })),
                 Error::Conflict => Leaf(Cause::plain("management.conflict")),
                 Error::NotFound => Leaf(Cause::plain("management.not_found")),
@@ -415,7 +403,7 @@ impl<'a> Node<'a> {
                 }
             }
             Self::Job(error) => {
-                use weft_storage::jobs::JobError as E;
+                use weft_ingest::jobs::JobError as E;
                 match error {
                     E::Invalid(_) => Leaf(Cause::plain("job.invalid")),
                     E::Conflict => Leaf(Cause::plain("job.conflict")),
@@ -509,7 +497,7 @@ impl<'a> Node<'a> {
                 }
             }
             Self::Route(error) => {
-                use weft_core::routes::RouteError as E;
+                use weft_route::RouteError as E;
                 Leaf(Cause::plain(match error {
                     E::Invalid => "route.invalid",
                     E::Unavailable => "route.unavailable",
@@ -660,7 +648,8 @@ mod tests {
 
     #[tokio::test]
     async fn property_not_indexed_diagnostic_omits_property_payload_and_retains_cleanup() {
-        use weft_storage::{items::ItemError, jobs::JobError};
+        use weft_ingest::jobs::JobError;
+        use weft_storage::items::ItemError;
 
         let item = ItemError::PropertyNotIndexed {
             property: SECRET.repeat(MAX_FIELD_BYTES),
@@ -710,7 +699,8 @@ mod tests {
             ConnectOptions, ConnectionTrait, Database,
             sea_query::{Alias, ColumnDef, Query, Table},
         };
-        use weft_storage::{StoreError, items::ItemError, jobs::JobError};
+        use weft_ingest::jobs::JobError;
+        use weft_storage::{StoreError, items::ItemError};
 
         let mut options = ConnectOptions::new("sqlite::memory:");
         options.max_connections(1).sqlx_logging(false);
@@ -1074,7 +1064,7 @@ mod tests {
                 weft_core::ConnectError::unavailable(SECRET),
             ))),
         }));
-        let cleanup = Arc::new(Error::Route(weft_core::routes::RouteError::Cancelled));
+        let cleanup = Arc::new(Error::Route(weft_route::RouteError::Cancelled));
         let (failure, record) = emit(Error::Cleanup {
             cause: cause.clone(),
             cleanup: cleanup.clone(),
@@ -1145,7 +1135,8 @@ mod tests {
 
     #[tokio::test]
     async fn job_and_store_cleanup_values_remain_separate_typed_branches() {
-        use weft_storage::{StoreError, items::ItemError, jobs::JobError};
+        use weft_ingest::jobs::JobError;
+        use weft_storage::{StoreError, items::ItemError};
         let (_, record) = emit(Error::Cleanup {
             cause: Arc::new(Error::Job(JobError::Cleanup {
                 primary: Arc::new(JobError::LeaseLost),
@@ -1171,7 +1162,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_size_limit_diagnostic_keeps_typed_payload_and_cleanup_branches() {
-        use weft_storage::jobs::JobError;
+        use weft_ingest::jobs::JobError;
         let job = JobError::FileSizeLimit {
             observed: u64::MAX,
             limit: 1024,

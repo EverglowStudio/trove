@@ -44,13 +44,7 @@ impl TroveHost {
             )
             .with_subscriber(self.files.logging().dispatch()),
         );
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::AccountPrivateOwner {
-            owner: self.files.owner(),
-            allow_proxy: true,
-            // The private UDS directory authorizes the transport. Core still
-            // requires an exact account capability and rejects forwarding.
-            authorizer: Arc::new(|_| Ok(())),
-        });
+        let router = platform_router(self.files.owner(), true, Arc::new(|_| Ok(())));
         let router = match &admission.preview {
             Some(preview) => preview.register(router),
             None => router,
@@ -133,8 +127,10 @@ impl TroveHost {
             .transport
             .clone()
             .ok_or(Error::Invalid("listeners have not started"))?;
+        let owner = self.files.owner();
         tokio::select! {
             result = done => result,
+            error = weft_route::route_worker_failure(&owner) => Err(error.into()),
             result = async move {
                 match automatic {
                     Some(automatic) => automatic.wait_stopped().await.map_err(Error::from),
@@ -157,4 +153,18 @@ impl TroveHost {
             } => result,
         }
     }
+}
+
+/// Compose the platform and Trove's optional replication services on one transport.
+pub fn platform_router(
+    owner: Arc<weft_core::service::Owner>,
+    local: bool,
+    authorize: weft_account_private::Authorizer,
+) -> connectrpc::Router {
+    let handler = weft_core::rpc::Handler::Owner {
+        owner: owner.clone(),
+        allow_proxy: local,
+    };
+    let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
+    weft_account_private::PrivateService::register(owner, authorize, router)
 }

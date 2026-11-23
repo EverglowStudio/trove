@@ -1,8 +1,8 @@
 //! Latest-value projection attached to the original Management execution.
 use super::*;
 use tokio::sync::watch;
+use weft_ingest::jobs::JobTransfer;
 use weft_ingest::{ProgressOutcome, ProgressSnapshot};
-use weft_storage::jobs::JobTransfer;
 
 #[derive(Clone)]
 struct Projection {
@@ -267,7 +267,7 @@ impl Management {
                 job_wire(&binding, &record)?;
                 state.restore(&record, &transfer);
             }
-            Err(weft_storage::jobs::JobError::NotFound) => {}
+            Err(weft_ingest::jobs::JobError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
         // A start may have been admitted while the durable query was pending.

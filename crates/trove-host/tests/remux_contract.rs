@@ -522,7 +522,7 @@ async fn changed_worker_and_corrupt_original_cannot_start_publication() {
         );
         assert!(matches!(
             h.host.files().ingest().jobs().query(&submitted.key).await,
-            Err(weft_storage::jobs::JobError::NotFound)
+            Err(weft_ingest::jobs::JobError::NotFound)
         ));
         h.reaped();
         assert_eq!(h.service.close().await.unwrap_err(), error);
@@ -651,7 +651,7 @@ async fn authenticated_equal_content_remux_publishes_distinct_item_and_job() {
             }
             assert!(matches!(
                 jobs.query(&submitted.key).await,
-                Err(weft_storage::jobs::JobError::NotFound)
+                Err(weft_ingest::jobs::JobError::NotFound)
             ));
             let finished = finish(remote.remux(wanted.clone()).await.unwrap()).await;
             assert_eq!(
@@ -695,7 +695,7 @@ async fn authenticated_equal_content_remux_publishes_distinct_item_and_job() {
             let receipt = target.publication.as_ref().unwrap();
             assert_eq!(
                 receipt.effect,
-                weft_storage::jobs::PublicationEffect::Created
+                weft_ingest::jobs::PublicationEffect::Created
             );
             let durable = receipt.item_receipt.as_ref().unwrap();
             assert!(durable.durable && durable.applied);

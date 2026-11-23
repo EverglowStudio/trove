@@ -1,4 +1,5 @@
 use super::*;
+use weft_route::RouteStore;
 
 impl Management {
     pub async fn routes(&self) -> Result<RouteList> {
@@ -6,7 +7,7 @@ impl Management {
             .platform
             .route_catalog()
             .await
-            .map_err(weft_core::routes::RouteError::from)?;
+            .map_err(weft_route::RouteError::from)?;
         let status = self
             .routes
             .as_ref()
@@ -56,7 +57,7 @@ impl Management {
     }
     pub async fn put_route_pool(&self, request: RoutePool) -> Result<()> {
         self.route_runtime()?
-            .put_pool(weft_core::routes::RoutePool {
+            .put_pool(weft_route::RoutePool {
                 id: request.id,
                 node_ids: request.node_ids,
                 selected_node: request.selected_node,

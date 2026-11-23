@@ -167,7 +167,7 @@ pub(super) fn valid_version(value: &ItemVersion) -> bool {
 }
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Schema)?;
-    if bytes.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+    if bytes.len() > weft_ingest::jobs::MAX_CONTROL_BYTES {
         return Err(Error::Capacity);
     }
     Ok(bytes)

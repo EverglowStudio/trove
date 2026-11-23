@@ -43,7 +43,7 @@ pub(crate) async fn validate_layout(connection: &impl ConnectionTrait) -> Result
 }
 
 pub(super) fn decode(row: row::Model) -> Result<RetentionRecord> {
-    if row.payload.len() > weft_storage::jobs::MAX_CONTROL_BYTES {
+    if row.payload.len() > weft_ingest::jobs::MAX_CONTROL_BYTES {
         return Err(Error::Schema);
     }
     let value: RetentionRecord = serde_json::from_slice(&row.payload).map_err(|_| Error::Schema)?;

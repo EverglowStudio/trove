@@ -1,8 +1,8 @@
 //! Transient ordinary Job context, owned by the existing execution and weft-ingest claim.
 use super::*;
 use tokio::sync::watch;
-use weft_core::routes::{AcquireRoute, RoutePermit, RouteSelection};
 use weft_plugin_host::Attempt;
+use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 
 pub(super) struct Preparation {
     store: ManagementStore,

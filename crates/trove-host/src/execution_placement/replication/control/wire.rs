@@ -5,10 +5,8 @@ use trove_management::{
     api as common,
     placement::{FixedArtifact, PlacementKey, PublishedFile, retention::*},
 };
-use weft_storage::{
-    items::{ItemFile, ItemPeerVersion, ItemSpaceKey, ItemVersion},
-    jobs::{JobKey, SourceTarget, SubmitJob},
-};
+use weft_ingest::jobs::{JobKey, SourceTarget, SubmitJob};
+use weft_storage::items::{ItemFile, ItemPeerVersion, ItemSpaceKey, ItemVersion};
 
 mod artifact;
 mod events;

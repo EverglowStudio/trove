@@ -20,12 +20,12 @@ use trove_management::{
     rpc,
 };
 use uuid::Uuid;
-use weft_core::routes::RouteEndpoint;
-use weft_plugin_sdk::{CancellationToken, Server};
-use weft_storage::account_private::{
+use weft_account_private::{
     AccountPrivateScope, Candidate, Dot, PrivateKey, PrivatePhase, PrivateState, private_merge_in,
     private_read_in,
 };
+use weft_plugin_sdk::{CancellationToken, Server};
+use weft_route::RouteEndpoint;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 

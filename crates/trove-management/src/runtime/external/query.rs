@@ -199,7 +199,7 @@ impl Worker {
                 match acquiring.await {
                     Ok((_, permit)) => Error::combine(
                         timeout, permit.release().await.map_err(Error::from)),
-                    Err(Error::Route(weft_core::routes::RouteError::Cancelled)) => timeout,
+                    Err(Error::Route(weft_route::RouteError::Cancelled)) => timeout,
                     Err(error) => Error::combine(timeout, Err(error)),
                 }
             }

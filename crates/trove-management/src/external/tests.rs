@@ -588,10 +588,10 @@ async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted
             .await
             .is_err()
     );
-    let jobs = weft_storage::jobs::JobStore::new(&platform);
+    let jobs = weft_ingest::jobs::JobStore::new(&platform);
     assert!(matches!(
         jobs.query(&plan.request.key).await,
-        Err(weft_storage::jobs::JobError::NotFound)
+        Err(weft_ingest::jobs::JobError::NotFound)
     ));
     check_offline(&store.connection).await.unwrap();
     drop((jobs, store));

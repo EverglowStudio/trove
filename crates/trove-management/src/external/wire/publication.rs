@@ -1,7 +1,8 @@
 //! Output-only projection of the original weft-ingest facts. No client-provided proof
 //! is accepted as an ACK or permission to compact a job.
 use super::*;
-use weft_storage::{items as i, jobs as j};
+use weft_ingest::jobs as j;
+use weft_storage::items as i;
 impl From<j::JobKey> for a::PublicationJobKey {
     fn from(v: j::JobKey) -> Self {
         Self {

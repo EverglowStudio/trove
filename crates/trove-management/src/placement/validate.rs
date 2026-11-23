@@ -100,7 +100,7 @@ impl PlacementIntent {
 impl PlacementSnapshot {
     pub(crate) fn pending(
         intent: PlacementIntent,
-        request: &weft_storage::jobs::SubmitJob,
+        request: &weft_ingest::jobs::SubmitJob,
     ) -> Result<Self> {
         Ok(Self {
             placement_digest: intent.digest()?,
@@ -148,7 +148,7 @@ impl ProcessingState {
     fn validate(
         &self,
         placement: &PlacementSnapshot,
-        request: &weft_storage::jobs::SubmitJob,
+        request: &weft_ingest::jobs::SubmitJob,
     ) -> Result<()> {
         let original = match self {
             Self::Pending => return Ok(()),
@@ -288,8 +288,8 @@ impl PublishedFile {
 }
 
 pub(super) fn same_pin(
-    a: &weft_storage::jobs::SourceTarget,
-    b: &weft_storage::jobs::SourceTarget,
+    a: &weft_ingest::jobs::SourceTarget,
+    b: &weft_ingest::jobs::SourceTarget,
 ) -> bool {
     a.id == b.id && a.directory == b.directory && a.version == b.version && a.size == b.size
 }

@@ -13,7 +13,7 @@ pub enum Error {
     #[error(transparent)]
     CredentialUnavailable(#[from] crate::account_private::CredentialUnavailable),
     #[error(transparent)]
-    Private(#[from] weft_storage::account_private::PrivateError),
+    Private(#[from] weft_account_private::PrivateError),
     #[error("private state committed but owner invalidation failed")]
     PrivateWake(#[source] Arc<connectrpc::ConnectError>),
     #[error("scan evidence rejected: {0}")]
@@ -33,13 +33,13 @@ pub enum Error {
     #[error("management database operation failed")]
     Database(#[from] weft_storage::DatabaseError),
     #[error(transparent)]
-    Job(#[from] weft_storage::jobs::JobError),
+    Job(#[from] weft_ingest::jobs::JobError),
     #[error(transparent)]
     Ingest(#[from] weft_ingest::Error),
     #[error(transparent)]
     Plugin(#[from] weft_plugin_host::Error),
     #[error(transparent)]
-    Route(#[from] weft_core::routes::RouteError),
+    Route(#[from] weft_route::RouteError),
     #[error(transparent)]
     Store(#[from] weft_storage::StoreError),
     #[error(transparent)]
@@ -207,19 +207,17 @@ impl Error {
             Self::CredentialUnavailable(_) => C::FailedPrecondition,
             Self::PrivateWake(error) => error.code,
             Self::Private(error) => match error {
-                weft_storage::account_private::PrivateError::Invalid => C::InvalidArgument,
-                weft_storage::account_private::PrivateError::Capacity => C::ResourceExhausted,
-                weft_storage::account_private::PrivateError::Conflict
-                | weft_storage::account_private::PrivateError::BindingMismatch
-                | weft_storage::account_private::PrivateError::CommandMismatch => C::Aborted,
-                weft_storage::account_private::PrivateError::PermissionDenied => {
-                    C::PermissionDenied
-                }
-                weft_storage::account_private::PrivateError::NotFound => C::NotFound,
-                weft_storage::account_private::PrivateError::InvalidPhase
-                | weft_storage::account_private::PrivateError::Bootstrapping
-                | weft_storage::account_private::PrivateError::Schema => C::FailedPrecondition,
-                weft_storage::account_private::PrivateError::Database => C::Internal,
+                weft_account_private::PrivateError::Invalid => C::InvalidArgument,
+                weft_account_private::PrivateError::Capacity => C::ResourceExhausted,
+                weft_account_private::PrivateError::Conflict
+                | weft_account_private::PrivateError::BindingMismatch
+                | weft_account_private::PrivateError::CommandMismatch => C::Aborted,
+                weft_account_private::PrivateError::PermissionDenied => C::PermissionDenied,
+                weft_account_private::PrivateError::NotFound => C::NotFound,
+                weft_account_private::PrivateError::InvalidPhase
+                | weft_account_private::PrivateError::Bootstrapping
+                | weft_account_private::PrivateError::Schema => C::FailedPrecondition,
+                weft_account_private::PrivateError::Database => C::Internal,
             },
             Self::Conflict | Self::Evidence(_) => C::Aborted,
             Self::NotFound => C::NotFound,
@@ -239,12 +237,13 @@ impl Error {
             Self::Ingest(weft_ingest::Error::Capacity)
             | Self::Plugin(weft_plugin_host::Error::Capacity) => C::ResourceExhausted,
             Self::Job(e) | Self::Ingest(weft_ingest::Error::Job(e)) => match e {
-                weft_storage::jobs::JobError::Invalid(_) => C::InvalidArgument,
-                weft_storage::jobs::JobError::Conflict
-                | weft_storage::jobs::JobError::LeaseLost => C::Aborted,
-                weft_storage::jobs::JobError::NotFound => C::NotFound,
-                weft_storage::jobs::JobError::Capacity
-                | weft_storage::jobs::JobError::FileSizeLimit { .. } => C::ResourceExhausted,
+                weft_ingest::jobs::JobError::Invalid(_) => C::InvalidArgument,
+                weft_ingest::jobs::JobError::Conflict | weft_ingest::jobs::JobError::LeaseLost => {
+                    C::Aborted
+                }
+                weft_ingest::jobs::JobError::NotFound => C::NotFound,
+                weft_ingest::jobs::JobError::Capacity
+                | weft_ingest::jobs::JobError::FileSizeLimit { .. } => C::ResourceExhausted,
                 _ => C::Internal,
             },
             Self::Plugin(weft_plugin_host::Error::Rpc(e))

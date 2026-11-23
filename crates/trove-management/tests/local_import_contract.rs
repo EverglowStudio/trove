@@ -20,13 +20,13 @@ use weft_core::{
     managed_files::{ManagedFileError, ManagedFiles},
 };
 use weft_host_logging::Logging;
+use weft_ingest::jobs::JobStore;
 use weft_ingest::{Config, IngestRuntime};
 use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
 use weft_plugin_sdk::{MAX_CHUNK_BYTES, PLUGIN_SLOTS, ReadRequest, ResolveRequest};
 use weft_storage::{
     Store,
     items::{ItemContentKind, ItemMutation, ItemSpaceKey, LocalFileStatus},
-    jobs::JobStore,
 };
 
 const WAIT: Duration = Duration::from_secs(60);

@@ -6,8 +6,8 @@ use trove_management::{
     api, rpc,
     scan::{self, ScanDetails, ScanState},
 };
+use weft_ingest::jobs::{JobRecord, JobSnapshot, JobState};
 use weft_plugin_sdk::{CancellationToken, Server};
-use weft_storage::jobs::{JobRecord, JobSnapshot, JobState};
 
 #[test]
 #[ignore = "original UDS plugin child entrypoint, not a standalone acceptance test"]
@@ -508,7 +508,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     assert_eq!(full.state, JobState::Failed);
     assert_eq!(
         full.failure.as_ref().unwrap().kind,
-        weft_storage::jobs::FailureKind::Capacity
+        weft_ingest::jobs::FailureKind::Capacity
     );
     let expected_detail = format!(
         "reason=file_size_limit observed_bytes={} limit_bytes={}",
@@ -611,7 +611,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     let waited = client.wait_job(key.clone()).await.unwrap_err();
     assert_eq!(waited.code, start_failure.code);
     assert_eq!(waited.message, start_failure.message);
-    let durable_key = weft_storage::jobs::JobKey {
+    let durable_key = weft_ingest::jobs::JobKey {
         namespace: "trove".into(),
         command_id: command_id.clone(),
     };
@@ -626,7 +626,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     assert_eq!(full.state, JobState::Failed);
     assert_eq!((full.published_files, full.published_bytes), (0, 0));
     let persisted = full.failure.as_ref().unwrap();
-    assert_eq!(persisted.kind, weft_storage::jobs::FailureKind::Capacity);
+    assert_eq!(persisted.kind, weft_ingest::jobs::FailureKind::Capacity);
     assert_eq!(persisted.operation, "ingest");
     assert_eq!(persisted.detail, expected_detail);
     let actual = client.get_job(key).await.unwrap().into_owned();
@@ -705,7 +705,7 @@ async fn published_before_product_commit(database: Option<String>) {
     let JobRecord::Full(full) = &original[0] else {
         panic!("original proof must still exist")
     };
-    if full.state != weft_storage::jobs::JobState::Completed {
+    if full.state != weft_ingest::jobs::JobState::Completed {
         let routes_before = h.routes.status().borrow().clone();
         // The observer also receives failed runs. Release its original gate
         // before joining, so the assertion can report the typed owned result.
@@ -717,7 +717,7 @@ async fn published_before_product_commit(database: Option<String>) {
             full.state, full.failure,
         );
     }
-    assert_eq!(full.state, weft_storage::jobs::JobState::Completed);
+    assert_eq!(full.state, weft_ingest::jobs::JobState::Completed);
     assert_eq!(full.targets, 3);
     assert_eq!(
         h.management.store.checkpoint(scope).await.unwrap().revision,

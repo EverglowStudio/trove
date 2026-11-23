@@ -20,12 +20,10 @@ use weft_core::{
     items::{GetItem, LocalFileStatus},
     managed_files::ManagedFileError,
 };
-use weft_storage::{
-    jobs::JobKey,
-    sea_orm::{
-        ConnectionTrait,
-        sea_query::{Alias, ColumnDef, Query, Table},
-    },
+use weft_ingest::jobs::JobKey;
+use weft_storage::sea_orm::{
+    ConnectionTrait,
+    sea_query::{Alias, ColumnDef, Query, Table},
 };
 
 #[test]

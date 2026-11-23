@@ -28,13 +28,13 @@ use trove_management::{
     rpc,
 };
 use uuid::Uuid;
-use weft_core::routes::{RouteClient, RouteEndpoint, RouteError, RouteLease};
 use weft_plugin_host::{Endpoint, Executable, Registration};
 use weft_plugin_sdk::{
     ActionRequest, ActionResponse, Call, CancellationToken, DiscoverRequest, DiscoverResponse,
     Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, ResolveRequest,
     ResolveResponse, Server, Target,
 };
+use weft_route::{RouteClient, RouteEndpoint, RouteError, RouteLease};
 
 const PROVIDER: &str = "management-fixture";
 const ARTIFACT: &str = "v1";
@@ -903,7 +903,7 @@ async fn explicit_node_and_pool_choices_do_not_fall_back_to_direct() {
         // The actual catalog forbids a synthetic node named `direct`, and
         // every pool member must be a catalog node. Do not fake such a lease.
         assert_eq!(
-            bounded(h.routes.put_pool(weft_core::routes::RoutePool {
+            bounded(h.routes.put_pool(weft_route::RoutePool {
                 id: "metadata-pool".into(),
                 node_ids: vec!["direct".into()],
                 selected_node: "direct".into(),
@@ -934,7 +934,7 @@ async fn explicit_node_and_pool_choices_do_not_fall_back_to_direct() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saturated_route_queue_obeys_thirty_second_query_deadline_without_sdk_action() {
-    use weft_core::routes::{AcquireRoute, MAX_PLUGIN_LEASES, RouteSelection};
+    use weft_route::{AcquireRoute, MAX_PLUGIN_LEASES, RouteSelection};
 
     assert_eq!(MAX_PLUGIN_LEASES, 2);
     let h = Harness::open().await;

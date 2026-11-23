@@ -26,7 +26,7 @@ struct Provider {
 impl Provider {
     fn context(&self, bytes: &[u8], call: &Call) -> Value {
         let context: Value = serde_json::from_slice(bytes).unwrap();
-        let route: weft_core::routes::RouteLease =
+        let route: weft_route::RouteLease =
             serde_json::from_value(context["route"].clone()).unwrap();
         route.validate().unwrap();
         assert_eq!(route.plugin_id, self.id);

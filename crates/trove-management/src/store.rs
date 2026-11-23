@@ -23,8 +23,9 @@ use sea_orm::{
     sea_query::{Expr, ExprTrait, OnConflict},
 };
 pub(crate) use validate::{decode, encode, json_context, node_id, text, uuid};
-use weft_storage::account_private::*;
-use weft_storage::{jobs::JobBudget, ledger};
+use weft_account_private::*;
+use weft_ingest::jobs::JobBudget;
+use weft_storage::ledger;
 
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
@@ -53,6 +54,9 @@ impl ManagementStore {
     /// No pool, transaction, worker, repair or initialization is started here.
     /// Durable scans and unclaimed job intents remain valid explicit work.
     pub async fn check_offline(connection: &impl ConnectionTrait) -> Result<()> {
+        weft_storage::Store::check_offline(connection).await?;
+        weft_ingest::offline::check(connection, None).await?;
+        weft_route::offline::check(connection).await?;
         schema::validate_connection(connection).await?;
         schema::check_offline(connection).await?;
         crate::scan::check_offline(connection).await?;
@@ -61,13 +65,15 @@ impl ManagementStore {
     }
 
     /// Read-only recovery admission under caller-owned writer/source/host gates.
-    /// The persistent node comes from weft-ingest's checked metadata, never the caller.
+    /// The persistent node comes from the platform's checked metadata, never the caller.
     pub async fn check_recoverable(connection: &impl ConnectionTrait) -> Result<()> {
         Self::recovery_node(connection).await.map(|_| ())
     }
 
     async fn recovery_node(connection: &impl ConnectionTrait) -> Result<String> {
-        let checked = weft_storage::Store::check_offline_for_job_recovery(connection).await?;
+        let checked = weft_storage::Store::check_offline(connection).await?;
+        weft_ingest::offline::check(connection, Some(&checked.node_id)).await?;
+        weft_route::offline::check(connection).await?;
         schema::validate_connection(connection).await?;
         // Integration schema::check_offline validates common product facts only;
         // scan/external state admission belongs to their respective modules.

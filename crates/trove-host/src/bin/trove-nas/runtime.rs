@@ -223,6 +223,7 @@ impl Services {
         trove_host::startup::check(platform.clone(), file_store.clone(), initialize).await?;
         self.owner = Some(Owner::open_existing(&url).await?);
         let owner = self.owner.as_ref().expect("opened Owner");
+        weft_account_private::PrivateSyncExtension::attach(owner)?;
         if owner.identity() != identity {
             return Err(Error::Invalid("NAS Owner and ingest identities differ"));
         }
@@ -259,11 +260,9 @@ impl Services {
         ));
         let engine = if !initialize {
             match &config.routes {
-                Some(route) => Some(weft_core::routes::RouteEngineConfig {
-                    artifact: weft_core::routes::MihomoArtifact::verify(
-                        route.mihomo_archive.clone(),
-                    )
-                    .await?,
+                Some(route) => Some(weft_route::RouteEngineConfig {
+                    artifact: weft_route::MihomoArtifact::verify(route.mihomo_archive.clone())
+                        .await?,
                     directory: layout.root.join("routes"),
                     controller: route.controller,
                 }),
@@ -272,7 +271,7 @@ impl Services {
         } else {
             None
         };
-        let routes = owner.attach_routes(engine).await?;
+        let routes = weft_route::attach_routes(owner, engine).await?;
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
         self.management = Some(Management::new(
@@ -448,7 +447,7 @@ impl Services {
         let mut changes = owner.changes();
         tokio::select! {
             error = owner.item_file_worker_failure() => Err(error.into()),
-            error = owner.route_worker_failure() => Err(error.into()),
+            error = weft_route::route_worker_failure(owner) => Err(error.into()),
             result = logging.wait_stopped() => result.map(|_| ()).map_err(Error::from).and(Err(Error::Invalid("logging stopped unexpectedly"))),
             _ = lifetime.cancelled() => Err(Error::Invalid("NAS Owner stopped unexpectedly")),
             result = async {

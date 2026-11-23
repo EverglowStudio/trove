@@ -386,9 +386,7 @@ fn automatic_errors_keep_owner_failure_before_management_cleanup() {
             "private owner diagnostic",
         )))),
         cleanup: Arc::new(AutomaticError::Management(
-            trove_management::Error::Private(
-                weft_core::account_private::PrivateError::BindingMismatch,
-            ),
+            trove_management::Error::Private(weft_account_private::PrivateError::BindingMismatch),
         )),
     };
     let projected: CaptureError = trove_host::Error::Automatic(error).into();
@@ -405,7 +403,7 @@ fn automatic_errors_keep_owner_failure_before_management_cleanup() {
 #[test]
 fn current_management_variants_keep_public_categories() {
     use trove_management::{Error as E, account_private::CredentialUnavailable};
-    use weft_core::account_private::PrivateError as P;
+    use weft_account_private::PrivateError as P;
     let private = [
         (P::Invalid, CaptureErrorKind::InvalidArgument),
         (P::Capacity, CaptureErrorKind::ResourceExhausted),

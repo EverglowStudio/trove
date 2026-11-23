@@ -7,7 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-nas = ["trove-management/postgres"]
+nas = ["postgres"]
+postgres = ["trove-management/postgres", "weft-ingest/postgres", "weft-route/postgres", "weft-account-private/postgres"]
 
 [[bin]]
 name = "trove-nas"
@@ -63,6 +64,8 @@ weft-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "3721cd0
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-ingest.workspace = true
+weft-account-private.workspace = true
+weft-route.workspace = true
 weft-plugin-host.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "time", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }

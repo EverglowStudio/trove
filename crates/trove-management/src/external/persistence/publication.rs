@@ -1,5 +1,5 @@
 use super::*;
-use weft_storage::jobs::{JobKey, SourceTarget, SubmitJob};
+use weft_ingest::jobs::{JobKey, SourceTarget, SubmitJob};
 
 impl ManagementStore {
     pub(crate) async fn external_publication_plan(

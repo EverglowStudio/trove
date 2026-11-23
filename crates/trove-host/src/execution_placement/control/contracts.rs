@@ -25,9 +25,9 @@ fn original_nested_provider_observation_and_ingest_cleanup_keep_all_typed_causes
                 },
             ))),
             cleanup: Arc::new(Error::Ingest(weft_ingest::Error::Job(
-                weft_storage::jobs::JobError::Cleanup {
-                    primary: Arc::new(weft_storage::jobs::JobError::NotFound),
-                    cleanup: Arc::new(weft_storage::jobs::JobError::Conflict),
+                weft_ingest::jobs::JobError::Cleanup {
+                    primary: Arc::new(weft_ingest::jobs::JobError::NotFound),
+                    cleanup: Arc::new(weft_ingest::jobs::JobError::Conflict),
                 },
             ))),
         },
@@ -42,7 +42,7 @@ fn original_nested_provider_observation_and_ingest_cleanup_keep_all_typed_causes
     let finished = Finished {
         key: PlacementKey {
             execution_node_id: "execution-node".into(),
-            job: weft_storage::jobs::JobKey {
+            job: weft_ingest::jobs::JobKey {
                 namespace: "trove".into(),
                 command_id: uuid::Uuid::now_v7().to_string(),
             },

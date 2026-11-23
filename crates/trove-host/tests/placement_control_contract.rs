@@ -328,12 +328,7 @@ async fn explicit_cancel_joins_original_provider_and_cancelled_state_survives_qu
     assert_eq!(Finished::try_from(*value).unwrap(), cancelled);
     assert!(stream.message().await.unwrap().is_none());
     assert_eq!(h.count("read_cancelled"), 1);
-    let status = h
-        .host
-        .files()
-        .owner()
-        .routes()
-        .await
+    let status = weft_route::routes(&h.host.files().owner())
         .unwrap()
         .status()
         .borrow()

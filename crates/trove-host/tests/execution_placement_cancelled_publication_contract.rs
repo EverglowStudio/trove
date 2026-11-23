@@ -8,13 +8,11 @@ use placement_support::*;
 use std::{io::Write, path::PathBuf};
 use trove_host::TroveHost;
 use trove_management::{ManagementStore, placement::*};
+use weft_ingest::jobs::{JobClaim, TargetSnapshot};
 use weft_ingest::{JobRecord, JobState};
 use weft_plugin_host::Attempt;
 use weft_plugin_sdk::{ReadRequest, Target};
-use weft_storage::{
-    items::ItemFile,
-    jobs::{JobClaim, TargetSnapshot},
-};
+use weft_storage::items::ItemFile;
 
 #[test]
 #[ignore = "actual SDK fixture subprocess entrypoint"]
@@ -127,13 +125,13 @@ async fn seal_before_publication(h: &Harness, intent: &PlacementIntent) -> Seale
 
 async fn publish_before_complete(h: &Harness, intent: &PlacementIntent) -> SealedFile {
     let mut sealed = seal_before_publication(h, intent).await;
-    let receipt = h
-        .host
-        .files()
-        .platform()
-        .publish_job_target(&sealed.claim, &sealed.target.key)
-        .await
-        .unwrap();
+    let receipt = weft_ingest::jobs::publish_job_target(
+        &h.host.files().platform(),
+        &sealed.claim,
+        &sealed.target.key,
+    )
+    .await
+    .unwrap();
     let ingest = h.host.files().ingest();
     sealed.target = ingest
         .jobs()

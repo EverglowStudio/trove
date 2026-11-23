@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-postgres = ["weft-storage/postgres", "weft-ingest/postgres", "weft-core/postgres", "sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
+postgres = ["weft-route/postgres", "weft-account-private/postgres", "weft-storage/postgres", "weft-ingest/postgres", "weft-core/postgres", "sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
 
 [[bin]]
 name = "trove"
@@ -33,6 +33,8 @@ trove-integration-sdk = { workspace = true, features = ["client"] }
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-ingest.workspace = true
+weft-account-private.workspace = true
+weft-route.workspace = true
 weft-plugin-host.workspace = true
 weft-plugin-sdk.workspace = true
 weft-host-logging.workspace = true

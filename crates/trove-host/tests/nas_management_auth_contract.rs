@@ -308,15 +308,19 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
     let (private_transport, private_config) = paired.connection().unwrap();
     let mut proof = http::HeaderValue::from_static(MANAGEMENT_TOKEN);
     proof.set_sensitive(true);
-    let private = weft_core::proto::weft::items::v1::ItemServiceClient::new(
-        private_transport,
-        private_config
-            .with_default_header(MANAGEMENT_HEADER, proof)
-            .with_default_timeout(WAIT),
-    );
+    let private =
+        weft_account_private::proto::weft::account_private::v1::AccountPrivateServiceClient::new(
+            private_transport,
+            private_config
+                .with_default_header(MANAGEMENT_HEADER, proof)
+                .with_default_timeout(WAIT),
+        );
     assert_eq!(
         private
-            .private_page(weft_core::proto::weft::items::v1::PrivatePageRequest::default())
+            .private_page(
+                weft_account_private::proto::weft::account_private::v1::PrivatePageRequest::default(
+                )
+            )
             .await
             .unwrap_err()
             .code,

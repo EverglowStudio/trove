@@ -19,15 +19,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub use transport::Endpoints;
+pub use transport::platform_router;
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
-pub use weft_storage::jobs::JobBudget;
+pub use weft_ingest::jobs::JobBudget;
 
 #[derive(Clone)]
 pub struct Config {
     pub files: weft_file_host::Config,
     /// None enables the existing direct route runtime. Proxy routes require a verified engine.
-    pub routes: Option<weft_core::routes::RouteEngineConfig>,
+    pub routes: Option<weft_route::RouteEngineConfig>,
 }
 type Completion = weft_core::task::Owned<Result<()>>;
 #[derive(Default)]
@@ -111,10 +112,11 @@ impl TroveHost {
             let opened = async {
                 let platform = files.platform();
                 let owner = files.owner();
+                weft_account_private::PrivateSyncExtension::attach(&owner)?;
                 let mut store =
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
-                let routes = owner.attach_routes(config.routes).await?;
+                let routes = weft_route::attach_routes(&owner, config.routes).await?;
                 let management = Management::new(
                     store,
                     platform,

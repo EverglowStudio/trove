@@ -7,7 +7,8 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Query, Table},
 };
 use weft_core::files::{FileError, RecoveryState};
-use weft_storage::{items::*, jobs::JobStore};
+use weft_ingest::jobs::JobStore;
+use weft_storage::items::*;
 
 async fn busy(f: &Fixture) {
     let files = f.files.clone();
@@ -527,7 +528,7 @@ async fn complete_retention_still_requires_exact_row_proof_epoch_and_real_sql() 
             )),
             4 => assert!(matches!(
                 result,
-                Err(Error::Job(weft_storage::jobs::JobError::Database(_)))
+                Err(Error::Job(weft_ingest::jobs::JobError::Database(_)))
             )),
             _ => unreachable!(),
         }

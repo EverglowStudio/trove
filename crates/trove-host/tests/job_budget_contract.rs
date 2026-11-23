@@ -7,7 +7,7 @@ use trove_management::{
     Error,
     api::{Job, JobPage, Mutation, Record, Source, Submit, record},
 };
-use weft_storage::jobs::{JobError, JobKey, JobRecord, JobState};
+use weft_ingest::jobs::{JobError, JobKey, JobRecord, JobState};
 
 const WORKSPACE: &str = "job-budget-contract";
 

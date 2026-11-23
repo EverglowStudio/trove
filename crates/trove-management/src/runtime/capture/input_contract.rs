@@ -3,7 +3,8 @@
 //! browser_capture_product_contract and close_contract cover owned execution.
 use super::*;
 use trove_browser_contract::{CapturedMedia, CapturedPage, ScopedHeaders};
-use weft_storage::{Store, jobs::SourceTarget};
+use weft_ingest::jobs::SourceTarget;
+use weft_storage::Store;
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()

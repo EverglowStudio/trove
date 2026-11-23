@@ -29,8 +29,7 @@ async fn maintain(store: &Store) -> Result<()> {
     ManagementStore::check_recoverable(store.connection()).await?;
     let mut after = None;
     loop {
-        let page = store
-            .recover_offline_job_claims(after.clone(), 128)
+        let page = weft_ingest::jobs::recover_offline_job_claims(store, after.clone(), 128)
             .await
             .map_err(trove_management::Error::from)?;
         if page.exhausted {
@@ -44,9 +43,13 @@ async fn maintain(store: &Store) -> Result<()> {
     // Resume only persisted Compacting jobs; Full Completed retains its details.
     let mut after = None;
     loop {
-        let page = Store::resume_offline_job_compactions(store.connection(), after.clone(), 128)
-            .await
-            .map_err(trove_management::Error::from)?;
+        let page = weft_ingest::jobs::resume_offline_job_compactions(
+            store.connection(),
+            after.clone(),
+            128,
+        )
+        .await
+        .map_err(trove_management::Error::from)?;
         if page.exhausted {
             break;
         }

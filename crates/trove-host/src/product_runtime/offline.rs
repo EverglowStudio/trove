@@ -226,10 +226,14 @@ impl LockedLibrary {
             if recoverable {
                 trove_management::ManagementStore::check_recoverable(&connection).await?;
             } else {
-                let _ = weft_storage::Store::check_offline(&connection)
+                trove_management::ManagementStore::check_offline(&connection)
                     .await
-                    .map_err(|_| Error::Invalid("platform offline validation failed"))?;
-                trove_management::ManagementStore::check_offline(&connection).await?;
+                    .map_err(|error| match error {
+                        trove_management::Error::Store(_) => {
+                            Error::Invalid("platform offline validation failed")
+                        }
+                        error => error.into(),
+                    })?;
             }
             let mut after = None;
             loop {

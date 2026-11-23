@@ -20,10 +20,10 @@ use sea_orm::{
 use trove_core::library::remux::{
     ReadyRemux, RemuxRequest, ToolFingerprint, VideoProducer, VideoSourceRequest, VideoToolIdentity,
 };
+use weft_ingest::jobs::{JobKey, SourceTarget};
 use weft_storage::{
     Store,
     items::{ItemFile, ItemPeerVersion},
-    jobs::{JobKey, SourceTarget},
 };
 
 fn id() -> String {
@@ -58,7 +58,7 @@ async fn postgres_new_placement_wakes_observers_after_binding_and_job_commit() {
         .unwrap();
     assert_eq!(visible.request, binding.request);
     let durable =
-        weft_storage::jobs::JobStore::query_connection(platform.connection(), &binding.request.key)
+        weft_ingest::jobs::JobStore::query_connection(platform.connection(), &binding.request.key)
             .await
             .unwrap();
     assert_eq!(durable.request_digest(), binding.request.digest().unwrap());

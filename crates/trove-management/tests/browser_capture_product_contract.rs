@@ -275,7 +275,7 @@ async fn cancel_revoke_and_close_join_the_actual_browser_body_before_completion(
             let error = result.unwrap_err();
             assert!(matches!(
                 error.cause,
-                Error::Route(weft_core::routes::RouteError::Cancelled)
+                Error::Route(weft_route::RouteError::Cancelled)
             ));
             Some(error.id)
         } else {
@@ -297,7 +297,7 @@ async fn cancel_revoke_and_close_join_the_actual_browser_body_before_completion(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central supplies the real browser executable; original route queue and Source storage are used"]
 async fn source_revision_is_rechecked_after_acquire_and_queued_cancel_does_not_leak() {
-    use weft_core::routes::{AcquireRoute, RouteSelection};
+    use weft_route::{AcquireRoute, RouteSelection};
     for cancel in [false, true] {
         let gate = Gate::new(false);
         let h = Harness::database_with_completion(None, Some(gate.observer())).await;

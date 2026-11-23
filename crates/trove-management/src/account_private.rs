@@ -1,7 +1,7 @@
 //! Trusted local Account admission and the public credential availability boundary.
 use crate::{Error, Result, api::Account};
 use serde::{Deserialize, Serialize};
-use weft_storage::account_private::{
+use weft_account_private::{
     AccountBinding, AccountPrivateScope, PrivateKey, PrivateMetadata, PrivatePhase,
     PrivateProgress, PrivateSyncStatus,
 };

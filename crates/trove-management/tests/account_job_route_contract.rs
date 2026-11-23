@@ -9,7 +9,7 @@ use futures::FutureExt;
 use support::{Harness, route_counts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_management::{Error, api};
-use weft_core::routes::RouteError;
+use weft_route::RouteError;
 
 #[test]
 #[ignore = "SDK fixture subprocess entrypoint"]

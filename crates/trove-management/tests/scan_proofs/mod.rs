@@ -2,13 +2,13 @@
 use super::{check_saved, proof};
 use crate::Error;
 use uuid::Uuid;
+use weft_ingest::jobs::{
+    CompletedJobReceipt, JobKey, JobRecord, JobState, JobStore, PublicationEffect, SourceTarget,
+    SubmitJob, TargetSnapshot,
+};
 use weft_storage::{
     Store,
     items::{ItemContentKind, ItemFile, ItemMutation, ItemSpaceKey},
-    jobs::{
-        CompletedJobReceipt, JobKey, JobRecord, JobState, JobStore, PublicationEffect,
-        SourceTarget, SubmitJob, TargetSnapshot,
-    },
     sea_orm::{
         ConnectionTrait,
         sea_query::{Alias, Expr, ExprTrait, Query},
@@ -93,7 +93,9 @@ async fn completed_target(
             .await
             .unwrap();
     }
-    let published = store.publish_job_target(&claim, &target.key).await.unwrap();
+    let published = weft_ingest::jobs::publish_job_target(store, &claim, &target.key)
+        .await
+        .unwrap();
     if file.is_none() {
         jobs.record_page(&claim, &target.key, &[], Vec::new(), &[])
             .await
@@ -135,6 +137,7 @@ async fn version_only_update(file: Option<ItemFile>) {
     let root = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", root.path().join("proof.db").display());
     let store = Store::open(&url).await.unwrap();
+    JobStore::ensure_schema(store.connection()).await.unwrap();
     let first = request(&store, file.as_ref()).await;
     let (first_terminal, first_target) = completed_target(&store, &first, file.as_ref()).await;
     let first_publication = first_target.publication.as_ref().unwrap();

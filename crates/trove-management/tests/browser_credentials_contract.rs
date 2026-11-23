@@ -270,10 +270,8 @@ fn mutation(account: &api::Account, expected_revision: u64) -> api::Mutation {
 
 // There is no secret read RPC. This fixture reads the actual synthetic projection.
 async fn stored(db: &impl ConnectionTrait, account_id: &str) -> (u64, Value) {
-    use weft_storage::{
-        account_private::{AccountPrivateScope, PrivateKey, private_read_in},
-        items::ItemSpaceKey,
-    };
+    use weft_account_private::{AccountPrivateScope, PrivateKey, private_read_in};
+    use weft_storage::items::ItemSpaceKey;
     let view = private_read_in(
         db,
         &PrivateKey {

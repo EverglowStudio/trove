@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use trove_core::library::remux::{ReadyRemux, RemuxRequest};
-use weft_storage::{
-    items::{ItemFile, ItemSpaceKey, ItemVersion},
-    jobs::{JobKey, SourceTarget, SubmitJob},
-};
+use weft_ingest::jobs::{JobKey, SourceTarget, SubmitJob};
+use weft_storage::items::{ItemFile, ItemSpaceKey, ItemVersion};
 
 pub const MAX_SAVE_NODES: usize = 8;
 

@@ -3,10 +3,9 @@
 use std::{path::Path, time::Duration};
 use trove_host::{Config, TroveHost};
 use trove_management::{account_private::GrantReceipt, api, rpc};
-use weft_core::{
-    ErrorCode, account_private::CAPABILITY_HEADER, client::Client, proto::weft::items::v1 as items,
-    transport::Transport,
-};
+use weft_account_private::CAPABILITY_HEADER;
+use weft_account_private::proto::weft::account_private::v1 as items;
+use weft_core::{ErrorCode, client::Client, transport::Transport};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -32,7 +31,7 @@ fn config(root: &Path) -> Config {
 fn request(account_id: &str) -> items::PrivatePageRequest {
     items::PrivatePageRequest {
         scope: Some(items::PrivateScope {
-            space: Some(items::ItemSpaceKey {
+            space: Some(items::PrivateSpace {
                 app_id: "trove".into(),
                 workspace_id: "accounts".into(),
                 ..Default::default()
@@ -57,7 +56,7 @@ fn request(account_id: &str) -> items::PrivatePageRequest {
 fn private_rpc(
     client: &Client,
     grant: Option<&GrantReceipt>,
-) -> items::ItemServiceClient<Transport> {
+) -> items::AccountPrivateServiceClient<Transport> {
     let (transport, config) = client.connection().unwrap();
     let mut headers = config.default_headers().clone();
     if let Some(grant) = grant {
@@ -66,7 +65,7 @@ fn private_rpc(
         value.set_sensitive(true);
         headers.insert(CAPABILITY_HEADER, value);
     }
-    items::ItemServiceClient::new(
+    items::AccountPrivateServiceClient::new(
         transport,
         config
             .with_default_headers(headers)
@@ -180,7 +179,7 @@ async fn private_uds_requires_account_grant_and_retains_state_across_host_reopen
         .await
         .unwrap()
         .into_owned();
-    let page: weft_storage::account_private::PrivatePage = page.try_into().unwrap();
+    let page: weft_account_private::PrivatePage = page.try_into().unwrap();
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].state.candidates[0].payload, payload);
     let wrong = private_rpc(&platform, Some(&grant))
@@ -223,7 +222,7 @@ async fn private_uds_requires_account_grant_and_retains_state_across_host_reopen
         .await
         .unwrap()
         .into_owned();
-    let reopened: weft_storage::account_private::PrivatePage = reopened.try_into().unwrap();
+    let reopened: weft_account_private::PrivatePage = reopened.try_into().unwrap();
     assert!(reopened == page);
     management
         .revoke_private_grant(api::PrivateGrantKey {

@@ -39,6 +39,7 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
         .unwrap();
     owner.attach_files(store).unwrap();
     let files = owner.files().unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
     let ingest = Arc::new(
         weft_ingest::IngestRuntime::open(
             platform.clone(),
@@ -57,7 +58,7 @@ async fn isolated_pg_receive_commits_real_bytes_and_serializes_same_intent_acros
     let logging =
         Arc::new(weft_host_logging::Logging::open(root.path().join("logs"), "warn").unwrap());
     let management = Management::new(
-        ManagementStore::open(&platform).await.unwrap(),
+        store,
         platform.clone(),
         ingest,
         plugins.clone(),

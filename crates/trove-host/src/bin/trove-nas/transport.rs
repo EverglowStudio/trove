@@ -60,7 +60,7 @@ pub struct Lan {
     pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
     pub management_authorizer: Option<Authorizer>,
-    pub account_private: weft_core::account_private::Authorizer,
+    pub account_private: weft_account_private::Authorizer,
     pub receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     pub retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
     pub execution: Option<execution::Controls>,
@@ -78,11 +78,7 @@ impl Transport {
         lan: Lan,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Self> {
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::AccountPrivateOwner {
-            owner: owner.clone(),
-            allow_proxy: false,
-            authorizer: lan.account_private,
-        });
+        let router = trove_host::platform_router(owner.clone(), false, lan.account_private);
         let router = match lan.receiver {
             Some(receiver) => receiver.register(router),
             None => weft_core::peer::PeerService::new(
@@ -115,13 +111,7 @@ impl Transport {
             .register(router),
             None => router,
         };
-        let local_router = weft_core::rpc::router(weft_core::rpc::Handler::AccountPrivateOwner {
-            owner: owner.clone(),
-            allow_proxy: true,
-            // OS access to the private UDS is the transport gate; the same
-            // durable account grant remains mandatory inside Core.
-            authorizer: Arc::new(|_| Ok(())),
-        });
+        let local_router = trove_host::platform_router(owner.clone(), true, Arc::new(|_| Ok(())));
         let (local_router, router) = execution::register(lan.execution, local_router, router);
         // Bind everything before spawning. A partial bind never leaves a live task.
         let local = layout.bind("management.sock")?;

@@ -84,7 +84,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
         done: owned(
             async move {
                 route_finished.await.unwrap();
-                Err(Error::Route(weft_core::routes::RouteError::Cancelled))
+                Err(Error::Route(weft_route::RouteError::Cancelled))
             },
             "progress_outer_completion_contract",
             &logging,

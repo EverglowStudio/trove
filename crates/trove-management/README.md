@@ -348,7 +348,7 @@ let management = trove_management::Management::new(
     platform.clone(), // Arc<weft_storage::Store>
     ingest.clone(),   // Arc<weft_ingest::IngestRuntime>, same DB/CAS/node
     host.clone(),     // Arc<weft_plugin_host::Host>
-    Some(routes.clone()), // Arc<weft_core::routes::RouteRuntime>
+    Some(routes.clone()), // Arc<weft_route::RouteRuntime>
     logging.clone(),  // Arc<weft_host_logging::Logging>, the one host output
 );
 management.attach_plugin(already_registered_handle, None).await?; // No browser capability

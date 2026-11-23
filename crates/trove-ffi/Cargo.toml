@@ -31,6 +31,7 @@ trove-host = { path = "../trove-host" }
 weft-file-host.workspace = true
 weft-file-cache.workspace = true
 weft-ingest.workspace = true
+weft-account-private.workspace = true
 weft-media-derive.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

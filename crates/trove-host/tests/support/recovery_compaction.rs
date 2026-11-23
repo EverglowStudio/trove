@@ -1,8 +1,10 @@
 //! Resume actual committed compaction batches through the product's offline gates.
 use super::*;
+use weft_ingest::jobs::{
+    CompletedJobReceipt, JobClaim, JobError, PublicationReceipt, SourceTarget,
+};
 use weft_storage::{
     items::ItemSpaceKey,
-    jobs::{CompletedJobReceipt, JobClaim, JobError, PublicationReceipt, SourceTarget},
     sea_orm::sea_query::{ExprTrait, Table},
 };
 
@@ -24,7 +26,9 @@ async fn publish_directory(
 ) -> PublicationReceipt {
     jobs.pin_publication(claim, key).await.unwrap();
     jobs.prepare(claim, key, None).await.unwrap();
-    store.publish_job_target(claim, key).await.unwrap()
+    weft_ingest::jobs::publish_job_target(store, claim, key)
+        .await
+        .unwrap()
 }
 
 async fn completed(
@@ -63,10 +67,14 @@ async fn completed(
             jobs.record_page(&claim, &child.key(), &[], Vec::new(), &children[..1])
                 .await
                 .unwrap();
-            let alias = store
-                .publish_job_placement(&claim, &parent.object.item_id, &children[0].key())
-                .await
-                .unwrap();
+            let alias = weft_ingest::jobs::publish_job_placement(
+                store,
+                &claim,
+                &parent.object.item_id,
+                &children[0].key(),
+            )
+            .await
+            .unwrap();
             assert!(alias.created);
             assert_eq!(alias.parent_item_id, parent.object.item_id);
         } else {
@@ -212,7 +220,12 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
             .publication,
         Some(proof.clone())
     );
-    assert!(Store::check_offline(store.connection()).await.is_err());
+    Store::check_offline(store.connection()).await.unwrap();
+    assert!(
+        trove_management::ManagementStore::check_offline(store.connection())
+            .await
+            .is_err()
+    );
     trove_management::ManagementStore::check_recoverable(store.connection())
         .await
         .unwrap();
@@ -255,7 +268,9 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
         Some(latest.object)
     );
     assert_eq!(store.item_state(&request.space).await.unwrap(), item_state);
-    Store::check_offline(store.connection()).await.unwrap();
+    trove_management::ManagementStore::check_offline(store.connection())
+        .await
+        .unwrap();
     drop(jobs);
     store.close().await.unwrap();
 }

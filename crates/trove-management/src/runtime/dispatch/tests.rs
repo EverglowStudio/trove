@@ -31,7 +31,7 @@ impl Fixture {
         let owner = Owner::open(&url).await.unwrap();
         let mut store = ManagementStore::open(&platform).await.unwrap();
         store.attach_owner(&owner);
-        let routes = owner.attach_routes(None).await.unwrap();
+        let routes = weft_route::attach_routes(&owner, None).await.unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));

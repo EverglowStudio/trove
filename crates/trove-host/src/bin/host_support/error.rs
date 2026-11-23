@@ -33,7 +33,7 @@ pub enum Error {
     #[error("management cleanup failed")]
     ManagementClose(#[source] Arc<trove_management::Failure>),
     #[error("route runtime failed")]
-    Route(#[source] Arc<weft_core::routes::RouteError>),
+    Route(#[source] Arc<weft_route::RouteError>),
     #[error("logging initialization failed")]
     LoggingInit(#[source] Arc<weft_host_logging::InitError>),
     #[error("logging runtime failed")]
@@ -106,7 +106,7 @@ from!(weft_ingest::Error, Ingest);
 from!(weft_plugin_host::Error, Plugin);
 from!(trove_management::Error, Management);
 from!(trove_management::Failure, ManagementClose);
-from!(weft_core::routes::RouteError, Route);
+from!(weft_route::RouteError, Route);
 from!(weft_host_logging::InitError, LoggingInit);
 from!(weft_host_logging::Failure, Logging);
 from!(trove_host::Error, Host);

@@ -434,7 +434,7 @@ async fn check_records(
                     return Err(Error::Schema);
                 }
                 if let PreparedOutcome::Publish { target } = &decision.outcome {
-                    let job: weft_storage::jobs::SubmitJob =
+                    let job: weft_ingest::jobs::SubmitJob =
                         decode(row.job_request.as_deref().ok_or(Error::Schema)?)?;
                     if target.id != observed.source_key
                         || row.decision_kind.as_deref() != Some("publish")
@@ -646,7 +646,7 @@ async fn check_objects(db: &impl ConnectionTrait) -> Result<()> {
             }
             store::read(db, "source", &row.source_id).await?;
             if let Some(bytes) = row.publication_ref {
-                let r: weft_storage::jobs::PublicationRef = decode(&bytes)?;
+                let r: weft_ingest::jobs::PublicationRef = decode(&bytes)?;
                 r.validate()?;
                 if r.namespace != "trove"
                     || r.publication_scope != row.publication_scope

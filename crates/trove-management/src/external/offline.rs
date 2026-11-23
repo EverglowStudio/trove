@@ -15,16 +15,15 @@ use trove_integration_protocol as wire;
 
 /// Read-only inspection. A durable unknown is not an active external request.
 pub(crate) async fn check_offline(db: &impl ConnectionTrait) -> Result<()> {
-    let checked = weft_storage::Store::check_offline(db).await?;
-    check(db, &checked.node_id, false).await
+    let node = weft_storage::Store::identity_in(db).await?;
+    check(db, &node, false).await
 }
 
 /// Admission for an explicitly locked maintenance owner. This does not prove
 /// process ownership or acquire locks, and never mutates the database.
 pub(crate) async fn check_recoverable(db: &impl ConnectionTrait, node_id: &str) -> Result<()> {
     super::facts::node(node_id)?;
-    let checked = weft_storage::Store::check_offline_for_job_recovery(db).await?;
-    if checked.node_id != node_id {
+    if weft_storage::Store::identity_in(db).await? != node_id {
         return Err(Error::Conflict);
     }
     check(db, node_id, true).await
@@ -370,7 +369,7 @@ async fn check_gates(db: &impl ConnectionTrait, node_id: &str) -> Result<()> {
             {
                 return Err(Error::Schema);
             }
-            let credential = weft_storage::account_private::private_metadata_in(
+            let credential = weft_account_private::private_metadata_in(
                 db,
                 &crate::account_private::key(&row.account_id),
             )
@@ -531,7 +530,7 @@ async fn check_publication(
     plan: &super::api::OperationPublication,
     row: &operation::Model,
 ) -> Result<()> {
-    use weft_storage::jobs::{JobError, JobRecord, JobStore};
+    use weft_ingest::jobs::{JobError, JobRecord, JobStore};
     validate_publication(plan, row)?;
     let record = match JobStore::query_connection(db, &plan.request.key).await {
         Ok(record) => record,

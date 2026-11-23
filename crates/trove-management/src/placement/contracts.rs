@@ -1,9 +1,7 @@
 use super::*;
 use crate::{Error, ManagementStore, api::*, store};
-use weft_storage::{
-    Store,
-    jobs::{JobKey, SourceTarget},
-};
+use weft_ingest::jobs::{JobKey, SourceTarget};
+use weft_storage::Store;
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()
@@ -153,7 +151,7 @@ async fn original_binding_transaction_freezes_pin_and_both_digests_on_reopen() {
         management.bind_job(input.submit()).await,
         Err(Error::Conflict)
     ));
-    let job = weft_storage::jobs::JobStore::new(&platform)
+    let job = weft_ingest::jobs::JobStore::new(&platform)
         .query(&input.key.job)
         .await
         .unwrap()
@@ -162,7 +160,7 @@ async fn original_binding_transaction_freezes_pin_and_both_digests_on_reopen() {
     assert_eq!(job.request_digest, saved.p12_digest);
     assert_eq!(
         (job.state, job.attempt, job.published_files),
-        (weft_storage::jobs::JobState::Pending, 0, 0)
+        (weft_ingest::jobs::JobState::Pending, 0, 0)
     );
     ManagementStore::check_offline(platform.connection())
         .await

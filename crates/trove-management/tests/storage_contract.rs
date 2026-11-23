@@ -106,9 +106,7 @@ async fn sqlite_reopen_receipts_credentials_and_business_change_replay() {
                 &::uuid::Uuid::now_v7().to_string()
             )
             .await,
-        Err(Error::Private(
-            weft_storage::account_private::PrivateError::Conflict
-        ))
+        Err(Error::Private(weft_account_private::PrivateError::Conflict))
     ));
     assert_eq!(
         store

@@ -5,9 +5,9 @@ mod compaction;
 use super::*;
 use std::fs::File;
 use trove_host::product_runtime::{Action, PROTOCOL, Request, SourceLockFd, execute};
+use weft_ingest::jobs::{JobKey, JobRecord, JobSnapshot, JobState, JobStore, SubmitJob};
 use weft_storage::{
     Store,
-    jobs::{JobKey, JobRecord, JobSnapshot, JobState, JobStore, SubmitJob},
     sea_orm::{DatabaseTransaction, SqliteTransactionMode, TransactionOptions, TransactionTrait},
 };
 

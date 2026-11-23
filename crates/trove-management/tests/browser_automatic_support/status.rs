@@ -23,6 +23,9 @@ impl Peer {
         let store = Store::open(&format!("sqlite:{}", root.path().join("peer.db").display()))
             .await
             .unwrap();
+        weft_account_private::ensure_schema(store.connection())
+            .await
+            .unwrap();
         let account = fixture
             .management
             .store

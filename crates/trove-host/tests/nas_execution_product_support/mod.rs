@@ -270,7 +270,7 @@ impl Fixture {
         Ok(PlacementIntent {
             key: PlacementKey {
                 execution_node_id: self.nas_node.clone(),
-                job: weft_storage::jobs::JobKey {
+                job: weft_ingest::jobs::JobKey {
                     namespace: "trove".into(),
                     command_id: self.bootstrap.command_id.clone(),
                 },
@@ -280,7 +280,7 @@ impl Fixture {
             association_id: None,
             artifact: "v1".into(),
             max_file_bytes: 512 * 1024 * 1024,
-            expected_root: weft_storage::jobs::SourceTarget {
+            expected_root: weft_ingest::jobs::SourceTarget {
                 id: "file".into(),
                 name: "fixture.bin".into(),
                 version: "v1".into(),

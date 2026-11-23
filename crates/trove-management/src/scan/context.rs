@@ -3,8 +3,8 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use weft_core::routes::{AcquireRoute, RoutePermit, RouteRuntime, RouteSelection};
 use weft_plugin_host::Attempt;
+use weft_route::{AcquireRoute, RoutePermit, RouteRuntime, RouteSelection};
 
 /// Caller settings and cancellation handles for the original owned scan.
 pub(crate) struct ScanControl {

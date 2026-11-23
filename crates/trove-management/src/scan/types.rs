@@ -100,10 +100,10 @@ pub struct Scan {
 pub struct ScanPublication {
     pub scan: Scan,
     pub record_ordinal: u64,
-    pub request: Option<weft_storage::jobs::SubmitJob>,
+    pub request: Option<weft_ingest::jobs::SubmitJob>,
     pub request_digest: Option<String>,
     pub submission_recorded: bool,
-    pub job: Option<weft_storage::jobs::JobRecord>,
+    pub job: Option<weft_ingest::jobs::JobRecord>,
     /// Opt-in live keyset page, present only for a Full job. An empty page ends
     /// this read; continue a nonempty page after its last key.
     pub targets: Option<Vec<ScanPublicationTarget>>,
@@ -138,8 +138,8 @@ pub struct ScanPublicationTarget {
     pub has_intent: bool,
     pub published: bool,
 }
-impl From<weft_storage::jobs::TargetSnapshot> for ScanPublicationTarget {
-    fn from(target: weft_storage::jobs::TargetSnapshot) -> Self {
+impl From<weft_ingest::jobs::TargetSnapshot> for ScanPublicationTarget {
+    fn from(target: weft_ingest::jobs::TargetSnapshot) -> Self {
         Self {
             key: target.key,
             size: target.source.size,
@@ -172,7 +172,7 @@ pub struct SourceObject {
     pub item_id: Option<String>,
     pub object_revision: Option<u64>,
     pub source_version: String,
-    pub publication_ref: Option<weft_storage::jobs::PublicationRef>,
+    pub publication_ref: Option<weft_ingest::jobs::PublicationRef>,
 }
 
 /// The original exact weft-ingest target result, independent of its later compaction.
@@ -180,11 +180,11 @@ pub struct SourceObject {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublicationProof {
     pub projection: PublishedProof,
-    pub target: weft_storage::jobs::TargetSnapshot,
-    pub terminal: weft_storage::jobs::CompletedJobReceipt,
-    pub source: weft_storage::jobs::SourceTarget,
-    pub intent: weft_storage::jobs::PublishIntent,
-    pub publication: weft_storage::jobs::PublicationReceipt,
+    pub target: weft_ingest::jobs::TargetSnapshot,
+    pub terminal: weft_ingest::jobs::CompletedJobReceipt,
+    pub source: weft_ingest::jobs::SourceTarget,
+    pub intent: weft_ingest::jobs::PublishIntent,
+    pub publication: weft_ingest::jobs::PublicationReceipt,
     pub edge_id: Option<String>,
 }
 

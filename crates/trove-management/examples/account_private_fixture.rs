@@ -26,7 +26,7 @@ enum Snapshot {
 
 #[derive(Deserialize)]
 struct Context {
-    route: weft_core::routes::RouteLease,
+    route: weft_route::RouteLease,
     credentials: Credentials,
 }
 
@@ -49,7 +49,7 @@ fn context(bytes: &[u8], call: &Call) -> Result<Snapshot, ConnectError> {
     if value.route.plugin_id != PLUGIN_ID
         || value.route.request_id != call.invocation.request_id
         || value.route.attempt != call.invocation.attempt
-        || value.route.endpoint != weft_core::routes::RouteEndpoint::Direct
+        || value.route.endpoint != weft_route::RouteEndpoint::Direct
     {
         return Err(unauthenticated());
     }
@@ -207,7 +207,7 @@ mod tests {
         }
     }
     fn route() -> serde_json::Value {
-        serde_json::to_value(weft_core::routes::RouteLease {
+        serde_json::to_value(weft_route::RouteLease {
             plugin_id: PLUGIN_ID.into(),
             request_id: call().invocation.request_id,
             attempt: 1,
@@ -215,7 +215,7 @@ mod tests {
             node_id: "direct".into(),
             node_revision: "direct-v1".into(),
             engine_generation: 1,
-            endpoint: weft_core::routes::RouteEndpoint::Direct,
+            endpoint: weft_route::RouteEndpoint::Direct,
         })
         .unwrap()
     }

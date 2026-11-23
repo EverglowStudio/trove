@@ -1,8 +1,6 @@
 use super::*;
-use weft_storage::{
-    items::ItemContentKind,
-    jobs::{PublicationEffect as IngestPublicationEffect, TargetSnapshot},
-};
+use weft_ingest::jobs::{PublicationEffect as IngestPublicationEffect, TargetSnapshot};
+use weft_storage::items::ItemContentKind;
 
 impl ManagementStore {
     pub(super) async fn save_scan_target_proof(
@@ -278,7 +276,7 @@ fn proof(
         edge_id: target.edge_id.clone(),
     })
 }
-fn same_target(a: &weft_storage::jobs::SourceTarget, b: &weft_storage::jobs::SourceTarget) -> bool {
+fn same_target(a: &weft_ingest::jobs::SourceTarget, b: &weft_ingest::jobs::SourceTarget) -> bool {
     a.id == b.id && a.directory == b.directory && a.version == b.version && a.size == b.size
 }
 

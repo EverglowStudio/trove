@@ -119,7 +119,7 @@ impl Drop for CancelledRead {
 
 pub fn route_context(attempt: &weft_plugin_host::Attempt) -> Vec<u8> {
     let invocation = attempt.invocation();
-    let route = weft_core::routes::RouteLease {
+    let route = weft_route::RouteLease {
         plugin_id: "p25-fixture".into(),
         request_id: invocation.request_id,
         attempt: invocation.attempt,
@@ -127,7 +127,7 @@ pub fn route_context(attempt: &weft_plugin_host::Attempt) -> Vec<u8> {
         node_id: "direct".into(),
         node_revision: "direct-v1".into(),
         engine_generation: 1,
-        endpoint: weft_core::routes::RouteEndpoint::Direct,
+        endpoint: weft_route::RouteEndpoint::Direct,
     };
     serde_json::to_vec(&serde_json::json!({"route":route})).unwrap()
 }
@@ -149,13 +149,13 @@ impl weft_plugin_sdk::Plugin for Fixture {
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
-        let route: weft_core::routes::RouteLease =
+        let route: weft_route::RouteLease =
             serde_json::from_value(context["route"].clone()).unwrap();
         route.validate().unwrap();
         assert_eq!(route.plugin_id, "p25-fixture");
         assert_eq!(route.request_id, call.invocation.request_id);
         assert_eq!(route.attempt, call.invocation.attempt);
-        assert_eq!(route.endpoint, weft_core::routes::RouteEndpoint::Direct);
+        assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
         event("resolve");
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
@@ -360,7 +360,7 @@ impl Harness {
         PlacementIntent {
             key: PlacementKey {
                 execution_node_id: node.clone(),
-                job: weft_storage::jobs::JobKey {
+                job: weft_ingest::jobs::JobKey {
                     namespace: "trove".into(),
                     command_id: id(),
                 },
@@ -370,7 +370,7 @@ impl Harness {
             association_id: None,
             artifact: "v1".into(),
             max_file_bytes: 512 * 1024 * 1024,
-            expected_root: weft_storage::jobs::SourceTarget {
+            expected_root: weft_ingest::jobs::SourceTarget {
                 id: resolved.id,
                 name: resolved.display_name,
                 version: resolved.version,

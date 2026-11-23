@@ -271,10 +271,10 @@ async fn run(
             route_controller,
             ..
         }) => {
-            let artifact = weft_core::routes::MihomoArtifact::verify(path.clone())
+            let artifact = weft_route::MihomoArtifact::verify(path.clone())
                 .await
                 .map_err(trove_management::Error::from)?;
-            Some(weft_core::routes::RouteEngineConfig {
+            Some(weft_route::RouteEngineConfig {
                 artifact,
                 directory: args.data_root.join("routes"),
                 controller: *route_controller,

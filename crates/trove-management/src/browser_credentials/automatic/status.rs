@@ -5,7 +5,7 @@ use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::CredentialRefreshCode;
 use trove_browser_helper::native::{self, CredentialStatusSnapshot};
-use weft_storage::account_private::{PrivatePhase, PrivateSyncStatus, private_progress_in};
+use weft_account_private::{PrivatePhase, PrivateSyncStatus, private_progress_in};
 
 use super::{AutomaticBindingStatus, AutomaticCollection, AutomaticFailure, Result};
 use crate::{Management, ManagementStore, account_private, api, store};

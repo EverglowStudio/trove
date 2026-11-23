@@ -114,7 +114,7 @@ impl Processor {
             Ok(record) if record.state() == JobState::Cancelled => {
                 return Err(Error::Ingest(weft_ingest::Error::Cancelled));
             }
-            Ok(JobRecord::Full(_)) | Err(weft_storage::jobs::JobError::NotFound) => {
+            Ok(JobRecord::Full(_)) | Err(weft_ingest::jobs::JobError::NotFound) => {
                 self.check_capability(&placement.intent.processing)?;
                 store.require_placement_source(&key).await?;
                 let recipe = recipe(&prepared.request)?;

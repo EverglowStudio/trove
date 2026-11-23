@@ -438,7 +438,7 @@ async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
     db.begin().await;
     let original = prepare_publication_query(&db).await;
     let id = db.request.command_id;
-    let request: weft_storage::jobs::SubmitJob =
+    let request: weft_ingest::jobs::SubmitJob =
         decode(original.job_request.as_deref().unwrap()).unwrap();
     let before = load_run(&db.store.connection, &id.to_string())
         .await
@@ -598,7 +598,7 @@ async fn sqlite_scan_publication_unsubmitted_absence_and_broken_references() {
 
 #[tokio::test]
 async fn sqlite_scan_publication_marker_window_and_failed_full_are_read_only() {
-    use weft_storage::jobs::{FailureKind, JobFailure, JobRecord, JobState, JobStore, SubmitJob};
+    use weft_ingest::jobs::{FailureKind, JobFailure, JobRecord, JobState, JobStore, SubmitJob};
     let db = Db::open(None).await;
     db.begin().await;
     let original = prepare_publication_query(&db).await;
@@ -764,18 +764,17 @@ async fn sqlite_observation_version_does_not_replace_later_publish_pin() {
         .await
         .unwrap()
         .unwrap();
-    let job: weft_storage::jobs::SubmitJob =
-        decode(stored.job_request.as_deref().unwrap()).unwrap();
+    let job: weft_ingest::jobs::SubmitJob = decode(stored.job_request.as_deref().unwrap()).unwrap();
     assert!(job.expected_root.unwrap().version.is_empty());
     assert_eq!(decode::<RecordRow>(&stored.observation).unwrap(), observed);
     assert!(matches!(
-        weft_storage::jobs::JobStore::new(&db.platform)
-            .query(&weft_storage::jobs::JobKey {
+        weft_ingest::jobs::JobStore::new(&db.platform)
+            .query(&weft_ingest::jobs::JobKey {
                 namespace: "trove".into(),
                 command_id: stored.job_command_id.unwrap()
             })
             .await,
-        Err(weft_storage::jobs::JobError::NotFound)
+        Err(weft_ingest::jobs::JobError::NotFound)
     ));
     db.close().await;
 }

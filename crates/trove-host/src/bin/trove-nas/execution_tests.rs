@@ -11,7 +11,7 @@ use trove_management::{
     placement::{PlacementIntent, PlacementKey, Processing},
 };
 use weft_core::{ConnectError, ErrorCode};
-use weft_storage::jobs::{JobKey, SourceTarget};
+use weft_ingest::jobs::{JobKey, SourceTarget};
 
 const TOKEN: &str = "p25-nas-execution-synthetic-token-0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(30);
@@ -607,10 +607,8 @@ impl trove_management::placement::retention::RetentionWorker for OwnedFailure {
 /// asserted. The original admission persists Intent/Receiving and then Failed.
 fn failure_request(node: &str) -> trove_management::placement::retention::RetentionRequest {
     use trove_management::placement::{FixedArtifact, PublishedFile, retention::RetentionRequest};
-    use weft_storage::{
-        items::{ItemFile, ItemPeerVersion, ItemSpaceKey},
-        jobs::SubmitJob,
-    };
+    use weft_ingest::jobs::SubmitJob;
+    use weft_storage::items::{ItemFile, ItemPeerVersion, ItemSpaceKey};
     let key = PlacementKey {
         execution_node_id: node.into(),
         job: JobKey {

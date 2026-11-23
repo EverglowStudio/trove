@@ -157,6 +157,6 @@ fn rpc(error: weft_core::ConnectError) -> Error {
     Error::Plugin(weft_plugin_host::Error::Rpc(Arc::new(error)))
 }
 
-fn same_pin(a: &weft_storage::jobs::SourceTarget, b: &weft_storage::jobs::SourceTarget) -> bool {
+fn same_pin(a: &weft_ingest::jobs::SourceTarget, b: &weft_ingest::jobs::SourceTarget) -> bool {
     a.id == b.id && a.directory == b.directory && a.version == b.version && a.size == b.size
 }

@@ -6,7 +6,8 @@ use crate::placement::PlacementSnapshot;
 use crate::placement::*;
 use std::path::PathBuf;
 use weft_core::files::{FileStore, HeldRecoveryGuard, RecoveryState};
-use weft_storage::{items::*, jobs::*};
+use weft_ingest::jobs::*;
+use weft_storage::items::*;
 
 pub(super) const CONTENT: &[u8] = b"prepared-reopen-exact-bytes";
 
@@ -127,8 +128,7 @@ impl Fixture {
         jobs.sealed(&claim, &target_row.key, &manifest.hash, manifest.size)
             .await
             .unwrap();
-        let published = platform
-            .publish_job_target(&claim, &target_row.key)
+        let published = weft_ingest::jobs::publish_job_target(&platform, &claim, &target_row.key)
             .await
             .unwrap();
         jobs.complete(&claim).await.unwrap();

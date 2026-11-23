@@ -3,8 +3,8 @@ use super::{entities::*, *};
 use std::sync::Arc;
 use uuid::Uuid;
 use weft_ingest::IngestRuntime;
+use weft_ingest::jobs::{CompletedJobReceipt, JobRecord, JobState, SubmitJob};
 use weft_plugin_host::PluginHandle;
-use weft_storage::jobs::{CompletedJobReceipt, JobRecord, JobState, SubmitJob};
 
 pub(crate) fn publication_scope(execution: &protocol::Execution) -> Result<String> {
     let b = &execution.binding;
@@ -82,7 +82,7 @@ impl ManagementStore {
                             exact_job(&request, &job)?;
                             ingest.cancel_and_wait(&request.key).await?;
                         }
-                        Err(weft_storage::jobs::JobError::NotFound) => {}
+                        Err(weft_ingest::jobs::JobError::NotFound) => {}
                         Err(error) => return Err(error.into()),
                     }
                 }
@@ -211,7 +211,7 @@ pub(crate) async fn publish(
     plugin: &PluginHandle,
     id: Uuid,
     owner: &str,
-    routes: Option<Arc<weft_core::routes::RouteRuntime>>,
+    routes: Option<Arc<weft_route::RouteRuntime>>,
     control: &ScanControl,
 ) -> Result<Scan> {
     let ScanControl { call, stop, cancel } = control;
@@ -239,7 +239,7 @@ pub(crate) async fn publish(
                 let request: SubmitJob = decode(bytes)?;
                 let mut job = match ingest.jobs().query(&request.key).await {
                     Ok(job) => job,
-                    Err(weft_storage::jobs::JobError::NotFound) => {
+                    Err(weft_ingest::jobs::JobError::NotFound) => {
                         ingest.submit(request.clone()).await?
                     }
                     Err(error) => return Err(error.into()),
@@ -279,7 +279,7 @@ pub(crate) async fn publish(
                         _ = context.revoked() => {
                             let withdrawn = ingest.cancel_and_wait(&request.key).await.map(|_| ()).map_err(Error::from);
                             let joined = handle.wait().await.map(|_| ()).map_err(Error::from);
-                            Error::combine(Error::combine(joined, withdrawn), Err(Error::Route(weft_core::routes::RouteError::Cancelled)))
+                            Error::combine(Error::combine(joined, withdrawn), Err(Error::Route(weft_route::RouteError::Cancelled)))
                         }
                         _ = stop.cancelled() => {
                             // begin_close only signals the existing weft-ingest owner.
