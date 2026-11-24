@@ -702,6 +702,51 @@ async fn adopt_refuses_half_product_schema_and_releases_the_host_after_failure()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_initializes_ingest_and_product_schemas_for_bare_owner_library() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let cas = fixture.directory.path().join("external-cas");
+    fs::create_dir(&cas).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fixture.root)
+        .unwrap();
+    for dir in ["staging", "logs"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(fixture.root.join(dir))
+            .unwrap();
+    }
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(fixture.root.join("host.lock"))
+        .unwrap();
+    let url = url::Url::from_file_path(fixture.root.join("library.sqlite")).unwrap();
+    let owner = weft_core::service::Owner::open(&format!("sqlite://{}?mode=rwc", url.path()))
+        .await
+        .unwrap();
+    let library = Library::local(owner.clone(), "existing-library");
+    library.catalog().initialize().await.unwrap();
+    drop(library);
+    owner.close().await.unwrap();
+
+    let (host, marker) = target::adopt(&fixture.root, &source, "existing-library", &cas)
+        .await
+        .unwrap();
+    assert_eq!(marker.workspace, "existing-library");
+    host.close().await.unwrap();
+
+    let (reopened, _) = target::open_target(&fixture.root, &source, false)
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+    close_source(source).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gallery_archive_metadata_and_zero_rating_are_preserved_without_ready_files() {
     let fixture = Fixture::new(2).await;
     fixture.update("galleries", "rating", 0_i64, Some(2)).await;

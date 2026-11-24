@@ -13,9 +13,12 @@ use trove_host::{Config, JobBudget, TroveHost};
 use trove_management::ManagementStore;
 use weft_core::items::{ItemSpaceKey, ItemSpaceState};
 use weft_file_host::FileHost;
-use weft_storage::sea_orm::{
-    ConnectionTrait, TransactionTrait,
-    sea_query::{Alias, Expr, ExprTrait, Query},
+use weft_storage::{
+    Store,
+    sea_orm::{
+        ConnectionTrait, TransactionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    },
 };
 
 const MARKER: &str = "stash-import.json";
@@ -248,6 +251,82 @@ pub async fn open_target(
     }
 }
 
+async fn ensure_bare_ingest_schema(root: &Path) -> Result<()> {
+    let absolute = std::path::absolute(root).map_err(|_| Failure("adopt_file_host_open"))?;
+    let lock_path = absolute.join("host.lock");
+    super::source::regular(&lock_path).map_err(|_| Failure("adopt_file_host_open"))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|_| Failure("adopt_file_host_open"))?;
+    lock.try_lock()
+        .map_err(|_| Failure("adopt_file_host_open"))?;
+    let database = absolute.join("library.sqlite");
+    let metadata =
+        super::source::regular(&database).map_err(|_| Failure("adopt_file_host_open"))?;
+    if metadata.len() == 0 {
+        return Err(Failure("adopt_file_host_open"));
+    }
+    let url = url::Url::from_file_path(&database).map_err(|_| Failure("adopt_file_host_open"))?;
+    let store = Store::open_existing(&format!("sqlite://{}?mode=rw", url.path()))
+        .await
+        .map_err(|_| Failure("adopt_file_host_open"))?;
+    let prepared = async {
+        let tx = store
+            .connection()
+            .begin()
+            .await
+            .map_err(|_| Failure("adopt_file_host_open"))?;
+        let management_query = Query::select()
+            .column(Alias::new("name"))
+            .from(Alias::new("sqlite_schema"))
+            .and_where(Expr::col(Alias::new("type")).eq("table"))
+            .and_where(Expr::col(Alias::new("name")).like("trove_management_%"))
+            .limit(1)
+            .to_owned();
+        if tx
+            .query_one(&management_query)
+            .await
+            .map_err(|_| Failure("adopt_product_schema"))?
+            .is_some()
+        {
+            return Err(Failure("adopt_bare_product_required"));
+        }
+        let job_query = Query::select()
+            .column(Alias::new("name"))
+            .from(Alias::new("sqlite_schema"))
+            .and_where(Expr::col(Alias::new("type")).eq("table"))
+            .and_where(Expr::col(Alias::new("name")).like("weft_job_%"))
+            .limit(1)
+            .to_owned();
+        if tx
+            .query_one(&job_query)
+            .await
+            .map_err(|_| Failure("adopt_file_host_open"))?
+            .is_none()
+        {
+            weft_ingest::JobStore::ensure_schema(&tx)
+                .await
+                .map_err(|_| Failure("adopt_file_host_open"))?;
+            tx.commit()
+                .await
+                .map_err(|_| Failure("adopt_file_host_open"))?;
+        }
+        Ok(())
+    }
+    .await;
+    let closed = store
+        .close()
+        .await
+        .map_err(|_| Failure("adopt_file_host_open"));
+    drop(lock);
+    match (prepared, closed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+    }
+}
+
 pub async fn adopt(
     root: &Path,
     source: &Source,
@@ -268,6 +347,8 @@ pub async fn adopt(
         if marker.workspace != workspace || marker.cas_root != cas_root || !marker.external_cas {
             return Err(Failure("adopt_binding_mismatch"));
         }
+    } else {
+        ensure_bare_ingest_schema(root).await?;
     }
     let files = FileHost::open_with_cas(config(root).files, cas_root.clone())
         .await
