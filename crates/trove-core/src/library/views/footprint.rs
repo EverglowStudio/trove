@@ -479,7 +479,15 @@ mod tests {
             prefix: false,
         });
         assert!(f.related_titles && !f.reads_work_titles);
-        f.node(&presets::date_type().tree);
+        f.node(&Node {
+            id: "adaptive".into(),
+            operation: Operation::Adaptive {
+                threshold: 10,
+                count_unit: ResultUnit::Work,
+                flat: Box::new(presets::date_type().tree),
+                split: Box::new(presets::native().tree),
+            },
+        });
         f.name(&NameTemplate {
             tokens: vec![NameToken::Creator],
             separator: " ".into(),
