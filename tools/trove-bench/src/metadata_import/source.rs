@@ -299,7 +299,8 @@ pub async fn connect(path: &Path, read_only: bool) -> Result<DatabaseConnection>
             let options = options
                 .read_only(read_only)
                 .create_if_missing(false)
-                .pragma("query_only", if read_only { "ON" } else { "OFF" });
+                .pragma("query_only", if read_only { "ON" } else { "OFF" })
+                .pragma("cache_size", "-32768");
             if read_only {
                 options
             } else {

@@ -682,9 +682,21 @@ async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefi
                         assert!(batch.try_push(plan).unwrap().is_none());
                     }
                 }
-                batch.through(marker);
+                if let Some(marker) = marker {
+                    batch.through(marker);
+                }
                 commands.push(batch.take().unwrap().0.command_id);
             }
+        }
+        let mut tail = Batch::new(scope.clone(), small.batch_target).unwrap();
+        for plan in window.drain() {
+            if let Some(plan) = tail.try_push(plan).unwrap() {
+                commands.push(tail.take().unwrap().0.command_id);
+                assert!(tail.try_push(plan).unwrap().is_none());
+            }
+        }
+        if !tail.is_empty() {
+            commands.push(tail.take().unwrap().0.command_id);
         }
         assert!(window.is_empty());
         assert_eq!(commands.len(), 16);
@@ -756,6 +768,136 @@ async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefi
     let mut reports = open.reports();
     open.engine(false, None).run(&mut reports).await.unwrap();
     assert_eq!(reports["resource_edges"].edges_reused, 32);
+    assert_eq!(reports["resource_edges"].edges_sampled, SAMPLES_PER_TABLE);
+    open.close().await;
+}
+
+#[tokio::test]
+async fn single_bucket_edge_window_partial_flush_recovers_without_advancing_watermark() {
+    let fixture = Fixture::new().await;
+    let total_edges = 48_i64;
+    let total_resources = total_edges + 1;
+    resources(&fixture, total_resources).await;
+    let db = source::connect(&fixture.source_path, false).await.unwrap();
+    for parent in 1..=total_edges {
+        insert(
+            &db,
+            "resource_edges",
+            &[
+                ("parent_resource_id", parent.into()),
+                ("child_resource_id", total_resources.into()),
+                ("edge_kind", "related".into()),
+            ],
+        )
+        .await;
+    }
+    db.close().await.unwrap();
+
+    let open = fixture.open(false).await;
+    let mut engine = open.engine(true, None);
+    engine.batch_target = 2;
+    let scope = engine.scope().unwrap();
+    open.journal.scope_progress(&scope, true).await.unwrap();
+    let mut metrics = BatchMetrics::default();
+    let mut report = TableReport::default();
+    let mut entities = Batch::new(scope.clone(), 1024).unwrap();
+    engine
+        .entities_page(
+            &table_page(&open, "resources", total_resources as u32).await,
+            &mut Progress::new(false, "resources"),
+            false,
+            false,
+            &mut entities,
+            &mut report,
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+    engine
+        .flush(&mut entities, &mut report, &mut metrics)
+        .await
+        .unwrap();
+
+    let source_edges = table_page(&open, "resource_edges", total_edges as u32).await;
+    let mut window = EdgeWindow::new(&scope);
+    let mut through = Progress::new(true, "resource_edges");
+    let mut batch = Batch::new(scope.clone(), engine.batch_target).unwrap();
+    let mut watermark_edges = 0_u64;
+    let mut partial_flushed_edges = 0_u64;
+    for page in source_edges.chunks(3) {
+        let ready = engine
+            .links_page(page, &mut through, false, &mut window, &mut report)
+            .await
+            .unwrap();
+        for (marker, plans) in ready {
+            let count = plans.len() as u64;
+            engine
+                .queue_edges(plans.into_iter(), &mut batch, &mut report, &mut metrics)
+                .await
+                .unwrap();
+            if let Some(marker) = marker {
+                watermark_edges = marker.seen;
+                batch.through(marker);
+                engine
+                    .flush(&mut batch, &mut report, &mut metrics)
+                    .await
+                    .unwrap();
+            } else {
+                partial_flushed_edges += count;
+                engine
+                    .flush(&mut batch, &mut report, &mut metrics)
+                    .await
+                    .unwrap();
+                assert!(!window.is_empty());
+                break;
+            }
+        }
+        if partial_flushed_edges > 0 {
+            break;
+        }
+    }
+    assert_eq!(watermark_edges, SAMPLES_PER_TABLE);
+    assert!(partial_flushed_edges >= 2);
+    let progress = open.journal.scope_progress(&scope, false).await.unwrap();
+    let saved_marker = &progress[&(true, "resource_edges".into())];
+    assert_eq!(saved_marker.seen, watermark_edges);
+    assert!(!saved_marker.done);
+    assert_eq!(
+        open.journal.counts().await.unwrap(),
+        (
+            total_resources as u64,
+            watermark_edges + partial_flushed_edges
+        )
+    );
+    drop(window);
+    open.close().await;
+
+    let open = fixture.open(true).await;
+    let mut reports = open.reports();
+    let mut timings = Metrics::default();
+    open.engine(true, None)
+        .run_measured(&mut reports, &mut timings)
+        .await
+        .unwrap();
+    assert_eq!(reports["resource_edges"].edges_resumed, watermark_edges);
+    assert_eq!(
+        reports["resource_edges"].edges_reused,
+        partial_flushed_edges
+    );
+    assert_eq!(
+        reports["resource_edges"].edges_created,
+        total_edges as u64 - watermark_edges - partial_flushed_edges
+    );
+    assert_eq!(
+        open.journal.counts().await.unwrap(),
+        (total_resources as u64, total_edges as u64)
+    );
+    open.close().await;
+
+    let open = fixture.open(true).await;
+    let mut reports = open.reports();
+    open.engine(false, None).run(&mut reports).await.unwrap();
+    assert_eq!(reports["resource_edges"].edges_reused, total_edges as u64);
     assert_eq!(reports["resource_edges"].edges_sampled, SAMPLES_PER_TABLE);
     open.close().await;
 }

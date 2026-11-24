@@ -127,6 +127,13 @@ mod batching {
         pub record: PendingRecord,
         pub sample: bool,
         properties_bytes: usize,
+        mutation_bytes: usize,
+    }
+
+    fn is_plain_json_ascii(value: &str) -> bool {
+        value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
     }
 
     impl Planned {
@@ -160,11 +167,17 @@ mod batching {
                 ),
                 _ => return Err(Failure("batch_plan")),
             };
-            let properties_bytes = encoded_len(properties, MAX_ITEM_PROPERTIES_BYTES)
-                .map_err(|_| Failure("source_capacity"))?;
+            let mutation_bytes = encoded_len(&mutation, MAX_ITEM_COMMAND_BYTES)?;
+            let properties_bytes = if mutation_bytes <= MAX_ITEM_PROPERTIES_BYTES {
+                mutation_bytes
+            } else {
+                encoded_len(properties, MAX_ITEM_PROPERTIES_BYTES)
+                    .map_err(|_| Failure("source_capacity"))?
+            };
             Ok(Self {
                 mutation,
                 properties_bytes,
+                mutation_bytes,
                 record: PendingRecord {
                     phase: phase.into(),
                     source_table: row.table.name.into(),
@@ -176,26 +189,52 @@ mod batching {
             })
         }
 
-        fn rename(&mut self, id: String) {
-            match &mut self.mutation {
+        fn rename(&mut self, id: String) -> Result<()> {
+            let old_temp_id = match &mut self.mutation {
                 ItemMutation::Create { temp_id, .. } | ItemMutation::Link { temp_id, .. } => {
-                    *temp_id = id.clone()
+                    std::mem::replace(temp_id, id.clone())
                 }
                 _ => unreachable!("planned mutations are creates or links"),
-            }
+            };
             match &mut self.record.output {
                 Output::Item { temp_id } | Output::Edge { temp_id, .. } => *temp_id = id,
             }
+            let new_temp_id = match &self.mutation {
+                ItemMutation::Create { temp_id, .. } | ItemMutation::Link { temp_id, .. } => {
+                    temp_id.as_str()
+                }
+                _ => unreachable!("planned mutations are creates or links"),
+            };
+            if is_plain_json_ascii(&old_temp_id) && is_plain_json_ascii(new_temp_id) {
+                self.mutation_bytes = self
+                    .mutation_bytes
+                    .saturating_sub(old_temp_id.len())
+                    .saturating_add(new_temp_id.len());
+            } else {
+                self.mutation_bytes = encoded_len(&self.mutation, MAX_ITEM_COMMAND_BYTES)?;
+            }
+            #[cfg(test)]
+            debug_assert_eq!(
+                self.mutation_bytes,
+                encoded_len(&self.mutation, MAX_ITEM_COMMAND_BYTES).unwrap()
+            );
+            Ok(())
         }
     }
 
     /// Bounded staging across source pages. Sorting is stable within each parent
     /// and the audited prefix keeps source order so its primary assertions exist.
+    const MAX_BUCKET_BYTES: usize = 3 * 1024 * 1024;
+    const MAX_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_WINDOW_ROWS: usize = 131_072;
+
     pub struct EdgeWindow {
         buckets: [Vec<Planned>; 33],
+        bucket_bytes: [usize; 33],
         prefix: blake3::Hasher,
         count: usize,
         property_bytes: usize,
+        buffered_rows: usize,
     }
 
     impl EdgeWindow {
@@ -209,9 +248,11 @@ mod batching {
             }
             Self {
                 buckets: std::array::from_fn(|_| Vec::new()),
+                bucket_bytes: [0; 33],
                 prefix,
                 count: 0,
                 property_bytes: 0,
+                buffered_rows: 0,
             }
         }
 
@@ -233,12 +274,61 @@ mod batching {
             };
             self.count += 1;
             self.property_bytes += plan.properties_bytes;
+            self.bucket_bytes[bucket] += plan.properties_bytes;
             self.buckets[bucket].push(plan);
             Ok(())
         }
 
-        pub fn full(&self, target: usize) -> bool {
-            self.count >= 8 * target || self.property_bytes >= 8 * 1024 * 1024
+        pub fn note_row(&mut self) {
+            if self.count > 0 {
+                self.buffered_rows += 1;
+            }
+        }
+
+        fn drain_bucket(&mut self, bucket: usize) -> Vec<Planned> {
+            let drained = std::mem::take(&mut self.buckets[bucket]);
+            self.count -= drained.len();
+            self.property_bytes -= self.bucket_bytes[bucket];
+            self.bucket_bytes[bucket] = 0;
+            if self.count == 0 {
+                self.buffered_rows = 0;
+            }
+            drained
+        }
+
+        /// Emit one pure bucket whenever a single entry shard bucket reaches target
+        /// size, or drain all buckets periodically to advance the durable row watermark.
+        /// Returns `(drained_all, plans)`.
+        pub fn take_ready(&mut self, target: usize) -> Option<(bool, Vec<Planned>)> {
+            if self.count == 0 {
+                return None;
+            }
+            if self.buffered_rows >= MAX_WINDOW_ROWS {
+                return Some((true, self.drain().collect()));
+            }
+            if let Some(bucket) = (0..self.buckets.len()).find(|&idx| {
+                self.buckets[idx].len() >= target || self.bucket_bytes[idx] >= MAX_BUCKET_BYTES
+            }) {
+                let chosen = if bucket > 0 && !self.buckets[0].is_empty() {
+                    0
+                } else {
+                    bucket
+                };
+                let plans = self.drain_bucket(chosen);
+                return Some((self.count == 0, plans));
+            }
+            if self.property_bytes >= MAX_WINDOW_BYTES {
+                let chosen = if !self.buckets[0].is_empty() {
+                    0
+                } else {
+                    (1..self.buckets.len())
+                        .max_by_key(|&idx| (self.bucket_bytes[idx], self.buckets[idx].len()))
+                        .unwrap_or(1)
+                };
+                let plans = self.drain_bucket(chosen);
+                return Some((self.count == 0, plans));
+            }
+            None
         }
 
         pub fn is_empty(&self) -> bool {
@@ -248,6 +338,8 @@ mod batching {
         pub fn drain(&mut self) -> impl Iterator<Item = Planned> {
             self.count = 0;
             self.property_bytes = 0;
+            self.buffered_rows = 0;
+            self.bucket_bytes = [0; 33];
             self.buckets.iter_mut().flat_map(|bucket| bucket.drain(..))
         }
     }
@@ -316,8 +408,8 @@ mod batching {
             if self.pending.records.len() == self.target {
                 return Ok(Some(plan));
             }
-            plan.rename(format!("m{}", self.pending.records.len()));
-            let bytes = encoded_len(&plan.mutation, MAX_ITEM_COMMAND_BYTES)?;
+            plan.rename(format!("m{}", self.pending.records.len()))?;
+            let bytes = plan.mutation_bytes;
             let commas = self.pending.mutations.len();
             if self.empty_bytes + self.mutation_bytes + bytes + commas > MAX_ITEM_COMMAND_BYTES {
                 if self.is_empty() {
@@ -534,12 +626,15 @@ impl Engine<'_> {
                         let ready = self
                             .links_page(&page, &mut through, prior_receipts, &mut window, report)
                             .await?;
-                        let saved_through = ready.last().map(|(marker, _)| marker.seen);
+                        let mut saved_through = None;
                         for (marker, plans) in ready {
                             self.queue_edges(plans.into_iter(), &mut batch, report, normal)
                                 .await?;
-                            if seek {
-                                batch.through(marker);
+                            if let Some(marker) = marker {
+                                saved_through = Some(marker.seen);
+                                if seek {
+                                    batch.through(marker);
+                                }
                             }
                             self.flush(&mut batch, report, normal).await?;
                         }
@@ -985,7 +1080,7 @@ impl Engine<'_> {
         prior_receipts: bool,
         window: &mut EdgeWindow,
         report: &mut TableReport,
-    ) -> Result<Vec<(Progress, Vec<Planned>)>> {
+    ) -> Result<Vec<(Option<Progress>, Vec<Planned>)>> {
         let mut ready = Vec::new();
         let plans = mapping::links_page(self.source, page).await?;
         let mut keys = BTreeSet::new();
@@ -1164,8 +1259,9 @@ impl Engine<'_> {
             through.counts.skipped += row_counts.skipped;
             through.seen += 1;
             through.cursor = Some(row.key.clone());
-            if window.full(self.batch_target) {
-                ready.push((through.clone(), window.drain().collect()));
+            window.note_row();
+            while let Some((drained_all, plans)) = window.take_ready(self.batch_target) {
+                ready.push((drained_all.then(|| through.clone()), plans));
             }
         }
         Ok(ready)

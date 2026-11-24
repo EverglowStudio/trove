@@ -2,6 +2,7 @@
 use super::{
     Failure, Result,
     progress::{Progress, Scope},
+    source::{TABLES, hex},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -212,7 +213,93 @@ impl PendingRecord {
 pub struct Journal {
     pub connection: DatabaseConnection,
     // Canonical receipts are immutable. Only bounded entity keys are retained.
-    entity_cache: RefCell<HashMap<Key, Saved>>,
+    entity_cache: RefCell<HashMap<CompactKey, CompactEntity>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CompactKey {
+    BracketedInt(u8, i64),
+    Str(u8, Box<str>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompactEntity {
+    id: [u8; 16],
+    fingerprint: [u8; 32],
+    batch_id: [u8; 16],
+}
+
+fn table_slot(name: &str) -> Option<u8> {
+    TABLES
+        .iter()
+        .position(|table| table.name == name)
+        .and_then(|index| u8::try_from(index).ok())
+}
+
+fn compact_key(key: &Key) -> Option<CompactKey> {
+    if key.phase != "entity" || key.key.len() > 128 {
+        return None;
+    }
+    let slot = table_slot(&key.table)?;
+    if let Some(inner) = key.key.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(value) = inner.parse::<i64>()
+        && !inner.starts_with('+')
+        && (value == 0 && inner == "0"
+            || value > 0 && !inner.starts_with('0')
+            || value < 0 && !inner.starts_with("-0"))
+    {
+        return Some(CompactKey::BracketedInt(slot, value));
+    }
+    Some(CompactKey::Str(slot, key.key.as_str().into()))
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(bytes[index * 2])?;
+        let lo = nibble(bytes[index * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn compact_entity(value: &Saved) -> Option<CompactEntity> {
+    if value.source.is_some() || value.target.is_some() || value.relation.is_some() {
+        return None;
+    }
+    let id = uuid::Uuid::parse_str(&value.id).ok()?;
+    let batch_id = uuid::Uuid::parse_str(&value.batch_id).ok()?;
+    if id.to_string() != value.id || batch_id.to_string() != value.batch_id {
+        return None;
+    }
+    let fingerprint = decode_hex_32(&value.fingerprint)?;
+    Some(CompactEntity {
+        id: *id.as_bytes(),
+        fingerprint,
+        batch_id: *batch_id.as_bytes(),
+    })
+}
+
+impl CompactEntity {
+    fn to_saved(self) -> Saved {
+        Saved {
+            id: uuid::Uuid::from_bytes(self.id).to_string(),
+            fingerprint: hex(&self.fingerprint),
+            batch_id: uuid::Uuid::from_bytes(self.batch_id).to_string(),
+            source: None,
+            target: None,
+            relation: None,
+        }
+    }
 }
 
 async fn read_many(
@@ -337,15 +424,15 @@ impl Journal {
     }
 
     fn cache_entity(&self, key: &Key, value: &Saved) {
-        if key.phase != "entity" || key.key.len() > 128 {
+        const MAX_ENTITIES: usize = 3_000_000;
+        let (Some(compact_k), Some(compact_v)) = (compact_key(key), compact_entity(value)) else {
+            return;
+        };
+        let mut cache = self.entity_cache.borrow_mut();
+        if cache.len() >= MAX_ENTITIES && !cache.contains_key(&compact_k) {
             return;
         }
-        const MAX_ENTITIES: usize = 131_072;
-        let mut cache = self.entity_cache.borrow_mut();
-        if cache.len() == MAX_ENTITIES {
-            cache.clear();
-        }
-        cache.insert(key.clone(), value.clone());
+        cache.insert(compact_k, compact_v);
     }
 
     pub async fn has_receipts(&self) -> Result<bool> {
@@ -368,8 +455,10 @@ impl Journal {
         {
             let cache = self.entity_cache.borrow();
             for key in keys {
-                if let Some(value) = cache.get(key) {
-                    saved.insert(key.clone(), value.clone());
+                if let Some(compact_k) = compact_key(key)
+                    && let Some(value) = cache.get(&compact_k)
+                {
+                    saved.insert(key.clone(), value.to_saved());
                 } else {
                     missing.push(key.clone());
                 }
@@ -734,5 +823,77 @@ impl Journal {
             values.push(u64::try_from(count).map_err(|_| Failure("journal_read"))?);
         }
         Ok((values[0], values[1]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_key_handles_bracketed_ints_strings_and_non_entities() {
+        let make = |phase: &str, table: &str, key: &str| Key {
+            phase: phase.into(),
+            table: table.into(),
+            key: key.into(),
+        };
+        assert!(matches!(
+            compact_key(&make("entity", "resources", "[123]")),
+            Some(CompactKey::BracketedInt(_, 123))
+        ));
+        assert!(matches!(
+            compact_key(&make("entity", "resources", "[0]")),
+            Some(CompactKey::BracketedInt(_, 0))
+        ));
+        assert!(matches!(
+            compact_key(&make("entity", "resources", "[-1]")),
+            Some(CompactKey::BracketedInt(_, -1))
+        ));
+        assert!(matches!(
+            compact_key(&make("entity", "resources", "[01]")),
+            Some(CompactKey::Str(_, ref value)) if value.as_ref() == "[01]"
+        ));
+        assert!(matches!(
+            compact_key(&make("entity", "resources", "[1,2,\"a\"]")),
+            Some(CompactKey::Str(_, ref value)) if value.as_ref() == "[1,2,\"a\"]"
+        ));
+        assert!(compact_key(&make("link:related", "resource_edges", "[1,2]")).is_none());
+        assert!(compact_key(&make("entity", "unknown_table", "[1]")).is_none());
+    }
+
+    #[test]
+    fn compact_entity_round_trips_and_rejects_non_canonical_entries() {
+        let id = uuid::Uuid::now_v7().to_string();
+        let batch_id = uuid::Uuid::now_v7().to_string();
+        let saved = Saved {
+            id: id.clone(),
+            fingerprint: "0123456789abcdef".repeat(4),
+            batch_id: batch_id.clone(),
+            source: None,
+            target: None,
+            relation: None,
+        };
+        let compact = compact_entity(&saved).expect("canonical entity compacts");
+        assert_eq!(compact.to_saved(), saved);
+
+        let uppercase = Saved {
+            id: id.to_ascii_uppercase(),
+            ..saved.clone()
+        };
+        assert!(compact_entity(&uppercase).is_none());
+
+        let non_uuid = Saved {
+            id: "custom-id".into(),
+            ..saved.clone()
+        };
+        assert!(compact_entity(&non_uuid).is_none());
+
+        let edge = Saved {
+            source: Some(id),
+            target: Some(batch_id),
+            relation: Some("related".into()),
+            ..saved
+        };
+        assert!(compact_entity(&edge).is_none());
     }
 }

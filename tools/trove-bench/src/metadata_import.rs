@@ -46,8 +46,20 @@ struct Failure(&'static str);
 type Result<T> = std::result::Result<T, Failure>;
 
 fn digest(value: &impl Serialize) -> Result<String> {
-    let bytes = serde_json::to_vec(value).map_err(|_| Failure("encoding"))?;
-    Ok(source::hex(&Sha256::digest(bytes)))
+    struct Sha256Writer(Sha256);
+    impl Write for Sha256Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = std::io::BufWriter::new(Sha256Writer(Sha256::new()));
+    serde_json::to_writer(&mut writer, value).map_err(|_| Failure("encoding"))?;
+    let inner = writer.into_inner().map_err(|_| Failure("encoding"))?;
+    Ok(source::hex(&inner.0.finalize()))
 }
 
 #[derive(Parser)]
@@ -559,6 +571,17 @@ async fn execute_operation(
         .map_err(|_| Failure("owner_open"))?,
     );
     let owner = resources.owner.as_ref().ok_or(Failure("owner_open"))?;
+    owner
+        .storage(|store| {
+            Box::pin(async move {
+                store
+                    .set_sqlite_cache_kib(131_072)
+                    .await
+                    .map_err(|_| weft_core::ConnectError::internal("sqlite cache"))
+            })
+        })
+        .await
+        .map_err(|_| Failure("owner_open"))?;
     let library = Library::local(owner.clone(), workspace_id);
     let schema_items = if let Some(schema_items) = schema_complete {
         schema_items
