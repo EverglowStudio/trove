@@ -1,0 +1,342 @@
+//! Negative refresh decisions require a complete bounded delta at one exact
+//! read version. A failure to prove a subtree stable recompiles it normally.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use trove_core::library::views::{SourceTree, ViewFootprint, read::HYDRATION_PATHS};
+use weft_mount_catalog::DerivedRefresh;
+use weft_storage::{Store, items::*};
+
+enum Scope {
+    Unchanged,
+    Directories(Vec<DirectoryKey>),
+    Full,
+}
+
+impl Namespace {
+    pub(super) async fn refresh_plan(
+        &self,
+        current: &DerivedBinding,
+        target: &DerivedInputVersion,
+    ) -> CatalogResult<DerivedRefresh> {
+        let plan = decode_plan(&current.plan)?;
+        let root: DirectoryKey = decode(&current.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
+        let key = target.space.clone();
+        let expected = target.version.clone();
+        let from = current.input.version.clone();
+        let footprint = ViewFootprint::of(&plan, &root).map_err(catalog_error)?;
+        let candidate = plan.clone();
+        let boundary = root.clone();
+        let scope = self
+            .owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    Ok(async {
+                        let delta = store.item_change_summary(&key, &from, &expected).await?;
+                        match delta {
+                            ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
+                            ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => {
+                                Ok(Scope::Full)
+                            }
+                            ItemChangeDelta::Summary(summary) => {
+                                scope(
+                                    store, &key, &expected, &candidate, &boundary, &footprint,
+                                    &summary,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    .await)
+                })
+            })
+            .await
+            .map_err(catalog_error)?
+            .map_err(|e| {
+                if e == ItemError::StaleVersion {
+                    CatalogError::StaleDirectory
+                } else {
+                    CatalogError::Item(e)
+                }
+            })?;
+        match scope {
+            Scope::Unchanged => {
+                let rebound = plan
+                    .with_input_version(&target.space, &target.version)
+                    .map_err(catalog_error)?;
+                Ok(DerivedRefresh::Unchanged(saved_plan(&rebound, &root)?))
+            }
+            Scope::Directories(keys) => Ok(DerivedRefresh::Partial {
+                plan: self.prepare(&current.plan, target).await?,
+                dirty_directories: keys
+                    .into_iter()
+                    .map(|key| encode(&key, MAX_DERIVED_KEY_BYTES))
+                    .collect::<CatalogResult<_>>()?,
+            }),
+            Scope::Full => Ok(DerivedRefresh::Full(
+                self.prepare(&current.plan, target).await?,
+            )),
+        }
+    }
+}
+
+async fn incident(
+    store: &Store,
+    key: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    ids: &BTreeSet<String>,
+    relations: &BTreeSet<String>,
+) -> ItemResult<bool> {
+    if ids.is_empty() || relations.is_empty() {
+        return Ok(false);
+    }
+    related(store, key, version, ids, relations, None).await
+}
+
+async fn related(
+    store: &Store,
+    key: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    ids: &BTreeSet<String>,
+    relations: &BTreeSet<String>,
+    direction: Option<ItemRelationDirection>,
+) -> ItemResult<bool> {
+    if relations.len() > MAX_CHANGE_SUMMARY_NAMES {
+        return Ok(true);
+    }
+    store
+        .item_relations_checked(
+            key,
+            version,
+            &ids.iter().cloned().collect::<Vec<_>>(),
+            &relations.iter().cloned().collect::<Vec<_>>(),
+            direction,
+        )
+        .await
+}
+
+async fn scope(
+    store: &Store,
+    key: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    f: &ViewFootprint,
+    s: &ItemChangeSummary,
+) -> ItemResult<Scope> {
+    if s.definitions_changed
+        || s.sets_overflow
+        || s.items_overflow
+        || s.edges_overflow
+        || f.reads_all_items
+        || f.indirect_owners
+    {
+        return Ok(Scope::Full);
+    }
+    let owner_touched =
+        !s.touched_types.is_disjoint(&f.types) || !s.touched_item_ids.is_disjoint(&f.item_ids);
+    let edge_changed = !s.relations.is_disjoint(&f.relations);
+    let membership = !s.membership_types.is_disjoint(&f.types)
+        || !s.membership_item_ids.is_disjoint(&f.item_ids);
+    let mut affected = edge_changed;
+    if !affected && membership {
+        // A source tree cannot contain any occurrence for an anchor without
+        // an incident traversal. Edge removals are already covered above.
+        affected = f.source_tree.is_none()
+            || incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
+    }
+    if !affected && !s.properties.is_disjoint(&f.properties) {
+        affected = owner_touched
+            || incident(store, key, version, &s.touched_item_ids, &f.relations).await?;
+    }
+    if !affected && !s.membership_item_ids.is_empty() {
+        affected = incident(store, key, version, &s.membership_item_ids, &f.relations).await?;
+    }
+    if !affected && !s.title_item_ids.is_empty() {
+        affected = f.reads_work_titles
+            && (!s.title_types.is_disjoint(&f.types) || !s.title_item_ids.is_disjoint(&f.item_ids));
+        if !affected && (f.related_titles || f.reads_work_titles) {
+            affected = incident(store, key, version, &s.title_item_ids, &f.relations).await?;
+        }
+        if !affected && f.reads_namespace_titles {
+            let names = f
+                .source_tree
+                .as_ref()
+                .map(|src| BTreeSet::from([src.namespace_relation.clone()]));
+            affected = incident(
+                store,
+                key,
+                version,
+                &s.title_item_ids,
+                names.as_ref().unwrap_or(&f.relations),
+            )
+            .await?;
+        }
+    }
+    if !affected && f.reads_files && s.files_changed {
+        affected =
+            owner_touched || incident(store, key, version, &s.file_item_ids, &f.relations).await?;
+    }
+    if !affected {
+        return Ok(Scope::Unchanged);
+    }
+    if f.has_adaptive || !plan.has_local_anchors() {
+        return Ok(Scope::Full);
+    }
+
+    // Representation leaves depend on their Work/binding path. With unchanged
+    // edges, membership and file bytes, a root-only predicate/title edit can
+    // only change the listed member directories and their parent name bucket.
+    if s.relations.is_empty()
+        && !s.files_changed
+        && s.membership_item_ids.is_empty()
+        && !f.related_titles
+        && HYDRATION_PATHS.iter().all(|k| !s.properties.contains(*k))
+        && let Some(keys) = plan.changed_member_directories(root, &s.touched_item_ids)
+        // A changed Item can also be a file or artifact reached from another Work.
+        // Its own directory key would miss that second owner's rendered children.
+        && !related(
+            store, key, version, &s.touched_item_ids, &f.relations,
+            Some(ItemRelationDirection::Incoming),
+        ).await?
+    {
+        return Ok(Scope::Directories(keys));
+    }
+    if let Some(source) = &f.source_tree
+        && s.membership_types.is_disjoint(&f.types)
+        && let Some(owners) = inserted_paths(source, s)
+    {
+        let mut paths = Vec::new();
+        let ids: Vec<_> = owners.keys().cloned().collect();
+        for chunk in ids.chunks(MAX_ITEM_PROPERTY_OWNERS) {
+            let response = store
+                .item_properties(
+                    key,
+                    &ItemPropertyReadRequest {
+                        owners: chunk
+                            .iter()
+                            .map(|id| ItemPropertyOwner::Item { id: id.clone() })
+                            .collect(),
+                        paths: vec![source.path.clone(), source.component_path.clone()],
+                        expected: version.clone(),
+                    },
+                )
+                .await?;
+            if response.version != *version {
+                return Err(ItemError::StaleVersion);
+            }
+            if response.entries.len() != chunk.len() {
+                return Ok(Scope::Full);
+            }
+            for entry in response.entries {
+                let ItemPropertyOwner::Item { id } = entry.owner else {
+                    return Err(ItemError::Schema);
+                };
+                let Some(relative) = entry
+                    .values
+                    .iter()
+                    .find(|v| v.path == source.path)
+                    .and_then(|v| v.value.as_ref())
+                    .and_then(|v| v.as_str())
+                else {
+                    return Ok(Scope::Full);
+                };
+                let indexed = entry
+                    .values
+                    .iter()
+                    .find(|v| v.path == source.component_path)
+                    .and_then(|v| v.value.as_ref());
+                let components =
+                    trove_core::library::catalog::normalize::source_directory_components(relative);
+                if indexed != Some(&serde_json::json!(components)) {
+                    return Ok(Scope::Full);
+                }
+                for namespace in owners.get(&id).ok_or(ItemError::Schema)? {
+                    paths.push((namespace.clone(), relative.to_owned()));
+                }
+            }
+        }
+        if let Some(keys) = plan.changed_source_directories(root, paths) {
+            return Ok(Scope::Directories(keys));
+        }
+    }
+    Ok(Scope::Full)
+}
+
+/// Only wholly new Source and Path owners qualify. All their witnesses are
+/// therefore in the delta. Relocations and deletions need the old path too.
+fn inserted_paths(
+    source: &SourceTree,
+    s: &ItemChangeSummary,
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    if s.existing_edges_changed
+        || s.touched_item_ids != s.created_item_ids
+        || s.created_item_ids.is_empty()
+    {
+        return None;
+    }
+    let terminal = source.source.last()?;
+    let names: BTreeSet<_> = source
+        .source
+        .iter()
+        .map(|s| &s.relation)
+        .chain([
+            &source.namespace_relation,
+            &source.path_relation,
+            &source.file_relation,
+        ])
+        .collect();
+    if names.len() != source.source.len() + 3 {
+        return None;
+    }
+    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut linked = BTreeSet::new();
+    let mut paths = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut files = BTreeMap::<String, BTreeSet<String>>::new();
+    for edge in &s.added_edges {
+        if edge.relation == terminal.relation {
+            let src = match terminal.direction {
+                ItemRelationDirection::Incoming => &edge.parent,
+                ItemRelationDirection::Outgoing => &edge.child,
+            };
+            linked.insert(src.clone());
+        } else if edge.relation == source.namespace_relation {
+            if s.created_item_ids.contains(&edge.child) {
+                return None;
+            }
+            owners
+                .entry(edge.parent.clone())
+                .or_default()
+                .insert(edge.child.clone());
+        } else if edge.relation == source.path_relation {
+            paths
+                .entry(edge.parent.clone())
+                .or_default()
+                .insert(edge.child.clone());
+        } else if edge.relation == source.file_relation {
+            files
+                .entry(edge.parent.clone())
+                .or_default()
+                .insert(edge.child.clone());
+        } else {
+            return None;
+        }
+    }
+    let sources: BTreeSet<_> = owners.keys().cloned().collect();
+    let path_ids: BTreeSet<_> = paths.values().flatten().cloned().collect();
+    if sources.is_empty()
+        || linked != sources
+        || paths.keys().ne(sources.iter())
+        || files.keys().ne(path_ids.iter())
+        || !sources.is_subset(&s.created_item_ids)
+        || !path_ids.is_subset(&s.created_item_ids)
+        || !s.file_item_ids.is_subset(&s.created_item_ids)
+    {
+        return None;
+    }
+    let represented: BTreeSet<_> = sources
+        .into_iter()
+        .chain(path_ids)
+        .chain(files.values().flatten().cloned())
+        .collect();
+    s.created_item_ids.is_subset(&represented).then_some(owners)
+}

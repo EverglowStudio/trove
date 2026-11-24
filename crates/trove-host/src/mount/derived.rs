@@ -14,6 +14,7 @@ use weft_mount_catalog::{
 };
 use weft_storage::items::ItemError;
 
+mod refresh;
 #[cfg(test)]
 mod tests;
 
@@ -55,6 +56,14 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 }
 
 impl DerivedNamespace for Namespace {
+    fn plan_refresh<'a>(
+        &'a self,
+        current: &'a DerivedBinding,
+        target: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, weft_mount_catalog::DerivedRefresh> {
+        Box::pin(self.refresh_plan(current, target))
+    }
+
     fn prepare<'a>(
         &'a self,
         encoded: &'a DerivedPlan,

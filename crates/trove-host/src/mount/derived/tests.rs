@@ -161,3 +161,5 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
     drop(namespace);
     reopened.close().await.unwrap();
 }
+
+mod refresh_scope;

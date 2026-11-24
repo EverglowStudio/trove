@@ -6,6 +6,8 @@ mod calendar;
 mod compiler;
 mod executor;
 mod file_names;
+mod footprint;
+pub use footprint::ViewFootprint;
 mod lower;
 pub mod names;
 mod plan;
