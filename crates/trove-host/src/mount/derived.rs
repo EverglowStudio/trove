@@ -1,24 +1,19 @@
-//! Product saved-plan adapter over the mount host's exact retained input.
+//! Product saved-plan adapter over the mount host's version-checked live input.
 //! Acquisition, retirement, native publication and refresh belong to MountHost.
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    error::Error as _,
-    sync::{Arc, Mutex},
-};
+use std::{error::Error as _, sync::Arc};
 use trove_core::library::views::{
-    DirectoryKey, RetainedView, RetainedViewPlan, ViewEntry, ViewLookupRequest, ViewPageRequest,
-    ViewPlan, ViewTarget,
+    DirectoryKey, ViewCompiler, ViewEntry, ViewPageRequest, ViewPlan, ViewTarget,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
     CatalogError, CatalogResult, DerivedBinding, DerivedDirectory, DerivedEntry, DerivedFuture,
-    DerivedMount, DerivedNamespace, DerivedPage, DerivedPlan, DerivedTarget, EntryStamp,
-    GenerationPublication, MAX_DERIVED_KEY_BYTES, MAX_DERIVED_PAGE_BYTES, MAX_DERIVED_PLAN_BYTES,
-    OccurrenceId,
+    DerivedInputVersion, DerivedMount, DerivedNamespace, DerivedPage, DerivedPlan, DerivedTarget,
+    EntryStamp, GenerationPublication, MAX_DERIVED_KEY_BYTES, MAX_DERIVED_PAGE_BYTES,
+    MAX_DERIVED_PLAN_BYTES, OccurrenceId,
 };
-use weft_storage::items::{ItemError, ItemPropertyReadRequest, ItemReadPoint, RetainedItemInput};
+use weft_storage::items::ItemError;
 
-mod cache;
 #[cfg(test)]
 mod tests;
 
@@ -27,57 +22,19 @@ pub const FORMAT: u32 = 1;
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
-    pages: Mutex<cache::Pages>,
-    #[cfg(test)]
-    page_hits: std::sync::atomic::AtomicUsize,
 }
 
 impl Namespace {
     pub fn new(owner: Arc<Owner>) -> Self {
-        Self {
-            owner,
-            pages: Mutex::new(cache::Pages::default()),
-            #[cfg(test)]
-            page_hits: Default::default(),
-        }
+        Self { owner }
     }
 
-    fn reader(&self, binding: &DerivedBinding) -> CatalogResult<RetainedView> {
-        canonical_uuid(&binding.generation_id)?;
-        let plan = decode_plan(&binding.plan)?;
-        // A page never rebinds to another head, even when the current library changed.
-        let saved = RetainedViewPlan::new(plan, binding.input.clone()).map_err(catalog_error)?;
-        RetainedView::new(self.owner.clone(), saved).map_err(catalog_error)
-    }
-
-    // Same empty retained property read as RetainedViewRead::read_state.
-    // Its transaction checks the database, space, epoch, head and durable
-    // retention row. A cached result does not own or extend that retention.
-    async fn check_retained(&self, input: &RetainedItemInput) -> CatalogResult<()> {
-        let space = input.space.clone();
-        let request = ItemPropertyReadRequest {
-            owners: Vec::new(),
-            paths: Vec::new(),
-            expected: input.version.clone(),
-        };
-        let point = ItemReadPoint::Retained(input.clone());
-        self.owner
-            .storage(move |store| {
-                Box::pin(async move {
-                    let page = store
-                        .item_properties_at(&space, &point, &request)
-                        .await
-                        .map_err(|e| {
-                            ConnectError::failed_precondition("retained page input").with_source(e)
-                        })?;
-                    if page.version != request.expected {
-                        return Err(ConnectError::aborted("stale retained page"));
-                    }
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(catalog_error)
+    fn compiler(&self, input: &DerivedInputVersion) -> ViewCompiler {
+        ViewCompiler::new(
+            self.owner.clone(),
+            input.space.clone(),
+            input.version.clone(),
+        )
     }
 }
 
@@ -101,25 +58,20 @@ impl DerivedNamespace for Namespace {
     fn prepare<'a>(
         &'a self,
         encoded: &'a DerivedPlan,
-        input: &'a RetainedItemInput,
+        input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan> {
         Box::pin(async move {
             let plan = decode_plan(encoded)?
                 .with_input_version(&input.space, &input.version)
                 .map_err(catalog_error)?;
             let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
-            let reader = RetainedView::new(
-                self.owner.clone(),
-                RetainedViewPlan::new(plan, input.clone()).map_err(catalog_error)?,
-            )
-            .map_err(catalog_error)?;
-            reader
-                .views()
+            self.compiler(input)
+                .views(&plan)
                 .map_err(catalog_error)?
-                .validate_directory(&reader.saved().plan.definition.identity, &root)
+                .validate_directory(&plan.definition.identity, &root)
                 .await
                 .map_err(catalog_error)?;
-            let prepared = saved_plan(&reader.saved().plan, &root)?;
+            let prepared = saved_plan(&plan, &root)?;
             if prepared.digest != encoded.digest || prepared.root != encoded.root {
                 return Err(CatalogError::Conflict);
             }
@@ -138,25 +90,12 @@ impl DerivedNamespace for Namespace {
             if !(1..=128).contains(&limit) || after.len() > 4096 {
                 return Err(CatalogError::Invalid);
             }
-            let cache_key = cache::key(binding, directory, after, limit);
-            let cached = cache_key
-                .as_deref()
-                .and_then(|key| self.pages.lock().ok()?.get(key));
-            if let Some(bytes) = cached {
-                // Only this adapter's successful, validated pages can get in.
-                // The lock is released before decoding and before Owner I/O.
-                let result = serde_json::from_slice(&bytes).map_err(|_| CatalogError::Conflict)?;
-                self.check_retained(&binding.input).await?;
-                #[cfg(test)]
-                self.page_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(result);
-            }
-            let reader = self.reader(binding)?;
-            let key = directory_key(&binding.plan, directory)?;
-            let plan = &reader.saved().plan;
-            let page = reader
-                .views()
+            canonical_uuid(&binding.generation_id)?;
+            let plan = decode_plan(&binding.plan)?;
+            let key = directory_key(&plan, &binding.plan.root, directory)?;
+            let compiler = self.compiler(&binding.input);
+            let page = compiler
+                .views(&plan)
                 .map_err(catalog_error)?
                 .page(ViewPageRequest {
                     view: plan.definition.identity.clone(),
@@ -181,43 +120,8 @@ impl DerivedNamespace for Namespace {
             {
                 return Err(CatalogError::Conflict);
             }
-            let bytes = encode(&result, MAX_DERIVED_PAGE_BYTES)?;
-            if let Some(key) = cache_key
-                && let Ok(mut pages) = self.pages.lock()
-            {
-                pages.insert(key, bytes, result.entries.len());
-            }
+            encode(&result, MAX_DERIVED_PAGE_BYTES)?;
             Ok(result)
-        })
-    }
-
-    fn lookup<'a>(
-        &'a self,
-        binding: &'a DerivedBinding,
-        directory: &'a DerivedDirectory,
-        name: &'a str,
-    ) -> DerivedFuture<'a, Option<DerivedEntry>> {
-        Box::pin(async move {
-            if name.is_empty() || name.len() > 255 || name.contains(['/', '\0']) {
-                return Err(CatalogError::Invalid);
-            }
-            let reader = self.reader(binding)?;
-            let key = directory_key(&binding.plan, directory)?;
-            let plan = &reader.saved().plan;
-            reader
-                .views()
-                .map_err(catalog_error)?
-                .lookup(ViewLookupRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: key,
-                    generation: plan.generation.clone(),
-                    name: name.into(),
-                })
-                .await
-                .map_err(catalog_error)?
-                .entry
-                .map(entry)
-                .transpose()
         })
     }
 }
@@ -275,11 +179,14 @@ fn decode_plan(encoded: &DerivedPlan) -> CatalogResult<ViewPlan> {
     Ok(plan)
 }
 
-fn directory_key(plan: &DerivedPlan, encoded: &DerivedDirectory) -> CatalogResult<DirectoryKey> {
-    let root: DirectoryKey = decode(&plan.root.key, MAX_DERIVED_KEY_BYTES)?;
+fn directory_key(
+    plan: &ViewPlan,
+    root: &DerivedDirectory,
+    encoded: &DerivedDirectory,
+) -> CatalogResult<DirectoryKey> {
+    let root: DirectoryKey = decode(&root.key, MAX_DERIVED_KEY_BYTES)?;
     let key: DirectoryKey = decode(&encoded.key, MAX_DERIVED_KEY_BYTES)?;
-    decode_plan(plan)?
-        .validate_descendant(&root, &key)
+    plan.validate_descendant(&root, &key)
         .map_err(catalog_error)?;
     Ok(key)
 }
@@ -338,7 +245,11 @@ fn catalog_error(error: ConnectError) -> CatalogError {
     let mut source = error.source();
     while let Some(cause) = source {
         if let Some(item) = cause.downcast_ref::<ItemError>() {
-            return CatalogError::Item(item.clone());
+            return if *item == ItemError::StaleVersion {
+                CatalogError::StaleDirectory
+            } else {
+                CatalogError::Item(item.clone())
+            };
         }
         source = cause.source();
     }

@@ -20,10 +20,10 @@ pub use weft_core::items::{
     ItemEntry, ItemFile, ItemFilter, ItemList, ItemMutation, ItemMutationResult, ItemOrderTarget,
     ItemPredicate, ItemProperties, ItemPropertyEntry, ItemPropertyFilter, ItemPropertyOperator,
     ItemPropertyOwner, ItemPropertyReadValue, ItemPropertyState, ItemQuery, ItemQueryDepth,
-    ItemQueryOrder, ItemQueryPage, ItemQueryPageRequest, ItemQueryScope, ItemReadPoint,
-    ItemReadVersion, ItemRef, ItemRelationDirection, ItemRelationFilter, ItemRelationMatch,
-    ItemScalar, ItemSchemaIssueList, ItemSortDirection, ItemSpaceKey, ItemSpaceState, ItemSummary,
-    ItemVersion, MAX_ITEM_QUERY_PAGE_BYTES, RetainedItemInput,
+    ItemQueryOrder, ItemQueryPage, ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef,
+    ItemRelationDirection, ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaIssueList,
+    ItemSortDirection, ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion,
+    MAX_ITEM_QUERY_PAGE_BYTES,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
@@ -85,19 +85,9 @@ impl Library {
         &self,
         request: ItemQueryPageRequest,
     ) -> Result<ItemQueryPage, ConnectError> {
-        self.query_page_at(ItemReadPoint::Current, request).await
-    }
-
-    /// Use an existing read point for the entire page; this does not acquire a retainer.
-    pub async fn query_page_at(
-        &self,
-        point: ItemReadPoint,
-        request: ItemQueryPageRequest,
-    ) -> Result<ItemQueryPage, ConnectError> {
         self.client
             .item_query_page(QueryItemPage {
                 space: self.space(),
-                point,
                 request,
             })
             .await

@@ -586,7 +586,7 @@ Diagnostics do not echo the supplied View values.
 
 The management store reserves publication and boundary UUIDv7s once for each
 mount, root occurrence and saved Item. Reopening the same mapping reuses its
-current boundary, retained generation and directory identity.
+current boundary, materialized generation and directory identity.
 Library input changes remain the shared host's refresh responsibility. A changed
 entry name or saved program conflicts with the existing boundary, and an
 unfinished candidate fails explicitly. Omitting `--view` preserves ordinary
@@ -672,7 +672,7 @@ multiple View selections, name/UUID validation and stable publication identities
 The macOS `remote_read_tests` validate both commands with local credential files
 and a loopback socket that records unexpected connections. The
 `mount::tests::offline` contracts use a temporary library to reopen and page
-six retained saved Views (including the selected subdirectories) and exercise
+six saved Views (including selected subdirectories), check multi-parent file identity across cutover and exercise
 real file-host directory pages during and after a failed cold read. Neither
 contract attaches an OS volume or needs media or a NAS.
 The external-CAS subprocess contract uses real SQLite/CAS and normal daemon

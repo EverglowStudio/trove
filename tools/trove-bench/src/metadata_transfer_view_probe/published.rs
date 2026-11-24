@@ -1,5 +1,5 @@
 //! Source-derived expectations for the frozen published Work list.
-//! This module borrows readers; the caller owns retained inputs and all cleanup.
+//! The caller owns the live reader and shuts down its Owner after the probes.
 use crate::{Failure, Result, journal, probe::canonical_digest as digest, source};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -418,7 +418,7 @@ fn check_files(page: &ViewPage, work: &Work, seen: &mut BTreeSet<String>) -> Res
     Ok(())
 }
 
-/// Exercise the supplied current/retained reader without opening another one.
+/// Exercise the caller's version-checked reader over the transfer target.
 /// Root DTOs have source-derived expectations. Expanded DTOs are fully hashed,
 /// with their unverified representation membership/presentation stated explicitly.
 pub async fn run<R: ViewRead>(

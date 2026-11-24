@@ -210,6 +210,120 @@ async fn selected_other_hash_reference_and_compacted_ingest_refuse_without_empty
 }
 
 #[tokio::test]
+async fn a_materialized_mount_file_blocks_release_until_its_rows_are_pruned() {
+    use weft_mount_catalog::{
+        CatalogStore, DerivedBinding, DerivedDirectory, DerivedEntry, DerivedFuture,
+        DerivedInputVersion, DerivedMount, DerivedNamespace, DerivedPage, DerivedPlan,
+        DerivedTarget, MountConfig, OccurrenceId,
+    };
+    struct SingleFile(DerivedEntry);
+    impl DerivedNamespace for SingleFile {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            _: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            Box::pin(async { Ok(plan.clone()) })
+        }
+        fn page<'a>(
+            &'a self,
+            _: &'a DerivedBinding,
+            _: &'a DerivedDirectory,
+            _: &'a str,
+            _: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            Box::pin(async {
+                Ok(DerivedPage {
+                    entries: vec![self.0.clone()],
+                    through: String::new(),
+                    has_more: false,
+                })
+            })
+        }
+    }
+    let f = Fixture::new(RecoveryState::BlobMissing).await;
+    let output = &f.placement.artifact().unwrap().output;
+    let root = f
+        .platform
+        .item_mutate(
+            output.space(),
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::Create {
+                temp_id: "root".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "root".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let catalog = CatalogStore::initialize(&f.platform)
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(std::sync::Arc::new(SingleFile(DerivedEntry {
+            identity: vec![1],
+            name: "published.bin".into(),
+            target: DerivedTarget::File {
+                canonical_item_id: output.item_id.clone(),
+                file: output.file.clone(),
+            },
+        }))));
+    let mount = uuid::Uuid::now_v7().to_string();
+    catalog
+        .create_mount(&MountConfig {
+            mount_id: mount.clone(),
+            space: output.space().clone(),
+            root_item_id: root.created_items["root"].clone(),
+            max_realized_entries: 32,
+        })
+        .await
+        .unwrap();
+    let request = DerivedMount {
+        boundary_id: uuid::Uuid::now_v7().to_string(),
+        parent: OccurrenceId::ROOT,
+        name: "saved".into(),
+        plan: DerivedPlan {
+            format: 1,
+            bytes: vec![1],
+            digest: "ab".repeat(32),
+            root: DerivedDirectory { key: vec![1] },
+        },
+    };
+    let candidate = catalog.begin_derived(&mount, &request).await.unwrap();
+    let next = catalog
+        .complete_derived(&mount, &candidate.binding, &request.plan)
+        .await
+        .unwrap();
+    drop(catalog);
+    let f = f.reopen().await;
+    let result = f
+        .management
+        .begin_prepared_recovery(f.platform.clone(), &f.placement, f.gate().await)
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Evidence("release has a local retention obligation"))
+    ));
+    names(&f, false, true).await;
+    f.unchanged().await;
+
+    let catalog = CatalogStore::open(&f.platform).await.unwrap();
+    assert!(catalog.discard_derived_candidate(&next).await.unwrap());
+    let recovered = f
+        .begin()
+        .await
+        .recover_and_settle(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(recovered.outcome, RecoveryOutcome::Partial);
+    names(&f, false, false).await;
+    f.close().await;
+}
+
+#[tokio::test]
 async fn same_name_replacement_under_held_gate_is_not_unlinked_or_marked_missing() {
     let f = Fixture::new(RecoveryState::BlobMissing).await;
     let tx = f.begin().await;

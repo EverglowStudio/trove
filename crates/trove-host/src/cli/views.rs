@@ -133,7 +133,7 @@ pub(super) async fn publish(
             generation.boundary_id == boundary_id && generation.phase == DerivedPhase::Current
         }) {
             // The host restores and refreshes this exact saved boundary. Calling
-            // publish again would acquire a new retained input and new generation,
+            // publish again would compile the current input and create a new generation,
             // even with an unchanged operation UUID. Read versions may advance;
             // the immutable program and directory identity must still match.
             if current.parent != parent

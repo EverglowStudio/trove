@@ -108,7 +108,6 @@ fn owned(table: &str, path: &Path, resource: &str) -> Result<bool> {
 pub struct Native {
     pub host: Arc<TroveHost>,
     pub mount: Arc<MountHost>,
-    pub namespace: Arc<Namespace>,
     pub options: MountOptions,
     pub path: PathBuf,
     pub info: Option<wire::MountInfo>,
@@ -136,8 +135,7 @@ impl Native {
             options.filesystem_type.as_str() == "weftvq3",
             "production type forbidden",
         )?;
-        let namespace = Arc::new(Namespace::new(host.files().owner()));
-        options.derived_namespace = Some(namespace.clone());
+        options.derived_namespace = Some(Arc::new(Namespace::new(host.files().owner())));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let token = trove_core::capability_token()?;
@@ -173,7 +171,6 @@ impl Native {
         Ok(Self {
             host,
             mount,
-            namespace,
             options,
             path,
             info: None,
@@ -236,14 +233,19 @@ impl Native {
     }
 
     pub async fn root(&self, generation: &DerivedGeneration) -> Result<GenerationRootRef> {
-        Ok(self
-            .catalog()
-            .await?
-            .generation_root(
-                &self.options.catalog.mount_id,
-                &generation.binding.generation_id,
-            )
-            .await?)
+        let catalog = self.catalog().await?;
+        let mount = &self.options.catalog.mount_id;
+        let mut root = catalog
+            .generation_root(mount, &generation.binding.generation_id)
+            .await?;
+        root.root = catalog
+            .lookup(mount, generation.parent, &generation.name)
+            .await?;
+        check(
+            root.root.canonical_item_id == generation.binding.generation_id,
+            "public directory generation differs",
+        )?;
+        Ok(root)
     }
 
     pub fn target(&self, root: &GenerationRootRef) -> Result<wire::ItemRequest> {
@@ -480,7 +482,7 @@ pub async fn run(case: Case) -> Result<()> {
         native =
             Some(Native::new(reopened.clone(), saved.options.clone(), path.clone(), false).await?);
         let mounted = native.as_mut().ok_or("reopened native host missing")?;
-        // Verify the exact saved bytes and token before attach can run maintenance.
+        // Verify the exact saved definition and input version before attach can run maintenance.
         for expected in &saved.generations {
             let actual = mounted.current(&expected.name).await?;
             check(

@@ -4384,6 +4384,7 @@ dependencies = [
  "weft-core",
  "weft-host-logging",
  "weft-ingest",
+ "weft-mount-catalog",
  "weft-plugin-host",
  "weft-plugin-sdk",
  "weft-storage",

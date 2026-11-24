@@ -12,7 +12,7 @@ use trove_core::library::{
     *,
 };
 use weft_core::{
-    ConnectError, ErrorCode,
+    ErrorCode,
     client::Client,
     items::{
         ItemPropertyMutation, ItemPropertyValue, ItemRelationDefinition, ItemSchemaCardinality,

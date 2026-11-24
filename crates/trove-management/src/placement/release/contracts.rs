@@ -180,7 +180,6 @@ fn selected_other_space_and_tombstones_are_not_self_exemptions() {
         verified_bytes: 32,
     };
     let set = ItemFileObligations {
-        retained: false,
         hash: file.file.hash.clone(),
         items: vec![ItemHashReference {
             space: file.space().clone(),
@@ -193,12 +192,6 @@ fn selected_other_space_and_tombstones_are_not_self_exemptions() {
         }],
     };
     assert_eq!(obligations::check_items(file, &set), Ok(()));
-    let mut retained = set.clone();
-    retained.retained = true;
-    assert_eq!(
-        obligations::check_items(file, &retained),
-        Err(Refusal::LocalRetention)
-    );
     let mut changed = set.clone();
     changed.local[0].local.selected = true;
     assert_eq!(

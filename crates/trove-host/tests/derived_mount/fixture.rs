@@ -302,7 +302,7 @@ impl Unit {
     pub fn delete_mutations(&self) -> [ItemMutation; 2] {
         // The Artifact->File edge owns a live display-unit Ref to this Work.
         // Unlink that exact binding in the same command as the Work tombstone;
-        // retained input must still expose both old facts after this deletion.
+        // materialized generation must still expose both old facts after this deletion.
         [
             ItemMutation::Unlink {
                 edge_id: self.binding.clone(),

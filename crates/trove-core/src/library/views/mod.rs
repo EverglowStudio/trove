@@ -2,6 +2,8 @@
 //! their directory namespaces remain read-only for CLI/UI and mount consumers.
 mod backend;
 mod calendar;
+#[cfg(not(target_arch = "wasm32"))]
+mod compiler;
 mod executor;
 mod file_names;
 mod lower;
@@ -11,12 +13,10 @@ pub mod presets;
 mod query;
 pub mod read;
 mod readable_names;
-#[cfg(not(target_arch = "wasm32"))]
-mod retained;
 pub mod saved;
 mod types;
 #[cfg(not(target_arch = "wasm32"))]
-pub use retained::{RetainedView, RetainedViewPlan, RetainedViewRead};
+pub use compiler::ViewCompiler;
 
 pub use executor::{Views, validate_components};
 pub use plan::{ViewPlan, split_group};

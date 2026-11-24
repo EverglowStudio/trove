@@ -167,7 +167,7 @@ async fn native_source_tree_fixture() {
             .collect::<BTreeSet<_>>(),
         BTreeSet::from(["imported-files", "imported-files (2)"])
     );
-    let mut retained_directory = None;
+    let mut moved_directory = None;
     for namespace in namespaces {
         assert_eq!(
             boxed_fixture(|| views.lookup(ViewLookupRequest {
@@ -299,7 +299,7 @@ async fn native_source_tree_fixture() {
             if namespace == &v && components == &vec!["original".to_string(), component.clone()])
         );
         let mut sources = if v == ids["v1"] {
-            retained_directory = Some(nested_key.clone());
+            moved_directory = Some(nested_key.clone());
             vec![ids["s1"].clone(), ids["s2"].clone(), ids["s4"].clone()]
         } else {
             assert_eq!(v, ids["v2"]);
@@ -353,41 +353,7 @@ async fn native_source_tree_fixture() {
             );
         }
     }
-    let key = retained_directory.unwrap();
-    let before = page(&views, &plan, key.clone(), String::new(), 128).await;
-    let space = library.space();
-    let input = owner
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store
-                    .item_retain_current(&space, "source-tree-fixture")
-                    .await
-                    .map_err(|e| {
-                        weft_core::ConnectError::failed_precondition("fixture retain")
-                            .with_source(e)
-                    })
-            })
-        })
-        .await
-        .unwrap();
-    let saved = RetainedViewPlan::new(plan.clone(), input.clone()).unwrap();
-    let retained = RetainedView::new(owner.clone(), saved.clone()).unwrap();
-    let retained_first = {
-        let reader = retained.views().unwrap();
-        boxed_fixture(|| {
-            reader.page(ViewPageRequest {
-                view: plan.definition.identity.clone(),
-                directory: key.clone(),
-                generation: Some(plan.generation.clone()),
-                after: String::new(),
-                limit: 1,
-            })
-        })
-        .await
-        .unwrap()
-    };
-    assert_eq!(retained_first.entries.len(), 1);
-    assert!(retained_first.has_more);
+    let key = moved_directory.unwrap();
     library
         .apply(
             "source-moved".into(),
@@ -412,41 +378,6 @@ async fn native_source_tree_fixture() {
         )
         .await
         .unwrap();
-    let reader = retained.views().unwrap();
-    for leaf in &before.entries {
-        assert_eq!(
-            boxed_fixture(|| reader.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: key.clone(),
-                generation: plan.generation.clone(),
-                name: leaf.name.clone(),
-            }))
-            .await
-            .unwrap()
-            .entry,
-            Some(leaf.clone())
-        );
-    }
-    let continuation = ViewPageRequest {
-        view: plan.definition.identity.clone(),
-        directory: key.clone(),
-        generation: Some(plan.generation.clone()),
-        after: retained_first.through.clone(),
-        limit: 2,
-    };
-    let retained_rest = boxed_fixture(|| reader.page(continuation.clone()))
-        .await
-        .unwrap();
-    assert_eq!(retained_rest.entries.len(), 2);
-    assert!(!retained_rest.has_more);
-    assert_eq!(
-        [
-            retained_first.entries.clone(),
-            retained_rest.entries.clone()
-        ]
-        .concat(),
-        before.entries
-    );
     let mut parent = key.clone();
     let GroupValue::SourcePath { components, .. } = &mut parent.groups.last_mut().unwrap().value
     else {
@@ -460,17 +391,6 @@ async fn native_source_tree_fixture() {
         generation: plan.generation.clone(),
         name,
     };
-    assert_eq!(
-        directory(
-            boxed_fixture(|| reader.lookup(lookup.clone()))
-                .await
-                .unwrap()
-                .entry
-                .as_ref()
-                .unwrap()
-        ),
-        key
-    );
     let current = views.open(&plan.definition.identity).await.unwrap();
     assert!(
         boxed_fixture(|| views.lookup(ViewLookupRequest {
@@ -482,21 +402,9 @@ async fn native_source_tree_fixture() {
         .entry
         .is_none()
     );
-    assert_eq!(
-        boxed_fixture(|| reader.page(ViewPageRequest {
-            view: plan.definition.identity.clone(),
-            directory: key.clone(),
-            generation: Some(plan.generation.clone()),
-            after: String::new(),
-            limit: 128
-        }))
-        .await
-        .unwrap(),
-        before
-    );
     // Two namespaces are visible, but their indexed *global* title bucket
     // can still exceed 128 due to unrelated Items. The page must fail exactly
-    // like cold lookup; the retained generation still has only two candidates.
+    // like cold lookup.
     library
         .apply(
             "unrelated-namespace-titles".into(),
@@ -541,98 +449,7 @@ async fn native_source_tree_fixture() {
         .code,
         weft_core::ErrorCode::ResourceExhausted
     );
-    assert_eq!(
-        boxed_fixture(|| reader.page(ViewPageRequest {
-            generation: Some(plan.generation.clone()),
-            ..request
-        }))
-        .await
-        .unwrap(),
-        complete_namespaces
-    );
-    drop(reader);
-    drop(retained);
     drop(views);
     drop(library);
     owner.close().await.unwrap();
-    let reopened = Owner::open(&db).await.unwrap();
-    let retained = RetainedView::new(reopened.clone(), saved).unwrap();
-    let reader = retained.views().unwrap();
-    for leaf in &before.entries {
-        assert_eq!(
-            boxed_fixture(|| reader.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: key.clone(),
-                generation: plan.generation.clone(),
-                name: leaf.name.clone(),
-            }))
-            .await
-            .unwrap()
-            .entry,
-            Some(leaf.clone())
-        );
-    }
-    assert_eq!(
-        boxed_fixture(|| reader.page(continuation)).await.unwrap(),
-        retained_rest
-    );
-    // Reopening must not depend on a previously populated name cache.
-    assert_eq!(
-        directory(
-            boxed_fixture(|| reader.lookup(lookup))
-                .await
-                .unwrap()
-                .entry
-                .as_ref()
-                .unwrap()
-        ),
-        key
-    );
-    let mut root = parent.clone();
-    let GroupValue::SourcePath { components, .. } = &mut root.groups.last_mut().unwrap().value
-    else {
-        panic!("expected Source namespace key");
-    };
-    components.clear();
-    assert_eq!(
-        directory(
-            boxed_fixture(|| reader.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: root,
-                generation: plan.generation.clone(),
-                name: "original".into(),
-            }))
-            .await
-            .unwrap()
-            .entry
-            .as_ref()
-            .unwrap()
-        ),
-        parent
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.page(ViewPageRequest {
-            view: plan.definition.identity.clone(),
-            directory: key,
-            generation: Some(plan.generation.clone()),
-            after: String::new(),
-            limit: 128,
-        }))
-        .await
-        .unwrap(),
-        before
-    );
-    drop(reader);
-    drop(retained);
-    reopened
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store.item_release_retained(&input).await.map_err(|e| {
-                    weft_core::ConnectError::failed_precondition("fixture release").with_source(e)
-                })
-            })
-        })
-        .await
-        .unwrap();
-    reopened.close().await.unwrap();
 }

@@ -1,4 +1,4 @@
-//! Real built-in plans, retained lazy members, native cutovers and failure signals.
+//! Real built-in plans, immutable materialized members, native cutovers and failure signals.
 use super::{
     Result, check,
     fixture::{self, Fixture, Selection, Unit},
@@ -25,8 +25,8 @@ use trove_core::library::{
 use trove_host::mount::derived::{self, Publication};
 use weft_mount_bridge::{self as wire, MountService};
 use weft_mount_catalog::{
-    CatalogError, DerivedGeneration, DerivedNamespace, DerivedTarget, DirectorySource,
-    GenerationPublicationPhase, GenerationRootRef, OccurrenceId,
+    CatalogError, DerivedGeneration, DirectorySource, EntryKind, GenerationPublicationPhase,
+    GenerationRootRef, OccurrenceId,
 };
 
 pub struct Prepared {
@@ -129,8 +129,8 @@ pub async fn publish(
         publication.phase == GenerationPublicationPhase::Settled
             && publication.receipt.is_some()
             && !publication.recovered
-            && publication.request.next.nodes == 0,
-        "product publication was not a settled one-root lazy generation",
+            && publication.request.next.nodes > 0,
+        "product publication was not a settled materialized generation",
     )?;
     let timing = publication
         .execution
@@ -158,7 +158,7 @@ pub async fn publish(
     record(
         run,
         "product-publication",
-        json!({"name":name,"generation":current.binding.generation_id,"retention":current.binding.input.retention_id,"plan_digest":current.binding.plan.digest,"lazy_root_nodes":publication.request.next.nodes,"execution":publication.execution}),
+        json!({"name":name,"generation":current.binding.generation_id,"input":current.binding.input,"plan_digest":current.binding.plan.digest,"materialized_entries":publication.request.next.nodes,"execution":publication.execution}),
     )?;
     Ok(current)
 }
@@ -427,22 +427,21 @@ async fn one_owner(native: &Native, current: &DerivedGeneration, work_name: &str
     let catalog = native.catalog().await?;
     let root = native.root(current).await?;
     let child = catalog
-        .applied_lookup(
+        .lookup(
             &native.options.catalog.mount_id,
             root.root.occurrence_id,
             work_name,
         )
-        .await?
-        .ok_or("realized work directory absent")?;
+        .await?;
     match catalog
         .directory_source(&native.options.catalog.mount_id, child.occurrence_id)
         .await?
     {
-        DirectorySource::Derived { binding, .. } => check(
-            *binding == current.binding,
-            "lazy descendant acquired or changed its generation token",
+        DirectorySource::Derived { generation_id } => check(
+            generation_id == current.binding.generation_id,
+            "materialized descendant belongs to another generation",
         ),
-        DirectorySource::Current => Err("lazy descendant fell back to current input".into()),
+        DirectorySource::Current => Err("expected a materialized descendant".into()),
     }
 }
 
@@ -461,21 +460,6 @@ pub async fn exercise(
     let deleted = fixture::work_entry(&old_native_entries, &prepared.units[798])?.clone();
     let old_native_root = native.root(&old_native).await?;
     let native_lease = native.begin(&old_native_root).await?;
-    for name in [&renamed.name, &deleted.name] {
-        check(
-            native
-                .catalog()
-                .await?
-                .applied_lookup(
-                    &native.options.catalog.mount_id,
-                    old_native_root.root.occurrence_id,
-                    name,
-                )
-                .await?
-                .is_none(),
-            "old member was already realized before the mutation",
-        )?;
-    }
     let first_work = fixture::work_entry(&old_layout.works, &prepared.units[0])?.clone();
     let first_file =
         fixture::file_entry(&fixture.library, &old_layout.selection, &first_work).await?;
@@ -511,42 +495,37 @@ pub async fn exercise(
     let new_native_entries = fixture::entries(&fixture.library, &new_native).await?;
     let changed = fixture::work_entry(&new_native_entries, &prepared.units[797])?;
     settle(native, &["stable-list", "native"], &list800.selection).await?;
+    let catalog = native.catalog().await?;
+    let mount_id = &native.options.catalog.mount_id;
+    let parent = old_native_root.root.occurrence_id;
+    let activation = parent.0.to_string();
     for entry in [&renamed, &deleted] {
-        let found = native
-            .namespace
-            .lookup(
-                &old_native.binding,
-                &old_native.binding.plan.root,
-                &entry.name,
-            )
-            .await?
-            .ok_or("unvisited old member disappeared from retained input")?;
-        let DerivedTarget::Directory(directory) = found.target else {
-            return Err("old member is not a directory".into());
-        };
-        let leaves = native
-            .namespace
-            .page(&old_native.binding, &directory, "", 2)
+        let found = catalog
+            .lookup_with_generation(mount_id, parent, &entry.name, Some(&activation))
+            .await?;
+        check(
+            found.kind == EntryKind::Directory,
+            "old member is not a directory",
+        )?;
+        let leaves = catalog
+            .page_with_generation(mount_id, found.occurrence_id, "", 2, Some(&activation))
             .await?;
         check(
             leaves.entries.len() == 1 && !leaves.has_more,
             "old unvisited descendant lost its binding",
         )?;
         check(
-            matches!(&leaves.entries[0].target, DerivedTarget::File { file, .. } if file == fixture.old_file.file.as_ref().unwrap()),
-            "old unvisited file used current content metadata",
+            leaves.entries[0].file.as_ref() == fixture.old_file.file.as_ref(),
+            "old file metadata changed after refresh",
         )?;
     }
     check(
-        native
-            .namespace
-            .lookup(
-                &old_native.binding,
-                &old_native.binding.plan.root,
-                &changed.name,
-            )
-            .await?
-            .is_none(),
+        matches!(
+            catalog
+                .lookup_with_generation(mount_id, parent, &changed.name, Some(&activation))
+                .await,
+            Err(CatalogError::NotFound)
+        ),
         "old negative lookup consulted current title",
     )?;
     let new_member = new_native_entries
@@ -558,21 +537,18 @@ pub async fn exercise(
         })
         .ok_or("new fixture member missing")?;
     check(
-        native
-            .namespace
-            .lookup(
-                &old_native.binding,
-                &old_native.binding.plan.root,
-                &new_member.name,
-            )
-            .await?
-            .is_none(),
+        matches!(
+            catalog
+                .lookup_with_generation(mount_id, parent, &new_member.name, Some(&activation))
+                .await,
+            Err(CatalogError::NotFound)
+        ),
         "old negative lookup admitted a new live member",
     )?;
     record(
         run,
-        "unvisited-retained",
-        json!({"updated_old_member":true,"deleted_old_member":true,"new_title_negative":true,"new_member_negative":true,"original_file_metadata":true,"same_retention":old_native.binding.input.retention_id}),
+        "unvisited-materialized",
+        json!({"updated_old_member":true,"deleted_old_member":true,"new_title_negative":true,"new_member_negative":true,"original_file_metadata":true,"old_generation":old_native.binding.generation_id}),
     )?;
     native.end(native_lease).await?;
     finish_enumeration(native, held_enumeration, run).await?;
@@ -711,13 +687,20 @@ pub async fn exercise_failure(
         native.current("failure").await?.binding == current.binding,
         "failed candidate replaced current generation",
     )?;
-    let retained = native
-        .namespace
-        .page(&current.binding, &current.binding.plan.root, "", 2)
+    let root = native.root(&current).await?;
+    let page = native
+        .catalog()
+        .await?
+        .page(
+            &native.options.catalog.mount_id,
+            root.root.occurrence_id,
+            "",
+            2,
+        )
         .await?;
     check(
-        retained.entries.len() == 1 && !retained.has_more && retained.entries[0].name == leaf.name,
-        "failed candidate invalidated the actual retained current reader",
+        page.entries.len() == 1 && !page.has_more && page.entries[0].name == leaf.name,
+        "failed candidate changed current materialized entries",
     )?;
     read_exact(native.path.join(&relative), fixture::OLD).await?;
     let listing = native.path.join("failure");
@@ -775,7 +758,7 @@ pub async fn exercise_failure(
     })
 }
 
-async fn retained_owners(native: &Native) -> Result<i64> {
+async fn materialized_entries(native: &Native) -> Result<i64> {
     use weft_storage::sea_orm::{
         ConnectionTrait,
         sea_query::{Alias, Expr, ExprTrait, Query},
@@ -786,14 +769,15 @@ async fn retained_owners(native: &Native) -> Result<i64> {
         .query_one(
             &Query::select()
                 .expr_as(
-                    Expr::col(Alias::new("retention_id")).count(),
+                    Expr::col(Alias::new("child_inode")).count(),
                     Alias::new("n"),
                 )
-                .from(Alias::new("weft_item_retainer"))
+                .from(Alias::new("weft_mount_vfs_entry"))
+                .and_where(Expr::col(Alias::new("mount_id")).eq(&native.options.catalog.mount_id))
                 .to_owned(),
         )
         .await?
-        .ok_or("retained owner count absent")?;
+        .ok_or("mount entry count absent")?;
     Ok(row.try_get("", "n")?)
 }
 
@@ -819,7 +803,7 @@ async fn first_conflict_and_version(
     };
     let collision = native.path.join("versioned");
     tokio::task::spawn_blocking(move || std::fs::create_dir(collision)).await??;
-    let owners = retained_owners(native).await?;
+    let entries = materialized_entries(native).await?;
     let failed = derived::publish(&native.mount, request(selection.plan.clone())).await;
     check(
         matches!(
@@ -829,8 +813,8 @@ async fn first_conflict_and_version(
         "first name conflict was not a retryable product rejection",
     )?;
     check(
-        retained_owners(native).await? == owners,
-        "failed first publish leaked its durable owner",
+        materialized_entries(native).await? == entries,
+        "failed first publish left materialized entries",
     )?;
     let catalog = native.catalog().await?;
     check(
@@ -851,7 +835,7 @@ async fn first_conflict_and_version(
         run,
         "first-publication-conflict",
         json!({
-            "typed_conflict":true,"owner_released":true,"candidate_absent":true,"intent_absent":true
+            "typed_conflict":true,"entries_pruned":true,"candidate_absent":true,"intent_absent":true
         }),
     )?;
     let collision = native.path.join("versioned");
@@ -884,9 +868,11 @@ async fn first_conflict_and_version(
         first.has_more && !first.through.is_empty(),
         "v1 needs a held continuation",
     )?;
-    let old_page = native
-        .namespace
-        .page(&current.binding, &current.binding.plan.root, "", 128)
+    let mount_id = &native.options.catalog.mount_id;
+    let old_parent = old_root.root.occurrence_id;
+    let activation = old_parent.0.to_string();
+    let old_page = catalog
+        .page_with_generation(mount_id, old_parent, "", 128, Some(&activation))
         .await?;
     check(
         old_page.entries.len() == 2 && !old_page.has_more,
@@ -899,11 +885,7 @@ async fn first_conflict_and_version(
         .collect();
     let old_name = &old_page.entries[0].name;
     check(
-        native
-            .namespace
-            .lookup(&current.binding, &current.binding.plan.root, old_name)
-            .await?
-            == Some(old_page.entries[0].clone()),
+        catalog.lookup(mount_id, old_parent, old_name).await? == old_page.entries[0],
         "v1 lookup differs before v2",
     )?;
     let mut definition = selection.plan.definition.clone();
@@ -943,7 +925,7 @@ async fn first_conflict_and_version(
             && new_root.root.native_incarnation != old_root.root.native_incarnation,
         "v2 replaced the stable boundary identity or kept the wrong plan",
     )?;
-    let DirectorySource::Derived { binding, .. } = catalog
+    let DirectorySource::Derived { generation_id } = catalog
         .directory_source(
             &native.options.catalog.mount_id,
             new_root.root.occurrence_id,
@@ -953,24 +935,22 @@ async fn first_conflict_and_version(
         return Err("v2 is not a derived source".into());
     };
     check(
-        *binding == current2.binding,
+        generation_id == current2.binding.generation_id,
         "new calls are not bound to v2",
     )?;
     check(
-        native
-            .namespace
-            .page(&current.binding, &current.binding.plan.root, "", 128)
+        catalog
+            .page_with_generation(mount_id, old_parent, "", 128, Some(&activation))
             .await?
             == old_page,
         "admitted v1 reader rebound to v2",
     )?;
     check(
-        native
-            .namespace
-            .lookup(&current.binding, &current.binding.plan.root, old_name)
+        catalog
+            .lookup_with_generation(mount_id, old_parent, old_name, Some(&activation))
             .await?
-            == Some(old_page.entries[0].clone()),
-        "admitted v1 lookup lost its saved plan",
+            == old_page.entries[0],
+        "admitted v1 lookup lost its materialized member",
     )?;
     let stale = native
         .mount
@@ -1014,7 +994,7 @@ async fn first_conflict_and_version(
         run,
         "first-conflict-and-version",
         json!({"same_boundary_retry":true,
-        "failed_owner_released":true,"v2_plan":current2.binding.plan.digest,
+        "failed_entries_pruned":true,"v2_plan":current2.binding.plan.digest,
         "stable_file_id":new_root.root.file_id.0,"old_cursor_stale":true,"old_lease_drained":true}),
     )?;
     Ok((current2, names))

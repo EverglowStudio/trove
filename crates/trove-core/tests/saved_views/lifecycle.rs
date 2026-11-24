@@ -369,7 +369,7 @@ async fn crud_lifecycle() {
 }
 
 #[tokio::test]
-async fn saved_work_pages_keep_binding_identity_and_retained_unvisited_children_after_reopen() {
+async fn saved_work_pages_keep_binding_identity_and_reject_a_changed_generation() {
     boxed_fixture(paging_lifecycle).await;
 }
 
@@ -508,63 +508,7 @@ async fn paging_lifecycle() {
         .entry,
         Some(rest.entries[1].clone())
     );
-    let unopened_child = directory(
-        entries
-            .iter()
-            .find(|entry| work_id(entry) == ids["tie-a"])
-            .unwrap(),
-    );
-    let space = library.space();
-    let input = owner
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store
-                    .item_retain_current(&space, "saved-view-fixture")
-                    .await
-                    .map_err(|_| ConnectError::failed_precondition("retain fixture"))
-            })
-        })
-        .await
-        .unwrap();
-    let retained_plan = RetainedViewPlan::new(plan.clone(), input.clone()).unwrap();
-    let retained = RetainedView::new(owner.clone(), retained_plan.clone()).unwrap();
-    let reader = retained.views().unwrap();
     let root_request = request(&plan, plan.root.clone(), String::new(), 2);
-    let old_root = boxed_fixture(|| reader.page(root_request.clone()))
-        .await
-        .unwrap();
-    let retained_first =
-        boxed_fixture(|| reader.page(request(&plan, files.clone(), String::new(), 128)))
-            .await
-            .unwrap();
-    // Identical page contents have read-point-specific cursors, even while the
-    // retained input shares the current physical source. Neither is transferable.
-    assert_ne!(retained_first.through, first.through);
-    assert_eq!(
-        retained_first,
-        ViewPage {
-            through: retained_first.through.clone(),
-            ..first.clone()
-        }
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.page(request(&plan, files.clone(), first.through.clone(), 128)))
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Aborted
-    );
-    assert_eq!(
-        boxed_fixture(|| saved.page(
-            item_id.clone(),
-            request(&plan, files.clone(), retained_first.through.clone(), 128),
-        ))
-        .await
-        .unwrap_err()
-        .code,
-        ErrorCode::Aborted
-    );
-
     library
         .apply(
             "live-edit".into(),
@@ -615,31 +559,6 @@ async fn paging_lifecycle() {
         .entries
         .is_empty()
     );
-    assert_eq!(
-        boxed_fixture(|| reader.page(root_request.clone()))
-            .await
-            .unwrap(),
-        old_root
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.page(request(&plan, files.clone(), String::new(), 128)))
-            .await
-            .unwrap(),
-        retained_first
-    );
-    // Continue the pre-edit retained cursor after the backing source switches to
-    // history. All 130 original bindings remain covered by these exact pages.
-    let retained_rest = boxed_fixture(|| {
-        reader.page(request(
-            &plan,
-            files.clone(),
-            retained_first.through.clone(),
-            128,
-        ))
-    })
-    .await
-    .unwrap();
-    assert_eq!(retained_rest, rest);
     saved
         .set_enabled("disable".into(), None, item_id.clone(), false)
         .await
@@ -675,15 +594,6 @@ async fn paging_lifecycle() {
         saved.open(item_id.clone()).await.unwrap().generation.plan,
         plan.generation.plan
     );
-    assert_eq!(
-        boxed_fixture(|| reader.page(root_request.clone()))
-            .await
-            .unwrap(),
-        old_root
-    );
-    let bytes = serde_json::to_vec(&retained_plan).unwrap();
-    drop(reader);
-    drop(retained);
     drop(saved);
     drop(library);
     owner.close().await.unwrap();
@@ -707,99 +617,6 @@ async fn paging_lifecycle() {
             .unwrap()
             .enabled
     );
-    let retained =
-        RetainedView::new(owner.clone(), RetainedViewPlan::from_json(&bytes).unwrap()).unwrap();
-    let reader = retained.views().unwrap();
-    assert_eq!(
-        boxed_fixture(|| reader.page(root_request.clone()))
-            .await
-            .unwrap(),
-        old_root
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.page(request(&plan, files.clone(), String::new(), 128)))
-            .await
-            .unwrap(),
-        retained_first
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.page(request(&plan, files, retained_first.through, 128)))
-            .await
-            .unwrap(),
-        retained_rest
-    );
-    // Resolve a retained filename before this child has ever been listed.
-    let cold_child = boxed_fixture(|| {
-        reader.lookup(ViewLookupRequest {
-            view: definition.identity.clone(),
-            directory: unopened_child.clone(),
-            generation: plan.generation.clone(),
-            name: "original.jpg".into(),
-        })
-    })
-    .await
-    .unwrap()
-    .entry
-    .unwrap();
-    assert_eq!(cold_child.name, "original.jpg");
-    // This child was never visited before the live edit or database reopen.
-    let child =
-        boxed_fixture(|| reader.page(request(&plan, unopened_child.clone(), String::new(), 128)))
-            .await
-            .unwrap();
-    assert_eq!(child.entries.len(), 1);
-    assert_eq!(child.entries[0], cold_child);
-    assert!(child.read_only);
-    match &child.entries[0].identity {
-        EntryIdentity::Representation {
-            work,
-            binding,
-            file,
-            ..
-        } => {
-            assert_eq!(work, &ids["tie-a"]);
-            assert_eq!(file, &ids["file"]);
-            assert!(!bindings.contains(binding));
-        }
-        _ => panic!("expected independent retained binding"),
-    }
-    assert_eq!(
-        boxed_fixture(|| reader.lookup(ViewLookupRequest {
-            view: definition.identity.clone(),
-            directory: unopened_child,
-            generation: plan.generation.clone(),
-            name: child.entries[0].name.clone(),
-        }))
-        .await
-        .unwrap()
-        .entry,
-        Some(child.entries[0].clone())
-    );
-    library
-        .saved_views()
-        .remove("remove".into(), None, item_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        boxed_fixture(|| reader.page(root_request.clone()))
-            .await
-            .unwrap(),
-        old_root
-    );
-    owner
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store
-                    .item_release_retained(&input)
-                    .await
-                    .map_err(|_| ConnectError::failed_precondition("release fixture"))
-            })
-        })
-        .await
-        .unwrap();
-    assert!(boxed_fixture(|| reader.page(root_request)).await.is_err());
-    drop(reader);
-    drop(retained);
     drop(library);
     owner.close().await.unwrap();
 }

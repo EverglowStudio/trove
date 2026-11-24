@@ -78,7 +78,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
     pub async fn open(&self, view: &ViewRef) -> Result<ViewPlan, ConnectError> {
         if let Some(plan) = &self.saved {
             if *view != plan.definition.identity {
-                return Err(plan::invalid("view differs from retained plan"));
+                return Err(plan::invalid("view differs from saved plan"));
             }
             plan.check_read_state(&self.reader.state().await?)?;
             return Ok(plan.clone());

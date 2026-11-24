@@ -72,8 +72,7 @@ impl ViewPlan {
         })
     }
 
-    /// Bind this exact saved definition to a host-acquired input. This does not
-    /// acquire a token, read current state, or recompile the live query registry.
+    /// Bind the saved definition to the version used for compilation.
     pub fn with_input_version(
         &self,
         space: &crate::library::ItemSpaceKey,
@@ -82,7 +81,7 @@ impl ViewPlan {
         self.validate_saved()?;
         version
             .validate()
-            .map_err(|_| invalid("invalid retained input version"))?;
+            .map_err(|_| invalid("invalid input version"))?;
         if *space != self.root.library {
             return Err(invalid("input belongs to another view library"));
         }
@@ -114,7 +113,7 @@ impl ViewPlan {
         Ok(())
     }
 
-    /// Shared validation/hash for live, saved, and retained plans. The hash
+    /// Shared validation/hash for live and saved plans. The hash
     /// covers only the exact program, independently of its input version.
     pub(crate) fn compiled_hash(
         definition: &ViewDefinition,
@@ -267,7 +266,7 @@ pub(crate) fn child_key(
 /// Unknown has no year/month/day subdivisions. Its selected-member constraint
 /// remains on the consumed calendar binding, while its visible directory opens
 /// the first non-calendar operation. Key construction and resolution share this
-/// traversal so a cold/retained lookup cannot request Month(parent=Unknown).
+/// traversal so an exact lookup cannot request Month(parent=Unknown).
 pub(crate) fn group_next<'a>(mut next: &'a Node, value: &GroupValue) -> &'a Node {
     if matches!(
         value,

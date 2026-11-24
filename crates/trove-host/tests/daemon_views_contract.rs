@@ -34,8 +34,9 @@ use trove_core::library::{
     },
 };
 use trove_host::{Config, Error, Result, TroveHost};
+use weft_mount_catalog::DerivedInputVersion;
 use weft_mount_catalog::{CatalogStore, DerivedPhase, FileId, OccurrenceId};
-use weft_storage::items::{ItemReadVersion, RetainedItemInput};
+use weft_storage::items::ItemReadVersion;
 
 const SAMPLE: &[u8] = b"Trove saved View actual daemon/FSKit bytes\n";
 const NAMES: [&str; 3] = ["文件库", "评分影片", "sample.txt"];
@@ -397,7 +398,7 @@ struct Boundary {
     boundary: String,
     parent: OccurrenceId,
     generation: String,
-    input: RetainedItemInput,
+    input: DerivedInputVersion,
     digest: String,
     root_occurrence: OccurrenceId,
     root_file: FileId,
@@ -474,7 +475,7 @@ async fn snapshot(
                             app_id: "trove".into(),
                             workspace_id: fixture.workspace.clone(),
                         },
-                "publication retained a different metadata input",
+                "publication used a different metadata version",
             )?;
             let saved_root = catalog
                 .generation_root(&fixture.mount_id, &generation.binding.generation_id)
@@ -486,14 +487,22 @@ async fn snapshot(
                     && saved_root.name == generation.name,
                 "generation root differs from its publication boundary",
             )?;
+            let published = catalog
+                .lookup(&fixture.mount_id, generation.parent, &generation.name)
+                .await
+                .map_err(weft_file_host::Error::from)?;
+            check(
+                published.canonical_item_id == generation.binding.generation_id,
+                "published directory selected a different generation",
+            )?;
             let binding = Boundary {
                 boundary: generation.boundary_id.clone(),
                 parent: generation.parent,
                 generation: generation.binding.generation_id.clone(),
                 input: generation.binding.input.clone(),
                 digest: generation.binding.plan.digest.clone(),
-                root_occurrence: saved_root.root.occurrence_id,
-                root_file: saved_root.root.file_id,
+                root_occurrence: published.occurrence_id,
+                root_file: published.file_id,
             };
             check(
                 boundaries

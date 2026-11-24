@@ -478,7 +478,7 @@ async fn main() -> ExitCode {
     let mut resources = Resources::default();
     let mut report = json!({"schema_version":1, "suite":"metadata_view_probe", "samples":args.samples, "warmup":args.warmup,
         "cache_boundary":"opened connection; no OS cache cold claim", "timing_boundary":"public call only",
-        "readpoint":{"kind":"current", "retained_pin":"not_acquired", "lease":"not_acquired"}, "views_complete_explain":"unknown", "actual_scan_counts":"unknown", "peak_rss":"unknown", "storage_bytes":"unknown", "cases":[]});
+        "readpoint":{"kind":"current", "version":null}, "views_complete_explain":"unknown", "actual_scan_counts":"unknown", "peak_rss":"unknown", "storage_bytes":"unknown", "cases":[]});
     let operation = tokio::select! {
         result = execute(&args, &mut resources, &mut report) => result,
         _ = tokio::signal::ctrl_c() => Err(Failure("cancelled")),

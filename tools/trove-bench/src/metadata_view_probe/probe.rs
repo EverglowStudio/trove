@@ -452,48 +452,6 @@ struct Case {
     error: Option<&'static str>,
 }
 
-/// Only the example caller owns the token. All direct SourceChildren requests
-/// use the same read point as Views and its hydration.
-pub enum SourceRead {
-    Current(Client),
-    Retained {
-        owner: Arc<Owner>,
-        input: RetainedItemInput,
-    },
-}
-
-impl SourceRead {
-    async fn children(&self, request: SourceChildren) -> Result<ItemSourceChildrenPage> {
-        match self {
-            Self::Current(client) => client
-                .item_source_children(request)
-                .await
-                .map_err(|_| Failure("source_children")),
-            Self::Retained { owner, input } => {
-                if request.space != input.space || request.request.expected != input.version {
-                    return Err(Failure("retained_source_binding"));
-                }
-                let point = ItemReadPoint::Retained(input.clone());
-                owner
-                    .storage(move |store| {
-                        Box::pin(async move {
-                            store
-                                .item_source_children_at(&request.space, &point, &request.request)
-                                .await
-                                .map_err(|_| {
-                                    weft_core::ConnectError::failed_precondition(
-                                        "retained source children failed",
-                                    )
-                                })
-                        })
-                    })
-                    .await
-                    .map_err(|_| Failure("retained_source_children"))
-            }
-        }
-    }
-}
-
 /// Canonical JSON: recursively byte-sorted object keys, unchanged array order,
 /// UTF-8 JSON scalar encoding, and no insignificant whitespace. Keep this
 /// separate from the original import fingerprint/scope digest contract.
@@ -535,7 +493,7 @@ pub fn canonical_digest(value: &impl Serialize) -> Result<String> {
 }
 
 /// Cursor bytes bind the actual read point. Compare the same request shape
-/// and page position across Current/Retained without asserting equal tokens.
+/// and page position between measurements without depending on opaque tokens.
 pub fn semantic_request_digest(value: &impl Serialize) -> Result<String> {
     let mut value = serde_json::to_value(value).map_err(|_| Failure("encoding"))?;
     if let Some(after) = value.get_mut("after") {
@@ -577,7 +535,7 @@ impl Case {
     async fn invoke<R: ViewRead>(
         &self,
         views: &Views<'_, R>,
-        client: &SourceRead,
+        client: &Client,
         plan: &ViewPlan,
         expected: &ItemReadVersion,
     ) -> Result<(u64, bool, Value)> {
@@ -643,7 +601,7 @@ impl Case {
                     request,
                 };
                 let start = Instant::now();
-                let actual = client.children(call).await;
+                let actual = client.item_source_children(call).await;
                 let elapsed = start.elapsed();
                 let actual = actual.map_err(|_| Failure("source_children"))?;
                 truncated = actual.has_more && actual.entries.len() < verify.limit as usize;
@@ -701,17 +659,13 @@ fn not_applicable(report: &mut Value, provider: &str, operation: &str, reason: &
 }
 
 async fn plan_for(
-    reader: &SourceRead,
+    client: &Client,
     space: &ItemSpaceKey,
     request: &ItemSourceChildrenRequest,
     report: &mut Value,
 ) -> Result<String> {
     // Exactly this production request (including real after/identity), outside
     // the timing loop. Keep diagnostic text private; only its digest/count leaves here.
-    let SourceRead::Current(client) = reader else {
-        // No public retained explain exists. Never substitute a Current read.
-        return Ok("unknown_retained_explain".into());
-    };
     let rows = client
         .item_source_children_explain(ExplainSourceChildren {
             space: space.clone(),
@@ -740,7 +694,7 @@ async fn plan_for(
 
 async fn add_parent<R: ViewRead>(
     views: &Views<'_, R>,
-    client: &SourceRead,
+    client: &Client,
     plan: &ViewPlan,
     branches: &[Branch],
     index: usize,
@@ -823,7 +777,7 @@ async fn add_parent<R: ViewRead>(
     }
     let source_request = source_request(plan, branches, index, position, expected)?;
     let first = client
-        .children(SourceChildren {
+        .item_source_children(SourceChildren {
             space: plan.root.library.clone(),
             request: source_request.clone(),
         })
@@ -1000,12 +954,12 @@ pub async fn run(
     let views = library
         .views_with_providers(&specs)
         .map_err(|_| Failure("views"))?;
-    report["view_lifetime"] = json!({"reader":"opened", "generation":"immutable_input", "retained_release":"not_acquired"});
-    let client = SourceRead::Current(Client::direct(owner));
-    report["readpoint"] =
-        json!({"kind":"current", "retained_pin":"not_acquired", "lease":"not_acquired"});
+    report["view_lifetime"] = json!({"reader":"opened", "generation":"expected_current_version"});
+    let client = Client::direct(owner);
+    report["readpoint"] = json!({"kind":"current", "version":expected});
     let result = run_with(&views, &client, expected, oracle, samples, warmup, report).await;
-    report["view_lifetime"] = json!({"reader":"dropped_at_run_return", "generation":"immutable_input_checked_each_call", "retained_release":"not_acquired"});
+    report["view_lifetime"] =
+        json!({"reader":"dropped_at_run_return", "generation":"expected_current_version"});
     result
 }
 
@@ -1013,7 +967,7 @@ pub async fn run(
 /// reader. Expectations are still fixed raw-source/journal membership.
 pub async fn run_with<R: ViewRead>(
     views: &Views<'_, R>,
-    client: &SourceRead,
+    client: &Client,
     expected: &ItemReadVersion,
     oracle: &Oracle,
     samples: u32,

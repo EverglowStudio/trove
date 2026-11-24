@@ -1,4 +1,4 @@
-# Product lazy mount gates
+# Materialized product mount tests
 
 These macOS integration tests are ignored by default. They require a separately
 built, signed, installed and enabled FSKit extension with filesystem type
@@ -27,7 +27,7 @@ fixture does not use this Work/binding helper.
 Each Work fixture keeps the exact Artifact/File binding Edge ID from its mutation
 receipt. Both stable-list deletions unlink that binding and tombstone the Work in
 the same Item command: its live `trove:display_unit_ref` cannot reference a deleted
-Work. The retained-input checks still require the old unvisited Work, its binding
+Work. The generation checks still require the old unvisited Work, its binding
 and its original File metadata after that real deletion. Schema validation stays
 enabled, and neither the Artifact nor the shared File is deleted.
 
@@ -44,8 +44,8 @@ The three independent cases are:
 - `actual_product_native_source_hash_lookup_and_reopen`: two equal-label source
   namespaces and three distinct source occurrences, long decomposed raw
   components, cold exact OS lookup before mounted enumeration, rejection of a
-  forged safe-name prefix and incorrect raw parent, and one saved token shared
-  by every realized descendant. Source properties use the product's
+  forged safe-name prefix and incorrect raw parent, and one materialized generation for
+  every descendant. Source properties use the product's
   `SOURCE_REL_PATH`, `SOURCE_DIR_COMPONENTS` and
   `normalize::source_directory_components`. The indexed String/Many array and
   full path are written in one Create and remain below the 16 KiB property budget.
@@ -57,7 +57,7 @@ The three independent cases are:
   Removing its required FirstImport index definition makes candidate preparation
   fail. The scheduler must publish `ItemError::PropertyNotIndexed` on
   `derived_failure`, keep the current saved binding and allow real OS reads and
-  retained pages. Restoring the definition must permit refresh and clear the
+  materialized pages. Restoring the definition must permit refresh and clear the
   typed failure.
 
 The date/type preset always lists video bindings directly and generic other Work
@@ -84,7 +84,7 @@ last completed boundary.
 Every successful case normally unmounts, closes the mount, joins the transport,
 closes the host twice, and waits for the real provider's non-forced successful
 exit. It then strictly reopens the same library/catalog, compares the exact
-saved plan bytes and retained token before attach, requires a new native session,
+saved plan bytes and input version before attach, requires a new native session,
 checks mounted bytes/listings, and normally closes again. No shutdown is replaced
 by a process exit. An unresolved mount remains held with its service alive until
 the central operator normally unmounts that exact owned path; the initial cleanup

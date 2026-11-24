@@ -1281,7 +1281,7 @@ async fn strict_calendar_minimum_admits_civil_and_local_instants_before_display_
 }
 
 #[tokio::test]
-async fn daily_unknown_year_skips_month_and_day_but_keeps_live_and_retained_filters() {
+async fn daily_unknown_year_skips_month_and_day_and_preserves_filters() {
     boxed_fixture(daily_unknown_calendar_fixture).await;
 }
 
@@ -1431,26 +1431,6 @@ async fn daily_unknown_calendar_fixture() {
     .unwrap_err();
     assert_eq!(invalid.code, weft_core::ErrorCode::InvalidArgument);
 
-    let space = library.space();
-    let input = owner
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store
-                    .item_retain_current(&space, "daily-unknown-fixture")
-                    .await
-                    .map_err(|error| {
-                        weft_core::ConnectError::failed_precondition("retain daily fixture")
-                            .with_source(error)
-                    })
-            })
-        })
-        .await
-        .unwrap();
-    let retained = RetainedView::new(
-        owner.clone(),
-        RetainedViewPlan::new(plan.clone(), input.clone()).unwrap(),
-    )
-    .unwrap();
     library
         .apply(
             "date-unknown-work".into(),
@@ -1476,71 +1456,6 @@ async fn daily_unknown_calendar_fixture() {
         .entry
         .is_none()
     );
-    let reader = retained.views().unwrap();
-    assert_eq!(
-        boxed_fixture(|| reader.lookup(ViewLookupRequest {
-            view: definition.identity.clone(),
-            directory: plan.root.clone(),
-            generation: plan.generation.clone(),
-            name: "unknown-date".into(),
-        }))
-        .await
-        .unwrap()
-        .entry,
-        Some(unknown)
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.lookup(ViewLookupRequest {
-            view: definition.identity.clone(),
-            directory: unknown_key.clone(),
-            generation: plan.generation.clone(),
-            name: "other".into(),
-        }))
-        .await
-        .unwrap()
-        .entry,
-        Some(other.clone())
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.page(ViewPageRequest {
-            view: definition.identity.clone(),
-            directory: unknown_key.clone(),
-            generation: Some(plan.generation.clone()),
-            after: types.through.clone(),
-            limit: 1,
-        }))
-        .await
-        .unwrap(),
-        other_type
-    );
-    for (key, expected) in [(unknown_key, types), (directory(&other), members)] {
-        let retained_page = boxed_fixture(|| {
-            reader.page(ViewPageRequest {
-                view: definition.identity.clone(),
-                directory: key,
-                generation: Some(plan.generation.clone()),
-                after: String::new(),
-                limit: 1,
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(retained_page.entries, expected.entries);
-        assert_eq!(retained_page.has_more, expected.has_more);
-    }
-    drop(reader);
-    drop(retained);
-    owner
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store.item_release_retained(&input).await.map_err(|error| {
-                    weft_core::ConnectError::failed_precondition("release daily fixture")
-                        .with_source(error)
-                })
-            })
-        })
-        .await
-        .unwrap();
     drop(views);
     drop(library);
     owner.close().await.unwrap();
@@ -2083,161 +1998,6 @@ async fn creator_batches_fixture() {
     drop(views);
     drop(library);
     owner.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn retained_plan_pages_lookup_and_properties_survive_live_changes_and_reopen_until_release() {
-    boxed_fixture(retained_plan_fixture).await;
-}
-
-async fn retained_plan_fixture() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = format!("sqlite:{}", temp.path().join("retained.db").display());
-    let owner = Owner::open(&db).await.unwrap();
-    let library = Library::new(Client::direct(owner.clone()), "retained");
-    initialize(&library).await;
-    let created = library
-        .apply(
-            "retained-records".into(),
-            None,
-            vec![
-                item(
-                    "alpha",
-                    [(SOURCE_PROVIDER.into(), serde_json::json!("fixture"))].into(),
-                    vec![WORK_TYPE.into()],
-                    "a",
-                ),
-                item(
-                    "beta",
-                    [(SOURCE_PROVIDER.into(), serde_json::json!("fixture"))].into(),
-                    vec![WORK_TYPE.into()],
-                    "b",
-                ),
-            ],
-        )
-        .await
-        .unwrap();
-    let (registry, definition) = adaptive_view(800, ResultUnit::Work);
-    let views = Views::new(&library, registry.clone(), vec![definition.clone()]).unwrap();
-    let plan = views.open(&definition.identity).await.unwrap();
-    let space = library.space();
-    let input = owner
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store
-                    .item_retain_current(&space, "fixture-view-generation")
-                    .await
-                    .map_err(|_| weft_core::ConnectError::failed_precondition("retain fixture"))
-            })
-        })
-        .await
-        .unwrap();
-    let saved = RetainedViewPlan::new(plan.clone(), input.clone()).unwrap();
-    let retained = RetainedView::new(owner.clone(), saved.clone()).unwrap();
-    let reader = retained.views().unwrap();
-    let request = ViewPageRequest {
-        view: definition.identity.clone(),
-        directory: plan.root.clone(),
-        generation: Some(plan.generation.clone()),
-        after: String::new(),
-        limit: 1,
-    };
-    let first = boxed_fixture(|| reader.page(request.clone()))
-        .await
-        .unwrap();
-    let mutation = library
-        .apply(
-            "retained-live-rename".into(),
-            None,
-            vec![
-                ItemMutation::SetTitle {
-                    item: ItemRef::Id(created.created_items["a"].clone()),
-                    title: "changed".into(),
-                },
-                ItemMutation::SetProperty {
-                    item: ItemRef::Id(created.created_items["a"].clone()),
-                    key: SOURCE_PROVIDER.into(),
-                    value: Some(serde_json::json!("changed-provider")),
-                },
-            ],
-        )
-        .await;
-    mutation.unwrap();
-    assert!(boxed_fixture(|| views.page(request.clone())).await.is_err());
-    let child = directory(&first.entries[0]);
-    let empty_child = boxed_fixture(|| {
-        reader.page(ViewPageRequest {
-            directory: child,
-            ..request.clone()
-        })
-    })
-    .await
-    .unwrap();
-    assert!(empty_child.entries.is_empty());
-    assert_eq!(retained.saved().input.retention_id, input.retention_id);
-    assert_eq!(
-        boxed_fixture(|| reader.page(request.clone()))
-            .await
-            .unwrap(),
-        first
-    );
-    assert_eq!(
-        boxed_fixture(|| reader.lookup(ViewLookupRequest {
-            view: definition.identity.clone(),
-            directory: plan.root.clone(),
-            generation: plan.generation.clone(),
-            name: first.entries[0].name.clone()
-        }))
-        .await
-        .unwrap()
-        .entry,
-        Some(first.entries[0].clone())
-    );
-    let mut next = request.clone();
-    next.after = first.through.clone();
-    assert!(
-        boxed_fixture(|| reader.page(next.clone()))
-            .await
-            .unwrap()
-            .entries[0]
-            .name
-            .starts_with("beta")
-    );
-    let saved = RetainedViewPlan::from_json(&serde_json::to_vec(&saved).unwrap()).unwrap();
-    drop(reader);
-    drop(retained);
-    drop(views);
-    drop(library);
-    owner.close().await.unwrap();
-    let reopened = Owner::open(&db).await.unwrap();
-    let retained = RetainedView::new(reopened.clone(), saved).unwrap();
-    let reader = retained.views().unwrap();
-    assert_eq!(
-        boxed_fixture(|| reader.page(request.clone()))
-            .await
-            .unwrap(),
-        first
-    );
-    assert!(
-        boxed_fixture(|| reader.page(next)).await.unwrap().entries[0]
-            .name
-            .starts_with("beta")
-    );
-    reopened
-        .storage_write(move |store| {
-            Box::pin(async move {
-                store
-                    .item_release_retained(&input)
-                    .await
-                    .map_err(|_| weft_core::ConnectError::failed_precondition("release fixture"))
-            })
-        })
-        .await
-        .unwrap();
-    assert!(boxed_fixture(|| reader.page(request)).await.is_err());
-    drop(reader);
-    drop(retained);
-    reopened.close().await.unwrap();
 }
 
 #[tokio::test]

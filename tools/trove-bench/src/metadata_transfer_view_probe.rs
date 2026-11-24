@@ -37,12 +37,9 @@ use std::{
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
-use trove_core::library::views::{self, RetainedView, RetainedViewPlan, ViewPlan, Views};
+use trove_core::library::views::{self, ViewPlan, Views};
 use trove_core::library::{ItemSpaceState, Library};
-use weft_core::{
-    items::{ItemReadVersion, RetainedItemInput},
-    service::Owner,
-};
+use weft_core::{items::ItemReadVersion, service::Owner};
 use weft_storage::sea_orm::{
     ConnectionTrait,
     sea_query::{Alias, Expr, ExprTrait, Query},
@@ -81,18 +78,10 @@ struct Args {
     transfer_report: PathBuf,
     #[arg(long, help = "该实际 transfer 回执的 SHA-256")]
     transfer_sha256: String,
-    #[arg(long, value_enum, help = "独立进程读点")]
-    read_point: ReadPoint,
     #[arg(long, default_value_t = 1, help = "本 CP3 固定1，无正式性能采样")]
     samples: u32,
     #[arg(long, default_value_t = 0, help = "本 CP3 固定0")]
     warmup: u32,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum ReadPoint {
-    Current,
-    Retained,
 }
 
 struct Budget {
@@ -111,8 +100,7 @@ impl Budget {
         Ok(())
     }
 
-    // Only read futures are cancellable. Acquisition/open and cleanup are
-    // awaited to completion so an accepted token/Owner can never be lost.
+    // Reads are cancellable. Opening and closing the Owner complete before cleanup returns.
     async fn read<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         self.check()?;
         tokio::select! {
@@ -144,7 +132,6 @@ struct Resources {
     journal_snapshot: Option<String>,
     journal_guard: Option<frozen::Frozen>,
     source_guard: Option<frozen::Frozen>,
-    retained: Option<RetainedItemInput>,
 }
 
 fn outcome(result: Result<()>) -> Value {
@@ -158,23 +145,6 @@ impl Resources {
     async fn close(&mut self) -> BTreeMap<&'static str, Value> {
         let mut close = BTreeMap::new();
         if let Some(owner) = self.owner.take() {
-            // The Owner actor serializes this release behind any accepted
-            // read, including a read whose awaiting future was cancelled.
-            if let Some(input) = self.retained.take() {
-                let result = owner
-                    .storage(move |store| {
-                        Box::pin(async move {
-                            store.item_release_retained(&input).await.map_err(|_| {
-                                weft_core::ConnectError::failed_precondition(
-                                    "retained release failed",
-                                )
-                            })
-                        })
-                    })
-                    .await
-                    .map_err(|_| Failure("retained_release"));
-                close.insert("retained", outcome(result));
-            }
             let result = owner.close().await.map_err(|_| Failure("owner_close"));
             close.insert("owner", outcome(result));
             // Owner's completed signal is populated only after Store::close.
@@ -537,101 +507,32 @@ async fn execute(
     report["plans"] = json!({"native_sha256":probe::canonical_digest(&native_plan)?,
         "published_sha256":probe::canonical_digest(&published_plan)?, "saved_view_write":"not_executed"});
     report["view_lifetime"] = json!({"reader":"opened", "generation":"transfer_receipt"});
-    match args.read_point {
-        ReadPoint::Current => {
-            report["readpoint"] =
-                json!({"kind":"current", "retained_pin":"not_acquired", "version":expected});
-            let native = library
-                .views_with_providers(&provider_specs)
-                .map_err(|_| Failure("views"))?;
-            let source_read = probe::SourceRead::Current(weft_core::client::Client::direct(owner));
-            budget
-                .read(probe::run_with(
-                    &native,
-                    &source_read,
-                    &expected,
-                    &oracle,
-                    args.samples,
-                    args.warmup,
-                    report,
-                ))
-                .await?;
-            let published = Views::new(&library, registry, vec![published_definition])
-                .map_err(|_| Failure("published_views"))?;
-            budget
-                .read(published::run(
-                    &published,
-                    &published_plan,
-                    &published_oracle,
-                    report,
-                ))
-                .await?;
-        }
-        ReadPoint::Retained => {
-            budget.check()?;
-            let space = binding.state.key.clone();
-            // Do not cancel this accepted write before its token is recorded.
-            let input = owner
-                .storage(move |store| {
-                    Box::pin(async move {
-                        store
-                            .item_retain_current(&space, "metadata-transfer-view-probe")
-                            .await
-                            .map_err(|_| {
-                                weft_core::ConnectError::failed_precondition(
-                                    "retained acquire failed",
-                                )
-                            })
-                    })
-                })
-                .await
-                .map_err(|_| Failure("retained_acquire"))?;
-            resources.retained = Some(input.clone());
-            report["readpoint"] = json!({"kind":"retained", "retained_pin":"acquired", "input":input,
-                "matches_transfer":input.version == expected && input.space == binding.state.key});
-            if input.version != expected || input.space != binding.state.key {
-                return Err(Failure("retained_input_mismatch"));
-            }
-            budget.check()?;
-            let native = RetainedView::new(
-                owner.clone(),
-                RetainedViewPlan::new(native_plan, input.clone())
-                    .map_err(|_| Failure("retained_native_plan"))?,
-            )
-            .map_err(|_| Failure("retained_native"))?;
-            let source_read = probe::SourceRead::Retained {
-                owner: owner.clone(),
-                input: input.clone(),
-            };
-            budget
-                .read(probe::run_with(
-                    &native.views().map_err(|_| Failure("retained_views"))?,
-                    &source_read,
-                    &expected,
-                    &oracle,
-                    args.samples,
-                    args.warmup,
-                    report,
-                ))
-                .await?;
-            let published = RetainedView::new(
-                owner,
-                RetainedViewPlan::new(published_plan.clone(), input)
-                    .map_err(|_| Failure("retained_published_plan"))?,
-            )
-            .map_err(|_| Failure("retained_published"))?;
-            budget
-                .read(published::run(
-                    &published
-                        .views()
-                        .map_err(|_| Failure("retained_published_views"))?,
-                    &published_plan,
-                    &published_oracle,
-                    report,
-                ))
-                .await?;
-        }
-    }
+    report["readpoint"] = json!({"kind":"current", "version":expected});
+    let native = library
+        .views_with_providers(&provider_specs)
+        .map_err(|_| Failure("views"))?;
+    let source_read = weft_core::client::Client::direct(owner);
+    budget
+        .read(probe::run_with(
+            &native,
+            &source_read,
+            &expected,
+            &oracle,
+            args.samples,
+            args.warmup,
+            report,
+        ))
+        .await?;
+    let published = Views::new(&library, registry, vec![published_definition])
+        .map_err(|_| Failure("published_views"))?;
+    budget
+        .read(published::run(
+            &published,
+            &published_plan,
+            &published_oracle,
+            report,
+        ))
+        .await?;
     Ok(())
 }
 
@@ -680,7 +581,7 @@ async fn main() -> ExitCode {
     let operation = execute(&args, &mut resources, &mut report, &budget).await;
     report["view_lifetime"]["reader"] = json!("dropped_when_execute_returned");
     // Stability and cleanup have their own results. Neither failure discards the
-    // operation failure, and all accepted reads drain before token release.
+    // operation failure, and all accepted reads drain before owner shutdown.
     let unchanged = resources.unchanged(&args, &mut report).await;
     let close = resources.close().await;
     listener.abort();
@@ -689,12 +590,6 @@ async fn main() -> ExitCode {
         operation.is_ok() && unchanged.is_ok() && close.values().all(|v| v["status"] == "passed");
     report["operation"] = outcome(operation);
     report["unchanged"] = outcome(unchanged);
-    if report["readpoint"]["kind"] == "retained" {
-        report["readpoint"]["retained_release"] = close
-            .get("retained")
-            .cloned()
-            .unwrap_or_else(|| json!({"status":"not_acquired"}));
-    }
     report["cleanup"] = json!(close);
     report["status"] = json!(if ok { "passed" } else { "failed" });
     let mut stdout = std::io::stdout().lock();

@@ -30,6 +30,9 @@ pub(super) async fn check(
     if artifact.original.file.hash == file.file.hash && artifact.original != *file {
         return Err(Refusal::SharedReference.error());
     }
+    if weft_mount_catalog::CatalogStore::derived_file_in_use(tx, &file.file.hash).await? {
+        return Err(Refusal::LocalRetention.error());
+    }
     let items = Store::item_file_obligations_in_transaction(tx, &file.file.hash, OBLIGATION_LIMIT)
         .await
         .map_err(weft_ingest::jobs::JobError::from)?;
@@ -69,10 +72,6 @@ pub(super) fn check_items(
     }
     if set.items.len() + set.local.len() > OBLIGATION_LIMIT as usize {
         return Err(Refusal::Capacity);
-    }
-    // A retained view can still resolve and open this hash after live deletion.
-    if set.retained {
-        return Err(Refusal::LocalRetention);
     }
     if set.local.iter().any(|row| row.local.selected) {
         return Err(Refusal::Selected);

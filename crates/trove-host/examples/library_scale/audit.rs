@@ -361,7 +361,9 @@ pub async fn run(host: &TroveHost, args: &Args, seed: &Seed, stop: &Stop) -> Res
     let key = library.space();
     let at = Instant::now();
     let rebuilt = owner
-        .storage_write(move |store| Box::pin(async move { Ok(store.item_rebuild(&key).await) }))
+        .storage_write(move |store| {
+            Box::pin(async move { Ok(store.item_rebuild_from_genesis(&key).await) })
+        })
         .await??;
     let rebuild_ms = observe::ms(at);
     check(rebuilt == state, "raw rebuild changed epoch/version/counts")?;

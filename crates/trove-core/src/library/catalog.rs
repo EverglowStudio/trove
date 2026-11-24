@@ -11,7 +11,7 @@ pub use schema::schema;
 
 use super::{
     Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemQueryPage,
-    ItemQueryPageRequest, ItemReadPoint, ItemRef, Library,
+    ItemQueryPageRequest, ItemRef, Library,
 };
 use serde::{Deserialize, Serialize};
 use weft_core::{
@@ -371,15 +371,6 @@ impl<'a> Catalog<'a> {
     /// Read current works, selected properties and an exact total from one snapshot.
     pub async fn works_page(
         &self,
-        request: ItemQueryPageRequest,
-    ) -> Result<ItemQueryPage, ConnectError> {
-        self.works_page_at(ItemReadPoint::Current, request).await
-    }
-
-    /// Intersect the entire predicate with the work type before paging and counting.
-    pub async fn works_page_at(
-        &self,
-        point: ItemReadPoint,
         mut request: ItemQueryPageRequest,
     ) -> Result<ItemQueryPage, ConnectError> {
         if !matches!(
@@ -400,7 +391,7 @@ impl<'a> Catalog<'a> {
                 .into(),
             ],
         };
-        self.library.query_page_at(point, request).await
+        self.library.query_page(request).await
     }
 
     /// Query unique works by an explicit author, including a public identity without a person.

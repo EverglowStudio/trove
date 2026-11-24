@@ -182,24 +182,24 @@ pub async fn exercise(
             .join(&parent_path)
             .join(format!("wrong~string-{digest}"));
         let wrong_parent = native.path.join(&base).join(&nested.name);
+        let compiled = native
+            .catalog()
+            .await?
+            .lookup(
+                &native.options.catalog.mount_id,
+                root.root.occurrence_id,
+                &namespace.name,
+            )
+            .await?;
         check(
-            native
-                .catalog()
-                .await?
-                .applied_lookup(
-                    &native.options.catalog.mount_id,
-                    root.root.occurrence_id,
-                    &namespace.name,
-                )
-                .await?
-                .is_none(),
-            "source namespace was warmed through mount before exact lookup",
+            compiled.kind == weft_mount_catalog::EntryKind::Directory
+                && compiled.name == namespace.name,
+            "materialized source namespace is missing before its first FSKit lookup",
         )?;
         let mount = native.path.clone();
         let copied = correct.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            // No mounted readdir precedes these lookups. The FSKit callbacks
-            // must reach product DirectoryHash using the full raw digest.
+            // The first mounted lookups use the exact compiled names before readdir.
             for path in [wrong_prefix, wrong_parent] {
                 check(
                     std::fs::metadata(path)
@@ -220,16 +220,15 @@ pub async fn exercise(
         let mut occurrence = root.root.occurrence_id;
         for name in [&namespace.name, &parent.name, &nested.name] {
             let child = catalog
-                .applied_lookup(&native.options.catalog.mount_id, occurrence, name)
-                .await?
-                .ok_or("OS source lookup did not realize expected directory")?;
+                .lookup(&native.options.catalog.mount_id, occurrence, name)
+                .await?;
             match catalog
                 .directory_source(&native.options.catalog.mount_id, child.occurrence_id)
                 .await?
             {
-                DirectorySource::Derived { binding, .. } => check(
-                    *binding == current.binding,
-                    "source descendant changed its saved plan or acquired another token",
+                DirectorySource::Derived { generation_id } => check(
+                    generation_id == current.binding.generation_id,
+                    "source descendant belongs to another generation",
                 )?,
                 DirectorySource::Current => {
                     return Err("source descendant fell back to current input".into());
@@ -265,12 +264,12 @@ pub async fn exercise(
         .await?;
     check(
         rows.len() == 1 && rows[0].binding == current.binding,
-        "lazy descendants created extra generation owners",
+        "reading descendants created extra generation owners",
     )?;
     record(
         run,
         "native-source-directory-hash",
-        json!({"namespaces":2,"source_occurrences":3,"source_component_property":SOURCE_DIR_COMPONENTS,"raw_component_bytes":prepared.raw_component.len(),"cold_os_exact_lookup":true,"wrong_safe_prefix_rejected":true,"wrong_parent_rejected":true,"one_retained_owner":true}),
+        json!({"namespaces":2,"source_occurrences":3,"source_component_property":SOURCE_DIR_COMPONENTS,"raw_component_bytes":prepared.raw_component.len(),"cold_os_exact_lookup":true,"wrong_safe_prefix_rejected":true,"wrong_parent_rejected":true,"one_generation":true}),
     )?;
     Ok(Reopen {
         options: native.options.clone(),
