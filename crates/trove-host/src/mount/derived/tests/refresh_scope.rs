@@ -362,3 +362,731 @@ async fn rated_and_source_selectors_check_namespace_titles_removal_file_facts_an
     drop(ns);
     owner.close().await.unwrap();
 }
+
+fn source_item(name: &str, types: &[&str], relative_path: &str) -> ItemMutation {
+    let components =
+        trove_core::library::catalog::normalize::source_directory_components(relative_path);
+    let mut properties = ItemProperties::new();
+    properties.insert(
+        trove_core::library::catalog::facts::SOURCE_REL_PATH.into(),
+        json!(relative_path),
+    );
+    properties.insert(
+        trove_core::library::catalog::facts::SOURCE_DIR_COMPONENTS.into(),
+        json!(components),
+    );
+    ItemMutation::Create {
+        temp_id: name.into(),
+        title: name.into(),
+        kind: ItemContentKind::Metadata,
+        types: types.iter().map(|t| (*t).into()).collect(),
+        properties,
+        file: None,
+    }
+}
+
+fn file_item(name: &str, byte: &str, size: u64) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: name.into(),
+        title: name.into(),
+        kind: ItemContentKind::File,
+        types: vec![],
+        properties: Default::default(),
+        file: Some(ItemFile {
+            hash: byte.repeat(32),
+            size,
+            media_type: "application/octet-stream".into(),
+        }),
+    }
+}
+
+fn source_tree_view(
+    label: &str,
+    anchor_type: &str,
+    step: DateRelationStep,
+    template: NameTemplate,
+) -> (QueryRegistry, ViewDefinition) {
+    let query = QueryRef {
+        id: label.into(),
+        version: 1,
+    };
+    let registry = QueryRegistry::new(vec![QuerySpec {
+        identity: query.clone(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::from(ItemFilter {
+            types: vec![anchor_type.into()],
+            properties: vec![],
+        })
+        .into(),
+        result_unit: ResultUnit::Work,
+    }])
+    .unwrap();
+    let def = ViewDefinition {
+        identity: ViewRef {
+            id: label.into(),
+            version: 1,
+        },
+        query,
+        unit: DateUnitSelector::Identity,
+        dates: DatePolicy {
+            fields: vec![presets::field(
+                trove_core::library::catalog::facts::TimeField::Published,
+                DateSourceSelector::Unit,
+            )],
+            reduce: DateSourceReduce::Earliest,
+            group_tz: DateTimeZone::Fixed { seconds: 0 },
+        },
+        minimum_date: None,
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        providers: vec![],
+        tree: Node {
+            id: "root".into(),
+            operation: Operation::PreserveSourceTree {
+                source: SourceTree {
+                    source: vec![step],
+                    namespace_relation: "test:namespace".into(),
+                    path_relation: "test:path".into(),
+                    file_relation: "test:blob".into(),
+                    path: vec![trove_core::library::catalog::facts::SOURCE_REL_PATH.into()],
+                    component_path: vec![
+                        trove_core::library::catalog::facts::SOURCE_DIR_COMPONENTS.into(),
+                    ],
+                    max_depth: 64,
+                },
+                name: template,
+            },
+        },
+    };
+    (registry, def)
+}
+
+async fn install_generation(
+    catalog: &weft_mount_catalog::CatalogStore,
+    next: weft_mount_catalog::GenerationRootRef,
+    expected: Option<EntryStamp>,
+) -> weft_mount_catalog::Entry {
+    use weft_mount_catalog::{
+        EntryKind, GenerationExecution, GenerationStep, GenerationSwitch, PublicationCallback,
+    };
+    let mount = &next.mount_id;
+    let operation = uuid::Uuid::now_v7().to_string();
+    let publication = catalog
+        .prepare_generation_switch(&GenerationSwitch {
+            operation_id: operation.clone(),
+            next: next.clone(),
+            expected,
+        })
+        .await
+        .unwrap();
+    let stage = catalog.staging(mount, &operation).await.unwrap().unwrap();
+    let temp = &stage.temporary;
+    let (source, destination_parent, destination_name) =
+        if let Some(previous) = &publication.previous {
+            (previous, temp.parent, temp.name.clone())
+        } else {
+            catalog
+                .publication_callback(
+                    mount,
+                    &operation,
+                    &PublicationCallback::Create {
+                        parent: temp.parent,
+                        name: temp.name.clone(),
+                        kind: EntryKind::Directory,
+                        link_target: None,
+                    },
+                )
+                .await
+                .unwrap();
+            (temp, next.parent, next.name.clone())
+        };
+    let rename = PublicationCallback::Rename {
+        file_id: source.file_id,
+        native_incarnation: source.native_incarnation,
+        source_parent: source.parent,
+        source_name: source.name.clone(),
+        destination_parent,
+        destination_name,
+        over_file_id: None,
+        over_native_incarnation: None,
+    };
+    let session = uuid::Uuid::now_v7().to_string();
+    catalog
+        .generation_issued(
+            mount,
+            &operation,
+            &GenerationStep {
+                session_id: session.clone(),
+                step: 2,
+                callback: rename.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .publication_callback(mount, &operation, &rename)
+        .await
+        .unwrap();
+    catalog
+        .generation_executed(
+            mount,
+            &operation,
+            &GenerationExecution {
+                session_id: session.clone(),
+                step: 2,
+                syscall_started_ns: 1,
+                syscall_returned_ns: 3,
+                callbacks_drained_ns: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let step = if let Some(previous) = publication.previous {
+        catalog
+            .publication_callback(
+                mount,
+                &operation,
+                &PublicationCallback::Remove {
+                    file_id: previous.file_id,
+                    native_incarnation: previous.native_incarnation,
+                    parent: temp.parent,
+                    name: temp.name.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        3
+    } else {
+        2
+    };
+    catalog
+        .settle_generation(mount, &operation, &session, step)
+        .await
+        .unwrap();
+    catalog
+        .lookup(mount, next.parent, &next.name)
+        .await
+        .unwrap()
+}
+
+async fn materialized_files(
+    catalog: &weft_mount_catalog::CatalogStore,
+    mount_id: &str,
+    root: OccurrenceId,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack = vec![(root, String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut through = String::new();
+        loop {
+            let page = catalog.page(mount_id, dir, &through, 128).await.unwrap();
+            for entry in page.entries {
+                let full = if prefix.is_empty() {
+                    entry.name
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                match entry.kind {
+                    weft_mount_catalog::EntryKind::Directory => {
+                        stack.push((entry.occurrence_id, full));
+                    }
+                    weft_mount_catalog::EntryKind::File => files.push(full),
+                    other => panic!("unexpected entry kind {other:?}"),
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            through = page.through;
+        }
+    }
+    files.sort();
+    files
+}
+
+async fn fresh_query_files(
+    lib: &Library,
+    ns: &Namespace,
+    registry: QueryRegistry,
+    def: ViewDefinition,
+) -> Vec<String> {
+    let plan = Views::new(lib, registry, vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    let input = input(lib).await;
+    let prepared = ns
+        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &input)
+        .await
+        .unwrap();
+    let binding = DerivedBinding {
+        input,
+        plan: prepared,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let mut files = Vec::new();
+    let mut stack = vec![(binding.plan.root.clone(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut through = String::new();
+        loop {
+            let page = ns.page(&binding, &dir, &through, 128).await.unwrap();
+            for entry in page.entries {
+                let full = if prefix.is_empty() {
+                    entry.name
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                match entry.target {
+                    DerivedTarget::Directory(child) => stack.push((child, full)),
+                    DerivedTarget::File { .. } => files.push(full),
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            through = page.through;
+        }
+    }
+    files.sort();
+    files
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_tree_non_local_step_predicate_forces_full_refresh_and_drops_stale_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(crate::Config {
+        files: weft_file_host::Config {
+            data_root: dir.path().join("library"),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3_000,
+                call_timeout: std::time::Duration::from_secs(30),
+                max_staging_bytes: 8 * 1024 * 1024,
+            },
+        },
+        routes: None,
+    })
+    .await
+    .unwrap();
+    let lib = Library::local(host.files().owner(), "p1-source-tree");
+    lib.catalog().initialize().await.unwrap();
+    let root_id = apply(
+        &lib,
+        vec![item("mount-root", &[weft_core::items::DIRECTORY_TYPE])],
+    )
+    .await["mount-root"]
+        .clone();
+    let mount_id = uuid::Uuid::now_v7().to_string();
+    let mut options = crate::mount::Config {
+        workspace_id: "p1-source-tree".into(),
+        root_item_id: root_id,
+        mount_id: mount_id.clone(),
+        path: dir.path().join("unused-mount"),
+        volume_name: "Trove P1 refresh".into(),
+        uid: nix::unistd::geteuid().as_raw(),
+        gid: nix::unistd::getegid().as_raw(),
+        max_realized_entries: 10_000,
+        cache: crate::mount::CacheLimits::default(),
+        writeback: crate::mount::WritebackLimits {
+            max_dirty_bytes: 32 * 1024 * 1024,
+            max_sessions: 128,
+            max_operations_per_session: 1024,
+        },
+        remote: None,
+    }
+    .options();
+    let ns = Arc::new(Namespace::new(host.files().owner()));
+    options.derived_namespace = Some(ns.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = weft_mount_catalog::CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(ns.clone()));
+
+    let initial = apply(
+        &lib,
+        vec![
+            item("work", &[WORK_TYPE]),
+            item("N", &[]),
+            item("M", &[]),
+            source_item("A", &[WORK_TYPE], "old.bin"),
+            item("path_a", &[]),
+            file_item("file_a", "a1", 11),
+            source_item("stay", &[], "stay.bin"),
+            item("path_stay", &[]),
+            file_item("file_stay", "b2", 22),
+            link("work", "A", "test:source"),
+            link("A", "N", "test:namespace"),
+            link("A", "path_a", "test:path"),
+            link("path_a", "file_a", "test:blob"),
+            link("work", "stay", "test:source"),
+            link("stay", "N", "test:namespace"),
+            link("stay", "path_stay", "test:path"),
+            link("path_stay", "file_stay", "test:blob"),
+        ],
+    )
+    .await;
+    let step = DateRelationStep {
+        relation: "test:source".into(),
+        direction: ItemRelationDirection::Outgoing,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: ItemPredicate::Not {
+            predicate: Box::new(ItemPredicate::Exists {
+                relation: "test:source".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::default()),
+            }),
+        },
+    };
+    let (registry, def) =
+        source_tree_view("p1-source", WORK_TYPE, step, name(NameToken::OriginalName));
+    let plan = Views::new(&lib, registry.clone(), vec![def.clone()])
+        .unwrap()
+        .open(&def.identity)
+        .await
+        .unwrap();
+    let request = DerivedMount {
+        boundary_id: uuid::Uuid::now_v7().to_string(),
+        parent: OccurrenceId::ROOT,
+        name: "sources".into(),
+        plan: saved_plan(&plan, &plan.root).unwrap(),
+    };
+    let initial_root = mount.prepare_derived(request.clone()).await.unwrap();
+    let published = install_generation(&catalog, initial_root, None).await;
+    assert_eq!(
+        materialized_files(&catalog, &mount_id, published.occurrence_id).await,
+        vec!["N/old.bin", "N/stay.bin"]
+    );
+
+    let current = catalog
+        .derived_generations(&mount_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.phase == weft_mount_catalog::DerivedPhase::Current)
+        .unwrap();
+
+    apply(
+        &lib,
+        vec![
+            source_item("B", &[], "new.bin"),
+            item("path_b", &[]),
+            file_item("file_b", "c3", 33),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Id(initial["A"].clone()),
+                child: ItemRef::Temp("B".into()),
+                relation: "test:source".into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Temp("B".into()),
+                child: ItemRef::Id(initial["M"].clone()),
+                relation: "test:namespace".into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            link("B", "path_b", "test:path"),
+            link("path_b", "file_b", "test:blob"),
+        ],
+    )
+    .await;
+
+    let target = input(&lib).await;
+    let decision = ns.plan_refresh(&current.binding, &target).await.unwrap();
+    let refreshed_root = match &decision {
+        DerivedRefresh::Unchanged(_) => panic!("expected Full refresh, got Unchanged"),
+        DerivedRefresh::Partial {
+            plan,
+            dirty_directories,
+        } => {
+            let candidate = catalog.begin_derived(&mount_id, &request).await.unwrap();
+            catalog
+                .complete_derived_with_reuse(
+                    &mount_id,
+                    &candidate.binding,
+                    plan,
+                    Some((&current.binding, dirty_directories)),
+                )
+                .await
+                .unwrap()
+        }
+        DerivedRefresh::Full(plan) => {
+            let candidate = catalog.begin_derived(&mount_id, &request).await.unwrap();
+            catalog
+                .complete_derived_with_reuse(&mount_id, &candidate.binding, plan, None)
+                .await
+                .unwrap()
+        }
+    };
+    let refreshed = install_generation(&catalog, refreshed_root, Some(published.stamp())).await;
+    let actual = materialized_files(&catalog, &mount_id, refreshed.occurrence_id).await;
+    let expected = fresh_query_files(&lib, &ns, registry, def).await;
+    assert_eq!(expected, vec!["M/new.bin", "N/stay.bin"]);
+    assert_eq!(actual, expected);
+    assert!(
+        matches!(decision, DerivedRefresh::Full(_)),
+        "expected Full refresh for non-local source step predicate, got {decision:?}"
+    );
+
+    drop(catalog);
+    drop(lib);
+    drop(ns);
+    drop(mount);
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(crate::Config {
+        files: weft_file_host::Config {
+            data_root: dir.path().join("library"),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3_000,
+                call_timeout: std::time::Duration::from_secs(30),
+                max_staging_bytes: 8 * 1024 * 1024,
+            },
+        },
+        routes: None,
+    })
+    .await
+    .unwrap();
+    let lib = Library::local(host.files().owner(), "p1-source-local");
+    lib.catalog().initialize().await.unwrap();
+    let root_id = apply(
+        &lib,
+        vec![item("mount-root", &[weft_core::items::DIRECTORY_TYPE])],
+    )
+    .await["mount-root"]
+        .clone();
+    let mount_id = uuid::Uuid::now_v7().to_string();
+    let mut options = crate::mount::Config {
+        workspace_id: "p1-source-local".into(),
+        root_item_id: root_id,
+        mount_id: mount_id.clone(),
+        path: dir.path().join("unused-mount"),
+        volume_name: "Trove local source refresh".into(),
+        uid: nix::unistd::geteuid().as_raw(),
+        gid: nix::unistd::getegid().as_raw(),
+        max_realized_entries: 10_000,
+        cache: crate::mount::CacheLimits::default(),
+        writeback: crate::mount::WritebackLimits {
+            max_dirty_bytes: 32 * 1024 * 1024,
+            max_sessions: 128,
+            max_operations_per_session: 1024,
+        },
+        remote: None,
+    }
+    .options();
+    let ns = Arc::new(Namespace::new(host.files().owner()));
+    options.derived_namespace = Some(ns.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = weft_mount_catalog::CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(ns.clone()));
+
+    let initial = apply(
+        &lib,
+        vec![
+            item("work", &[WORK_TYPE]),
+            item("author", &[trove_core::library::catalog::AUTHOR_TYPE]),
+            item("N", &[]),
+            item("M", &[]),
+            source_item("A", &[WORK_TYPE], "old.bin"),
+            item("path_a", &[]),
+            file_item("file_a", "a1", 11),
+            source_item("stay", &[], "stay.bin"),
+            item("path_stay", &[]),
+            file_item("file_stay", "b2", 22),
+            link("work", "A", "test:source"),
+            link("A", "N", "test:namespace"),
+            link("A", "path_a", "test:path"),
+            link("path_a", "file_a", "test:blob"),
+            link("work", "stay", "test:source"),
+            link("stay", "N", "test:namespace"),
+            link("stay", "path_stay", "test:path"),
+            link("path_stay", "file_stay", "test:blob"),
+            link(
+                "author",
+                "A",
+                trove_core::library::catalog::AUTHORED_RELATION,
+            ),
+        ],
+    )
+    .await;
+
+    let (local_registry, local_def) = source_tree_view(
+        "local-source",
+        WORK_TYPE,
+        presets::step(
+            "test:source",
+            ItemRelationDirection::Outgoing,
+            Default::default(),
+        ),
+        name(NameToken::OriginalName),
+    );
+    let local_plan = Views::new(&lib, local_registry.clone(), vec![local_def.clone()])
+        .unwrap()
+        .open(&local_def.identity)
+        .await
+        .unwrap();
+    let request = DerivedMount {
+        boundary_id: uuid::Uuid::now_v7().to_string(),
+        parent: OccurrenceId::ROOT,
+        name: "local-sources".into(),
+        plan: saved_plan(&local_plan, &local_plan.root).unwrap(),
+    };
+    let initial_root = mount.prepare_derived(request.clone()).await.unwrap();
+    let published = install_generation(&catalog, initial_root, None).await;
+    let current = catalog
+        .derived_generations(&mount_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.phase == weft_mount_catalog::DerivedPhase::Current)
+        .unwrap();
+
+    apply(
+        &lib,
+        vec![
+            source_item("B", &[], "new.bin"),
+            item("path_b", &[]),
+            file_item("file_b", "c3", 33),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Id(initial["A"].clone()),
+                child: ItemRef::Temp("B".into()),
+                relation: "test:source".into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Temp("B".into()),
+                child: ItemRef::Id(initial["M"].clone()),
+                relation: "test:namespace".into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            link("B", "path_b", "test:path"),
+            link("path_b", "file_b", "test:blob"),
+        ],
+    )
+    .await;
+
+    let target = input(&lib).await;
+    let decision = ns.plan_refresh(&current.binding, &target).await.unwrap();
+    let DerivedRefresh::Partial {
+        plan: next_plan,
+        dirty_directories,
+    } = decision
+    else {
+        panic!("expected Partial refresh for owner-local source insert, got {decision:?}");
+    };
+    let candidate = catalog.begin_derived(&mount_id, &request).await.unwrap();
+    let refreshed_root = catalog
+        .complete_derived_with_reuse(
+            &mount_id,
+            &candidate.binding,
+            &next_plan,
+            Some((&current.binding, &dirty_directories)),
+        )
+        .await
+        .unwrap();
+    let refreshed = install_generation(&catalog, refreshed_root, Some(published.stamp())).await;
+    let actual = materialized_files(&catalog, &mount_id, refreshed.occurrence_id).await;
+    let expected = fresh_query_files(&lib, &ns, local_registry, local_def).await;
+    assert_eq!(expected, vec!["M/new.bin", "N/old.bin", "N/stay.bin"]);
+    assert_eq!(actual, expected);
+
+    let (creator_registry, creator_def) = source_tree_view(
+        "creator-source",
+        trove_core::library::catalog::AUTHOR_TYPE,
+        presets::step(
+            trove_core::library::catalog::AUTHORED_RELATION,
+            ItemRelationDirection::Outgoing,
+            Default::default(),
+        ),
+        NameTemplate {
+            tokens: vec![NameToken::Creator, NameToken::OriginalName],
+            separator: " - ".into(),
+        },
+    );
+    let creator_plan = Views::new(&lib, creator_registry, vec![creator_def.clone()])
+        .unwrap()
+        .open(&creator_def.identity)
+        .await
+        .unwrap();
+    let creator_input = input(&lib).await;
+    let creator_prepared = ns
+        .prepare(
+            &saved_plan(&creator_plan, &creator_plan.root).unwrap(),
+            &creator_input,
+        )
+        .await
+        .unwrap();
+    let mut creator_binding = DerivedBinding {
+        input: creator_input,
+        plan: creator_prepared,
+        generation_id: uuid::Uuid::now_v7().to_string(),
+    };
+
+    apply(
+        &lib,
+        vec![
+            source_item("C", &[WORK_TYPE], "authored.bin"),
+            item("path_c", &[]),
+            file_item("file_c", "d4", 44),
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Id(initial["author"].clone()),
+                child: ItemRef::Temp("C".into()),
+                relation: trove_core::library::catalog::AUTHORED_RELATION.into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            ItemMutation::Link {
+                temp_id: uuid::Uuid::now_v7().to_string(),
+                parent: ItemRef::Temp("C".into()),
+                child: ItemRef::Id(initial["M"].clone()),
+                relation: "test:namespace".into(),
+                types: vec![],
+                name: String::new(),
+                order: ItemOrderTarget::End,
+                properties: Default::default(),
+            },
+            link("C", "path_c", "test:path"),
+            link("path_c", "file_c", "test:blob"),
+        ],
+    )
+    .await;
+    let creator_decision = step(&ns, &lib, &mut creator_binding).await;
+    assert!(
+        matches!(creator_decision, DerivedRefresh::Full(_)),
+        "expected Full refresh when authored relation changes with Creator token, got {creator_decision:?}"
+    );
+
+    drop(catalog);
+    drop(lib);
+    drop(ns);
+    drop(mount);
+    host.close().await.unwrap();
+}

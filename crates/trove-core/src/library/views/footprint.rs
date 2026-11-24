@@ -352,12 +352,25 @@ impl ViewPlan {
         member_keys(&self.definition.tree, root, ids, &mut dirty)?;
         Some(dirty)
     }
+
+    pub fn has_local_source_tree(&self) -> bool {
+        self.has_local_anchors()
+            && matches!(
+                &self.definition.tree.operation,
+                Operation::PreserveSourceTree { source, .. }
+                    if source
+                        .source
+                        .iter()
+                        .all(|step| owner_local(&step.target_predicate))
+            )
+    }
+
     pub fn changed_source_directories(
         &self,
         root: &DirectoryKey,
         paths: Vec<(String, String)>,
     ) -> Option<Vec<DirectoryKey>> {
-        if root != &self.root {
+        if root != &self.root || !self.has_local_source_tree() {
             return None;
         }
         let node = &self.definition.tree;
@@ -503,5 +516,185 @@ mod tests {
         for property in read::HYDRATION_PATHS {
             assert!(f.properties.contains(property));
         }
+    }
+
+    fn source_tree_plan(query_predicate: ItemPredicate, steps: Vec<DateRelationStep>) -> ViewPlan {
+        let query = QueryRef {
+            id: "sources".into(),
+            version: 1,
+        };
+        let registry = QueryRegistry::new(vec![QuerySpec {
+            identity: query.clone(),
+            scope: ItemQueryScope::All,
+            predicate: query_predicate.into(),
+            result_unit: ResultUnit::Work,
+        }])
+        .unwrap();
+        let definition = ViewDefinition {
+            identity: ViewRef {
+                id: "sources".into(),
+                version: 1,
+            },
+            query,
+            unit: DateUnitSelector::Identity,
+            dates: DatePolicy {
+                fields: vec![presets::field(
+                    crate::library::catalog::facts::TimeField::Published,
+                    DateSourceSelector::Unit,
+                )],
+                reduce: DateSourceReduce::Earliest,
+                group_tz: DateTimeZone::Fixed { seconds: 0 },
+            },
+            minimum_date: None,
+            order: vec![ItemQueryOrder::Title {
+                direction: ItemSortDirection::Asc,
+            }],
+            providers: vec![],
+            tree: Node {
+                id: "root".into(),
+                operation: Operation::PreserveSourceTree {
+                    source: SourceTree {
+                        source: steps,
+                        namespace_relation: "test:namespace".into(),
+                        path_relation: "test:path".into(),
+                        file_relation: "test:blob".into(),
+                        path: vec![crate::library::catalog::facts::SOURCE_REL_PATH.into()],
+                        component_path: vec![
+                            crate::library::catalog::facts::SOURCE_DIR_COMPONENTS.into(),
+                        ],
+                        max_depth: 64,
+                    },
+                    name: NameTemplate {
+                        tokens: vec![NameToken::OriginalName],
+                        separator: " ".into(),
+                    },
+                },
+            },
+        };
+        let state = read::ViewReadState {
+            space: ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "footprint".into(),
+            },
+            version: ItemReadVersion {
+                epoch: "epoch-1".into(),
+                change_head: 1,
+            },
+        };
+        ViewPlan::from_read_state(definition, &registry, &state).unwrap()
+    }
+
+    fn source_step(relation: &str, target_predicate: ItemPredicate) -> DateRelationStep {
+        DateRelationStep {
+            relation: relation.into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::default(),
+            target_predicate,
+        }
+    }
+
+    #[test]
+    fn changed_source_directories_requires_local_anchors_and_local_source_steps() {
+        let local_query = ItemPredicate::from(ItemFilter {
+            types: vec![crate::library::catalog::WORK_TYPE.into()],
+            properties: vec![],
+        });
+        let sample_paths = vec![("ns-1".to_owned(), "dir/file.bin".to_owned())];
+
+        let local_plan = source_tree_plan(
+            local_query.clone(),
+            vec![source_step(
+                "test:source",
+                ItemPredicate::from(ItemFilter {
+                    types: vec!["test:source-item".into()],
+                    properties: vec![],
+                }),
+            )],
+        );
+        assert!(local_plan.has_local_source_tree());
+        let dirty = local_plan
+            .changed_source_directories(&local_plan.root, sample_paths.clone())
+            .unwrap();
+        assert_eq!(dirty.len(), 3);
+
+        let non_local_predicates = [
+            ItemPredicate::Exists {
+                relation: "test:source".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::default()),
+            },
+            ItemPredicate::Not {
+                predicate: Box::new(ItemPredicate::Exists {
+                    relation: "test:source".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    edge_predicate: ItemEdgePredicate::default(),
+                    target_predicate: Box::new(ItemPredicate::default()),
+                }),
+            },
+            ItemPredicate::Relation {
+                filter: ItemRelationFilter {
+                    relation: "test:tag".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    targets: vec!["target-1".into()],
+                    mode: ItemRelationMatch::Any,
+                    edge_predicate: ItemEdgePredicate::default(),
+                },
+            },
+            ItemPredicate::Scope {
+                scope: ItemQueryScope::Roots {
+                    relation: "test:parent".into(),
+                },
+            },
+            ItemPredicate::ScopeEdge {
+                predicate: ItemEdgePredicate::PropertyState {
+                    property: "test:flag".into(),
+                    state: ItemPropertyState::Present,
+                },
+            },
+        ];
+
+        for predicate in non_local_predicates {
+            let single = source_tree_plan(
+                local_query.clone(),
+                vec![source_step("test:source", predicate.clone())],
+            );
+            assert!(!single.has_local_source_tree());
+            assert!(
+                single
+                    .changed_source_directories(&single.root, sample_paths.clone())
+                    .is_none()
+            );
+
+            let multi = source_tree_plan(
+                local_query.clone(),
+                vec![
+                    source_step("test:mid", predicate),
+                    source_step("test:source", ItemPredicate::default()),
+                ],
+            );
+            assert!(!multi.has_local_source_tree());
+            assert!(
+                multi
+                    .changed_source_directories(&multi.root, sample_paths.clone())
+                    .is_none()
+            );
+        }
+
+        let non_local_anchor = source_tree_plan(
+            ItemPredicate::Exists {
+                relation: "test:gate".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::default()),
+            },
+            vec![source_step("test:source", ItemPredicate::default())],
+        );
+        assert!(!non_local_anchor.has_local_source_tree());
+        assert!(
+            non_local_anchor
+                .changed_source_directories(&non_local_anchor.root, sample_paths)
+                .is_none()
+        );
     }
 }

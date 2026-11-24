@@ -86,9 +86,6 @@ async fn incident(
     ids: &BTreeSet<String>,
     relations: &BTreeSet<String>,
 ) -> ItemResult<bool> {
-    if ids.is_empty() || relations.is_empty() {
-        return Ok(false);
-    }
     related(store, key, version, ids, relations, None).await
 }
 
@@ -100,6 +97,9 @@ async fn related(
     relations: &BTreeSet<String>,
     direction: Option<ItemRelationDirection>,
 ) -> ItemResult<bool> {
+    if ids.is_empty() || relations.is_empty() {
+        return Ok(false);
+    }
     if relations.len() > MAX_CHANGE_SUMMARY_NAMES {
         return Ok(true);
     }
@@ -202,7 +202,12 @@ async fn scope(
         return Ok(Scope::Directories(keys));
     }
     if let Some(source) = &f.source_tree
+        && plan.has_local_source_tree()
         && s.membership_types.is_disjoint(&f.types)
+        && s.membership_item_ids.is_disjoint(&f.item_ids)
+        && !(f.related_titles
+            && s.relations
+                .contains(trove_core::library::catalog::AUTHORED_RELATION))
         && let Some(owners) = inserted_paths(source, s)
     {
         let mut paths = Vec::new();
