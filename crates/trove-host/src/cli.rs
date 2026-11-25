@@ -295,6 +295,10 @@ async fn run(
         routes,
     };
     let host = match (&args.command, args.cas_root) {
+        #[cfg(target_os = "macos")]
+        (Command::MountInit(_) | Command::Mount(_), cas_root) => {
+            TroveHost::open_for_mount(config, cas_root).await?
+        }
         (Command::Init, Some(cas_root)) => TroveHost::initialize_with_cas(config, cas_root).await?,
         (Command::Init, None) => TroveHost::initialize(config).await?,
         (_, Some(cas_root)) => TroveHost::open_with_cas(config, cas_root).await?,
@@ -317,23 +321,27 @@ async fn run(
                 if let Some(plugins) = plugins {
                     plugins.restore(host.management().as_ref()).await?;
                 }
-                let endpoints = host.listen()?;
-                let status = serde_json::json!({"management_socket":endpoints.management,"platform_socket":endpoints.platform});
                 #[cfg(target_os = "macos")]
-                let status = if let Some((options, initialize)) = command.mount() {
+                let mounted = if let Some((options, initialize)) = command.mount() {
                     let mounted = tokio::select! {
                         result = async {
                             if initialize { host.initialize_mount(options.config(remote)).await }
                             else { host.open_mount(options.config(remote)).await }
                         } => result?,
-                        result = host.wait_stopped() => return result,
+                        error = host.wait_file_services_failure() => return Err(error),
                         _ = signals.wait() => return Ok(()),
                     };
                     tokio::select! {
                         result = views::publish(&host, &mounted, &options.workspace_id, &views) => result?,
-                        result = host.wait_stopped() => return result,
+                        result = host.wait_mount_stopped() => return result,
                         _ = signals.wait() => return Ok(()),
                     }
+                    Some(mounted)
+                } else { None };
+                let endpoints = host.listen()?;
+                let status = serde_json::json!({"management_socket":endpoints.management,"platform_socket":endpoints.platform});
+                #[cfg(target_os = "macos")]
+                let status = if let Some(mounted) = mounted {
                     let mut status = status;
                     status["mount_path"] = serde_json::json!(mounted.path);
                     status["mount_id"] = serde_json::json!(mounted.info.session.mount_id);

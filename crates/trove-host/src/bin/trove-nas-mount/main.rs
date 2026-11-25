@@ -60,10 +60,10 @@ async fn execute(args: Args) -> Result<()> {
         let workspace = config.workspace_id.clone();
         Some(tokio::task::spawn_blocking(move || pair::Pair::read(&path, &workspace)).await??)
     };
-    let opened = if matches!(args.command, Command::Init) {
-        TroveHost::initialize(config.host()).await
-    } else {
-        TroveHost::open(config.host()).await
+    let opened = match args.command {
+        Command::Init => TroveHost::initialize(config.host()).await,
+        Command::Pair => TroveHost::open(config.host()).await,
+        Command::MountInit | Command::Mount => TroveHost::open_for_mount(config.host(), None).await,
     };
     let host = match opened {
         Ok(host) => host,
@@ -95,10 +95,9 @@ async fn execute(args: Args) -> Result<()> {
                 }, config.mount_id.clone(), peer.pairing_id().to_owned(),
             ).await?);
         }
-        let endpoints = host.listen()?;
         tokio::select! {
             result = wait_root(&host, &config) => result?,
-            result = host.wait_stopped() => return result.map_err(Error::from),
+            error = host.wait_file_services_failure() => return Err(error.into()),
             result = async {
                 match &writeback_role {
                     Some(role) => role.wait_stopped().await,
@@ -113,6 +112,7 @@ async fn execute(args: Args) -> Result<()> {
                     host.initialize_mount(config.mount(peer.client())).await
                 } else { host.open_mount(config.mount(peer.client())).await }
             } => result?,
+            error = host.wait_file_services_failure() => return Err(error.into()),
             _ = signals.wait() => return Ok(()),
             result = async {
                 match &writeback_role {
@@ -121,6 +121,7 @@ async fn execute(args: Args) -> Result<()> {
                 }
             } => return result,
         };
+        let endpoints = host.listen()?;
         println!(
             "{}",
             serde_json::json!({

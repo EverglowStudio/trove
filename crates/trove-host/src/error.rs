@@ -17,7 +17,7 @@ pub enum Error {
     Files(#[from] weft_file_host::Error),
     #[error("Trove management operation failed")]
     Management(#[from] trove_management::Error),
-    #[error("automatic browser credentials failed")]
+    #[error("automatic browser credentials failed: {0}")]
     Automatic(#[from] trove_management::browser_credentials::AutomaticError),
     #[error("browser capture failed")]
     BrowserCapture(#[source] Arc<trove_browser_helper::Error>),

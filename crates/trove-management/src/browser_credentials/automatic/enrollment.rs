@@ -9,7 +9,10 @@ use std::{
 use trove_browser_contract::{CredentialRefreshCode, rules::CollectionRule, unix_ms};
 use trove_browser_helper::native;
 
-use super::{AutomaticCollection, AutomaticError, EnrollmentObservation, Result, Worker, joined};
+use super::{
+    AutomaticCollection, AutomaticError, EnrollmentObservation, Result, Worker, joined,
+    pool_timeout, read_when_available,
+};
 use crate::{
     Error,
     api::BrowserEnrollmentState as State,
@@ -56,8 +59,13 @@ impl Worker {
     }
 
     pub(super) async fn enroll(&mut self) -> Result<()> {
-        let snapshot = match self.management.store.browser_enrollment_snapshot().await {
-            Ok(snapshot) => snapshot,
+        let snapshot = match read_when_available(&self.stop, || {
+            self.management.store.browser_enrollment_snapshot()
+        })
+        .await
+        {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return Ok(()),
             // An incomplete account set cannot establish uniqueness. Existing
             // explicit watches remain usable at the original configuration cap.
             Err(Error::Capacity) => {
@@ -119,12 +127,13 @@ impl Worker {
                 received_at: Instant::now(),
             });
         });
-        let prepared = match self
-            .management
-            .prepare_browser_credential(&account.id)
-            .await
+        let prepared = match read_when_available(&self.stop, || {
+            self.management.prepare_browser_credential(&account.id)
+        })
+        .await
         {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Ok(()),
             Err(
                 error @ (Error::NotFound
                 | Error::Disabled
@@ -242,6 +251,11 @@ impl Worker {
                 | Error::Disabled
                 | Error::CredentialUnavailable(_)),
             ) => {
+                self.enrollment_error(error, matching_tab_count);
+                Ok(())
+            }
+            Err(error) if pool_timeout(&error) => {
+                // The next scheduled enrollment checks a fresh Store snapshot.
                 self.enrollment_error(error, matching_tab_count);
                 Ok(())
             }

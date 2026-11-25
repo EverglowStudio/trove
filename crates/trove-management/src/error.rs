@@ -118,6 +118,10 @@ impl From<tokio::task::JoinError> for Error {
     }
 }
 impl Error {
+    pub(crate) fn primary_diagnostic(&self) -> String {
+        diagnostic::project(self).primary
+    }
+
     /// Read the validated driver code from the primary safe source chain.
     /// Cleanup causes remain independent and are not substituted for it.
     pub fn database_code(&self) -> Option<String> {

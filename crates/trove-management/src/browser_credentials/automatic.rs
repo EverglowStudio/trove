@@ -26,7 +26,7 @@ type OwnerChanges = watch::Receiver<std::result::Result<(), ConnectError>>;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum AutomaticError {
-    #[error("automatic browser management failed")]
+    #[error("automatic browser management failed: {}", .0.primary_diagnostic())]
     Management(#[from] crate::Error),
     #[error("automatic browser handoff failed")]
     Native(#[from] NativeError),
@@ -34,8 +34,9 @@ pub enum AutomaticError {
     Owner(Arc<ConnectError>),
     #[error("automatic browser worker failed")]
     Task(Arc<tokio::task::JoinError>),
-    #[error("automatic browser operation and cleanup failed")]
+    #[error("automatic browser operation failed: {cause}, cleanup failed: {cleanup}")]
     Cleanup {
+        #[source]
         cause: Arc<Self>,
         cleanup: Arc<Self>,
     },
@@ -253,6 +254,27 @@ struct Worker {
     enrollment_due: Option<tokio::time::Instant>,
 }
 
+fn pool_timeout(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Database(db) if db.category() == weft_storage::DatabaseCategory::PoolTimeout)
+}
+
+// Only repeat reads of current state. The pool deadline still applies to each
+// acquisition. A busy catalog cannot terminate the observer or replay a write.
+async fn read_when_available<T, F: Future<Output = crate::Result<T>>>(
+    stop: &CancellationToken,
+    read: impl Fn() -> F,
+) -> crate::Result<Option<T>> {
+    let mut result = read().await;
+    while result.as_ref().is_err_and(pool_timeout) {
+        result = tokio::select! {
+            biased;
+            result = read() => result,
+            _ = stop.cancelled() => return Ok(None),
+        };
+    }
+    result.map(Some)
+}
+
 impl Worker {
     async fn run(mut self) -> Result<()> {
         let mut result = self.observe().await;
@@ -370,9 +392,13 @@ impl Worker {
                     CredentialStatusSnapshot::cleared(CredentialHostState::Live),
                 )
             });
-            projection
-                .bindings
-                .push(status::binding(&self.management, binding).await?);
+            let Some(status) =
+                read_when_available(&self.stop, || status::binding(&self.management, binding))
+                    .await?
+            else {
+                return Ok(());
+            };
+            projection.bindings.push(status);
         }
         let retired: Vec<_> = self
             .publications
@@ -411,19 +437,36 @@ impl Worker {
 
     async fn reload(&mut self) -> Result<()> {
         self.enroll().await?;
-        let records = self.management.store.list_browser_watch_bindings().await?;
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        let Some(records) = read_when_available(&self.stop, || {
+            self.management.store.list_browser_watch_bindings()
+        })
+        .await?
+        else {
+            return Ok(());
+        };
         if records.len() > crate::browser_watch::MAX_BINDINGS {
             return Err(crate::Error::Capacity.into());
         }
         let mut plans = BTreeMap::<String, ProfileSpec>::new();
         let mut observed = Vec::with_capacity(records.len());
         for record in records {
-            let credential = self
-                .management
-                .store
-                .credential_state(&record.binding.account_id)
-                .await?;
-            let (prepared, blocked) = prepare(&self.management, &record, &credential).await?;
+            let Some((credential, (prepared, blocked))) =
+                read_when_available(&self.stop, || async {
+                    let credential = self
+                        .management
+                        .store
+                        .credential_state(&record.binding.account_id)
+                        .await?;
+                    let plan = prepare(&self.management, &record, &credential).await?;
+                    Ok((credential, plan))
+                })
+                .await?
+            else {
+                return Ok(());
+            };
             if let Some(prepared) = prepared {
                 plans
                     .entry(record.binding.browser_id.clone())
@@ -537,7 +580,7 @@ async fn prepare(
     management: &Management,
     record: &BrowserWatchBindingRecord,
     credential: &api::CredentialStatus,
-) -> Result<(Option<Prepared>, Option<AutomaticCollection>)> {
+) -> crate::Result<(Option<Prepared>, Option<AutomaticCollection>)> {
     if !record.binding.enabled {
         return Ok((None, Some(AutomaticCollection::Disabled)));
     }
@@ -562,7 +605,7 @@ async fn prepare(
                 }),
             ));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     };
     let rule_ref = dto::rule_contract(binding.rule.into_option().ok_or(crate::Error::Schema)?);
     let collection =

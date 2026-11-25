@@ -106,8 +106,15 @@ impl TroveHost {
                 native_directory,
             ),
         );
+        self.management.start_scheduler();
         Ok(endpoints)
     }
+    /// Observe route and file failures while mount preparation precedes local listeners.
+    #[cfg(target_os = "macos")]
+    pub async fn wait_file_services_failure(&self) -> Error {
+        file_services_failure(&self.files).await
+    }
+
     /// The daemon selects this result against SIGINT/SIGTERM, then always closes.
     pub async fn wait_stopped(&self) -> Result<()> {
         let capture = self

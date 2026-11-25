@@ -456,9 +456,12 @@ Management1 passes are not acceptance of this format or its maintenance path.
 
 ## Explicit macOS mount API
 
-After `TroveHost::open`, use `initialize_mount(mount::Config)` once for a new
-catalog/writeback domain, or `open_mount(mount::Config)` for strict existing
-reopen. Both methods perform the real mount and return `mount::Mounted` only
+The Mac daemons reopen an existing library with `TroveHost::open_for_mount`.
+They prepare its catalog and publish the selected views before `listen` admits
+local clients and starts subscription scheduling and automatic credential observation.
+Embedded callers using `TroveHost::open` start subscription scheduling at open.
+Use `initialize_mount(mount::Config)` once for a new catalog/writeback domain,
+or `open_mount(mount::Config)` for strict existing reopen. Both methods perform the real mount and return `mount::Mounted` only
 after OS and shared-host verification. They never initialize a Trove library,
 create a root Item, repair a schema or infer a mount identity. Only one mount
 attempt is admitted per Trove host; close and reopen the host for another run.

@@ -14,7 +14,7 @@ use trove_browser_helper::native::{
 
 use super::{
     AutomaticBindingStatus, AutomaticCollection as Collection, AutomaticError, AutomaticSnapshot,
-    NativeError, Prepared, ProfileSpec, Result, blocked, prepare,
+    NativeError, Prepared, ProfileSpec, Result, blocked, prepare, read_when_available,
 };
 use crate::{
     Management,
@@ -82,6 +82,12 @@ impl Profile {
     }
 
     async fn current(&self) -> Result<bool> {
+        Ok(read_when_available(&self.stop, || self.read_current())
+            .await?
+            .unwrap_or(false))
+    }
+
+    async fn read_current(&self) -> crate::Result<bool> {
         let records = self.management.store.list_browser_watch_bindings().await?;
         let browser_id = &self.spec.0[0].record.binding.browser_id;
         let mut current = Vec::new();
@@ -257,11 +263,13 @@ impl Profile {
             // Prepare/collection failures have not dispatched a credential write.
             Err(error) => self.update(prepared, Collection::Rejected { code: error.code() }),
         }
-        let credential = self
-            .management
-            .store
-            .credential_state(&binding.account_id)
-            .await?;
+        let Some(credential) = read_when_available(&self.stop, || {
+            self.management.store.credential_state(&binding.account_id)
+        })
+        .await?
+        else {
+            return Ok(());
+        };
         self.modify(prepared, |status| {
             if let Some(blocked) = blocked(&credential) {
                 status.collection = blocked;
