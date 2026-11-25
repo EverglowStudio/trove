@@ -16,8 +16,8 @@ use weft_file_host::FileHost;
 use weft_storage::{
     Store,
     sea_orm::{
-        ConnectionTrait, TransactionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Query},
+        ConnectionTrait, DatabaseTransaction, TransactionTrait,
+        sea_query::{Alias, Expr, ExprTrait, LikeExpr, Query, SelectStatement},
     },
 };
 
@@ -136,6 +136,22 @@ fn write_marker(root: &Path, marker: &Marker) -> Result<()> {
 }
 
 // Reading an absent workspace must not create one while checking an adoption.
+async fn existing_space_in(tx: &DatabaseTransaction, workspace: &str) -> Result<ItemSpaceState> {
+    let state = Store::item_state_in_transaction(
+        tx,
+        &ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: workspace.into(),
+        },
+    )
+    .await
+    .map_err(|_| Failure("workspace_binding_mismatch"))?;
+    if state.pending != 0 {
+        return Err(Failure("target_pending"));
+    }
+    Ok(state)
+}
+
 async fn existing_space(files: &FileHost, workspace: &str) -> Result<ItemSpaceState> {
     let platform = files.platform();
     let tx = platform
@@ -143,22 +159,13 @@ async fn existing_space(files: &FileHost, workspace: &str) -> Result<ItemSpaceSt
         .begin()
         .await
         .map_err(|_| Failure("target_state"))?;
-    let state = weft_storage::Store::item_state_in_transaction(
-        &tx,
-        &ItemSpaceKey {
-            app_id: "trove".into(),
-            workspace_id: workspace.into(),
-        },
-    )
-    .await
-    .map_err(|_| Failure("workspace_binding_mismatch"));
+    let state = existing_space_in(&tx, workspace).await;
     let closed = tx
         .rollback()
         .await
         .map_err(|_| Failure("target_state_close"));
     match (state, closed) {
-        (Ok(state), Ok(())) if state.pending == 0 => Ok(state),
-        (Ok(_), Ok(())) => Err(Failure("target_pending")),
+        (Ok(state), Ok(())) => Ok(state),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
         (Err(_), Err(_)) => Err(Failure("target_state_and_close")),
     }
@@ -251,7 +258,74 @@ pub async fn open_target(
     }
 }
 
-async fn ensure_bare_ingest_schema(root: &Path) -> Result<()> {
+fn first_table_matching(name: Expr) -> SelectStatement {
+    Query::select()
+        .column(Alias::new("name"))
+        .from(Alias::new("sqlite_schema"))
+        .and_where(Expr::col(Alias::new("type")).eq("table"))
+        .and_where(name)
+        .limit(1)
+        .to_owned()
+}
+
+async fn require_bare_product(db: &impl ConnectionTrait) -> Result<()> {
+    let name =
+        Expr::col(Alias::new("name")).like(LikeExpr::new("trove!_management!_%").escape('!'));
+    if db
+        .query_one(&first_table_matching(name))
+        .await
+        .map_err(|_| Failure("adopt_product_schema"))?
+        .is_some()
+    {
+        return Err(Failure("adopt_bare_product_required"));
+    }
+    Ok(())
+}
+
+async fn prepare_ingest(store: &Store, workspace: &str) -> Result<()> {
+    let tx = store
+        .connection()
+        .begin()
+        .await
+        .map_err(|_| Failure("adopt_file_host_open"))?;
+    let initialized = async {
+        existing_space_in(&tx, workspace).await?;
+        require_bare_product(&tx).await?;
+        let name = Expr::col(Alias::new("name"));
+        let ingest = name
+            .clone()
+            .like(LikeExpr::new("weft!_ingest!_%").escape('!'));
+        let publication = name.like(LikeExpr::new("weft!_publication!_%").escape('!'));
+        if tx
+            .query_one(&first_table_matching(ingest.or(publication)))
+            .await
+            .map_err(|_| Failure("adopt_file_host_open"))?
+            .is_some()
+        {
+            // FileHost validates an existing domain, including a partial one.
+            return Ok(false);
+        }
+        weft_ingest::JobStore::ensure_schema(&tx)
+            .await
+            .map_err(|_| Failure("adopt_file_host_open"))?;
+        Ok(true)
+    }
+    .await;
+    match initialized {
+        Ok(true) => tx
+            .commit()
+            .await
+            .map_err(|_| Failure("adopt_file_host_open")),
+        unchanged => {
+            tx.rollback()
+                .await
+                .map_err(|_| Failure("adopt_file_host_open"))?;
+            unchanged.map(|_| ())
+        }
+    }
+}
+
+async fn ensure_bare_ingest_schema(root: &Path, workspace: &str) -> Result<()> {
     let absolute = std::path::absolute(root).map_err(|_| Failure("adopt_file_host_open"))?;
     let lock_path = absolute.join("host.lock");
     super::source::regular(&lock_path).map_err(|_| Failure("adopt_file_host_open"))?;
@@ -272,59 +346,13 @@ async fn ensure_bare_ingest_schema(root: &Path) -> Result<()> {
     let store = Store::open_existing(&format!("sqlite://{}?mode=rw", url.path()))
         .await
         .map_err(|_| Failure("adopt_file_host_open"))?;
-    let prepared = async {
-        let tx = store
-            .connection()
-            .begin()
-            .await
-            .map_err(|_| Failure("adopt_file_host_open"))?;
-        let management_query = Query::select()
-            .column(Alias::new("name"))
-            .from(Alias::new("sqlite_schema"))
-            .and_where(Expr::col(Alias::new("type")).eq("table"))
-            .and_where(Expr::col(Alias::new("name")).like("trove_management_%"))
-            .limit(1)
-            .to_owned();
-        if tx
-            .query_one(&management_query)
-            .await
-            .map_err(|_| Failure("adopt_product_schema"))?
-            .is_some()
-        {
-            return Err(Failure("adopt_bare_product_required"));
-        }
-        let job_query = Query::select()
-            .column(Alias::new("name"))
-            .from(Alias::new("sqlite_schema"))
-            .and_where(Expr::col(Alias::new("type")).eq("table"))
-            .and_where(Expr::col(Alias::new("name")).like("weft_job_%"))
-            .limit(1)
-            .to_owned();
-        if tx
-            .query_one(&job_query)
-            .await
-            .map_err(|_| Failure("adopt_file_host_open"))?
-            .is_none()
-        {
-            weft_ingest::JobStore::ensure_schema(&tx)
-                .await
-                .map_err(|_| Failure("adopt_file_host_open"))?;
-            tx.commit()
-                .await
-                .map_err(|_| Failure("adopt_file_host_open"))?;
-        }
-        Ok(())
-    }
-    .await;
+    let prepared = prepare_ingest(&store, workspace).await;
     let closed = store
         .close()
         .await
         .map_err(|_| Failure("adopt_file_host_open"));
     drop(lock);
-    match (prepared, closed) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
-    }
+    prepared.and(closed)
 }
 
 pub async fn adopt(
@@ -348,7 +376,7 @@ pub async fn adopt(
             return Err(Failure("adopt_binding_mismatch"));
         }
     } else {
-        ensure_bare_ingest_schema(root).await?;
+        ensure_bare_ingest_schema(root, workspace).await?;
     }
     let files = FileHost::open_with_cas(config(root).files, cas_root.clone())
         .await
@@ -360,23 +388,7 @@ pub async fn adopt(
         } else {
             // Only a bare product layout can acquire a new adoption marker. A retry
             // with that marker may encounter complete current product tables.
-            let query = Query::select()
-                .column(Alias::new("name"))
-                .from(Alias::new("sqlite_schema"))
-                .and_where(Expr::col(Alias::new("type")).eq("table"))
-                .and_where(Expr::col(Alias::new("name")).like("trove_management_%"))
-                .limit(1)
-                .to_owned();
-            if files
-                .platform()
-                .connection()
-                .query_one(&query)
-                .await
-                .map_err(|_| Failure("adopt_product_schema"))?
-                .is_some()
-            {
-                return Err(Failure("adopt_bare_product_required"));
-            }
+            require_bare_product(files.platform().connection()).await?;
             let marker = Marker {
                 format: FORMAT.into(),
                 snapshot_sha256: source.snapshot().into(),

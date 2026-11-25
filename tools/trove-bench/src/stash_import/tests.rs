@@ -701,11 +701,8 @@ async fn adopt_refuses_half_product_schema_and_releases_the_host_after_failure()
     close_source(source).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adopt_initializes_ingest_and_product_schemas_for_bare_owner_library() {
+async fn closed_bare_owner_library(fixture: &Fixture) -> PathBuf {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let fixture = Fixture::new(2).await;
-    let source = fixture.source().await;
     let cas = fixture.directory.path().join("external-cas");
     fs::create_dir(&cas).unwrap();
     fs::DirBuilder::new()
@@ -732,7 +729,95 @@ async fn adopt_initializes_ingest_and_product_schemas_for_bare_owner_library() {
     library.catalog().initialize().await.unwrap();
     drop(library);
     owner.close().await.unwrap();
+    cas
+}
 
+// VACUUM INTO includes every table row and every schema object in one consistent
+// image, including any committed WAL pages. Only the temporary copy is writable.
+async fn library_snapshot(root: &Path) -> blake3::Hash {
+    use weft_storage::sea_orm::sqlx::{
+        ConnectOptions, Connection, query, sqlite::SqliteConnectOptions,
+    };
+
+    let mut db = SqliteConnectOptions::new()
+        .filename(root.join("library.sqlite"))
+        .read_only(true)
+        .connect()
+        .await
+        .unwrap();
+    let copy = tempfile::NamedTempFile::new().unwrap();
+    query("VACUUM INTO ?")
+        .bind(copy.path().to_str().unwrap())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    blake3::hash(&fs::read(copy.path()).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_rejects_wrong_bare_workspace_without_changing_the_database() {
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let cas = closed_bare_owner_library(&fixture).await;
+    let before = library_snapshot(&fixture.root).await;
+
+    assert_eq!(
+        target::adopt(&fixture.root, &source, "wrong-workspace", &cas)
+            .await
+            .err(),
+        Some(Failure("workspace_binding_mismatch"))
+    );
+    assert!(!fixture.root.join("stash-import.json").exists());
+    assert_eq!(library_snapshot(&fixture.root).await, before);
+    close_source(source).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_rejects_missing_ingest_quota_without_changing_the_database() {
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let cas = fixture.directory.path().join("external-cas");
+    fs::create_dir(&cas).unwrap();
+    let files = weft_file_host::FileHost::initialize_with_cas(
+        target::config(&fixture.root).files,
+        cas.clone(),
+    )
+    .await
+    .unwrap();
+    Library::local(files.owner(), "existing-library")
+        .state()
+        .await
+        .unwrap();
+    files.close().await.unwrap();
+    drop(files);
+
+    let url = url::Url::from_file_path(fixture.root.join("library.sqlite")).unwrap();
+    let db = Database::connect(format!("sqlite://{}?mode=rw", url.path()))
+        .await
+        .unwrap();
+    db.execute(Table::drop().table(Alias::new("weft_ingest_quota")))
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let before = library_snapshot(&fixture.root).await;
+
+    assert_eq!(
+        target::adopt(&fixture.root, &source, "existing-library", &cas)
+            .await
+            .err(),
+        Some(Failure("adopt_file_host_open"))
+    );
+    assert!(!fixture.root.join("stash-import.json").exists());
+    assert_eq!(library_snapshot(&fixture.root).await, before);
+    close_source(source).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_initializes_ingest_and_product_schemas_for_bare_owner_library() {
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let cas = closed_bare_owner_library(&fixture).await;
     let (host, marker) = target::adopt(&fixture.root, &source, "existing-library", &cas)
         .await
         .unwrap();
