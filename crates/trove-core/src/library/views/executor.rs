@@ -1,7 +1,7 @@
 use super::{read::*, *};
 use crate::library::{ItemPredicate, catalog::facts::*};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use weft_core::ConnectError;
 
 mod batched_names;
@@ -106,17 +106,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
         plan.check_read_state(&self.reader.state().await?)
     }
 
-    pub async fn page(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
-        plan::page_limit(&request.after, request.limit)?;
-        let plan = self.open(&request.view).await?;
-        if request
-            .generation
-            .as_ref()
-            .is_some_and(|g| *g != plan.generation)
-        {
-            return Err(plan::stale());
-        }
-        let (mut node, selection) = self.resolve(&plan, &request.directory).await?;
+    /// Check a compiled directory against the live input before serving it again.
+    pub async fn check_read_state(&self, plan: &ViewPlan) -> Result<(), ConnectError> {
+        plan.check_read_state(&self.reader.state().await?)
+    }
+
+    async fn resolve_layout<'p>(
+        &self,
+        plan: &'p ViewPlan,
+        directory: &DirectoryKey,
+    ) -> Result<(&'p Node, Selection), ConnectError> {
+        let (mut node, selection) = self.resolve(plan, directory).await?;
         // Adaptive nodes are transparent; the whole directory uses exactly one
         // selected layout in this generation. The count is a SQL T+1 probe.
         loop {
@@ -141,6 +141,73 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 flat
             };
         }
+        Ok((node, selection))
+    }
+
+    /// Compile one complete immutable directory in display order. All siblings
+    /// are present, so duplicate ordinals use their rendered labels directly.
+    pub async fn materialize_directory(
+        &self,
+        view: &ViewRef,
+        directory: &DirectoryKey,
+        generation: &ViewGeneration,
+        max_entries: u32,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let plan = self.open(view).await?;
+        if generation != &plan.generation {
+            return Err(plan::stale());
+        }
+        let (node, selection) = self.resolve_layout(&plan, directory).await?;
+        let mut entries = Vec::new();
+        let mut after = String::new();
+        loop {
+            let (page, through, has_more) = Box::pin(self.execute(
+                &plan,
+                directory,
+                node,
+                selection.clone(),
+                after.clone(),
+                128,
+            ))
+            .await?;
+            if page.len() > 128 || page.len() > max_entries as usize - entries.len() {
+                return Err(ConnectError::resource_exhausted(
+                    "materialized directory entry limit",
+                ));
+            }
+            entries.extend(page);
+            if !has_more {
+                break;
+            }
+            if through.is_empty() || through == after {
+                return Err(plan::invalid("directory listing cursor did not advance"));
+            }
+            after = through;
+        }
+        if !matches!(
+            &node.operation,
+            Operation::Group {
+                key: Grouping::Calendar { .. },
+                ..
+            }
+        ) {
+            assign_materialized_names(&mut entries)?;
+        }
+        self.check_read_state(&plan).await?;
+        Ok(entries)
+    }
+
+    pub async fn page(&self, request: ViewPageRequest) -> Result<ViewPage, ConnectError> {
+        plan::page_limit(&request.after, request.limit)?;
+        let plan = self.open(&request.view).await?;
+        if request
+            .generation
+            .as_ref()
+            .is_some_and(|g| *g != plan.generation)
+        {
+            return Err(plan::stale());
+        }
+        let (node, selection) = self.resolve_layout(&plan, &request.directory).await?;
         let backend = decode_cursor(&request.after, &plan, &request.directory, &node.id)?;
         // These operations contain the generic reader's complete query futures.
         // Keep them out of the public page/lookup state machines, including
@@ -1817,6 +1884,42 @@ fn number_entries(entries: Vec<ViewEntry>, base: &str) -> Result<Vec<ViewEntry>,
 
 fn identity_key(entry: &ViewEntry) -> Result<String, ConnectError> {
     serde_json::to_string(&entry.identity).map_err(|_| plan::invalid("entry identity encoding"))
+}
+
+fn assign_materialized_names(entries: &mut [ViewEntry]) -> Result<(), ConnectError> {
+    if let [only] = entries {
+        let (base, _) = readable_names::parse(&only.name)?;
+        only.name = readable_names::numbered(&base, 0)?;
+        return Ok(());
+    }
+    let mut buckets = BTreeMap::<String, Vec<usize>>::new();
+    for (slot, entry) in entries.iter().enumerate() {
+        let (base, _) = readable_names::parse(&entry.name)?;
+        buckets.entry(base).or_default().push(slot);
+    }
+    let mut used = BTreeSet::new();
+    for (base, mut slots) in buckets {
+        if slots.len() > 1 {
+            let mut ordered = BTreeMap::new();
+            for slot in slots.drain(..) {
+                if ordered
+                    .insert(identity_key(&entries[slot])?, slot)
+                    .is_some()
+                {
+                    return Err(plan::invalid("duplicate materialized entry identity"));
+                }
+            }
+            slots.extend(ordered.into_values());
+        }
+        for (rank, slot) in slots.into_iter().enumerate() {
+            let name = readable_names::numbered_materialized(&base, rank, &used)?;
+            if !used.insert(name.clone()) {
+                return Err(plan::invalid("duplicate materialized directory name"));
+            }
+            entries[slot].name = name;
+        }
+    }
+    Ok(())
 }
 
 fn assign_bucket<T>(

@@ -90,6 +90,64 @@ pub(super) fn numbered(base: &str, index: usize) -> Result<String, ConnectError>
     })
 }
 
+/// A complete directory can assign ordinals beyond the stateless lookup budget.
+/// Literal parentheses and tildes are escaped in every base.
+pub(super) fn numbered_materialized(
+    base: &str,
+    rank: usize,
+    used: &BTreeSet<String>,
+) -> Result<String, ConnectError> {
+    if rank < BUCKET_LIMIT as usize {
+        return numbered(base, rank);
+    }
+    validate_base(base)?;
+    let ordinal = rank
+        .checked_add(1)
+        .ok_or_else(super::executor::name_capacity)?;
+    let suffix = format!(" ({ordinal})");
+    let (stem, ext) = split_extension(base);
+    let name = if base.len() + suffix.len() <= 255 {
+        format!("{stem}{suffix}{ext}")
+    } else {
+        let (stem, ext) = if ext.len() <= 32 {
+            (stem, ext)
+        } else {
+            (base, "")
+        };
+        let hash = blake3::hash(base.as_bytes()).to_hex();
+        // Each attempt has a different tag even on a full hash collision. One
+        // more candidate than the number of assigned names guarantees a slot.
+        (0..=used.len())
+            .find_map(|attempt| {
+                let tag = if attempt <= 12 {
+                    hash[..16 + 4 * attempt].to_owned()
+                } else {
+                    format!("{hash}{attempt:x}")
+                };
+                let budget = 255 - 1 - tag.len() - suffix.len() - ext.len();
+                let mut end = stem.floor_char_boundary(budget);
+                // The base can also encode one Unicode scalar as several %XX bytes.
+                while end > 0 && unescape(&stem[..end]).is_err() {
+                    end = stem.floor_char_boundary(end - 1);
+                }
+                let prefix = &stem[..end];
+                let candidate = format!("{prefix}~{tag}{suffix}{ext}");
+                (!used.contains(&candidate)).then_some(candidate)
+            })
+            .ok_or_else(super::executor::name_capacity)?
+    };
+    if name.len() > 255
+        || name.is_empty()
+        || matches!(name.as_str(), "." | "..")
+        || name.starts_with(RESERVED)
+        || name.contains(['/', '\0'])
+        || !is_nfc(&name)
+    {
+        return Err(invalid("invalid materialized directory name"));
+    }
+    Ok(name)
+}
+
 /// The allocation rule is shared by files and directories: transparent nodes
 /// occupy one namespace, including labels that happen to have an extension.
 pub(super) fn split_extension(value: &str) -> (&str, &str) {
@@ -421,6 +479,42 @@ mod tests {
             ("literal…".into(), false)
         );
         assert_eq!(decode("prefix…").unwrap(), ("prefix".into(), true));
+    }
+
+    #[test]
+    fn materialized_ordinals_preserve_extensions_and_disambiguate_truncated_bases() {
+        let common = "é".repeat(123) + "x";
+        let bases = [
+            format!("{common}A"),
+            format!("{common}B"),
+            format!("{}.vid", "x".repeat(244)),
+            format!("s.{}", "x".repeat(246)),
+            component(&format!("{}e\u{301}!", "😀".repeat(20))).unwrap(),
+        ];
+        let mut used = BTreeSet::new();
+        for base in &bases {
+            assert_eq!(base.len(), 248);
+            for rank in 0..128 {
+                assert_eq!(
+                    numbered_materialized(base, rank, &used).unwrap(),
+                    numbered(base, rank).unwrap(),
+                );
+            }
+            for rank in 9_999..=10_005 {
+                let name = numbered_materialized(base, rank, &used).unwrap();
+                assert!(name.contains('~'));
+                assert!(unescape(name.split_once('~').unwrap().0).is_ok());
+                assert!(is_nfc(&name) && name.len() <= 255);
+                assert!(!name.is_empty() && !name.contains(['/', '\0']));
+                assert!(!matches!(name.as_str(), "." | "..") && !name.starts_with(RESERVED));
+                let ext = if base.ends_with(".vid") { ".vid" } else { "" };
+                assert!(name.ends_with(&format!(" ({}){ext}", rank + 1)));
+                assert!(used.insert(name));
+                // Force the shortest hash spelling to collide with an existing name.
+                let widened = numbered_materialized(base, rank, &used).unwrap();
+                assert!(used.insert(widened));
+            }
+        }
     }
 
     #[test]

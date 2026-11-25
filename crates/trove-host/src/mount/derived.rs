@@ -1,9 +1,13 @@
 //! Product saved-plan adapter over the mount host's version-checked live input.
 //! Acquisition, retirement, native publication and refresh belong to MountHost.
-use serde::{Serialize, de::DeserializeOwned};
-use std::{error::Error as _, sync::Arc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::VecDeque,
+    error::Error as _,
+    sync::{Arc, Mutex},
+};
 use trove_core::library::views::{
-    DirectoryKey, ViewCompiler, ViewEntry, ViewPageRequest, ViewPlan, ViewTarget,
+    DirectoryKey, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewTarget,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -19,15 +23,82 @@ mod refresh;
 mod tests;
 
 pub const FORMAT: u32 = 1;
+const MAX_DIRECTORY_ENTRIES: u32 = 1_000_000;
+const MAX_CACHED_DIRECTORIES: usize = 16;
+const MAX_CACHED_ENTRIES: usize = 250_000;
+const MAX_CURSOR_BYTES: usize = 4096;
+
+struct CachedDirectory {
+    generation_id: String,
+    version: ViewGeneration,
+    directory: DerivedDirectory,
+    entries: Arc<Vec<DerivedEntry>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageCursor {
+    generation_id: String,
+    version: ViewGeneration,
+    offset: u32,
+    position_digest: String,
+}
+
+impl PageCursor {
+    fn position_digest(directory: &DerivedDirectory, offset: u32) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&offset.to_le_bytes());
+        hash.update(&directory.key);
+        hash.finalize().to_hex().to_string()
+    }
+
+    fn offset(
+        after: &str,
+        binding: &DerivedBinding,
+        plan: &ViewPlan,
+        directory: &DerivedDirectory,
+    ) -> CatalogResult<usize> {
+        if after.is_empty() {
+            return Ok(0);
+        }
+        let cursor: Self = decode(after.as_bytes(), MAX_CURSOR_BYTES)?;
+        canonical_uuid(&cursor.generation_id)?;
+        weft_storage::items::ItemReadVersion {
+            epoch: cursor.version.epoch.clone(),
+            change_head: cursor.version.change_head,
+        }
+        .validate()
+        .map_err(|_| CatalogError::Invalid)?;
+        if cursor.offset == 0
+            || cursor.version.plan.len() != 64
+            || !cursor
+                .version
+                .plan
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || cursor.position_digest != Self::position_digest(directory, cursor.offset)
+        {
+            return Err(CatalogError::Invalid);
+        }
+        if cursor.generation_id != binding.generation_id || cursor.version != plan.generation {
+            return Err(CatalogError::StaleDirectory);
+        }
+        Ok(cursor.offset as usize)
+    }
+}
 
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
+    pending_pages: Mutex<VecDeque<CachedDirectory>>,
 }
 
 impl Namespace {
     pub fn new(owner: Arc<Owner>) -> Self {
-        Self { owner }
+        Self {
+            owner,
+            pending_pages: Mutex::default(),
+        }
     }
 
     fn compiler(&self, input: &DerivedInputVersion) -> ViewCompiler {
@@ -36,6 +107,111 @@ impl Namespace {
             input.space.clone(),
             input.version.clone(),
         )
+    }
+
+    async fn directory_page(
+        &self,
+        binding: &DerivedBinding,
+        directory: &DerivedDirectory,
+        after: &str,
+        limit: u32,
+    ) -> CatalogResult<DerivedPage> {
+        if !(1..=128).contains(&limit) || after.len() > MAX_CURSOR_BYTES {
+            return Err(CatalogError::Invalid);
+        }
+        canonical_uuid(&binding.generation_id)?;
+        let plan = decode_plan(&binding.plan)?;
+        let key = directory_key(&plan, &binding.plan.root, directory)?;
+        let offset = PageCursor::offset(after, binding, &plan, directory)?;
+        let compiler = self.compiler(&binding.input);
+        let views = compiler.views(&plan).map_err(catalog_error)?;
+        let cache = || {
+            self.pending_pages
+                .lock()
+                .map_err(|_| CatalogError::Conflict)
+        };
+        let matches = |row: &CachedDirectory| {
+            row.generation_id == binding.generation_id
+                && row.directory == *directory
+                && row.version == plan.generation
+        };
+        let cached = cache()?
+            .iter()
+            .find(|row| matches(row))
+            .map(|row| Arc::clone(&row.entries));
+        let was_cached = cached.is_some();
+        let entries = match cached {
+            Some(entries) => {
+                views.check_read_state(&plan).await.map_err(catalog_error)?;
+                entries
+            }
+            None => Arc::new(
+                views
+                    .materialize_directory(
+                        &plan.definition.identity,
+                        &key,
+                        &plan.generation,
+                        MAX_DIRECTORY_ENTRIES,
+                    )
+                    .await
+                    .map_err(catalog_error)?
+                    .into_iter()
+                    .map(entry)
+                    .collect::<CatalogResult<Vec<_>>>()?,
+            ),
+        };
+        if offset > entries.len() {
+            return Err(CatalogError::Invalid);
+        }
+        let end = (offset + limit as usize).min(entries.len());
+        let has_more = end < entries.len();
+        let through = if has_more {
+            let offset = u32::try_from(end).map_err(|_| CatalogError::Capacity)?;
+            serde_json::to_string(&PageCursor {
+                generation_id: binding.generation_id.clone(),
+                version: plan.generation.clone(),
+                offset,
+                position_digest: PageCursor::position_digest(directory, offset),
+            })
+            .map_err(|_| CatalogError::Invalid)?
+        } else {
+            String::new()
+        };
+        let result = DerivedPage {
+            entries: entries[offset..end].to_vec(),
+            through,
+            has_more,
+        };
+        if result.entries.len() > limit as usize
+            || (has_more && (result.through.is_empty() || result.through == after))
+        {
+            return Err(CatalogError::Conflict);
+        }
+        encode(&result, MAX_DERIVED_PAGE_BYTES)?;
+
+        // DFS visits single-page children between their parent's pages. Only
+        // directories with a pending continuation consume a cache slot.
+        if !has_more && !was_cached {
+            return Ok(result);
+        }
+        let mut cache = cache()?;
+        if !has_more {
+            cache.retain(|row| !matches(row));
+        } else if entries.len() <= MAX_CACHED_ENTRIES && !cache.iter().any(matches) {
+            let mut total =
+                entries.len() + cache.iter().map(|row| row.entries.len()).sum::<usize>();
+            while cache.len() >= MAX_CACHED_DIRECTORIES || total > MAX_CACHED_ENTRIES {
+                let oldest = cache.pop_front().ok_or(CatalogError::Conflict)?;
+                total -= oldest.entries.len();
+            }
+            cache.push_back(CachedDirectory {
+                generation_id: binding.generation_id.clone(),
+                version: plan.generation,
+                directory: directory.clone(),
+                entries,
+            });
+        }
+        Ok(result)
     }
 }
 
@@ -96,41 +272,14 @@ impl DerivedNamespace for Namespace {
         limit: u32,
     ) -> DerivedFuture<'a, DerivedPage> {
         Box::pin(async move {
-            if !(1..=128).contains(&limit) || after.len() > 4096 {
-                return Err(CatalogError::Invalid);
+            let result = self.directory_page(binding, directory, after, limit).await;
+            if matches!(result, Err(CatalogError::StaleDirectory)) {
+                self.pending_pages
+                    .lock()
+                    .map_err(|_| CatalogError::Conflict)?
+                    .retain(|row| row.generation_id != binding.generation_id);
             }
-            canonical_uuid(&binding.generation_id)?;
-            let plan = decode_plan(&binding.plan)?;
-            let key = directory_key(&plan, &binding.plan.root, directory)?;
-            let compiler = self.compiler(&binding.input);
-            let page = compiler
-                .views(&plan)
-                .map_err(catalog_error)?
-                .page(ViewPageRequest {
-                    view: plan.definition.identity.clone(),
-                    directory: key,
-                    generation: Some(plan.generation.clone()),
-                    after: after.into(),
-                    limit,
-                })
-                .await
-                .map_err(catalog_error)?;
-            let result = DerivedPage {
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(entry)
-                    .collect::<CatalogResult<_>>()?,
-                through: page.through,
-                has_more: page.has_more,
-            };
-            if result.entries.len() > limit as usize
-                || (result.has_more && (result.through.is_empty() || result.through == after))
-            {
-                return Err(CatalogError::Conflict);
-            }
-            encode(&result, MAX_DERIVED_PAGE_BYTES)?;
-            Ok(result)
+            result
         })
     }
 }

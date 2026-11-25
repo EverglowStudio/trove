@@ -462,7 +462,7 @@ fn source_tree_view(
     (registry, def)
 }
 
-async fn install_generation(
+pub(super) async fn install_generation(
     catalog: &weft_mount_catalog::CatalogStore,
     next: weft_mount_catalog::GenerationRootRef,
     expected: Option<EntryStamp>,

@@ -18,6 +18,7 @@ struct MemberSpy {
     binding_candidates: Cell<usize>,
     overfull_binding_queries: Cell<usize>,
     extra_binding_pairs: u8,
+    directory_members: Option<Vec<ItemSummary>>,
 }
 
 fn summary(n: u8, title: &str, kind: ItemContentKind) -> ItemSummary {
@@ -146,26 +147,32 @@ impl ViewRead for MemberSpy {
         counter.set(counter.get() + 1);
         // Already in the view's title order, with IDs breaking title ties.
         use ItemContentKind::{File, Metadata};
-        let rows: Vec<_> = [
-            (1, "clip.mp4", File),
-            (2, "clip.mp4", File),
-            (3, "clip.mp4", File),
-            (10, "clip.mp4", Metadata),
-            (4, "solo.mp4", File),
-            (11, "solo.mp4", Metadata),
-            (12, "video", Metadata),
-        ]
-        .into_iter()
-        .map(|(n, title, kind)| summary(n, title, kind))
-        .filter(|item| {
-            includes(&selection.query.predicate, item) && includes(&selection.unit_predicate, item)
-        })
-        .map(|item| DateMember {
-            item,
-            field_used: None,
-            family: None,
-        })
-        .collect();
+        let members = self.directory_members.clone().unwrap_or_else(|| {
+            [
+                (1, "clip.mp4", File),
+                (2, "clip.mp4", File),
+                (3, "clip.mp4", File),
+                (10, "clip.mp4", Metadata),
+                (4, "solo.mp4", File),
+                (11, "solo.mp4", Metadata),
+                (12, "video", Metadata),
+            ]
+            .into_iter()
+            .map(|(n, title, kind)| summary(n, title, kind))
+            .collect()
+        });
+        let rows: Vec<_> = members
+            .into_iter()
+            .filter(|item| {
+                includes(&selection.query.predicate, item)
+                    && includes(&selection.unit_predicate, item)
+            })
+            .map(|item| DateMember {
+                item,
+                field_used: None,
+                family: None,
+            })
+            .collect();
         let (entries, through, has_more) = window(rows, &after, limit);
         Ok(DateMemberPage {
             entries,
@@ -261,15 +268,112 @@ impl ViewRead for MemberSpy {
         })
     }
 
+    async fn creator_names(
+        &self,
+        _: &Selection,
+        owners: &[(String, String)],
+    ) -> Result<BTreeMap<String, Option<String>>, ConnectError> {
+        assert!(self.directory_members.is_some());
+        Ok(owners.iter().map(|(id, _)| (id.clone(), None)).collect())
+    }
+
     unused_reads! {
         count(Selection, u32) -> DateCount;
         groups(Selection, Grouping, Option<DateGroupKey>, ItemSortDirection, String, u32) -> GroupPage;
-        creator_names(&Selection, &[(String, String)]) -> BTreeMap<String, Option<String>>;
         occurrences(Selection, Vec<ItemQueryOrder>, Option<FileNamePredicate>, String, u32) -> OccurrencePage;
         representations(Selection, RepresentationPolicy, Option<FileNamePredicate>, String, u32) -> RepresentationPage;
         source_tree(Selection, SourceTree, Option<SourceTreePosition>, Option<SourceTreeIdentity>, String, u32) -> SourceTreePage;
         group_name_candidates(Selection, Grouping, String) -> Vec<GroupRow>;
         namespace_name_candidates(Selection, SourceTree, String) -> Vec<SourceTreeRow>;
+    }
+}
+
+#[tokio::test]
+async fn materialized_members_rank_actual_labels_across_pages_without_candidate_reads() {
+    for (count, single_suffix_match) in [(128u8, true), (150, false)] {
+        let mut members = Vec::new();
+        if single_suffix_match {
+            members.push(summary(200, "Alpha Z", ItemContentKind::Metadata));
+        }
+        // Opposite identity order deliberately puts the largest ordinal on page one.
+        members.extend(
+            (1..=count)
+                .rev()
+                .map(|n| summary(n, "Z", ItemContentKind::Metadata)),
+        );
+        let spy = MemberSpy {
+            directory_members: Some(members),
+            ..Default::default()
+        };
+        let (registry, mut definition) = adaptive_view(800, ResultUnit::Work);
+        let Operation::Adaptive { flat, .. } = definition.tree.operation else {
+            unreachable!()
+        };
+        definition.tree = *flat;
+        let Operation::Members { name, .. } = &mut definition.tree.operation else {
+            unreachable!()
+        };
+        let prefix = if single_suffix_match {
+            name.tokens = vec![NameToken::Creator, NameToken::Title];
+            ""
+        } else {
+            name.tokens = vec![
+                NameToken::ProviderCode,
+                NameToken::Publication,
+                NameToken::Creator,
+                NameToken::Title,
+            ];
+            "unknown-source unknown-date "
+        };
+        let views = Views::new(&spy, registry, vec![definition]).unwrap();
+        let plan = views.open(&views.definitions()[0].identity).await.unwrap();
+        let entries = boxed_fixture(|| {
+            views.materialize_directory(
+                &plan.definition.identity,
+                &plan.root,
+                &plan.generation,
+                150,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(spy.listings.get(), 2);
+        assert_eq!(spy.candidates.get(), 0);
+        assert_eq!(
+            entries.len(),
+            usize::from(count) + usize::from(single_suffix_match)
+        );
+        if single_suffix_match {
+            assert_eq!(entries[0].name, "Alpha Z");
+        }
+        for (entry, ordinal) in entries
+            .iter()
+            .skip(usize::from(single_suffix_match))
+            .zip((1..=count).rev())
+        {
+            let suffix = if ordinal == 1 {
+                String::new()
+            } else {
+                format!(" ({ordinal})")
+            };
+            assert_eq!(entry.name, format!("{prefix}Z{suffix}"));
+            assert_eq!(
+                directory(entry).groups.last().unwrap().value,
+                GroupValue::Item { id: id(ordinal) }
+            );
+        }
+        assert_eq!(
+            boxed_fixture(|| views.materialize_directory(
+                &plan.definition.identity,
+                &plan.root,
+                &plan.generation,
+                128
+            ))
+            .await
+            .unwrap_err()
+            .code,
+            weft_core::ErrorCode::ResourceExhausted
+        );
     }
 }
 
