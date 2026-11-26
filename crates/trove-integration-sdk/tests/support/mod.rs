@@ -21,6 +21,11 @@ use weft_plugin_sdk::*;
 
 pub const DEADLINE: Duration = Duration::from_secs(5);
 pub const PENDING: Duration = Duration::from_millis(40);
+
+// On macOS, socket creation and setting FD_CLOEXEC take separate syscalls.
+// Serialize socket setup with spawning so fixture sockets cannot survive exec.
+static PROCESS_FD_LOCK: Mutex<()> = Mutex::new(());
+
 type Key = (String, String, u64, u64);
 pub fn key(i: &Invocation) -> Key {
     (
@@ -202,6 +207,7 @@ impl Provider {
             .join(format!("call-{}", call.invocation.lease_id));
         std::fs::create_dir(&scratch).unwrap();
         std::fs::write(scratch.join("partial"), b"private scratch").unwrap();
+        let fd_lock = PROCESS_FD_LOCK.lock().unwrap();
         let (guard, provider_gone) = StdUnixStream::pair().unwrap();
         provider_gone.set_nonblocking(true).unwrap();
         let (release, observer) = UnixStream::pair().unwrap();
@@ -216,6 +222,7 @@ impl Provider {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        drop(fd_lock);
         let stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -358,8 +365,14 @@ impl Plugin for Provider {
             return Ok(());
         };
         assert!(call.cancelled.is_cancelled());
+        let peer_read = {
+            // A child being spawned can briefly hold even a close-on-exec
+            // descriptor. Observe the provider's lifetime after spawn returns.
+            let _guard = PROCESS_FD_LOCK.lock().unwrap();
+            job.provider_gone.read(&mut [0])
+        };
         assert_eq!(
-            job.provider_gone.read(&mut [0]).unwrap(),
+            peer_read.unwrap(),
             0,
             "real provider descriptor must be dropped before hook"
         );
@@ -420,7 +433,10 @@ impl Harness {
             finishing: finishing_tx,
             reaped: reaped_tx,
         }));
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = {
+            let _fd_lock = PROCESS_FD_LOCK.lock().unwrap();
+            UnixListener::bind(&socket).unwrap()
+        };
         let stop = CancellationToken::new();
         let server = tokio::spawn(
             Server::new(provider.clone())
