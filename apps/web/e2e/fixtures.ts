@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expect, test as base } from "playwright/test";
 import type { Page } from "playwright/test";
 import type {} from "../src/contracts.ts";
@@ -63,20 +62,7 @@ export const test = base.extend<{}, { rangeServer: RangeFixture }>({
   }, { scope: "worker" }],
 });
 export { expect };
-
-export async function boot(page: Page): Promise<void> {
-  const wasm = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(".wasm"));
-  await page.goto("/");
-  const response = await wasm;
-  expect(response.ok()).toBe(true);
-  expect(response.headers()["content-type"]).toContain("application/wasm");
-  const receipt = JSON.parse(readFileSync(fileURLToPath(new URL("../../../.artifacts/web/bindings.json", import.meta.url)), "utf8")) as {
-    artifacts: { wasm: string; files: Record<string, string> };
-  };
-  expect(createHash("sha256").update(await response.body()).digest("hex")).toBe(receipt.artifacts.files[receipt.artifacts.wasm]);
-  await expect.poll(() => page.evaluate(() => window.__troveMedia?.inspect().runtime)).toBe("ready");
-  expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
-}
+export { bootWasm as boot } from "./library-support/browser.ts";
 
 export async function remote(page: Page, endpoint: string): Promise<void> {
   const image = sample("image-rgb");

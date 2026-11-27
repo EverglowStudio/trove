@@ -59,17 +59,22 @@ async function captureWasmNavigation(page: Page) {
   }
 }
 
-export async function bootLibrary(page: Page, input: Pick<LibraryInput, "url" | "workspaceId" | "token">, url = input.url, token = input.token): Promise<void> {
-  await page.addInitScript(connection => { window.__troveLibraryBootstrap = connection; }, { url, workspaceId: input.workspaceId, token });
+export async function bootWasm(page: Page): Promise<void> {
   const { response, bytes } = await captureWasmNavigation(page);
   expect(response.ok()).toBe(true);
+  expect(response.headers()["content-type"]).toContain("application/wasm");
   const receipt = JSON.parse(readFileSync(fileURLToPath(new URL("../../../../.artifacts/web/bindings.json", import.meta.url)), "utf8")) as {
     artifacts: { wasm: string; files: Record<string, string> };
   };
   expect(createHash("sha256").update(bytes).digest("hex")).toBe(receipt.artifacts.files[receipt.artifacts.wasm]);
   await expect.poll(() => page.evaluate(() => window.__troveMedia?.inspect().runtime)).toBe("ready");
-  await expect.poll(() => page.evaluate(() => Boolean(window.__troveLibrary))).toBe(true);
   expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
+}
+
+export async function bootLibrary(page: Page, input: Pick<LibraryInput, "url" | "workspaceId" | "token">, url = input.url, token = input.token): Promise<void> {
+  await page.addInitScript(connection => { window.__troveLibraryBootstrap = connection; }, { url, workspaceId: input.workspaceId, token });
+  await bootWasm(page);
+  await expect.poll(() => page.evaluate(() => Boolean(window.__troveLibrary))).toBe(true);
   await page.getByRole("button", { name: "Open library", exact: true }).click();
 }
 
