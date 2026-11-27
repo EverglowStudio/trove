@@ -30,9 +30,8 @@ use trove_management::{
 use uuid::Uuid;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 use weft_plugin_sdk::{
-    ActionRequest, ActionResponse, Call, CancellationToken, DiscoverRequest, DiscoverResponse,
-    Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, ResolveRequest,
-    ResolveResponse, Server, Target,
+    ActionRequest, ActionResponse, Call, CancellationToken, DiscoverRequest, DiscoveryStream,
+    Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, Server, Target,
 };
 use weft_route::{RouteClient, RouteEndpoint, RouteError, RouteLease};
 
@@ -80,7 +79,7 @@ impl Plugin for MetadataFixture {
             artifact: ARTIFACT.into(),
             capabilities: vec![
                 if self.without_action {
-                    "resolve"
+                    "discover"
                 } else {
                     "action"
                 }
@@ -90,16 +89,12 @@ impl Plugin for MetadataFixture {
         }
     }
 
-    async fn discover(
+    async fn discover_stream(
         &self,
         _: Call,
         _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        panic!("page metadata must not Discover")
-    }
-
-    async fn resolve(&self, _: Call, _: ResolveRequest) -> Result<ResolveResponse, ConnectError> {
-        panic!("page metadata must not Resolve")
+    ) -> Result<DiscoveryStream, ConnectError> {
+        panic!("page metadata must not discover files")
     }
 
     async fn read(&self, _: Call, _: ReadRequest) -> Result<PluginStream, ConnectError> {

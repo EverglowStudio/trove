@@ -5,12 +5,13 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use connectrpc::ConnectError;
-use futures::{FutureExt, future::BoxFuture};
+use futures::FutureExt;
 use serde::Serialize;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::{CredentialRefreshCode, CredentialRefreshReceipt};
 use trove_browser_helper::native::{CredentialWatchBinding, Error as NativeError};
+use weft_core::task::Owned;
 
 use super::{dto, receipt_code};
 use crate::{Management, api, browser_watch::BrowserWatchBindingRecord};
@@ -21,7 +22,6 @@ mod profile;
 mod status;
 
 type Result<T> = std::result::Result<T, AutomaticError>;
-type Completion = futures::future::Shared<BoxFuture<'static, Result<()>>>;
 type OwnerChanges = watch::Receiver<std::result::Result<(), ConnectError>>;
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -34,6 +34,8 @@ pub enum AutomaticError {
     Owner(Arc<ConnectError>),
     #[error("automatic browser worker failed")]
     Task(Arc<tokio::task::JoinError>),
+    #[error("automatic browser worker completion lost")]
+    TaskLost,
     #[error("automatic browser operation failed: {cause}, cleanup failed: {cleanup}")]
     Cleanup {
         #[source]
@@ -62,7 +64,7 @@ impl AutomaticError {
             Self::Owner(error) => AutomaticFailure::Owner {
                 code: receipt_code(error.code),
             },
-            Self::Task(_) => AutomaticFailure::Task,
+            Self::Task(_) | Self::TaskLost => AutomaticFailure::Task,
             Self::Cleanup { cause, .. } => cause.public(),
         }
     }
@@ -154,7 +156,7 @@ pub struct AutomaticSnapshot {
 pub struct AutomaticSession {
     stop: CancellationToken,
     state: watch::Sender<AutomaticSnapshot>,
-    done: Completion,
+    done: Owned<Result<()>>,
 }
 
 impl AutomaticSession {
@@ -184,16 +186,10 @@ impl AutomaticSession {
             enrollment_due: None,
         };
         let task = tokio::spawn(worker.run());
-        Arc::new(Self {
-            stop,
-            state,
-            done: async move {
-                task.await
-                    .map_err(|error| AutomaticError::Task(Arc::new(error)))?
-            }
-            .boxed()
-            .shared(),
-        })
+        let done = Owned::observe(async move { joined(task.await) }, || {
+            Err(AutomaticError::TaskLost)
+        });
+        Arc::new(Self { stop, state, done })
     }
 
     pub fn snapshot(&self) -> AutomaticSnapshot {
@@ -210,11 +206,11 @@ impl AutomaticSession {
 
     pub async fn close(&self) -> Result<()> {
         self.begin_close();
-        self.done.clone().await
+        self.done.wait().await
     }
 
     pub async fn wait_stopped(&self) -> Result<()> {
-        self.done.clone().await
+        self.done.wait().await
     }
 }
 

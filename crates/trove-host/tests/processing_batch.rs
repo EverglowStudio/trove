@@ -78,26 +78,21 @@ impl Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "batch".into(),
             artifact: "batch-v1".into(),
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        Err(ConnectError::unimplemented("one file"))
-    }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         let path = sample(&request.target);
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(Target {
+            sequence: 1,
+            r#final: true,
+            entry: Some(Target {
                 id: request.target,
                 display_name: path.file_name().unwrap().to_str().unwrap().into(),
                 version: "v1".into(),
@@ -106,7 +101,7 @@ impl Plugin for Fixture {
             })
             .into(),
             ..Default::default()
-        })
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         let id = request.target.id.clone();

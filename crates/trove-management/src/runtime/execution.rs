@@ -132,7 +132,7 @@ impl Management {
                 return Err(Error::Closed);
             }
             if let Some(active) = admission.executions.get(&request.command_id)
-                && active.done.clone().now_or_never().is_none()
+                && active.done.completed().is_none()
             {
                 // An explicit retry can race the startup replay of this same
                 // frozen placement. Join its owner before launching any worker.
@@ -147,7 +147,7 @@ impl Management {
             if captured.is_some()
                 && let Some(previous) = admission.executions.get(&request.command_id)
             {
-                match previous.done.clone().now_or_never() {
+                match previous.done.completed() {
                     Some(Ok(job)) if matches!(job.state.as_str(), "completed" | "cancelled") => {
                         return Ok(previous.clone());
                     }
@@ -235,7 +235,7 @@ impl Management {
         store::uuid(id)?;
         let mut admission = self.admission.lock().expect("management admission");
         if let Some(execution) = admission.executions.get(id) {
-            match execution.done.clone().now_or_never() {
+            match execution.done.completed() {
                 None => {
                     execution.progress.draining();
                     execution.cancel.cancel();

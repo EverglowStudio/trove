@@ -23,7 +23,7 @@ use weft_host_logging::Logging;
 use weft_ingest::jobs::JobStore;
 use weft_ingest::{Config, IngestRuntime};
 use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
-use weft_plugin_sdk::{MAX_CHUNK_BYTES, PLUGIN_SLOTS, ReadRequest, ResolveRequest};
+use weft_plugin_sdk::{DiscoverRequest, MAX_CHUNK_BYTES, PLUGIN_SLOTS, ReadRequest};
 use weft_storage::{
     Store,
     items::{ItemContentKind, ItemMutation, ItemSpaceKey, LocalFileStatus},
@@ -544,18 +544,15 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
     let file_context = serde_json::to_vec(&serde_json::json!({"root": path})).unwrap();
     let file = h
         .plugin
-        .resolve(
+        .describe(
             &Attempt::new(id(), 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 context: file_context.clone(),
                 ..Default::default()
             },
             WAIT,
         )
         .await
-        .unwrap()
-        .target
-        .into_option()
         .unwrap();
     let mut held_reads = Vec::new();
     for _ in 0..PLUGIN_SLOTS {
@@ -798,18 +795,15 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
     // killed the provider or stranded its admission. Closing below joins it.
     let after = h
         .plugin
-        .resolve(
+        .describe(
             &Attempt::new(id(), 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 context: file_context,
                 ..Default::default()
             },
             WAIT,
         )
         .await
-        .unwrap()
-        .target
-        .into_option()
         .unwrap();
     assert_eq!(after, file);
     tokio::time::timeout(WAIT, h.management.close())

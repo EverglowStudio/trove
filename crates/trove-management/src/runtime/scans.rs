@@ -12,7 +12,7 @@ pub struct ScanExecution {
 }
 impl ScanExecution {
     pub async fn wait(&self) -> std::result::Result<Scan, Failure> {
-        self.done.clone().await
+        self.done.wait().await
     }
 }
 
@@ -22,18 +22,18 @@ pub(crate) struct ScanAdmission {
 }
 impl ScanAdmission {
     fn admit(&mut self, id: Uuid) -> Result<()> {
-        self.runs.retain(|_, execution| !matches!(execution.done.clone().now_or_never(), Some(Ok(scan)) if scan.details == scan::ScanDetails::Archived));
+        self.runs.retain(|_, execution| !matches!(execution.done.completed(), Some(Ok(scan)) if scan.details == scan::ScanDetails::Archived));
         if self
             .runs
             .get(&id)
-            .is_some_and(|e| e.done.clone().now_or_never().is_none())
+            .is_some_and(|e| e.done.completed().is_none())
         {
             return Err(Error::Conflict);
         }
         if self
             .runs
             .values()
-            .filter(|e| e.done.clone().now_or_never().is_none())
+            .filter(|e| e.done.completed().is_none())
             .count()
             >= weft_plugin_sdk::HOST_SLOTS
             || !self.runs.contains_key(&id) && self.runs.len() >= scan::MAX_FULL_SCANS as usize
@@ -151,7 +151,7 @@ impl Management {
         let execution = {
             let mut admission = self.admission.lock().expect("management admission");
             if let Some(execution) = admission.scans.runs.get(&id) {
-                if execution.done.clone().now_or_never().is_none() {
+                if execution.done.completed().is_none() {
                     execution.cancel.cancel();
                     Some(execution.clone())
                 } else {
@@ -170,7 +170,7 @@ impl Management {
                         .scans
                         .runs
                         .get(&id)
-                        .and_then(|execution| execution.done.clone().now_or_never())
+                        .and_then(|execution| execution.done.completed())
                         .and_then(std::result::Result::err);
                     let store = self.store.clone();
                     let ingest = self.ingest.clone();
@@ -190,20 +190,21 @@ impl Management {
                     // A later withdrawal still joins every original job, but
                     // cannot replace the failed execution's first disposition.
                     let done = if let Some(primary) = previous_failure {
-                        async move {
-                            match done.await {
-                                Ok(_) => Err(primary),
-                                Err(cleanup) => Err(Failure {
-                                    id: primary.id,
-                                    cause: Error::Cleanup {
-                                        cause: Arc::new(primary.cause),
-                                        cleanup: Arc::new(cleanup.cause),
-                                    },
-                                }),
-                            }
-                        }
-                        .boxed()
-                        .shared()
+                        Owned::observe(
+                            async move {
+                                match done.await {
+                                    Ok(_) => Err(primary),
+                                    Err(cleanup) => Err(Failure {
+                                        id: primary.id,
+                                        cause: Error::Cleanup {
+                                            cause: Arc::new(primary.cause),
+                                            cleanup: Arc::new(cleanup.cause),
+                                        },
+                                    }),
+                                }
+                            },
+                            completion_lost,
+                        )
                     } else {
                         done
                     };

@@ -37,7 +37,7 @@ impl Management {
         if admission
             .executions
             .get(&key.job.command_id)
-            .is_some_and(|e| e.done.clone().now_or_never().is_none())
+            .is_some_and(|e| e.done.completed().is_none())
         {
             return Err(Error::Conflict);
         }

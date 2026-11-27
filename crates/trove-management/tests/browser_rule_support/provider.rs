@@ -12,8 +12,8 @@ use trove_browser_contract::rules::Declaration;
 use trove_management::Management;
 use weft_plugin_host::{Endpoint, Host, Registration};
 use weft_plugin_sdk::{
-    Call, ConnectError, DiscoverRequest, DiscoverResponse, Manifest, PROTOCOL_VERSION, Plugin,
-    PluginStream, ReadFrame, ReadRequest, ResolveRequest, ResolveResponse, Server, Target,
+    Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+    PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Server, Target,
 };
 
 pub const CONTENT: &[u8] = b"declarative Account credential consumed by original P12";
@@ -41,22 +41,24 @@ impl Plugin for Provider {
             plugin_id: self.id.clone(),
             artifact: self.artifact.clone(),
             protocol_version: PROTOCOL_VERSION,
-            capabilities: vec!["resolve".into(), "discover".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         self.contexts
             .lock()
             .unwrap()
             .push(self.context(&request.context, &call));
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(Target {
+            sequence: 1,
+            r#final: true,
+            entry: Some(Target {
                 id: request.target,
                 display_name: "Account context fixture".into(),
                 version: "v1".into(),
@@ -65,17 +67,7 @@ impl Plugin for Provider {
             })
             .into(),
             ..Default::default()
-        })
-    }
-    async fn discover(
-        &self,
-        call: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        Ok(DiscoverResponse {
-            invocation: Some(call.invocation).into(),
-            ..Default::default()
-        })
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.context(&request.context, &call);

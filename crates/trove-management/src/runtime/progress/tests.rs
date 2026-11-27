@@ -106,7 +106,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
     );
     assert_eq!(interim.state, TaskState::Draining);
     assert!(interim.result.is_none());
-    assert!(execution.done.clone().now_or_never().is_none());
+    assert!(execution.done.completed().is_none());
     drop(execution.progress());
     assert!(!execution.cancel.is_cancelled());
     release.send(()).unwrap();
@@ -142,10 +142,10 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
 async fn slow_reader_coalesces_and_a_new_execution_cannot_rewrite_an_old_stream() {
     let first = input(1, 1, "a");
     let progress = ProgressState::new(&first.job, "node");
-    let (finish, finished) = tokio::sync::oneshot::channel();
+    let (finish, done) = Owned::channel(weft_core::CancellationToken::new(), completion_lost);
     let execution = Execution {
         recovered_placement: None,
-        done: async move { finished.await.unwrap() }.boxed().shared(),
+        done,
         cancel: CancellationToken::new(),
         progress: progress.clone(),
     };
@@ -164,7 +164,7 @@ async fn slow_reader_coalesces_and_a_new_execution_cannot_rewrite_an_old_stream(
         state: "cancelled".into(),
         ..Default::default()
     };
-    finish.send(Ok(job.clone())).unwrap();
+    finish.finish(Ok(job.clone()));
     let terminal = slow.message().await.unwrap();
     assert_eq!(terminal.state, TaskState::Cancelled);
     assert_eq!(terminal.result, Some(job_progress::Result::Job(job.into())));

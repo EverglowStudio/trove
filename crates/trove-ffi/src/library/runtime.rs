@@ -16,11 +16,11 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use trove_core::library::Library;
 use uniffi::async_runtime::BoxFuture;
 use uniffi::async_runtime::BoxStream;
-use weft_core::client::Client;
 use weft_core::{
     CancellationToken,
     items::{ItemContentKind, ItemEntry, ItemFile, ItemSpaceKey},
 };
+use weft_core::{client::Client, task::Owned};
 
 type Result<T> = std::result::Result<T, LibraryError>;
 
@@ -88,7 +88,7 @@ pub(super) struct Runtime {
     space: ItemSpaceKey,
     backing: Arc<Backing>,
     tx: mpsc::Sender<Command>,
-    done: watch::Receiver<Option<LibraryCloseReport>>,
+    done: Owned<LibraryCloseReport>,
     capture: Arc<super::capture::Registry>,
 }
 
@@ -288,7 +288,7 @@ impl Runtime {
             stop: CancellationToken::new(),
         });
         let (tx, rx) = mpsc::channel(LIBRARY_COMMAND_CAPACITY);
-        let (complete, done) = watch::channel(None);
+        let (complete, done) = Owned::channel(shared.stop.clone(), failed_close);
         let library = Library::new(client.clone(), workspace);
         let backing = Arc::new(backing);
         let capture = Arc::new(super::capture::Registry::default());
@@ -316,7 +316,7 @@ impl Runtime {
                 }
             };
             let mut state = final_state.lock();
-            if state.thumbnails.done.borrow().is_none() {
+            if state.thumbnails.done.completed().is_none() {
                 // An owner failure is a retained unknown completion, never a
                 // successful drain or an observer that waits forever.
                 state.thumbnails.withdraw();
@@ -327,17 +327,14 @@ impl Runtime {
                     .get_or_insert(LibraryError::Worker);
                 state.thumbnails.report.operation_settled = false;
                 state.thumbnails.report.media_drained = false;
-                state
-                    .thumbnails
-                    .done
-                    .send_replace(Some(state.thumbnails.report.clone()));
+                state.thumbnails.publish_close();
             }
             state.view.loading = false;
             state.view.closing = true;
             state.view.closed = true;
             state.view.error = report.first_error;
             final_state.publish(&state);
-            complete.send_replace(Some(report));
+            complete.finish(report);
         });
         runtime
     }
@@ -653,7 +650,8 @@ impl Runtime {
                 media_type: info.file.media_type,
             },
         };
-        let selection = Selection::new(key, Arc::downgrade(&self.shared), original.inner.clone());
+        let (selection, complete) =
+            Selection::new(key, Arc::downgrade(&self.shared), original.inner.clone());
         for slot in &mut state.media {
             if Arc::ptr_eq(&slot.media, &original.inner) {
                 slot.selection_id = Some(selection_id);
@@ -662,7 +660,7 @@ impl Runtime {
         state.selection_id = selection_id;
         state.selection = Some(selection.clone());
         // Only the control owner starts here. Pixel/tool work needs explicit demand.
-        selection.start(self.client.clone(), self.backing.clone());
+        selection.start(self.client.clone(), self.backing.clone(), complete);
         Ok(Arc::new(TroveLibraryImage { inner: selection }))
     }
 
@@ -737,15 +735,7 @@ impl Runtime {
     }
     pub async fn close(&self) -> LibraryCloseReport {
         self.begin_close();
-        let mut done = self.done.clone();
-        loop {
-            if let Some(result) = done.borrow_and_update().clone() {
-                return result;
-            }
-            if done.changed().await.is_err() {
-                return failed_close();
-            }
-        }
+        self.done.wait().await
     }
 }
 impl Drop for Runtime {

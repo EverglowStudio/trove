@@ -21,6 +21,7 @@ use weft_core::{
     CancellationToken,
     client::Client,
     items::{ItemFile, ItemSpaceKey},
+    task::{Completion, Owned},
 };
 
 type Result<T> = std::result::Result<T, LibraryError>;
@@ -120,7 +121,7 @@ pub(super) struct Selection {
     original: Arc<Media>,
     state: Mutex<State>,
     views: watch::Sender<LibraryImageView>,
-    done: watch::Sender<Option<LibraryImageCloseReport>>,
+    done: Owned<LibraryImageCloseReport>,
 }
 
 struct State {
@@ -140,7 +141,7 @@ impl Selection {
         key: ImageSelectionKey,
         parent: Weak<Shared>,
         original: Arc<Media>,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, Completion<LibraryImageCloseReport>) {
         let view = LibraryImageView {
             selection_id: key.selection_id,
             selected_page_revision: key.selected_page_revision,
@@ -153,33 +154,47 @@ impl Selection {
             error: None,
         };
         let (views, _) = watch::channel(view.clone());
-        let (done, _) = watch::channel(None);
-        Arc::new(Self {
-            key,
-            parent,
-            original,
-            views,
-            done,
-            state: Mutex::new(State {
-                view,
-                closing: false,
-                validation_generation: 0,
-                active: None,
-                pending: None,
-                outputs: Vec::new(),
-                original_reported: false,
-                last_failure_operation: None,
-                report: LibraryImageCloseReport {
-                    first_error: None,
-                    cleanup_errors: Vec::new(),
-                    operation_settled: true,
-                    media_drained: false,
-                },
+        let (complete, done) =
+            Owned::channel(CancellationToken::new(), || LibraryImageCloseReport {
+                first_error: Some(LibraryError::Worker),
+                cleanup_errors: Vec::new(),
+                operation_settled: false,
+                media_drained: false,
+            });
+        (
+            Arc::new(Self {
+                key,
+                parent,
+                original,
+                views,
+                done,
+                state: Mutex::new(State {
+                    view,
+                    closing: false,
+                    validation_generation: 0,
+                    active: None,
+                    pending: None,
+                    outputs: Vec::new(),
+                    original_reported: false,
+                    last_failure_operation: None,
+                    report: LibraryImageCloseReport {
+                        first_error: None,
+                        cleanup_errors: Vec::new(),
+                        operation_settled: true,
+                        media_drained: false,
+                    },
+                }),
             }),
-        })
+            complete,
+        )
     }
 
-    pub(super) fn start(self: &Arc<Self>, client: Client, backing: Arc<Backing>) {
+    pub(super) fn start(
+        self: &Arc<Self>,
+        client: Client,
+        backing: Arc<Backing>,
+        complete: Completion<LibraryImageCloseReport>,
+    ) {
         let selection = self.clone();
         let work = weft_core::spawn(control::run(selection, client, backing));
         let selection = self.clone();
@@ -203,7 +218,7 @@ impl Selection {
             if let Some(parent) = selection.parent.upgrade() {
                 parent.image_finished(&report);
             }
-            selection.done.send_replace(Some(report));
+            complete.finish(report);
         });
     }
 
@@ -394,26 +409,12 @@ impl Selection {
 
     pub(super) fn is_drained(&self) -> bool {
         self.done
-            .borrow()
-            .as_ref()
+            .completed()
             .is_some_and(|report| report.operation_settled && report.media_drained)
     }
 
     pub(super) async fn wait(&self) -> LibraryImageCloseReport {
-        let mut done = self.done.subscribe();
-        loop {
-            if let Some(report) = done.borrow_and_update().clone() {
-                return report;
-            }
-            if done.changed().await.is_err() {
-                return LibraryImageCloseReport {
-                    first_error: Some(LibraryError::Worker),
-                    cleanup_errors: Vec::new(),
-                    operation_settled: false,
-                    media_drained: false,
-                };
-            }
-        }
+        self.done.wait().await
     }
 
     fn prune(&self) {

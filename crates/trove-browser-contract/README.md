@@ -43,7 +43,7 @@ forwards Capture through its authenticated product transport. It acquires a rout
 lease on the machine/network namespace executing the provider, then supplies
 `trove_plugin_browser::BrowserContext { version: 1, capture, route: RouteLease }`
 as SDK context bytes. The extension never chooses routes or receives RouteLease.
-`DiscoverRequest.target` is `page_id`; resolve/read IDs are `media_id`.
+Streaming discovery lists a `page_id`. Describe-only discovery and reads address a `media_id`.
 
 `BrowserPlugin::for_provider(namespace, artifact)` allows a site adapter to reuse
 the file path after validating its own keys and source facts. `BrowserHttp` is a

@@ -303,22 +303,24 @@ async fn dropped_submit_and_released_capacity_dispatch_without_another_submit() 
         let mut admission = f.manager.admission.lock().unwrap();
         while admission.execution_capacity(&second_id).is_ok() {
             let reservation = id();
+            let (complete, done) =
+                Owned::channel(weft_core::CancellationToken::new(), completion_lost);
             admission.executions.insert(
                 reservation.clone(),
                 Execution {
                     recovered_placement: None,
-                    done: futures::future::pending().boxed().shared(),
+                    done,
                     cancel: CancellationToken::new(),
                     progress: progress::ProgressState::new(&key, &f.manager.store.node_id),
                 },
             );
-            reservations.push(reservation);
+            reservations.push((reservation, complete));
         }
     }
     assert_eq!(f.manager.submit(second).await.unwrap().state, "pending");
     {
         let mut admission = f.manager.admission.lock().unwrap();
-        for reservation in reservations {
+        for (reservation, _complete) in reservations {
             admission.executions.remove(&reservation);
         }
     }

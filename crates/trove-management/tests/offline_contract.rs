@@ -21,8 +21,7 @@ use weft_ingest::jobs::JobRecord;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 use weft_plugin_sdk::{
     ActionRequest, ActionResponse, Call, CancellationToken, ConnectError, DiscoverRequest,
-    DiscoverResponse, Manifest, Plugin, PluginStream, ReadRequest, ResolveRequest, ResolveResponse,
-    Server,
+    DiscoveryStream, Manifest, Plugin, PluginStream, ReadRequest, Server,
 };
 
 #[test]
@@ -84,19 +83,12 @@ impl Plugin for OfflineScanFixture {
     ) -> Result<ActionResponse, ConnectError> {
         trove_integration_sdk::dispatch(self, call, request).await
     }
-    async fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        self.provider.resolve(call, request).await
-    }
-    async fn discover(
+    async fn discover_stream(
         &self,
         call: Call,
         request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        self.provider.discover(call, request).await
+    ) -> Result<DiscoveryStream, ConnectError> {
+        self.provider.discover_stream(call, request).await
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.provider.read(call, request).await

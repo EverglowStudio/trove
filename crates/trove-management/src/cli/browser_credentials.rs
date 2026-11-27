@@ -216,7 +216,7 @@ fn failure_line(error: &Error) -> String {
         Error::Invalid(_) => "validation".into(),
         Error::Receiver(_) => "receiver".into(),
         Error::Io(_) => "io".into(),
-        Error::Task(_) => "task".into(),
+        Error::Task(_) | Error::TaskLost => "task".into(),
         Error::Cleanup { .. } => "cleanup".into(),
     };
     format!("登录更新失败；code={:?}; source={source}", error.code())

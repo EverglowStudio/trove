@@ -725,7 +725,7 @@ async fn selection_prune_consumes_the_original_report_once_and_parent_slot_skips
     use crate::library::runtime::close_tests::{Fixture as CloseFixture, cleanup, report};
     let fixture = CloseFixture::open(Some(1)).await;
     let info = &fixture.media.info;
-    let selection = Selection::new(
+    let (selection, _complete) = Selection::new(
         ImageSelectionKey {
             selection_id: 1,
             selected_page_revision: 1,

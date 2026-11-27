@@ -233,7 +233,7 @@ Capture may still contain authorized upstream headers.
 Submit the normal immutable single-file Source/command first. Admission checks
 the frozen binding and current Source revision, enabled state, execution node,
 provider, remote ID, workspace, parent and entry name, plus the registered
-artifact. This path preserves `expected_root=None`: original weft-ingest Resolve fixes
+artifact. This path preserves `expected_root=None`: the initial describe-only discovery fixes
 the file version. The complete Capture stays in execution memory and is never
 written to a credential record, job binding, Target or log.
 
@@ -372,7 +372,7 @@ changes wake that owner's observers without starting another worker or pool.
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
 | `Execution::wait`, `wait`, `job`, `jobs`, `pause`, `cancel` | Real weft-ingest attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed weft-ingest submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
 | `mappings(api::MappingPage)` | Pages weft-ingest's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
-| `resolve_local_source(api::ResolveLocal)` | Calls real `weft.local-import` resolve with an empty target and `{"root":"/absolute/path"}` to persist the plugin's stable target ID. |
+| `resolve_local_source(api::ResolveLocal)` | Describes the registered `weft.local-import` root with an empty target and `{"root":"/absolute/path"}` to persist the plugin's stable target ID. |
 | `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
 | `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. While running, the returned status also requests a shared diagnostic snapshot through this logger's dispatch. |
 

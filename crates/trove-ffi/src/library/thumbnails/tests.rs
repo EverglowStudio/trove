@@ -61,13 +61,13 @@ fn identity_order_controls_epoch_while_metadata_refresh_keeps_the_owned_rows() {
     );
     window.withdraw();
     assert_eq!(window.install(3, vec![a.clone()]), Err(LibraryError::Busy));
-    let old_done = window.done.subscribe();
+    let old_done = window.done.clone();
     window.finish_close();
-    let retained = old_done.borrow().clone().unwrap();
+    let retained = old_done.completed().unwrap();
     assert!(retained.operation_settled && retained.media_drained);
     window.install(3, vec![a]).unwrap();
-    assert_eq!(old_done.borrow().as_ref(), Some(&retained));
-    assert!(window.done.borrow().is_none());
+    assert_eq!(old_done.completed().as_ref(), Some(&retained));
+    assert!(window.done.completed().is_none());
 }
 
 #[cfg(unix)]
@@ -107,14 +107,7 @@ async fn reap_retains_media_cleanup_once_in_the_window_and_parent() {
             state.thumbnails.withdraw();
         }
         control::reap(&fixture.shared);
-        let retained = fixture
-            .shared
-            .lock()
-            .thumbnails
-            .done
-            .borrow()
-            .clone()
-            .unwrap();
+        let retained = fixture.shared.lock().thumbnails.done.completed().unwrap();
         assert_eq!(retained.first_error, Some(LibraryError::Integrity));
         assert_eq!(retained.cleanup_errors, cleanup());
         assert!(retained.operation_settled);
@@ -125,7 +118,7 @@ async fn reap_retains_media_cleanup_once_in_the_window_and_parent() {
             .media_failure(&fixture.media, fixture.media.close().await);
         fixture.assert_parent_errors(LibraryError::Integrity, &cleanup(), true);
         assert_eq!(
-            fixture.shared.lock().thumbnails.done.borrow().as_ref(),
+            fixture.shared.lock().thumbnails.done.completed().as_ref(),
             Some(&retained)
         );
         assert_eq!(

@@ -14,8 +14,8 @@ use tokio::{
 };
 use trove_management::{api::Empty, rpc};
 use weft_plugin_sdk::{
-    Call, CancellationToken, ConnectError, DiscoverRequest, DiscoverResponse, Manifest,
-    PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, ResolveRequest, ResolveResponse, Server,
+    Call, CancellationToken, ConnectError, DiscoverRequest, DiscoveryStream, Manifest,
+    PROTOCOL_VERSION, Plugin, PluginStream, ReadRequest, Server,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -29,18 +29,15 @@ impl Plugin for SdkFixture {
             plugin_id: self.0.clone(),
             artifact: ARTIFACT.into(),
             protocol_version: PROTOCOL_VERSION,
-            capabilities: vec!["resolve".into()],
+            capabilities: vec!["discover".into()],
             ..Default::default()
         }
     }
-    async fn resolve(&self, _: Call, _: ResolveRequest) -> Result<ResolveResponse, ConnectError> {
-        Err(ConnectError::unimplemented("startup contract has no jobs"))
-    }
-    async fn discover(
+    async fn discover_stream(
         &self,
         _: Call,
         _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
+    ) -> Result<DiscoveryStream, ConnectError> {
         Err(ConnectError::unimplemented("startup contract has no jobs"))
     }
     async fn read(&self, _: Call, _: ReadRequest) -> Result<PluginStream, ConnectError> {

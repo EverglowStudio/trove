@@ -139,15 +139,15 @@ impl weft_plugin_sdk::Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "p25-fixture".into(),
             artifact: "v1".into(),
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
         let route: weft_route::RouteLease =
             serde_json::from_value(context["route"].clone()).unwrap();
@@ -157,9 +157,11 @@ impl weft_plugin_sdk::Plugin for Fixture {
         assert_eq!(route.attempt, call.invocation.attempt);
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
         event("resolve");
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(Target {
+            sequence: 1,
+            r#final: true,
+            entry: Some(Target {
                 id: request.target,
                 display_name: "fixture.bin".into(),
                 version: "v1".into(),
@@ -172,14 +174,7 @@ impl weft_plugin_sdk::Plugin for Fixture {
             })
             .into(),
             ..Default::default()
-        })
-    }
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        Err(ConnectError::unimplemented("single file fixture"))
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         event("read");
@@ -314,9 +309,9 @@ impl Harness {
         let attempt = weft_plugin_host::Attempt::new(id(), 1).unwrap();
         let resolved = self
             .plugin
-            .resolve(
+            .describe(
                 &attempt,
-                ResolveRequest {
+                DiscoverRequest {
                     target: remote.into(),
                     context: route_context(&attempt),
                     ..Default::default()
@@ -324,9 +319,6 @@ impl Harness {
                 WAIT,
             )
             .await
-            .unwrap()
-            .target
-            .into_option()
             .unwrap();
         let source_id = id();
         let node = self.host.files().owner().identity().to_owned();

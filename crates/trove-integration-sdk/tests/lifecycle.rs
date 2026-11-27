@@ -31,19 +31,23 @@ async fn file_and_typed_action_share_instance_and_ack_only_after_child_pipes_scr
     release(&mut started).await;
     h.reaped(&started).await;
     call.await.unwrap().unwrap();
-    let file = h
+    let mut stream = h
         .client
         .handle()
-        .resolve(
+        .discover_stream(
             &Attempt::new("file", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file".into(),
+                page_size: 1,
+                describe_only: true,
                 ..Default::default()
             },
             DEADLINE,
         )
-        .await
         .unwrap();
+    let file = stream.message().await.unwrap().unwrap();
+    assert!(stream.message().await.unwrap().is_none());
+    assert_eq!(file.entry.id, "file");
     assert_eq!(
         file.invocation.as_option().unwrap().instance_id,
         started.invocation.instance_id

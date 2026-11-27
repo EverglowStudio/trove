@@ -268,7 +268,7 @@ fn preflight(input: &Preflight, nas_node: &str) -> TestResult<()> {
         plugin.plugin_id == "p25-fixture"
             && plugin.artifact == "v1"
             && !plugin.instance_id.is_empty()
-            && plugin.capabilities.iter().any(|v| v == "resolve")
+            && plugin.capabilities.iter().any(|v| v == "discover")
             && plugin.capabilities.iter().any(|v| v == "read"),
         "actual original fixture registration required",
     )?;

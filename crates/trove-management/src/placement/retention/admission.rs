@@ -3,7 +3,6 @@ use crate::{
     Error, Failure, Management,
     runtime::{Completion, owned},
 };
-use futures::FutureExt;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Observer only. Its drop does not cancel the original Management-owned future.
@@ -21,7 +20,7 @@ impl RetentionRun {
     }
 
     pub async fn wait(&self) -> std::result::Result<RetentionRecord, Failure> {
-        self.done.clone().await
+        self.done.wait().await
     }
     pub fn cancel(&self) {
         self.cancel.cancel();
@@ -37,7 +36,7 @@ impl RetentionAdmission {
     pub(crate) fn active(&self) -> usize {
         self.runs
             .values()
-            .filter(|r| r.done.clone().now_or_never().is_none())
+            .filter(|r| r.done.completed().is_none())
             .count()
     }
 }
@@ -115,7 +114,7 @@ impl Management {
             if previous.request_digest != digest {
                 return Err(Error::Conflict);
             }
-            if previous.done.clone().now_or_never().is_none() {
+            if previous.done.completed().is_none() {
                 return Ok(previous.clone());
             }
         }
@@ -124,7 +123,7 @@ impl Management {
         admission
             .retentions
             .runs
-            .retain(|_, r| r.done.clone().now_or_never().is_none());
+            .retain(|_, r| r.done.completed().is_none());
         admission.execution_capacity(&key)?;
         let cancel = CancellationToken::new();
         let run = RetentionRun {

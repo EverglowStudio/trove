@@ -6,9 +6,9 @@ compile_error!("The account-private fixture requires a native Unix host.");
 use serde::Deserialize;
 use std::{io, ops::Range, os::unix::fs::PermissionsExt};
 use weft_plugin_sdk::{
-    Call, CancellationToken, ConnectError, DiscoverRequest, DiscoverResponse, Invocation, Manifest,
-    PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, ResolveRequest,
-    ResolveResponse, Server, Target,
+    Call, CancellationToken, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream,
+    Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Server,
+    Target,
 };
 
 const PLUGIN_ID: &str = "trove.account-private-fixture";
@@ -126,35 +126,27 @@ impl Plugin for Fixture {
             plugin_id: PLUGIN_ID.into(),
             artifact: ARTIFACT.into(),
             protocol_version: PROTOCOL_VERSION,
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
 
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        Err(ConnectError::unimplemented(
-            "synthetic discovery unavailable",
-        ))
-    }
-
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         let snapshot = context(&request.context, &call)?;
         if request.target != TARGET_ID {
             return Err(ConnectError::not_found("synthetic target not found"));
         }
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(snapshot.target()).into(),
+            sequence: 1,
+            r#final: true,
+            entry: Some(snapshot.target()).into(),
             ..Default::default()
-        })
+        })])))
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {

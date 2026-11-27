@@ -4,7 +4,7 @@ use super::{
 };
 use crate::library::{LibraryEntry, LibraryError, LibraryItemKind};
 use std::sync::Arc;
-use tokio::sync::watch;
+use weft_core::task::{Completion, Owned};
 use weft_core::{CancellationToken, items::ItemSpaceState};
 
 pub(in crate::library) type Result<T> = std::result::Result<T, LibraryError>;
@@ -41,12 +41,14 @@ pub(in crate::library) struct Thumbnails {
     pub draining: Vec<Arc<Output>>,
     pub report: LibraryThumbnailsCloseReport,
     pub media_failed: bool,
-    pub done: watch::Sender<Option<LibraryThumbnailsCloseReport>>,
+    pub done: Owned<LibraryThumbnailsCloseReport>,
+    complete: Option<Completion<LibraryThumbnailsCloseReport>>,
     next_row: u64,
 }
 
 impl Default for Thumbnails {
     fn default() -> Self {
+        let (complete, done) = Owned::channel(CancellationToken::new(), lost_report);
         Self {
             epoch: 0,
             revision: 0,
@@ -57,7 +59,8 @@ impl Default for Thumbnails {
             draining: Vec::new(),
             report: empty_report(),
             media_failed: false,
-            done: watch::channel(None).0,
+            done,
+            complete: Some(complete),
             next_row: 0,
         }
     }
@@ -87,12 +90,14 @@ impl Thumbnails {
             return Err(LibraryError::Busy);
         }
         // Only a completed lifetime can reset its retained report. Existing
-        // observers keep the old watch receiver even after a new window starts.
-        if self.done.borrow().is_some() {
+        // observers retain the old completion even after a new window starts.
+        if self.done.completed().is_some() {
             if !self.report.operation_settled {
                 return Err(LibraryError::Unavailable);
             }
-            self.done = watch::channel(None).0;
+            let (complete, done) = Owned::channel(CancellationToken::new(), lost_report);
+            self.complete = Some(complete);
+            self.done = done;
             self.report = empty_report();
             self.media_failed = false;
         }
@@ -168,7 +173,7 @@ impl Thumbnails {
     }
 
     pub fn withdraw(&mut self) {
-        if self.closing || self.done.borrow().is_some() && self.rows.is_empty() {
+        if self.closing || self.done.completed().is_some() && self.rows.is_empty() {
             return;
         }
         self.closing = true;
@@ -212,12 +217,27 @@ impl Thumbnails {
         }
     }
 
+    pub fn publish_close(&mut self) {
+        if let Some(complete) = self.complete.take() {
+            complete.finish(self.report.clone());
+        }
+    }
+
     pub fn finish_close(&mut self) {
         if self.closing && self.active.is_none() && self.draining.is_empty() {
             self.closing = false;
             self.report.media_drained = !self.media_failed;
-            self.done.send_replace(Some(self.report.clone()));
+            self.publish_close();
         }
+    }
+}
+
+fn lost_report() -> LibraryThumbnailsCloseReport {
+    LibraryThumbnailsCloseReport {
+        first_error: Some(LibraryError::Worker),
+        cleanup_errors: Vec::new(),
+        operation_settled: false,
+        media_drained: false,
     }
 }
 

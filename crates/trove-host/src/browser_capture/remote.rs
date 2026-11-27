@@ -289,7 +289,7 @@ impl Remote {
             .find(|p| {
                 p.plugin_id == "trove.browser"
                     && !p.artifact.is_empty()
-                    && ["resolve", "read"]
+                    && ["discover", "read"]
                         .iter()
                         .all(|capability| p.capabilities.iter().any(|c| c == capability))
             })

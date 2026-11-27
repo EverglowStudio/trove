@@ -326,6 +326,7 @@ impl<'a> Node<'a> {
                 Error::Route(error) => Next(Self::Route(error)),
                 Error::Store(error) => Next(Self::Store(error)),
                 Error::Log(error) => Next(Self::Log(error)),
+                Error::WorkerLost => Leaf(Cause::plain("management.worker")),
                 Error::Worker(error) => Leaf(Cause::worker("management.worker", error)),
                 Error::IntegrationProtocol(error) => Next(Self::Protocol(error)),
                 Error::IntegrationCall(error) => match &error.source {

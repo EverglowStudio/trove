@@ -49,8 +49,8 @@ pub fn query_target() -> Target {
 
 async fn query_resolve(
     call: Call,
-    request: ResolveRequest,
-) -> Result<ResolveResponse, ConnectError> {
+    request: DiscoverRequest,
+) -> Result<DiscoveryStream, ConnectError> {
     assert_eq!(request.invocation.as_option(), Some(&call.invocation));
     let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
     let route: weft_route::RouteLease = serde_json::from_value(context["route"].clone()).unwrap();
@@ -94,11 +94,13 @@ async fn query_resolve(
     event.write_u32(observation.len() as u32).await.unwrap();
     event.write_all(&observation).await.unwrap();
     assert_eq!(event.read_u8().await.unwrap(), b'r');
-    Ok(ResolveResponse {
+    Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
         invocation: Some(call.invocation).into(),
-        target: Some(query_target()).into(),
+        sequence: 1,
+        r#final: true,
+        entry: Some(query_target()).into(),
         ..Default::default()
-    })
+    })])))
 }
 
 #[allow(dead_code)] // Shared by the targeted SQLite/PostgreSQL contracts.
@@ -167,15 +169,15 @@ impl Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "management-fixture".into(),
             artifact: "v1".into(),
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         if request.target == QUERY_TARGET {
             return query_resolve(call, request).await;
         }
@@ -195,9 +197,11 @@ impl Plugin for Fixture {
                 "fixture authentication rejected",
             ));
         }
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(Target {
+            sequence: 1,
+            r#final: true,
+            entry: Some(Target {
                 id: request.target,
                 display_name: "fixture.bin".into(),
                 version: "v1".into(),
@@ -206,14 +210,7 @@ impl Plugin for Fixture {
             })
             .into(),
             ..Default::default()
-        })
-    }
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        Err(ConnectError::unimplemented("file fixture"))
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         assert_ne!(

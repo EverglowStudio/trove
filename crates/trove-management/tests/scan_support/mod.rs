@@ -186,12 +186,7 @@ impl Plugin for Provider {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "scan-contract".into(),
             artifact: "v1".into(),
-            capabilities: vec![
-                "action".into(),
-                "resolve".into(),
-                "discover".into(),
-                "read".into(),
-            ],
+            capabilities: vec!["action".into(), "discover".into(), "read".into()],
             ..Default::default()
         }
     }
@@ -202,28 +197,24 @@ impl Plugin for Provider {
     ) -> Result<ActionResponse, ConnectError> {
         trove_integration_sdk::dispatch(self, call, request).await
     }
-    async fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        Ok(ResolveResponse {
-            invocation: Some(call.invocation).into(),
-            target: Some(target(&request.target)).into(),
-            ..Default::default()
-        })
-    }
-    async fn discover(
+    async fn discover_stream(
         &self,
         call: Call,
         request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        assert_eq!(request.target, "root");
-        Ok(DiscoverResponse {
+    ) -> Result<DiscoveryStream, ConnectError> {
+        let targets = if !request.describe_only && request.target == "root" {
+            vec![target("file-a"), target("file-b")]
+        } else {
+            Vec::new()
+        };
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            targets: vec![target("file-a"), target("file-b")],
+            sequence: 1,
+            r#final: true,
+            entry: Some(target(&request.target)).into(),
+            targets,
             ..Default::default()
-        })
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();

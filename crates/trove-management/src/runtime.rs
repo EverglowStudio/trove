@@ -18,7 +18,7 @@ use crate::{
     api::*,
     store::{self, Binding},
 };
-use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::FutureExt;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -28,6 +28,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::rules::{Declaration, ValidatedDeclaration};
 use trove_core::library::views::{ProviderManifestMetadata, ProviderViewSpec};
+use weft_core::task::Owned;
 use weft_host_logging::Logging;
 use weft_ingest::{IngestRuntime, JobRecord, JobState};
 use weft_plugin_host::{Host, PluginHandle, Registration};
@@ -44,7 +45,7 @@ pub struct Execution {
 }
 impl Execution {
     pub async fn wait(&self) -> std::result::Result<Job, Failure> {
-        self.done.clone().await
+        self.done.wait().await
     }
 }
 pub(crate) struct Admission {
@@ -54,10 +55,10 @@ pub(crate) struct Admission {
     executions: BTreeMap<String, Execution>,
     scans: scans::ScanAdmission,
 }
-pub(crate) type Completion<T> = Shared<BoxFuture<'static, std::result::Result<T, Failure>>>;
+pub(crate) type Completion<T> = Owned<std::result::Result<T, Failure>>;
 
 /// Both the task and its shared join retain failures even without an observer.
-pub(crate) fn owned<T: Clone + Send + 'static>(
+pub(crate) fn owned<T: Clone + Send + Sync + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
     operation: &'static str,
     logging: &Logging,
@@ -76,10 +77,15 @@ pub(crate) fn owned<T: Clone + Send + 'static>(
     let task = tokio::spawn(
         async move { work.await.map_err(task_retain) }.with_subscriber(logging.dispatch()),
     );
-    async move { task.await.map_err(|error| retain(error.into()))? }
-        .with_subscriber(logging.dispatch())
-        .boxed()
-        .shared()
+    Owned::observe(
+        async move { task.await.map_err(|error| retain(error.into()))? }
+            .with_subscriber(logging.dispatch()),
+        completion_lost,
+    )
+}
+
+fn completion_lost<T>() -> std::result::Result<T, Failure> {
+    Err(Failure::record(Error::WorkerLost, "management_completion"))
 }
 impl Admission {
     pub(crate) fn execution_capacity(&self, id: &str) -> Result<()> {
@@ -89,7 +95,7 @@ impl Admission {
         if self
             .executions
             .values()
-            .filter(|e| e.done.clone().now_or_never().is_none())
+            .filter(|e| e.done.completed().is_none())
             .count()
             + self.retentions.active()
             >= 136
@@ -372,7 +378,7 @@ impl Management {
             .expect("management admission")
             .executions
             .get(&binding.request.key.command_id)
-            && let Some(Err(failure)) = execution.done.clone().now_or_never()
+            && let Some(Err(failure)) = execution.done.completed()
         {
             value.error_id = Some(failure.id);
         }
@@ -464,20 +470,16 @@ impl Management {
         let attempt = weft_plugin_host::Attempt::new(request.command_id.clone(), 1)?;
         let context = serde_json::to_vec(&serde_json::json!({"root": request.root}))
             .map_err(|_| Error::Invalid("local root"))?;
-        let response = plugin
-            .resolve(
+        let target = plugin
+            .describe(
                 &attempt,
-                weft_plugin_sdk::ResolveRequest {
+                weft_plugin_sdk::DiscoverRequest {
                     context,
                     ..Default::default()
                 },
                 Duration::from_secs(30),
             )
             .await?;
-        let target = response
-            .target
-            .into_option()
-            .ok_or(Error::Invalid("local root resolution missing"))?;
         self.store
             .mutate(Mutation {
                 command_id: request.command_id,
@@ -558,7 +560,7 @@ impl Management {
             let mut admission = self.admission.lock().expect("management admission");
             admission.closed = true;
             for execution in admission.executions.values() {
-                if execution.done.clone().now_or_never().is_none() {
+                if execution.done.completed().is_none() {
                     execution.progress.draining();
                 }
             }

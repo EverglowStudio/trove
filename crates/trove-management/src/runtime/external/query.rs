@@ -145,8 +145,8 @@ impl Worker {
             .iter()
             .any(|value| value == capability)
         {
-            return Err(if capability == "resolve" {
-                Error::Invalid("provider Resolve capability required")
+            return Err(if capability == "discover" {
+                Error::Invalid("provider Discover capability required")
             } else {
                 Error::Plugin(
                     connectrpc::ConnectError::unimplemented("provider Action capability required")
@@ -291,7 +291,7 @@ impl Worker {
     ) -> Result<AccountQueryReceipt> {
         input.validate()?;
         let plugin = self
-            .query_plugin(&input.provider_id, &input.expected_artifact, "resolve")
+            .query_plugin(&input.provider_id, &input.expected_artifact, "discover")
             .await?;
         let account = input.account_id.to_string();
         let before = self
@@ -321,15 +321,15 @@ impl Worker {
             if before != ready {
                 return Err(Error::Conflict);
             }
-            self.query_plugin(&input.provider_id, &input.expected_artifact, "resolve")
+            self.query_plugin(&input.provider_id, &input.expected_artifact, "discover")
                 .await?;
-            let response = self
+            let target = self
                 .call(
                     &attempt,
                     &permit,
-                    plugin.resolve(
+                    plugin.describe(
                         &attempt,
-                        weft_plugin_sdk::ResolveRequest {
+                        weft_plugin_sdk::DiscoverRequest {
                             target: input.target.clone(),
                             context,
                             ..Default::default()
@@ -348,7 +348,7 @@ impl Worker {
             if before != after {
                 return Err(Error::Conflict);
             }
-            self.query_plugin(&input.provider_id, &input.expected_artifact, "resolve")
+            self.query_plugin(&input.provider_id, &input.expected_artifact, "discover")
                 .await?;
             if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
                 return Err(Error::Plugin(weft_plugin_host::Error::Cancelled));
@@ -359,14 +359,11 @@ impl Worker {
                 credential_revision: before.credential_revision,
                 provider_id: input.provider_id,
                 artifact: input.expected_artifact,
-                target: response
-                    .target
-                    .into_option()
-                    .ok_or(Error::Invalid("resolved target missing"))?,
+                target,
             })
         }
         .await;
-        // Host Resolve finishes its original Cancel/Observe before returning.
+        // Host discovery drains the describe-only stream before returning.
         // Retain the permit through that drain and the credential postcheck.
         Error::combine(result, permit.release().await.map_err(Error::from))
     }

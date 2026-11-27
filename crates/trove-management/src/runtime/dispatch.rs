@@ -107,7 +107,7 @@ async fn dispatch(
         .expect("management admission")
         .executions
         .get(id)
-        .is_some_and(|e| e.done.clone().now_or_never().is_none())
+        .is_some_and(|e| e.done.completed().is_none())
     {
         return Ok(());
     }
@@ -189,7 +189,7 @@ async fn dispatch(
                 .expect("management admission")
                 .executions
                 .get(id)
-                .is_some_and(|e| e.done.clone().now_or_never().is_none()) =>
+                .is_some_and(|e| e.done.completed().is_none()) =>
         {
             Ok(())
         }

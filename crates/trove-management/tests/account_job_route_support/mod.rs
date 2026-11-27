@@ -324,31 +324,27 @@ impl Plugin for AccountProvider {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: PROVIDER.into(),
             artifact: "v1".into(),
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         assert_eq!(request.invocation.as_option(), Some(&call.invocation));
+        assert!(request.describe_only);
         let _socket = self
             .context(&call, &request.context, &request.target, "resolve")
             .await;
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(target(&request.target, CONTENT.len())).into(),
+            sequence: 1,
+            r#final: true,
+            entry: Some(target(&request.target, CONTENT.len())).into(),
             ..Default::default()
-        })
-    }
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        panic!("ordinary file Job must Resolve, never Discover")
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         assert_eq!(request.invocation.as_option(), Some(&call.invocation));
@@ -424,28 +420,23 @@ impl Plugin for LocalProvider {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "weft.local-import".into(),
             artifact: "v1".into(),
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         let bytes = local_file(&request.context, &request.target).await;
-        Ok(ResolveResponse {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(target(&request.target, bytes.len())).into(),
+            sequence: 1,
+            r#final: true,
+            entry: Some(target(&request.target, bytes.len())).into(),
             ..Default::default()
-        })
-    }
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        panic!("single local file")
+        })])))
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         Ok(frames(
@@ -486,20 +477,13 @@ impl Plugin for TypedProvider {
     fn manifest(&self) -> Manifest {
         support::Fixture.manifest()
     }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         current_route(&request.context, &call);
-        support::Fixture.resolve(call, request).await
-    }
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        panic!("single file")
+        support::Fixture.discover_stream(call, request).await
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         current_route(&request.context, &call);

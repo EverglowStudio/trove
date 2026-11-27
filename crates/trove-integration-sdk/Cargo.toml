@@ -19,6 +19,7 @@ weft-plugin-host = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+futures.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util", "fs", "time"] }
 tempfile = "3"
 uuid.workspace = true

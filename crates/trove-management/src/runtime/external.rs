@@ -94,15 +94,13 @@ impl Management {
             {
                 return Err(Error::Conflict);
             }
-            if !matches!(&command, Command::Publish(_))
-                || previous.done.clone().now_or_never().is_none()
-            {
+            if !matches!(&command, Command::Publish(_)) || previous.done.completed().is_none() {
                 return Ok(previous.done.clone());
             }
             // Explicit Publish may resume the same original weft-ingest command after
             // an interrupted local attempt. Paid Dispatch never uses this path.
         }
-        active.retain(|_, value| value.done.clone().now_or_never().is_none());
+        active.retain(|_, value| value.done.completed().is_none());
         if active.len() >= 128 {
             return Err(Error::Capacity);
         }

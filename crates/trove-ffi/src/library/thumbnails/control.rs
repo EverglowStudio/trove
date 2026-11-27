@@ -79,26 +79,14 @@ impl Runtime {
     }
 
     pub(super) async fn close_thumbnails(&self) -> LibraryThumbnailsCloseReport {
-        let mut done = {
+        let done = {
             let mut state = self.shared.lock();
             state.thumbnails.withdraw();
-            let done = state.thumbnails.done.subscribe();
+            let done = state.thumbnails.done.clone();
             self.shared.publish(&state);
             done
         };
-        loop {
-            if let Some(report) = done.borrow_and_update().clone() {
-                return report;
-            }
-            if done.changed().await.is_err() {
-                return LibraryThumbnailsCloseReport {
-                    first_error: Some(LibraryError::Worker),
-                    cleanup_errors: Vec::new(),
-                    operation_settled: false,
-                    media_drained: false,
-                };
-            }
-        }
+        done.wait().await
     }
 }
 

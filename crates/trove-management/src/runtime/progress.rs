@@ -151,11 +151,7 @@ impl JobProgressStream {
     }
 
     fn with_completion(&self, mut value: JobProgress) -> JobProgress {
-        if let Some(result) = self
-            .done
-            .as_ref()
-            .and_then(|done| done.clone().now_or_never())
-        {
+        if let Some(result) = self.done.as_ref().and_then(Owned::completed) {
             completion(&mut value, result);
         }
         value.phase = match (
@@ -191,7 +187,7 @@ impl JobProgressStream {
         if !self.initial {
             if let Some(done) = &self.done {
                 tokio::select! { biased;
-                    _ = done.clone() => {},
+                    _ = done.wait() => {},
                     changed = self.latest.changed() => { changed.ok()?; },
                 }
             } else {

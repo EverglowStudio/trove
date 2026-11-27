@@ -90,7 +90,7 @@ fn automatic(
         E::Management(error) => management(error, out),
         E::Owner(error) => rpc(error, out),
         E::Native(_) => push(out, Kind::Receiver),
-        E::Task(_) => push(out, Kind::Worker),
+        E::Task(_) | E::TaskLost => push(out, Kind::Worker),
     }
 }
 
@@ -114,7 +114,7 @@ fn management(error: &trove_management::Error, out: &mut Vec<CaptureFailure>) {
         E::Schema => push(out, Kind::Schema),
         E::Capacity => push(out, Kind::ResourceExhausted),
         E::Closed => push(out, Kind::Closed),
-        E::Worker(_) => push(out, Kind::Worker),
+        E::Worker(_) | E::WorkerLost => push(out, Kind::Worker),
         E::Io(_) => push(out, Kind::Io),
         E::Route(_) => push(out, Kind::Unavailable),
         E::Database(_) | E::Job(_) | E::Store(_) => push(out, Kind::Storage),

@@ -320,25 +320,20 @@ impl Plugin for Provider {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: descriptor().provider.provider_id,
             artifact: descriptor().provider.artifact,
-            capabilities: vec!["resolve".into(), "action".into()],
+            capabilities: vec!["discover".into(), "action".into()],
             ..Default::default()
         }
     }
-    async fn discover(
-        &self,
-        _call: Call,
-        _request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        Err(ConnectError::unimplemented("discovery"))
-    }
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        _request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        Ok(ResolveResponse {
+        _request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
-            target: Some(Target {
+            sequence: 1,
+            r#final: true,
+            entry: Some(Target {
                 id: "file".into(),
                 version: "v1".into(),
                 size: Some(0),
@@ -346,7 +341,7 @@ impl Plugin for Provider {
             })
             .into(),
             ..Default::default()
-        })
+        })])))
     }
     async fn read(&self, _call: Call, _request: ReadRequest) -> Result<PluginStream, ConnectError> {
         Err(ConnectError::unimplemented("read"))

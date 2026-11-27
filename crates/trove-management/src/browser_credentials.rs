@@ -11,23 +11,20 @@ pub use automatic::{
     AutomaticSession, AutomaticSnapshot, SiteAuthentication,
 };
 use connectrpc::{ConnectError, ErrorCode as Code, client::CallOptions};
-use futures::{FutureExt, future::BoxFuture};
 pub use native::{NativeConfig, refresh_native};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{oneshot, watch},
-};
+use tokio::{net::TcpListener, sync::watch};
 use tokio_util::sync::CancellationToken;
 use trove_browser_contract::{
     CredentialRefresh, CredentialRefreshCode as ReceiptCode, CredentialRefreshOutcome as Outcome,
     CredentialRefreshReceipt, CredentialTarget, unix_ms,
 };
 use trove_browser_helper::Receiver;
+use weft_core::task::{Completion, Owned};
 
 const SESSION_MS: u64 = 60 * 60 * 1000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -63,6 +60,8 @@ pub enum Error {
     Io(#[source] Arc<std::io::Error>),
     #[error("browser credential owner failed")]
     Task(#[source] Arc<tokio::task::JoinError>),
+    #[error("browser credential owner completion lost")]
+    TaskLost,
     #[error("browser credential operation and cleanup failed")]
     Cleanup {
         cause: Arc<Error>,
@@ -71,7 +70,6 @@ pub enum Error {
 }
 
 type Result<T> = std::result::Result<T, Error>;
-type Completion = futures::future::Shared<BoxFuture<'static, Result<()>>>;
 
 impl Error {
     pub fn code(&self) -> ReceiptCode {
@@ -92,7 +90,9 @@ impl Error {
                 _ => ReceiptCode::Unavailable,
             },
             Self::Cleanup { cause, .. } => cause.code(),
-            Self::Receiver(_) | Self::Io(_) | Self::Task(_) => ReceiptCode::Internal,
+            Self::Receiver(_) | Self::Io(_) | Self::Task(_) | Self::TaskLost => {
+                ReceiptCode::Internal
+            }
         }
     }
 
@@ -127,8 +127,8 @@ pub struct Session {
     admission: Arc<Mutex<Admission>>,
     stop: CancellationToken,
     state: watch::Sender<Snapshot>,
-    connection: futures::future::Shared<BoxFuture<'static, Result<Connection>>>,
-    done: Completion,
+    connection: Owned<Result<Connection>>,
+    done: Owned<Result<()>>,
 }
 
 impl Session {
@@ -136,7 +136,9 @@ impl Session {
         let admission = Arc::new(Mutex::new(Admission::default()));
         let stop = CancellationToken::new();
         let (state, _) = watch::channel(Snapshot::default());
-        let (connected, connection) = oneshot::channel();
+        let (connected, connection) = Owned::channel(weft_core::CancellationToken::new(), || {
+            Err(Error::Invalid("startup did not complete"))
+        });
         let worker = Worker {
             client,
             config,
@@ -160,25 +162,21 @@ impl Session {
             });
             result
         });
+        let done = Owned::observe(
+            async move { task.await.map_err(|error| Error::Task(Arc::new(error)))? },
+            || Err(Error::TaskLost),
+        );
         Arc::new(Self {
             admission,
             stop,
             state,
-            connection: async move {
-                connection
-                    .await
-                    .map_err(|_| Error::Invalid("startup did not complete"))?
-            }
-            .boxed()
-            .shared(),
-            done: async move { task.await.map_err(|error| Error::Task(Arc::new(error)))? }
-                .boxed()
-                .shared(),
+            connection,
+            done,
         })
     }
 
     pub async fn connection(&self) -> Result<Connection> {
-        let connection = self.connection.clone().await?;
+        let connection = self.connection.wait().await?;
         if self.stop.is_cancelled() || now()? >= connection.expires_at_ms {
             return Err(Error::Invalid("session closed"));
         }
@@ -208,11 +206,11 @@ impl Session {
 
     pub async fn close(&self) -> Result<()> {
         self.begin_close();
-        self.done.clone().await
+        self.done.wait().await
     }
 
     pub async fn wait_stopped(&self) -> Result<()> {
-        self.done.clone().await
+        self.done.wait().await
     }
 }
 
@@ -261,11 +259,11 @@ impl Worker {
         Ok((listener, receiver, connection))
     }
 
-    async fn run(&self, connected: oneshot::Sender<Result<Connection>>) -> Result<()> {
+    async fn run(&self, connected: Completion<Result<Connection>>) -> Result<()> {
         let (listener, receiver, connection) = match self.prepare().await {
             Ok(value) => value,
             Err(error) => {
-                let _ = connected.send(Err(error.clone()));
+                connected.finish(Err(error.clone()));
                 return Err(error);
             }
         };
@@ -274,7 +272,7 @@ impl Worker {
             let mut admission = self.admission.lock().expect("credential admission");
             if admission.closed {
                 let error = Error::Invalid("session closed before listening");
-                let _ = connected.send(Err(error.clone()));
+                connected.finish(Err(error.clone()));
                 return Err(error);
             }
             admission.receiver = Some(receiver.clone());
@@ -287,7 +285,7 @@ impl Worker {
             transport_stop.clone(),
         ));
         self.state.send_modify(|state| state.accepting = true);
-        let _ = connected.send(Ok(connection));
+        connected.finish(Ok(connection));
         let expiry = tokio::time::sleep(remaining);
         tokio::pin!(expiry);
         let mut failure = Ok(());

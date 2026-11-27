@@ -46,6 +46,8 @@ pub enum Error {
     Log(Arc<weft_host_logging::InitError>),
     #[error("management worker stopped")]
     Worker(#[source] Arc<tokio::task::JoinError>),
+    #[error("management worker completion lost")]
+    WorkerLost,
     #[error("integration protocol validation failed")]
     IntegrationProtocol(#[source] Arc<trove_integration_protocol::Error>),
     #[error("integration call failed")]
