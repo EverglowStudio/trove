@@ -100,6 +100,12 @@ if [[ "${1:-}" == check && $# -gt 1 ]]; then
             if [[ -z "${WEFT_CHECK_CONFIG:-}" ]]; then prepare_fixture; fi ;;
     esac
     cargo test "${packages[@]}" --locked --no-fail-fast
+    if [[ "${WEFT_CHECK_MANIFEST:-Cargo.toml}" -ef Cargo.toml ]]; then
+        cargo check "${packages[@]}" --locked --target wasm32-unknown-unknown
+        if [[ " $* " == *" trove-management "* ]]; then
+            cargo test --locked -p trove-management --test local_import_contract -- --ignored --test-threads=1
+        fi
+    fi
     exit 0
 fi
 
