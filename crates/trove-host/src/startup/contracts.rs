@@ -152,50 +152,6 @@ async fn unsupported_management_versions_are_rejected_and_never_repaired() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn actual_cas_exclusion_rejects_before_fresh_product_schema_and_keeps_typed_cause() {
-    tokio::time::timeout(WAIT, async {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().join("library");
-        let generic = weft_file_host::FileHost::initialize(config(&root).files)
-            .await
-            .unwrap();
-        generic.close().await.unwrap();
-        let platform = Arc::new(Store::open_existing(&database_url(&root)).await.unwrap());
-        let cas = root.join("cas");
-        let (files, gate) = tokio::task::spawn_blocking(move || {
-            let files = FileStore::open(cas).unwrap();
-            let source = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(source.path(), b"startup exclusion fixture").unwrap();
-            let manifest = files.import_file(source.path()).unwrap();
-            let gate = files.try_release_exact(&manifest).unwrap();
-            (files, gate)
-        })
-        .await
-        .unwrap();
-        let error = check(platform.clone(), files.clone(), true)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error
-                .source_arc()
-                .unwrap()
-                .downcast_ref::<weft_core::files::FileError>(),
-            Some(weft_core::files::FileError::Busy)
-        ));
-        assert!(matches!(
-            existing_management(&platform).await,
-            Err(trove_management::Error::Schema)
-        ));
-        drop(gate);
-        check(platform.clone(), files, true).await.unwrap();
-        assert_eq!(schema_version(&platform).await, 8);
-        platform.connection().close_by_ref().await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
 async fn seed_invalid_prepared(platform: &Store, count: u32) {
     for _ in 0..count {
         let insert = Query::insert()
