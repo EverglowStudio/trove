@@ -30,6 +30,16 @@ def owned_target(value: str | Path) -> Path:
         (parent / ".git").exists() for parent in (path, *path.parents) if ROOT in parent.parents
     ):
         raise RuntimeError(f"Cargo output is outside this checkout: {path}")
+    for parent in (path, *path.parents):
+        if parent == ROOT:
+            break
+        manifest = parent / "Cargo.toml"
+        if manifest.is_file():
+            workspace = output(["cargo", "locate-project", "--workspace", "--manifest-path", str(manifest),
+                                "--message-format", "plain"], cwd=parent)
+            if Path(workspace).resolve().parent != ROOT:
+                raise RuntimeError(f"Cargo output belongs to another workspace: {path} ({workspace})")
+            break
     return path
 
 
