@@ -3,7 +3,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export CARGO_INCREMENTAL=0
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 standalone=(crates/trove-browser-contract/Cargo.toml tools/trove-bench/Cargo.toml)
 
 format() {
@@ -40,9 +39,12 @@ def locked_manifest(name):
 locked_manifest("weft-core")
 locked_manifest("generic-btree")
 manifest = locked_manifest("weft-plugin-sdk").parents[2] / "plugins/local-import/Cargo.toml"
+target = Path(json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1"]))["target_directory"])
 build = subprocess.run(
-    ["cargo", "build", "--manifest-path", str(manifest), "--locked", "--bin", "weft-local-import",
+    ["cargo", "build", "--manifest-path", str(manifest), "--target-dir", str(target / "local-import" / revision), "--locked", "--bin", "weft-local-import",
      "--message-format=json-render-diagnostics"], check=True, stdout=subprocess.PIPE, text=True,
+    env=dict(os.environ, WEFT_CARGO_CONSUMER_ROOT=str(Path.cwd())),
 )
 messages = [json.loads(line) for line in build.stdout.splitlines()]
 [binary] = [m for m in messages if m["reason"] == "compiler-artifact"
