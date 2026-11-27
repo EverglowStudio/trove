@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from apple_sources import ROOT, digest, hashes, output, sources
+from apple_sources import ROOT, build_generator, owned_target, digest, hashes, output, sources
 
 APP = ROOT / "apps/apple"
 OUT = ROOT / ".artifacts/apple"
@@ -136,15 +136,16 @@ def bindings(args, evidence: Path, env: dict) -> None:
     write(evidence / "sources.json", before)
     inputs = {"rust": rust_inputs(before), "orchestration": orchestration_inputs()}
     write(evidence / "inputs-before.json", inputs)
-    env["CARGO_TARGET_DIR"] = before["cargo_target_directory"]
+    target = str(owned_target(before["cargo_target_directory"]))
+    env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
     targets = [*TARGETS, *(["aarch64-apple-ios"] if args.device_slice else [])]
     installed = output(["rustup", "target", "list", "--installed"]).splitlines()
     missing = set(targets) - set(installed)
     if missing:
         raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
-    manifest = before["generator_manifest"]
-    run(["cargo", "build", "--locked", "--manifest-path", manifest], evidence, "generator", env=env)
-    command = [Path(env["CARGO_TARGET_DIR"]) / "debug/weft-bindgen", "artifacts", "build", "--release",
+    generator = build_generator(before, env)
+    write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
+    command = [generator, "artifacts", "build", "--release",
                "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
                "--cargo-feature", "native-file-bindings",
                "--managed-layout", "--package-dir", OUT / "bindings", "--no-format", "--crate", "trove_ffi"]

@@ -12,7 +12,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from apple_sources import ROOT, hashes, metadata, sources  # noqa: E402
+from apple_sources import ROOT, build_generator, hashes, metadata, owned_target, sources  # noqa: E402
 
 PACKAGE = ROOT / "target/bindings/wasm"
 RECEIPT = ROOT / ".artifacts/web/bindings.json"
@@ -78,13 +78,14 @@ def build(args: argparse.Namespace) -> None:
     evidence = ROOT / ".artifacts/web" / f"bindings-{time.time_ns()}"
     evidence.mkdir(parents=True)
     write(evidence / "sources.json", origin)
-    # An explicit cache avoids independent full target trees in parallel worktrees.
-    target = args.target_dir.resolve()
+    target = owned_target(args.target_dir or origin["cargo_target_directory"])
     env = {**os.environ, "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_JOBS": "2", "CARGO_INCREMENTAL": "0"}
+    env.update(WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=str(target))
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
-    run(["cargo", "build", "--locked", "--manifest-path", origin["generator_manifest"]], evidence, "generator", env)
-    run([str(target / "debug/weft-bindgen"), "artifacts", "build", "--release",
+    generator = build_generator(origin, env)
+    write(evidence / "generator.json", {"manifest": origin["generator_manifest"], "executable": str(generator)})
+    run([str(generator), "artifacts", "build", "--release",
          "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
          "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
          "--wasm-target-dir", str(target / "binding-cache/trove-wasm")], evidence, "bindings", env)
@@ -114,8 +115,8 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sources", help="解析实际 Cargo 平台与生成器来源")
     commands.add_parser("check", help="只读核验来源及生成制品 hash")
-    command = commands.add_parser("build", help="生成真实 WASM/JS；由主 agent 集中运行")
-    command.add_argument("--target-dir", required=True, type=Path, help="主 agent 分配的 Cargo 缓存目录")
+    command = commands.add_parser("build", help="生成真实 WASM/JS")
+    command.add_argument("--target-dir", type=Path, help="本 checkout 的 Cargo 缓存目录，默认使用 Cargo 配置")
     args = parser.parse_args()
     if args.command == "sources":
         print(json.dumps(sources(args.offline), ensure_ascii=False, indent=2))

@@ -10,8 +10,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def output(argv: list[str], cwd: Path = ROOT) -> str:
-    result = subprocess.run(argv, cwd=cwd, text=True, capture_output=True)
+def output(argv: list[str], cwd: Path = ROOT, *, env=None) -> str:
+    result = subprocess.run(argv, cwd=cwd, env=env, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(f"{' '.join(argv)}\n{result.stderr.strip()}")
     return result.stdout.strip()
@@ -22,6 +22,43 @@ def metadata(manifest: Path, offline: bool) -> dict:
     if offline:
         argv.append("--offline")
     return json.loads(output(argv))
+
+
+def owned_target(value: str | Path) -> Path:
+    path = Path(value).resolve()
+    if path == ROOT or not path.is_relative_to(ROOT) or any(
+        (parent / ".git").exists() for parent in (path, *path.parents) if ROOT in parent.parents
+    ):
+        raise RuntimeError(f"Cargo output is outside this checkout: {path}")
+    return path
+
+
+def binary_artifact(manifest: Path, name: str, environment: dict, *args: str) -> Path:
+    command = ["cargo", "build", "--locked", "--manifest-path", str(manifest),
+               "--bin", name, "--message-format=json-render-diagnostics", *args]
+    messages = output(command, cwd=manifest.parent, env=environment)
+    binaries = [Path(m["executable"]) for line in messages.splitlines()
+                if (m := json.loads(line))["reason"] == "compiler-artifact"
+                and m["executable"] and m["target"]["name"] == name
+                and Path(m["manifest_path"]).resolve() == manifest]
+    if len(binaries) != 1 or not binaries[0].is_file():
+        raise RuntimeError(f"Cargo did not report the expected executable: {name}")
+    return binaries[0]
+
+
+def build_generator(origin: dict, environment: dict) -> Path:
+    env = dict(environment)
+    target = owned_target(env["CARGO_TARGET_DIR"])
+    for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+        env.pop(key, None)
+    manifest = Path(origin["generator_manifest"])
+    args = []
+    if origin["platform_source"]:
+        # Keep builds from immutable Cargo Git sources in the consumer checkout.
+        directory = owned_target(target / "binding-cache/generator" / origin["platform"]["revision"])
+        args = ["--target-dir", str(directory)]
+        env["CARGO_BUILD_BUILD_DIR"] = str(directory)
+    return binary_artifact(manifest, "weft-bindgen", env, *args)
 
 
 def unique(data: dict, name: str) -> dict:
@@ -53,6 +90,8 @@ def checkout(root: Path) -> dict:
 
 def sources(offline: bool = False) -> dict:
     data = metadata(ROOT / "Cargo.toml", offline)
+    for key in ("target_directory", "build_directory"):
+        owned_target(data[key])
     platform = unique(data, "weft-core")
     root = Path(platform["manifest_path"]).resolve().parents[2]
     source = platform["source"]
