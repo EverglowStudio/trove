@@ -479,13 +479,38 @@ async fn product_close_joins_ingest_read_and_releases_route_without_advancing_he
     assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
 }
 
+fn expected_size_limit_detail(failure: &trove_management::Failure, limit: u64) -> String {
+    let trove_management::Error::Ingest(error) = &failure.cause else {
+        panic!("unexpected management failure: {:?}", failure.cause);
+    };
+    let file_detail = |error: &weft_ingest::Error| {
+        let weft_ingest::Error::Job(weft_ingest::jobs::JobError::FileSizeLimit {
+            observed,
+            limit: actual,
+        }) = error
+        else {
+            panic!("unexpected ingest failure: {error:?}");
+        };
+        assert_eq!((*observed, *actual), (CONTENT.len() as u64, limit));
+        format!("reason=file_size_limit observed_bytes={observed} limit_bytes={actual}")
+    };
+    // Both files can hit the limit before cancellation reaches the second one.
+    match error {
+        weft_ingest::Error::Cleanup { cause, cleanup } => {
+            format!("{}; cleanup: {}", file_detail(cause), file_detail(cleanup))
+        }
+        single => file_detail(single),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_publication_uds_failed_full_survives_credential_revision_change_without_retry() {
     let h = Harness::open().await;
     let mut request = h.request().await;
     // The existing provider discovers two real files. Reject their declared
     // size before Read, leaving the original Failed/Full publication queryable.
-    request.max_file_bytes = CONTENT.len() as u64 - 1;
+    let limit = CONTENT.len() as u64 - 1;
+    request.max_file_bytes = limit;
     let id = request.command_id;
     let client = rpc::connect(&h.socket).await.unwrap();
     client
@@ -506,16 +531,13 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
         panic!("failed publication must retain its original full job")
     };
     assert_eq!(full.state, JobState::Failed);
+    let persisted = full.failure.as_ref().unwrap();
+    assert_eq!(persisted.kind, weft_ingest::jobs::FailureKind::Capacity);
+    assert_eq!(persisted.operation, "ingest");
     assert_eq!(
-        full.failure.as_ref().unwrap().kind,
-        weft_ingest::jobs::FailureKind::Capacity
+        persisted.detail,
+        expected_size_limit_detail(&failure, limit)
     );
-    let expected_detail = format!(
-        "reason=file_size_limit observed_bytes={} limit_bytes={}",
-        CONTENT.len(),
-        request.max_file_bytes,
-    );
-    assert_eq!(full.failure.as_ref().unwrap().detail, expected_detail);
     assert_eq!(
         failure.connect_error().code,
         connectrpc::ErrorCode::ResourceExhausted
@@ -543,7 +565,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     let wire_failure = wire_full.failure.as_option().unwrap();
     assert_eq!(wire_failure.kind.to_i32(), 9);
     assert_eq!(wire_failure.operation, "ingest");
-    assert_eq!(wire_failure.detail, expected_detail);
+    assert_eq!(wire_failure.detail, persisted.detail);
     let credential = h
         .management
         .store
@@ -580,7 +602,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
             command_id: command_id.clone(),
             source_id: request.execution.binding.source.id.to_string(),
             artifact: request.execution.binding.provider.artifact.clone(),
-            max_file_bytes: CONTENT.len() as u64 - 1,
+            max_file_bytes: limit,
             ..Default::default()
         })
         .await
@@ -628,7 +650,10 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     let persisted = full.failure.as_ref().unwrap();
     assert_eq!(persisted.kind, weft_ingest::jobs::FailureKind::Capacity);
     assert_eq!(persisted.operation, "ingest");
-    assert_eq!(persisted.detail, expected_detail);
+    assert_eq!(
+        persisted.detail,
+        expected_size_limit_detail(&failure, limit)
+    );
     let actual = client.get_job(key).await.unwrap().into_owned();
     assert_eq!(
         actual,
@@ -651,7 +676,7 @@ async fn scan_publication_uds_failed_full_survives_credential_revision_change_wi
     assert_eq!(json["failureKind"], "Capacity");
     assert_eq!(json["failure"]["kind"], "PUBLICATION_FAILURE_KIND_CAPACITY");
     assert_eq!(json["failure"]["operation"], "ingest");
-    assert_eq!(json["failure"]["detail"], expected_detail);
+    assert_eq!(json["failure"]["detail"], persisted.detail);
     assert_eq!(
         h.ingest
             .jobs()
