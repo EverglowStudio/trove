@@ -209,12 +209,12 @@ pub fn assertion_with_facts_mutation(
     mut assertion: Assertion,
     facts: &facts::Facts,
 ) -> Result<ItemMutation, ConnectError> {
-    if let Some(tag) = &facts.tag {
-        if target != ItemRef::Id(tag.concept_ref.clone()) {
-            return Err(ConnectError::invalid_argument(
-                "tag concept does not match assertion target",
-            ));
-        }
+    if let Some(tag) = &facts.tag
+        && target != ItemRef::Id(tag.concept_ref.clone())
+    {
+        return Err(ConnectError::invalid_argument(
+            "tag concept does not match assertion target",
+        ));
     }
     merge_facts(&mut assertion.properties, facts)?;
     assertion_mutation(temp_id, relation, source, target, assertion)

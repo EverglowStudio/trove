@@ -450,6 +450,11 @@ mod batching {
     }
 }
 
+struct PageReceipts {
+    track_progress: bool,
+    check_existing: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct Engine<'a> {
     pub source: &'a Source,
@@ -517,6 +522,7 @@ impl Engine<'_> {
         self.run_measured(reports, &mut Metrics::default()).await
     }
 
+    #[cfg(test)]
     pub async fn run_measured(
         &self,
         reports: &mut BTreeMap<String, TableReport>,
@@ -646,8 +652,10 @@ impl Engine<'_> {
                         self.entities_page(
                             &page,
                             &mut through,
-                            seek,
-                            prior_receipts,
+                            PageReceipts {
+                                track_progress: seek,
+                                check_existing: prior_receipts,
+                            },
                             &mut batch,
                             report,
                             normal,
@@ -725,8 +733,10 @@ impl Engine<'_> {
                 .entities_page(
                     &page,
                     &mut through,
-                    false,
-                    true,
+                    PageReceipts {
+                        track_progress: false,
+                        check_existing: true,
+                    },
                     &mut batch,
                     &mut sampled,
                     &mut metrics,
@@ -955,14 +965,12 @@ impl Engine<'_> {
                 relation,
                 ..
             } = &record.output
-            {
-                if source != &ItemRef::Id(saved.source.clone().ok_or(Failure("source_changed"))?)
+                && (source != &ItemRef::Id(saved.source.clone().ok_or(Failure("source_changed"))?)
                     || target
                         != &ItemRef::Id(saved.target.clone().ok_or(Failure("source_changed"))?)
-                    || saved.relation.as_ref() != Some(relation)
-                {
-                    return Err(Failure("source_changed"));
-                }
+                    || saved.relation.as_ref() != Some(relation))
+            {
+                return Err(Failure("source_changed"));
             }
             self.record_count(&plan.mutation, report, true);
             if plan.sample {
@@ -1013,8 +1021,7 @@ impl Engine<'_> {
         &self,
         page: &[Row],
         through: &mut Progress,
-        track: bool,
-        prior_receipts: bool,
+        receipts: PageReceipts,
         batch: &mut Batch,
         report: &mut TableReport,
         metrics: &mut BatchMetrics,
@@ -1023,7 +1030,7 @@ impl Engine<'_> {
             .iter()
             .map(|row| Key::new("entity", row.table.name, &row.key))
             .collect::<Vec<_>>();
-        let saved = if prior_receipts {
+        let saved = if receipts.check_existing {
             self.journal.get_many(&keys).await?
         } else {
             BTreeMap::new()
@@ -1047,7 +1054,7 @@ impl Engine<'_> {
             }
             through.seen += 1;
             through.cursor = Some(row.key.clone());
-            if track {
+            if receipts.track_progress {
                 batch.through(through.clone());
             }
         }
@@ -1063,8 +1070,10 @@ impl Engine<'_> {
         self.entities_page(
             std::slice::from_ref(row),
             &mut through,
-            false,
-            true,
+            PageReceipts {
+                track_progress: false,
+                check_existing: true,
+            },
             &mut batch,
             report,
             &mut metrics,
@@ -1233,8 +1242,7 @@ impl Engine<'_> {
                 let mutation = link.mutation(
                     &self.source.source_id,
                     row,
-                    from.id.clone(),
-                    to.id.clone(),
+                    (from.id.clone(), to.id.clone()),
                     entry,
                     if owns_row { None } else { anchor.as_ref() },
                     &resolved_facts,

@@ -133,9 +133,11 @@ impl<R: ViewRead> Views<'_, R> {
                 }
                 Ok(Some(
                     Box::pin(self.member_entries(
-                        plan,
-                        parent,
-                        leaf,
+                        DirectoryRead {
+                            plan,
+                            directory: parent,
+                            node: leaf,
+                        },
                         selection,
                         name,
                         open,

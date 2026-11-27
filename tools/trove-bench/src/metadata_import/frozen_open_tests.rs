@@ -197,8 +197,10 @@ async fn execute_replacement_preserves_pending_barrier_and_resumes_original_byte
             .entities_page(
                 &rows,
                 &mut through,
-                true,
-                true,
+                PageReceipts {
+                    track_progress: true,
+                    check_existing: true,
+                },
                 &mut batch,
                 &mut TableReport::default(),
                 &mut BatchMetrics::default(),

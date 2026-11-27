@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "1"
       CARGO_TERM_COLOR: never
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
@@ -46,50 +46,10 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
-      - name: Format check
-        run: cargo fmt --all -- --check
-      - name: Clippy and local import fixture
+      - name: Run Rust checks and product contracts
         env:
           WEFT_READ_TOKEN: ${{ secrets.WEFT_READ_TOKEN }}
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: credential.https://github.com.helper
           GIT_CONFIG_VALUE_0: '!f() { if [ "$1" = get ]; then printf "%s\n" username=x-access-token "password=$WEFT_READ_TOKEN"; fi; }; f'
-        run: |
-          cargo clippy --workspace --all-targets --locked -- \
-            -D clippy::await_holding_lock \
-            -D clippy::await_holding_refcell_ref \
-            -D clippy::dbg_macro
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess, tomllib
-          rev = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["weft-plugin-sdk"]["rev"]
-          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
-          weft_sdk = next(p for p in meta["packages"] if p["name"] == "weft-plugin-sdk")
-          weft_root = pathlib.Path(weft_sdk["manifest_path"]).parents[2]
-          manifest = weft_root / "plugins/local-import/Cargo.toml"
-          proc = subprocess.run(
-              ["cargo", "build", "--manifest-path", str(manifest),
-               "--locked", "--bin", "weft-local-import", "--message-format=json"],
-              text=True, capture_output=True, check=True,
-          )
-          msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
-          bins = [m for m in msgs if m.get("reason") == "compiler-artifact"
-                  and m.get("target", {}).get("name") == "weft-local-import" and m.get("executable")]
-          assert len(bins) == 1
-          pkg_id = bins[0]["package_id"]
-          arts = [v for m in msgs if m.get("reason") == "build-script-executed" and m.get("package_id") == pkg_id
-                  for k, v in m.get("env", []) if k == "WEFT_LOCAL_IMPORT_ARTIFACT"]
-          assert len(arts) == 1
-          with open(os.environ["GITHUB_ENV"], "a") as fh:
-              fh.write(f"WEFT_LOCAL_IMPORT_EXECUTABLE={bins[0]['executable']}\n")
-              fh.write(f"WEFT_LOCAL_IMPORT_ARTIFACT={arts[0]}\n")
-          PY
-      - name: Native tests and WASM check
-        env:
-          WEFT_READ_TOKEN: ${{ secrets.WEFT_READ_TOKEN }}
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: credential.https://github.com.helper
-          GIT_CONFIG_VALUE_0: '!f() { if [ "$1" = get ]; then printf "%s\n" username=x-access-token "password=$WEFT_READ_TOKEN"; fi; }; f'
-        run: |
-          df -h /
-          cargo test --workspace --locked --no-fail-fast --jobs 1
-          cargo check --workspace --locked --target wasm32-unknown-unknown
+        run: bash tools/ci.sh all

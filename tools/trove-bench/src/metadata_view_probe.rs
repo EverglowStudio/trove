@@ -164,10 +164,10 @@ impl Resources {
     }
 
     async fn unchanged(&self, args: &Args) -> Result<()> {
-        if let Some(before) = &self.marker {
-            if &read_bounded(&args.data_root.join("metadata-import.json"), 4096)? != before {
-                return Err(Failure("marker_changed"));
-            }
+        if let Some(before) = &self.marker
+            && &read_bounded(&args.data_root.join("metadata-import.json"), 4096)? != before
+        {
+            return Err(Failure("marker_changed"));
         }
         if let Some(source) = &self.source {
             source.evidence()?;
@@ -175,10 +175,10 @@ impl Resources {
         if let Some(guard) = &self.journal_guard {
             guard.check().map_err(|_| Failure("journal_changed"))?;
         }
-        if let (Some(journal), Some(before)) = (&self.journal, &self.journal_snapshot) {
-            if &journal_stamp(journal).await? != before {
-                return Err(Failure("journal_changed"));
-            }
+        if let (Some(journal), Some(before)) = (&self.journal, &self.journal_snapshot)
+            && &journal_stamp(journal).await? != before
+        {
+            return Err(Failure("journal_changed"));
         }
         if let (Some(owner), Some(workspace), Some(before)) =
             (&self.owner, &self.workspace, &self.initial)
@@ -431,7 +431,7 @@ async fn execute(args: &Args, resources: &mut Resources, report: &mut Value) -> 
         "source_evidence":evidence, "journal_evidence":journal_evidence, "scope_sha256":scope.id()?, "expected":expected,
         "target_binding":"source identity/evidence + completed journal scope + exact item/edge audit",
         "coverage":imported["result"]["coverage"]});
-    let oracle = oracle::load(source, journal, &library).await?;
+    let oracle = oracle::load(source, journal, Some(&library)).await?;
     if scope.limit.is_none()
         && oracle
             .counts
@@ -443,20 +443,32 @@ async fn execute(args: &Args, resources: &mut Resources, report: &mut Value) -> 
         return Err(Failure("full_import_missing_source_mapping"));
     }
     report["oracle_counts"] = json!(oracle.counts);
-    probe::run(
-        &library,
+    let specs = probe::provider_specs(&oracle);
+    let views = library
+        .views_with_providers(&specs)
+        .map_err(|_| Failure("views"))?;
+    report["view_lifetime"] = json!({"reader":"opened", "generation":"expected_current_version"});
+    report["readpoint"] = json!({"kind":"current", "version":expected});
+    let client = weft_core::client::Client::direct(
         resources
             .owner
             .as_ref()
             .ok_or(Failure("owner_open"))?
             .clone(),
+    );
+    let result = probe::run_with(
+        &views,
+        &client,
         &expected,
         &oracle,
         args.samples,
         args.warmup,
         report,
     )
-    .await
+    .await;
+    report["view_lifetime"] =
+        json!({"reader":"dropped_at_run_return","generation":"expected_current_version"});
+    result
 }
 
 #[tokio::main(flavor = "current_thread")]

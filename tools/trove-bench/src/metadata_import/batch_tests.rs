@@ -439,8 +439,7 @@ async fn perf_batch_edge_outputs_recover_together_after_one_source_disappears() 
             .mutation(
                 &open.source.source_id,
                 &row,
-                parent.clone(),
-                child.clone(),
+                (parent.clone(), child.clone()),
                 None,
                 None,
                 &BTreeMap::new(),
@@ -855,8 +854,7 @@ async fn metadata_import_display_directory_names_normalize_before_truncating() {
                 .mutation(
                     &open.source.source_id,
                     &row,
-                    view.id.clone(),
-                    child.id.clone(),
+                    (view.id.clone(), child.id.clone()),
                     None,
                     None,
                     &BTreeMap::new(),

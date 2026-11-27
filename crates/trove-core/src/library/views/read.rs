@@ -112,6 +112,10 @@ pub struct OccurrencePage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "bounded result pages expose their full file assertion as a public row"
+)]
 pub enum SourceTreeRow {
     Namespace {
         item: ItemSummary,
@@ -368,8 +372,8 @@ impl Selection {
             .date_sources
             .iter()
             .chain(&self.groups)
+            .filter(|&_| !self.is_composite())
             .cloned()
-            .filter(|_| !self.is_composite())
             .collect::<Vec<_>>();
         let constraints = self
             .minimum_date
@@ -902,10 +906,10 @@ impl<R: QueryRead> ViewRead for R {
                     names::canonical_uuid(edge)?;
                 }
                 let name = row.target.map(|target| target.title);
-                if let Some(previous) = names.insert(unit, name.clone()) {
-                    if previous != name {
-                        return Err(plan::stale());
-                    }
+                if let Some(previous) = names.insert(unit, name.clone())
+                    && previous != name
+                {
+                    return Err(plan::stale());
                 }
             }
         }
@@ -934,8 +938,7 @@ impl<R: QueryRead> ViewRead for R {
             steps,
             policy.order,
             filter,
-            after,
-            limit,
+            (after, limit),
             true,
         )
         .await
@@ -956,8 +959,7 @@ impl<R: QueryRead> ViewRead for R {
             steps,
             policy.order,
             filter,
-            after,
-            limit,
+            (after, limit),
             false,
         )
         .await
@@ -1434,8 +1436,7 @@ async fn read_bindings<R: QueryRead>(
     mut steps: Vec<DateRelationStep>,
     order: Vec<ItemQueryOrder>,
     filter: Option<FileNamePredicate>,
-    after: String,
-    limit: u32,
+    (after, limit): (String, u32),
     whole_work: bool,
 ) -> Result<RepresentationPage, ConnectError> {
     plan::page_limit(&after, limit)?;

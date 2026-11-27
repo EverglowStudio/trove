@@ -1750,8 +1750,7 @@ async fn blob_pending(
             .mutation(
                 &open.source.source_id,
                 row,
-                parent.clone(),
-                child.clone(),
+                (parent.clone(), child.clone()),
                 None,
                 if *slot == "blob" {
                     None

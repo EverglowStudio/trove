@@ -483,15 +483,15 @@ pub async fn links_page(source: &Source, page: &[Row]) -> Result<Vec<Vec<Link>>>
                 .or_default()
                 .insert(row.required_integer(field)?);
         }
-        if row.table.name == "artifact_blobs" {
-            if let Some(id) = row.integer("variant_id") {
-                requested.entry("artifact_variants").or_default().insert(id);
-            }
+        if row.table.name == "artifact_blobs"
+            && let Some(id) = row.integer("variant_id")
+        {
+            requested.entry("artifact_variants").or_default().insert(id);
         }
-        if matches!(row.table.name, "taggings" | "provider_tag_mappings") {
-            if let Some(id) = row.integer("provider_tag_id") {
-                requested.entry("provider_tags").or_default().insert(id);
-            }
+        if matches!(row.table.name, "taggings" | "provider_tag_mappings")
+            && let Some(id) = row.integer("provider_tag_id")
+        {
+            requested.entry("provider_tags").or_default().insert(id);
         }
     }
     let mut references = BTreeMap::new();
@@ -923,8 +923,7 @@ impl Link {
         &self,
         source_id: &str,
         row: &Row,
-        source: String,
-        target: String,
+        (source, target): (String, String),
         entry: Option<String>,
         anchor: Option<&Anchor>,
         resolved_facts: &BTreeMap<&str, String>,

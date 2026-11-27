@@ -7,12 +7,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
     time::Instant,
 };
 use trove_core::library::views::read::ViewRead;
-use trove_core::library::{ItemPredicate, Library, views::*};
-use weft_core::{client::Client, items::*, service::Owner};
+use trove_core::library::{ItemPredicate, views::*};
+use weft_core::{client::Client, items::*};
 
 const PAGE: u32 = 64;
 
@@ -47,7 +46,9 @@ fn child(component: String, kind: u8, namespace: String) -> Child {
     }
 }
 
-fn tree(rows: &[&Occurrence]) -> Result<(Vec<Child>, BTreeMap<Position, Vec<Child>>)> {
+type Directories = BTreeMap<Position, Vec<Child>>;
+
+fn tree(rows: &[&Occurrence]) -> Result<(Vec<Child>, Directories)> {
     let mut namespaces = BTreeSet::new();
     let mut directories: BTreeMap<Position, BTreeSet<Child>> = BTreeMap::new();
     for row in rows {
@@ -437,7 +438,7 @@ enum Call {
         expected: Option<NamedChild>,
     },
     Source {
-        request: ItemSourceChildrenRequest,
+        request: Box<ItemSourceChildrenRequest>,
         expected: Vec<Child>,
     },
 }
@@ -594,7 +595,7 @@ impl Case {
                 request,
                 expected: rows,
             } => {
-                let request = request.clone();
+                let request = request.as_ref().clone();
                 let verify = request.clone();
                 let call = SourceChildren {
                     space: plan.root.library.clone(),
@@ -692,18 +693,29 @@ async fn plan_for(
     Ok(hash)
 }
 
+struct BranchRead<'a, 'r, R: ViewRead> {
+    views: &'a Views<'r, R>,
+    client: &'a Client,
+    plan: &'a ViewPlan,
+    branches: &'a [Branch],
+    expected: &'a ItemReadVersion,
+}
+
 async fn add_parent<R: ViewRead>(
-    views: &Views<'_, R>,
-    client: &Client,
-    plan: &ViewPlan,
-    branches: &[Branch],
+    read: &BranchRead<'_, '_, R>,
     index: usize,
     position: Option<&Position>,
     rows: Vec<Child>,
-    expected: &ItemReadVersion,
     cases: &mut Vec<Case>,
     report: &mut Value,
 ) -> Result<()> {
+    let BranchRead {
+        views,
+        client,
+        plan,
+        branches,
+        expected,
+    } = *read;
     let branch = &branches[index];
     let parent = directory(plan, branch, position);
     let named = expected_children(&parent, &rows)?;
@@ -787,7 +799,7 @@ async fn add_parent<R: ViewRead>(
     let first_count = first.entries.len();
     let mut case = Case::new(
         Call::Source {
-            request: source_request.clone(),
+            request: Box::new(source_request.clone()),
             expected: rows.clone(),
         },
         "source_children",
@@ -806,7 +818,7 @@ async fn add_parent<R: ViewRead>(
         };
         let mut case = Case::new(
             Call::Source {
-                request: request.clone(),
+                request: Box::new(request.clone()),
                 expected: rows[first_count..].to_vec(),
             },
             "source_children",
@@ -880,7 +892,7 @@ async fn add_parent<R: ViewRead>(
             };
             let mut case = Case::new(
                 Call::Source {
-                    request: request.clone(),
+                    request: Box::new(request.clone()),
                     expected: matched,
                 },
                 "source_children",
@@ -941,28 +953,6 @@ pub fn provider_specs(oracle: &Oracle) -> Vec<ProviderViewSpec> {
         .collect()
 }
 
-pub async fn run(
-    library: &Library,
-    owner: Arc<Owner>,
-    expected: &ItemReadVersion,
-    oracle: &Oracle,
-    samples: u32,
-    warmup: u32,
-    report: &mut Value,
-) -> Result<()> {
-    let specs = provider_specs(oracle);
-    let views = library
-        .views_with_providers(&specs)
-        .map_err(|_| Failure("views"))?;
-    report["view_lifetime"] = json!({"reader":"opened", "generation":"expected_current_version"});
-    let client = Client::direct(owner);
-    report["readpoint"] = json!({"kind":"current", "version":expected});
-    let result = run_with(&views, &client, expected, oracle, samples, warmup, report).await;
-    report["view_lifetime"] =
-        json!({"reader":"dropped_at_run_return", "generation":"expected_current_version"});
-    result
-}
-
 /// Run the original deterministic native scenarios with an explicit public
 /// reader. Expectations are still fixed raw-source/journal membership.
 pub async fn run_with<R: ViewRead>(
@@ -1008,6 +998,13 @@ pub async fn run_with<R: ViewRead>(
     report["distribution"] = json!([]);
     let Operation::Branch { branches, .. } = &plan.definition.tree.operation else {
         return Err(Failure("native_preset"));
+    };
+    let read = BranchRead {
+        views,
+        client,
+        plan: &plan,
+        branches,
+        expected,
     };
     let mut cases = vec![Case::new(
         Call::Open,
@@ -1057,81 +1054,69 @@ pub async fn run_with<R: ViewRead>(
             .iter()
             .position(|b| b.id == provider)
             .ok_or(Failure("native_branch"))?;
-        add_parent(
-            views,
-            client,
-            &plan,
-            branches,
-            index,
-            None,
-            namespaces.clone(),
-            expected,
-            &mut cases,
-            report,
-        )
-        .await?;
-        if let Some(first) = rows.first() {
-            if let Some(other) = namespaces.iter().find(|ns| ns.namespace != first.namespace) {
-                let parent = Position {
-                    namespace: other.namespace.clone(),
-                    components: Vec::new(),
-                };
-                let origin = Position {
-                    namespace: first.namespace.clone(),
-                    components: first.components[..first.components.len() - 1].to_vec(),
-                };
-                let origin_rows = expected_children(
-                    &directory(&plan, &branches[index], Some(&origin)),
-                    directories
-                        .get(&origin)
-                        .ok_or(Failure("oracle_directory"))?,
-                )?;
-                let name = origin_rows
-                    .iter()
-                    .find(|child| {
-                        child.row.kind == 2
-                            && child.row.source == first.source
-                            && child.row.path == first.path
-                            && child.row.binding == first.binding
-                            && child.row.file == first.file
-                    })
-                    .ok_or(Failure("oracle_foreign_occurrence"))?
-                    .name
-                    .clone();
-                let target = directory(&plan, &branches[index], Some(&parent));
-                let other_rows = expected_children(
-                    &target,
-                    directories
-                        .get(&parent)
-                        .ok_or(Failure("oracle_directory"))?,
-                )?;
-                // Identity absence does not prove a public-label miss. Inspect
-                // every immediate child of the other namespace; a same-label
-                // child must resolve to that namespace's independently proven
-                // identity instead of being asserted absent.
-                let matched = other_rows.into_iter().find(|child| child.name == name);
-                let operation = if matched.is_some() {
-                    "foreign_namespace_lookup_hit"
-                } else {
-                    "foreign_namespace_lookup_miss"
-                };
-                cases.push(Case::new(
-                    Call::Lookup {
-                        request: ViewLookupRequest {
-                            view: plan.definition.identity.clone(),
-                            directory: target,
-                            generation: plan.generation.clone(),
-                            name,
-                        },
-                        expected: matched,
+        add_parent(&read, index, None, namespaces.clone(), &mut cases, report).await?;
+        if let Some(first) = rows.first()
+            && let Some(other) = namespaces.iter().find(|ns| ns.namespace != first.namespace)
+        {
+            let parent = Position {
+                namespace: other.namespace.clone(),
+                components: Vec::new(),
+            };
+            let origin = Position {
+                namespace: first.namespace.clone(),
+                components: first.components[..first.components.len() - 1].to_vec(),
+            };
+            let origin_rows = expected_children(
+                &directory(&plan, &branches[index], Some(&origin)),
+                directories
+                    .get(&origin)
+                    .ok_or(Failure("oracle_directory"))?,
+            )?;
+            let name = origin_rows
+                .iter()
+                .find(|child| {
+                    child.row.kind == 2
+                        && child.row.source == first.source
+                        && child.row.path == first.path
+                        && child.row.binding == first.binding
+                        && child.row.file == first.file
+                })
+                .ok_or(Failure("oracle_foreign_occurrence"))?
+                .name
+                .clone();
+            let target = directory(&plan, &branches[index], Some(&parent));
+            let other_rows = expected_children(
+                &target,
+                directories
+                    .get(&parent)
+                    .ok_or(Failure("oracle_directory"))?,
+            )?;
+            // Identity absence does not prove a public-label miss. Inspect
+            // every immediate child of the other namespace; a same-label
+            // child must resolve to that namespace's independently proven
+            // identity instead of being asserted absent.
+            let matched = other_rows.into_iter().find(|child| child.name == name);
+            let operation = if matched.is_some() {
+                "foreign_namespace_lookup_hit"
+            } else {
+                "foreign_namespace_lookup_miss"
+            };
+            cases.push(Case::new(
+                Call::Lookup {
+                    request: ViewLookupRequest {
+                        view: plan.definition.identity.clone(),
+                        directory: target,
+                        generation: plan.generation.clone(),
+                        name,
                     },
-                    "views",
-                    operation,
-                    provider,
-                    0,
-                    rows.len(),
-                ));
-            }
+                    expected: matched,
+                },
+                "views",
+                operation,
+                provider,
+                0,
+                rows.len(),
+            ));
         }
         let mut selected = BTreeSet::new();
         for ns in namespaces.iter().take(2) {
@@ -1184,19 +1169,7 @@ pub async fn run_with<R: ViewRead>(
             let children = directories
                 .remove(&position)
                 .ok_or(Failure("oracle_directory"))?;
-            add_parent(
-                views,
-                client,
-                &plan,
-                branches,
-                index,
-                Some(&position),
-                children,
-                expected,
-                &mut cases,
-                report,
-            )
-            .await?;
+            add_parent(&read, index, Some(&position), children, &mut cases, report).await?;
         }
     }
     for case in &mut cases {

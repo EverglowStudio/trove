@@ -322,10 +322,10 @@ pub fn fact_properties(facts: &Facts) -> Result<ItemProperties, ConnectError> {
         .source
         .as_ref()
         .or(facts.tag.as_ref().map(|tag| &tag.source));
-    if let (Some(source), Some(tag)) = (&facts.source, &facts.tag) {
-        if *source != tag.source {
-            return Err(ConnectError::invalid_argument("mixed assertion sources"));
-        }
+    if let (Some(source), Some(tag)) = (&facts.source, &facts.tag)
+        && *source != tag.source
+    {
+        return Err(ConnectError::invalid_argument("mixed assertion sources"));
     }
     if let Some(source) = source {
         super::nonempty(&source.key, 8192, "source key")?;

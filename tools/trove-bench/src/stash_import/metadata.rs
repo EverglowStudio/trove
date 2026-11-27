@@ -355,19 +355,16 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
             {
                 return Err(Failure("audit_metadata_mismatch"));
             }
-            if actual.get(MEDIA_KIND).and_then(Value::as_str) == Some("video") {
-                if let Some(rating) = actual
+            if actual.get(MEDIA_KIND).and_then(Value::as_str) == Some("video")
+                && let Some(rating) = actual
                     .get(RATING)
                     .and_then(Value::as_i64)
                     .filter(|rating| *rating >= 60)
-                {
-                    if video_ratings
-                        .insert(entry.item.id.clone(), rating)
-                        .is_some()
-                    {
-                        return Err(Failure("audit_duplicate_work"));
-                    }
-                }
+                && video_ratings
+                    .insert(entry.item.id.clone(), rating)
+                    .is_some()
+            {
+                return Err(Failure("audit_duplicate_work"));
             }
         }
         if !page.has_more {

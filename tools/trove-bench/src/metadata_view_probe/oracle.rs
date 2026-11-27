@@ -97,7 +97,7 @@ fn entity<'a>(saved: &'a Receipts, row: &source::Row) -> Result<Option<&'a str>>
     Ok(Some(&saved.id))
 }
 
-fn required<'a>(rows: &'a BTreeMap<i64, source::Row>, id: i64) -> Result<&'a source::Row> {
+fn required(rows: &BTreeMap<i64, source::Row>, id: i64) -> Result<&source::Row> {
     rows.get(&id).ok_or(Failure("oracle_raw_reference"))
 }
 
@@ -459,20 +459,6 @@ async fn file(
 /// translate identities; missing required edges or failed live reads are errors.
 /// Unmapped entities/primary assertions are explicitly excluded for limited imports.
 pub async fn load(
-    source: &source::Source,
-    journal: &journal::Journal,
-    library: &Library,
-) -> Result<Oracle> {
-    load_inner(source, journal, Some(library)).await
-}
-
-/// Fixed raw membership and journal UUIDs without opening any Library. The
-/// transfer reader checks returned business entries through its selected input.
-pub async fn load_raw(source: &source::Source, journal: &journal::Journal) -> Result<Oracle> {
-    load_inner(source, journal, None).await
-}
-
-async fn load_inner(
     source: &source::Source,
     journal: &journal::Journal,
     library: Option<&Library>,

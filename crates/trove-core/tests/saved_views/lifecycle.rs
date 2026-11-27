@@ -316,7 +316,6 @@ async fn crud_lifecycle() {
     drop(other);
     let final_record = saved.get(item_id.clone()).await.unwrap();
     let final_plan = saved.open(item_id.clone()).await.unwrap();
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 
@@ -363,7 +362,6 @@ async fn crud_lifecycle() {
     let remaining = saved.list(String::new(), 128).await.unwrap();
     assert_eq!(remaining.entries.len(), 1);
     assert_eq!(remaining.entries[0].item_id, second);
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }
@@ -594,7 +592,6 @@ async fn paging_lifecycle() {
         saved.open(item_id.clone()).await.unwrap().generation.plan,
         plan.generation.plan
     );
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 

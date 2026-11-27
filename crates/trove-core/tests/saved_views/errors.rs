@@ -124,7 +124,6 @@ async fn saved_properties_check_exact_16kib_including_unrelated_fields_and_enabl
         .await
         .unwrap();
     assert!(!saved.get(item_id).await.unwrap().enabled);
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }
@@ -269,7 +268,6 @@ async fn invalid_matching_scope_and_predicate_fail_before_writes_and_when_readin
             .unwrap();
         assert_eq!(library.get(item_id.clone()).await.unwrap(), raw);
     }
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }
@@ -341,7 +339,6 @@ async fn static_matching_validation_preserves_exact_program_without_index_admiss
         saved.open(item_id).await.unwrap().generation.plan,
         expected_hash
     );
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }
@@ -572,7 +569,6 @@ async fn invalid_plans_and_corrupt_payloads_fail_explicitly_without_partial_cata
         ErrorCode::InvalidArgument
     );
     assert!(saved.list(String::new(), 128).await.is_err());
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }
@@ -900,7 +896,6 @@ async fn invalid_terminal_steps_fail_before_writes_and_when_reading() {
             assert_eq!(library.get(item_id.clone()).await.unwrap(), raw);
         }
     }
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }
@@ -988,7 +983,6 @@ async fn static_terminal_validation_preserves_exact_program_without_index_admiss
         assert_eq!(plan.matching, exact.matching);
         assert_eq!(plan.generation.plan, expected_hash);
     }
-    drop(saved);
     drop(library);
     owner.close().await.unwrap();
 }

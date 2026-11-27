@@ -62,8 +62,10 @@ async fn committed_prefix_seeks_after_reopen_but_completed_retry_and_audit_read_
         .entities_page(
             &page,
             &mut through,
-            true,
-            true,
+            PageReceipts {
+                track_progress: true,
+                check_existing: true,
+            },
             &mut batch,
             &mut report,
             &mut metrics,
@@ -122,8 +124,10 @@ async fn original_pending_payload_and_watermark_recover_before_a_new_limit_and_b
         .entities_page(
             &table_page(&open, "resources", 3).await,
             &mut through,
-            true,
-            true,
+            PageReceipts {
+                track_progress: true,
+                check_existing: true,
+            },
             &mut batch,
             &mut TableReport::default(),
             &mut BatchMetrics::default(),
@@ -198,8 +202,10 @@ async fn changed_source_keeps_original_pending_and_never_advances_its_watermark(
         .entities_page(
             &table_page(&open, "resources", 1).await,
             &mut through,
-            true,
-            true,
+            PageReceipts {
+                track_progress: true,
+                check_existing: true,
+            },
             &mut batch,
             &mut TableReport::default(),
             &mut BatchMetrics::default(),
@@ -298,12 +304,12 @@ async fn partial_row_replays_all_output_slots_without_advancing_until_the_last_s
     batch.through(through);
     assert_eq!(metrics.apply_calls, 2);
     assert!(
-        open.journal
+        !open
+            .journal
             .scope_progress(&scope, false)
             .await
             .unwrap()
-            .get(&(true, "provider_tag_mappings".into()))
-            .is_none()
+            .contains_key(&(true, "provider_tag_mappings".into()))
     );
     assert_eq!(open.journal.counts().await.unwrap(), (3, 2));
     drop(batch); // Simulate losing the unprepared last slot.
@@ -337,8 +343,10 @@ async fn batch_sql_conflict_rolls_back_all_new_mappings_and_progress() {
         .entities_page(
             &table_page(&open, "resources", 100).await,
             &mut through,
-            true,
-            true,
+            PageReceipts {
+                track_progress: true,
+                check_existing: true,
+            },
             &mut batch,
             &mut TableReport::default(),
             &mut BatchMetrics::default(),
@@ -649,8 +657,10 @@ async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefi
         .entities_page(
             &table_page(&open, "resources", 33).await,
             &mut Progress::new(false, "resources"),
-            false,
-            false,
+            PageReceipts {
+                track_progress: false,
+                check_existing: false,
+            },
             &mut entities,
             &mut report,
             &mut metrics,
@@ -805,8 +815,10 @@ async fn single_bucket_edge_window_partial_flush_recovers_without_advancing_wate
         .entities_page(
             &table_page(&open, "resources", total_resources as u32).await,
             &mut Progress::new(false, "resources"),
-            false,
-            false,
+            PageReceipts {
+                track_progress: false,
+                check_existing: false,
+            },
             &mut entities,
             &mut report,
             &mut metrics,

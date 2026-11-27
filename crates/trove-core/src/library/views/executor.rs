@@ -29,6 +29,13 @@ struct BranchCursor {
     after: String,
 }
 
+#[derive(Clone, Copy)]
+struct DirectoryRead<'a> {
+    plan: &'a ViewPlan,
+    directory: &'a DirectoryKey,
+    node: &'a Node,
+}
+
 /// A short-lived reader borrowing the Library. Requests never retain a database
 /// transaction, background worker, or unbounded list of members between pages.
 pub struct Views<'a, R: ViewRead> {
@@ -119,16 +126,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let (mut node, selection) = self.resolve(plan, directory).await?;
         // Adaptive nodes are transparent; the whole directory uses exactly one
         // selected layout in this generation. The count is a SQL T+1 probe.
-        loop {
-            let Operation::Adaptive {
-                threshold,
-                count_unit,
-                flat,
-                split,
-            } = &node.operation
-            else {
-                break;
-            };
+        while let Operation::Adaptive {
+            threshold,
+            count_unit,
+            flat,
+            split,
+        } = &node.operation
+        {
             if *count_unit != plan.matching.result_unit {
                 return Err(plan::invalid(
                     "adaptive count unit differs from selected unit",
@@ -337,16 +341,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
             return Err(plan::stale());
         }
         let (mut node, selection) = self.resolve(&plan, &request.directory).await?;
-        loop {
-            let Operation::Adaptive {
-                threshold,
-                count_unit,
-                flat,
-                split,
-            } = &node.operation
-            else {
-                break;
-            };
+        while let Operation::Adaptive {
+            threshold,
+            count_unit,
+            flat,
+            split,
+        } = &node.operation
+        {
             if *count_unit != plan.matching.result_unit {
                 return Err(plan::invalid("adaptive unit mismatch"));
             }
@@ -487,9 +488,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
     ) -> Result<Vec<ViewEntry>, ConnectError> {
         let entries = match &node.operation {
             Operation::Members { name, open } => {
-                Box::pin(
-                    self.member_name_bucket(plan, directory, node, &selection, name, open, base),
-                )
+                Box::pin(self.member_name_bucket(
+                    DirectoryRead {
+                        plan,
+                        directory,
+                        node,
+                    },
+                    &selection,
+                    name,
+                    open,
+                    base,
+                ))
                 .await?
             }
             Operation::Group {
@@ -620,9 +629,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             Operation::PreserveSourceTree { source, name } => {
                 Box::pin(self.source_name_bucket(
-                    plan,
-                    directory,
-                    node,
+                    DirectoryRead {
+                        plan,
+                        directory,
+                        node,
+                    },
                     &selection,
                     source,
                     name,
@@ -649,15 +660,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
     async fn source_name_bucket(
         &self,
-        plan: &ViewPlan,
-        directory: &DirectoryKey,
-        node: &Node,
+        context: DirectoryRead<'_>,
         selection: &Selection,
         source: &SourceTree,
         name: &names::NameTemplate,
         position: Option<&SourceTreePosition>,
         base: &str,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
         let rows = if let Some(position) = position {
             let (value, prefix) = readable_names::decode(base)?;
             if value.is_empty() {
@@ -858,14 +872,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
     async fn member_entries(
         &self,
-        plan: &ViewPlan,
-        directory: &DirectoryKey,
-        node: &Node,
+        context: DirectoryRead<'_>,
         selection: &Selection,
         name: &names::NameTemplate,
         open: &MemberOpen,
         rows: Vec<weft_core::items::DateMember>,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
         let owners = rows
             .iter()
             .map(|row| PropertyOwner::Item {
@@ -953,14 +970,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
     /// Read the complete bounded name bucket for a cold lookup or partial page.
     async fn member_name_bucket(
         &self,
-        plan: &ViewPlan,
-        directory: &DirectoryKey,
-        node: &Node,
+        context: DirectoryRead<'_>,
         selection: &Selection,
         name: &names::NameTemplate,
         open: &MemberOpen,
         base: &str,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let plan = context.plan;
         let predicate = match open {
             MemberOpen::Directory { .. } => readable_names::title_predicate(base, name)?,
             MemberOpen::File => ItemPredicate::Or {
@@ -1009,9 +1025,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
         }
         let entries = Box::pin(self.member_entries(
-            plan,
-            directory,
-            node,
+            context,
             selection,
             name,
             open,
@@ -1261,7 +1275,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     )
                     .await?;
                 let entries = self
-                    .member_entries(plan, directory, node, &selection, name, open, page.entries)
+                    .member_entries(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
+                        },
+                        &selection,
+                        name,
+                        open,
+                        page.entries,
+                    )
                     .await?;
                 Ok((entries, page.through, page.has_more))
             }

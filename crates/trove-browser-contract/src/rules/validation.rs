@@ -131,15 +131,13 @@ impl CollectionRule {
         };
         if let Collector::TokenIdentityV1(parameters) | Collector::SessionCaptureV1(parameters) =
             &self.collector
-        {
-            if self
+            && (self
                 .page_scopes
                 .iter()
                 .any(|scope| scope.include_subdomains)
-                || !parameters.scope.optional_headers.is_empty()
-            {
-                return Err(Error::HeaderScope);
-            }
+                || !parameters.scope.optional_headers.is_empty())
+        {
+            return Err(Error::HeaderScope);
         }
         let mut ids = BTreeSet::new();
         for (index, field) in self.fields.iter().enumerate() {

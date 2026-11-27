@@ -402,7 +402,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     );
 
     // Role filtering and deduplication both happen before LIMIT. UUIDs determine default order.
-    let mut expected_works = vec![id("first"), id("second")];
+    let mut expected_works = [id("first"), id("second")];
     expected_works.sort();
     let first = catalog
         .works_by_author(id("identity"), Some("author".into()), String::new(), 1)

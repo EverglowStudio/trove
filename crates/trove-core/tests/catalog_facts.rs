@@ -246,7 +246,7 @@ fn import_events_are_source_bound_and_retries_do_not_become_new_imports() {
     assert_eq!(once[0], reimport[0]);
     assert_ne!(once[1].value, reimport[1].value);
     assert_eq!(reimport[1].value, second.at.value);
-    assert!(normalize_import_events(&source("source-b"), &[first.clone()]).is_err());
+    assert!(normalize_import_events(&source("source-b"), std::slice::from_ref(&first)).is_err());
     let mut changed = first.clone();
     changed.at.raw = Some(TimeInput::Text("changed".into()));
     assert!(normalize_import_events(&source("source-a"), &[first, changed]).is_err());

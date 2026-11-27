@@ -552,6 +552,10 @@ impl Journal {
         Ok(())
     }
 
+    #[allow(
+        dead_code,
+        reason = "Used by the view probes that include this module and by import tests."
+    )]
     pub async fn get(&self, phase: &str, table: &str, key: &str) -> Result<Option<Saved>> {
         let key = Key::new(phase, table, key);
         Ok(self

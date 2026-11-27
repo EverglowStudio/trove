@@ -18,6 +18,10 @@ pub struct QueryRef {
 /// admission remain owned by Weft, including empty Boolean and same-edge rules.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "query definitions own the public occurrence selector and both relation steps"
+)]
 pub enum Match {
     /// Source Items are explicit anchors. The path and file relations
     /// must be real graph facts; no Artifact/blob-to-Source FK is inferred.

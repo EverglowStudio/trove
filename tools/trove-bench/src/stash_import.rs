@@ -354,13 +354,13 @@ async fn main() -> ExitCode {
     let mut resources = Resources::default();
     let result = execute(&args, &mut resources).await;
     let mut operation = Outcome::from_result(&result);
-    if operation.ok {
-        if let Some(error) = resources.operation_failure.take() {
-            operation = Outcome {
-                ok: false,
-                error: Some(error.0),
-            };
-        }
+    if operation.ok
+        && let Some(error) = resources.operation_failure.take()
+    {
+        operation = Outcome {
+            ok: false,
+            error: Some(error.0),
+        };
     }
     let cleanup = resources.close().await;
     let ok = operation.ok && cleanup.values().all(|outcome| outcome.ok);

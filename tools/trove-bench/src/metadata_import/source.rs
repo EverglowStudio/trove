@@ -474,6 +474,7 @@ impl Source {
             .ok_or(Failure("source_transaction"))
     }
 
+    #[cfg(test)]
     pub async fn page(&self, table: Table, after: Option<&Row>, limit: u32) -> Result<Vec<Row>> {
         self.page_after(table, after.map(|row| row.key.as_str()), limit)
             .await
@@ -653,6 +654,7 @@ impl Source {
         Ok(paths)
     }
 
+    #[cfg(test)]
     pub async fn by_id(&self, table_name: &str, id: i64) -> Result<Row> {
         let table = *TABLES
             .iter()

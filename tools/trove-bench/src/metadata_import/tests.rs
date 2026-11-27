@@ -605,8 +605,7 @@ async fn perf_r1_02_pending_edge_recovers_after_its_composite_source_key_is_dele
         .mutation(
             &open.source.source_id,
             &row,
-            parent.clone(),
-            child.clone(),
+            (parent.clone(), child.clone()),
             None,
             None,
             &BTreeMap::new(),

@@ -207,10 +207,10 @@ impl Resources {
     }
 
     async fn unchanged(&self, args: &Args, report: &mut Value) -> Result<()> {
-        if let Some(before) = &self.marker {
-            if &read_bounded(&args.import_root.join("metadata-import.json"), 4096)? != before {
-                return Err(Failure("marker_changed"));
-            }
+        if let Some(before) = &self.marker
+            && &read_bounded(&args.import_root.join("metadata-import.json"), 4096)? != before
+        {
+            return Err(Failure("marker_changed"));
         }
         transfer::pinned(&args.import_report, &args.import_report_sha256)?;
         transfer::pinned(&args.transfer_report, &args.transfer_sha256)?;
@@ -220,10 +220,10 @@ impl Resources {
         if let Some(guard) = &self.journal_guard {
             guard.check().map_err(|_| Failure("journal_changed"))?;
         }
-        if let (Some(journal), Some(before)) = (&self.journal, &self.journal_snapshot) {
-            if &journal_stamp(journal).await? != before {
-                return Err(Failure("journal_changed"));
-            }
+        if let (Some(journal), Some(before)) = (&self.journal, &self.journal_snapshot)
+            && &journal_stamp(journal).await? != before
+        {
+            return Err(Failure("journal_changed"));
         }
         if let (Some(owner), Some(workspace), Some(before)) =
             (&self.owner, &self.workspace, &self.initial)
@@ -467,7 +467,7 @@ async fn execute(
         resources.marker.as_ref().ok_or(Failure("marker"))?
     )));
     // Derive both independent oracles before opening the target Library.
-    let oracle = budget.read(oracle::load_raw(source, journal)).await?;
+    let oracle = budget.read(oracle::load(source, journal, None)).await?;
     if oracle
         .counts
         .get("excluded_unmapped_sources")

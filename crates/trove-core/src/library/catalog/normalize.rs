@@ -124,23 +124,21 @@ pub fn normalize_time(
     }
     // RFC 3339 -00:00 explicitly means an unknown offset, unlike +00:00.
     let unknown_offset = text.ends_with("-00:00");
-    if !unknown_offset {
-        if let Ok(datetime) = DateTime::parse_from_rfc3339(text) {
-            fact.precision = parsed_precision;
-            fact.zone_origin = ZoneOrigin::ExplicitOffset {
-                seconds: datetime.offset().local_minus_utc(),
-            };
-            fact.value = if datetime.nanosecond() >= 1_000_000_000 {
-                TimeValue::Unknown {
-                    reason: UnknownTime::UnsupportedLeapSecond,
-                }
-            } else {
-                TimeValue::Instant {
-                    utc_ms: datetime.timestamp_millis(),
-                }
-            };
-            return fact;
-        }
+    if !unknown_offset && let Ok(datetime) = DateTime::parse_from_rfc3339(text) {
+        fact.precision = parsed_precision;
+        fact.zone_origin = ZoneOrigin::ExplicitOffset {
+            seconds: datetime.offset().local_minus_utc(),
+        };
+        fact.value = if datetime.nanosecond() >= 1_000_000_000 {
+            TimeValue::Unknown {
+                reason: UnknownTime::UnsupportedLeapSecond,
+            }
+        } else {
+            TimeValue::Instant {
+                utc_ms: datetime.timestamp_millis(),
+            }
+        };
+        return fact;
     }
     let local_text = if unknown_offset {
         &text[..text.len() - 6]

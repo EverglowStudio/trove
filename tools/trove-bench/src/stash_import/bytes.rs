@@ -649,7 +649,7 @@ pub(super) async fn publish(
         command_id: command.clone(),
         source_id: source_record.id.clone(),
         artifact: artifact.into(),
-        max_file_bytes: max_file_bytes,
+        max_file_bytes,
         ..Default::default()
     };
     let job = management
@@ -1070,18 +1070,32 @@ mod tests {
             prefix: "data".into(),
             root: a.clone(),
         };
-        assert!(mapped(&origin("/data/file.bin", 3), &[absolute.clone()]).is_ok());
+        assert!(
+            mapped(
+                &origin("/data/file.bin", 3),
+                std::slice::from_ref(&absolute)
+            )
+            .is_ok()
+        );
         assert_eq!(
-            mapped(&origin("data/file.bin", 3), &[absolute.clone()]).err(),
+            mapped(&origin("data/file.bin", 3), std::slice::from_ref(&absolute)).err(),
             Some(Failure("source_mapping_missing"))
         );
         assert!(mapped(&origin("data/file.bin", 3), &[relative]).is_ok());
         assert_eq!(
-            mapped(&origin("/data/missing.bin", 3), &[absolute.clone()]).err(),
+            mapped(
+                &origin("/data/missing.bin", 3),
+                std::slice::from_ref(&absolute)
+            )
+            .err(),
             Some(Failure("mapped_source_missing"))
         );
         assert_eq!(
-            mapped(&origin("/data/file.bin", 4), &[absolute.clone()]).err(),
+            mapped(
+                &origin("/data/file.bin", 4),
+                std::slice::from_ref(&absolute)
+            )
+            .err(),
             Some(Failure("mapped_source_size_mismatch"))
         );
         assert_eq!(
@@ -1121,7 +1135,7 @@ mod tests {
         };
         let mut origin = origin("/data/file.bin", 3);
         origin.oshash = Some("0123456789abcdef".into());
-        let pinned = mapped(&origin, &[mapping.clone()]).unwrap();
+        let pinned = mapped(&origin, std::slice::from_ref(&mapping)).unwrap();
         // Missing MD5 never starts an executable or pretends to verify the old fingerprint.
         let (pinned, hashes) =
             hash_source(pinned, &origin, Path::new("/nonexistent/md5-program")).unwrap();
@@ -1151,7 +1165,7 @@ mod tests {
         };
         let mut file = origin("/data/file.bin", 3);
         assert_eq!(
-            mapped(&file, &[mapping.clone()]).err(),
+            mapped(&file, std::slice::from_ref(&mapping)).err(),
             Some(Failure("mapped_source_not_regular"))
         );
         file.zip_file_id = Some(9);
