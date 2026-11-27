@@ -161,22 +161,9 @@ pub struct CaptureMapping {
     pub target_key: String,
 }
 
-/// The Wasm bridge passes record fields by value; native snapshots keep boxed Jobs.
-#[cfg(target_arch = "wasm32")]
-pub type CaptureOutcomeJob = CaptureJob;
-#[cfg(not(target_arch = "wasm32"))]
-pub type CaptureOutcomeJob = Box<CaptureJob>;
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        clippy::large_enum_variant,
-        reason = "the UniFFI Wasm bridge requires enum record payloads by value"
-    )
-)]
 pub enum CaptureOutcome {
-    Job { job: CaptureOutcomeJob },
+    Job { job: Box<CaptureJob> },
     Failed { error: CaptureError },
     CancelledBeforeDispatch,
     Unconfirmed { error: CaptureError },

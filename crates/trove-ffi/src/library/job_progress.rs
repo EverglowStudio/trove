@@ -46,7 +46,7 @@ impl From<JobProgress> for LibraryJobProgress {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveLibrary {
     /// Observe one job on this paired Library with explicit NAS Management authority.
     pub fn watch_paired_job_progress(

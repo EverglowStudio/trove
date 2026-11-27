@@ -205,9 +205,10 @@ claim. The root Cargo manifest pins the published Weft revision containing the s
 
 ## Target-specific exports
 
-Apple generation explicitly enables the `native-file-bindings` Cargo feature.
-It exports the Unix `open_file` constructor; the ordinary Rust Unix method
-remains available without that feature. Browser generation uses the default
+Apple and Node generation enable the `native-file-bindings` Cargo feature to
+export the Unix `open_file` and `open_existing` constructors and the local and
+paired job progress streams. Rust callers on Unix can use those methods with
+the default features. Browser generation uses the default
 feature set and exports `open_source` with the retained callback contract.
 This keeps the native metadata and generated WASM host on the same available
 API. The exported type/resource/source modules are public because the generated
