@@ -13,8 +13,12 @@ mod browser_credentials;
 mod catalog;
 #[path = "cli/connection.rs"]
 mod connection;
+#[path = "cli/operations.rs"]
+mod operations;
 #[path = "cli/progress.rs"]
 mod progress;
+#[path = "cli/subscriptions.rs"]
+mod subscriptions;
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +34,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "分页读取订阅、凭据、负载、线路与存储摘要")]
+    StatusDigest(operations::DigestArgs),
+    #[command(subcommand, about = "管理 Catalog 订阅、回填窗口与节点运行记录")]
+    Subscription(subscriptions::SubscriptionCommand),
     #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
     Catalog(catalog::CatalogArgs),
     #[command(subcommand)]
@@ -356,7 +364,18 @@ enum RouteCommand {
 #[derive(Subcommand)]
 enum LogCommand {
     Status,
-    Filter { filter: String },
+    Filter {
+        filter: String,
+    },
+    #[command(about = "按条件分页读取宿主日志")]
+    Query {
+        #[command(flatten)]
+        filters: operations::LogArgs,
+        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(0..=128))]
+        limit: u32,
+    },
+    #[command(about = "跟随符合条件的宿主日志，每行输出一个 JSON 事件，Ctrl-C 结束")]
+    Tail(operations::LogArgs),
 }
 #[derive(Subcommand)]
 enum ScanCommand {
@@ -634,6 +653,21 @@ where
         };
     }
     match command {
+        Command::StatusDigest(args) => call!(get_status_digest, args.into()),
+        Command::Subscription(command) => subscriptions::run(&client, command).await,
+        Command::Logs(LogCommand::Query { filters, limit }) => {
+            let (filter, after) = filters.into_filter_and_cursor();
+            call!(
+                query_logs,
+                QueryLogsRequest {
+                    filter: Some(filter).into(),
+                    after,
+                    limit,
+                    ..Default::default()
+                }
+            )
+        }
+        Command::Logs(LogCommand::Tail(filters)) => operations::tail(&client, filters).await,
         Command::Catalog(_)
         | Command::Credential(
             CredentialCommand::Browser { .. } | CredentialCommand::BrowserManual { .. },

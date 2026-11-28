@@ -29,6 +29,41 @@ roots. Management subcommands keep their usual stdin, JSON output and exit
 status. Catalog, native browser sign-in, browser-watch configuration and private
 account grants require the appropriate local `--socket`.
 
+### Digest, log queries and subscription operations
+
+Each example below supplies the command following the connection options.
+`status-digest` accepts `--after-subscription`, `--after-account` and `--limit`.
+Use the separate next cursors in the response to page through each collection.
+
+```text
+logs query --since-ms 1700000000000 --until-ms 1700003599999 --level warn --provider-id example --limit 32
+logs tail --job-id JOB_UUID --after CURSOR
+subscription ensure --workspace WORKSPACE --command-id COMMAND_UUID < draft.json
+subscription get ITEM_UUID --workspace WORKSPACE
+subscription update ITEM_UUID --workspace WORKSPACE --command-id COMMAND_UUID < config.json
+subscription list --workspace WORKSPACE --limit 32
+subscription seed ITEM_UUID --workspace WORKSPACE < seed.json
+subscription backfill ITEM_UUID --workspace WORKSPACE < window.json
+subscription runs ITEM_UUID --workspace WORKSPACE --limit 32
+```
+
+Log filters combine exact level, provider, subscription and job IDs with inclusive
+millisecond time bounds. Pass the page's `next` to `logs query --after`, or a
+record's `cursor` to `logs tail --after`. Without a cursor the tail starts at
+the current end. Each delivered log record is one JSON line.
+
+Ensure and update read the original UTF-8 Catalog draft or config JSON from
+stdin, limited to 16 KiB. Get and list return the typed subscription entry
+with base64 `draftJson` and the node-local runtime state. List and runs accept
+an exclusive `--after` cursor. Reuse the original command ID for a retry.
+
+Window stdin uses `windowId`, base64 `after` and `through`, optional `dryRun`
+and `expectedRevision` (zero creates a window). Seed stdin uses base64
+`checkpoint` and string arrays `retryKeys` and `skipKeys`. Each applies to the
+workspace and item on the command line. Supply provider-specific cursor bytes in
+the provider's accepted encoding. The server accepts seeds for disabled,
+drained subscriptions before their first run.
+
 ## Explicit plugin environment
 
 `PluginRegistration.env` is a string map copied to the existing Host
