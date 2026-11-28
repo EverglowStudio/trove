@@ -208,10 +208,31 @@ impl Management {
                 .sum(),
             ..Default::default()
         };
+        let (subscriptions, next_subscription) = self
+            .store
+            .subscription_digests(&request.after_subscription, limit)
+            .await?;
+        let subscriptions = subscriptions
+            .into_iter()
+            .map(|row| SubscriptionRunDigest {
+                subscription_id: row.subscription_id,
+                provider_id: row.provider_id,
+                last_run_at_ms: row.last_run_at_ms,
+                next_run_at_ms: row.next_run_at_ms,
+                last_error: row.last_error.map(Into::into),
+                paused_for_credentials: row.paused_for_credentials,
+                backfill_pending: row.backfill_pending,
+                backfill_completed: row.backfill_completed,
+                ..Default::default()
+            })
+            .collect();
         Ok(StatusDigest {
             workload: Some(workload).into(),
             routes: Some(routes).into(),
             storage: Some(storage).into(),
+            subscriptions,
+            next_subscription,
+            subscription_runtime_available: true,
             credentials,
             next_account,
             ..Default::default()

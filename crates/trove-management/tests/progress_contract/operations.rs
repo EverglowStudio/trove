@@ -327,3 +327,88 @@ async fn log_filters_cursor_rotation_tail_and_redaction_cross_connect() {
     );
     assert_eq!(h.finish().await, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_digest_pages_durable_backfill_state_without_private_material() {
+    use trove_core::library::catalog::{
+        ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionFilters, SubscriptionKind,
+        SubscriptionRoute,
+    };
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let mut items = Vec::new();
+    for i in 0..2 {
+        let draft = SubscriptionDraft {
+            kind: SubscriptionKind::Collection,
+            title: format!("digest fixture {i}"),
+            external_id: ExternalId {
+                namespace: "fixture:catalog".into(),
+                value: format!("sub-{i}"),
+            },
+            source_provider: "management-fixture".into(),
+            config: SubscriptionConfig {
+                enabled: false,
+                interval_secs: 3600,
+                filters: SubscriptionFilters::default(),
+                route_policy: SubscriptionRoute::Direct,
+                execution_node_id: h.platform.identity().await.unwrap(),
+                parent_item_id: None,
+                account_ref: None,
+            },
+        };
+        let entry = client
+            .ensure_subscription(EnsureSubscriptionRequest {
+                command_id: id(),
+                workspace_id: "operations".into(),
+                draft_json: serde_json::to_vec(&draft).unwrap().into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        let key = entry.key.into_option().unwrap();
+        let window = client
+            .put_subscription_backfill(PutSubscriptionBackfillRequest {
+                key: Some(key.clone()).into(),
+                window_id: id(),
+                after: PRIVATE_TEXT.as_bytes().to_vec().into(),
+                through: b"end".to_vec().into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(window.runtime.backfills.len(), 1);
+        items.push(key.item_id);
+    }
+    items.sort();
+    let mut after = String::new();
+    for expected in &items {
+        let digest = client
+            .get_status_digest(StatusDigestRequest {
+                after_subscription: after,
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert!(digest.subscription_runtime_available);
+        assert_eq!(digest.subscriptions.len(), 1);
+        let sub = &digest.subscriptions[0];
+        assert_eq!(&sub.subscription_id, expected);
+        assert_eq!(sub.provider_id, "management-fixture");
+        assert_eq!((sub.backfill_pending, sub.backfill_completed), (1, 0));
+        assert_eq!(sub.last_run_at_ms, None);
+        assert_eq!(sub.next_run_at_ms, None);
+        assert_eq!(sub.last_error, None);
+        assert!(
+            !serde_json::to_string(&digest)
+                .unwrap()
+                .contains(PRIVATE_TEXT)
+        );
+        after = digest.next_subscription;
+    }
+    assert!(after.is_empty());
+    assert_eq!(h.finish().await, None);
+}
