@@ -1,4 +1,5 @@
 //! Actual Control RPCs, provider streams, File publication and local progress.
+mod interrupts;
 mod pair;
 
 use super::*;

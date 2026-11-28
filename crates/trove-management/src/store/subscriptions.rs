@@ -51,8 +51,11 @@ fn next_window(
         .iter()
         .find(|w| !w.completed && if w.dry_run { !w.previewed } else { enabled })
 }
+pub(crate) fn has_pending_preview(row: &states::Model) -> Result<bool> {
+    Ok(next_window(&windows(row)?, false).is_some())
+}
 fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
-    Ok(row.paused_reason.is_none() && (enabled || next_window(&windows(row)?, false).is_some()))
+    Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
 }
 pub(crate) fn runtime_wire(state: &states::Model) -> Result<SubscriptionRuntimeState> {
     Ok(SubscriptionRuntimeState {

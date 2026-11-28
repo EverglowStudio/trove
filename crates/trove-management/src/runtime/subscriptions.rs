@@ -1,5 +1,7 @@
 use super::*;
-use crate::store::subscriptions::{page_limit, runtime_wire, state_in, validate_key};
+use crate::store::subscriptions::{
+    has_pending_preview, page_limit, runtime_wire, state_in, validate_key,
+};
 use serde::de::DeserializeOwned;
 use trove_core::library::catalog::{SubscriptionConfig, SubscriptionDraft, SubscriptionItem};
 
@@ -120,10 +122,13 @@ impl Management {
             .store
             .observe_subscription(&key.workspace_id, &current, scheduler::now_ms())
             .await?;
-        let allow_reassignment = !current.subscription.config.enabled
+        let previous = &current.subscription.config;
+        let allow_reassignment = previous.execution_node_id != config.execution_node_id
+            && !previous.enabled
             && !config.enabled
             && state.active_command_id.is_none()
-            && self.scheduled_workspace().as_deref() == Some(key.workspace_id.as_str());
+            && self.scheduled_workspace().as_deref() == Some(key.workspace_id.as_str())
+            && !has_pending_preview(&state)?;
         let item = library
             .catalog()
             .update_subscription(r.command_id, key.item_id, config, allow_reassignment)

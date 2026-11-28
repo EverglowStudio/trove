@@ -337,6 +337,9 @@ impl Management {
             let JobRecord::Full(job) = record else {
                 return Err(Error::Schema);
             };
+            let skipped = job.confirmed_skips;
+            let discovered = job.targets.saturating_sub(1).saturating_add(skipped);
+            let published = job.published_files;
             if job.state == JobState::Completed {
                 if let Err(error) = self.project_subscription(&library, &key, &job).await {
                     let code = error.code().grpc_code() as i32;
@@ -354,7 +357,6 @@ impl Management {
                     }
                     return Ok(());
                 }
-                let skipped = job.confirmed_skips;
                 let retry = storage::runtime_wire(
                     &states::Entity::find_by_id(id)
                         .one(&self.store.connection)
@@ -389,22 +391,27 @@ impl Management {
                 }
                 RunOutcome {
                     state: "completed",
-                    discovered: job.targets.saturating_sub(1).saturating_add(skipped),
+                    discovered,
                     skipped,
-                    published: job.published_files,
+                    published,
                     candidate: job.candidate_checkpoint,
                     error: None,
                     paused_credential_revision: None,
                     fulfilled,
                 }
             } else if job.state == JobState::Cancelled {
-                failure_outcome(connectrpc::ErrorCode::Canceled, None)
+                RunOutcome {
+                    discovered,
+                    skipped,
+                    published,
+                    ..failure_outcome(connectrpc::ErrorCode::Canceled, None)
+                }
             } else if job.paused_by_user {
                 RunOutcome {
                     state: "paused",
-                    discovered: 0,
-                    skipped: 0,
-                    published: 0,
+                    discovered,
+                    skipped,
+                    published,
                     candidate: None,
                     error: None,
                     paused_credential_revision: None,
@@ -423,12 +430,9 @@ impl Management {
                     },
                     credentials,
                 );
-                out.discovered = job
-                    .targets
-                    .saturating_sub(1)
-                    .saturating_add(job.confirmed_skips);
-                out.skipped = job.confirmed_skips;
-                out.published = job.published_files;
+                out.discovered = discovered;
+                out.skipped = skipped;
+                out.published = published;
                 out
             } else {
                 return Ok(());

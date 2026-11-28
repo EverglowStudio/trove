@@ -176,6 +176,22 @@ fn subscription_file() -> Target {
         ..Default::default()
     }
 }
+fn fixture_target(id: String) -> Target {
+    let directory = id == EMPTY_RANGE_TARGET;
+    let name = if id == "subscription-attachment" {
+        "attachment.bin"
+    } else {
+        "fixture.bin"
+    };
+    Target {
+        id,
+        display_name: name.into(),
+        version: "v1".into(),
+        directory,
+        size: (!directory).then_some(CONTENT.len() as u64),
+        ..Default::default()
+    }
+}
 pub struct Fixture;
 impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
@@ -266,6 +282,11 @@ impl Plugin for Fixture {
                 let already = matches!(incremental.start.as_ref(),Some(incremental_discovery::Start::Checkpoint(head)) if head==b"head-2");
                 if !already {
                     frame.targets.push(subscription_file());
+                    if context["filters"]["include_attachments"] == true {
+                        frame
+                            .targets
+                            .push(fixture_target("subscription-attachment".into()));
+                    }
                 }
                 frame.confirmed_skips = 1;
                 frame.candidate_checkpoint = b"head-2".to_vec();
@@ -280,20 +301,11 @@ impl Plugin for Fixture {
                 "fixture authentication rejected",
             ));
         }
-        let directory = request.target == EMPTY_RANGE_TARGET;
         Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
             sequence: 1,
             r#final: true,
-            entry: Some(Target {
-                id: request.target,
-                display_name: "fixture.bin".into(),
-                version: "v1".into(),
-                directory,
-                size: (!directory).then_some(CONTENT.len() as u64),
-                ..Default::default()
-            })
-            .into(),
+            entry: Some(fixture_target(request.target)).into(),
             ..Default::default()
         })])))
     }
