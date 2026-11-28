@@ -58,6 +58,7 @@ impl Management {
                     let Ok(library) = store.library(&workspace) else {
                         continue;
                     };
+                    let mut due = Vec::new();
                     let refreshed = async {
                         let version = library
                             .state()
@@ -113,23 +114,23 @@ impl Management {
                                 break;
                             };
                             after = last.clone();
-                            for id in page {
-                                if active.insert(id.clone()) {
-                                    let workspace = workspace.clone();
-                                    let manager = manager.clone();
-                                    pending.push(async move {
-                                        let result =
-                                            manager.check_subscription(&workspace, &id).await;
-                                        (id, result)
-                                    });
-                                }
-                            }
+                            due.extend(page);
                         }
                         Ok::<_, Error>(())
                     }
                     .await;
                     if let Err(error) = refreshed {
                         Failure::record(error, "load_subscription_schedule");
+                    }
+                    for id in due {
+                        if active.insert(id.clone()) {
+                            let workspace = workspace.clone();
+                            let manager = manager.clone();
+                            pending.push(async move {
+                                let result = manager.check_subscription(&workspace, &id).await;
+                                (id, result)
+                            });
+                        }
                     }
                 }
                 while pending.next().await.is_some() {}
