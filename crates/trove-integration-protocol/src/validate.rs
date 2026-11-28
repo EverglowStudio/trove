@@ -1,7 +1,6 @@
 use crate::*;
 
 mod external;
-mod scan;
 
 pub(crate) fn text(value: &str, max: usize, field: &'static str) -> Result<()> {
     if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
@@ -46,33 +45,21 @@ pub(crate) fn page_len(value: usize) -> Result<()> {
         Ok(())
     }
 }
-pub(crate) fn limit(value: u16) -> Result<()> {
-    if value == 0 {
-        return Err(Error::Invalid("zero page limit"));
-    }
-    page_len(usize::from(value))
-}
-
 impl CapabilitySpec {
     pub fn capability(&self) -> Capability {
         match self {
             Self::Session { .. } => Capability::Session,
-            Self::Scan { .. } => Capability::Scan,
             Self::ExternalOperation { .. } => Capability::ExternalOperation,
         }
     }
     pub fn version(&self) -> u32 {
         match self {
-            Self::Session { version, .. }
-            | Self::Scan { version, .. }
-            | Self::ExternalOperation { version, .. } => *version,
+            Self::Session { version, .. } | Self::ExternalOperation { version, .. } => *version,
         }
     }
     pub fn formats(&self) -> &[Format] {
         match self {
-            Self::Session { formats, .. }
-            | Self::Scan { formats, .. }
-            | Self::ExternalOperation { formats, .. } => formats,
+            Self::Session { formats, .. } | Self::ExternalOperation { formats, .. } => formats,
         }
     }
 }
@@ -88,7 +75,7 @@ impl Descriptor {
         provider(&self.provider)?;
         validate_format(&self.identity_format)?;
         validate_format(&self.account_format)?;
-        if self.capabilities.is_empty() || self.capabilities.len() > 3 {
+        if self.capabilities.is_empty() || self.capabilities.len() > 2 {
             return Err(Error::Invalid("capability count"));
         }
         for (index, spec) in self.capabilities.iter().enumerate() {
@@ -167,13 +154,10 @@ pub fn validate_execution<'a>(
     }
     record_ref(&b.source)?;
     record_ref(&b.account)?;
-    if capability != Capability::Scan && !b.is_one_time_source() {
+    if !b.is_one_time_source() {
         return Err(Error::Invalid(
             "session and external operations require a one-time source",
         ));
-    }
-    for reference in [&b.subscription, &b.association].into_iter().flatten() {
-        record_ref(reference)?;
     }
     if b.provider != descriptor.provider
         || b.identity_format != descriptor.identity_format
@@ -221,7 +205,6 @@ pub fn validate_request(request: &Request, descriptor: &Descriptor) -> Result<()
                 return Err(Error::Unsupported("session refresh"));
             }
         }
-        Request::ScanStep(request) => scan::request(request, descriptor)?,
         Request::Quote(request) => external::quote_request(request, descriptor)?,
         Request::Dispatch(request) => external::dispatch_request(request, descriptor)?,
         Request::InspectExternal(request) => external::inspect_request(request, descriptor)?,
@@ -279,9 +262,6 @@ pub fn validate_response(
                     state(&renewal.credentials, scope, spec)?;
                 }
             }
-        }
-        (Request::ScanStep(request), Response::ScanStep(value)) => {
-            scan::response(request, value, descriptor)?
         }
         (Request::Quote(request), Response::Quote(value)) => {
             external::quote_response(request, value, descriptor)?

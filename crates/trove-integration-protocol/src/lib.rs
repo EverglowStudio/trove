@@ -4,15 +4,11 @@
 mod codec;
 mod common;
 mod external;
-mod fold;
-mod scan;
 mod validate;
 
 pub use codec::*;
 pub use common::*;
 pub use external::*;
-pub use fold::*;
-pub use scan::*;
 pub use validate::*;
 
 use serde::{Deserialize, Serialize};
@@ -31,7 +27,6 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Describe(DescribeRequest),
     Session(SessionRequest),
-    ScanStep(ScanStepRequest),
     Quote(QuoteRequest),
     Dispatch(DispatchRequest),
     InspectExternal(InspectExternalRequest),
@@ -51,7 +46,6 @@ pub enum Request {
 pub enum Response {
     Describe(Descriptor),
     Session(SessionResponse),
-    ScanStep(ScanStepResponse),
     Quote(QuoteResponse),
     Dispatch(DispatchResponse),
     InspectExternal(InspectExternalResponse),

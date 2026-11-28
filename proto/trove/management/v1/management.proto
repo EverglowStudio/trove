@@ -646,7 +646,13 @@ message IntegrationProvider { string provider_id = 1; string artifact = 2; }
 message IntegrationRecordRef { string id = 1; uint64 revision = 2; } // Canonical UUID.
 message IntegrationReference { IntegrationFormat format = 1; string key = 2; }
 message IntegrationRemoteAccount { IntegrationReference reference = 1; uint64 revision = 2; }
-enum IntegrationCapability { INTEGRATION_CAPABILITY_UNSPECIFIED = 0; INTEGRATION_CAPABILITY_SESSION = 1; INTEGRATION_CAPABILITY_SCAN = 2; INTEGRATION_CAPABILITY_EXTERNAL_OPERATION = 3; }
+enum IntegrationCapability {
+  INTEGRATION_CAPABILITY_UNSPECIFIED = 0;
+  INTEGRATION_CAPABILITY_SESSION = 1;
+  reserved 2;
+  reserved "INTEGRATION_CAPABILITY_SCAN";
+  INTEGRATION_CAPABILITY_EXTERNAL_OPERATION = 3;
+}
 message IntegrationBinding {
   string workspace_id = 1; string node_id = 2; IntegrationProvider provider = 3;
   IntegrationRecordRef source = 4; IntegrationRecordRef account = 5;

@@ -251,7 +251,6 @@ impl TryFrom<a::IntegrationBinding> for p::FrozenBinding {
                 .into(),
             capability: match v.capability.to_i32() {
                 1 => p::Capability::Session,
-                2 => p::Capability::Scan,
                 3 => p::Capability::ExternalOperation,
                 _ => return Err(Error::Invalid("capability")),
             },
@@ -280,7 +279,6 @@ impl From<p::FrozenBinding> for a::IntegrationBinding {
             identity_format: Some(v.identity_format.into()).into(),
             capability: (match v.capability {
                 p::Capability::Session => 1,
-                p::Capability::Scan => 2,
                 p::Capability::ExternalOperation => 3,
             })
             .into(),

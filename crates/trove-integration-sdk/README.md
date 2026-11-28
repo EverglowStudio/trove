@@ -60,4 +60,3 @@ real child process; these contracts do not claim to test a second provider
 executable launcher or authenticate an upstream account. They exercise shared
 file/Action leases, observer loss, repeated Cancel/Open, Shutdown, real unlink
 failure retention, business-error separation and non-replayed external errors.
-They are source-only, uncompiled and unexecuted in this worktree.

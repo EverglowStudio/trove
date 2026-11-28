@@ -51,9 +51,6 @@ pub async fn dispatch<P: Integration>(
         Request::Session(value) => {
             Response::Session(provider.session(call, value, request.context).await?)
         }
-        Request::ScanStep(value) => {
-            Response::ScanStep(provider.scan_step(call, value, request.context).await?)
-        }
         Request::Quote(value) => {
             Response::Quote(provider.quote(call, value, request.context).await?)
         }

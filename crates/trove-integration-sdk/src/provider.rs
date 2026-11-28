@@ -20,14 +20,6 @@ pub trait Integration: Send + Sync + 'static {
             ))
         }
     }
-    fn scan_step(
-        &self,
-        _call: Call,
-        _request: ScanStepRequest,
-        _context: Vec<u8>,
-    ) -> impl Future<Output = Result<ScanStepResponse, ConnectError>> + Send {
-        async { Err(ConnectError::unimplemented("integration scan unavailable")) }
-    }
     fn quote(
         &self,
         _call: Call,

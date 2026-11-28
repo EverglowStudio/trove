@@ -81,14 +81,6 @@ pub fn digest<T: Serialize + ?Sized>(value: &T) -> Result<Digest> {
 pub fn binding_digest(value: &FrozenBinding) -> Result<Digest> {
     digest(&("trove.integration.v1/binding", value))
 }
-pub fn run_scope(run: &RunPin) -> Result<Digest> {
-    digest(&("trove.integration.v1/run", run.run_id, run.binding_digest))
-}
-/// Stable across runs, credentials and committed revisions. The actor owns the
-/// immutable configuration/artifact/selection-to-scope_id binding.
-pub fn head_scope(head: &HeadPin) -> Result<Digest> {
-    digest(&("trove.integration.v1/head", head.scope_id))
-}
 pub fn material_origin_scope(origin: &MaterialOrigin) -> Result<Digest> {
     digest(&("trove.integration.v1/material-origin", origin))
 }

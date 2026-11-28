@@ -51,15 +51,7 @@ pub struct RemoteAccount {
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     Session,
-    Scan,
     ExternalOperation,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScanMode {
-    Incremental,
-    BoundedRescan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,11 +60,6 @@ pub enum CapabilitySpec {
     Session {
         version: u32,
         refresh: bool,
-        formats: Vec<Format>,
-    },
-    Scan {
-        version: u32,
-        mode: ScanMode,
         formats: Vec<Format>,
     },
     ExternalOperation {
@@ -103,6 +90,7 @@ pub struct FrozenBinding {
     pub account: RecordRef,
     pub remote_account: Option<RemoteAccount>,
     pub credential_revision: u64,
+    // The v1 binding digest includes both fields as explicit nulls for a one-time Source.
     pub subscription: Option<RecordRef>,
     pub association: Option<RecordRef>,
     pub selection_digest: Digest,
