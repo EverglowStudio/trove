@@ -263,22 +263,26 @@ impl Catalog<'_> {
     }
 
     /// Replace one atomic configuration register. Moving an assignment requires
-    /// a previously paused Item. Management serializes dispatch and checks its local runs.
+    /// a paused Item and permission from the workspace scheduler after its run drains.
     pub async fn update_subscription(
         &self,
         command_id: String,
         item_id: String,
         config: SubscriptionConfig,
+        allow_reassignment: bool,
     ) -> Result<SubscriptionItem, ConnectError> {
         let intent = self.update_intent(&command_id, &item_id, &config)?;
-        self.subscription_command(intent, || self.prepare_config(&item_id, &config))
-            .await
+        self.subscription_command(intent, || {
+            self.prepare_config(&item_id, &config, allow_reassignment)
+        })
+        .await
     }
 
     async fn prepare_config(
         &self,
         item_id: &str,
         config: &SubscriptionConfig,
+        allow_reassignment: bool,
     ) -> Result<SubscriptionWrite, ConnectError> {
         config.validate()?;
         let mut item = self.get(item_id.to_owned()).await?;
@@ -287,10 +291,17 @@ impl Catalog<'_> {
         if previous == config {
             return Ok(SubscriptionWrite::existing(current, Vec::new()));
         }
-        if previous.enabled && previous.execution_node_id != config.execution_node_id {
-            return Err(ConnectError::failed_precondition(
-                "pause and drain before changing the execution node",
-            ));
+        if previous.execution_node_id != config.execution_node_id {
+            if !allow_reassignment {
+                return Err(ConnectError::aborted(
+                    "reassignment requires the workspace scheduler and a drained run",
+                ));
+            }
+            if previous.enabled || config.enabled {
+                return Err(ConnectError::failed_precondition(
+                    "pause and drain before changing the execution node",
+                ));
+            }
         }
         let value = serde_json::to_value(config)
             .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;

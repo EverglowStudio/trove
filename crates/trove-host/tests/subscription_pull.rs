@@ -1,13 +1,15 @@
 #![cfg(all(unix, feature = "nas"))]
 //! Real subscription admission, a Mac SQLite owner and an isolated PostgreSQL
 //! publisher with independently authenticated HTTPS control and file services.
+#[path = "subscription_pull_support/handoff.rs"]
+mod handoff;
 #[path = "subscription_pull_support/mod.rs"]
 mod support;
 use std::{sync::Arc, time::Duration};
 use support::*;
 use trove_host::subscription_pull::{Assignment, PullClient, Receiver};
 use trove_management::{
-    Management, ManagementStore,
+    Management,
     api::{EnsureSubscriptionRequest, SubscriptionKey},
     subscription_pull::{PullUpdate, PullWork},
 };
@@ -15,7 +17,6 @@ use weft_core::{
     ConnectError, ErrorCode,
     files::FileStore,
     items::{GetItem, ItemFile},
-    service::Owner,
 };
 use weft_ingest::jobs::{JobKey, JobRecord, JobStore};
 use weft_storage::{
@@ -136,58 +137,29 @@ async fn assigned_sdk_provider() {
 async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let path = root.path();
-    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
-    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    Store::migrate(&url).await.unwrap();
-    let db = Arc::new(Store::open_existing(&url).await.unwrap());
-    let nas = Owner::open_existing(&url).await.unwrap();
-    nas.attach_files(FileStore::open(path.join("nas-cas")).unwrap())
-        .unwrap();
-    let mut ms = ManagementStore::open(&db).await.unwrap();
-    ms.attach_owner(&nas);
-    let ingest_cfg = weft_ingest::Config {
-        provider_capacity: Default::default(),
-        lease_ms: 30_000,
-        call_timeout: WAIT,
-        max_staging_bytes: 8 * 1024 * 1024,
-    };
-    let ingest = Arc::new(
-        weft_ingest::IngestRuntime::open(
-            db.clone(),
-            nas.files().unwrap(),
-            path.join("staging"),
-            ingest_cfg.clone(),
-        )
-        .await
-        .unwrap(),
-    );
-    let plugins = Arc::new(weft_plugin_host::Host::new());
-    let logging = Arc::new(weft_host_logging::Logging::open(path.join("logs"), "info").unwrap());
-    let manager = Management::new(
-        ms,
-        db.clone(),
-        ingest.clone(),
-        plugins.clone(),
-        None,
-        logging.clone(),
-    );
-    let mac = trove_host::TroveHost::initialize(trove_host::Config {
-        files: weft_file_host::Config {
-            data_root: path.join("mac"),
-            log_filter: "info".into(),
-            ingest: ingest_cfg,
-        },
-        routes: None,
-    })
-    .await
-    .unwrap();
+    let Nodes {
+        db,
+        nas,
+        ingest,
+        plugins,
+        logging,
+        manager,
+        mac,
+    } = Nodes::open(path).await;
     let mac_owner = mac.files().owner();
     let file = path.join("authorized-file.bin");
     let bytes: Vec<_> = (0..730_091).map(|i| (i % 251) as u8).collect();
     std::fs::write(&file, &bytes).unwrap();
-    let (ps1, p1) = register(&manager, path.join("nas-plugin.sock"), &file, false).await;
+    let (ps1, p1) = register(&manager, path.join("nas-plugin.sock"), &file, false, None).await;
     #[cfg(not(target_os = "macos"))]
-    let (ps2, p2) = register(&mac.management(), path.join("mac-plugin.sock"), &file, true).await;
+    let (ps2, p2) = register(
+        &mac.management(),
+        path.join("mac-plugin.sock"),
+        &file,
+        true,
+        None,
+    )
+    .await;
     let nas_tls = Tls::new(LIBRARY);
     let mac_tls = Tls::new(MAC_FILES);
     let nas_listen = listen().await;

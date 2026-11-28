@@ -161,7 +161,7 @@ pub struct Management {
     dispatcher_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
     admitted: tokio::sync::watch::Sender<()>,
-    scheduler: Mutex<Option<Completion<()>>>,
+    scheduler: Mutex<Option<(String, Completion<()>)>>,
     download_admission: Option<DownloadAdmission>,
     platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
@@ -188,13 +188,19 @@ impl Management {
     }
 
     pub fn scheduler_running(&self) -> bool {
-        !self.stop.is_cancelled()
-            && self
-                .scheduler
-                .lock()
-                .expect("subscription scheduler")
-                .as_ref()
-                .is_some_and(|task| task.completed().is_none())
+        self.scheduled_workspace().is_some()
+    }
+
+    fn scheduled_workspace(&self) -> Option<String> {
+        if self.stop.is_cancelled() {
+            return None;
+        }
+        self.scheduler
+            .lock()
+            .expect("subscription scheduler")
+            .as_ref()
+            .filter(|(_, task)| task.completed().is_none())
+            .map(|(workspace, _)| workspace.clone())
     }
 
     pub fn new_with_download_admission(
@@ -636,7 +642,7 @@ impl Management {
             .lock()
             .expect("subscription scheduler")
             .clone();
-        if let Some(scheduler) = scheduler {
+        if let Some((_, scheduler)) = scheduler {
             let _ = scheduler.await;
         }
         self.close_scans().await;

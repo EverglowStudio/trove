@@ -435,11 +435,14 @@ Items hold public configuration. The local runtime row holds the committed
 head, retry and skip keys, backfill windows, pause reason and active command.
 A due run freezes its command, provider artifact, execution node and selectors
 together with the Weft Job. Pausing prevents new admissions. Reassignment
-requires a disabled subscription and a drained run. A remote assignee can
+runs on the scheduler for that workspace after the subscription is disabled
+and its active run drains. Either paired node can edit the interval. A remote assignee can
 retrieve the original binding after completion or a later reassignment.
 
-A successful job projects its published files into Catalog before committing
-its run summary and checkpoint. A backfill completes its own window. A preview
+The scheduler acknowledges each durable File publication and projects any
+provider-supplied public metadata before committing the run and checkpoint. An
+invalid envelope retains the active command for retry. A file-only publication
+keeps its original File item. A backfill completes its own window. A preview
 performs discovery and records counts while preserving the head and file store.
 Only a projected file with the exact retry key can clear that key. After the
 summary commits, the scheduler compacts the job outside the completion observer.

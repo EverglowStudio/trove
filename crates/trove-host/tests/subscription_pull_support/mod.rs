@@ -18,7 +18,9 @@ mod ack_proxy;
 #[cfg(target_os = "macos")]
 pub use ack_proxy::{AckProxy, Event};
 mod lost_ack;
+mod nodes;
 pub use lost_ack::interrupt_delivery;
+pub use nodes::Nodes;
 #[cfg(target_os = "macos")]
 mod daemon;
 #[cfg(target_os = "macos")]
@@ -49,6 +51,26 @@ impl Tls {
     pub fn config(&self) -> LanConfig {
         LanConfig::from_pem(self.cert.as_bytes(), self.key.as_bytes(), self.token).unwrap()
     }
+    pub async fn pair(&self, local: &Arc<Owner>, port: u16) {
+        use weft_core::proto::weft::items::v1::{ItemSpaceKey, PairRequest};
+        local
+            .item_pair(PairRequest {
+                scope: Some(ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: SCOPE.into(),
+                    ..Default::default()
+                })
+                .into(),
+                pairing_id: "nas".into(),
+                base_url: format!("https://localhost:{port}"),
+                trusted_cert_pem: self.cert.clone(),
+                bearer_token: self.token.into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
     pub fn client(&self, port: u16) -> Client {
         Client::peer(&format!("https://localhost:{port}"), &self.cert, self.token).unwrap()
     }
@@ -65,7 +87,10 @@ pub fn router(owner: &Arc<Owner>) -> connectrpc::Router {
         },
     )
     .unwrap()
-    .register(connectrpc::Router::new())
+    .register(weft_core::rpc::router(weft_core::rpc::Handler::Owner {
+        owner: owner.clone(),
+        allow_proxy: false,
+    }))
 }
 
 pub fn entry(id: &str, bytes: u64) -> Target {
@@ -76,8 +101,10 @@ pub fn entry(id: &str, bytes: u64) -> Target {
         version: "v1".into(),
         directory,
         size: (!directory).then_some(bytes),
-        public_metadata: if directory {
+        public_metadata: if directory || id.starts_with("root/") {
             Vec::new()
+        } else if id.starts_with("malformed/") {
+            b"{}".to_vec()
         } else {
             serde_json::to_vec(&serde_json::json!({
             "author":{"external_id":{"namespace":"author","value":"fixture"}},
@@ -131,6 +158,10 @@ impl Plugin for Provider {
             assert!(r.incremental.is_set());
         }
         let children = match (listing, r.target.as_str()) {
+            (true, "root") => ["root/one.bin", "root/two.bin"]
+                .map(|id| entry(id, len))
+                .to_vec(),
+            (true, "malformed") => vec![entry("malformed/file.bin", len)],
             (true, "automatic") => [
                 "automatic/part.bin",
                 "automatic/alternate.bin",
@@ -194,6 +225,7 @@ pub async fn register(
     socket: PathBuf,
     file: &Path,
     execute: bool,
+    first_read: Option<PathBuf>,
 ) -> (
     CancellationToken,
     tokio::task::JoinHandle<std::io::Result<()>>,
@@ -203,7 +235,7 @@ pub async fn register(
     let server = Server::new(Provider {
         file: file.to_owned(),
         execute,
-        first_read: None,
+        first_read: first_read.map(|socket| (socket, Default::default())),
     })
     .unwrap();
     let task = tokio::spawn(server.serve(endpoint, stop.clone()));

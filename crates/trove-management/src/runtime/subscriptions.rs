@@ -120,16 +120,13 @@ impl Management {
             .store
             .observe_subscription(&key.workspace_id, &current, scheduler::now_ms())
             .await?;
-        if current.subscription.config.execution_node_id != config.execution_node_id
-            && (current.subscription.config.enabled
-                || config.enabled
-                || state.active_command_id.is_some())
-        {
-            return Err(Error::Conflict);
-        }
+        let allow_reassignment = !current.subscription.config.enabled
+            && !config.enabled
+            && state.active_command_id.is_none()
+            && self.scheduled_workspace().as_deref() == Some(key.workspace_id.as_str());
         let item = library
             .catalog()
-            .update_subscription(r.command_id, key.item_id, config)
+            .update_subscription(r.command_id, key.item_id, config, allow_reassignment)
             .await
             .map_err(catalog_error)?;
         let entry = self.subscription_receipt(&library, item).await?;

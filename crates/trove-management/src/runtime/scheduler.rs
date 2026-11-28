@@ -22,16 +22,16 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 impl Management {
-    pub fn start_scheduler(self: &Arc<Self>, workspace: &str) {
+    pub fn start_scheduler(self: &Arc<Self>, workspace_id: &str) {
         let mut slot = self.scheduler.lock().expect("subscription scheduler");
         if slot.is_some() || self.stop.is_cancelled() {
             return;
         }
-        let workspace = workspace.to_owned();
+        let workspace = workspace_id.to_owned();
         let manager = Arc::downgrade(self);
         let stop = self.stop.clone();
         let store = self.store.clone();
-        *slot = Some(owned(
+        let task = owned(
             async move {
                 let mut pending = JoinSet::new();
                 let mut active = BTreeSet::new();
@@ -159,7 +159,8 @@ impl Management {
             "subscription_scheduler",
             &self.logging,
             self.first_failure.clone(),
-        ));
+        );
+        *slot = Some((workspace_id.to_owned(), task));
     }
 
     async fn compact_subscriptions(&self) -> Result<()> {

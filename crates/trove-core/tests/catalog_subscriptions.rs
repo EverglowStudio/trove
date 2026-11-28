@@ -181,14 +181,14 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     updated.route_policy = SubscriptionRoute::Pool("public:pool".into());
     updated.filters.media_kinds.push(MediaKind::Video);
     let updated_item = catalog
-        .update_subscription("update".into(), identity.clone(), updated.clone())
+        .update_subscription("update".into(), identity.clone(), updated.clone(), false)
         .await
         .unwrap();
     assert_eq!(updated_item.subscription.config, updated);
     let state = library.state().await.unwrap();
     assert_eq!(
         catalog
-            .update_subscription("update".into(), identity.clone(), updated.clone())
+            .update_subscription("update".into(), identity.clone(), updated.clone(), false)
             .await
             .unwrap(),
         updated_item
@@ -206,7 +206,7 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     changed.interval_secs += 1;
     assert_eq!(
         catalog
-            .update_subscription("update".into(), identity.clone(), changed)
+            .update_subscription("update".into(), identity.clone(), changed, false)
             .await
             .unwrap_err()
             .code,
@@ -217,7 +217,12 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     moved.execution_node_id = "node-b".into();
     assert_eq!(
         catalog
-            .update_subscription("premature-move".into(), identity.clone(), moved.clone())
+            .update_subscription(
+                "premature-move".into(),
+                identity.clone(),
+                moved.clone(),
+                true
+            )
             .await
             .unwrap_err()
             .code,
@@ -226,11 +231,11 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     assert_eq!(library.state().await.unwrap(), state);
     updated.enabled = false;
     catalog
-        .update_subscription("pause".into(), identity.clone(), updated)
+        .update_subscription("pause".into(), identity.clone(), updated, false)
         .await
         .unwrap();
     let moved = catalog
-        .update_subscription("reassign".into(), identity.clone(), moved)
+        .update_subscription("reassign".into(), identity.clone(), moved, true)
         .await
         .unwrap();
     drop(library);
@@ -502,7 +507,12 @@ async fn public_configuration_rejects_unknown_fields_and_invalid_values_before_w
     invalid.account_ref = Some("unmapped-account-name".into());
     assert!(
         catalog
-            .update_subscription("invalid-update".into(), actual.item_id.clone(), invalid)
+            .update_subscription(
+                "invalid-update".into(),
+                actual.item_id.clone(),
+                invalid,
+                false
+            )
             .await
             .is_err()
     );
@@ -585,7 +595,7 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
         .unwrap();
     config.interval_secs = 10000;
     let at_limit = catalog
-        .update_subscription("exact-limit".into(), id.clone(), config.clone())
+        .update_subscription("exact-limit".into(), id.clone(), config.clone(), false)
         .await
         .unwrap();
     assert_eq!(
@@ -597,7 +607,7 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
     config.interval_secs = 100000;
     assert_eq!(
         catalog
-            .update_subscription("over-limit".into(), id.clone(), config)
+            .update_subscription("over-limit".into(), id.clone(), config, false)
             .await
             .unwrap_err()
             .code,
@@ -633,13 +643,19 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             "enable-a".into(),
             first.item_id.clone(),
             initial.config.clone(),
+            false,
         )
         .await
         .unwrap();
     let mut paused = initial.config.clone();
     paused.enabled = false;
     catalog
-        .update_subscription("pause-a".into(), first.item_id.clone(), paused.clone())
+        .update_subscription(
+            "pause-a".into(),
+            first.item_id.clone(),
+            paused.clone(),
+            false,
+        )
         .await
         .unwrap();
     let state = library.state().await.unwrap();
@@ -648,7 +664,8 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "enable-a".into(),
                 first.item_id.clone(),
-                initial.config.clone()
+                initial.config.clone(),
+                false
             )
             .await
             .unwrap(),
@@ -668,7 +685,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     moved.execution_node_id = "node-b".into();
     moved.enabled = true;
     catalog
-        .update_subscription("move".into(), first.item_id.clone(), moved.clone())
+        .update_subscription("move".into(), first.item_id.clone(), moved.clone(), true)
         .await
         .unwrap();
     drop(library);
@@ -697,7 +714,8 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "enable-a".into(),
                 first.item_id.clone(),
-                initial.config.clone()
+                initial.config.clone(),
+                false
             )
             .await
             .unwrap(),
@@ -705,7 +723,12 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     );
     assert_eq!(
         catalog
-            .update_subscription("pause-a".into(), first.item_id.clone(), paused.clone())
+            .update_subscription(
+                "pause-a".into(),
+                first.item_id.clone(),
+                paused.clone(),
+                false
+            )
             .await
             .unwrap()
             .subscription
@@ -723,7 +746,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     );
     assert_eq!(
         catalog
-            .update_subscription("enable-a".into(), first.item_id.clone(), moved)
+            .update_subscription("enable-a".into(), first.item_id.clone(), moved, false)
             .await
             .unwrap_err()
             .code,
@@ -739,7 +762,8 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "enable-a".into(),
                 other.item_id.clone(),
-                other.subscription.config.clone()
+                other.subscription.config.clone(),
+                false
             )
             .await
             .unwrap_err()
@@ -835,7 +859,7 @@ async fn existing_display_titles_and_literal_filters_are_not_reclassified_as_cre
     paused.enabled = false;
     assert!(
         !catalog
-            .update_subscription("pause-display".into(), id.clone(), paused.clone())
+            .update_subscription("pause-display".into(), id.clone(), paused.clone(), false)
             .await
             .unwrap()
             .subscription
@@ -845,7 +869,7 @@ async fn existing_display_titles_and_literal_filters_are_not_reclassified_as_cre
     paused.filters.title_include = Some("dir=/Users/example/private".into());
     assert_eq!(
         catalog
-            .update_subscription("embedded-path".into(), id, paused)
+            .update_subscription("embedded-path".into(), id, paused, false)
             .await
             .unwrap_err()
             .code,
@@ -876,8 +900,8 @@ async fn racing_commands_bind_one_intent_and_replay_the_original_existing_item()
     let mut changed = original.config.clone();
     changed.interval_secs += 11;
     let (left, right) = tokio::join!(
-        catalog.update_subscription("shared".into(), id.clone(), original.config.clone()),
-        second.update_subscription("shared".into(), id.clone(), changed.clone()),
+        catalog.update_subscription("shared".into(), id.clone(), original.config.clone(), false),
+        second.update_subscription("shared".into(), id.clone(), changed.clone(), false),
     );
     let (accepted, conflict) = match (left, right) {
         (Ok(ok), Err(error)) | (Err(error), Ok(ok)) => (ok, error),
@@ -912,7 +936,12 @@ async fn racing_commands_bind_one_intent_and_replay_the_original_existing_item()
     }
     assert_eq!(
         catalog
-            .update_subscription("shared".into(), id, accepted.subscription.config.clone())
+            .update_subscription(
+                "shared".into(),
+                id,
+                accepted.subscription.config.clone(),
+                false
+            )
             .await
             .unwrap(),
         accepted

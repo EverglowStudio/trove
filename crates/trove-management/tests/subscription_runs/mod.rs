@@ -187,10 +187,24 @@ async fn contract(database: Option<String>) {
     };
     assert_eq!(gate.read_u8().await.unwrap(), b's');
     draft.config.enabled = false;
-    client
+    let paused = client
         .update_subscription(update(&key, &draft.config))
         .await
-        .unwrap();
+        .unwrap()
+        .into_owned();
+    let local_command = paused
+        .runtime
+        .active_command_id
+        .clone()
+        .expect("NAS run is still active");
+    let job_key = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: local_command.clone(),
+    };
+    let JobRecord::Full(active) = h.ingest.jobs().query(&job_key).await.unwrap() else {
+        panic!("provider read in progress");
+    };
+    assert_eq!(active.state, weft_ingest::jobs::JobState::Running);
     let mut remote = draft.config.clone();
     remote.execution_node_id = "peer-mac".into();
     assert_eq!(
@@ -200,6 +214,14 @@ async fn contract(database: Option<String>) {
             .unwrap_err()
             .code,
         connectrpc::ErrorCode::Aborted
+    );
+    assert_eq!(
+        client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned(),
+        paused
     );
     gate.write_all(b"r").await.unwrap();
     drop(gate);
@@ -221,11 +243,7 @@ async fn contract(database: Option<String>) {
     assert_eq!(run.skipped, 1);
     assert_eq!(run.previous_checkpoint, b"head-1");
     assert_eq!(run.committed_checkpoint, b"head-1");
-    let local_command = run.command_id.clone();
-    let job_key = weft_ingest::JobKey {
-        namespace: "trove".into(),
-        command_id: local_command.clone(),
-    };
+    assert_eq!(run.command_id, local_command);
     until(async || {
         matches!(
             h.ingest.jobs().query(&job_key).await.unwrap(),
@@ -417,6 +435,49 @@ async fn sqlite_subscription_run_contract() {
 #[ignore = "requires a fresh, isolated PostgreSQL database"]
 async fn pg_subscription_run_contract() {
     contract(Some(std::env::var("TROVE_TEST_DATABASE_URL").unwrap())).await;
+}
+
+#[tokio::test]
+async fn scheduler_can_only_reassign_in_its_configured_workspace() {
+    let h = Harness::open().await;
+    h.management.start_scheduler("another-workspace");
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let mut draft = draft(&h.platform.identity().await.unwrap());
+    let key = client
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .key
+        .into_option()
+        .unwrap();
+    draft.config.interval_secs += 1;
+    let unchanged_node = client
+        .update_subscription(update(&key, &draft.config))
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(unchanged_node.runtime.active_command_id.is_none());
+    draft.config.execution_node_id = "another-node".into();
+    assert_eq!(
+        client
+            .update_subscription(update(&key, &draft.config))
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Aborted
+    );
+    assert_eq!(
+        client.get_subscription(key).await.unwrap().into_owned(),
+        unchanged_node
+    );
+    drop(client);
+    assert!(h.finish().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

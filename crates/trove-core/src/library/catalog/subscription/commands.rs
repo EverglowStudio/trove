@@ -224,7 +224,9 @@ async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_fro
                     )
                     .await?;
             }
-            catalog.prepare_config(&bound.item_id, &updated).await
+            catalog
+                .prepare_config(&bound.item_id, &updated, false)
+                .await
         })
         .await
         .unwrap();
