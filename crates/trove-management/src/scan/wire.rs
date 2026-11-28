@@ -1,14 +1,8 @@
 //! Typed Management RPC projection. Business DTOs never pass through JSON.
-mod common;
 use super::*;
-use crate::api as a;
+use crate::{api as a, integration_wire::id};
 use trove_integration_protocol as p;
-use uuid::Uuid;
 
-pub(crate) fn id(value: &str) -> Result<Uuid> {
-    store::uuid(value)?;
-    Uuid::parse_str(value).map_err(|_| Error::Invalid("UUID"))
-}
 pub(crate) fn limit(value: u32) -> Result<u16> {
     if value == 0 || value > MAX_PAGE_ROWS as u32 {
         return Err(Error::Invalid("scan page limit"));

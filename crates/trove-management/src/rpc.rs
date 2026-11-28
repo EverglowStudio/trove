@@ -1,6 +1,6 @@
 //! The typed service plugs into the host's existing authenticated Connect router.
 //! The private Unix helper admits local callers only and owns no product workers.
-use crate::{Error, Failure, Management, Result, api::*};
+use crate::{Error, Failure, Management, Result, api::*, integration_wire};
 use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
@@ -328,7 +328,7 @@ impl ManagementService for Rpc {
         ScanId,
         ScanReceipt,
         |m: Arc<Management>, r: ScanId| async move {
-            ScanReceipt::try_from(m.get_scan(crate::scan::wire::id(&r.command_id)?).await?)
+            ScanReceipt::try_from(m.get_scan(integration_wire::id(&r.command_id)?).await?)
         }
     );
     unary!(
@@ -338,7 +338,7 @@ impl ManagementService for Rpc {
         |m: Arc<Management>, r: ScanPublicationQuery| async move {
             ScanPublication::try_from(
                 m.get_scan_publication(
-                    crate::scan::wire::id(&r.command_id)?,
+                    integration_wire::id(&r.command_id)?,
                     r.record_ordinal,
                     r.targets.into_option().map(TryInto::try_into).transpose()?,
                 )
@@ -354,8 +354,8 @@ impl ManagementService for Rpc {
             let rows = m
                 .store
                 .scans(
-                    crate::scan::wire::id(&r.scope_id)?,
-                    r.after.as_deref().map(crate::scan::wire::id).transpose()?,
+                    integration_wire::id(&r.scope_id)?,
+                    r.after.as_deref().map(integration_wire::id).transpose()?,
                     crate::scan::wire::limit(r.limit)?,
                 )
                 .await?;
@@ -375,7 +375,7 @@ impl ManagementService for Rpc {
         |m: Arc<Management>, r: ScanCheckpointKey| async move {
             Ok(ScanCheckpoint::from(
                 m.store
-                    .checkpoint(crate::scan::wire::id(&r.scope_id)?)
+                    .checkpoint(integration_wire::id(&r.scope_id)?)
                     .await?,
             ))
         }
@@ -406,7 +406,7 @@ impl ManagementService for Rpc {
             let rows = m
                 .store
                 .source_objects(
-                    crate::scan::wire::id(&r.source_id)?,
+                    integration_wire::id(&r.source_id)?,
                     &r.publication_scope,
                     &r.after,
                     crate::scan::wire::limit(r.limit)?,
@@ -445,7 +445,7 @@ impl ManagementService for Rpc {
         let request = request.to_owned_message();
         let execution = self
             .finish("commit_scan", async {
-                let id = crate::scan::wire::id(&request.command_id)?;
+                let id = integration_wire::id(&request.command_id)?;
                 let call = request
                     .call
                     .into_option()
@@ -469,7 +469,7 @@ impl ManagementService for Rpc {
         let execution = self
             .finish("archive_scan", async {
                 self.management
-                    .archive_scan(crate::scan::wire::id(&request.command_id)?)
+                    .archive_scan(integration_wire::id(&request.command_id)?)
                     .await
             })
             .await?
@@ -484,7 +484,7 @@ impl ManagementService for Rpc {
         request: ServiceRequest<'_, ScanId>,
     ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
         (self.authorize)(&context)?;
-        let id = crate::scan::wire::id(&request.to_owned_message().command_id)
+        let id = integration_wire::id(&request.to_owned_message().command_id)
             .map_err(|e| Failure::record(e, "wait_scan").connect_error())?;
         let scan = self
             .management
@@ -501,7 +501,7 @@ impl ManagementService for Rpc {
         request: ServiceRequest<'_, ScanId>,
     ) -> ServiceResult<impl Encodable<ScanReceipt> + Send + use<'a>> {
         (self.authorize)(&context)?;
-        let id = crate::scan::wire::id(&request.to_owned_message().command_id)
+        let id = integration_wire::id(&request.to_owned_message().command_id)
             .map_err(|e| Failure::record(e, "cancel_scan").connect_error())?;
         let scan = self
             .management

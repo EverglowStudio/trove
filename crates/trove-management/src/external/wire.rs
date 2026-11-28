@@ -1,19 +1,10 @@
-//! Typed projections into the existing Management service. Common conversions
-//! are defined once in scan::wire::common; no JSON business DTO bridge.
+//! Typed Management RPC projections for external operations.
 mod publication;
 use super::api::*;
-use crate::{Error, Result, api as a, store};
+use crate::{Error, Result, api as a, integration_wire::id, store};
 use trove_integration_protocol as p;
 use uuid::Uuid;
 
-fn id(value: &str) -> Result<Uuid> {
-    store::uuid(value)?;
-    let id = Uuid::parse_str(value).map_err(|_| Error::Invalid("UUID"))?;
-    if id.is_nil() {
-        return Err(Error::Invalid("nil UUID"));
-    }
-    Ok(id)
-}
 macro_rules! required {
     ($value:expr) => {
         $value

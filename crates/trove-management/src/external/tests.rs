@@ -165,6 +165,61 @@ pub(crate) async fn selected(store: &ManagementStore) -> SelectOperation {
     input
 }
 
+#[tokio::test]
+async fn inspected_session_rescopes_selection_through_the_management_wire() {
+    use crate::session::{InspectSession, SessionReceipt};
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let selected = selected(&store).await;
+    let mut execution = selected.execution.clone();
+    let remote = execution.binding.remote_account.take().unwrap();
+    execution.binding.capability = wire::Capability::Session;
+    let scope = wire::binding_digest(&execution.binding).unwrap();
+    execution.source.scope = scope;
+    execution.selection.scope = scope;
+    let inspect = InspectSession::try_from(api::SessionInspect {
+        command_id: id().to_string(),
+        execution: Some(execution.into()).into(),
+        route: Some(route()).into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let receipt: api::SessionReceipt = SessionReceipt {
+        response: wire::SessionResponse {
+            binding_digest: scope,
+            mode: wire::SessionMode::Inspect,
+            observation: wire::SessionObservation::Authenticated {
+                remote_account: remote.reference.clone(),
+                facts: wire::StatePart::new(format(), scope, b"inspected".to_vec()).unwrap(),
+                renewal: None,
+            },
+        },
+        remote_account: Some(remote),
+    }
+    .into();
+    let execution = SessionReceipt::try_from(receipt)
+        .unwrap()
+        .external_execution(&inspect.request)
+        .unwrap();
+    let mut select = api::ExternalSelect {
+        command_id: selected.command_id.to_string(),
+        operation: Some(selected.operation.clone().into()).into(),
+        selection: Some(selected.selection.clone().into()).into(),
+        execution: Some(execution.into()).into(),
+        ..Default::default()
+    };
+    assert_eq!(SelectOperation::try_from(select.clone()).unwrap(), selected);
+    let execution = select.execution.as_option_mut().unwrap();
+    execution.selection.as_option_mut().unwrap().scope = Some(scope.into()).into();
+    assert!(matches!(
+        SelectOperation::try_from(select),
+        Err(crate::Error::IntegrationProtocol(_))
+    ));
+    drop(store);
+    platform.close().await.unwrap();
+}
+
 async fn confirmed(
     store: &ManagementStore,
     selected: &SelectOperation,

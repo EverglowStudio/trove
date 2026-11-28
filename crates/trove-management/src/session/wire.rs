@@ -1,17 +1,11 @@
 //! Field-by-field projection using the existing Integration common mappings.
 use super::{InspectSession, SessionReceipt};
-use crate::{Error, Result, api as a, store};
+use crate::{Error, Result, api as a, integration_wire::id};
 use trove_integration_protocol as p;
 use uuid::Uuid;
 
 pub(crate) fn command_id(value: a::SessionId) -> Result<Uuid> {
-    store::uuid(&value.command_id)?;
-    let id =
-        Uuid::parse_str(&value.command_id).map_err(|_| Error::Invalid("session command ID"))?;
-    if id.is_nil() {
-        return Err(Error::Invalid("nil session command ID"));
-    }
-    Ok(id)
+    id(&value.command_id)
 }
 
 impl TryFrom<a::SessionInspect> for InspectSession {

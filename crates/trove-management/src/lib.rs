@@ -16,6 +16,8 @@ mod error;
 #[cfg(unix)]
 pub mod external;
 #[cfg(unix)]
+mod integration_wire;
+#[cfg(unix)]
 pub mod placement;
 #[cfg(unix)]
 pub mod query;

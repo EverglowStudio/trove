@@ -1,5 +1,13 @@
-//! Lossless field projection of the one shared protocol, without a JSON DTO bridge.
-use super::*;
+//! Shared projections between Management RPC messages and the Integration protocol.
+use crate::{Error, Result, api as a, store};
+use trove_integration_protocol as p;
+use uuid::Uuid;
+
+pub(crate) fn id(value: &str) -> Result<Uuid> {
+    store::uuid(value)?;
+    Uuid::parse_str(value).map_err(|_| Error::Invalid("UUID"))
+}
+
 impl From<p::Format> for a::IntegrationFormat {
     fn from(v: p::Format) -> Self {
         Self {
