@@ -17,8 +17,12 @@ mod connection;
 mod operations;
 #[path = "cli/progress.rs"]
 mod progress;
+#[path = "cli/replies.rs"]
+mod replies;
 #[path = "cli/subscriptions.rs"]
 mod subscriptions;
+
+const RECORD_KINDS: [&str; 2] = ["account", "source"];
 
 #[derive(Parser)]
 #[command(
@@ -49,10 +53,12 @@ enum Command {
     #[command(about = "从 stdin 读取 Mutation JSON，按命令 ID 和预期版本提交")]
     Mutate,
     Get {
+        #[arg(value_parser = RECORD_KINDS)]
         kind: String,
         id: String,
     },
     Lookup {
+        #[arg(value_parser = RECORD_KINDS)]
         kind: String,
         provider: String,
         remote_id: String,
@@ -140,6 +146,7 @@ enum ExternalCommand {
 }
 #[derive(Args)]
 struct ListArgs {
+    #[arg(value_parser = RECORD_KINDS)]
     kind: String,
     #[arg(long, default_value = "")]
     after: String,
@@ -593,6 +600,11 @@ where
         ($method:ident, $request:expr) => {
             output(&client.$method($request).await?.into_owned())
         };
+        ($method:ident, $request:expr, $validate:path) => {{
+            let reply = client.$method($request).await?.into_owned();
+            $validate(&reply)?;
+            output(&reply)
+        }};
     }
     match command {
         Command::StatusDigest(args) => call!(get_status_digest, args.into()),
@@ -678,35 +690,63 @@ where
                 remote_id,
                 workspace_id: workspace,
                 ..Default::default()
-            }
+            },
+            replies::record
         ),
         Command::Operation(ExternalCommand::Select) => {
-            call!(select_operation, stdin_json::<ExternalSelect>()?)
+            let request = stdin_json::<ExternalSelect>()?;
+            replies::binding(&request.execution.binding)?;
+            call!(select_operation, request, replies::operation)
         }
         Command::Operation(ExternalCommand::Quote) => {
-            call!(quote_operation, stdin_json::<ExternalQuote>()?)
+            call!(
+                quote_operation,
+                stdin_json::<ExternalQuote>()?,
+                replies::operation
+            )
         }
         Command::Operation(ExternalCommand::Confirm) => {
-            call!(confirm_operation, stdin_json::<ExternalConfirm>()?)
+            call!(
+                confirm_operation,
+                stdin_json::<ExternalConfirm>()?,
+                replies::operation
+            )
         }
         Command::Operation(ExternalCommand::Dispatch) => {
-            call!(dispatch_operation, stdin_json::<ExternalDispatch>()?)
+            call!(
+                dispatch_operation,
+                stdin_json::<ExternalDispatch>()?,
+                replies::operation
+            )
         }
         Command::Operation(ExternalCommand::Cancel) => {
-            call!(cancel_operation, stdin_json::<ExternalCancel>()?)
+            call!(
+                cancel_operation,
+                stdin_json::<ExternalCancel>()?,
+                replies::operation
+            )
         }
         Command::Operation(ExternalCommand::Inspect) => {
-            call!(inspect_operation, stdin_json::<ExternalInspect>()?)
+            call!(
+                inspect_operation,
+                stdin_json::<ExternalInspect>()?,
+                replies::operation
+            )
         }
         Command::Operation(ExternalCommand::Publish) => {
-            call!(publish_operation, stdin_json::<ExternalPublish>()?)
+            call!(
+                publish_operation,
+                stdin_json::<ExternalPublish>()?,
+                replies::operation
+            )
         }
         Command::Operation(ExternalCommand::Get { operation_id }) => call!(
             get_operation,
             ExternalId {
                 operation_id,
                 ..Default::default()
-            }
+            },
+            replies::operation
         ),
         Command::Operation(ExternalCommand::List {
             source_id,
@@ -719,16 +759,18 @@ where
                 after,
                 limit,
                 ..Default::default()
-            }
+            },
+            replies::operations
         ),
-        Command::Mutate => call!(mutate, stdin_json::<Mutation>()?),
+        Command::Mutate => call!(mutate, stdin_json::<Mutation>()?, replies::receipt),
         Command::Get { kind, id } => call!(
             get,
             Key {
                 kind,
                 id,
                 ..Default::default()
-            }
+            },
+            replies::record
         ),
         Command::List(r) => call!(
             list,
@@ -739,7 +781,8 @@ where
                 workspace_id: r.workspace,
                 provider: r.provider,
                 ..Default::default()
-            }
+            },
+            replies::records
         ),
         Command::Changes { after, limit } => call!(
             read_changes,
@@ -747,9 +790,14 @@ where
                 after,
                 limit,
                 ..Default::default()
-            }
+            },
+            replies::changes
         ),
-        Command::ResolveLocal => call!(resolve_local_source, stdin_json::<ResolveLocal>()?),
+        Command::ResolveLocal => call!(
+            resolve_local_source,
+            stdin_json::<ResolveLocal>()?,
+            replies::receipt
+        ),
         Command::Credential(CredentialCommand::Watch(BrowserWatchCommand::Put)) => {
             let binding = client
                 .put_browser_watch_binding(stdin_json::<PutBrowserWatchBindingRequest>()?)
