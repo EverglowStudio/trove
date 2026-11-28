@@ -20,6 +20,40 @@ message Source {
   bool enabled = 8;
   string execution_node_id = 9; // Required at creation and immutable.
 }
+// Draft and config are the strictly deserialized trove-core Catalog types.
+// Both use UTF-8 JSON with the same 16 KiB public property limit as Catalog.
+message SubscriptionKey { string workspace_id = 1; string item_id = 2; }
+message EnsureSubscriptionRequest { string command_id = 1; string workspace_id = 2; bytes draft_json = 3; }
+message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key = 2; bytes config_json = 3; }
+message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
+message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; }
+message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
+message SubscriptionRuntimeState {
+  bytes checkpoint = 1;
+  repeated SubscriptionBackfillWindow backfills = 2;
+  repeated string retry_keys = 3;
+  repeated string skip_keys = 4;
+  optional int64 next_check_at_ms = 5;
+  optional string paused_reason = 6;
+  optional string active_command_id = 7;
+}
+message SubscriptionBackfillWindow {
+  string window_id = 1; bytes after = 2; bytes through = 3;
+  bool dry_run = 4; uint64 revision = 5; bool completed = 6;
+}
+message PutSubscriptionBackfillRequest {
+  SubscriptionKey key = 1; string window_id = 2; bytes after = 3; bytes through = 4;
+  bool dry_run = 5; uint64 expected_revision = 6;
+}
+message SubscriptionHistoryRequest { SubscriptionKey key = 1; string after = 2; uint32 limit = 3; }
+message SubscriptionRun {
+  string command_id = 1; int64 started_at_ms = 2; optional int64 finished_at_ms = 3;
+  optional string window_id = 4; string state = 5;
+  uint64 discovered = 6; uint64 skipped = 7; uint64 published = 8; uint64 failed = 9;
+  optional TaskErrorCode error = 10; bytes previous_checkpoint = 11; bytes committed_checkpoint = 12;
+}
+message SubscriptionHistory { repeated SubscriptionRun runs = 1; string next = 2; }
+
 message Subscription {
   string id = 1;
   string workspace_id = 2;
@@ -605,6 +639,13 @@ service ManagementService {
   rpc CancelOperation(ExternalCancel) returns (ExternalReceipt);
   rpc InspectOperation(ExternalInspect) returns (ExternalReceipt);
   rpc PublishOperation(ExternalPublish) returns (ExternalReceipt);
+
+  rpc EnsureSubscription(EnsureSubscriptionRequest) returns (SubscriptionEntry);
+  rpc UpdateSubscription(UpdateSubscriptionRequest) returns (SubscriptionEntry);
+  rpc GetSubscription(SubscriptionKey) returns (SubscriptionEntry);
+  rpc ListSubscriptions(ListSubscriptionsRequest) returns (SubscriptionEntries);
+  rpc PutSubscriptionBackfill(PutSubscriptionBackfillRequest) returns (SubscriptionEntry);
+  rpc ListSubscriptionRuns(SubscriptionHistoryRequest) returns (SubscriptionHistory);
 
   rpc Mutate(Mutation) returns (Receipt);
   rpc Get(Key) returns (Record);
