@@ -200,39 +200,6 @@ pub(crate) async fn validate_references(
     if executing && (!source.enabled || !account.enabled) {
         return Err(Error::Disabled);
     }
-    let binding = &execution.binding;
-    if let Some(reference) = &binding.subscription {
-        let record = store::read(db, "subscription", &reference.id.to_string()).await?;
-        if record.revision < reference.revision
-            || executing && record.revision != reference.revision
-        {
-            return Err(Error::Conflict);
-        }
-        let Some(record::Value::Subscription(value)) = record.value else {
-            return Err(Error::Schema);
-        };
-        if value.workspace_id != row.workspace_id || executing && !value.enabled {
-            return Err(Error::Conflict);
-        }
-    }
-    if let Some(reference) = &binding.association {
-        let subscription = binding.subscription.as_ref().ok_or(Error::Conflict)?;
-        let record = store::read(db, "association", &reference.id.to_string()).await?;
-        if record.revision < reference.revision
-            || executing && record.revision != reference.revision
-        {
-            return Err(Error::Conflict);
-        }
-        let Some(record::Value::Association(value)) = record.value else {
-            return Err(Error::Schema);
-        };
-        if value.source_id != row.source_id
-            || value.subscription_id != subscription.id.to_string()
-            || executing && !value.enabled
-        {
-            return Err(Error::Conflict);
-        }
-    }
     // Provenance stays checkable after the producing configuration advances;
     // it does not confer consent or require repeating the producing network call.
     let selection: trove_integration_protocol::SelectedMaterial =

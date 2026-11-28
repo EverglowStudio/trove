@@ -75,8 +75,7 @@ pub(crate) fn inspect_request(request: &p::SessionRequest) -> Result<()> {
     if request.mode != p::SessionMode::Inspect
         || binding.capability != p::Capability::Session
         || binding.remote_account.is_some()
-        || binding.subscription.is_some()
-        || binding.association.is_some()
+        || !binding.is_one_time_source()
     {
         return Err(Error::Invalid("configured Inspect session required"));
     }

@@ -163,6 +163,12 @@ impl Management {
         &self,
         input: SelectOperation,
     ) -> std::result::Result<OperationReceipt, Failure> {
+        if !input.execution.binding.is_one_time_source() {
+            return Err(Failure::record(
+                Error::Invalid("external operation requires a one-time source"),
+                "external_input",
+            ));
+        }
         let digest = digest(&input).map_err(|e| Failure::record(e, "external_input"))?;
         self.external_receipt(
             input.command_id,

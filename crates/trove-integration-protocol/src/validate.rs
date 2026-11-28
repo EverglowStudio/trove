@@ -167,8 +167,13 @@ pub fn validate_execution<'a>(
     }
     record_ref(&b.source)?;
     record_ref(&b.account)?;
-    for value in [&b.subscription, &b.association].into_iter().flatten() {
-        record_ref(value)?;
+    if capability != Capability::Scan && !b.is_one_time_source() {
+        return Err(Error::Invalid(
+            "session and external operations require a one-time source",
+        ));
+    }
+    for reference in [&b.subscription, &b.association].into_iter().flatten() {
+        record_ref(reference)?;
     }
     if b.provider != descriptor.provider
         || b.identity_format != descriptor.identity_format

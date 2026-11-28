@@ -112,6 +112,12 @@ pub struct FrozenBinding {
     pub state_format: Format,
 }
 
+impl FrozenBinding {
+    pub fn is_one_time_source(&self) -> bool {
+        self.subscription.is_none() && self.association.is_none()
+    }
+}
+
 /// A checked, scoped state fragment; Debug deliberately omits its bytes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

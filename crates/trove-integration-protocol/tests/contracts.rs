@@ -66,6 +66,52 @@ fn execution(capability: Capability) -> Execution {
         selection: StatePart::new(format("state"), scope, b"selected".to_vec()).unwrap(),
     }
 }
+#[test]
+fn only_scan_accepts_subscription_or_association_bindings() {
+    let mut descriptor = descriptor();
+    descriptor.capabilities.push(CapabilitySpec::Session {
+        version: VERSION,
+        refresh: false,
+        formats: vec![format("state")],
+    });
+    let reference = RecordRef {
+        id: Uuid::from_u128(3),
+        revision: 1,
+    };
+    for capability in [
+        Capability::Session,
+        Capability::ExternalOperation,
+        Capability::Scan,
+    ] {
+        for (subscription, association) in [
+            (None, None),
+            (Some(reference.clone()), None),
+            (None, Some(reference.clone())),
+            (Some(reference.clone()), Some(reference.clone())),
+        ] {
+            let mut input = execution(capability);
+            let accepts =
+                capability == Capability::Scan || subscription.is_none() && association.is_none();
+            input.binding.subscription = subscription;
+            input.binding.association = association;
+            let scope = binding_digest(&input.binding).unwrap();
+            input.source.scope = scope;
+            input.selection.scope = scope;
+            let result = validate_execution(&input, capability, &descriptor);
+            if accepts {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Invalid(
+                        "session and external operations require a one-time source"
+                    ))
+                ));
+            }
+        }
+    }
+}
+
 fn scan() -> ScanStepRequest {
     let execution = execution(Capability::Scan);
     let run = RunPin {
