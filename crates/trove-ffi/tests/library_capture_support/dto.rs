@@ -417,7 +417,7 @@ fn current_management_variants_keep_public_categories() {
         (P::Schema, CaptureErrorKind::FailedPrecondition),
         (P::Database, CaptureErrorKind::Internal),
     ];
-    let credentials = [
+    let management = [
         (
             E::BrowserCredential(Arc::new(trove_browser_contract::Error::HeaderScope)),
             CaptureErrorKind::InvalidArgument,
@@ -433,11 +433,23 @@ fn current_management_variants_keep_public_categories() {
             ))),
             CaptureErrorKind::Unavailable,
         ),
+        (
+            E::Catalog(Arc::new(ConnectError::aborted("private catalog detail"))),
+            CaptureErrorKind::Aborted,
+        ),
+        (E::LogCursorExpired, CaptureErrorKind::OutOfRange),
+        (E::LogCorrupt, CaptureErrorKind::DataLoss),
+        (
+            E::Ingest(weft_ingest::Error::DownloadAdmission(Arc::new(
+                ConnectError::resource_exhausted("private download detail"),
+            ))),
+            CaptureErrorKind::ResourceExhausted,
+        ),
     ];
     for (error, expected) in private
         .into_iter()
         .map(|(error, kind)| (E::Private(error), kind))
-        .chain(credentials)
+        .chain(management)
     {
         let projected: CaptureError = trove_host::Error::Management(error).into();
         assert!(!format!("{projected:?}").contains("private"));

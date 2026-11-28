@@ -107,7 +107,9 @@ fn management(error: &trove_management::Error, out: &mut Vec<CaptureFailure>) {
         E::BrowserCredential(_) => push(out, Kind::InvalidArgument),
         E::CredentialUnavailable(_) => push(out, Kind::FailedPrecondition),
         E::Private(error) => private(error, out),
-        E::PrivateWake(error) => rpc(error, out),
+        E::PrivateWake(error) | E::Catalog(error) => rpc(error, out),
+        E::LogCursorExpired => push(out, Kind::OutOfRange),
+        E::LogCorrupt => push(out, Kind::DataLoss),
         E::Evidence(_) | E::Conflict => push(out, Kind::Conflict),
         E::NotFound => push(out, Kind::NotFound),
         E::Disabled => push(out, Kind::FailedPrecondition),
@@ -159,7 +161,9 @@ fn ingest(error: &weft_ingest::Error, out: &mut Vec<CaptureFailure>) {
             ingest(cleanup, out);
         }
         E::Provider(error) => plugin(error, out),
-        E::ContextPreparation(error) | E::Completion(error) => rpc(error, out),
+        E::ContextPreparation(error) | E::DownloadAdmission(error) | E::Completion(error) => {
+            rpc(error, out)
+        }
         E::Closed => push(out, Kind::Closed),
         E::Cancelled => push(out, Kind::Canceled),
         E::Capacity => push(out, Kind::ResourceExhausted),
