@@ -4,6 +4,8 @@ Build the locked Linux/amd64 `trove-nas` (feature `nas`) and `trove`
 executables. Put them alongside this Dockerfile and `healthcheck` in a clean
 build context. Record the image ID returned by `docker build --build-arg TROVE_REVISION=<commit> --iidfile id .`
 and load that exact image and the chosen PostgreSQL 18 image on the NAS.
+The runtime includes Debian's public CA bundle from the pinned Bookworm
+image so providers using the system trust store can verify HTTPS peers.
 
 Create one private store directory on the intended volume. Run
 `findmnt -no UUID -T "$VOLUME_ROOT"`, compare it with the operator's
