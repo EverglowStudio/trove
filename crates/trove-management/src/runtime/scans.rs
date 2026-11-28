@@ -21,7 +21,7 @@ pub(crate) struct ScanAdmission {
     runs: BTreeMap<Uuid, ScanExecution>,
 }
 impl ScanAdmission {
-    fn admit(&mut self, id: Uuid) -> Result<()> {
+    fn admit(&mut self, id: Uuid, host: &Host) -> Result<()> {
         self.runs.retain(|_, execution| !matches!(execution.done.completed(), Some(Ok(scan)) if scan.details == scan::ScanDetails::Archived));
         if self
             .runs
@@ -35,7 +35,7 @@ impl ScanAdmission {
             .values()
             .filter(|e| e.done.completed().is_none())
             .count()
-            >= weft_plugin_sdk::HOST_SLOTS
+            >= host.capacity().global()
             || !self.runs.contains_key(&id) && self.runs.len() >= scan::MAX_FULL_SCANS as usize
         {
             return Err(Error::Capacity);
@@ -61,7 +61,7 @@ impl Management {
         if admission.closed {
             return Err(Error::Closed);
         }
-        admission.scans.admit(id)?;
+        admission.scans.admit(id, &self.host)?;
         let execution = ScanExecution {
             done: owned(
                 observe(
@@ -97,7 +97,7 @@ impl Management {
         if admission.closed {
             return Err(Error::Closed);
         }
-        admission.scans.admit(id)?;
+        admission.scans.admit(id, &self.host)?;
         let execution = ScanExecution {
             done: owned(
                 commit(
@@ -165,7 +165,7 @@ impl Management {
                     if admission.closed {
                         return Err(Error::Closed);
                     }
-                    admission.scans.admit(id)?;
+                    admission.scans.admit(id, &self.host)?;
                     let previous_failure = admission
                         .scans
                         .runs
@@ -258,7 +258,7 @@ impl Management {
         if admission.closed {
             return Err(Error::Closed);
         }
-        admission.scans.admit(id)?;
+        admission.scans.admit(id, &self.host)?;
         let execution = ScanExecution {
             done: owned(
                 async move { store.archive_scan_details(id).await },

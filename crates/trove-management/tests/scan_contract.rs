@@ -869,3 +869,59 @@ async fn postgres_ingest_completed_before_product_cas_saves_proofs_and_reuses_st
     weft_storage::Store::migrate(&url).await.unwrap();
     published_before_product_commit(Some(url)).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_admission_uses_the_configured_host_capacity() {
+    let capacity = weft_ingest::ProviderCapacity::new(1, 1).unwrap();
+    let h = Harness::with_capacity(None, None, capacity).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let mut request = h.request().await;
+    client
+        .prepare_scan(wire_request(request.clone(), "blocked_read"))
+        .await
+        .unwrap();
+    let running = h
+        .management
+        .commit_scan(request.command_id, options("blocked_read"))
+        .await
+        .unwrap();
+    let mut read = read_event(&h, &running).await;
+
+    request.command_id = uuid::Uuid::now_v7();
+    request.heads[0].old_revision = 1;
+    let next = wire_request(request, "publish");
+    let id = api::ScanId {
+        command_id: next.command_id.clone(),
+        ..Default::default()
+    };
+    let commit = api::ScanCommit {
+        command_id: next.command_id.clone(),
+        call: next.call.clone(),
+        ..Default::default()
+    };
+    for result in [
+        client.prepare_scan(next.clone()).await,
+        client.commit_scan(commit).await,
+        client.cancel_scan(id.clone()).await,
+        client.archive_scan(id.clone()).await,
+    ] {
+        assert_eq!(
+            result.unwrap_err().code,
+            connectrpc::ErrorCode::ResourceExhausted
+        );
+    }
+    assert_eq!(
+        client.get_scan(id).await.unwrap_err().code,
+        connectrpc::ErrorCode::NotFound
+    );
+
+    read.write_all(&[1]).await.unwrap();
+    assert_eq!(running.wait().await.unwrap().state, ScanState::Committed);
+    let prepared = client.prepare_scan(next).await.unwrap().into_owned();
+    assert_eq!(
+        prepared.state.as_known(),
+        Some(api::ScanStatus::SCAN_STATUS_PREPARED)
+    );
+    drop(client);
+    assert!(h.finish().await.is_none());
+}

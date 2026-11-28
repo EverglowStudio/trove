@@ -311,6 +311,26 @@ impl Harness {
         database: Option<String>,
         completion: Option<weft_ingest::CompletionObserver>,
     ) -> Self {
+        Self::with_capacity(
+            database,
+            completion,
+            weft_ingest::ProviderCapacity::default(),
+        )
+        .await
+    }
+    pub async fn with_capacity(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+        capacity: weft_ingest::ProviderCapacity,
+    ) -> Self {
+        Self::with_hooks(database, completion, capacity, None).await
+    }
+    pub async fn with_hooks(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+        capacity: weft_ingest::ProviderCapacity,
+        download: Option<weft_ingest::DownloadAdmission>,
+    ) -> Self {
         // Keep UDS paths below macOS sockaddr_un's limit.
         let root = tempfile::Builder::new()
             .prefix("p17-")
@@ -321,35 +341,31 @@ impl Harness {
         let platform = Arc::new(Store::open(&url).await.unwrap());
         let store = ManagementStore::open(&platform).await.unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
-        let routes = weft_route::attach_routes(&route_owner, None).await.unwrap();
+        let routes = weft_route::attach_routes(&route_owner, None, capacity)
+            .await
+            .unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));
         let config = Config {
+            provider_capacity: capacity,
             lease_ms: 3000,
             call_timeout: Duration::from_secs(15),
             max_staging_bytes: 4 * 1024 * 1024,
         };
-        let ingest = Arc::new(match completion {
-            Some(completion) => IngestRuntime::open_with_completion(
+        let ingest = Arc::new(
+            IngestRuntime::open_with_hooks(
                 platform.clone(),
                 files.clone(),
                 root.path().join("staging"),
                 config,
                 completion,
+                download,
             )
             .await
             .unwrap(),
-            None => IngestRuntime::open(
-                platform.clone(),
-                files.clone(),
-                root.path().join("staging"),
-                config,
-            )
-            .await
-            .unwrap(),
-        });
-        let host = Arc::new(Host::new());
+        );
+        let host = Arc::new(Host::with_capacity(capacity));
         let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
         let events_path = root.path().join("events.sock");
         let events = tokio::net::UnixListener::bind(&events_path).unwrap();
