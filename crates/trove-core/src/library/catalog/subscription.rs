@@ -1,4 +1,5 @@
 //! Synchronized subscription identity and intent on ordinary Catalog Items.
+mod commands;
 mod config;
 pub use config::{
     IncludeTagMode, SubscriptionConfig, SubscriptionFilters, SubscriptionPrice, SubscriptionRating,
@@ -6,12 +7,10 @@ pub use config::{
 };
 
 use super::{facts::SOURCE_PROVIDER, *};
-use config::{check_size, component, public_text};
+use commands::SubscriptionWrite;
+use config::{check_size, component, identifier, new_title};
 use serde_json::Value;
-use weft_core::{
-    ErrorCode,
-    items::{ItemPropertyMutation, ItemPropertyValue, MAX_ITEM_TITLE_BYTES},
-};
+use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 
 pub const SUBSCRIPTION_TYPE: &str = "trove:subscription";
 pub const SUBSCRIPTION_CONFIG_PROPERTY: &str = "trove:subscription_config";
@@ -36,15 +35,13 @@ pub struct SubscriptionDraft {
 impl SubscriptionDraft {
     /// Validate a proposed binding, including the whole encoded public property map.
     pub fn validate(&self) -> Result<(), ConnectError> {
+        new_title(&self.title)?;
         self.properties().map(drop)
     }
 
     fn properties(&self) -> Result<ItemProperties, ConnectError> {
-        if !self.title.is_empty() {
-            public_text(&self.title, MAX_ITEM_TITLE_BYTES, "subscription title")?;
-        }
-        public_text(&self.external_id.namespace, 1024, "external ID namespace")?;
-        public_text(&self.external_id.value, 2048, "external ID value")?;
+        identifier(&self.external_id.namespace, 1024, "external ID namespace")?;
+        identifier(&self.external_id.value, 2048, "external ID value")?;
         component(&self.source_provider, b"-_.", "source provider")?;
         self.config.validate()?;
         let config = serde_json::to_value(&self.config)
@@ -121,7 +118,7 @@ fn decode(item: &Item) -> Result<SubscriptionItem, ConnectError> {
         source_provider: source_provider.to_owned(),
         config: serde_json::from_value(config.clone()).map_err(|_| invalid())?,
     };
-    subscription.validate().map_err(|_| invalid())?;
+    subscription.properties().map_err(|_| invalid())?;
     Ok(SubscriptionItem {
         item_id: item.summary.id.clone(),
         subscription,
@@ -142,31 +139,23 @@ fn set_config(item: &str, config: Value) -> ItemMutation {
 impl Catalog<'_> {
     /// Get or create by the same exact ExternalId used by public identity projection.
     /// Binding preserves the existing identity's title, assertions and properties.
-    /// Once bound, ensure returns the current configuration, including subsequent edits.
+    /// Each new command sees the current configuration. Replaying a command returns
+    /// its original binding and configuration, even after later edits.
     pub async fn ensure_subscription(
         &self,
         command_id: String,
         draft: SubscriptionDraft,
     ) -> Result<SubscriptionItem, ConnectError> {
-        nonempty(&command_id, 128, "subscription command ID")?;
-        let properties = draft.properties()?;
-        let first = self.ensure_at(&command_id, &draft, &properties).await;
-        match first {
-            // A projection or another subscription may have won the same lookup/create race.
-            Err(error) if error.code == ErrorCode::Aborted => {
-                self.ensure_at(&command_id, &draft, &properties).await
-            }
-            result => result,
-        }
+        let intent = self.subscription_intent(&command_id, "trove:subscription:ensure", &draft)?;
+        self.subscription_command(intent, || self.prepare_binding(&draft))
+            .await
     }
 
-    async fn ensure_at(
+    async fn prepare_binding(
         &self,
-        command_id: &str,
         draft: &SubscriptionDraft,
-        properties: &ItemProperties,
-    ) -> Result<SubscriptionItem, ConnectError> {
-        let version = self.library.state().await?.applied_version;
+    ) -> Result<SubscriptionWrite, ConnectError> {
+        let properties = draft.properties()?;
         let facets = [PUBLIC_IDENTITY_TYPE, SUBSCRIPTION_TYPE].map(|ty| {
             ItemFilter {
                 types: vec![ty.into()],
@@ -193,14 +182,16 @@ impl Catalog<'_> {
                 2,
             )
             .await?;
-        let (existing_id, mutations) = match page.entries.as_slice() {
+        match page.entries.as_slice() {
             [] => {
+                new_title(&draft.title)?;
                 let mut types = vec![CATALOG_TYPE.into(), SUBSCRIPTION_TYPE.into()];
                 if draft.kind == SubscriptionKind::PublicIdentity {
                     types.extend([PUBLIC_IDENTITY_TYPE.into(), AUTHOR_TYPE.into()]);
                 }
-                (
-                    None,
+                Ok(SubscriptionWrite::new(
+                    ItemRef::Temp("subscription".into()),
+                    draft.clone(),
                     vec![
                         ItemMutation::InitialAtomicProperties {
                             keys: [SUBSCRIPTION_CONFIG_PROPERTY.into()].into(),
@@ -210,11 +201,11 @@ impl Catalog<'_> {
                             kind: ItemContentKind::Metadata,
                             types,
                             title: draft.title.clone(),
-                            properties: properties.clone(),
+                            properties,
                             file: None,
                         },
                     ],
-                )
+                ))
             }
             [entry] => {
                 let mut item = self.get(entry.item.id.clone()).await?;
@@ -235,7 +226,7 @@ impl Catalog<'_> {
                     ));
                 }
                 if has_type(&item, SUBSCRIPTION_TYPE) {
-                    return decode(&item);
+                    return Ok(SubscriptionWrite::existing(decode(&item)?, Vec::new()));
                 }
                 let id = &item.summary.id;
                 let provider = properties[SOURCE_PROVIDER].clone();
@@ -245,9 +236,8 @@ impl Catalog<'_> {
                 item.properties
                     .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), config.clone());
                 item.summary.types.push(SUBSCRIPTION_TYPE.into());
-                decode(&item)?;
-                (
-                    Some(id.clone()),
+                Ok(SubscriptionWrite::existing(
+                    decode(&item)?,
                     vec![
                         ItemMutation::AddType {
                             item: ItemRef::Id(id.clone()),
@@ -260,22 +250,12 @@ impl Catalog<'_> {
                         },
                         set_config(id, config),
                     ],
-                )
+                ))
             }
-            _ => {
-                return Err(ConnectError::failed_precondition(
-                    "ambiguous external subscription identity",
-                ));
-            }
-        };
-        let result = self
-            .library
-            .apply(command_id.into(), Some(version), mutations)
-            .await?;
-        let id = existing_id
-            .or_else(|| result.created_items.get("subscription").cloned())
-            .ok_or_else(|| ConnectError::internal("missing subscription item in receipt"))?;
-        self.subscription(id).await
+            _ => Err(ConnectError::failed_precondition(
+                "ambiguous external subscription identity",
+            )),
+        }
     }
 
     pub async fn subscription(&self, item_id: String) -> Result<SubscriptionItem, ConnectError> {
@@ -290,29 +270,38 @@ impl Catalog<'_> {
         item_id: String,
         config: SubscriptionConfig,
     ) -> Result<SubscriptionItem, ConnectError> {
-        nonempty(&command_id, 128, "subscription command ID")?;
+        let intent = self.update_intent(&command_id, &item_id, &config)?;
+        self.subscription_command(intent, || self.prepare_config(&item_id, &config))
+            .await
+    }
+
+    async fn prepare_config(
+        &self,
+        item_id: &str,
+        config: &SubscriptionConfig,
+    ) -> Result<SubscriptionWrite, ConnectError> {
         config.validate()?;
-        let version = self.library.state().await?.applied_version;
-        let mut item = self.get(item_id.clone()).await?;
-        let current = decode(&item)?;
+        let mut item = self.get(item_id.to_owned()).await?;
+        let mut current = decode(&item)?;
         let previous = &current.subscription.config;
-        if previous == &config {
-            return Ok(current);
+        if previous == config {
+            return Ok(SubscriptionWrite::existing(current, Vec::new()));
         }
         if previous.enabled && previous.execution_node_id != config.execution_node_id {
             return Err(ConnectError::failed_precondition(
                 "pause and drain before changing the execution node",
             ));
         }
-        let value = serde_json::to_value(&config)
+        let value = serde_json::to_value(config)
             .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
         item.properties
             .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), value.clone());
         check_size(&item.properties)?;
-        self.library
-            .apply(command_id, Some(version), vec![set_config(&item_id, value)])
-            .await?;
-        self.subscription(item_id).await
+        current.subscription.config = config.clone();
+        Ok(SubscriptionWrite::existing(
+            current,
+            vec![set_config(item_id, value)],
+        ))
     }
 
     pub async fn subscriptions(&self, after: String, limit: u32) -> Result<ItemList, ConnectError> {

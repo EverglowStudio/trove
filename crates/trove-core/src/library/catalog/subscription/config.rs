@@ -112,7 +112,7 @@ impl SubscriptionConfig {
             .iter()
             .chain(&self.filters.exclude_tags)
         {
-            public_text(tag, 256, "subscription tag filter")?;
+            filter_text(tag, 256, "subscription tag filter")?;
         }
         for title in self
             .filters
@@ -120,7 +120,7 @@ impl SubscriptionConfig {
             .iter()
             .chain(&self.filters.title_exclude)
         {
-            public_text(title, 1024, "subscription title filter")?;
+            filter_text(title, 1024, "subscription title filter")?;
         }
         check_size(self)
     }
@@ -138,35 +138,92 @@ pub(super) fn component(value: &str, punctuation: &[u8], field: &str) -> Result<
     Ok(())
 }
 
-pub(super) fn public_text(value: &str, max: usize, field: &str) -> Result<(), ConnectError> {
-    nonempty(value, max, field)?;
-    let lower = value.to_ascii_lowercase();
-    if value.chars().any(char::is_control)
-        || value.contains('\\')
-        || value.contains("://")
-        || lower.starts_with("file:")
-        || lower.starts_with("bearer ")
-        || [
-            "authorization:",
-            "cookie:",
-            "cookie=",
-            "token=",
-            "password=",
-            "session=",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
-        || value.split_whitespace().any(|word| {
-            (word.starts_with('/') && (word.len() > 1 || value.trim() == "/"))
-                || word.starts_with("~/")
-                || word.starts_with("./")
-                || word.starts_with("../")
-                || word.as_bytes().get(1..3) == Some(b":/")
+// Only match path syntax at the start of a term or an assigned value. Slashes
+// within public names and identifiers such as "channel/42" are ordinary text.
+fn has_local_path(value: &str) -> bool {
+    value
+        .split(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '(' | '['))
+        .any(|word| {
+            let bytes = word.as_bytes();
+            word.starts_with('/') && (word.len() > 1 || value.trim() == "/")
+                || ["~/", "./", "../", r"\\", r"~\", r".\", r"..\"]
+                    .iter()
+                    .any(|prefix| word.starts_with(prefix))
+                || word
+                    .get(..5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+                || matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
         })
-    {
+}
+
+fn filter_text(value: &str, max: usize, field: &str) -> Result<(), ConnectError> {
+    nonempty(value, max, field)?;
+    // A complete credential header or assignment has an explicit field name.
+    let header = value
+        .trim_start()
+        .split_once([':', '='])
+        .is_some_and(|(name, _)| {
+            name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+        });
+    let private_url = value.split_whitespace().any(|term| {
+        let target = term
+            .split_once('=')
+            .filter(|(key, _)| !key.contains("://"))
+            .map_or(term, |(_, target)| target);
+        target.contains("://") && !public_https_url(target)
+    });
+    if has_local_path(value) || value.chars().any(char::is_control) || header || private_url {
         return Err(ConnectError::invalid_argument(format!(
             "invalid public {field}"
         )));
+    }
+    Ok(())
+}
+
+fn public_https_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    scheme.eq_ignore_ascii_case("https")
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !value.contains('\\')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url::Url::parse(value).is_ok_and(|url| {
+            url.has_host()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
+pub(super) fn identifier(value: &str, max: usize, field: &str) -> Result<(), ConnectError> {
+    nonempty(value, max, field)?;
+    let invalid = || ConnectError::invalid_argument(format!("invalid public {field}"));
+    if value.contains("://")
+        || value
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https:"))
+    {
+        if !public_https_url(value) {
+            return Err(invalid());
+        }
+    } else if value.chars().any(char::is_control) || has_local_path(value) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(super) fn new_title(value: &str) -> Result<(), ConnectError> {
+    if value.len() > weft_core::items::MAX_ITEM_TITLE_BYTES
+        || value.contains('\0')
+        || has_local_path(value)
+    {
+        return Err(ConnectError::invalid_argument(
+            "invalid subscription display title",
+        ));
     }
     Ok(())
 }

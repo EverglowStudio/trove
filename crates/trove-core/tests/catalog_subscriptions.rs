@@ -193,13 +193,13 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
             .unwrap(),
         updated_item
     );
-    for cmd in ["subscribe", "another-ensure"] {
+    for (cmd, expected) in [("subscribe", &bound), ("another-ensure", &updated_item)] {
         assert_eq!(
-            catalog
+            &catalog
                 .ensure_subscription(cmd.into(), author.clone())
                 .await
                 .unwrap(),
-            updated_item
+            expected
         );
     }
     let mut changed = updated.clone();
@@ -604,6 +604,322 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
         ErrorCode::ResourceExhausted
     );
     assert_eq!(catalog.subscription(id).await.unwrap(), at_limit);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_original_intent() {
+    let (_dir, url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let mut initial = draft(SubscriptionKind::Collection, "change");
+    initial.config.enabled = true;
+    let first = catalog
+        .ensure_subscription("first".into(), initial.clone())
+        .await
+        .unwrap();
+    let before = library.state().await.unwrap();
+    assert!(
+        catalog
+            .subscription_update_receipt("enable-a", &first.item_id, &initial.config)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(library.state().await.unwrap(), before);
+    // A new command whose result already matches is still a durable command.
+    let ack = catalog
+        .update_subscription(
+            "enable-a".into(),
+            first.item_id.clone(),
+            initial.config.clone(),
+        )
+        .await
+        .unwrap();
+    let mut paused = initial.config.clone();
+    paused.enabled = false;
+    catalog
+        .update_subscription("pause-a".into(), first.item_id.clone(), paused.clone())
+        .await
+        .unwrap();
+    let state = library.state().await.unwrap();
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "enable-a".into(),
+                first.item_id.clone(),
+                initial.config.clone()
+            )
+            .await
+            .unwrap(),
+        ack
+    );
+    assert_eq!(library.state().await.unwrap(), state);
+    assert_eq!(
+        catalog
+            .subscription(first.item_id.clone())
+            .await
+            .unwrap()
+            .subscription
+            .config,
+        paused
+    );
+    let mut moved = paused.clone();
+    moved.execution_node_id = "node-b".into();
+    moved.enabled = true;
+    catalog
+        .update_subscription("move".into(), first.item_id.clone(), moved.clone())
+        .await
+        .unwrap();
+    drop(library);
+    owner.close().await.unwrap();
+    let owner = Owner::open(&url).await.unwrap();
+    let library = Library::local(owner.clone(), "subscriptions");
+    let catalog = library.catalog();
+    assert_eq!(
+        catalog
+            .subscription_update_receipt("enable-a", &first.item_id, &initial.config)
+            .await
+            .unwrap(),
+        Some(ack.clone())
+    );
+    assert_eq!(
+        catalog
+            .subscription_update_receipt("enable-a", &first.item_id, &paused)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    let state = library.state().await.unwrap();
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "enable-a".into(),
+                first.item_id.clone(),
+                initial.config.clone()
+            )
+            .await
+            .unwrap(),
+        ack
+    );
+    assert_eq!(
+        catalog
+            .update_subscription("pause-a".into(), first.item_id.clone(), paused.clone())
+            .await
+            .unwrap()
+            .subscription
+            .config,
+        paused
+    );
+    assert_eq!(
+        catalog
+            .subscription(first.item_id.clone())
+            .await
+            .unwrap()
+            .subscription
+            .config,
+        moved
+    );
+    assert_eq!(
+        catalog
+            .update_subscription("enable-a".into(), first.item_id.clone(), moved)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(library.state().await.unwrap(), state);
+    let other = catalog
+        .ensure_subscription("other".into(), draft(SubscriptionKind::Collection, "other"))
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "enable-a".into(),
+                other.item_id.clone(),
+                other.subscription.config.clone()
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(
+        catalog
+            .ensure_subscription("first".into(), other.subscription)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn public_external_https_identity_round_trips_and_rejects_private_url_parts() {
+    let (_dir, _url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let public = draft(
+        SubscriptionKind::PublicIdentity,
+        "https://artist.example/people/42",
+    );
+    let bound = catalog
+        .ensure_subscription("public-url".into(), public.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .lookup(
+                Some(PUBLIC_IDENTITY_TYPE.into()),
+                public.external_id,
+                String::new(),
+                2
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id,
+        bound.item_id
+    );
+    for url in [
+        "https://user@artist.example/a",
+        "https://user:pass@artist.example/a",
+        "https://artist.example/a?value=fixture",
+        "https://artist.example/a#fixture",
+    ] {
+        assert!(
+            catalog
+                .ensure_subscription(
+                    "invalid-url".into(),
+                    draft(SubscriptionKind::PublicIdentity, url)
+                )
+                .await
+                .is_err()
+        );
+    }
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn existing_display_titles_and_literal_filters_are_not_reclassified_as_credentials() {
+    let (_dir, _url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let public = draft(SubscriptionKind::PublicIdentity, "peer/42");
+    let id = record(&library, PUBLIC_IDENTITY_TYPE, public.external_id.clone()).await;
+    let display = "Bearer of Light\nArt / Music \\ Archive";
+    library
+        .apply(
+            "display".into(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(id.clone()),
+                title: display.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let mut public = public;
+    public.config.filters.title_include = Some("Bearer of Light".into());
+    public.config.enabled = true;
+    let bound = catalog
+        .ensure_subscription("bind-display".into(), public)
+        .await
+        .unwrap();
+    assert_eq!(bound.subscription.title, display);
+    let mut paused = bound.subscription.config;
+    paused.enabled = false;
+    assert!(
+        !catalog
+            .update_subscription("pause-display".into(), id.clone(), paused.clone())
+            .await
+            .unwrap()
+            .subscription
+            .config
+            .enabled
+    );
+    paused.filters.title_include = Some("dir=/Users/example/private".into());
+    assert_eq!(
+        catalog
+            .update_subscription("embedded-path".into(), id, paused)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn racing_commands_bind_one_intent_and_replay_the_original_existing_item() {
+    let (_dir, url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let original = draft(SubscriptionKind::PublicIdentity, "peer/42");
+    let id = record(&library, PUBLIC_IDENTITY_TYPE, original.external_id.clone()).await;
+    let bound = catalog
+        .ensure_subscription("first-bind".into(), original.clone())
+        .await
+        .unwrap();
+    let noop = catalog
+        .ensure_subscription("existing-bind".into(), original.clone())
+        .await
+        .unwrap();
+    assert_eq!(noop, bound);
+    let other_owner = Owner::open(&url).await.unwrap();
+    let other = Library::local(other_owner.clone(), "subscriptions");
+    let second = other.catalog();
+    let mut changed = original.config.clone();
+    changed.interval_secs += 11;
+    let (left, right) = tokio::join!(
+        catalog.update_subscription("shared".into(), id.clone(), original.config.clone()),
+        second.update_subscription("shared".into(), id.clone(), changed.clone()),
+    );
+    let (accepted, conflict) = match (left, right) {
+        (Ok(ok), Err(error)) | (Err(error), Ok(ok)) => (ok, error),
+        result => panic!("expected one accepted intent, got {result:?}"),
+    };
+    assert_eq!(conflict.code, ErrorCode::Aborted);
+    assert_eq!(accepted, catalog.subscription(id.clone()).await.unwrap());
+    let second_record = record(&library, PUBLIC_IDENTITY_TYPE, original.external_id.clone()).await;
+    assert_ne!(id, second_record);
+    library
+        .apply(
+            "rename".into(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(id.clone()),
+                title: "Renamed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let state = library.state().await.unwrap();
+    // Both the original bind and the zero-mutation ensure still identify the same
+    // UUID and observed title. They do not try to resolve the now-ambiguous index.
+    for command in ["first-bind", "existing-bind"] {
+        assert_eq!(
+            catalog
+                .ensure_subscription(command.into(), original.clone())
+                .await
+                .unwrap(),
+            bound
+        );
+    }
+    assert_eq!(
+        catalog
+            .update_subscription("shared".into(), id, accepted.subscription.config.clone())
+            .await
+            .unwrap(),
+        accepted
+    );
+    assert_eq!(library.state().await.unwrap(), state);
+    drop(other);
+    other_owner.close().await.unwrap();
     drop(library);
     owner.close().await.unwrap();
 }
