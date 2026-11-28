@@ -661,6 +661,7 @@ async fn source_tree_non_local_step_predicate_forces_full_refresh_and_drops_stal
             data_root: dir.path().join("library"),
             log_filter: "off".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: std::time::Duration::from_secs(30),
                 max_staging_bytes: 8 * 1024 * 1024,
@@ -853,6 +854,7 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
             data_root: dir.path().join("library"),
             log_filter: "off".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: std::time::Duration::from_secs(30),
                 max_staging_bytes: 8 * 1024 * 1024,

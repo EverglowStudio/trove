@@ -187,6 +187,7 @@ impl PreviewFixture {
                 owner.files().unwrap(),
                 cas.directory.path().join("staging"),
                 weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 3_000,
                     call_timeout: WAIT,
                     max_staging_bytes: 1024 * 1024,

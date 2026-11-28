@@ -76,6 +76,7 @@ pub fn mac(root: &Path) -> trove_host::Config {
             data_root: root.to_owned(),
             log_filter: "info".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: WAIT,
                 max_staging_bytes: 16 * 1024 * 1024,

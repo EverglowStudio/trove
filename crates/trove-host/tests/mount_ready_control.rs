@@ -15,6 +15,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<TroveHost>) {
             data_root: temp.path().canonicalize().unwrap().join("library"),
             log_filter: "info".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: Duration::from_secs(30),
                 max_staging_bytes: 1024 * 1024,

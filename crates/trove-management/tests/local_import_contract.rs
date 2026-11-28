@@ -23,7 +23,7 @@ use weft_host_logging::Logging;
 use weft_ingest::jobs::JobStore;
 use weft_ingest::{Config, IngestRuntime};
 use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
-use weft_plugin_sdk::{DiscoverRequest, MAX_CHUNK_BYTES, PLUGIN_SLOTS, ReadRequest};
+use weft_plugin_sdk::{DiscoverRequest, MAX_CHUNK_BYTES, ReadRequest};
 use weft_storage::{
     Store,
     items::{ItemContentKind, ItemMutation, ItemSpaceKey, LocalFileStatus},
@@ -74,6 +74,7 @@ impl Harness {
                 files.clone(),
                 root.join("staging"),
                 Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 3_000,
                     call_timeout: WAIT,
                     max_staging_bytes: 64 * 1024 * 1024,
@@ -555,7 +556,7 @@ async fn running_local_import_cancel_preserves_published_root_and_drains_owned_w
         .await
         .unwrap();
     let mut held_reads = Vec::new();
-    for _ in 0..PLUGIN_SLOTS {
+    for _ in 0..h.host.capacity().per_provider() {
         let mut read = h
             .plugin
             .read(

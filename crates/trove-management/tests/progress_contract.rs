@@ -484,6 +484,7 @@ async fn closed_store_reopen_keeps_durable_job_but_no_fine_grained_progress() {
             files.clone(),
             h.root.path().join("staging"),
             Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: Duration::from_secs(15),
                 max_staging_bytes: 4 * 1024 * 1024,

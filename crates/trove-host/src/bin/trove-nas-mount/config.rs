@@ -54,6 +54,7 @@ impl Config {
                 data_root: self.data_root.clone(),
                 log_filter: self.log_filter.clone(),
                 ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 30_000,
                     call_timeout: Duration::from_secs(3600),
                     max_staging_bytes: self.staging_bytes,

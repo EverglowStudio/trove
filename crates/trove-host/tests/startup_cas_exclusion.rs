@@ -23,6 +23,7 @@ async fn actual_cas_exclusion_rejects_before_fresh_product_schema_and_keeps_type
         let generic = weft_file_host::FileHost::initialize(weft_file_host::Config {
             data_root: root.clone(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: WAIT,
                 max_staging_bytes: 32 * 1024 * 1024,

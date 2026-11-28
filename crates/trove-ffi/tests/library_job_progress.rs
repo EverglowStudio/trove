@@ -24,6 +24,7 @@ async fn write_to_native_progress_stream_latency() {
             data_root: root.path().join("node"),
             log_filter: "warn".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: WAIT,
                 max_staging_bytes: 2 * FRAMES * CHUNK,
@@ -332,6 +333,7 @@ async fn assert_paired_observation(
             data_root: root.join("paired-client"),
             log_filter: "warn".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: Duration::from_secs(20),
                 max_staging_bytes: 2 << 20,

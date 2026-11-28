@@ -292,6 +292,7 @@ async fn run(
         files: weft_file_host::Config {
             data_root: args.data_root,
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 30_000,
                 call_timeout: Duration::from_secs(3600),
                 max_staging_bytes: args.staging_bytes,

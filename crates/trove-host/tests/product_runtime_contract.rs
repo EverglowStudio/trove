@@ -127,6 +127,7 @@ impl Fixture {
                 data_root: self.data.join("library"),
                 log_filter: "info".into(),
                 ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 3_000,
                     call_timeout: Duration::from_secs(30),
                     max_staging_bytes: 16 * 1024 * 1024,
@@ -449,6 +450,7 @@ async fn bad_current_format_references_and_cas_fail_without_repair() {
             data_root: root,
             log_filter: "info".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: Duration::from_secs(30),
                 max_staging_bytes: 16 * 1024 * 1024,

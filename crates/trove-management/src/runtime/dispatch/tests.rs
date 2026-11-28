@@ -40,6 +40,7 @@ impl Fixture {
                 files.clone(),
                 root.path().join("staging"),
                 weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 3000,
                     call_timeout: WAIT,
                     max_staging_bytes: 1 << 20,

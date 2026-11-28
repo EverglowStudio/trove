@@ -517,11 +517,15 @@ impl Harness {
         let route_owner = Owner::open(&url).await.unwrap();
         store.attach_owner(&route_owner);
         store.attach_host_operations(root.path().join("logs"), root.path().join("cas"));
-        let routes = weft_route::attach_routes(&route_owner, None).await.unwrap();
+        let host = Arc::new(Host::new());
+        let routes = weft_route::attach_routes(&route_owner, None, host.capacity())
+            .await
+            .unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));
         let config = Config {
+            provider_capacity: host.capacity(),
             lease_ms: 3000,
             call_timeout: Duration::from_secs(15),
             max_staging_bytes: 4 * 1024 * 1024,
@@ -546,7 +550,6 @@ impl Harness {
             .unwrap(),
         });
         ingest.jobs().set_job_budget(budget);
-        let host = Arc::new(Host::new());
         let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
         let events_path = root.path().join("events.sock");
         let events = tokio::net::UnixListener::bind(&events_path).unwrap();

@@ -416,9 +416,10 @@ impl Harness {
             .tempdir_in("/tmp")
             .unwrap();
         let socket = directory.path().join("plugin.sock");
-        let (started_tx, started) = mpsc::channel(PLUGIN_SLOTS);
-        let (finishing_tx, finishing) = mpsc::channel(PLUGIN_SLOTS);
-        let (reaped_tx, reaped) = mpsc::channel(PLUGIN_SLOTS);
+        let slots = process_slots().expect("valid fixture process capacity");
+        let (started_tx, started) = mpsc::channel(slots);
+        let (finishing_tx, finishing) = mpsc::channel(slots);
+        let (reaped_tx, reaped) = mpsc::channel(slots);
         let provider = Provider(Arc::new(Resources {
             root: directory.path().into(),
             behavior,

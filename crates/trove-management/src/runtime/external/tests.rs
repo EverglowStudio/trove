@@ -24,6 +24,7 @@ async fn close_drains_admitted_cancel_before_the_platform_pool_can_close() {
             files.clone(),
             root.path().join("staging"),
             weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: Duration::from_secs(15),
                 max_staging_bytes: 4 * 1024 * 1024,

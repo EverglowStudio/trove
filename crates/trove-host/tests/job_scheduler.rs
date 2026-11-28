@@ -28,6 +28,7 @@ async fn open(root: &Path, initialize: bool, gate: Option<&Path>) -> std::sync::
             data_root: root.join("library"),
             log_filter: "warn".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 30_000,
                 call_timeout: Duration::from_secs(90),
                 max_staging_bytes: 32 << 20,

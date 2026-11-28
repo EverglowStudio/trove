@@ -82,6 +82,7 @@ impl Fixture {
                 files.clone(),
                 root.path().join("staging"),
                 IngestConfig {
+                    provider_capacity: Default::default(),
                     lease_ms: 3000,
                     call_timeout: Duration::from_secs(15),
                     max_staging_bytes: 4 * 1024 * 1024,

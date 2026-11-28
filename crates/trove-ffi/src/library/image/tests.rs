@@ -31,6 +31,7 @@ impl Fixture {
                 data_root: temporary.path().join("host"),
                 log_filter: "warn".into(),
                 ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 3_000,
                     call_timeout: WAIT,
                     max_staging_bytes: 256 * 1024 * 1024,

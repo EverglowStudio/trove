@@ -26,6 +26,7 @@ fn config(root: &Path) -> Config {
             data_root: root.to_owned(),
             log_filter: "warn".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: Duration::from_secs(240),
                 max_staging_bytes: 256 * 1024 * 1024,

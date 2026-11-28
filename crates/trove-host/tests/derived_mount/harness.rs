@@ -42,6 +42,7 @@ pub fn config(root: &Path) -> Config {
             data_root: root.into(),
             log_filter: "off".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3000,
                 call_timeout: Duration::from_secs(30),
                 max_staging_bytes: 8 * 1024 * 1024,

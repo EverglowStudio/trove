@@ -28,6 +28,7 @@ pub async fn open(root: &Path) -> (Arc<TroveHost>, Arc<TroveLibrary>) {
             data_root: root.to_owned(),
             log_filter: "warn".into(),
             ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
                 lease_ms: 3_000,
                 call_timeout: Duration::from_secs(30),
                 max_staging_bytes: 16 * 1024 * 1024,

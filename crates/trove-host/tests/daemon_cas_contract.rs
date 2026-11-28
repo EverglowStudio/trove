@@ -74,6 +74,7 @@ impl Fixture {
                 data_root: self.root.clone(),
                 log_filter: "off".into(),
                 ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 3_000,
                     call_timeout: WAIT,
                     max_staging_bytes: 8 * 1024 * 1024,

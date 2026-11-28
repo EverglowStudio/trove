@@ -107,6 +107,7 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     let mut ms = ManagementStore::open(&db).await.unwrap();
     ms.attach_owner(&nas);
     let ingest_cfg = weft_ingest::Config {
+        provider_capacity: Default::default(),
         lease_ms: 30_000,
         call_timeout: WAIT,
         max_staging_bytes: 8 * 1024 * 1024,

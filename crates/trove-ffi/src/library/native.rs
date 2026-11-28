@@ -61,6 +61,7 @@ pub async fn open_existing(
                 data_root: PathBuf::from(root),
                 log_filter: "warn".into(),
                 ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
                     lease_ms: 30_000,
                     call_timeout: Duration::from_secs(60),
                     max_staging_bytes: 256 * 1024 * 1024,
