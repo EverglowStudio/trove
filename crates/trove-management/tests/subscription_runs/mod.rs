@@ -286,6 +286,16 @@ async fn contract(database: Option<String>) {
             .into_owned(),
         before
     );
+    let mut move_and_enable = remote.clone();
+    move_and_enable.enabled = true;
+    assert_eq!(
+        client
+            .update_subscription(update(&key, &move_and_enable))
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Aborted
+    );
     let move_to_mac = update(&key, &remote);
     client
         .update_subscription(move_to_mac.clone())

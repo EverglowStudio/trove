@@ -297,7 +297,7 @@ impl Catalog<'_> {
                     "reassignment requires the workspace scheduler and a drained run",
                 ));
             }
-            if previous.enabled || config.enabled {
+            if previous.enabled {
                 return Err(ConnectError::failed_precondition(
                     "pause and drain before changing the execution node",
                 ));
