@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fmt;
 use weft_core::{
     ErrorCode,
-    items::{ItemPredicate, MAX_ITEM_TITLE_BYTES},
+    items::{ItemPredicate, ItemVersion, MAX_ITEM_TITLE_BYTES},
 };
 
 pub const SUMMARY_PROPERTY: &str = "trove:summary";
@@ -220,6 +220,7 @@ fn update_properties(
 impl Catalog<'_> {
     /// Apply the allowlisted JSON envelope to the live File UUID from the
     /// publication receipt. Initialize the catalog before processing a job.
+    /// A concurrent change to the applied version permits one fresh attempt.
     /// The caller may acknowledge the pending projection after this succeeds.
     pub async fn project_publication(
         &self,
@@ -229,34 +230,56 @@ impl Catalog<'_> {
     ) -> Result<(), ConnectError> {
         nonempty(provider, 1024, "publication provider")?;
         let public = PublicMetadata::parse(public_metadata)?;
-        loop {
-            let version = self.library.state().await?.applied_version;
-            let mutations = self
-                .publication_mutations(provider, file_item_id, &public)
-                .await?;
-            if mutations.is_empty() {
-                // Queries above are individually consistent. Only acknowledge
-                // a no-op if their combined snapshot also stayed current.
-                if self.library.state().await?.applied_version == version {
-                    return Ok(());
-                }
-                continue;
-            }
-            // Weft binds command replay to the expected version and mutations.
-            let payload = serde_json::to_vec(&(&version, &mutations))
-                .map_err(|_| ConnectError::internal("invalid publication command"))?;
-            let command = format!("trove:catalog:publication:{}", blake3::hash(&payload));
-            match self.library.apply(command, Some(version), mutations).await {
-                Ok(result) if result.receipt.applied && result.receipt.durable => return Ok(()),
-                Ok(_) => {
-                    return Err(ConnectError::failed_precondition(
-                        "publication was not applied",
-                    ));
-                }
-                Err(error) if error.code == ErrorCode::Aborted => continue,
-                Err(error) => return Err(error),
+        let version = self.library.state().await?.applied_version;
+        let result = self
+            .project_at(provider, file_item_id, &public, version.clone())
+            .await;
+        if let Err(error) = &result
+            && error.code == ErrorCode::Aborted
+        {
+            let current = self.library.state().await?.applied_version;
+            if current != version {
+                return self
+                    .project_at(provider, file_item_id, &public, current)
+                    .await;
             }
         }
+        result
+    }
+
+    async fn project_at(
+        &self,
+        provider: &str,
+        file_item_id: &str,
+        public: &PublicMetadata,
+        version: ItemVersion,
+    ) -> Result<(), ConnectError> {
+        let mutations = self
+            .publication_mutations(provider, file_item_id, public)
+            .await?;
+        if mutations.is_empty() {
+            // Each query has its own snapshot. A no-op requires one consistent version.
+            if self.library.state().await?.applied_version != version {
+                return Err(ConnectError::aborted(
+                    "catalog changed while reading the publication",
+                ));
+            }
+            return Ok(());
+        }
+        // Weft binds command replay to the expected version and mutations.
+        let payload = serde_json::to_vec(&(&version, &mutations))
+            .map_err(|_| ConnectError::internal("invalid publication command"))?;
+        let command = format!("trove:catalog:publication:{}", blake3::hash(&payload));
+        let result = self
+            .library
+            .apply(command, Some(version), mutations)
+            .await?;
+        if !result.receipt.applied || !result.receipt.durable {
+            return Err(ConnectError::failed_precondition(
+                "publication was not applied",
+            ));
+        }
+        Ok(())
     }
 
     async fn publication_mutations(

@@ -1,5 +1,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "catalog_projection/retry.rs"]
+mod retry;
+
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tempfile::tempdir;
