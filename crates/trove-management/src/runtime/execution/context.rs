@@ -70,6 +70,7 @@ impl Preparation {
             state.entered = true;
         }
         current(attempt, stopped)?;
+        attempt.bind_account_ref(self.request.account_id.as_deref())?;
         let mut context =
             account_context(&self.store, &self.plugin_id, &self.request, stopped).await?;
         current(attempt, stopped)?;
