@@ -12,9 +12,9 @@ mod external;
 pub(crate) mod operations;
 mod processing;
 mod progress;
-pub mod subscription_pull;
 #[path = "placement/release/admission.rs"]
 mod release_admission;
+pub mod subscription_pull;
 pub use progress::JobProgressStream;
 
 use crate::{
@@ -34,7 +34,7 @@ use trove_browser_contract::rules::{Declaration, ValidatedDeclaration};
 use trove_core::library::views::{ProviderManifestMetadata, ProviderViewSpec};
 use weft_core::task::Owned;
 use weft_host_logging::Logging;
-use weft_ingest::{IngestRuntime, JobRecord, JobState};
+use weft_ingest::{DownloadAdmission, IngestRuntime, JobRecord, JobState};
 use weft_plugin_host::{Host, PluginHandle, Registration};
 use weft_route::RouteRuntime;
 use weft_storage::Store;
@@ -82,7 +82,7 @@ fn owned_with_job<T: Clone + Send + Sync + 'static>(
     let retain = move |error: Error| {
         let failure = Failure::record(error, operation);
         let mut first = first_failure.lock().expect("management failure");
-        if first.is_none() {
+        if first.is_none() && !storage_exhausted(&failure.cause) {
             *first = Some(failure.clone());
         }
         failure
@@ -129,12 +129,18 @@ impl Admission {
     }
 }
 
-type DownloadAdmission = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 async fn check_download(admit: &Option<DownloadAdmission>) -> Result<()> {
     if let Some(check) = admit.clone() {
-        tokio::task::spawn_blocking(move || check()).await??;
+        tokio::task::spawn_blocking(move || check())
+            .await?
+            .map_err(|error| weft_ingest::Error::DownloadAdmission(Arc::new(error)))?;
     }
     Ok(())
+}
+
+fn storage_exhausted(error: &Error) -> bool {
+    matches!(error, Error::Ingest(weft_ingest::Error::DownloadAdmission(reason))
+        if reason.code == weft_core::ErrorCode::ResourceExhausted)
 }
 
 type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugin>>>;
@@ -639,7 +645,9 @@ impl Management {
         self.ingest.begin_close();
         let result = self.ingest.close().await;
         for execution in executions {
-            if let Err(error) = execution.wait().await {
+            if let Err(error) = execution.wait().await
+                && !storage_exhausted(&error.cause)
+            {
                 let mut failure = self.first_failure.lock().expect("management failure");
                 if failure.is_none() {
                     *failure = Some(error);

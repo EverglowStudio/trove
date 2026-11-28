@@ -25,6 +25,8 @@ pub struct Config {
     pub tls_key_file: PathBuf,
     pub token_file: PathBuf,
     pub management_token_file: Option<PathBuf>,
+    #[serde(default, deserialize_with = "provider_capacity")]
+    pub provider_capacity: weft_ingest::ProviderCapacity,
     pub staging_bytes: u64,
     pub log_filter: String,
     pub routes: Option<Routes>,
@@ -44,6 +46,20 @@ pub struct Lan {
 pub struct Routes {
     pub mihomo_archive: PathBuf,
     pub controller: SocketAddr,
+}
+
+fn provider_capacity<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<weft_ingest::ProviderCapacity, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Limits {
+        global: usize,
+        per_provider: usize,
+    }
+    let limits = Limits::deserialize(decoder)?;
+    weft_ingest::ProviderCapacity::new(limits.global, limits.per_provider)
+        .map_err(serde::de::Error::custom)
 }
 
 impl Config {
@@ -158,6 +174,7 @@ impl Config {
 
     pub fn ingest(&self) -> weft_ingest::Config {
         weft_ingest::Config {
+            provider_capacity: self.provider_capacity,
             lease_ms: 30_000,
             call_timeout: Duration::from_secs(3600),
             max_staging_bytes: self.staging_bytes,

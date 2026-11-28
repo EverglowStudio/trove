@@ -252,7 +252,7 @@ impl Services {
         }
         owner.attach_files(file_store.clone())?;
         self.files = Some(owner.files()?);
-        self.plugins = Some(Arc::new(Host::new()));
+        self.plugins = Some(Arc::new(Host::with_capacity(config.provider_capacity)));
         let weak = Arc::downgrade(owner);
         let completion: weft_ingest::CompletionObserver = Arc::new(move || {
             let owner = weak.clone();
@@ -267,13 +267,18 @@ impl Services {
             })
         });
         let logging = self.logging.as_ref().expect("opened logs");
+        let download_root = layout.root.clone();
+        let volume = config.volume.clone();
+        let admission: weft_ingest::DownloadAdmission =
+            Arc::new(move || volume.admit(&download_root));
         self.ingest = Some(Arc::new(
-            IngestRuntime::open_with_completion(
+            IngestRuntime::open_with_hooks(
                 platform.clone(),
                 self.files.as_ref().expect("attached files").clone(),
                 layout.root.join("staging"),
                 config.ingest(),
-                completion,
+                Some(completion),
+                Some(admission.clone()),
             )
             .with_subscriber(logging.dispatch())
             .await?,
@@ -291,12 +296,10 @@ impl Services {
         } else {
             None
         };
-        let routes = weft_route::attach_routes(owner, engine).await?;
+        let routes = weft_route::attach_routes(owner, engine, config.provider_capacity).await?;
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
         store.attach_host_operations(layout.root.join("logs"), layout.root.join("cas"));
-        let download_root = layout.root.clone();
-        let volume = config.volume.clone();
         self.management = Some(Management::new_with_download_admission(
             store,
             platform.clone(),
@@ -304,11 +307,7 @@ impl Services {
             self.plugins.as_ref().expect("opened plugins").clone(),
             Some(routes),
             logging.clone(),
-            Some(Arc::new(move || {
-                volume
-                    .admit(&download_root)
-                    .map_err(|_| trove_management::Error::Capacity)
-            })),
+            Some(admission),
         ));
         if let Some(manifest) = manifest {
             manifest

@@ -1,6 +1,10 @@
 //! Own submitted start intents across caller cancellation and temporary admission pressure.
 use super::*;
-use std::{collections::BTreeSet, sync::Weak};
+use std::{
+    collections::BTreeSet,
+    ops::Bound::{Excluded, Unbounded},
+    sync::Weak,
+};
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) enum Command {
@@ -14,21 +18,27 @@ pub(super) async fn run(
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<()> {
     let mut pending = BTreeSet::<String>::new();
-    let mut retry = tokio::time::interval(Duration::from_millis(250));
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor = String::new();
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            biased;
             _ = stop.cancelled() => return Ok(()),
             _ = retry.tick(), if !pending.is_empty() => {
                 let Some(manager) = manager.upgrade() else { return Ok(()) };
-                let mut candidates = std::mem::take(&mut pending).into_iter();
-                while let Some(id) = candidates.next() {
+                // Under a common storage shortage, still give a terminal or processing
+                // replay a turn. Bound PG work before returning to the command channel.
+                let low = check_download(&manager.download_admission).await
+                    .is_err_and(|e| storage_exhausted(&e));
+                let batch = if low { 1 } else { 8 };
+                for _ in 0..pending.len().min(batch) {
+                    let id = pending.range::<String, _>((Excluded(&cursor), Unbounded)).next()
+                        .or_else(|| pending.first()).expect("nonempty retry batch").clone();
                     if matches!(manager.admission.lock().expect("management admission").execution_capacity(&id), Err(Error::Capacity)) {
-                        pending.insert(id);
-                        pending.extend(candidates);
                         break;
                     }
+                    cursor.clone_from(&id);
+                    pending.remove(&id);
                     let attempt = async {
                         let binding = manager.store.binding(&id).await?;
                         dispatch(&manager, &binding, None, &mut pending).await
@@ -178,7 +188,7 @@ async fn dispatch(
         .await
     {
         Ok(_) => Ok(()),
-        Err(Error::Capacity) => {
+        Err(e) if matches!(e, Error::Capacity) || storage_exhausted(&e) => {
             pending.insert(id.to_owned());
             Ok(())
         }

@@ -11,7 +11,19 @@ case "$action" in
 esac
 case "$release" in ''|.|..|*[!a-zA-Z0-9._-]*) exit 2 ;; esac
 envfile="releases/$release.env"
+# Compose gives the calling environment precedence over an explicit env file.
+# Release-controlled values must come from the selected file, including rollback.
+unset COMPOSE_PROJECT_NAME NAS_IMAGE PG_IMAGE PG_ROOT CONFIG_ROOT PLUGIN_ROOT INPUT_ROOT VOLUME_ROOT LAN_IP LAN_PORT
 compose() { docker compose --env-file "$envfile" -f compose.yaml "$@"; }
+verified_up() {
+    compose up --wait --wait-timeout 90 || return 1
+    for service in pg nas; do
+        expected=$(compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service") || return 1
+        container=$(compose ps -q "$service") || return 1
+        actual=$(docker inspect --type container --format '{{.State.Running}} {{.Image}}' "$container") || return 1
+        test "$actual" = "true $expected" || return 1
+    done
+}
 images=$(compose config --images)
 test -n "$images"
 for image in $images; do
@@ -27,10 +39,10 @@ if test "$action" = init; then
 fi
 old=
 if test -f current; then old=$(cat current); fi
-if ! compose up --wait --wait-timeout 90; then
+if ! verified_up; then
     if test -n "$old" && test "$old" != "$release"; then
         envfile="releases/$old.env"
-        compose up --wait --wait-timeout 90
+        verified_up
     fi
     exit 1
 fi

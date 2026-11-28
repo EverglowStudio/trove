@@ -206,6 +206,73 @@ async fn assert_full_publication_queries(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_scan_respects_download_admission_and_reuses_the_pending_job() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let probe = ready.clone();
+    let h = Harness::with_hooks(
+        None,
+        None,
+        Default::default(),
+        Some(Arc::new(move || {
+            if probe.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(weft_core::ConnectError::resource_exhausted(
+                    "volume below reserve",
+                ))
+            }
+        })),
+    )
+    .await;
+    let request = h.request().await;
+    let id = request.command_id;
+    let scope = request.heads[0].scope_id;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    client
+        .prepare_scan(wire_request(request, "blocked_read"))
+        .await
+        .unwrap();
+    let rejected = h
+        .management
+        .commit_scan(id, options("blocked_read"))
+        .await
+        .unwrap();
+    let error = rejected.wait().await.unwrap_err();
+    assert_eq!(
+        error.connect_error().code,
+        weft_core::ErrorCode::ResourceExhausted
+    );
+    let pending = h.ingest.jobs().list("trove", "", 2).await.unwrap();
+    let [JobRecord::Full(job)] = pending.as_slice() else {
+        panic!("one pending scan job")
+    };
+    assert_eq!(job.state, JobState::Pending);
+    assert_eq!((job.attempt, job.published_bytes, job.targets), (0, 0, 0));
+    assert_eq!(
+        h.management.store.checkpoint(scope).await.unwrap().revision,
+        0
+    );
+
+    ready.store(true, Ordering::Release);
+    let retry = h
+        .management
+        .commit_scan(id, options("blocked_read"))
+        .await
+        .unwrap();
+    let mut read = read_event(&h, &retry).await;
+    read.write_all(&[1]).await.unwrap();
+    assert_eq!(retry.wait().await.unwrap().state, ScanState::Committed);
+    let completed = h.ingest.jobs().query(&job.request.key).await.unwrap();
+    assert!(matches!(completed, JobRecord::Compacted(_)));
+    assert_eq!(h.finish().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_management_uds_prepare_has_no_ingest_and_commit_saves_complete_tree_before_head()
 {
     let h = Harness::open().await;

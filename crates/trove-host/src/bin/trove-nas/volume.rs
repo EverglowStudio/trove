@@ -70,22 +70,27 @@ impl Volume {
         Ok(())
     }
 
-    pub fn admit(&self, root: &Path) -> Result<()> {
-        self.check_layout(root)?;
-        let stat = statvfs(root).map_err(|e| Error::io("check NAS volume capacity", e.into()))?;
+    pub fn admit(&self, root: &Path) -> std::result::Result<(), weft_core::ConnectError> {
+        self.check_layout(root).map_err(|_| {
+            weft_core::ConnectError::failed_precondition("NAS storage volume mismatch")
+        })?;
+        let stat = statvfs(root)
+            .map_err(|_| weft_core::ConnectError::unavailable("NAS volume capacity unavailable"))?;
         let available = u128::from(stat.blocks_available()) * u128::from(stat.fragment_size());
         let reserve = RESERVE;
         #[cfg(test)]
         let reserve = self.test_reserve.unwrap_or(reserve);
         if available < u128::from(reserve) {
-            return Err(Error::Invalid("NAS volume is below its free space reserve"));
+            return Err(weft_core::ConnectError::resource_exhausted(
+                "NAS volume is below its free space reserve",
+            ));
         }
         Ok(())
     }
 
     pub fn writable(&self, root: &Path) -> Result<()> {
         self.admit(root)?;
-        for path in ["cas/objects", "cas/manifests", "staging"] {
+        for path in ["cas/staging", "cas/objects", "cas/manifests", "staging"] {
             let mut probe = tempfile::tempfile_in(root.join(path))
                 .map_err(|e| Error::io("open NAS storage write probe", e))?;
             probe

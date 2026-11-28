@@ -54,6 +54,18 @@ impl ProgressState {
         });
     }
 
+    pub(super) fn requeue_before_claim(&self) {
+        self.0.send_modify(|projection| {
+            // The next RunHandle owns a fresh sequence. The underlying job still
+            // has its previous durable state, attempt and transfer counters.
+            projection.ingest_sequence = None;
+            projection.value.state = TaskState::Running.into();
+            projection.value.p12_state = IngestState::Unobserved.into();
+            projection.value.stage = Default::default();
+            projection.value.sequence += 1;
+        });
+    }
+
     pub(super) fn draining(&self) {
         self.0.send_if_modified(|projection| {
             if projection.value.state == TaskState::Draining {

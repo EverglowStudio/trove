@@ -4,6 +4,7 @@ use context::Preparation;
 use weft_route::RouteError;
 
 pub(super) struct Control {
+    pub(super) download_admission: Option<DownloadAdmission>,
     pub(super) wait_for_capacity: bool,
     pub(super) shutdown: CancellationToken,
     pub(super) cancel: CancellationToken,
@@ -123,6 +124,7 @@ impl Management {
             progress.restore(record, transfer);
         }
         let control = Control {
+            download_admission: self.download_admission.clone(),
             wait_for_capacity: !explicit_start,
             shutdown: self.stop.clone(),
             cancel: cancel.clone(),
@@ -374,52 +376,67 @@ async fn execute(
         .await;
     }
     // Admission owns its SQL even if cancel or close arrives while it waits.
-    let handle = loop {
+    let mut delay = Duration::from_millis(250);
+    loop {
         match ingest
             .start_with_context(&binding.request.key, plugin.clone(), prepared.callback())
             .await
         {
-            Ok(handle) => break handle,
-            Err(weft_ingest::Error::Capacity) if control.wait_for_capacity => {
-                tokio::select! {
-                    _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
-                    _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            Ok(handle) => {
+                let waiting = async {
+                    tokio::select! { biased;
+                        _ = control.cancel.cancelled() => {
+                            control.progress.draining();
+                            cancel_join(ingest, binding, &handle, prepared).await
+                        },
+                        _ = control.shutdown.cancelled() => {
+                            control.progress.draining();
+                            ingest.begin_close();
+                            prepared.join(&handle).await
+                        }
+                        _ = prepared.revoked() => {
+                            control.progress.draining();
+                            // A concurrent host close keeps its original close/pause
+                            // path instead of submitting a new withdrawal.
+                            if control.shutdown.is_cancelled() {
+                                ingest.begin_close();
+                                prepared.join(&handle).await
+                            } else {
+                                match cancel_join(ingest, binding, &handle, prepared).await {
+                                    Err(error) if !interrupted(&error) => Err(error),
+                                    _ => Err(Error::Route(RouteError::Cancelled)),
+                                }
+                            }
+                        }
+                        result = prepared.join(&handle) => result,
+                    }
+                };
+                let outcome = control.progress.observe(handle.progress(), waiting).await;
+                if !control.wait_for_capacity || !matches!(&outcome, Err(e) if storage_exhausted(e))
+                {
+                    return normalize(ingest, binding, outcome).await;
                 }
+                control.progress.requeue_before_claim();
             }
+            Err(weft_ingest::Error::Capacity) if control.wait_for_capacity => {}
             Err(error) => return normalize(ingest, binding, Err(error.into())).await,
         }
-    };
-    let waiting = async {
-        tokio::select! { biased;
-            _ = control.cancel.cancelled() => {
-                control.progress.draining();
-                cancel_join(ingest, binding, &handle, prepared).await
-            },
-            _ = control.shutdown.cancelled() => {
-                control.progress.draining();
-                ingest.begin_close();
-                prepared.join(&handle).await
+        // A refused pre-claim has released both permits. Keep the same durable
+        // intent and observers, without querying PG while storage remains full.
+        loop {
+            tokio::select! {
+                _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
+                _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
+                _ = tokio::time::sleep(delay) => {}
             }
-            _ = prepared.revoked() => {
-                control.progress.draining();
-                // A concurrent host close keeps its original close/pause
-                // path instead of submitting a new withdrawal.
-                if control.shutdown.is_cancelled() {
-                    ingest.begin_close();
-                    prepared.join(&handle).await
-                } else {
-                    match cancel_join(ingest, binding, &handle, prepared).await {
-                        Err(error) if !interrupted(&error) => Err(error),
-                        _ => Err(Error::Route(RouteError::Cancelled)),
-                    }
-                }
+            delay = (delay * 2).min(Duration::from_secs(4));
+            match check_download(&control.download_admission).await {
+                Ok(()) => break,
+                Err(error) if storage_exhausted(&error) => {}
+                Err(error) => return Err(error),
             }
-            result = prepared.join(&handle) => result,
         }
-    };
-    let outcome = control.progress.observe(handle.progress(), waiting).await;
-    normalize(ingest, binding, outcome).await
+    }
 }
 
 async fn cancel_join(

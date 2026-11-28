@@ -325,7 +325,9 @@ impl Management {
                 .collect::<Vec<_>>()
         };
         for done in pending {
-            if let Err(error) = done.await {
+            if let Err(error) = done.await
+                && !storage_exhausted(&error.cause)
+            {
                 let mut first = self.first_failure.lock().expect("management failure");
                 if first.is_none() {
                     *first = Some(error);

@@ -28,6 +28,7 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
   "tls_key_file": "/srv/trove-p19/private/server-key.pem",
   "token_file": "/srv/trove-p19/private/token",
   "management_token_file": null,
+  "provider_capacity": {"global": 12, "per_provider": 4},
   "staging_bytes": 17179869184,
   "log_filter": "info",
   "writeback": null,
