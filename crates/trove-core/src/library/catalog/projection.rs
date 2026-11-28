@@ -94,15 +94,18 @@ struct PublicMedia {
     mime: Option<String>,
 }
 
-impl PublicMetadata {
-    fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
+/// An envelope whose immutable provider bytes passed strict structural validation.
+pub struct PublicationMetadata(PublicMetadata);
+
+impl PublicationMetadata {
+    pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
         if bytes.len() > MAX_PUBLIC_METADATA_BYTES {
             return Err(ConnectError::invalid_argument(
                 "public metadata exceeds the target size limit",
             ));
         }
         let mut json = serde_json::Deserializer::from_slice(bytes);
-        let mut metadata: Self = object(&mut json)
+        let mut metadata: PublicMetadata = object(&mut json)
             .and_then(|value| json.end().map(|()| value))
             .map_err(|_| ConnectError::invalid_argument("invalid public publication metadata"))?;
         metadata.author.external_id.key()?;
@@ -132,7 +135,7 @@ impl PublicMetadata {
         for tag in &metadata.tags {
             nonempty(tag, MAX_ITEM_TITLE_BYTES, "public tag")?;
         }
-        Ok(metadata)
+        Ok(Self(metadata))
     }
 }
 
@@ -228,11 +231,22 @@ impl Catalog<'_> {
         file_item_id: &str,
         public_metadata: &[u8],
     ) -> Result<(), ConnectError> {
+        let public = PublicationMetadata::parse(public_metadata)?;
+        self.project_metadata(provider, file_item_id, &public).await
+    }
+
+    /// Apply an already parsed envelope. Errors here can depend on live Catalog or storage state.
+    pub async fn project_metadata(
+        &self,
+        provider: &str,
+        file_item_id: &str,
+        public: &PublicationMetadata,
+    ) -> Result<(), ConnectError> {
         nonempty(provider, 1024, "publication provider")?;
-        let public = PublicMetadata::parse(public_metadata)?;
+        let public = &public.0;
         let version = self.library.state().await?.applied_version;
         let result = self
-            .project_at(provider, file_item_id, &public, version.clone())
+            .project_at(provider, file_item_id, public, version.clone())
             .await;
         if let Err(error) = &result
             && error.code == ErrorCode::Aborted
@@ -240,7 +254,7 @@ impl Catalog<'_> {
             let current = self.library.state().await?.applied_version;
             if current != version {
                 return self
-                    .project_at(provider, file_item_id, &public, current)
+                    .project_at(provider, file_item_id, public, current)
                     .await;
             }
         }

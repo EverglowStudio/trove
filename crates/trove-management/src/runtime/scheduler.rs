@@ -6,11 +6,12 @@ use crate::store::{
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
+use trove_core::library::catalog::projection::PublicationMetadata;
 use weft_ingest::jobs::{FailureKind, JobKey as DurableKey, JobSnapshot};
 
 pub(crate) fn now_ms() -> i64 {
@@ -19,6 +20,67 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
+}
+
+enum Activity {
+    Checking,
+    // The first invalid, unacknowledged target of this completed command is immutable.
+    InvalidEnvelope(BlockedCommand),
+}
+
+fn release_replaced_commands(
+    active: &mut BTreeMap<String, Activity>,
+    due: &BTreeMap<String, Option<String>>,
+    scan_complete: bool,
+) {
+    active.retain(|id, activity| match activity {
+        Activity::Checking => true,
+        Activity::InvalidEnvelope(blocked) => match due.get(id) {
+            Some(current) => current.as_ref() == Some(&blocked.command_id),
+            None => !scan_complete, // An incomplete scan cannot evict an unseen command.
+        },
+    });
+}
+
+struct BlockedCommand {
+    command_id: String,
+    pending_status: Option<i32>,
+}
+
+impl BlockedCommand {
+    async fn record_pending_status(&mut self, store: &ManagementStore) {
+        if let Some(code) = self.pending_status {
+            match record_projection_error(store, &self.command_id, code).await {
+                Ok(()) => self.pending_status = None,
+                Err(error) => {
+                    Failure::record(error, "record_projection_error");
+                }
+            }
+        }
+    }
+}
+
+async fn record_projection_error(store: &ManagementStore, command: &str, code: i32) -> Result<()> {
+    runs::Entity::update_many()
+        .col_expr(runs::Column::State, Expr::val("projecting"))
+        .col_expr(runs::Column::Error, Expr::val(code))
+        .col_expr(runs::Column::Failed, Expr::val(1i64))
+        .filter(runs::Column::CommandId.eq(command))
+        .filter(runs::Column::FinishedAtMs.is_null())
+        .exec(&store.connection)
+        .await?;
+    Ok(())
+}
+
+enum ProjectionFailure {
+    InvalidEnvelope(weft_core::ConnectError),
+    Retry(Error),
+}
+
+impl<E: Into<Error>> From<E> for ProjectionFailure {
+    fn from(error: E) -> Self {
+        Self::Retry(error.into())
+    }
 }
 
 impl Management {
@@ -34,7 +96,7 @@ impl Management {
         let task = owned(
             async move {
                 let mut pending = JoinSet::new();
-                let mut active = BTreeSet::new();
+                let mut active = BTreeMap::new();
                 let mut catalog_version = None;
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -43,8 +105,14 @@ impl Management {
                         _=stop.cancelled()=>break,
                         Some(joined)=pending.join_next(),if !pending.is_empty()=>{
                             let (id,result) = joined.map_err(Error::from)?;
-                            active.remove(&id);
-                            if let Err(error)=result {Failure::record(error,"check_subscription");}
+                            match result {
+                                Ok(Some(command)) => { active.insert(id, Activity::InvalidEnvelope(command)); }
+                                Ok(None) => { active.remove(&id); }
+                                Err(error) => {
+                                    active.remove(&id);
+                                    Failure::record(error, "check_subscription");
+                                }
+                            }
                             continue;
                         }
                         _=timer.tick()=>{},
@@ -60,7 +128,7 @@ impl Management {
                     let Ok(library) = store.library(&workspace) else {
                         continue;
                     };
-                    let mut due = Vec::new();
+                    let mut due = BTreeMap::new();
                     let refreshed = async {
                         if catalog_version.is_none() {
                             library
@@ -106,6 +174,7 @@ impl Management {
                             let page = states::Entity::find()
                                 .select_only()
                                 .column(states::Column::SubscriptionItemId)
+                                .column(states::Column::ActiveCommandId)
                                 .filter(states::Column::WorkspaceId.eq(&workspace))
                                 .filter(states::Column::SubscriptionItemId.gt(&after))
                                 .filter(
@@ -116,33 +185,43 @@ impl Management {
                                 )
                                 .order_by_asc(states::Column::SubscriptionItemId)
                                 .limit(u64::from(store::MAX_PAGE))
-                                .into_tuple::<String>()
+                                .into_tuple::<(String, Option<String>)>()
                                 .all(&store.connection)
                                 .await?;
                             let Some(last) = page.last() else {
                                 break;
                             };
-                            after = last.clone();
+                            after = last.0.clone();
                             due.extend(page);
                         }
                         Ok::<_, Error>(())
                     }
                     .await;
+                    release_replaced_commands(&mut active, &due, refreshed.is_ok());
                     if let Err(error) = refreshed {
                         Failure::record(error, "load_subscription_schedule");
                     }
-                    for id in due {
-                        if active.insert(id.clone()) {
-                            let workspace = workspace.clone();
-                            let manager = manager.clone();
-                            let dispatch = manager.dispatch();
-                            pending.spawn(
-                                async move {
-                                    let result = manager.check_subscription(&workspace, &id).await;
-                                    (id, result)
+                    for id in due.into_keys() {
+                        match active.entry(id.clone()) {
+                            Entry::Occupied(mut entry) => {
+                                if let Activity::InvalidEnvelope(blocked) = entry.get_mut() {
+                                    blocked.record_pending_status(&store).await;
                                 }
-                                .with_subscriber(dispatch),
-                            );
+                            }
+                            Entry::Vacant(entry) => {
+                                entry.insert(Activity::Checking);
+                                let workspace = workspace.clone();
+                                let manager = manager.clone();
+                                let dispatch = manager.dispatch();
+                                pending.spawn(
+                                    async move {
+                                        let result =
+                                            manager.check_subscription(&workspace, &id).await;
+                                        (id, result)
+                                    }
+                                    .with_subscriber(dispatch),
+                                );
+                            }
                         }
                     }
                 }
@@ -254,12 +333,16 @@ impl Management {
         }
     }
 
-    async fn check_subscription(&self, workspace: &str, id: &str) -> Result<()> {
+    async fn check_subscription(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<BlockedCommand>> {
         let library = self.store.library(workspace)?;
         let (item, run) = {
             let _gate = self.store.subscription_gate.lock().await;
             if self.stop.is_cancelled() {
-                return Ok(());
+                return Ok(None);
             }
             let item = library
                 .catalog()
@@ -273,7 +356,7 @@ impl Management {
                 .await?;
             if state.paused_reason.as_deref() == Some("credentials") {
                 if !self.check_credential_pause(&item, &state, now).await? {
-                    return Ok(());
+                    return Ok(None);
                 }
                 state = states::Entity::find_by_id(id)
                     .one(&self.store.connection)
@@ -287,11 +370,11 @@ impl Management {
                     .ok_or(Error::Schema)?
             } else {
                 if state.next_check_at_ms.is_none_or(|due| due > now) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let plugin = match self.plugin(&item.subscription.source_provider).await {
                     Ok(p) => p,
-                    Err(Error::NotFound) => return Ok(()),
+                    Err(Error::NotFound) => return Ok(None),
                     Err(e) => return Err(e),
                 };
                 let Some(run) = self
@@ -299,7 +382,7 @@ impl Management {
                     .admit_subscription(workspace, &item, &plugin.manifest().artifact, now)
                     .await?
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
                 run
@@ -334,10 +417,10 @@ impl Management {
                 ) || (job.state == JobState::Failed && run.state == "retrying"))
             {
                 if run.execution_node_id != self.store.node_id {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if self.stop.is_cancelled() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let binding = self.store.binding(&run.command_id).await?;
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
@@ -346,7 +429,7 @@ impl Management {
                     .await
                 {
                     Ok(execution) => execution,
-                    Err(Error::Capacity | Error::NotFound) => return Ok(()),
+                    Err(Error::Capacity | Error::NotFound) => return Ok(None),
                     Err(e) => return Err(e),
                 };
                 if let Err(e) = execution.wait().await {
@@ -354,7 +437,7 @@ impl Management {
                     failure = Some(subscription_error_code(&e.cause));
                 }
                 if self.stop.is_cancelled() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 record = self.ingest.jobs().query(&key).await?;
             }
@@ -365,21 +448,29 @@ impl Management {
             let discovered = job.targets.saturating_sub(1).saturating_add(skipped);
             let published = job.published_files;
             if job.state == JobState::Completed {
-                if let Err(error) = self.project_subscription(&library, &key, &job).await {
+                if let Err(failure) = self.project_subscription(&library, &key, &job).await {
+                    let (error, invalid_envelope) = match failure {
+                        ProjectionFailure::InvalidEnvelope(error) => {
+                            (super::subscriptions::catalog_error(error), true)
+                        }
+                        ProjectionFailure::Retry(error) => (error, false),
+                    };
                     let code = error.code().grpc_code() as i32;
-                    if run.state != "projecting" || run.error != Some(code) {
-                        runs::Entity::update_many()
-                            .col_expr(runs::Column::State, Expr::val("projecting"))
-                            .col_expr(runs::Column::Error, Expr::val(code))
-                            .col_expr(runs::Column::Failed, Expr::val(1i64))
-                            .filter(runs::Column::CommandId.eq(&run.command_id))
-                            .filter(runs::Column::FinishedAtMs.is_null())
-                            .exec(&self.store.connection)
-                            .await?;
+                    let status_changed = run.state != "projecting" || run.error != Some(code);
+                    let mut blocked = invalid_envelope.then(|| BlockedCommand {
+                        command_id: run.command_id.clone(),
+                        pending_status: status_changed.then_some(code),
+                    });
+                    if status_changed {
+                        if let Some(blocked) = &mut blocked {
+                            blocked.record_pending_status(&self.store).await;
+                        } else {
+                            record_projection_error(&self.store, &run.command_id, code).await?;
+                        }
                         let failure = Failure::record(error, "subscription_projection");
                         tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%failure.id,error_code=code,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
                     }
-                    return Ok(());
+                    return Ok(blocked);
                 }
                 let retry = storage::runtime_wire(
                     &states::Entity::find_by_id(id)
@@ -465,7 +556,7 @@ impl Management {
                 out.published = published;
                 out
             } else {
-                return Ok(());
+                return Ok(None);
             }
         };
         let _gate = self.store.subscription_gate.lock().await;
@@ -490,7 +581,7 @@ impl Management {
             .remove(&run.command_id);
         tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=stage as i32,"subscription finished");
         self.wake_subscription_scheduler();
-        Ok(())
+        Ok(None)
     }
 
     async fn project_subscription(
@@ -498,7 +589,7 @@ impl Management {
         library: &trove_core::library::Library,
         key: &DurableKey,
         job: &JobSnapshot,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ProjectionFailure> {
         loop {
             let files = self
                 .ingest
@@ -511,13 +602,12 @@ impl Management {
             for file in files {
                 let receipt = file.publication.ok_or(Error::Schema)?;
                 if !file.source.public_metadata.is_empty() {
+                    tracing::trace!(job_id=%key.command_id,target_key=%file.key,"checking pending publication");
+                    let public = PublicationMetadata::parse(&file.source.public_metadata)
+                        .map_err(ProjectionFailure::InvalidEnvelope)?;
                     library
                         .catalog()
-                        .project_publication(
-                            &job.request.plugin_id,
-                            &receipt.object.item_id,
-                            &file.source.public_metadata,
-                        )
+                        .project_metadata(&job.request.plugin_id, &receipt.object.item_id, &public)
                         .await
                         .map_err(super::subscriptions::catalog_error)?;
                 }
@@ -549,5 +639,42 @@ fn failure_outcome(code: connectrpc::ErrorCode, credentials: Option<i64>) -> Run
         error: Some(code),
         paused_credential_revision: credentials,
         fulfilled: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releases_replaced_commands_and_keeps_unseen_rows_until_a_complete_scan() {
+        let blocked = || {
+            Activity::InvalidEnvelope(BlockedCommand {
+                command_id: "first".into(),
+                pending_status: None,
+            })
+        };
+        let mut active = BTreeMap::from([
+            ("same".into(), blocked()),
+            ("replaced".into(), blocked()),
+            ("cleared".into(), blocked()),
+            ("unseen".into(), blocked()),
+            ("worker".into(), Activity::Checking),
+        ]);
+        let due = BTreeMap::from([
+            ("same".into(), Some("first".into())),
+            ("replaced".into(), Some("second".into())),
+            ("cleared".into(), None),
+        ]);
+        release_replaced_commands(&mut active, &due, false);
+        assert_eq!(
+            active.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["same", "unseen", "worker"]
+        );
+        release_replaced_commands(&mut active, &due, true);
+        assert_eq!(
+            active.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["same", "worker"]
+        );
     }
 }
