@@ -897,3 +897,6 @@ async fn candidate_fixture_verify() {
         &serde_json::to_vec(&evidence).unwrap(),
     );
 }
+
+#[path = "candidate_batch_tests.rs"]
+mod batch_capacity;

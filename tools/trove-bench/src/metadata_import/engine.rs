@@ -368,15 +368,14 @@ mod batching {
                 scope,
                 through: None,
                 command_id: format!("{COMMAND_PREFIX}{}", "0".repeat(64)),
-                expected_version: None::<ItemVersion>,
+                expected_version: None,
                 mutations: vec![super::mapping::initial_property_registers()],
                 records: Vec::new(),
             };
-            let empty_bytes = command_len(&pending)?;
             Ok(Self {
                 pending,
                 samples: Vec::new(),
-                empty_bytes,
+                empty_bytes: 0,
                 mutation_bytes: 0,
                 target,
                 identities: BTreeSet::new(),
@@ -401,7 +400,17 @@ mod batching {
 
         /// Return an unqueued plan when the current batch must be flushed. Re-adding it
         /// starts with a fresh unique temp ID, and measures that actual encoding again.
-        pub fn try_push(&mut self, mut plan: Planned) -> Result<Option<Planned>> {
+        pub fn try_push(
+            &mut self,
+            mut plan: Planned,
+            frontier: Option<&ItemVersion>,
+        ) -> Result<Option<Planned>> {
+            if self.is_empty() {
+                // A preceding flush or a bound Item can advance the frontier after
+                // this batch is allocated. Pin the actual precondition on first use.
+                self.pending.expected_version = frontier.cloned();
+                self.empty_bytes = command_len(&self.pending)?;
+            }
             if self.contains(
                 &plan.record.phase,
                 &plan.record.source_table,
@@ -930,9 +939,8 @@ impl Engine<'_> {
             }
             return Ok(());
         }
-        let (mut pending, samples) = batch.take()?;
+        let (pending, samples) = batch.take()?;
         if let Some(candidate) = self.candidate {
-            pending.expected_version = candidate.frontier.borrow().clone();
             // Recheck new File revisions after a stop between importer sessions.
             candidate
                 .check_new_files(self.library, pending.record_mutations()?)
@@ -1039,9 +1047,13 @@ impl Engine<'_> {
         report: &mut TableReport,
         metrics: &mut BatchMetrics,
     ) -> Result<()> {
-        if let Some(plan) = batch.try_push(plan)? {
+        let push = |batch: &mut Batch, plan| match self.candidate {
+            Some(candidate) => batch.try_push(plan, candidate.frontier.borrow().as_ref()),
+            None => batch.try_push(plan, None),
+        };
+        if let Some(plan) = push(batch, plan)? {
             self.flush(batch, report, metrics).await?;
-            if batch.try_push(plan)?.is_some() {
+            if push(batch, plan)?.is_some() {
                 return Err(Failure("command_capacity"));
             }
         }

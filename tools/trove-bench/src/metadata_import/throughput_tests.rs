@@ -591,7 +591,7 @@ async fn complete_command_bytes_flush_before_mutation_target_and_reject_oversize
         };
         properties.insert("test:padding".into(), json!("x".repeat(12 * 1024)));
         let plan = Planned::new(&row, "entity", mutation, false).unwrap();
-        if batch.try_push(plan).unwrap().is_some() {
+        if batch.try_push(plan, None).unwrap().is_some() {
             break;
         }
         count += 1;
@@ -687,9 +687,9 @@ async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefi
             {
                 let mut batch = Batch::new(scope.clone(), small.batch_target).unwrap();
                 for plan in plans {
-                    if let Some(plan) = batch.try_push(plan).unwrap() {
+                    if let Some(plan) = batch.try_push(plan, None).unwrap() {
                         commands.push(batch.take().unwrap().0.command_id);
-                        assert!(batch.try_push(plan).unwrap().is_none());
+                        assert!(batch.try_push(plan, None).unwrap().is_none());
                     }
                 }
                 if let Some(marker) = marker {
@@ -700,9 +700,9 @@ async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefi
         }
         let mut tail = Batch::new(scope.clone(), small.batch_target).unwrap();
         for plan in window.drain() {
-            if let Some(plan) = tail.try_push(plan).unwrap() {
+            if let Some(plan) = tail.try_push(plan, None).unwrap() {
                 commands.push(tail.take().unwrap().0.command_id);
-                assert!(tail.try_push(plan).unwrap().is_none());
+                assert!(tail.try_push(plan, None).unwrap().is_none());
             }
         }
         if !tail.is_empty() {
@@ -723,7 +723,7 @@ async fn reordered_edge_window_replays_pending_before_advancing_the_source_prefi
     }
     let mut first = Batch::new(scope.clone(), 16).unwrap();
     for plan in window.drain().take(16) {
-        assert!(first.try_push(plan).unwrap().is_none());
+        assert!(first.try_push(plan, None).unwrap().is_none());
     }
     let (pending, _) = first.take().unwrap();
     assert!(pending.through.is_none());
