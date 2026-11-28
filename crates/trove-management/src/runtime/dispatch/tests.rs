@@ -29,18 +29,20 @@ impl Fixture {
         let owner = Owner::open(&url).await.unwrap();
         let mut store = ManagementStore::open(&platform).await.unwrap();
         store.attach_owner(&owner);
-        let routes = weft_route::attach_routes(&owner, None).await.unwrap();
+        let host = Arc::new(Host::new());
+        let routes = weft_route::attach_routes(&owner, None, host.capacity())
+            .await
+            .unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));
-        let host = Arc::new(Host::new());
         let ingest = Arc::new(
             IngestRuntime::open(
                 platform.clone(),
                 files.clone(),
                 root.path().join("staging"),
                 weft_ingest::Config {
-                    provider_capacity: Default::default(),
+                    provider_capacity: host.capacity(),
                     lease_ms: 3000,
                     call_timeout: WAIT,
                     max_staging_bytes: 1 << 20,
