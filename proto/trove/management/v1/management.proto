@@ -45,6 +45,11 @@ message PutSubscriptionBackfillRequest {
   SubscriptionKey key = 1; string window_id = 2; bytes after = 3; bytes through = 4;
   bool dry_run = 5; uint64 expected_revision = 6;
 }
+// Seed only a disabled, drained subscription before its first run. Replaying
+// identical seed material is idempotent. Keys and checkpoints stay node-local.
+message SeedSubscriptionRuntimeRequest {
+  SubscriptionKey key = 1; bytes checkpoint = 2; repeated string retry_keys = 3; repeated string skip_keys = 4;
+}
 message SubscriptionHistoryRequest { SubscriptionKey key = 1; string after = 2; uint32 limit = 3; }
 message SubscriptionRun {
   string command_id = 1; int64 started_at_ms = 2; optional int64 finished_at_ms = 3;
@@ -645,6 +650,7 @@ service ManagementService {
   rpc GetSubscription(SubscriptionKey) returns (SubscriptionEntry);
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (SubscriptionEntries);
   rpc PutSubscriptionBackfill(PutSubscriptionBackfillRequest) returns (SubscriptionEntry);
+  rpc SeedSubscriptionRuntime(SeedSubscriptionRuntimeRequest) returns (SubscriptionEntry);
   rpc ListSubscriptionRuns(SubscriptionHistoryRequest) returns (SubscriptionHistory);
 
   rpc Mutate(Mutation) returns (Receipt);
