@@ -4659,6 +4659,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reqwest",
+ "rustix",
  "sea-orm",
  "serde",
  "serde_json",

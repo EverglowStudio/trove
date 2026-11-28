@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use connectrpc::{client::ClientTransport, http_body::Body};
 use std::{
     future::Future,
     io::{self, Read, Write},
@@ -10,6 +11,8 @@ use trove_management::{api::*, rpc};
 mod browser_credentials;
 #[path = "cli/catalog.rs"]
 mod catalog;
+#[path = "cli/connection.rs"]
+mod connection;
 #[path = "cli/progress.rs"]
 mod progress;
 
@@ -19,11 +22,8 @@ mod progress;
     about = "通过类型化 Connect 管理 Trove；JSON 结果写 stdout"
 )]
 struct Cli {
-    #[arg(
-        long,
-        help = "宿主私有 Unix socket；catalog 使用 platform.sock，管理命令使用 management.sock"
-    )]
-    socket: PathBuf,
+    #[command(flatten)]
+    connection: connection::Connection,
     #[command(subcommand)]
     command: Command,
 }
@@ -566,17 +566,78 @@ fn report_failure(error: &Failure) {
     }
 }
 async fn run(cli: Cli) -> Result<(), Failure> {
-    if let Command::Catalog(args) = cli.command {
-        return catalog::run(cli.socket, args).await;
+    match cli.command {
+        Command::Catalog(args) => {
+            catalog::run(cli.connection.local_socket()?.to_owned(), args).await
+        }
+        Command::Credential(CredentialCommand::Browser {
+            account_id,
+            extension_origin,
+            page_url,
+            browser_id,
+            tab_id,
+            native_directory,
+        }) => {
+            let client = rpc::connect(cli.connection.local_socket()?).await?;
+            let directory = match native_directory {
+                Some(directory) => directory,
+                None => trove_browser_helper::native::default_directory().map_err(|error| {
+                    Failure::Browser(trove_management::browser_credentials::Error::Native(error))
+                })?,
+            };
+            browser_credentials::run(
+                client,
+                trove_management::browser_credentials::NativeConfig {
+                    account_id,
+                    extension_origin,
+                    directory,
+                    page_url,
+                    selected: trove_browser_helper::native::Selection { browser_id, tab_id },
+                },
+            )
+            .await
+        }
+        Command::Credential(CredentialCommand::BrowserManual {
+            account_id,
+            extension_origin,
+            connection_file,
+        }) => {
+            let client = rpc::connect(cli.connection.local_socket()?).await?;
+            browser_credentials::run_manual(client, account_id, extension_origin, connection_file)
+                .await
+        }
+        command => {
+            if let Some(socket) = cli.connection.socket.as_deref() {
+                return run_management(rpc::connect(socket).await?, command).await;
+            }
+            if matches!(
+                command,
+                Command::Credential(CredentialCommand::Private(_) | CredentialCommand::Watch(_))
+            ) {
+                return Err(connection::LOCAL_ONLY);
+            }
+            run_management(cli.connection.remote_client()?, command).await
+        }
     }
-    let client = rpc::connect(cli.socket).await?;
+}
+
+async fn run_management<T>(
+    client: ManagementServiceClient<T>,
+    command: Command,
+) -> Result<(), Failure>
+where
+    T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display> + Unpin>,
+{
     macro_rules! call {
         ($method:ident, $request:expr) => {
             output(&client.$method($request).await?.into_owned())
         };
     }
-    match cli.command {
-        Command::Catalog(_) => unreachable!("catalog dispatched through the platform Client"),
+    match command {
+        Command::Catalog(_)
+        | Command::Credential(
+            CredentialCommand::Browser { .. } | CredentialCommand::BrowserManual { .. },
+        ) => Err(connection::LOCAL_ONLY),
         Command::Query(QueryCommand::Page { stdin: _ }) => {
             let request = decode_page_query(&stdin_bytes(1024 * 1024)?)?;
             let command_id = request.command_id.clone();
@@ -856,40 +917,6 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             output(
                 &serde_json::json!({"event": "browser_watch_configuration_status", "bindings": bindings}),
             )
-        }
-        Command::Credential(CredentialCommand::Browser {
-            account_id,
-            extension_origin,
-            page_url,
-            browser_id,
-            tab_id,
-            native_directory,
-        }) => {
-            let directory = match native_directory {
-                Some(directory) => directory,
-                None => trove_browser_helper::native::default_directory().map_err(|error| {
-                    Failure::Browser(trove_management::browser_credentials::Error::Native(error))
-                })?,
-            };
-            browser_credentials::run(
-                client,
-                trove_management::browser_credentials::NativeConfig {
-                    account_id,
-                    extension_origin,
-                    directory,
-                    page_url,
-                    selected: trove_browser_helper::native::Selection { browser_id, tab_id },
-                },
-            )
-            .await
-        }
-        Command::Credential(CredentialCommand::BrowserManual {
-            account_id,
-            extension_origin,
-            connection_file,
-        }) => {
-            browser_credentials::run_manual(client, account_id, extension_origin, connection_file)
-                .await
         }
         Command::Credential(CredentialCommand::PrepareBrowser { account_id }) => call!(
             prepare_browser_credential,
@@ -1272,7 +1299,13 @@ fn same_query_failure(
             .all(|(a, b)| a.type_url == b.type_url && a.value == b.value && a.debug == b.debug)
 }
 
-async fn start_capture(client: &rpc::UnixClient, request: Start) -> Result<(), Failure> {
+async fn start_capture<T>(
+    client: &ManagementServiceClient<T>,
+    request: Start,
+) -> Result<(), Failure>
+where
+    T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display>>,
+{
     let command_id = request.command_id.clone();
     let running = client.start_job(request);
     tokio::pin!(running);

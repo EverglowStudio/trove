@@ -1,6 +1,12 @@
 use super::*;
 
-pub(super) async fn observe(client: &rpc::UnixClient, command_id: String) -> Result<(), Failure> {
+pub(super) async fn observe<T>(
+    client: &ManagementServiceClient<T>,
+    command_id: String,
+) -> Result<(), Failure>
+where
+    T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display> + Unpin>,
+{
     let key = JobKey {
         command_id,
         ..Default::default()

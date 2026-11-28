@@ -10,6 +10,25 @@ The native implementation is Unix-only; non-Unix targets retain the generated
 protocol types. Weft, Connect and UniFFI dependencies use the repository's fixed
 Weft source; central assembly owns the pin and lockfile.
 
+## Remote Management CLI
+
+Use the NAS HTTPS endpoint and two distinct token files owned by the invoking
+user with mode `0600`. Each file contains its raw token and may end in one LF
+or CRLF. The CLI reads the opened regular file and rejects symbolic links.
+
+```sh
+trove --remote https://nas.example:8787 \
+  --library-token-file /private/library-token \
+  --management-token-file /private/management-token \
+  --trusted-cert-file /private/nas-ca.pem job list
+```
+
+The client verifies the certificate chain and the endpoint name. Supplying a
+PEM selects its trust roots. Omitting the option uses Weft's bundled public CA
+roots. Management subcommands keep their usual stdin, JSON output and exit
+status. Catalog, native browser sign-in, browser-watch configuration and private
+account grants require the appropriate local `--socket`.
+
 ## Explicit plugin environment
 
 `PluginRegistration.env` is a string map copied to the existing Host

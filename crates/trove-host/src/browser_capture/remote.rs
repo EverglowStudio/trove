@@ -6,21 +6,23 @@ mod worker;
 use super::*;
 use std::{future::Future, time::Duration};
 use tokio::sync::mpsc;
-use trove_management::api::{self, ManagementServiceClient, Mapping};
+use trove_management::{
+    api::{self, ManagementServiceClient, Mapping},
+    remote::RemoteAuthorization,
+};
 use weft_core::{client::Client, peer::PeerScope, transport::Transport};
 
-const MANAGEMENT_HEADER: &str = "x-trove-management";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Host-only, ephemeral authorization. Never put this in an extension/FFI DTO.
 /// Intentionally has no Debug/Serialize or secret accessor.
 pub struct RemoteConfig {
     capture: Config,
-    management: http::HeaderValue,
+    management: RemoteAuthorization,
 }
 impl RemoteConfig {
     pub fn new(capture: Config, management_token: &str) -> Result<Self> {
-        let management = management_header(management_token)?;
+        let management = RemoteAuthorization::new(management_token).map_err(Error::Invalid)?;
         Ok(Self {
             capture,
             management,
@@ -28,58 +30,14 @@ impl RemoteConfig {
     }
 }
 
-fn management_header(management_token: &str) -> Result<http::HeaderValue> {
-    weft_core::lan::AccessConfig::new(management_token)
-        .map_err(|_| Error::Invalid("invalid NAS management authorization"))?;
-    let token = management_token
-        .strip_suffix("\r\n")
-        .or_else(|| management_token.strip_suffix('\n'))
-        .unwrap_or(management_token);
-    let mut management = http::HeaderValue::from_str(token)
-        .map_err(|_| Error::Invalid("invalid NAS management authorization"))?;
-    management.set_sensitive(true);
-    Ok(management)
-}
-
 /// Open scoped observation on an explicitly authorized paired Library connection.
 pub fn paired_management_client(
     client: &Client,
     management_token: &str,
 ) -> Result<ManagementServiceClient<Transport>> {
-    management_client(client, management_header(management_token)?)
-}
-
-fn management_client(
-    client: &Client,
-    management: http::HeaderValue,
-) -> Result<ManagementServiceClient<Transport>> {
-    let (transport, library_config) = client.connection().ok_or(Error::Invalid(
-        "remote capture requires a direct NAS connection",
-    ))?;
-    if !matches!(&transport, Transport::Http(_))
-        || library_config.base_uri().scheme_str() != Some("https")
-        || !library_config
-            .default_headers()
-            .contains_key("authorization")
-        || library_config
-            .default_headers()
-            .contains_key(MANAGEMENT_HEADER)
-        || library_config.default_headers().contains_key("x-weft-pair")
-        || library_config
-            .default_headers()
-            .contains_key("x-weft-remote")
-    {
-        return Err(Error::Invalid(
-            "remote capture requires a direct authenticated TLS Library client",
-        ));
-    }
-    // Append only to this fresh Management config; leave TLS, Library bearer
-    // and the borrowed Client unchanged. Forwarding is never stripped.
-    let management_config = library_config
-        .with_default_header(MANAGEMENT_HEADER, management)
-        .with_default_max_message_size(trove_management::rpc::MAX_CONTROL_BYTES * 2)
-        .with_default_element_memory_limit(trove_management::rpc::MAX_CONTROL_BYTES * 4);
-    Ok(ManagementServiceClient::new(transport, management_config))
+    RemoteAuthorization::new(management_token)
+        .and_then(|authorization| authorization.connect(client))
+        .map_err(Error::Invalid)
 }
 
 /// One cancellable workspace-scoped subscription shared by capture and native FFI.
@@ -234,7 +192,7 @@ impl Remote {
         state: watch::Sender<Snapshot>,
     ) -> Result<Self> {
         super::dispatch::validate_destination(&config.capture.destination)?;
-        let rpc = management_client(&client, config.management.clone())?;
+        let rpc = config.management.connect(&client).map_err(Error::Invalid)?;
         let destination = config.capture.destination.clone();
         let peer = bounded(
             &client,
