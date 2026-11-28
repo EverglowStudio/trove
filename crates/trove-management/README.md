@@ -418,9 +418,9 @@ changes wake that owner's observers without starting another worker or pool.
 | Native entry | Contract |
 | --- | --- |
 | `management.store.mutate(api::Mutation)` | Canonical nonnil UUID identities; create at revision zero, otherwise exact revision. Same command/input returns its original receipt; changed input conflicts. |
-| `get`, `lookup_remote`, `list`, `changes` | Fixed account/source/subscription/association records, provider remote-identity lookup and live keyset pages of 1–128 records. |
+| `get`, `lookup_remote`, `list`, `changes` | Account and one-time Source records, provider remote-identity lookup and live keyset pages of 1–128 records. |
 | `put_credential`, `resolve_credential`, `restore_credential`, `delete_credential`, `credential_state` | Same-database private projection with exact local revision and command UUID. Content changes advance revision; canonical no-ops do not. Public status contains phase/sync metadata, never the bounded 64 KiB payload. |
-| `submit(api::Submit)` | Commits the product source/association intent, ingest job and start policy in one transaction. Omitted `start` means true. Use false to defer dispatch until Start supplies its route and account. |
+| `submit(api::Submit)` | Commits the one-time Source intent, ingest job and start policy in one transaction. Omitted `start` means true. Use false to defer dispatch until Start supplies its route and account. |
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
 | `Execution::wait`, `wait`, `job`, `jobs`, `pause`, `cancel` | Real weft-ingest attempts/states. Each execution has its own cancellation signal, including credential/route waits. A delayed weft-ingest submit is drained and durably withdrawn before cancellation completes; observers share its final result. A wait with no local execution cannot turn a pending job into success. |
 | `mappings(api::MappingPage)` | Pages weft-ingest's durable target results. Reports only published Item IDs and their primary Entry/parent mapping; additional parents use the existing Item `parents` API. No second publication catalog is populated after download. |
@@ -467,11 +467,9 @@ only after the corresponding receipt. It is an explicit replication API,
 not automatic full-database copying. Account context uses the separately
 authorized Weft private sync path and never enters that journal. Job state and
 external operation evidence remain in their execution database.
-Sources require a stable provider ID, remote ID, immutable `execution_node_id` and entry name; parent Items
-must already exist when ingest publishes below them. Associations require an
-existing source/subscription in the same workspace. Their identities and
-workspace/provider/remote/node/linkage fields are immutable; labels and enabled
-state use revisioned updates. There is no author/tag/EAV or old-store migration.
+Each one-time Source binds its workspace, provider, remote ID and execution node at creation.
+The entry name is required. Its parent Item must exist when ingest publishes below it.
+Labels and enabled state accept revisioned updates. Recurring work uses Catalog subscriptions.
 
 Use `rpc::Rpc::new(management, authorizer)` with
 `api::ManagementService::register` to compose into the host's existing Connect
@@ -554,7 +552,7 @@ enter via stdin.
 ```text
 trove --socket SOCKET mutate                    # Mutation JSON on stdin
 trove --socket SOCKET lookup source PROVIDER REMOTE --workspace WORKSPACE
-trove --socket SOCKET list association --subscription UUID --limit 64
+trove --socket SOCKET list source --workspace WORKSPACE --limit 64
 trove --socket SOCKET changes --after 0 --limit 64
 trove --socket SOCKET credential put ACCOUNT_UUID --expected-revision 0 --command-id COMMAND_UUID # context JSON
 trove --socket SOCKET credential delete ACCOUNT_UUID --expected-revision REV --command-id COMMAND_UUID

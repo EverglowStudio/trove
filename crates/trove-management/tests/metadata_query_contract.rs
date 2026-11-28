@@ -499,7 +499,7 @@ async fn changes(h: &Harness) -> serde_json::Value {
 
 async fn unchanged(h: &Harness, before: &serde_json::Value) {
     assert_eq!(&changes(h).await, before);
-    for kind in ["account", "source", "subscription", "association"] {
+    for kind in ["account", "source"] {
         let page = h
             .management
             .store

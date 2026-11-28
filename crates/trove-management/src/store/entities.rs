@@ -1,5 +1,4 @@
-// Four fixed business variants share the same indexed identity and revision
-// envelope. There are no arbitrary attributes or EAV query semantics.
+// Accounts and one-time sources share the indexed identity and revision envelope.
 pub mod record {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -10,10 +9,7 @@ pub mod record {
         pub kind: String,
         pub workspace: String,
         pub provider: String,
-        pub remote_key: Option<String>,
-        pub subscription_id: String,
-        pub next_check_at_ms: Option<i64>,
-        pub source_id: String,
+        pub remote_key: String,
         pub revision: i64,
         pub payload: Vec<u8>,
     }

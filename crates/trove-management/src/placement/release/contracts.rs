@@ -35,7 +35,6 @@ fn placement() -> PlacementSnapshot {
         key: key.clone(),
         source_id: id(),
         expected_source_revision: 1,
-        association_id: None,
         artifact: "fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: target.clone(),
@@ -505,7 +504,6 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
             recovery_start: None,
             source_id: p.intent.source_id.clone(),
             source_revision: p.intent.expected_source_revision,
-            association_id: None,
             request: p.artifact().unwrap().original.publication.clone(),
             placement: Some(p.clone()),
         };

@@ -360,7 +360,6 @@ impl Harness {
             },
             source_id,
             expected_source_revision: 1,
-            association_id: None,
             artifact: "v1".into(),
             max_file_bytes: 512 * 1024 * 1024,
             expected_root: weft_ingest::jobs::SourceTarget {

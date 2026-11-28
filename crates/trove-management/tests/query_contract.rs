@@ -232,19 +232,17 @@ async fn assert_no_ingest(h: &Harness) {
         .await
         .unwrap();
     assert!(jobs.jobs.is_empty());
-    for kind in ["source", "association"] {
-        let records = h
-            .management
-            .store
-            .list(api::Page {
-                kind: kind.into(),
-                limit: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert!(records.records.is_empty());
-    }
+    let records = h
+        .management
+        .store
+        .list(api::Page {
+            kind: "source".into(),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(records.records.is_empty());
 }
 
 fn assert_receipt(receipt: &AccountQueryReceipt, input: &ResolveAccount) {

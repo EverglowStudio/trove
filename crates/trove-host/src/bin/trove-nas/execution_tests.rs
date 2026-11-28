@@ -288,7 +288,6 @@ async fn intent(services: &Services) -> PlacementIntent {
         },
         source_id: source,
         expected_source_revision: 1,
-        association_id: None,
         artifact: "fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: SourceTarget {

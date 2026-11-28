@@ -10,7 +10,6 @@ pub(crate) struct Binding {
     pub recovery_start: Option<Start>,
     pub source_id: String,
     pub source_revision: u64,
-    pub association_id: Option<String>,
     pub request: SubmitJob,
     pub placement: Option<crate::placement::PlacementSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,12 +101,10 @@ impl ManagementStore {
         mut submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
     ) -> Result<(Binding, JobRecord)> {
+        validate::known_fields(&submit)?;
         let key = job_key(&submit.command_id)?;
         uuid(&submit.source_id)?;
         text(&submit.artifact, 256)?;
-        if let Some(id) = &submit.association_id {
-            uuid(id)?;
-        }
         let start_on_submit = submit.start.unwrap_or(true);
         submit.start = Some(start_on_submit);
         let placement = placement.map(|intent| intent.canonical()).transpose()?;
@@ -162,22 +159,6 @@ impl ManagementStore {
             if !source.enabled {
                 return Err(Error::Disabled);
             }
-            if let Some(id) = &submit.association_id {
-                let association = read(&tx, "association", id).await?;
-                let Some(record::Value::Association(association)) = association.value else {
-                    return Err(Error::Schema);
-                };
-                if association.source_id != source.id {
-                    return Err(Error::Conflict);
-                }
-                let subscription = read(&tx, "subscription", &association.subscription_id).await?;
-                let Some(record::Value::Subscription(subscription)) = subscription.value else {
-                    return Err(Error::Schema);
-                };
-                if !association.enabled || !subscription.enabled {
-                    return Err(Error::Disabled);
-                }
-            }
             let publication_scope = publication_scope(
                 &source.id,
                 &source.provider,
@@ -190,7 +171,6 @@ impl ManagementStore {
                     .then(|| anonymous_start(&submit.command_id, &source.provider)),
                 source_id: source.id,
                 source_revision: revision,
-                association_id: submit.association_id,
                 placement: None,
                 capture_writeback: None,
                 request: SubmitJob {

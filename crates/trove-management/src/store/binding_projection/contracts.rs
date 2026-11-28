@@ -121,7 +121,6 @@ async fn pending_at(
         },
         source_id,
         expected_source_revision: 1,
-        association_id: None,
         artifact: "projection-fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: SourceTarget {
@@ -350,7 +349,7 @@ async fn sqlite_corrupt_rows_are_errors_even_on_idempotent_writer_paths() {
         .await
         .unwrap()
         .unwrap();
-    for case in 0..10 {
+    for case in 0..12 {
         let tx = management.begin().await.unwrap();
         let mut bad = good.clone().into_active_model();
         match case {
@@ -360,13 +359,15 @@ async fn sqlite_corrupt_rows_are_errors_even_on_idempotent_writer_paths() {
             3 => bad.output_size = Set(Some(-1)),
             4 => bad.digest = Set("b".repeat(64)),
             5 => bad.source_id = Set(id()),
-            6..=9 => {
+            6..=11 => {
                 let mut json: serde_json::Value = serde_json::from_slice(&good.payload).unwrap();
                 match case {
                     6 => json["unknown_field"] = true.into(),
                     7 => json["placement"]["processing"] = "UnknownState".into(),
                     8 => json["placement"]["release"] = "Released".into(),
-                    _ => json["request"]["unknown_field"] = true.into(),
+                    9 => json["request"]["unknown_field"] = true.into(),
+                    10 => json["association_id"] = id().into(),
+                    _ => json["placement"]["intent"]["association_id"] = id().into(),
                 }
                 bad.payload = Set(serde_json::to_vec(&json).unwrap());
             }

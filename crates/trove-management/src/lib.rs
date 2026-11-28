@@ -2,6 +2,20 @@
 #[allow(clippy::all)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"));
+
+    /// Reject ignored JSON fields in generated oneof messages on command boundaries.
+    pub fn strict_message_field<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: serde::Deserialize<'de>,
+    {
+        let mut ignored = false;
+        let value = serde_ignored::deserialize(deserializer, |_| ignored = true)?;
+        if ignored {
+            return Err(serde::de::Error::custom("unknown command field"));
+        }
+        Ok(value)
+    }
 }
 pub use proto::trove::management::v1 as api;
 

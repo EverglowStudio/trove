@@ -89,7 +89,6 @@ impl Fixture {
             },
             source_id: source.id,
             expected_source_revision: 1,
-            association_id: None,
             artifact: "fixture-v1".into(),
             max_file_bytes: 1024,
             expected_root: target.clone(),

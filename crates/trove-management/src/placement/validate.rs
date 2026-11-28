@@ -20,9 +20,6 @@ impl PlacementIntent {
     pub fn canonical(mut self) -> Result<Self> {
         self.key.validate()?;
         store::uuid(&self.source_id)?;
-        if let Some(id) = &self.association_id {
-            store::uuid(id)?;
-        }
         store::text(&self.artifact, 256)?;
         self.expected_root.validate()?;
         if self.expected_source_revision == 0
@@ -88,7 +85,6 @@ impl PlacementIntent {
         crate::api::Submit {
             command_id: self.key.job.command_id.clone(),
             source_id: self.source_id.clone(),
-            association_id: self.association_id.clone(),
             artifact: self.artifact.clone(),
             max_file_bytes: self.max_file_bytes,
             start: Some(false),
@@ -123,7 +119,6 @@ impl PlacementSnapshot {
             || self.p12_digest != request.digest()?
             || binding.source_id != self.intent.source_id
             || binding.source_revision != self.intent.expected_source_revision
-            || binding.association_id != self.intent.association_id
             || request.key != self.intent.key.job
             || request.target_node != self.intent.key.execution_node_id
             || request.artifact != self.intent.artifact

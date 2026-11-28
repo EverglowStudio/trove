@@ -15,7 +15,8 @@ message Intent {
   trove.retention.v1.PlacementKey key = 1;
   string source_id = 2;
   uint64 expected_source_revision = 3;
-  optional string association_id = 4;
+  reserved 4;
+  reserved "association_id";
   string artifact = 5;
   uint64 max_file_bytes = 6;
   trove.management.v1.PublicationSourceTarget expected_root = 7;

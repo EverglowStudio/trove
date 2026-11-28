@@ -205,10 +205,14 @@ impl Fixture {
             .mutate(trove_management::api::Mutation {
                 command_id: uuid::Uuid::now_v7().to_string(),
                 record: Some(trove_management::api::Record {
-                    value: Some(trove_management::api::record::Value::Subscription(
-                        trove_management::api::Subscription {
+                    value: Some(trove_management::api::record::Value::Source(
+                        trove_management::api::Source {
                             id: uuid::Uuid::now_v7().to_string(),
                             workspace_id: "library".into(),
+                            provider: "fixture".into(),
+                            remote_id: "contract-source".into(),
+                            entry_name: "contract.bin".into(),
+                            execution_node_id: host.files().platform().identity().await.unwrap(),
                             label: "contract".into(),
                             enabled: true,
                             ..Default::default()

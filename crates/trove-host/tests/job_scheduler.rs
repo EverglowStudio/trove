@@ -231,7 +231,6 @@ async fn placement_worker() {
             key: key.clone(),
             source_id: source(&host, 0).await,
             expected_source_revision: 1,
-            association_id: None,
             artifact: "fixture-v1".into(),
             max_file_bytes: 1 << 20,
             expected_root: SourceTarget {

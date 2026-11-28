@@ -209,16 +209,6 @@ impl ManagementStore {
         {
             self.notify_storage_changed().await?;
         }
-        if !receipt.duplicate
-            && receipt.record.as_option().is_some_and(|r| {
-                matches!(
-                    r.value,
-                    Some(record::Value::Subscription(_) | record::Value::Association(_))
-                )
-            })
-        {
-            self.schedule_changed.notify_one();
-        }
         Ok(receipt)
     }
 
@@ -238,7 +228,7 @@ impl ManagementStore {
             .into_option()
             .ok_or(Error::Invalid("record required"))?;
         value.revision = 0;
-        let mut identity = validate::record(&mut value)?;
+        let identity = validate::record(&mut value)?;
         command.record = Some(value.clone()).into();
         let bytes = encode(&command)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -255,27 +245,6 @@ impl ManagementStore {
             result.duplicate = true;
             return Ok(result);
         }
-        let mut association_due = None;
-        if let Some(record::Value::Association(association)) = &value.value {
-            let subscription = read(tx, "subscription", &association.subscription_id).await?;
-            let source = read(tx, "source", &association.source_id).await?;
-            let (
-                Some(record::Value::Subscription(subscription)),
-                Some(record::Value::Source(source)),
-            ) = (&subscription.value, &source.value)
-            else {
-                return Err(Error::Schema);
-            };
-            if subscription.workspace_id != source.workspace_id {
-                return Err(Error::Conflict);
-            }
-            if association.enabled && subscription.enabled {
-                let now = crate::runtime::scheduler::now_ms();
-                association_due =
-                    Some(Ord::max(subscription.first_check_at_ms.unwrap_or(now), now));
-            }
-            identity.workspace = source.workspace_id.clone();
-        }
         let old = rows::Entity::find_by_id(identity.id.clone())
             .one(tx)
             .await?;
@@ -286,9 +255,7 @@ impl ManagementStore {
             && (old.kind != identity.kind
                 || old.workspace != identity.workspace
                 || old.provider != identity.provider
-                || old.remote_key != identity.remote_key
-                || old.subscription_id != identity.subscription_id
-                || old.source_id != identity.source_id)
+                || old.remote_key != identity.remote_key)
         {
             return Err(Error::Conflict);
         }
@@ -301,65 +268,35 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
         }
-        if let Some(remote) = &identity.remote_key {
-            let other = rows::Entity::find()
-                .filter(rows::Column::Kind.eq(identity.kind))
-                .filter(rows::Column::Workspace.eq(&identity.workspace))
-                .filter(rows::Column::Provider.eq(&identity.provider))
-                .filter(rows::Column::RemoteKey.eq(remote))
-                .one(tx)
-                .await?;
-            if other.is_some_and(|r| r.id != identity.id) {
-                return Err(Error::Conflict);
-            }
+        let other = rows::Entity::find()
+            .filter(rows::Column::Kind.eq(identity.kind))
+            .filter(rows::Column::Workspace.eq(&identity.workspace))
+            .filter(rows::Column::Provider.eq(&identity.provider))
+            .filter(rows::Column::RemoteKey.eq(&identity.remote_key))
+            .one(tx)
+            .await?;
+        if other.is_some_and(|r| r.id != identity.id) {
+            return Err(Error::Conflict);
         }
         let sequence = state.sequence.checked_add(1).ok_or(Error::Capacity)?;
         value.revision = command.expected_revision + 1;
-        let due = match &value.value {
-            Some(record::Value::Subscription(sub)) if sub.enabled => Some(
-                old.as_ref()
-                    .and_then(|r| r.next_check_at_ms)
-                    .unwrap_or_else(|| {
-                        sub.first_check_at_ms
-                            .unwrap_or_else(crate::runtime::scheduler::now_ms)
-                    }),
-            ),
-            _ => None,
-        };
         let model = rows::ActiveModel {
-            next_check_at_ms: Set(due),
             id: Set(identity.id),
             kind: Set(identity.kind.into()),
             workspace: Set(identity.workspace),
             provider: Set(identity.provider),
             remote_key: Set(identity.remote_key),
-            subscription_id: Set(identity.subscription_id),
-            source_id: Set(identity.source_id),
             revision: Set(value.revision as i64),
             payload: Set(encode(&value)?),
         };
         rows::Entity::insert(model)
             .on_conflict(
                 OnConflict::column(rows::Column::Id)
-                    .update_columns([
-                        rows::Column::Revision,
-                        rows::Column::Payload,
-                        rows::Column::NextCheckAtMs,
-                    ])
+                    .update_columns([rows::Column::Revision, rows::Column::Payload])
                     .to_owned(),
             )
             .exec_without_returning(tx)
             .await?;
-        if let Some(record::Value::Association(association)) = &value.value
-            && let Some(due) = association_due
-        {
-            rows::Entity::update_many()
-                .col_expr(rows::Column::NextCheckAtMs, Expr::val(due))
-                .filter(rows::Column::Id.eq(&association.subscription_id))
-                .filter(rows::Column::NextCheckAtMs.is_not_null())
-                .exec(tx)
-                .await?;
-        }
         if let Some(record::Value::Account(account)) = &value.value {
             private_ensure_scope_in(
                 tx,
@@ -421,14 +358,10 @@ impl ManagementStore {
     }
     /// Live UUID keysets. Reuse the original filters for every continuation.
     pub async fn list(&self, page: Page) -> Result<Records> {
+        validate::known_fields(&page)?;
         validate::kind(&page.kind)?;
         validate::page(&page.after, page.limit)?;
-        for value in [
-            &page.workspace_id,
-            &page.provider,
-            &page.subscription_id,
-            &page.source_id,
-        ] {
+        for value in [&page.workspace_id, &page.provider] {
             if !value.is_empty() {
                 text(value, 256)?;
             }
@@ -441,8 +374,6 @@ impl ManagementStore {
         for (column, value) in [
             (rows::Column::Workspace, &page.workspace_id),
             (rows::Column::Provider, &page.provider),
-            (rows::Column::SubscriptionId, &page.subscription_id),
-            (rows::Column::SourceId, &page.source_id),
         ] {
             if !value.is_empty() {
                 query = query.filter(column.eq(value));
@@ -506,6 +437,10 @@ fn from_row(row: rows::Model) -> Result<Record> {
         || value.revision != row.revision as u64
         || identity.id != row.id
         || identity.kind != row.kind
+        || identity.workspace != row.workspace
+        || identity.provider != row.provider
+        || identity.remote_key != row.remote_key
+        || encode(&value)? != row.payload
     {
         return Err(Error::Schema);
     }

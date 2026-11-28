@@ -27,7 +27,6 @@ pub struct PlacementIntent {
     pub key: PlacementKey,
     pub source_id: String,
     pub expected_source_revision: u64,
-    pub association_id: Option<String>,
     pub artifact: String,
     pub max_file_bytes: u64,
     pub expected_root: SourceTarget,

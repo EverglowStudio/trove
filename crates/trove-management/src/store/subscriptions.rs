@@ -564,7 +564,6 @@ impl ManagementStore {
                     recovery_start: None,
                     source_id: item.item_id.clone(),
                     source_revision: 0,
-                    association_id: None,
                     request: request.clone(),
                     placement: None,
                     capture_writeback: None,

@@ -6,9 +6,7 @@ pub(super) struct Identity {
     pub kind: &'static str,
     pub workspace: String,
     pub provider: String,
-    pub remote_key: Option<String>,
-    pub subscription_id: String,
-    pub source_id: String,
+    pub remote_key: String,
 }
 pub(crate) fn uuid(value: &str) -> Result<()> {
     let id =
@@ -37,7 +35,7 @@ pub(crate) fn node_id(value: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn kind(value: &str) -> Result<()> {
-    if !matches!(value, "account" | "source" | "subscription" | "association") {
+    if !matches!(value, "account" | "source") {
         return Err(Error::Invalid("unknown record kind"));
     }
     Ok(())
@@ -51,17 +49,18 @@ pub(super) fn page(after: &str, limit: u32) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn known_fields(message: &impl buffa::ExtensionSet) -> Result<()> {
+    if !message.unknown_fields().is_empty() {
+        return Err(Error::Invalid(
+            "unknown management record or request fields",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn record(value: &mut Record) -> Result<Identity> {
-    let mut identity = Identity {
-        id: String::new(),
-        kind: "",
-        workspace: String::new(),
-        provider: String::new(),
-        remote_key: None,
-        subscription_id: String::new(),
-        source_id: String::new(),
-    };
-    match value
+    known_fields(value)?;
+    let (id, kind, workspace, provider, remote) = match value
         .value
         .as_mut()
         .ok_or(Error::Invalid("record variant required"))?
@@ -71,10 +70,13 @@ pub(super) fn record(value: &mut Record) -> Result<Identity> {
             text(&v.provider, 128)?;
             text(&v.remote_id, 1024)?;
             text(&v.label, 512)?;
-            identity.id = v.id.clone();
-            identity.kind = "account";
-            identity.provider = v.provider.clone();
-            identity.remote_key = Some(blake3::hash(v.remote_id.as_bytes()).to_hex().to_string());
+            (
+                v.id.clone(),
+                "account",
+                String::new(),
+                v.provider.clone(),
+                &v.remote_id,
+            )
         }
         record::Value::Source(v) => {
             uuid(&v.id)?;
@@ -91,42 +93,22 @@ pub(super) fn record(value: &mut Record) -> Result<Identity> {
             if let Some(parent) = &v.parent_item_id {
                 uuid(parent)?;
             }
-            identity.id = v.id.clone();
-            identity.kind = "source";
-            identity.workspace = v.workspace_id.clone();
-            identity.provider = v.provider.clone();
-            identity.remote_key = Some(blake3::hash(v.remote_id.as_bytes()).to_hex().to_string());
+            (
+                v.id.clone(),
+                "source",
+                v.workspace_id.clone(),
+                v.provider.clone(),
+                &v.remote_id,
+            )
         }
-        record::Value::Subscription(v) => {
-            if v.check_interval_seconds == Some(0)
-                || v.first_check_at_ms.is_some_and(|time| time < 0)
-            {
-                return Err(Error::Invalid("invalid subscription schedule"));
-            }
-            uuid(&v.id)?;
-            text(&v.workspace_id, 256)?;
-            text(&v.label, 512)?;
-            identity.id = v.id.clone();
-            identity.kind = "subscription";
-            identity.workspace = v.workspace_id.clone();
-        }
-        record::Value::Association(v) => {
-            uuid(&v.id)?;
-            uuid(&v.subscription_id)?;
-            uuid(&v.source_id)?;
-            identity.id = v.id.clone();
-            identity.kind = "association";
-            identity.subscription_id = v.subscription_id.clone();
-            identity.source_id = v.source_id.clone();
-            identity.remote_key = Some(
-                blake3::hash(format!("{}:{}", v.subscription_id, v.source_id).as_bytes())
-                    .to_hex()
-                    .to_string(),
-            );
-        }
-    }
-    encode(value)?;
-    Ok(identity)
+    };
+    Ok(Identity {
+        id,
+        kind,
+        workspace,
+        provider,
+        remote_key: blake3::hash(remote.as_bytes()).to_hex().to_string(),
+    })
 }
 pub(crate) fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Schema)?;

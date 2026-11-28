@@ -249,7 +249,7 @@ async fn postgres_separate_pools_serialize_exact_revision_and_identity() {
 }
 
 #[tokio::test]
-async fn bounded_uuid_pages_and_association_conflict_rollback() {
+async fn bounded_uuid_pages_and_retired_record_kinds() {
     let platform = Store::open("sqlite::memory:").await.unwrap();
     let store = ManagementStore::open(&platform).await.unwrap();
     let mut expected = Vec::new();
@@ -296,36 +296,28 @@ async fn bounded_uuid_pages_and_association_conflict_rollback() {
                 .is_err()
         );
     }
-    let bad_id = id();
-    let mutation = Mutation {
-        command_id: id(),
-        record: Some(Record {
-            value: Some(record::Value::Association(
-                Association {
-                    id: bad_id.clone(),
-                    subscription_id: id(),
-                    source_id: id(),
-                    enabled: true,
+    for kind in ["subscription", "association"] {
+        assert!(matches!(
+            store
+                .get(Key {
+                    kind: kind.into(),
+                    id: id(),
                     ..Default::default()
-                }
-                .into(),
-            )),
-            ..Default::default()
-        })
-        .into(),
-        ..Default::default()
-    };
-    assert!(matches!(store.mutate(mutation).await, Err(Error::NotFound)));
-    assert!(matches!(
-        store
-            .get(Key {
-                kind: "association".into(),
-                id: bad_id,
-                ..Default::default()
-            })
-            .await,
-        Err(Error::NotFound)
-    ));
+                })
+                .await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            store
+                .list(Page {
+                    kind: kind.into(),
+                    limit: 1,
+                    ..Default::default()
+                })
+                .await,
+            Err(Error::Invalid(_))
+        ));
+    }
     let changes = store
         .changes(ChangesRequest {
             limit: 128,

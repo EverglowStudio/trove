@@ -149,10 +149,6 @@ struct ListArgs {
     workspace: String,
     #[arg(long, default_value = "")]
     provider: String,
-    #[arg(long, default_value = "")]
-    subscription: String,
-    #[arg(long, default_value = "")]
-    source: String,
 }
 #[derive(Subcommand)]
 enum CredentialCommand {
@@ -742,8 +738,6 @@ where
                 limit: r.limit,
                 workspace_id: r.workspace,
                 provider: r.provider,
-                subscription_id: r.subscription,
-                source_id: r.source,
                 ..Default::default()
             }
         ),

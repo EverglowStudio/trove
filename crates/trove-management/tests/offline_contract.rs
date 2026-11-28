@@ -3,7 +3,7 @@
 
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database,
-    sea_query::{Alias, Expr, ExprTrait, Query},
+    sea_query::{Alias, ColumnDef, Expr, ExprTrait, Query, Table},
 };
 use std::{collections::BTreeMap, fs, path::Path};
 use trove_management::ManagementStore;
@@ -119,6 +119,21 @@ async fn assert_schema_version_boundary(url: &str) {
         ));
         assert_eq!(version().await, unsupported);
     }
+    let restore = Query::update().table(table).value(column, 10).to_owned();
+    db.execute(&restore).await.unwrap();
+    let retired = Table::alter()
+        .table(Alias::new("trove_management_record"))
+        .add_column(ColumnDef::new(Alias::new("subscription_id")).string())
+        .to_owned();
+    db.execute(&retired).await.unwrap();
+    assert!(matches!(
+        ManagementStore::open(&platform).await,
+        Err(trove_management::Error::Schema)
+    ));
+    assert!(matches!(
+        ManagementStore::check_offline(db).await,
+        Err(trove_management::Error::Schema)
+    ));
     platform.close().await.unwrap();
 }
 

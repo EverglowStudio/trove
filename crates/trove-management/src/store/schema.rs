@@ -19,7 +19,7 @@ const COMMON_TABLES: [&str; 9] = [
 const MANAGEMENT_SCHEMA_VERSION: i32 = 10;
 
 // Retention and external tables have their own product-specific constraints.
-// The shared schema owns the singleton metadata row and durable UUID reservations.
+// The shared schema also checks the exact identity table and its page indexes.
 fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::ProductSchema {
     weft_storage::schema::ProductSchema::new(
         connection.get_database_backend(),
@@ -27,6 +27,31 @@ fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::P
         MANAGEMENT_SCHEMA_VERSION,
         metadata::Entity,
         "schema_version",
+    )
+    .table(rows::Entity)
+    .index(
+        "trove_management_identity",
+        "trove_management_record",
+        &["kind", "workspace", "provider", "remote_key"],
+        true,
+    )
+    .index(
+        "trove_management_kind_page",
+        "trove_management_record",
+        &["kind", "id"],
+        false,
+    )
+    .index(
+        "trove_management_workspace_page",
+        "trove_management_record",
+        &["kind", "workspace", "id"],
+        false,
+    )
+    .index(
+        "trove_management_provider_page",
+        "trove_management_record",
+        &["kind", "provider", "id"],
+        false,
     )
     .table(entities::named_uuid::Entity)
     .index(
@@ -98,7 +123,6 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         return Err(Error::Schema);
     }
     // Opening an existing layout never repairs missing columns/tables.
-    rows::Entity::find().limit(1).all(connection).await?;
     receipt::Entity::find().limit(1).all(connection).await?;
     binding::Entity::find().limit(1).all(connection).await?;
     entities::browser_watch::Entity::find()
@@ -132,34 +156,8 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
             break;
         }
         for row in batch {
-            let value = from_row(row.clone())?;
-            let mut checked = value.clone();
-            let mut identity = validate::record(&mut checked)?;
-            if let Some(record::Value::Association(association)) = &value.value {
-                let subscription =
-                    read(connection, "subscription", &association.subscription_id).await?;
-                let source = read(connection, "source", &association.source_id).await?;
-                let (
-                    Some(record::Value::Subscription(subscription)),
-                    Some(record::Value::Source(source)),
-                ) = (subscription.value, source.value)
-                else {
-                    return Err(Error::Schema);
-                };
-                if subscription.workspace_id != source.workspace_id {
-                    return Err(Error::Schema);
-                }
-                identity.workspace = source.workspace_id;
-            }
-            if row.workspace != identity.workspace
-                || row.provider != identity.provider
-                || row.remote_key != identity.remote_key
-                || row.subscription_id != identity.subscription_id
-                || row.source_id != identity.source_id
-                || value != checked
-            {
-                return Err(Error::Schema);
-            }
+            after = row.id.clone();
+            let value = from_row(row)?;
             if let Some(record::Value::Account(account)) = &value.value {
                 let metadata =
                     private_metadata_in(connection, &crate::account_private::key(&account.id))
@@ -168,7 +166,6 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                     return Err(Error::Schema);
                 }
             }
-            after = row.id;
         }
     }
     let mut after = String::new();
@@ -222,15 +219,6 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                     || (value.placement.is_none() && value.request.expected_root.is_some())
                 {
                     return Err(Error::Schema);
-                }
-                if let Some(id) = &value.association_id {
-                    let association = read(connection, "association", id).await?;
-                    let Some(record::Value::Association(association)) = association.value else {
-                        return Err(Error::Schema);
-                    };
-                    if association.source_id != value.source_id {
-                        return Err(Error::Schema);
-                    }
                 }
             }
             if let Some(placement) = &value.placement {
@@ -346,7 +334,6 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             .map_err(schema_error)?;
         let schema = Schema::new(tx.get_database_backend());
         for table in [
-            schema.create_table_from_entity(rows::Entity),
             schema.create_table_from_entity(receipt::Entity),
             schema.create_table_from_entity(binding::Entity),
             schema.create_table_from_entity(entities::subscription_runtime::Entity),
@@ -358,61 +345,6 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
                 .to_owned(),
         ] {
             tx.execute(&table).await?;
-        }
-        for (name, columns, unique) in [
-            (
-                "trove_management_identity",
-                vec![
-                    rows::Column::Kind,
-                    rows::Column::Workspace,
-                    rows::Column::Provider,
-                    rows::Column::RemoteKey,
-                ],
-                true,
-            ),
-            (
-                "trove_management_kind_page",
-                vec![rows::Column::Kind, rows::Column::Id],
-                false,
-            ),
-            (
-                "trove_management_workspace_page",
-                vec![
-                    rows::Column::Kind,
-                    rows::Column::Workspace,
-                    rows::Column::Id,
-                ],
-                false,
-            ),
-            (
-                "trove_management_provider_page",
-                vec![rows::Column::Kind, rows::Column::Provider, rows::Column::Id],
-                false,
-            ),
-            (
-                "trove_management_subscription_page",
-                vec![
-                    rows::Column::Kind,
-                    rows::Column::SubscriptionId,
-                    rows::Column::Id,
-                ],
-                false,
-            ),
-            (
-                "trove_management_source_page",
-                vec![rows::Column::Kind, rows::Column::SourceId, rows::Column::Id],
-                false,
-            ),
-        ] {
-            let mut index = Index::create();
-            index.name(name).table(rows::Entity);
-            for column in columns {
-                index.col(column);
-            }
-            if unique {
-                index.unique();
-            }
-            tx.execute(&index).await?;
         }
         tx.execute(
             Index::create()

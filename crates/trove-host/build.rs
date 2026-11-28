@@ -32,6 +32,10 @@ fn main() {
     // Job belongs to Management. Mark it external so buffa skips the orphan
     // From<Job> for Option<finished::Outcome> impl without changing the wire.
     let mut placement_types = connectrpc_build::CodeGenConfig::default();
+    placement_types.field_attributes.push((
+        ".trove.placement.v1.SubmitRequest.intent".into(),
+        r#"#[serde(deserialize_with = "::trove_management::proto::strict_message_field")]"#.into(),
+    ));
     placement_types.extern_paths.push((
         ".trove.management.v1.Job".into(),
         "::trove_management::api::Job".into(),

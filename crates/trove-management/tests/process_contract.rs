@@ -3,6 +3,8 @@
 mod browser_provider;
 #[path = "browser_rule_support/rules.rs"]
 mod browser_rules;
+#[path = "process_contract/ordinary.rs"]
+mod ordinary;
 #[path = "subscription_runs/mod.rs"]
 mod subscription_runs;
 mod support;

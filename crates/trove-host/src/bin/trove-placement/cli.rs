@@ -48,8 +48,6 @@ struct Submit {
     #[arg(long)]
     expected_source_revision: u64,
     #[arg(long)]
-    association_id: Option<String>,
-    #[arg(long)]
     artifact: String,
     #[arg(long)]
     max_file_bytes: u64,
@@ -135,7 +133,6 @@ async fn execute(
                 key,
                 source_id: s.source_id,
                 expected_source_revision: s.expected_source_revision,
-                association_id: s.association_id,
                 artifact: s.artifact,
                 max_file_bytes: s.max_file_bytes,
                 expected_root: weft_ingest::jobs::SourceTarget {

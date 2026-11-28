@@ -18,7 +18,6 @@ fn intent(node: &str, source: &str) -> PlacementIntent {
         },
         source_id: source.into(),
         expected_source_revision: 1,
-        association_id: None,
         artifact: "fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: SourceTarget {
@@ -188,10 +187,6 @@ async fn original_binding_transaction_freezes_pin_and_both_digests_on_reopen() {
         },
         PlacementIntent {
             max_file_bytes: 2048,
-            ..input.clone()
-        },
-        PlacementIntent {
-            association_id: Some(id()),
             ..input.clone()
         },
         PlacementIntent {

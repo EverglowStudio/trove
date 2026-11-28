@@ -89,6 +89,35 @@ async fn actual_connect_authorization_scope_source_revision_and_idempotency() {
             .is_err()
     );
     server.allow.store(true, Ordering::SeqCst);
+    let mut retired = submit.clone();
+    buffa::ExtensionSet::unknown_fields_mut(retired.intent.as_option_mut().unwrap()).push(
+        buffa::UnknownField {
+            number: 4,
+            data: buffa::UnknownFieldData::LengthDelimited(id().into_bytes()),
+        },
+    );
+    assert_eq!(
+        server
+            .raw()
+            .submit_with_options(retired, call())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    for field in ["associationId", "association_id"] {
+        let mut json = serde_json::to_value(&submit).unwrap();
+        json["intent"][field] = id().into();
+        assert!(serde_json::from_value::<api::SubmitRequest>(json).is_err());
+    }
+    assert!(
+        h.host
+            .management()
+            .store
+            .placement(&intent.key)
+            .await
+            .is_err()
+    );
     for mutate in [0, 1, 2] {
         let mut wrong = submit.clone();
         match mutate {
@@ -567,6 +596,15 @@ async fn actual_narrow_cli_submits_runs_and_queries_the_same_command() {
         "--save-node".into(),
         intent.save_node_ids[0].clone(),
     ]);
+    let rejected = tokio::process::Command::new(env!("CARGO_BIN_EXE_trove-placement"))
+        .args(&submit)
+        .arg("--association-id")
+        .arg(id())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--association-id"));
     let submitted: api::PlacementSnapshot =
         serde_json::from_slice(&placement_control_support::cli(&submit).await).unwrap();
     assert_eq!(
@@ -602,6 +640,12 @@ async fn actual_narrow_cli_submits_runs_and_queries_the_same_command() {
             .saves
             .iter()
             .all(|save| save.state == SaveState::Retained)
+    );
+    let replay: api::PlacementSnapshot =
+        serde_json::from_slice(&placement_control_support::cli(&submit).await).unwrap();
+    assert_eq!(
+        PlacementSnapshot::try_from(replay).unwrap(),
+        snapshot.placement
     );
     assert_eq!(h.count("read"), 1);
     server.close().await;

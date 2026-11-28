@@ -59,27 +59,13 @@ message SubscriptionRun {
 }
 message SubscriptionHistory { repeated SubscriptionRun runs = 1; string next = 2; }
 
-message Subscription {
-  string id = 1;
-  string workspace_id = 2;
-  string label = 3;
-  bool enabled = 4;
-  optional uint32 check_interval_seconds = 5;
-  optional int64 first_check_at_ms = 6;
-}
-message Association {
-  string id = 1;
-  string subscription_id = 2;
-  string source_id = 3;
-  bool enabled = 4;
-}
 message Record {
+  reserved 4, 5;
+  reserved "subscription", "association";
   uint64 revision = 1;
   oneof value {
     Account account = 2;
     Source source = 3;
-    Subscription subscription = 4;
-    Association association = 5;
   }
 }
 message Mutation {
@@ -101,8 +87,8 @@ message Page {
   uint32 limit = 3;
   string workspace_id = 4;
   string provider = 5;
-  string subscription_id = 6;
-  string source_id = 7;
+  reserved 6, 7;
+  reserved "subscription_id", "source_id";
 }
 message Records { repeated Record records = 1; string next = 2; }
 message ChangesRequest { uint64 after = 1; uint32 limit = 2; }
@@ -305,7 +291,8 @@ message Empty {}
 message Submit {
   string command_id = 1;
   string source_id = 2;
-  optional string association_id = 3;
+  reserved 3;
+  reserved "association_id";
   string artifact = 4;
   uint64 max_file_bytes = 5;
   optional bool start = 6; // Omission requests immediate execution.

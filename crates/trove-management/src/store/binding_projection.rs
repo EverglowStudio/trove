@@ -56,16 +56,12 @@ pub(crate) fn file(
 fn validate(value: &Binding) -> Result<()> {
     value.request.validate().map_err(|_| Error::Schema)?;
     uuid(&value.source_id).map_err(|_| Error::Schema)?;
-    if let Some(id) = &value.association_id {
-        uuid(id).map_err(|_| Error::Schema)?;
-    }
     if (value.source_revision == 0) != value.request.incremental.is_some()
         || value.source_revision > i64::MAX as u64
         || value.request.key != job_key(&value.request.key.command_id).map_err(|_| Error::Schema)?
         || value.request.space.app_id != "trove"
         || value.capture_writeback.is_some()
             && (value.placement.is_some()
-                || value.association_id.is_some()
                 || value.recovery_start.is_some()
                 || value.request.incremental.is_some())
     {
@@ -149,7 +145,6 @@ pub(crate) fn decode(row: &binding::Model) -> Result<Binding> {
             let submit = Submit {
                 command_id: value.request.key.command_id.clone(),
                 source_id: value.source_id.clone(),
-                association_id: value.association_id.clone(),
                 artifact: value.request.artifact.clone(),
                 max_file_bytes: value.request.max_file_bytes,
                 start: Some(value.start_on_submit),
