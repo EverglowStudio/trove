@@ -127,7 +127,8 @@ impl Catalog<'_> {
         }
         // Another Item in the same space can advance the frontier while preparing
         // this write. A conflicting command ID is resolved by lookup before retry.
-        for _ in 0..4 {
+        let mut retried = false;
+        loop {
             let version = self.library.state().await?.applied_version;
             let result = match prepare().await {
                 Ok(plan) => {
@@ -140,7 +141,7 @@ impl Catalog<'_> {
                             command: ApplyItems {
                                 space: lookup.space.clone(),
                                 command_id: lookup.command_id.clone(),
-                                expected_version: Some(version),
+                                expected_version: Some(version.clone()),
                                 mutations: plan.mutations,
                             },
                             intent: lookup.intent.clone(),
@@ -158,14 +159,102 @@ impl Catalog<'_> {
                     if let Some(result) = self.subscription_receipt(&lookup).await? {
                         return Ok(result);
                     }
-                    if error.code != ErrorCode::Aborted {
+                    if error.code != ErrorCode::Aborted
+                        || retried
+                        || self.library.state().await?.applied_version == version
+                    {
                         return Err(error);
                     }
+                    retried = true;
                 }
             }
         }
-        Err(ConnectError::aborted(
-            "catalog changed during subscription command",
-        ))
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_frontier() {
+    use weft_core::service::Owner;
+    let temp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", temp.path().join("retry.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let library = Library::local(owner.clone(), "retry");
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let draft: SubscriptionDraft = serde_json::from_value(serde_json::json!({
+        "kind": "collection", "title": "Subject", "source_provider": "fixture",
+        "external_id": {"namespace":"fixture", "value":"subject"},
+        "config": {"enabled": false, "interval_secs": 60, "route_policy": "direct", "execution_node_id":"a"}
+    })).unwrap();
+    let bound = catalog
+        .ensure_subscription("bind".into(), draft)
+        .await
+        .unwrap();
+    let other = catalog
+        .create(
+            "other".into(),
+            Record {
+                type_id: PERSON_TYPE.into(),
+                title: "Before".into(),
+                external_id: None,
+                properties: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .created_items["record"]
+        .clone();
+    let mut updated = bound.subscription.config;
+    updated.interval_secs += 30;
+    let lookup = catalog
+        .update_intent("update", &bound.item_id, &updated)
+        .unwrap();
+    let result = catalog
+        .subscription_command(lookup, || async {
+            if library.get(other.clone()).await?.summary.title == "Before" {
+                library
+                    .apply(
+                        "intervening".into(),
+                        None,
+                        vec![ItemMutation::SetTitle {
+                            item: ItemRef::Id(other.clone()),
+                            title: "After".into(),
+                        }],
+                    )
+                    .await?;
+            }
+            catalog.prepare_config(&bound.item_id, &updated).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.subscription.config, updated);
+    assert_eq!(
+        catalog.subscription(bound.item_id.clone()).await.unwrap(),
+        result
+    );
+    let before = library.state().await.unwrap();
+    let lookup = catalog
+        .update_intent("rejected", &bound.item_id, &updated)
+        .unwrap();
+    let error = catalog
+        .subscription_command(lookup, || async {
+            Err(ConnectError::aborted("source assertion conflicted"))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message.as_deref(),
+        Some("source assertion conflicted")
+    );
+    assert!(
+        catalog
+            .subscription_update_receipt("rejected", &bound.item_id, &updated)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(library.state().await.unwrap(), before);
+    drop(library);
+    owner.close().await.unwrap();
 }
