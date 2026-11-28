@@ -3,7 +3,10 @@ use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
-use trove_management::{Management, subscription_pull::rpc_error};
+use trove_management::{
+    Management,
+    subscription_pull::{CredentialReady, PullClaim, rpc_error},
+};
 use weft_core::{
     files::{FileError, Manifest, fixed_file_remote},
     managed_files::{ManagedFileError, ManagedFiles},
@@ -171,26 +174,50 @@ impl wire::SubscriptionPull for Receiver {
     async fn claim(
         &self,
         ctx: RequestContext,
-        _: ServiceRequest<'_, wire::Empty>,
+        input: ServiceRequest<'_, wire::ClaimRequest>,
     ) -> ServiceResult<wire::Assignment> {
         self.authorize(&ctx)?;
-        let Some((subscription_id, start, claim)) = self
+        let request = input.to_owned_message();
+        let ready = request.ready.into_option().map(|r| CredentialReady {
+            command_id: r.command_id,
+            failed_attempt: r.failed_attempt,
+            revision: r.revision,
+        });
+        match self
             .management
-            .claim_subscription_pull(&self.node, &self.workspace)
+            .claim_subscription_pull(
+                &self.node,
+                &self.workspace,
+                &request.after_waiting_command,
+                ready.as_ref(),
+            )
             .await
             .map_err(rpc_error)?
-        else {
-            return Ok(Response::new(wire::Assignment::default()));
-        };
-        let proof = claim.lease_proof();
-        Ok(Response::new(wire::Assignment {
-            subscription_id,
-            request_json: encode(&claim.snapshot().request)?,
-            start_json: encode(&start)?,
-            attempt: proof.attempt,
-            ..Default::default()
-        })
-        .with_header(CLAIM, secret(&proof.token)?))
+        {
+            PullClaim::Idle => Ok(Response::new(wire::Assignment::default())),
+            PullClaim::Waiting(w) => Ok(Response::new(wire::Assignment {
+                waiting: Some(wire::CredentialWait {
+                    command_id: w.command_id,
+                    failed_attempt: w.failed_attempt,
+                    account_id: w.account_id,
+                    failed_revision: w.failed_revision,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })),
+            PullClaim::Assigned((subscription_id, start, claim)) => {
+                let proof = claim.lease_proof();
+                Ok(Response::new(wire::Assignment {
+                    subscription_id,
+                    request_json: encode(&claim.snapshot().request)?,
+                    start_json: encode(&start)?,
+                    attempt: proof.attempt,
+                    ..Default::default()
+                })
+                .with_header(CLAIM, secret(&proof.token)?))
+            }
+        }
     }
     async fn heartbeat(
         &self,

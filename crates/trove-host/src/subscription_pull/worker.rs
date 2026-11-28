@@ -5,7 +5,7 @@ use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
     Management,
-    subscription_pull::{LEASE_MS, PullUpdate, PullWork, rpc_error},
+    subscription_pull::{CredentialReady, LEASE_MS, PullClaim, PullUpdate, PullWork, rpc_error},
 };
 use weft_core::{
     ErrorCode,
@@ -107,11 +107,38 @@ impl Worker {
         result.and(closed)
     }
 
+    async fn claim(&self) -> Result<Option<Assignment>, ConnectError> {
+        let mut after = String::new();
+        let mut ready = None;
+        loop {
+            match self.client.claim(&after, ready.take().as_ref()).await? {
+                PullClaim::Assigned(assignment) => return Ok(Some(assignment)),
+                PullClaim::Idle => return Ok(None),
+                PullClaim::Waiting(w) => {
+                    after.clone_from(&w.command_id);
+                    match self.management.store.credential_state(&w.account_id).await {
+                        Ok(status) if status.present && status.revision > w.failed_revision => {
+                            ready = Some(CredentialReady {
+                                command_id: w.command_id,
+                                failed_attempt: w.failed_attempt,
+                                revision: status.revision,
+                            });
+                        }
+                        Ok(_) | Err(trove_management::Error::NotFound) => {}
+                        Err(error) => {
+                            tracing::warn!(target: "trove::subscription_pull", code = ?rpc_error(error).code, "subscription credential lookup failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn poll(&self, stop: &CancellationToken) -> Result<(), ConnectError> {
         while !stop.is_cancelled() {
             let claim = tokio::select! {
                 _ = stop.cancelled() => break,
-                result = self.client.claim() => result,
+                result = self.claim() => result,
             };
             match claim {
                 Ok(Some(assignment)) => {
@@ -161,7 +188,10 @@ impl Worker {
                     self.client
                         .record(
                             &assignment.proof,
-                            &PullUpdate::Failed(FailureKind::Authentication),
+                            &PullUpdate::Failed {
+                                kind: FailureKind::Authentication,
+                                credential_revision: None,
+                            },
                         )
                         .await?;
                     return Err(error);
@@ -188,7 +218,10 @@ impl Worker {
                     },
                 )
                 .await?;
-            self.client.complete(&assignment.proof).await
+            self.client
+                .complete(&assignment.proof)
+                .await
+                .map_err(|e| (e, None))
         };
         let heartbeat = async {
             let mut timer = tokio::time::interval(Duration::from_millis(u64::from(LEASE_MS) / 3));
@@ -210,9 +243,9 @@ impl Worker {
             }
         };
         if stop.is_cancelled() {
-            return result;
+            return result.map_err(|(error, _)| error);
         }
-        if let Err(error) = &result {
+        if let Err((error, revision)) = &result {
             // Unknown transport outcomes are retried under the durable NAS frontier.
             if !matches!(
                 error.code,
@@ -231,13 +264,23 @@ impl Worker {
                     ErrorCode::OutOfRange | ErrorCode::ResourceExhausted => FailureKind::Capacity,
                     _ => FailureKind::Provider,
                 };
-                let _ = self
-                    .client
-                    .record(&assignment.proof, &PullUpdate::Failed(kind))
-                    .await;
+                let credential_revision = if kind == FailureKind::Authentication {
+                    *revision
+                } else {
+                    None
+                };
+                self.client
+                    .record(
+                        &assignment.proof,
+                        &PullUpdate::Failed {
+                            kind,
+                            credential_revision,
+                        },
+                    )
+                    .await?;
             }
         }
-        result
+        result.map_err(|(error, _)| error)
     }
 }
 

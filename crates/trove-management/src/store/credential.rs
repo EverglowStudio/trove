@@ -158,6 +158,20 @@ impl ManagementStore {
         account_id: &str,
         provider: &str,
     ) -> Result<CredentialSnapshot> {
+        let (account_revision, view) = self.credential_view_in(tx, account_id, provider).await?;
+        Ok(CredentialSnapshot {
+            account_revision,
+            credential_revision: view.revision,
+            payload: credential_payload(&view)?,
+        })
+    }
+
+    async fn credential_view_in(
+        &self,
+        tx: &DatabaseTransaction,
+        account_id: &str,
+        provider: &str,
+    ) -> Result<(u64, LocalPrivateView)> {
         uuid(account_id)?;
         let record = read(tx, "account", account_id).await?;
         let account_revision = record.revision;
@@ -174,16 +188,46 @@ impl ManagementStore {
         if view.state.binding != identity(&account) {
             return Err(PrivateError::BindingMismatch.into());
         }
-        require_ready(view.phase)?;
-        let payload = view.ready_payload().ok_or(Error::Schema)?.to_vec();
-        json_context(&payload)?;
-        Ok(CredentialSnapshot {
-            account_revision,
-            credential_revision: view.revision,
-            payload,
-        })
+        Ok((account_revision, view))
     }
 
+    /// Bind a local subscription's revision to the exact private view used by its attempt.
+    /// Missing/deleted/conflicting views also have a revision, captured before checking readiness.
+    pub(crate) async fn attempt_credentials(
+        &self,
+        account: &str,
+        provider: &str,
+        local_subscription_command: Option<&str>,
+        observed: &std::sync::OnceLock<u64>,
+    ) -> Result<Vec<u8>> {
+        use entities::subscription_runtime as runtime;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let (_, view) = self.credential_view_in(&tx, account, provider).await?;
+            if let Some(command) = local_subscription_command {
+                let revision = i64::try_from(view.revision).map_err(|_| Error::Schema)?;
+                let updated = runtime::Entity::update_many()
+                    .col_expr(
+                        runtime::Column::PausedCredentialRevision,
+                        Expr::val(revision),
+                    )
+                    .filter(runtime::Column::ActiveCommandId.eq(command))
+                    .exec(&tx)
+                    .await?;
+                if updated.rows_affected != 1 {
+                    return Err(Error::Conflict);
+                }
+            }
+            Ok(view)
+        }
+        .await;
+        let view = finish(tx, result).await?;
+        observed.set(view.revision).map_err(|_| Error::Conflict)?;
+        credential_payload(&view)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn credentials(&self, account_id: &str, provider: &str) -> Result<Vec<u8>> {
         Ok(self
             .credential_snapshot(account_id, provider)
@@ -204,4 +248,11 @@ impl ManagementStore {
         .await;
         finish(tx, result).await
     }
+}
+
+fn credential_payload(view: &LocalPrivateView) -> Result<Vec<u8>> {
+    require_ready(view.phase)?;
+    let payload = view.ready_payload().ok_or(Error::Schema)?;
+    json_context(payload)?;
+    Ok(payload.to_vec())
 }

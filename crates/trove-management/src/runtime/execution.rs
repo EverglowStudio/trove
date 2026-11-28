@@ -351,6 +351,7 @@ async fn run(
         routes,
         binding.request.plugin_id.clone(),
         input.start,
+        binding.request.incremental.is_some(),
     ));
     let result = execute(&ingest, &binding, plugin, &prepared, &control).await;
     // Preparation and provider work have joined before the explicit Release ACK.
@@ -541,7 +542,10 @@ mod tests {
             account_id: Some(uuid::Uuid::now_v7().to_string()),
             ..Default::default()
         };
-        let mut pending = Box::pin(context::account_context(&store, "fixture", &request, &stop));
+        let revision = Default::default();
+        let mut pending = Box::pin(context::account_context(
+            &store, "fixture", &request, &stop, false, &revision,
+        ));
         assert!(futures::poll!(pending.as_mut()).is_pending());
         stop.cancel();
         let result = tokio::time::timeout(Duration::from_secs(1), pending)
@@ -571,6 +575,7 @@ impl Management {
             self.routes.clone(),
             request.plugin_id.clone(),
             start,
+            true,
         ));
         let result=async {
             let context=prepared.prepare(&attempt,&self.stop).await?;

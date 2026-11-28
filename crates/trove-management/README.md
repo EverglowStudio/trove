@@ -436,8 +436,15 @@ head, retry and skip keys, backfill windows, pause reason and active command.
 A due run freezes its command, provider artifact, execution node and selectors
 together with the Weft Job. Pausing prevents new admissions. Reassignment
 runs on the scheduler for that workspace after the subscription is disabled
-and its active run drains. Either paired node can edit the interval. A remote assignee can
-retrieve the original binding after completion or a later reassignment.
+and its active run and queued discovery previews have drained. Either paired
+node can edit the interval. A remote assignee can retrieve the original binding
+after completion or a later reassignment.
+
+An authentication failure records the credential revision read for that
+attempt. The subscription digest shows the pause and clears its next check.
+Refreshing credentials on the execution node lets the same file job reclaim
+its original command and quota slot. A disabled subscription can finish an
+explicit discovery preview after refresh. Each preview records its own history.
 
 The scheduler acknowledges each durable File publication and projects any
 provider-supplied public metadata before committing the run and checkpoint. An

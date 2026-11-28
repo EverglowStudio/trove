@@ -221,6 +221,9 @@ impl Plugin for Fixture {
         assert_eq!(route.attempt, call.invocation.attempt);
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
         if request.target == "subscription-auth" {
+            if context["credentials"]["status"] == "expired-gated" {
+                progress_gate(&call, b'a').await?;
+            }
             if context["credentials"]["status"] != "ready" {
                 return Err(ConnectError::unauthenticated("fixture credential rejected"));
             }

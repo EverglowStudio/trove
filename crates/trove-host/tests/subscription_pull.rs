@@ -1,6 +1,9 @@
 #![cfg(all(unix, feature = "nas"))]
 //! Real subscription admission, a Mac SQLite owner and an isolated PostgreSQL
 //! publisher with independently authenticated HTTPS control and file services.
+#[cfg(target_os = "macos")]
+#[path = "subscription_pull_support/credentials.rs"]
+mod credentials;
 #[path = "subscription_pull_support/handoff.rs"]
 mod handoff;
 #[path = "subscription_pull_support/mod.rs"]
@@ -11,7 +14,7 @@ use trove_host::subscription_pull::{Assignment, PullClient, Receiver};
 use trove_management::{
     Management,
     api::{EnsureSubscriptionRequest, SubscriptionKey},
-    subscription_pull::{PullUpdate, PullWork},
+    subscription_pull::{PullClaim, PullUpdate, PullWork},
 };
 use weft_core::{
     ConnectError, ErrorCode,
@@ -28,11 +31,20 @@ use weft_storage::{
 };
 
 async fn ensure(management: &Management, node: &str, root: &str) -> SubscriptionKey {
+    ensure_account(management, node, root, None).await
+}
+
+async fn ensure_account(
+    management: &Management,
+    node: &str,
+    root: &str,
+    account: Option<&str>,
+) -> SubscriptionKey {
     let draft = serde_json::json!({
         "kind": "collection", "title": root, "external_id": {"namespace":"subscription", "value":root},
         "source_provider": PROVIDER, "config": {
             "enabled":true, "interval_secs":86400, "route_policy":"direct",
-            "execution_node_id":node, "parent_item_id":null, "account_ref":null
+            "execution_node_id":node, "parent_item_id":null, "account_ref":account
         }
     });
     management
@@ -52,7 +64,7 @@ async fn ensure(management: &Management, node: &str, root: &str) -> Subscription
 async fn claim(client: &PullClient) -> Assignment {
     tokio::time::timeout(WAIT, async {
         loop {
-            if let Some(a) = client.claim().await.unwrap() {
+            if let PullClaim::Assigned(a) = client.claim("", None).await.unwrap() {
                 return a;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -192,7 +204,7 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         .unwrap()
     };
     let denied = client("other-capability-0123456789abcdef0123456789abcdef")
-        .claim()
+        .claim("", None)
         .await;
     assert!(matches!(
         denied,
@@ -207,7 +219,10 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     manager.start_scheduler(SCOPE);
     let first = claim(&allowed).await;
     assert_eq!(first.subscription_id, original.item_id);
-    assert!(allowed.claim().await.unwrap().is_none());
+    assert!(matches!(
+        allowed.claim("", None).await.unwrap(),
+        PullClaim::Idle
+    ));
     allowed.heartbeat(&first.proof).await.unwrap();
     let mut foreign = first.proof.clone();
     foreign.key.command_id = tokio::time::timeout(WAIT, async {

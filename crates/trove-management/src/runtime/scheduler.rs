@@ -195,6 +195,65 @@ impl Management {
         Ok(())
     }
 
+    async fn check_credential_pause(
+        &self,
+        item: &trove_core::library::catalog::SubscriptionItem,
+        state: &states::Model,
+        now: i64,
+    ) -> Result<bool> {
+        let original = match &state.active_command_id {
+            Some(command) => runs::Entity::find_by_id(command),
+            None => runs::Entity::find(),
+        };
+        let run = original
+            .filter(runs::Column::SubscriptionItemId.eq(&item.item_id))
+            .order_by_desc(runs::Column::CommandId)
+            .one(&self.store.connection)
+            .await?
+            .ok_or(Error::Schema)?;
+        if state.active_command_id.is_some() && run.dry_request.is_none() {
+            let job = self
+                .ingest
+                .jobs()
+                .query(&store::job_key(&run.command_id)?)
+                .await?;
+            if matches!(job, JobRecord::Full(ref j) if j.state == JobState::Cancelled || j.paused_by_user)
+            {
+                return Ok(true);
+            }
+        }
+        let config = &item.subscription.config;
+        if !config.enabled && !storage::has_pending_preview(state)? {
+            return Ok(false);
+        }
+        let failed_revision = state.paused_credential_revision.ok_or(Error::Schema)?;
+        let same_binding = storage::selectors(&run)?.account_id == config.account_ref
+            && run.execution_node_id == config.execution_node_id;
+        if config.execution_node_id == self.store.node_id {
+            if let Some(account) = &config.account_ref {
+                let current = self.store.credential_state(account).await?;
+                if !current.present || (same_binding && current.revision <= failed_revision as u64)
+                {
+                    return Ok(false);
+                }
+            } else if same_binding {
+                return Ok(false);
+            }
+        } else if same_binding {
+            // The assignee compares its own private revision during Pull claim.
+            return Ok(false);
+        }
+        if same_binding && run.dry_request.is_none() {
+            self.store
+                .resume_credential_run(&run, failed_revision, now)
+                .await
+        } else {
+            self.store
+                .leave_credential_pause(&run, failed_revision, now, false)
+                .await
+        }
+    }
+
     async fn check_subscription(&self, workspace: &str, id: &str) -> Result<()> {
         let library = self.store.library(workspace)?;
         let (item, run) = {
@@ -208,52 +267,26 @@ impl Management {
                 .await
                 .map_err(super::subscriptions::catalog_error)?;
             let now = now_ms();
-            let state = self
+            let mut state = self
                 .store
                 .observe_subscription(workspace, &item, now)
                 .await?;
+            if state.paused_reason.as_deref() == Some("credentials") {
+                if !self.check_credential_pause(&item, &state, now).await? {
+                    return Ok(());
+                }
+                state = states::Entity::find_by_id(id)
+                    .one(&self.store.connection)
+                    .await?
+                    .ok_or(Error::Schema)?;
+            }
             let run = if let Some(active) = state.active_command_id {
                 runs::Entity::find_by_id(active)
                     .one(&self.store.connection)
                     .await?
                     .ok_or(Error::Schema)?
             } else {
-                let config = &item.subscription.config;
-                if state.paused_reason.as_deref() == Some("credentials") {
-                    if !config.enabled {
-                        return Ok(());
-                    }
-                    let paused = runs::Entity::find()
-                        .filter(runs::Column::SubscriptionItemId.eq(id))
-                        .order_by_desc(runs::Column::CommandId)
-                        .one(&self.store.connection)
-                        .await?
-                        .ok_or(Error::Schema)?;
-                    let previous = storage::selectors(&paused)?.account_id;
-                    if let Some(account) = &config.account_ref {
-                        let credential = self.store.credential_state(account).await?;
-                        if !credential.present
-                            || (previous.as_ref() == Some(account)
-                                && state
-                                    .paused_credential_revision
-                                    .is_some_and(|r| credential.revision <= r as u64))
-                        {
-                            return Ok(());
-                        }
-                    } else if previous.is_none() {
-                        return Ok(());
-                    }
-                    states::Entity::update_many()
-                        .col_expr(states::Column::PausedReason, Expr::val(None::<String>))
-                        .col_expr(
-                            states::Column::PausedCredentialRevision,
-                            Expr::val(None::<i64>),
-                        )
-                        .col_expr(states::Column::NextCheckAtMs, Expr::val(now))
-                        .filter(states::Column::SubscriptionItemId.eq(id))
-                        .exec(&self.store.connection)
-                        .await?;
-                } else if state.next_check_at_ms.is_none_or(|due| due > now) {
+                if state.next_check_at_ms.is_none_or(|due| due > now) {
                     return Ok(());
                 }
                 let plugin = match self.plugin(&item.subscription.source_provider).await {
@@ -275,15 +308,6 @@ impl Management {
         };
         let key = store::job_key(&run.command_id)?;
         let start = storage::selectors(&run)?;
-        let credentials = if let Some(account) = &start.account_id {
-            self.store
-                .credential_state(account)
-                .await
-                .ok()
-                .map(|s| s.revision as i64)
-        } else {
-            None
-        };
         let outcome = if let Some(request) = storage::preview_request(&run)? {
             match self.preview_subscription(&request, start).await {
                 Ok((discovered, skipped)) => RunOutcome {
@@ -297,17 +321,17 @@ impl Management {
                     fulfilled: Default::default(),
                 },
                 Err(e) if self.stop.is_cancelled() => return Err(e),
-                Err(e) => failure_outcome(subscription_error_code(&e), credentials),
+                Err(e) => failure_outcome(subscription_error_code(&e), None),
             }
         } else {
             let mut record = self.ingest.jobs().query(&key).await?;
             let mut failure = None;
             if let JobRecord::Full(job) = &record
                 && !job.paused_by_user
-                && matches!(
+                && (matches!(
                     job.state,
                     JobState::Pending | JobState::Paused | JobState::Running
-                )
+                ) || (job.state == JobState::Failed && run.state == "retrying"))
             {
                 if run.execution_node_id != self.store.node_id {
                     return Ok(());
@@ -428,7 +452,13 @@ impl Management {
                     } else {
                         failure.unwrap_or(connectrpc::ErrorCode::Unknown)
                     },
-                    credentials,
+                    if run.execution_node_id != self.store.node_id {
+                        job.failure
+                            .as_ref()
+                            .and_then(super::subscription_pull::failed_credential_revision)
+                    } else {
+                        None
+                    },
                 );
                 out.discovered = discovered;
                 out.skipped = skipped;
@@ -497,7 +527,7 @@ impl Management {
     }
 }
 
-fn subscription_error_code(error: &Error) -> connectrpc::ErrorCode {
+pub(super) fn subscription_error_code(error: &Error) -> connectrpc::ErrorCode {
     if matches!(error, Error::CredentialUnavailable(_)) {
         connectrpc::ErrorCode::Unauthenticated
     } else {
@@ -517,8 +547,7 @@ fn failure_outcome(code: connectrpc::ErrorCode, credentials: Option<i64>) -> Run
         published: 0,
         candidate: None,
         error: Some(code),
-        paused_credential_revision: (code == connectrpc::ErrorCode::Unauthenticated)
-            .then_some(credentials.unwrap_or(0)),
+        paused_credential_revision: credentials,
         fulfilled: Default::default(),
     }
 }

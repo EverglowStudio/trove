@@ -9,6 +9,8 @@ pub(super) struct Preparation {
     routes: Option<Arc<RouteRuntime>>,
     plugin_id: String,
     request: Start,
+    local_subscription: bool,
+    credential_revision: std::sync::OnceLock<u64>,
     state: Mutex<State>,
     ready: watch::Sender<Option<CancellationToken>>,
 }
@@ -26,12 +28,15 @@ impl Preparation {
         routes: Option<Arc<RouteRuntime>>,
         plugin_id: String,
         request: Start,
+        local_subscription: bool,
     ) -> Self {
         Self {
             store,
             routes,
             plugin_id,
             request,
+            local_subscription,
+            credential_revision: Default::default(),
             state: Mutex::default(),
             ready: watch::channel(None).0,
         }
@@ -43,7 +48,11 @@ impl Preparation {
             let retained = retained.clone();
             async move {
                 retained.prepare(&attempt, &stopped).await.map_err(|error| {
-                    let code = error.code();
+                    let code = if retained.local_subscription {
+                        super::super::scheduler::subscription_error_code(&error)
+                    } else {
+                        error.code()
+                    };
                     retained
                         .state
                         .lock()
@@ -71,8 +80,15 @@ impl Preparation {
         }
         current(attempt, stopped)?;
         attempt.bind_account_ref(self.request.account_id.as_deref())?;
-        let mut context =
-            account_context(&self.store, &self.plugin_id, &self.request, stopped).await?;
+        let mut context = account_context(
+            &self.store,
+            &self.plugin_id,
+            &self.request,
+            stopped,
+            self.local_subscription,
+            &self.credential_revision,
+        )
+        .await?;
         current(attempt, stopped)?;
         let choice = self
             .request
@@ -205,11 +221,15 @@ pub(super) async fn account_context(
     plugin_id: &str,
     request: &Start,
     stopped: &CancellationToken,
+    local_subscription: bool,
+    revision: &std::sync::OnceLock<u64>,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
     let mut context = if let Some(account) = &request.account_id {
         let credentials = tokio::select! { biased;
             _ = stopped.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
-            credentials = store.credentials(account, plugin_id) => credentials?,
+            credentials = store.attempt_credentials(
+                account, plugin_id, local_subscription.then_some(&*request.command_id), revision,
+            ) => credentials?,
         };
         store::json_context(&credentials)?
     } else {
@@ -270,35 +290,37 @@ impl Management {
         number: u64,
         stopped: CancellationToken,
         work: F,
-    ) -> std::result::Result<(), connectrpc::ConnectError>
+    ) -> std::result::Result<(), (connectrpc::ConnectError, Option<u64>)>
     where
         F: FnOnce(weft_plugin_host::PluginHandle, Attempt, Vec<u8>, CancellationToken) -> Fut,
         Fut: Future<Output = std::result::Result<(), connectrpc::ConnectError>>,
     {
         use super::super::subscription_pull::rpc_error;
-        let plugin = self.plugin(&request.plugin_id).await.map_err(rpc_error)?;
+        let unprepared = |error| (rpc_error(error), None);
+        let plugin = self.plugin(&request.plugin_id).await.map_err(unprepared)?;
         if plugin.manifest().artifact != request.artifact
             || start.command_id != request.key.command_id
             || start.anonymous == start.account_id.is_some()
             || start.captured_file.is_set()
         {
-            return Err(rpc_error(Error::Conflict));
+            return Err(unprepared(Error::Conflict));
         }
         let attempt = Attempt::new(
             request
                 .key
                 .request_id()
                 .map_err(Error::from)
-                .map_err(rpc_error)?,
+                .map_err(unprepared)?,
             number,
         )
         .map_err(Error::from)
-        .map_err(rpc_error)?;
+        .map_err(unprepared)?;
         let prep = Preparation::new(
             self.store.clone(),
             self.routes.clone(),
             request.plugin_id.clone(),
             start,
+            false,
         );
         let result = async {
             let context = prep
@@ -328,6 +350,8 @@ impl Management {
         }
         .await;
         let released = prep.release().await.map_err(rpc_error);
-        result.and(released)
+        result
+            .and(released)
+            .map_err(|error| (error, prep.credential_revision.get().copied()))
     }
 }

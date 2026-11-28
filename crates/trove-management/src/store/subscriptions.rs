@@ -273,9 +273,10 @@ impl ManagementStore {
                 }
                 queue.push(next);
             }
+            let credential_paused = row.paused_reason.is_some();
             let mut model = row.into_active_model();
             model.backfill_windows = Set(pack(&queue)?);
-            if is_preview || model.next_check_at_ms.as_ref().is_some() {
+            if !credential_paused && (is_preview || model.next_check_at_ms.as_ref().is_some()) {
                 model.next_check_at_ms = Set(Some(now));
             }
             model.update(&tx).await?;
@@ -611,6 +612,67 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn resume_credential_run(
+        &self,
+        run: &runs::Model,
+        failed_revision: i64,
+        now: i64,
+    ) -> Result<bool> {
+        self.leave_credential_pause(run, failed_revision, now, true)
+            .await
+    }
+
+    /// A refresh retries the frozen occurrence. A changed account needs a new binding.
+    pub(crate) async fn leave_credential_pause(
+        &self,
+        run: &runs::Model,
+        failed_revision: i64,
+        now: i64,
+        reuse: bool,
+    ) -> Result<bool> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let row = states::Entity::find_by_id(&run.subscription_item_id)
+                .one(&tx)
+                .await?
+                .ok_or(Error::Schema)?;
+            if row.paused_reason.as_deref() != Some("credentials")
+                || row.paused_credential_revision != Some(failed_revision)
+                || row
+                    .active_command_id
+                    .as_ref()
+                    .is_some_and(|id| id != &run.command_id)
+            {
+                return Ok(false);
+            }
+            let mut history = runs::Entity::find_by_id(&run.command_id)
+                .one(&tx)
+                .await?
+                .ok_or(Error::Schema)?
+                .into_active_model();
+            let mut runtime = row.into_active_model();
+            runtime.paused_reason = Set(None);
+            runtime.next_check_at_ms = Set(Some(now));
+            if reuse {
+                runtime.active_command_id = Set(Some(run.command_id.clone()));
+                history.finished_at_ms = Set(None);
+                history.state = Set("retrying".into());
+            } else {
+                runtime.active_command_id = Set(None);
+                runtime.paused_credential_revision = Set(None);
+                if run.finished_at_ms.is_none() {
+                    history.finished_at_ms = Set(Some(now));
+                }
+            }
+            runtime.update(&tx).await?;
+            history.update(&tx).await?;
+            Ok(true)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn finish_subscription(
         &self,
         item: &SubscriptionItem,
@@ -657,7 +719,9 @@ impl ManagementStore {
                     .ok_or(Error::Schema)?
                     .previewed = true;
             }
-            let next = if outcome.paused_credential_revision.is_some()
+            let auth_failed = outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
+            let retry_job = auth_failed && run.dry_request.is_none();
+            let next = if auth_failed
                 || (!item.subscription.config.enabled && next_window(&queue, false).is_none())
             {
                 None
@@ -672,20 +736,22 @@ impl ManagementStore {
             if completed && !retry.is_empty() {
                 retry.retain(|key| !outcome.fulfilled.contains(key));
             }
+            let failed_revision = outcome
+                .paused_credential_revision
+                .or(state.paused_credential_revision)
+                .unwrap_or(0);
             let mut model = state.into_active_model();
             model.retry_keys = Set(pack(&retry)?);
             model.checkpoint_bytes = Set(checkpoint.clone());
-            model.active_command_id = Set(None);
+            model.active_command_id = Set(retry_job.then(|| run.command_id.clone()));
             model.backfill_windows = Set(pack(&queue)?);
             model.next_check_at_ms = Set(next);
-            if let Some(revision) = outcome.paused_credential_revision {
-                model.paused_reason = Set(Some("credentials".into()));
-                model.paused_credential_revision = Set(Some(revision));
-            }
+            model.paused_reason = Set(auth_failed.then(|| "credentials".into()));
+            model.paused_credential_revision = Set(auth_failed.then_some(failed_revision));
             model.update(&tx).await?;
             let mut history = current.into_active_model();
             history.state = Set(outcome.state.into());
-            history.finished_at_ms = Set(Some(now));
+            history.finished_at_ms = Set((!retry_job).then_some(now));
             history.compact_pending = Set(completed);
             history.discovered =
                 Set(i64::try_from(outcome.discovered).map_err(|_| Error::Capacity)?);

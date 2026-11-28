@@ -2,7 +2,7 @@ use super::*;
 use connectrpc::client::CallOptions;
 use trove_management::{
     api::Start,
-    subscription_pull::{PullUpdate, PullWork},
+    subscription_pull::{CredentialReady, CredentialWait, PullClaim, PullUpdate, PullWork},
 };
 use weft_ingest::jobs::{FileDelivery, JobLeaseProof, PublicationReceipt, SubmitJob};
 
@@ -61,19 +61,58 @@ impl PullClient {
     pub(super) fn workspace(&self) -> &str {
         &self.workspace
     }
-    pub async fn claim(&self) -> Result<Option<Assignment>, ConnectError> {
+    pub async fn claim(
+        &self,
+        after_waiting_command: &str,
+        ready: Option<&CredentialReady>,
+    ) -> Result<PullClaim<Assignment>, ConnectError> {
         identify(&self.peer, &self.workspace, &self.node).await?;
         let response = self
             .rpc
             .claim_with_options(
-                wire::Empty::default(),
+                wire::ClaimRequest {
+                    after_waiting_command: after_waiting_command.into(),
+                    ready: ready
+                        .map(|r| wire::CredentialReady {
+                            command_id: r.command_id.clone(),
+                            failed_attempt: r.failed_attempt,
+                            revision: r.revision,
+                            ..Default::default()
+                        })
+                        .into(),
+                    ..Default::default()
+                },
                 CallOptions::default().with_timeout(RPC_TIMEOUT),
             )
             .await?;
         let token = response.headers().get(CLAIM).cloned();
         let r = response.into_owned();
-        if r.subscription_id.is_empty() && r.attempt == 0 && token.is_none() {
-            return Ok(None);
+        if r.subscription_id.is_empty()
+            && r.attempt == 0
+            && token.is_none()
+            && r.request_json.is_empty()
+            && r.start_json.is_empty()
+        {
+            if let Some(w) = r.waiting.into_option() {
+                if ready.is_some()
+                    || uuid::Uuid::parse_str(&w.command_id).is_err()
+                    || w.command_id.as_str() <= after_waiting_command
+                    || uuid::Uuid::parse_str(&w.account_id).is_err()
+                    || w.failed_attempt == 0
+                    || w.failed_revision > i64::MAX as u64
+                {
+                    return Err(ConnectError::data_loss(
+                        "invalid subscription credential wait",
+                    ));
+                }
+                return Ok(PullClaim::Waiting(CredentialWait {
+                    command_id: w.command_id,
+                    failed_attempt: w.failed_attempt,
+                    account_id: w.account_id,
+                    failed_revision: w.failed_revision,
+                }));
+            }
+            return Ok(PullClaim::Idle);
         }
         let token = token
             .as_ref()
@@ -95,6 +134,11 @@ impl PullClient {
                 })
             || request.target_node != self.node
             || start.command_id != request.key.command_id
+            || r.waiting.is_set()
+            || ready.is_some_and(|v| {
+                v.command_id != request.key.command_id
+                    || v.failed_attempt.checked_add(1) != Some(r.attempt)
+            })
             || start.captured_file.is_set()
             || !public_selectors(&start.context_json)?
         {
@@ -105,7 +149,7 @@ impl PullClient {
             attempt: r.attempt,
             token: token.into(),
         };
-        Ok(Some(Assignment {
+        Ok(PullClaim::Assigned(Assignment {
             subscription_id: r.subscription_id,
             request,
             start,

@@ -1,6 +1,11 @@
 //! A frozen subscription binding authorizes work on its NAS job. Discovery,
 //! placement, files and completion share the ordinary Weft job tables.
 use super::*;
+use crate::store::{
+    entities::{subscription_run as runs, subscription_runtime as states},
+    subscriptions::PullSubscriptionAssignment,
+};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use serde::{Deserialize, Serialize};
 use weft_ingest::jobs::{
     self, DiscoveryPage, FailureKind, FileDelivery, JobClaim, JobError, JobLeaseProof, JobStore,
@@ -8,6 +13,42 @@ use weft_ingest::jobs::{
 };
 
 pub const LEASE_MS: u32 = 30_000;
+const OPERATION: &str = "subscription_pull";
+
+pub enum PullClaim<T> {
+    Assigned(T),
+    Waiting(CredentialWait),
+    Idle,
+}
+
+pub struct CredentialWait {
+    pub command_id: String,
+    pub failed_attempt: u64,
+    pub account_id: String,
+    pub failed_revision: u64,
+}
+
+pub struct CredentialReady {
+    pub command_id: String,
+    pub failed_attempt: u64,
+    pub revision: u64,
+}
+
+pub(super) fn failed_credential_revision(failure: &jobs::JobFailure) -> Option<i64> {
+    if failure.kind != FailureKind::Authentication || failure.operation != OPERATION {
+        return None;
+    }
+    let revision: i64 = failure.detail.parse().ok()?;
+    (revision >= 0 && revision.to_string() == failure.detail).then_some(revision)
+}
+
+fn failed_pull_attempt(job: &jobs::JobSnapshot, node: &str, failed_revision: i64) -> Option<u64> {
+    (job.state == JobState::Failed
+        && !job.paused_by_user
+        && job.worker_id.as_deref() == Some(node)
+        && job.failure.as_ref().and_then(failed_credential_revision) == Some(failed_revision))
+    .then_some(job.attempt)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +80,10 @@ pub enum PullUpdate {
         confirmed_skips: u64,
     },
     Resolved(SourceTarget),
-    Failed(FailureKind),
+    Failed {
+        kind: FailureKind,
+        credential_revision: Option<u64>,
+    },
 }
 
 impl Management {
@@ -47,8 +91,27 @@ impl Management {
         &self,
         node: &str,
         workspace: &str,
-    ) -> Result<Option<(String, Start, JobClaim)>> {
+        after_waiting_command: &str,
+        ready: Option<&CredentialReady>,
+    ) -> Result<PullClaim<(String, Start, JobClaim)>> {
+        if !after_waiting_command.is_empty() {
+            store::uuid(after_waiting_command)?;
+        }
+        if let Some(ready) = ready {
+            let assignment = self
+                .store
+                .pull_subscription_assignment(node, &ready.command_id)
+                .await?;
+            return match self
+                .inspect_pull(assignment, node, workspace, false, Some(ready))
+                .await?
+            {
+                claim @ PullClaim::Assigned(_) => Ok(claim),
+                _ => Err(Error::Conflict),
+            };
+        }
         let mut after = String::new();
+        let mut waiting = PullClaim::Idle;
         loop {
             if self.stop.is_cancelled() {
                 return Err(Error::Closed);
@@ -59,37 +122,165 @@ impl Management {
                 .await?;
             let full_page = page.len() == MAX_PAGE as usize;
             for assignment in page {
-                let request = &assignment.request;
-                after.clone_from(&request.key.command_id);
-                if request.space.workspace_id != workspace
-                    || request.space.app_id != "trove"
-                    || request.target_node != self.store.node_id
+                after.clone_from(&assignment.request.key.command_id);
+                let offer_wait =
+                    matches!(waiting, PullClaim::Idle) && after.as_str() > after_waiting_command;
+                match self
+                    .inspect_pull(assignment, node, workspace, offer_wait, None)
+                    .await?
                 {
-                    continue;
-                }
-                let jobs = self.ingest.jobs();
-                let (record, _, inspected) = jobs.query_for_claim(&request.key).await?;
-                let JobRecord::Full(snapshot) = record else {
-                    continue;
-                };
-                if snapshot.paused_by_user || snapshot.state.is_terminal() {
-                    continue;
-                }
-                match jobs
-                    .claim_inspected(inspected, &request.target_node, node, LEASE_MS)
-                    .await
-                {
-                    Ok(claim) => {
-                        return Ok(Some((assignment.subscription_id, assignment.start, claim)));
-                    }
-                    Err(JobError::LeaseLost) => continue,
-                    Err(error) => return Err(error.into()),
+                    claim @ PullClaim::Assigned(_) => return Ok(claim),
+                    hint @ PullClaim::Waiting(_) => waiting = hint,
+                    PullClaim::Idle => {}
                 }
             }
             if !full_page {
-                return Ok(None);
+                return Ok(waiting);
             }
         }
+    }
+
+    async fn inspect_pull(
+        &self,
+        assignment: PullSubscriptionAssignment,
+        node: &str,
+        workspace: &str,
+        offer_wait: bool,
+        ready: Option<&CredentialReady>,
+    ) -> Result<PullClaim<(String, Start, JobClaim)>> {
+        let request = &assignment.request;
+        if request.space.workspace_id != workspace
+            || request.space.app_id != "trove"
+            || request.target_node != self.store.node_id
+            || assignment.execution_node_id != node
+        {
+            return Ok(PullClaim::Idle);
+        }
+        let _gate = self.store.subscription_gate.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let command = &request.key.command_id;
+        let Some(state) = states::Entity::find_by_id(&assignment.subscription_id)
+            .filter(states::Column::WorkspaceId.eq(workspace))
+            .filter(states::Column::ActiveCommandId.eq(command))
+            .one(&self.store.connection)
+            .await?
+        else {
+            return Ok(PullClaim::Idle);
+        };
+        let run = runs::Entity::find_by_id(command)
+            .one(&self.store.connection)
+            .await?
+            .ok_or(Error::Schema)?;
+        if run.finished_at_ms.is_some() {
+            return Ok(PullClaim::Idle);
+        }
+        let jobs = self.ingest.jobs();
+        let retry = match (run.state.as_str(), state.paused_reason.as_deref()) {
+            ("running", None) if ready.is_none() => false,
+            ("retrying", None) if ready.is_none() => true,
+            ("failed", Some("credentials")) if offer_wait || ready.is_some() => true,
+            _ => return Ok(PullClaim::Idle),
+        };
+        if retry {
+            let (Some(account), Some(failed_revision)) = (
+                &assignment.start.account_id,
+                state.paused_credential_revision,
+            ) else {
+                return Ok(PullClaim::Idle);
+            };
+            let item = match self
+                .store
+                .library(workspace)?
+                .catalog()
+                .subscription(assignment.subscription_id.clone())
+                .await
+            {
+                Ok(item) => item,
+                Err(error) if error.code == connectrpc::ErrorCode::NotFound => {
+                    return Ok(PullClaim::Idle);
+                }
+                Err(error) => return Err(super::subscriptions::catalog_error(error)),
+            };
+            let config = item.subscription.config;
+            if !config.enabled
+                || config.execution_node_id != node
+                || config.account_ref.as_ref() != Some(account)
+            {
+                return Ok(PullClaim::Idle);
+            }
+            if run.state == "failed" {
+                let JobRecord::Full(job) = jobs.query(&request.key).await? else {
+                    return Ok(PullClaim::Idle);
+                };
+                let Some(epoch) = failed_pull_attempt(&job, node, failed_revision) else {
+                    return Ok(PullClaim::Idle);
+                };
+                let Some(ready) = ready else {
+                    return Ok(PullClaim::Waiting(CredentialWait {
+                        command_id: command.clone(),
+                        failed_attempt: epoch,
+                        account_id: account.clone(),
+                        failed_revision: failed_revision as u64,
+                    }));
+                };
+                if ready.failed_attempt != epoch
+                    || ready.revision <= failed_revision as u64
+                    || ready.revision > i64::MAX as u64
+                {
+                    return Ok(PullClaim::Idle);
+                }
+                if !self
+                    .store
+                    .resume_credential_run(&run, failed_revision, scheduler::now_ms())
+                    .await?
+                {
+                    return Ok(PullClaim::Idle);
+                }
+            }
+        }
+        let (record, _, inspected) = jobs.query_for_claim(&request.key).await?;
+        let JobRecord::Full(job) = record else {
+            return Ok(PullClaim::Idle);
+        };
+        let eligible = match job.state {
+            JobState::Failed if retry => state
+                .paused_credential_revision
+                .and_then(|r| failed_pull_attempt(&job, node, r))
+                .is_some_and(|epoch| ready.is_none_or(|r| r.failed_attempt == epoch)),
+            state => !state.is_terminal() && ready.is_none(),
+        };
+        if job.paused_by_user || !eligible {
+            return Ok(PullClaim::Idle);
+        }
+        let claim = match jobs
+            .claim_inspected(inspected, &request.target_node, node, LEASE_MS)
+            .await
+        {
+            Ok(claim) => claim,
+            Err(JobError::LeaseLost) => return Ok(PullClaim::Idle),
+            Err(error) => return Err(error.into()),
+        };
+        if retry {
+            // A crash before this write leaves an undisclosed lease. After expiry
+            // the same retrying run can claim it and finish this transition.
+            let updated = runs::Entity::update_many()
+                .col_expr(runs::Column::State, Expr::val("running"))
+                .filter(runs::Column::CommandId.eq(command))
+                .filter(runs::Column::State.eq("retrying"))
+                .filter(runs::Column::FinishedAtMs.is_null())
+                .exec(&self.store.connection)
+                .await?;
+            if updated.rows_affected != 1 {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(PullClaim::Assigned((
+            assignment.subscription_id,
+            assignment.start,
+            claim,
+        )))
     }
 
     /// This lookup also authorizes ACK replay after job compaction. The
@@ -188,13 +379,23 @@ impl Management {
             PullUpdate::Resolved(source) => {
                 jobs.resolved(&claim, &source.key(), source).await?;
             }
-            PullUpdate::Failed(kind) => {
+            PullUpdate::Failed {
+                kind,
+                credential_revision,
+            } => {
+                let detail = match credential_revision {
+                    None => String::new(),
+                    Some(r) if kind == FailureKind::Authentication && i64::try_from(r).is_ok() => {
+                        r.to_string()
+                    }
+                    Some(_) => return Err(Error::Invalid("invalid pull credential revision")),
+                };
                 jobs.fail(
                     &claim,
                     jobs::JobFailure {
                         kind,
-                        operation: "subscription_pull".into(),
-                        detail: String::new(),
+                        operation: OPERATION.into(),
+                        detail,
                     },
                 )
                 .await?;
@@ -283,4 +484,36 @@ impl Management {
 
 pub fn rpc_error(error: Error) -> connectrpc::ConnectError {
     connectrpc::ConnectError::new(error.code(), "subscription pull operation failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pull_authentication_carries_a_local_revision() {
+        let revision = |kind, operation: &str, detail: &str| {
+            failed_credential_revision(&jobs::JobFailure {
+                kind,
+                operation: operation.into(),
+                detail: detail.into(),
+            })
+        };
+        assert_eq!(
+            revision(FailureKind::Authentication, OPERATION, "0"),
+            Some(0)
+        );
+        assert_eq!(
+            revision(FailureKind::Authentication, OPERATION, "17"),
+            Some(17)
+        );
+        for detail in ["", "-1", "+2", "02", "9223372036854775808", "detail"] {
+            assert_eq!(
+                revision(FailureKind::Authentication, OPERATION, detail),
+                None
+            );
+        }
+        assert_eq!(revision(FailureKind::Authentication, "read", "17"), None);
+        assert_eq!(revision(FailureKind::Provider, OPERATION, "17"), None);
+    }
 }

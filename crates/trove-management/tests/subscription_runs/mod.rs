@@ -493,10 +493,7 @@ async fn scheduler_can_only_reassign_in_its_configured_workspace() {
     assert!(h.finish().await.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
-    let h = Harness::open().await;
-    let client = rpc::connect(&h.socket).await.unwrap();
+async fn fixture_account(h: &Harness, status: &str) -> (String, u64) {
     let account = id();
     h.management
         .store
@@ -521,23 +518,33 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         })
         .await
         .unwrap();
-    let old = h
+    let revision = h
         .management
         .store
         .put_credential(
             &account,
             0,
-            br#"{"credentials":{"status":"expired"}}"#.to_vec(),
+            serde_json::to_vec(&serde_json::json!({"credentials":{"status":status}})).unwrap(),
             &id(),
         )
         .await
         .unwrap();
+    (account, revision.revision)
+}
+
+async fn auth_subscription(
+    h: &Harness,
+    client: &rpc::UnixClient,
+    account: &str,
+    enabled: bool,
+    interval_secs: u32,
+) -> SubscriptionKey {
     let mut draft = draft(&h.platform.identity().await.unwrap());
     draft.external_id.value = "subscription-auth".into();
-    draft.config.account_ref = Some(account.clone());
-    draft.config.interval_secs = 1;
-    draft.config.enabled = true;
-    let key = client
+    draft.config.account_ref = Some(account.into());
+    draft.config.interval_secs = interval_secs;
+    draft.config.enabled = enabled;
+    client
         .ensure_subscription(EnsureSubscriptionRequest {
             workspace_id: SPACE.into(),
             command_id: id(),
@@ -549,7 +556,15 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         .into_owned()
         .key
         .into_option()
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
+    let h = Harness::database_with_budget(None, None, JobBudget::new(1).unwrap()).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, old_revision) = fixture_account(&h, "expired").await;
+    let key = auth_subscription(&h, &client, &account, true, 1).await;
     h.management.start_scheduler(SPACE);
     until(async || {
         let (rows, _) = h
@@ -565,6 +580,20 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         .then_some(())
     })
     .await;
+    let failed = client
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .runs
+        .remove(0);
+    assert_eq!(
+        failed.error.unwrap().as_known(),
+        Some(TaskErrorCode::Unauthenticated)
+    );
     assert!(
         client
             .get_subscription(key.clone())
@@ -579,7 +608,7 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         .store
         .put_credential(
             &account,
-            old.revision,
+            old_revision,
             br#"{"credentials":{"status":"ready"}}"#.to_vec(),
             &id(),
         )
@@ -612,6 +641,21 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         .await
         .unwrap()
         .into_owned();
+    let recovered = history
+        .runs
+        .iter()
+        .find(|r| r.command_id == failed.command_id)
+        .unwrap();
+    assert_eq!(recovered.state, "completed");
+    assert_eq!(recovered.started_at_ms, failed.started_at_ms);
+    assert_eq!(recovered.committed_checkpoint, b"auth-head");
+    let original = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: failed.command_id.clone(),
+    };
+    assert!(
+        matches!(h.ingest.jobs().query(&original).await.unwrap(), JobRecord::Compacted(receipt) if receipt.key == original)
+    );
     let last = history.runs.last().unwrap();
     assert_eq!(last.previous_checkpoint, b"auth-head");
     assert_eq!(last.committed_checkpoint, b"auth-head");
@@ -630,4 +674,194 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
         connectrpc::ErrorCode::Unauthenticated
     );
     assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn disabled_preview_resumes_after_credential_refresh() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, revision) = fixture_account(&h, "expired").await;
+    let key = auth_subscription(&h, &client, &account, false, 3600).await;
+    let window = |lo: u8| PutSubscriptionBackfillRequest {
+        key: Some(key.clone()).into(),
+        window_id: id(),
+        after: vec![lo],
+        through: vec![lo + 1],
+        dry_run: true,
+        ..Default::default()
+    };
+    client.put_subscription_backfill(window(1)).await.unwrap();
+    h.management.start_scheduler(SPACE);
+    let paused = until(async || {
+        let (rows, _) = h
+            .management
+            .store
+            .subscription_digests("", 1)
+            .await
+            .unwrap();
+        rows.into_iter().find(|row| {
+            row.paused_for_credentials && row.last_error == Some(TaskErrorCode::Unauthenticated)
+        })
+    })
+    .await;
+    assert!(paused.next_run_at_ms.is_none());
+    let history = || SubscriptionHistoryRequest {
+        key: Some(key.clone()).into(),
+        ..Default::default()
+    };
+    let failed = client
+        .list_subscription_runs(history())
+        .await
+        .unwrap()
+        .into_owned()
+        .runs
+        .remove(0);
+    let pending = client
+        .put_subscription_backfill(window(3))
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(pending.runtime.next_check_at_ms.is_none());
+    h.management
+        .store
+        .put_credential(
+            &account,
+            revision,
+            br#"{"credentials":{"status":"ready"}}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    let state = until(async || {
+        let entry = client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        let state = entry.runtime.into_option().unwrap();
+        state
+            .backfills
+            .iter()
+            .all(|w| w.previewed && !w.completed)
+            .then_some(state)
+    })
+    .await;
+    assert!(
+        state.active_command_id.is_none()
+            && state.checkpoint.is_empty()
+            && state.next_check_at_ms.is_none()
+    );
+    let runs = client
+        .list_subscription_runs(history())
+        .await
+        .unwrap()
+        .into_owned()
+        .runs;
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0], failed);
+    assert!(failed.finished_at_ms.is_some());
+    assert_eq!(runs[1].window_id, failed.window_id);
+    assert!(
+        runs[1..]
+            .iter()
+            .all(|r| r.state == "previewed" && r.error.is_none())
+    );
+    assert!(
+        h.management
+            .jobs(JobPage {
+                limit: 4,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn late_auth_failure_retries_the_command_with_the_new_credential() {
+    let h = Harness::database_with_budget(None, None, JobBudget::new(1).unwrap()).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let (account, old_revision) = fixture_account(&h, "expired-gated").await;
+    let key = auth_subscription(&h, &client, &account, true, 3600).await;
+    h.management.start_scheduler(SPACE);
+    let (mut gate, _) = tokio::time::timeout(Duration::from_secs(15), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gate.read_u8().await.unwrap(), b'a');
+    let before = client
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let command = before.runtime.active_command_id.as_ref().unwrap().clone();
+    let new_revision = h
+        .management
+        .store
+        .put_credential(
+            &account,
+            old_revision,
+            br#"{"credentials":{"status":"ready"}}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap()
+        .revision;
+    assert!(new_revision > old_revision);
+    use weft_storage::sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    let bound = h
+        .platform
+        .connection()
+        .query_one(
+            &Query::select()
+                .column(Alias::new("paused_credential_revision"))
+                .from(Alias::new("trove_subscription_runtime"))
+                .and_where(Expr::col(Alias::new("active_command_id")).eq(&command))
+                .to_owned(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<Option<i64>>("", "paused_credential_revision")
+        .unwrap();
+    assert_eq!(bound, Some(old_revision as i64));
+    gate.write_u8(b'r').await.unwrap();
+    let job_key = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: command.clone(),
+    };
+    until(async || {
+        matches!(
+            h.ingest.jobs().query(&job_key).await.unwrap(),
+            JobRecord::Compacted(_)
+        )
+        .then_some(())
+    })
+    .await;
+    let run = client
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .runs
+        .remove(0);
+    assert_eq!(run.command_id, command);
+    assert_eq!(run.state, "completed");
+    assert!(run.error.is_none());
+    let done = client.get_subscription(key).await.unwrap().into_owned();
+    assert_eq!(done.runtime.checkpoint, b"auth-head");
+    assert!(done.runtime.active_command_id.is_none() && done.runtime.paused_reason.is_none());
+    drop(client);
+    assert!(h.finish().await.is_some());
 }

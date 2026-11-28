@@ -196,6 +196,13 @@ impl Plugin for Provider {
             let mut gate = tokio::net::UnixStream::connect(socket).await.unwrap();
             assert_eq!(gate.read_u8().await.unwrap(), 1);
         }
+        let context: serde_json::Value = serde_json::from_slice(&r.context).unwrap();
+        if context["credentials"]["status"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("expired"))
+        {
+            return Err(ConnectError::unauthenticated("fixture credential expired"));
+        }
         let bytes = tokio::fs::read(&self.file).await.unwrap();
         assert_eq!(r.offset, 0);
         assert_eq!(r.length, Some(bytes.len() as u64));
