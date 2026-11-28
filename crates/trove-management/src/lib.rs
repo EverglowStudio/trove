@@ -38,9 +38,9 @@ pub use error::{Error, Failure, Result};
 #[cfg(unix)]
 pub use query::{PageMetadataQuery, PageMetadataReceipt};
 #[cfg(unix)]
-pub use runtime::subscription_pull;
-#[cfg(unix)]
 pub use runtime::ScanExecution;
+#[cfg(unix)]
+pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::{
     CaptureWritebackPage, Execution, JobProgressStream, Management, provider_views_from_plugins,
