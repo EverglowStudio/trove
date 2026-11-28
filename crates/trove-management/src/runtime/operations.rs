@@ -1,5 +1,7 @@
 mod logs;
 mod record;
+#[cfg(test)]
+mod tail_tests;
 
 use super::*;
 use crate::store::HostPaths;
@@ -104,52 +106,14 @@ impl Management {
             filter,
             position,
             buffered: VecDeque::new(),
-            at_end: false,
+            next_read: NextRead::Now,
             store: self.store.clone(),
             plugins: self.plugins.clone(),
             _request: stop.clone().drop_guard(),
             stop,
         };
-        Ok(futures::stream::try_unfold(tail, |mut tail| async move {
-            loop {
-                if tail.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                if let Some(entry) = tail.buffered.pop_front() {
-                    return Ok(Some((entry, tail)));
-                }
-                if tail.at_end {
-                    if tail
-                        .filter
-                        .until_ms
-                        .is_some_and(|end| scheduler::now_ms() > end)
-                    {
-                        return Ok(None);
-                    }
-                    tokio::select! {
-                        _ = tail.stop.cancelled() => return Ok(None),
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                    }
-                }
-                let dir = tail.dir.clone();
-                let filter = tail.filter.clone();
-                let cursor = tail.position.clone();
-                let stop = tail.stop.clone();
-                let mut batch = tokio::task::spawn_blocking(move || {
-                    logs::read(&dir, &filter, Some(&cursor), 32, &stop)
-                })
-                .await??;
-                verify_providers(
-                    &tail.store,
-                    &tail.plugins,
-                    &mut batch.entries,
-                    tail.filter.provider_id.is_some(),
-                )
-                .await?;
-                tail.buffered = batch.entries.into();
-                tail.position = batch.position;
-                tail.at_end = batch.at_end;
-            }
+        Ok(futures::stream::try_unfold(tail, |tail| {
+            tail.next(scheduler::now_ms)
         }))
     }
 
@@ -294,11 +258,64 @@ struct Tail {
     filter: HostLogFilter,
     position: logs::Cursor,
     buffered: VecDeque<HostLogEntry>,
-    at_end: bool,
+    next_read: NextRead,
     store: ManagementStore,
     plugins: RegisteredPlugins,
     _request: tokio_util::sync::DropGuard,
     stop: CancellationToken,
+}
+
+enum NextRead {
+    Now,
+    Poll,
+    Done,
+}
+
+impl Tail {
+    async fn next(mut self, now_ms: impl Fn() -> i64) -> Result<Option<(HostLogEntry, Self)>> {
+        loop {
+            if self.stop.is_cancelled() {
+                return Ok(None);
+            }
+            if let Some(entry) = self.buffered.pop_front() {
+                return Ok(Some((entry, self)));
+            }
+            match self.next_read {
+                NextRead::Done => return Ok(None),
+                NextRead::Poll if self.filter.until_ms.is_none_or(|end| now_ms() <= end) => {
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return Ok(None),
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+                _ => {}
+            }
+            let dir = self.dir.clone();
+            let filter = self.filter.clone();
+            let cursor = self.position.clone();
+            let stop = self.stop.clone();
+            // Only an EOF from a snapshot begun after the inclusive cutoff is final.
+            let past_cutoff = filter.until_ms.is_some_and(|end| now_ms() > end);
+            let mut batch = tokio::task::spawn_blocking(move || {
+                logs::read(&dir, &filter, Some(&cursor), 32, &stop)
+            })
+            .await??;
+            verify_providers(
+                &self.store,
+                &self.plugins,
+                &mut batch.entries,
+                self.filter.provider_id.is_some(),
+            )
+            .await?;
+            self.buffered = batch.entries.into();
+            self.position = batch.position;
+            self.next_read = match (batch.at_end, past_cutoff) {
+                (false, _) => NextRead::Now,
+                (true, false) => NextRead::Poll,
+                (true, true) => NextRead::Done,
+            };
+        }
+    }
 }
 
 fn host_storage(paths: Option<HostPaths>) -> Result<HostStorageDigest> {
