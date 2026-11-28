@@ -1,4 +1,6 @@
 //! Actual Control RPCs, provider streams, File publication and local progress.
+mod pair;
+
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_core::library::catalog::{

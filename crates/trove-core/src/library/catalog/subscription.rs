@@ -9,8 +9,8 @@ pub use config::{
 use super::{facts::SOURCE_PROVIDER, *};
 use commands::SubscriptionWrite;
 use config::{check_size, component, identifier, new_title};
-use serde_json::Value;
-use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
+use serde_json::{Map, Value};
+use weft_core::items::{ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue};
 
 pub const SUBSCRIPTION_TYPE: &str = "trove:subscription";
 pub const SUBSCRIPTION_CONFIG_PROPERTY: &str = "trove:subscription_config";
@@ -125,15 +125,66 @@ fn decode(item: &Item) -> Result<SubscriptionItem, ConnectError> {
     })
 }
 
-fn set_config(item: &str, config: Value) -> ItemMutation {
-    ItemMutation::EditProperties {
-        item: ItemRef::Id(item.into()),
-        mutations: vec![ItemPropertyMutation::MapSet {
+fn config_fields(value: &Value) -> Result<&Map<String, Value>, ConnectError> {
+    value
+        .as_object()
+        .ok_or_else(|| ConnectError::internal("subscription config must serialize as an object"))
+}
+
+/// Each top-level field has its own register in the same mergeable map on every replica.
+/// Filters and route choices are each replaced as a complete public value.
+fn config_edits(
+    item: ItemRef,
+    previous: Option<&Map<String, Value>>,
+    fields: &Map<String, Value>,
+) -> Vec<ItemMutation> {
+    let path = vec![ItemPropertyPathSegment::Key(
+        SUBSCRIPTION_CONFIG_PROPERTY.into(),
+    )];
+    let mut edits = Vec::new();
+    if let Some(previous) = previous {
+        for key in previous.keys().filter(|key| !fields.contains_key(*key)) {
+            edits.push(ItemPropertyMutation::MapDelete {
+                path: path.clone(),
+                key: key.clone(),
+            });
+        }
+    } else {
+        edits.push(ItemPropertyMutation::MapSet {
             path: Vec::new(),
             key: SUBSCRIPTION_CONFIG_PROPERTY.into(),
-            value: ItemPropertyValue::Atomic(config),
-        }],
+            value: ItemPropertyValue::Json(Value::Object(Map::new())),
+        });
     }
+
+    let mut growing = Vec::new();
+    for (key, value) in fields {
+        let old = previous.and_then(|fields| fields.get(key));
+        if old == Some(value) {
+            continue;
+        }
+        let set = ItemPropertyMutation::MapSet {
+            path: path.clone(),
+            key: key.clone(),
+            value: ItemPropertyValue::Atomic(value.clone()),
+        };
+        // Weft checks the projected size after each edit. Free space before growing
+        // another field when both the previous and the final configs are at the limit.
+        if old.is_some_and(|old| value.to_string().len() <= old.to_string().len()) {
+            edits.push(set);
+        } else {
+            growing.push(set);
+        }
+    }
+    // Each edit has its own path/operand budget, all in the same Item command.
+    edits
+        .into_iter()
+        .chain(growing)
+        .map(|edit| ItemMutation::EditProperties {
+            item: item.clone(),
+            mutations: vec![edit],
+        })
+        .collect()
 }
 
 impl Catalog<'_> {
@@ -155,7 +206,7 @@ impl Catalog<'_> {
         &self,
         draft: &SubscriptionDraft,
     ) -> Result<SubscriptionWrite, ConnectError> {
-        let properties = draft.properties()?;
+        let mut properties = draft.properties()?;
         let facets = [PUBLIC_IDENTITY_TYPE, SUBSCRIPTION_TYPE].map(|ty| {
             ItemFilter {
                 types: vec![ty.into()],
@@ -189,23 +240,23 @@ impl Catalog<'_> {
                 if draft.kind == SubscriptionKind::PublicIdentity {
                     types.extend([PUBLIC_IDENTITY_TYPE.into(), AUTHOR_TYPE.into()]);
                 }
-                Ok(SubscriptionWrite::new(
-                    ItemRef::Temp("subscription".into()),
-                    draft.clone(),
-                    vec![
-                        ItemMutation::InitialAtomicProperties {
-                            keys: [SUBSCRIPTION_CONFIG_PROPERTY.into()].into(),
-                        },
-                        ItemMutation::Create {
-                            temp_id: "subscription".into(),
-                            kind: ItemContentKind::Metadata,
-                            types,
-                            title: draft.title.clone(),
-                            properties,
-                            file: None,
-                        },
-                    ],
-                ))
+                let item = ItemRef::Temp("subscription".into());
+                let fields = config_edits(
+                    item.clone(),
+                    None,
+                    config_fields(&properties[SUBSCRIPTION_CONFIG_PROPERTY])?,
+                );
+                properties.remove(SUBSCRIPTION_CONFIG_PROPERTY);
+                let mut mutations = vec![ItemMutation::Create {
+                    temp_id: "subscription".into(),
+                    kind: ItemContentKind::Metadata,
+                    types,
+                    title: draft.title.clone(),
+                    properties,
+                    file: None,
+                }];
+                mutations.extend(fields);
+                Ok(SubscriptionWrite::new(item, draft.clone(), mutations))
             }
             [entry] => {
                 let mut item = self.get(entry.item.id.clone()).await?;
@@ -236,21 +287,20 @@ impl Catalog<'_> {
                 item.properties
                     .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), config.clone());
                 item.summary.types.push(SUBSCRIPTION_TYPE.into());
-                Ok(SubscriptionWrite::existing(
-                    decode(&item)?,
-                    vec![
-                        ItemMutation::AddType {
-                            item: ItemRef::Id(id.clone()),
-                            type_id: SUBSCRIPTION_TYPE.into(),
-                        },
-                        ItemMutation::SetProperty {
-                            item: ItemRef::Id(id.clone()),
-                            key: SOURCE_PROVIDER.into(),
-                            value: Some(provider),
-                        },
-                        set_config(id, config),
-                    ],
-                ))
+                let item_ref = ItemRef::Id(id.clone());
+                let mut mutations = vec![
+                    ItemMutation::AddType {
+                        item: item_ref.clone(),
+                        type_id: SUBSCRIPTION_TYPE.into(),
+                    },
+                    ItemMutation::SetProperty {
+                        item: item_ref.clone(),
+                        key: SOURCE_PROVIDER.into(),
+                        value: Some(provider),
+                    },
+                ];
+                mutations.extend(config_edits(item_ref, None, config_fields(&config)?));
+                Ok(SubscriptionWrite::existing(decode(&item)?, mutations))
             }
             _ => Err(ConnectError::failed_precondition(
                 "ambiguous external subscription identity",
@@ -262,7 +312,7 @@ impl Catalog<'_> {
         decode(&self.get(item_id).await?)
     }
 
-    /// Replace one atomic configuration register. Moving an assignment requires
+    /// Apply the fields that changed on this replica. Moving an assignment requires
     /// a paused Item and permission from the workspace scheduler after its run drains.
     pub async fn update_subscription(
         &self,
@@ -303,16 +353,20 @@ impl Catalog<'_> {
                 ));
             }
         }
+        let before = serde_json::to_value(previous)
+            .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
         let value = serde_json::to_value(config)
             .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
+        let changes = config_edits(
+            ItemRef::Id(item_id.into()),
+            Some(config_fields(&before)?),
+            config_fields(&value)?,
+        );
         item.properties
-            .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), value.clone());
+            .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), value);
         check_size(&item.properties)?;
         current.subscription.config = config.clone();
-        Ok(SubscriptionWrite::existing(
-            current,
-            vec![set_config(item_id, value)],
-        ))
+        Ok(SubscriptionWrite::existing(current, changes))
     }
 
     pub async fn subscriptions(&self, after: String, limit: u32) -> Result<ItemList, ConnectError> {

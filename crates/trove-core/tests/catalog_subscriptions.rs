@@ -594,7 +594,7 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
         .await
         .unwrap();
     config.interval_secs = 10000;
-    let at_limit = catalog
+    catalog
         .update_subscription("exact-limit".into(), id.clone(), config.clone(), false)
         .await
         .unwrap();
@@ -604,7 +604,14 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
             .len(),
         MAX_ITEM_PROPERTIES_BYTES
     );
-    config.interval_secs = 100000;
+    // Grow the node by exactly the space released by the interval.
+    config.execution_node_id.push_str("-b");
+    config.interval_secs = 100;
+    let at_limit = catalog
+        .update_subscription("swap-at-limit".into(), id.clone(), config.clone(), true)
+        .await
+        .unwrap();
+    config.interval_secs = 1000;
     assert_eq!(
         catalog
             .update_subscription("over-limit".into(), id.clone(), config, false)
@@ -615,6 +622,35 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
     );
     assert_eq!(catalog.subscription(id).await.unwrap(), at_limit);
     drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn new_and_bound_subscriptions_accept_full_size_field_maps() {
+    let (_dir, _url, owner, library) = database().await;
+    for (remote, kind) in [
+        ("packed-a", SubscriptionKind::PublicIdentity),
+        ("packed-b", SubscriptionKind::Collection),
+    ] {
+        let mut packed = draft(kind, remote);
+        packed.config.filters.include_tags = vec!["t".repeat(248); 64];
+        packed.validate().unwrap();
+        if kind == SubscriptionKind::PublicIdentity {
+            record(&library, PUBLIC_IDENTITY_TYPE, packed.external_id.clone()).await;
+        }
+        let item = library
+            .catalog()
+            .ensure_subscription(remote.into(), packed.clone())
+            .await
+            .unwrap();
+        let stored = library.get(item.item_id).await.unwrap();
+        assert_eq!(
+            stored.properties[SUBSCRIPTION_CONFIG_PROPERTY],
+            json!(packed.config)
+        );
+        let bytes = serde_json::to_vec(&stored.properties).unwrap().len();
+        assert!((MAX_ITEM_PROPERTIES_BYTES - 100..=MAX_ITEM_PROPERTIES_BYTES).contains(&bytes));
+    }
     owner.close().await.unwrap();
 }
 
@@ -779,6 +815,70 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
         ErrorCode::Aborted
     );
     drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_field_edit_on_an_atomic_config_leaves_the_original_item_and_receipt_intact() {
+    use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
+
+    let (_dir, _url, owner, library) = database().await;
+    let initial = draft(SubscriptionKind::Collection, "atomic");
+    let catalog = library.catalog();
+    let bound = catalog
+        .ensure_subscription("bind".into(), initial.clone())
+        .await
+        .unwrap();
+    library
+        .apply(
+            "atomic-storage".into(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(bound.item_id.clone()),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: SUBSCRIPTION_CONFIG_PROPERTY.into(),
+                    value: ItemPropertyValue::Atomic(json!(initial.config)),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    let before = library.state().await.unwrap();
+    let mut changed = initial.config.clone();
+    changed.interval_secs += 1;
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "field-edit".into(),
+                bound.item_id.clone(),
+                changed.clone(),
+                false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument,
+    );
+    assert_eq!(
+        catalog.subscription(bound.item_id.clone()).await.unwrap(),
+        bound
+    );
+    assert_eq!(
+        catalog
+            .ensure_subscription("bind".into(), initial)
+            .await
+            .unwrap(),
+        bound
+    );
+    assert!(
+        catalog
+            .subscription_update_receipt("field-edit", &bound.item_id, &changed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(library.state().await.unwrap(), before);
     owner.close().await.unwrap();
 }
 
