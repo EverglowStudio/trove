@@ -15,7 +15,9 @@ async fn direct_permit(caller: &CancellationToken) -> (Arc<Owner>, Arc<RouteRunt
         })
         .await
         .unwrap();
-    let routes = weft_route::attach_routes(&owner, None).await.unwrap();
+    let routes = weft_route::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let permit = routes
         .acquire(
             AcquireRoute {

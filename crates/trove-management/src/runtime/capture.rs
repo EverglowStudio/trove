@@ -125,8 +125,8 @@ impl Preparation {
     fn writeback(&self) -> bool {
         cfg!(target_os = "macos")
             && self.store.connection.get_database_backend() == sea_orm::DbBackend::Sqlite
-            && self.input.capture.provider == "browser"
             && self.binding.association_id.is_none()
+            && self.binding.placement.is_none()
     }
 
     fn callback(self: &Arc<Self>) -> weft_ingest::ContextPreparation {

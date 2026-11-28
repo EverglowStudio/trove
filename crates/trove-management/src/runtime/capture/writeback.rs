@@ -23,6 +23,7 @@ impl ManagementStore {
             if value.request != original.request || value.capture_writeback.is_some() {
                 return Err(Error::Conflict);
             }
+            JobStore::retain_details_in_transaction(&tx, &value.request.key).await?;
             value.capture_writeback = Some(CaptureWriteback::AwaitingPublication);
             save_binding(&tx, row, &value).await?;
             Ok(())
@@ -46,25 +47,39 @@ impl ManagementStore {
                 }) => return Ok(Some(receipt)),
                 _ => return Ok(None),
             }
-            let key = &value.request.key;
-            let JobRecord::Full(job) = JobStore::query_connection(&tx, key).await? else {
-                return Err(Error::Conflict);
+            let record = JobStore::query_connection(&tx, &value.request.key).await?;
+            let receipt = match record {
+                JobRecord::Full(job) if job.request != value.request => {
+                    return Err(Error::Conflict);
+                }
+                JobRecord::Full(job) if job.published_files > 0 => {
+                    Some(publication(&tx, &job).await?)
+                }
+                JobRecord::Full(job)
+                    if job.state.is_terminal() || job.state == JobState::Paused =>
+                {
+                    None
+                }
+                JobRecord::Full(_) => return Ok(None),
+                JobRecord::Compacting(done) | JobRecord::Compacted(done)
+                    if done.request_digest == value.request.digest()?
+                        && done.published_files == 0 =>
+                {
+                    None
+                }
+                _ => return Err(Error::Conflict),
             };
-            if job.request != value.request {
-                return Err(Error::Conflict);
-            }
-            let receipt = if job.published_files > 0 {
-                Some(publication(&tx, &job).await?)
-            } else if matches!(job.state, JobState::Failed | JobState::Cancelled) {
-                None
-            } else {
-                return Ok(None);
-            };
-            value.capture_writeback = receipt.clone().map(|receipt| CaptureWriteback::Published {
-                receipt,
-                acknowledged: false,
+            // A stopped first attempt cannot acquire fresh capture input. Keep its
+            // ordinary Start guard without leaving an empty job in the pending index.
+            value.capture_writeback = Some(match &receipt {
+                Some(receipt) => CaptureWriteback::Published {
+                    receipt: receipt.clone(),
+                    acknowledged: false,
+                },
+                None => CaptureWriteback::NoPublication,
             });
             save_binding(&tx, row, &value).await?;
+            JobStore::release_details_in_transaction(&tx, &value.request.key).await?;
             Ok(receipt)
         }
         .await;

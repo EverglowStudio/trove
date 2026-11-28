@@ -165,7 +165,25 @@ impl Worker {
 
     async fn sweep(&self) -> Result<bool> {
         let mounts_retrying = self.sweep_mounts().await?;
-        Ok(self.sweep_captures().await? || mounts_retrying)
+        match self.sweep_captures().await {
+            Ok(retrying) => Ok(retrying || mounts_retrying),
+            // Missing or inconsistent local capture evidence cannot authorize an
+            // ACK. Keep subsequent mount sessions eligible on the next sweep.
+            Err(Error::Management(error))
+                if matches!(
+                    *error,
+                    trove_management::Error::Conflict | trove_management::Error::Schema
+                ) =>
+            {
+                self.publish(
+                    "capture_writeback_failed",
+                    None,
+                    Some("original_publication"),
+                );
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn sweep_mounts(&self) -> Result<bool> {

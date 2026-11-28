@@ -21,6 +21,7 @@ pub(crate) struct Binding {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CaptureWriteback {
     AwaitingPublication,
+    NoPublication,
     Published {
         receipt: weft_mount_catalog::FileReceipt,
         acknowledged: bool,
@@ -31,6 +32,7 @@ impl CaptureWriteback {
     pub(crate) const PENDING: &'static str = "capture_pending";
     pub(crate) fn phase(&self) -> &'static str {
         match self {
+            Self::NoPublication => "capture_no_publication",
             Self::Published {
                 acknowledged: true, ..
             } => "capture_acknowledged",

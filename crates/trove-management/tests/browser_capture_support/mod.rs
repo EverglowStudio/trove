@@ -104,7 +104,7 @@ pub async fn submit(h: &Harness, capture: &Capture, artifact: &str) -> (Source, 
     let source = Source {
         id: support::id(),
         workspace_id: "capture-contract".into(),
-        provider: "trove.browser".into(),
+        provider: format!("trove.{}", capture.provider),
         remote_id: media_id(capture, &capture.media[0]).unwrap(),
         label: "Capture".into(),
         entry_name: "captured.bin".into(),

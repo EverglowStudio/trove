@@ -304,6 +304,7 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
         media_type: "application/octet-stream".into(),
     };
     let target = SourceTarget {
+        public_metadata: Vec::new(),
         id: source.remote_id.clone(),
         name: source.entry_name.clone(),
         version: "v1".into(),
@@ -312,14 +313,14 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
     };
     let jobs = JobStore::new(&platform);
     let mut expected = Vec::new();
-    for _ in 0..2 {
+    for completed in [true, false] {
         let binding = bind(&store, &source).await;
-        store.enroll_capture_writeback(&binding).await.unwrap();
         let key = &binding.request.key;
         let claim = jobs
             .claim(key, &store.node_id, "capture-fixture", 60_000)
             .await
             .unwrap();
+        store.enroll_capture_writeback(&binding).await.unwrap();
         let root = jobs.record_root(&claim, target.clone()).await.unwrap().key;
         jobs.pin_publication(&claim, &root).await.unwrap();
         let stage = format!("{}.part", id());
@@ -349,7 +350,15 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
                 file: file.clone(),
             },
         ));
-        jobs.complete(&claim).await.unwrap();
+        if completed {
+            jobs.complete(&claim).await.unwrap();
+            // The capture owner has not frozen the original proof yet.
+            assert!(jobs.compact_completed(key).await.is_err());
+            assert!(matches!(jobs.query(key).await.unwrap(), JobRecord::Full(_)));
+        } else {
+            // A shutdown after publication must still deliver this file.
+            jobs.pause(&claim).await.unwrap();
+        }
     }
     assert_eq!(
         expected[0].1.canonical_item_id,
@@ -370,6 +379,7 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
         app_id: "trove".into(),
         workspace_id: source.workspace_id,
     };
+    let completed = expected[0].0.clone();
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     let page = store
         .pending_capture_writebacks(&space, "", 1)
@@ -381,6 +391,19 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
         .await
         .unwrap();
     assert_eq!(next.entries, expected[1..]);
+    let tx = store.begin().await.unwrap();
+    assert!(
+        store
+            .capture_retains_file_in_transaction(&tx, &file.hash)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let compacted = JobStore::new(&platform)
+        .compact_completed(&store::job_key(&completed).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(compacted.root_item_id, expected[0].1.canonical_item_id);
     assert!(matches!(
         store
             .acknowledge_capture_writeback(&space, &expected[0].0, &expected[1].1)
@@ -399,6 +422,72 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
             .entries,
         expected[1..]
     );
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_file_paused_and_completed_captures_leave_the_pending_index() {
+    use weft_ingest::jobs::{JobStore, publish_job_target};
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let source = source(&store, &capture("site-variants"));
+    put_source(&store, &source, 0).await;
+    let jobs = JobStore::new(&platform);
+    for completed in [false, true] {
+        let binding = bind(&store, &source).await;
+        let key = &binding.request.key;
+        let claim = jobs
+            .claim(key, &store.node_id, "capture-fixture", 60_000)
+            .await
+            .unwrap();
+        store.enroll_capture_writeback(&binding).await.unwrap();
+        if completed {
+            let target = SourceTarget {
+                id: source.remote_id.clone(),
+                name: source.entry_name.clone(),
+                version: String::new(),
+                public_metadata: Vec::new(),
+                size: None,
+                directory: true,
+            };
+            let root = jobs.record_root(&claim, target).await.unwrap().key;
+            jobs.pin_publication(&claim, &root).await.unwrap();
+            jobs.prepare(&claim, &root, None).await.unwrap();
+            publish_job_target(&platform, &claim, &root).await.unwrap();
+            jobs.record_page(&claim, &root, &[], Default::default())
+                .await
+                .unwrap();
+            assert_eq!(jobs.complete(&claim).await.unwrap().published_files, 0);
+        } else {
+            assert_eq!(jobs.pause(&claim).await.unwrap().published_files, 0);
+        }
+        let sweep = || store.pending_capture_writebacks(&binding.request.space, "", 1);
+        assert!(sweep().await.unwrap().entries.is_empty());
+        assert!(sweep().await.unwrap().next.is_none());
+        let saved = store.binding(&key.command_id).await.unwrap();
+        assert!(matches!(
+            saved.capture_writeback,
+            Some(crate::store::CaptureWriteback::NoPublication)
+        ));
+        if completed {
+            assert_eq!(
+                jobs.compact_completed(key).await.unwrap().published_files,
+                0
+            );
+        } else {
+            let request = Start {
+                command_id: key.command_id.clone(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                store.remember_start(&request, false).await,
+                Err(Error::Conflict)
+            ));
+        }
+    }
+    drop(jobs);
     drop(store);
     platform.close().await.unwrap();
 }

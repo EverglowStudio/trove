@@ -67,7 +67,7 @@ fn validate(value: &Binding) -> Result<()> {
             && (value.placement.is_some()
                 || value.association_id.is_some()
                 || value.recovery_start.is_some()
-                || value.request.plugin_id != "trove.browser")
+                || value.request.incremental.is_some())
     {
         return Err(Error::Schema);
     }

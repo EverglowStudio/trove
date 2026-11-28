@@ -1,4 +1,7 @@
 #![cfg(unix)]
+#[cfg(target_os = "macos")]
+#[path = "browser_rule_support/provider.rs"]
+mod adapter;
 mod browser_capture_support;
 mod support;
 
@@ -35,6 +38,81 @@ fn key(command_id: &str) -> weft_ingest::JobKey {
         namespace: "trove".into(),
         command_id: command_id.into(),
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_stdin_adapter_enrolls_its_exact_single_file_publication() {
+    let h = Harness::open().await;
+    let mut envelope = capture("https://adapter.invalid");
+    envelope.provider = "site-variants".into();
+    envelope.page.source_key = Some("page".into());
+    envelope.media[0].source_key = Some("single-file".into());
+    let provider = format!("trove.{}", envelope.provider);
+    let server =
+        adapter::Registered::start(&h.management, h.root.path(), &provider, "v1", None).await;
+    let (source, command) = submit(&h, &envelope, "v1").await;
+    let response = h
+        .cli(
+            &[
+                "job",
+                "start",
+                &command,
+                "--anonymous",
+                "--direct",
+                "--capture-stdin",
+                "--media-id",
+                &source.remote_id,
+            ],
+            &envelope
+                .encode(trove_browser_contract::unix_ms().unwrap())
+                .unwrap(),
+        )
+        .await;
+    assert!(response.status.success());
+    let completed: Job = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(
+        (completed.state.as_str(), completed.published_files),
+        ("completed", 1)
+    );
+    let mappings = h
+        .management
+        .mappings(MappingPage {
+            command_id: command.clone(),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .mappings;
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].provider, provider);
+    assert_eq!(mappings[0].remote_id, source.remote_id);
+    let compact = h.ingest.compact_completed(&key(&command)).await.unwrap();
+    let space = weft_storage::items::ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: source.workspace_id,
+    };
+    let page = h
+        .management
+        .store
+        .pending_capture_writebacks(&space, "", 1)
+        .await
+        .unwrap();
+    let [(session, receipt)] = page.entries.as_slice() else {
+        panic!("one pending adapter capture")
+    };
+    assert_eq!(session, &command);
+    assert_eq!(receipt.canonical_item_id, mappings[0].item_id);
+    assert_eq!(receipt.catalog_revision, compact.root_object_revision);
+    assert_eq!(
+        receipt.file.hash,
+        blake3::hash(adapter::CONTENT).to_hex().as_str()
+    );
+    assert_eq!(receipt.file.size, adapter::CONTENT.len() as u64);
+    h.management.remove_plugin(&provider).await.unwrap();
+    server.close().await;
+    assert!(h.finish().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
