@@ -308,10 +308,10 @@ fn host_storage(paths: Option<HostPaths>) -> Result<HostStorageDigest> {
     };
     if let Some(paths) = paths {
         let fs = nix::sys::statvfs::statvfs(&paths.cas).map_err(std::io::Error::from)?;
-        storage.cas_volume_available_bytes =
-            Some((fs.blocks_available() as u64).saturating_mul(fs.fragment_size() as u64));
-        storage.cas_volume_total_bytes =
-            Some((fs.blocks() as u64).saturating_mul(fs.fragment_size() as u64));
+        let unit = u128::from(fs.fragment_size());
+        let bytes = |blocks: u128| u64::try_from(blocks * unit).map_err(|_| Error::Capacity);
+        storage.cas_volume_available_bytes = Some(bytes(fs.blocks_available().into())?);
+        storage.cas_volume_total_bytes = Some(bytes(fs.blocks().into())?);
     }
     Ok(storage)
 }

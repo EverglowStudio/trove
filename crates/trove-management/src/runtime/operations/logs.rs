@@ -86,29 +86,29 @@ fn open(path: &Path) -> Result<Option<Segment>> {
 }
 
 fn retained(dir: &Path) -> Result<Vec<Segment>> {
-    let active = dir.join(ACTIVE_FILE);
-    // Rotation moves oldest-first, ending with a new active inode. Recheck it
-    // after opening the history so each scan sees one consistent set of handles.
+    let paths: Vec<_> = std::iter::once(dir.join(ACTIVE_FILE))
+        .chain((1..=HISTORY_FILES).map(|index| dir.join(format!("host.{index}.jsonl"))))
+        .collect();
+    // A writer renames oldest-first. Recheck each opened identity in reverse
+    // order, including missing names, so a valid gap and a concurrent rotation
+    // both preserve the exact order of the retained records.
     for _ in 0..4 {
-        if let Some(current) = open(&active)? {
-            let id = current.id.clone();
-            let mut segments = vec![current];
-            let mut gap = false;
-            let mut rotating = false;
-            for index in 1..=HISTORY_FILES {
-                if let Some(segment) = open(&dir.join(format!("host.{index}.jsonl")))? {
-                    if gap || segments.iter().any(|older| older.id == segment.id) {
-                        rotating = true;
-                        break;
-                    }
-                    segments.push(segment);
-                } else {
-                    gap = true;
+        let segments: Vec<_> = paths.iter().map(|path| open(path)).collect::<Result<_>>()?;
+        if segments.iter().any(Option::is_some) {
+            let mut stable = true;
+            for (path, segment) in paths.iter().zip(&segments).rev() {
+                let observed = open(path)?;
+                if observed.as_ref().map(|s| &s.id) != segment.as_ref().map(|s| &s.id) {
+                    stable = false;
+                    break;
                 }
             }
-            if !rotating && open(&active)?.is_some_and(|file| file.id == id) {
-                segments.reverse();
-                return Ok(segments);
+            if stable {
+                let mut ids = std::collections::BTreeSet::new();
+                if segments.iter().flatten().any(|s| !ids.insert(&s.id)) {
+                    return Err(Error::LogCorrupt);
+                }
+                return Ok(segments.into_iter().rev().flatten().collect());
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -141,12 +141,14 @@ pub(super) fn tail_start(dir: &Path, after: Option<Cursor>) -> Result<Cursor> {
         seek_cursor(file, cursor.offset)?;
         return Ok(cursor);
     }
-    let active = segments.last_mut().expect("retained log includes active");
-    let start = active.size.saturating_sub(MAX_RECORD_BYTES as u64);
-    active.file.seek(SeekFrom::Start(start))?;
+    // The latest retained file is the tail even between the final rename and
+    // creation of the new active file.
+    let latest = segments.last_mut().expect("nonempty retained log");
+    let start = latest.size.saturating_sub(MAX_RECORD_BYTES as u64);
+    latest.file.seek(SeekFrom::Start(start))?;
     let mut tail = Vec::new();
-    (&mut active.file)
-        .take(active.size - start)
+    (&mut latest.file)
+        .take(latest.size - start)
         .read_to_end(&mut tail)?;
     let offset = match tail.iter().rposition(|b| *b == b'\n') {
         Some(last) => start + last as u64 + 1,
@@ -154,7 +156,7 @@ pub(super) fn tail_start(dir: &Path, after: Option<Cursor>) -> Result<Cursor> {
         None => return Err(Error::LogCorrupt),
     };
     Ok(Cursor {
-        file: active.id.clone(),
+        file: latest.id.clone(),
         offset,
     })
 }

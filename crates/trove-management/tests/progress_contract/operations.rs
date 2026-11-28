@@ -193,18 +193,17 @@ async fn log_filters_cursor_rotation_tail_and_redaction_cross_connect() {
         .await
         .unwrap()
         .into_owned();
-    assert_eq!(page.entries, [first.clone()]);
+    assert_eq!(page.entries, std::slice::from_ref(&first));
     assert_eq!(page.next, first.cursor);
     let dir = h.root.path().join("logs");
-    // Rotate a closed real writer's segments: captured cursors must follow the inode.
-    fs::rename(dir.join("host.jsonl"), dir.join("host.1.jsonl")).unwrap();
-    fs::File::create(dir.join("host.jsonl")).unwrap();
+    // Exercise the rename/create window with a gap in the retained numbers.
+    fs::rename(dir.join("host.jsonl"), dir.join("host.2.jsonl")).unwrap();
     let resumed = client
         .query_logs(request(page.next))
         .await
         .unwrap()
         .into_owned();
-    assert_eq!(resumed.entries, [next.clone()]);
+    assert_eq!(resumed.entries, std::slice::from_ref(&next));
     assert!(resumed.next.is_empty());
     let mut tail = client
         .tail_logs(TailLogsRequest {
@@ -214,6 +213,7 @@ async fn log_filters_cursor_rotation_tail_and_redaction_cross_connect() {
         })
         .await
         .unwrap();
+    fs::File::create(dir.join("host.jsonl")).unwrap();
     assert_eq!(
         tail.message().await.unwrap().unwrap().to_owned_message(),
         next
@@ -305,7 +305,7 @@ async fn log_filters_cursor_rotation_tail_and_redaction_cross_connect() {
         .await
         .unwrap_err();
     assert_eq!(invalid.code, connectrpc::ErrorCode::InvalidArgument);
-    fs::remove_file(dir.join("host.1.jsonl")).unwrap();
+    fs::remove_file(dir.join("host.2.jsonl")).unwrap();
     assert_eq!(
         client
             .query_logs(request(first.cursor))
