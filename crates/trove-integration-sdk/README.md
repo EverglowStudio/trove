@@ -30,7 +30,7 @@ Enable the `client` feature for host use (default features are empty):
 
 ```rust,ignore
 let integration = Client::attach(existing_handle, &describe_attempt, timeout).await?;
-let response = integration.scan_step(&step_attempt, request, private_context, timeout).await?;
+let response = integration.session(&inspect_attempt, request, private_context, timeout).await?;
 ```
 
 Attach performs one Describe and checks the existing handle's registered

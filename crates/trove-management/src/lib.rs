@@ -28,8 +28,6 @@ pub mod rpc;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
-pub mod scan;
-#[cfg(unix)]
 pub mod session;
 #[cfg(unix)]
 mod store;
@@ -37,8 +35,6 @@ mod store;
 pub use error::{Error, Failure, Result};
 #[cfg(unix)]
 pub use query::{PageMetadataQuery, PageMetadataReceipt};
-#[cfg(unix)]
-pub use runtime::ScanExecution;
 #[cfg(unix)]
 pub use runtime::subscription_pull;
 #[cfg(unix)]

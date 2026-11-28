@@ -62,14 +62,13 @@ impl ManagementStore {
     /// Check the current product schema, record/intent envelopes and SQL
     /// references on a caller-owned, already offline read-only connection.
     /// No pool, transaction, worker, repair or initialization is started here.
-    /// Durable scans and unclaimed job intents remain valid explicit work.
+    /// Unclaimed job intents remain valid explicit work.
     pub async fn check_offline(connection: &impl ConnectionTrait) -> Result<()> {
         weft_storage::Store::check_offline(connection).await?;
         weft_ingest::offline::check(connection, None).await?;
         weft_route::offline::check(connection).await?;
         schema::validate_connection(connection).await?;
         schema::check_offline(connection).await?;
-        crate::scan::check_offline(connection).await?;
         crate::external::check_offline(connection).await?;
         crate::placement::retention::schema::check(connection, None).await
     }
@@ -85,16 +84,13 @@ impl ManagementStore {
         weft_ingest::offline::check(connection, Some(&checked.node_id)).await?;
         weft_route::offline::check(connection).await?;
         schema::validate_connection(connection).await?;
-        // Integration schema::check_offline validates common product facts only;
-        // scan/external state admission belongs to their respective modules.
         schema::check_offline(connection).await?;
-        crate::scan::check_recoverable(connection, &checked.node_id).await?;
         crate::external::check_recoverable(connection, &checked.node_id).await?;
         crate::placement::retention::schema::check(connection, Some(&checked.node_id)).await?;
         Ok(checked.node_id)
     }
 
-    /// The sole scan/external maintenance transaction. Borrows the caller's
+    /// Recover external dispatch fences in one transaction. Borrows the caller's
     /// pool without schema open, initialization, plugins, network or workers.
     /// Caller retains all offline gates through pool close and final Check.
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
@@ -114,7 +110,6 @@ impl ManagementStore {
             if node_id != store.node_id {
                 return Err(Error::Conflict);
             }
-            crate::scan::recover_in_transaction(&tx, &node_id).await?;
             crate::external::recover_in_transaction(&tx, &node_id).await?;
             Ok(())
         }

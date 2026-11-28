@@ -90,7 +90,7 @@ provides `progress() -> JobProgressStream`; `latest()` reads its current snapsho
 and `message().await` observes coalesced updates. The same authorized Connect
 service exposes `GetJobProgress(JobKey)` and server-streaming
 `WatchJobProgress(JobKey)`. This observes ordinary file jobs, including captured
-files; Scan, external operations and media derivations keep their own owners.
+files. External operations and media derivations have their own execution owners.
 
 Each stream binds to one execution, emits its current value and ends after one
 terminal value. Readers see the latest watch update at their own pace. Dropping
@@ -363,7 +363,7 @@ remain required. They do not establish actual MV3 permission or NAS acceptance.
 Create the existing platform services once. Pass the **same database and node**
 to every service; the product store borrows the platform pool and does not close
 it. Provision PostgreSQL through the platform's explicit entry point.
-`ManagementStore::open` initializes Management schema **9**, including the local
+`ManagementStore::open` initializes Management schema **10**, including the local
 subscription runtime and run history, browser-watch table and durable UUIDv7 reservations for mount and import
 identities, on the platform Store with account-private storage.
 These are separate version checks. Existing incomplete or older layouts are
@@ -372,25 +372,23 @@ the platform's private tables.
 
 `ManagementStore::check_offline(&impl sea_orm::ConnectionTrait)` borrows the
 caller's existing read-only connection. Common validation checks records,
-receipts, private Account bindings, watch configuration and file bindings;
-strict scan/external checks then reject live ownership. All checks page bounded rows and validate typed
+receipts, private Account bindings, watch configuration and file bindings.
+External operation checks reject live dispatch fences. All checks page bounded rows and validate typed
 payloads and references. Original weft-ingest job keys/digests and historical target proofs
 use the borrowed weft-ingest point readers. A valid unsubmitted intent may have no weft-ingest row.
 Credentials are not returned, and reads do not initialize tables or start workers.
 
 `check_recoverable(&impl ConnectionTrait)` obtains the real metadata node from
 weft-ingest's recovery precheck. `recover_offline(&DatabaseConnection)` is the sole
-Management maintenance wrapper: it takes the existing metadata lock and invokes
-scan then external recovery in the same transaction, with one commit or rollback.
+Management maintenance wrapper. It takes the metadata lock and recovers external
+dispatch fences in the same transaction.
 It never calls `open`, performs DDL, starts a Host or contacts a provider. The
 adapter retains its writer/source/host exclusions through close and final
 read-only Check. Schema admission uses the current product and platform versions
 above.
 
-Recovery changes this node's Observing scans to Interrupted, Publishing scans to
-Prepared with original intents/proofs intact, and external fences to drained
-Unknown. Foreign ownership is rejected. Observation needs a new command;
-Prepared requires explicit Commit, and Unknown never authorizes another dispatch.
+Recovery marks this node's dispatch fences as drained Unknown. Foreign ownership is
+rejected. An Unknown result keeps its guard and requires reconciliation.
 Provider policy, including timestamps and remote status interpretation, remains
 inside the provider plugin.
 
@@ -468,7 +466,7 @@ business commands through `mutate`; a consumer advances its own change cursor
 only after the corresponding receipt. It is an explicit replication API,
 not automatic full-database copying. Account context uses the separately
 authorized Weft private sync path and never enters that journal. Job state and
-scan evidence remain in their execution database.
+external operation evidence remain in their execution database.
 Sources require a stable provider ID, remote ID, immutable `execution_node_id` and entry name; parent Items
 must already exist when ingest publishes below them. Associations require an
 existing source/subscription in the same workspace. Their identities and
@@ -487,8 +485,8 @@ Unix client. There is no additional JSON-over-IPC business protocol.
 
 On shutdown, stop admission at the hosting transport, call
 `management.close().await`, and join the transport. Management stops
-new admission, cancels its owned workers and drains scan then external work,
-including their original weft-ingest handles and retained route permits. It then closes
+new admission, cancels its owned workers and drains external work,
+including original weft-ingest handles and retained route permits. It then closes
 ingest and joins the ordinary file executions. Then close the
 shared plugin host, route runtime/Owner, files and database; close the one
 logging owner last. Management does not own those shared services' final close.
@@ -525,31 +523,17 @@ typed causes within its existing bounds. Actual SeaORM driver codes are
 preserved where available. Current Weft `RouteError` and some `StoreError`
 variants discard underlying causes; this product does not invent SQLSTATEs.
 
-## Generic scans and external operations
+## External operations
 
-The public scan module owns typed scope/head/state sets, immutable page/record
-observations, candidate headers/entries, decisions, outcomes and original weft-ingest
-proofs. `PrepareScan` ends at Prepared. Explicit `CommitScan` queries each original
-job key/digest, waits for recursive Completed, persists every target proof, compacts
-the completed weft-ingest detail and CAS-checks every old head pin before committing the
-selected candidates. Empty candidates preserve all old revisions, including an
-uninitialized head. Single pending evidence, folds and scope rules come from the
-shared protocol. Detailed contracts and SQL fields are in [scan/README.md](src/scan/README.md).
-
-The existing service exposes Prepare/Get/List/Wait/Cancel/CommitScan,
-GetCheckpoint, ReadCheckpointEntries and ListSourceObjects, plus explicit
-ArchiveScan. Archival retires bounded detail pages while retaining current heads,
-stable objects and original command results; it does not discard unresolved work.
-There is no provider-specific host module, table, RPC or CLI command.
-
-The same service exposes Select/Quote/Confirm/Dispatch/Get/List/Cancel/Inspect/
+Configured Session Inspect and external operations use a one-time Source and an
+Account. Selection records the source and account revisions of the material's origin.
+The service exposes Select/Quote/Confirm/Dispatch/Get/List/Cancel/Inspect/
 PublishOperation. Selection is not payment consent. The external actor retains its
 fence and exact confirmation, uses the accepted reference for inspection, and pins
 the inspected Ready target for weft-ingest publication. See [external/README.md](src/external/README.md).
 
-Scan and external use one common set of typed Integration messages and the same
-PublicationReference/PublicationCompleted projections. Only provider material and
-original plugin SDK metadata remain opaque bytes; business DTOs are field-by-field typed.
+Session and external operations share the typed Integration messages. External
+publication returns the original weft-ingest references and completed receipts.
 
 Ordinary file bindings use a stable source scope independent of command, placement,
 artifact and credentials. Uninspected roots have `expected_root=None`. Job queries
@@ -557,8 +541,8 @@ preserve Full, Compacting and Compacted: Full carries the actual optional attemp
 and revision; summaries omit both and return the original bounded typed receipt
 and counts. No object revision or invented zero stands in for a removed job detail.
 `ListJobs` pages file Binding IDs and then reads their real weft-ingest results; its cursor
-advances over unsubmitted intents without inventing a job. Scan/external jobs in
-the shared namespace remain accessible through their own typed Management methods.
+advances over unsubmitted intents without inventing a job. External jobs in
+the shared namespace are accessible through the operation methods.
 
 ## CLI
 
@@ -582,12 +566,6 @@ trove --socket SOCKET job start COMMAND_UUID --anonymous --local --context-stdin
 trove --socket SOCKET job wait COMMAND_UUID
 trove --socket SOCKET job cancel COMMAND_UUID
 trove --socket SOCKET job mappings COMMAND_UUID --limit 64
-trove --socket SOCKET scan prepare              # ScanPrepare JSON
-trove --socket SOCKET scan commit               # ScanCommit JSON
-trove --socket SOCKET scan list SCOPE_UUID --limit 128
-trove --socket SOCKET scan checkpoint SCOPE_UUID
-trove --socket SOCKET scan entries              # ScanCheckpointRead JSON
-trove --socket SOCKET scan archive SCAN_UUID
 trove --socket SOCKET operation select          # ExternalSelect JSON
 trove --socket SOCKET operation quote           # ExternalQuote JSON
 trove --socket SOCKET operation confirm         # ExternalConfirm JSON
@@ -600,22 +578,15 @@ trove --socket SOCKET logs filter trove=debug
 
 Use `--node ID` or `--pool ID` for a selected proxy route. Local routing is
 restricted to anonymous `weft.local-import`; its per-call context contains the
-same root used to resolve the source. `job start` and `scan prepare` translate
-Ctrl-C into the typed cancel call and await cleanup. There is no embedded daemon
+same root used to resolve the source. `job start` translates Ctrl-C into the typed cancel call and awaits cleanup. There is no embedded daemon
 or installer in the CLI; FileHost owns the host and its startup protocol.
 
-## Prepared validation
+## Validation
 
-This composition is source-only. Direct installed rustfmt and static patch/hash
-checks do not establish compilation or runtime behavior. Central assembly owns
-Cargo/pin/lock, generated protobufs and the serial verification queue.
-
-The original storage, process, route cancellation and credential contracts remain;
-the optional Job fields keep their original numerical assertions. The additional
-process contract prepares real weft-ingest/SQLite/UDS Full, Compacting and Compacted
-projections and command replay. Generic scan and external contracts live with
-those modules and include real SQLite, isolated PostgreSQL and original transport
-sources; see their READMEs for exact boundaries. No test or database was run here.
+The process contract exercises weft-ingest over SQLite and UDS through Full,
+Compacting and Compacted job projections and command replay. External operation
+tests cover command replay, fencing, recovery and publication proofs on SQLite,
+plus contention and recovery across two isolated PostgreSQL pools.
 
 The approved Host `CallCleanup` successor is a required input: this layer keeps
 its primary error code, records the separate typed cleanup cause and preserves

@@ -1,9 +1,9 @@
 # External operations
 
 This source module is the node-owned Management executor for the shared Trove
-Integration ExternalOperation capability. It consumes the same protocol and SDK
-as Scan, and the original Management admission, Failure, account credentials,
-network routes, PluginHandle and IngestRuntime. It has no provider-name branches.
+Integration ExternalOperation capability. The shared Session and ExternalOperation
+protocol pins a one-time Source, an Account and a credential revision. Management
+owns admission, failures, credentials, network routes, PluginHandle and IngestRuntime.
 
 ## Durable facts and commands
 
@@ -38,8 +38,8 @@ HTTP and Browser data. Action supplies transport and owned cleanup, not business
 
 All public runtime methods enter synchronous Management admission before waiting
 for SQL, a plugin, or a route. Dropping a caller does not drop the owned worker.
-The shared close hunk stops admission, drains Scan and External, then closes Ingest
-and normal executions. The original first Failure survives cleanup failures.
+Management closes admission and drains external workers before closing Ingest
+and joining ordinary executions. The original first Failure survives cleanup failures.
 
 Inspect uses only the stored AcceptedReference. Publish persists a weft-ingest SubmitJob
 with expected_root=Some(exact ReadyVersion id/kind/version/size), then uses the
@@ -71,13 +71,8 @@ credential-revision-scoped authentication pause; the current actor reserves zero
 spacing. Generic durable Retry-After feedback and autonomous scheduled polling are
 not implemented by this source slice.
 
-## Verification status
+## Verification
 
-This is a source-only candidate. Tests prepare real SQLite, isolated PostgreSQL,
-concurrent fence, credential ABA, original Ready pin and admitted-close contracts.
-External providers prepare loopback HTTP, real UDS and synthetic DOM contracts.
-No build, typecheck, test, database, HTTP operation or review was run here. Central
-assembly must combine the frozen shared interfaces, identity, Scan, schema2,
-Management service, Action pin/lock and product runtime jobs2-management2 format before running
-those contracts. Product paid operations, live sessions, NAS and full weft-ingest acceptance
-remain unverified. Earlier provider-specific freezes remain historical inputs.
+The SQLite contracts exercise selection, consent, replay, fencing and publication.
+The isolated PostgreSQL contract uses two independent pools to compete for one
+dispatch fence, then recovers the operation to Unknown.

@@ -89,27 +89,6 @@ impl Client {
         };
         Ok(value)
     }
-    pub async fn scan_step(
-        &self,
-        attempt: &Attempt,
-        request: ScanStepRequest,
-        context: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<ScanStepResponse, CallError> {
-        let value = invoke(
-            &self.handle,
-            Some(&self.descriptor),
-            attempt,
-            Request::ScanStep(request),
-            context,
-            timeout,
-        )
-        .await?;
-        let Response::ScanStep(value) = value else {
-            unreachable!("invoke checks response method")
-        };
-        Ok(value)
-    }
     pub async fn quote(
         &self,
         attempt: &Attempt,

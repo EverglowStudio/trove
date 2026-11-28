@@ -254,7 +254,7 @@ impl Management {
         command_id: &str,
         space: Option<&weft_storage::items::ItemSpaceKey>,
     ) -> Result<JobProgressStream> {
-        // The real binding rejects scan/external identities and fixes namespace
+        // The real binding rejects external identities and fixes namespace
         // and execution node. Do not infer a run from a persisted attempt.
         let binding = self.store.binding(command_id).await?;
         if space.is_some_and(|expected| expected != &binding.request.space) {

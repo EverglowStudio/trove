@@ -292,7 +292,7 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
-    /// Page this product's file intents; scan/external jobs share the weft-ingest
+    /// Page this product's file intents; external jobs share the weft-ingest
     /// namespace but have their own typed Management queries and receipts.
     pub(crate) async fn binding_ids(&self, after: &str, limit: u32) -> Result<Vec<String>> {
         if !after.is_empty() {

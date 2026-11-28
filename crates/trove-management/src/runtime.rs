@@ -1,9 +1,7 @@
-mod scans;
-pub(crate) mod scheduler;
-mod subscriptions;
-pub use scans::ScanExecution;
 mod browser_credentials;
 mod capture;
+pub(crate) mod scheduler;
+mod subscriptions;
 pub use capture::CaptureWritebackPage;
 mod controls;
 mod dispatch;
@@ -57,7 +55,6 @@ pub(crate) struct Admission {
     pub(crate) retentions: crate::placement::retention::admission::RetentionAdmission,
     external: external::ExternalAdmission,
     executions: BTreeMap<String, Execution>,
-    scans: scans::ScanAdmission,
 }
 pub(crate) type Completion<T> = Owned<std::result::Result<T, Failure>>;
 
@@ -233,7 +230,6 @@ impl Management {
                 retentions: Default::default(),
                 external: Default::default(),
                 executions: BTreeMap::new(),
-                scans: Default::default(),
             }),
             stop: CancellationToken::new(),
             first_failure: Default::default(),
@@ -645,7 +641,6 @@ impl Management {
         if let Some((_, scheduler)) = scheduler {
             let _ = scheduler.await;
         }
-        self.close_scans().await;
         self.close_external().await;
         self.close_retentions().await;
         self.ingest.begin_close();

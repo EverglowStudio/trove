@@ -639,10 +639,7 @@ message StatusDigest {
   bool subscription_runtime_available = 8;
 }
 
-// Preparing observes and verifies a window; only CommitScan advances its heads.
-// The caller explicitly opts into back-number. Omitting it preserves that head.
-// Message fragments for trove.management.v1; assembled into the existing service.
-// Every field projects the frozen Integration DTO; no serialized business envelope.
+// Typed Integration messages shared by configured sessions and external operations.
 message IntegrationFormat { string name = 1; uint32 version = 2; }
 message IntegrationDigest { bytes value = 1; } // Exactly 32 bytes, checked on input.
 message IntegrationProvider { string provider_id = 1; string artifact = 2; }
@@ -661,58 +658,6 @@ message IntegrationBinding {
 message IntegrationStatePart { IntegrationFormat format = 1; IntegrationDigest scope = 2; uint32 length = 3; IntegrationDigest digest = 4; bytes value = 5; }
 message IntegrationMaterial { IntegrationFormat format = 1; IntegrationDigest scope = 2; uint32 length = 3; IntegrationDigest digest = 4; bytes value = 5; }
 message IntegrationExecution { IntegrationBinding binding = 1; IntegrationStatePart source = 2; IntegrationStatePart selection = 3; }
-
-// Invocation-local plugin context, the existing Start/Action context contract.
-// Never a ScanStep/Decision/weft-ingest DTO, credential reference, durable result or log.
-message ScanCallOptions { RouteChoice route = 1; bytes context_json = 2; }
-message ScanHeadPin { uint32 slot = 1; string scope_id = 2; uint64 old_revision = 3; }
-message ScanPrepare {
-  string command_id = 1; string scope_id = 2; IntegrationExecution execution = 3;
-  repeated ScanHeadPin heads = 4; uint64 max_file_bytes = 5; ScanCallOptions call = 6;
-  IntegrationStatePart run_input = 7;
-}
-message ScanCommit { string command_id = 1; ScanCallOptions call = 2; }
-message ScanId { string command_id = 1; }
-message ScanPage { string scope_id = 1; optional string after = 2; uint32 limit = 3; }
-enum ScanStatus { SCAN_STATUS_UNSPECIFIED = 0; SCAN_STATUS_OBSERVING = 1; SCAN_STATUS_PREPARED = 2; SCAN_STATUS_PUBLISHING = 3; SCAN_STATUS_COMMITTED = 4; SCAN_STATUS_INTERRUPTED = 5; SCAN_STATUS_CANCELLED = 6; }
-enum ScanDetailStatus { SCAN_DETAIL_STATUS_UNSPECIFIED = 0; SCAN_DETAIL_STATUS_FULL = 1; SCAN_DETAIL_STATUS_ARCHIVING = 2; SCAN_DETAIL_STATUS_ARCHIVED = 3; }
-message ScanCommittedHead { uint32 slot = 1; string scope_id = 2; uint64 revision = 3; }
-message ScanReceipt {
-  string command_id = 1; IntegrationDigest request_digest = 2; ScanStatus state = 3;
-  ScanDetailStatus details = 4; uint64 revision = 5; uint64 step = 6;
-  uint64 pages = 7; uint64 records = 8; uint64 outcomes = 9; bool cancel_requested = 10;
-  repeated ScanCommittedHead committed_heads = 11;
-}
-message Scans { repeated ScanReceipt scans = 1; }
-// Read one original publication intent. No work is submitted or resumed.
-// Target pages are opt-in live keysets, not an atomic snapshot with the job.
-message ScanPublicationTargetPage { string after = 1; uint32 limit = 2; }
-message ScanPublicationQuery { string command_id = 1; uint64 record_ordinal = 2; ScanPublicationTargetPage targets = 3; }
-message ScanPublicationTarget {
-  string key = 1; optional uint64 size = 2; uint64 staged_bytes = 3; bool directory = 4;
-  bool enumerated = 5; bool sealed = 6; bool has_intent = 7; bool published = 8;
-}
-message ScanPublicationTargets { repeated ScanPublicationTarget targets = 1; }
-message ScanPublication {
-  ScanReceipt scan = 1; uint64 record_ordinal = 2; PublicationSubmitJob request = 3;
-  optional string request_digest = 4; bool submission_recorded = 5; PublicationJobRecord job = 6;
-  // Absent unless requested and the original job retains Full details.
-  // Continue after the last returned key; an empty page ends this live read.
-  ScanPublicationTargets targets = 7;
-}
-message ScanCheckpointKey { string scope_id = 1; }
-message ScanCheckpoint { string scope_id = 1; uint64 revision = 2; IntegrationStatePart header = 3; uint64 entry_count = 4; }
-message ScanStatePoint { string set = 1; string key = 2; }
-message ScanStatePage { string set = 1; optional uint64 after = 2; uint32 limit = 3; }
-message ScanStateRead { oneof read { bool header = 1; ScanStatePoint point = 2; ScanStatePage page = 3; } }
-message ScanCheckpointRead { ScanHeadPin head = 1; ScanStateRead read = 2; }
-message ScanStateEntry { uint32 head = 1; string set = 2; uint64 ordinal = 3; string key = 4; IntegrationStatePart value = 5; }
-message ScanHeadHeader { uint32 head = 1; IntegrationStatePart value = 2; }
-message ScanStateEntries { repeated ScanStateEntry entries = 1; oneof end { uint64 more_after = 2; bool exhausted = 3; } }
-message ScanStateResult { oneof result { bool missing = 1; ScanHeadHeader header = 2; ScanStateEntry entry = 3; ScanStateEntries page = 4; } }
-message ScanSourceObjectPage { string source_id = 1; string publication_scope = 2; string after = 3; uint32 limit = 4; }
-message ScanSourceObject { string target_key = 1; string publication_scope = 2; string canonical_id = 3; string source_id = 4; optional string item_id = 5; optional uint64 object_revision = 6; string source_version = 7; PublicationReference publication_ref = 8; }
-message ScanSourceObjects { repeated ScanSourceObject objects = 1; }
 
 // Additional shared message: exact original SDK Target projection.
 message IntegrationTarget {
@@ -790,18 +735,6 @@ service ManagementService {
   rpc GetStatusDigest(StatusDigestRequest) returns (StatusDigest);
   rpc QueryLogs(QueryLogsRequest) returns (LogPage);
   rpc TailLogs(TailLogsRequest) returns (stream HostLogEntry);
-  rpc PrepareScan(ScanPrepare) returns (ScanReceipt);
-  rpc GetScan(ScanId) returns (ScanReceipt);
-  rpc GetScanPublication(ScanPublicationQuery) returns (ScanPublication);
-  rpc ListScans(ScanPage) returns (Scans);
-  rpc WaitScan(ScanId) returns (ScanReceipt);
-  rpc CancelScan(ScanId) returns (ScanReceipt);
-  rpc CommitScan(ScanCommit) returns (ScanReceipt);
-  rpc GetCheckpoint(ScanCheckpointKey) returns (ScanCheckpoint);
-  rpc ReadCheckpointEntries(ScanCheckpointRead) returns (ScanStateResult);
-  rpc ListSourceObjects(ScanSourceObjectPage) returns (ScanSourceObjects);
-  // Explicitly acknowledge consumed terminal details. Does not cancel work.
-  rpc ArchiveScan(ScanId) returns (ScanReceipt);
 }
 
 // Read-only Resolve using one local Ready account credential snapshot.
@@ -886,8 +819,6 @@ message SessionReceipt {
   IntegrationRemoteAccount remote_account = 2;
 }
 
-// Fragments for the existing trove.management.v1 service. Common messages are
-// defined once by the scan/common mapping. No second service or JSON DTO bag.
 message ExternalOperationRef { string id = 1; IntegrationReference key = 2; }
 message ExternalMaterialOrigin { IntegrationProvider provider = 1; IntegrationRecordRef source = 2; IntegrationRecordRef account = 3; string selection_id = 4; }
 message ExternalSelectedMaterial { ExternalMaterialOrigin origin = 1; IntegrationReference selected = 2; IntegrationMaterial material = 3; }

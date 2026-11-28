@@ -71,8 +71,6 @@ enum Command {
     #[command(subcommand)]
     Job(JobCommand),
     #[command(subcommand)]
-    Scan(ScanCommand),
-    #[command(subcommand)]
     Plugin(PluginCommand),
     #[command(subcommand)]
     Routes(RouteCommand),
@@ -377,58 +375,6 @@ enum LogCommand {
     #[command(about = "跟随符合条件的宿主日志，每行输出一个 JSON 事件，Ctrl-C 结束")]
     Tail(operations::LogArgs),
 }
-#[derive(Subcommand)]
-enum ScanCommand {
-    #[command(about = "stdin 读取 ScanPrepare；仅观察到 Prepared")]
-    Prepare,
-    #[command(about = "stdin 读取 ScanCommit；完成持久导入发布后提交 head")]
-    Commit,
-    Get {
-        command_id: String,
-    },
-    #[command(about = "只读查询 Scan 原发布 intent 和实际 Job；目标摘要需显式分页")]
-    Publication {
-        command_id: String,
-        record_ordinal: u64,
-        #[arg(long)]
-        targets: bool,
-        #[arg(long, requires = "targets", default_value = "")]
-        after: String,
-        #[arg(long, requires = "targets", default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=128))]
-        limit: u32,
-    },
-    Wait {
-        command_id: String,
-    },
-    Cancel {
-        command_id: String,
-    },
-    #[command(about = "显式归档已消费明细；保留原命令结果和当前 head")]
-    Archive {
-        command_id: String,
-    },
-    List {
-        scope_id: String,
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 128)]
-        limit: u32,
-    },
-    Checkpoint {
-        scope_id: String,
-    },
-    #[command(about = "stdin 读取 ScanCheckpointRead；同事务检查固定 revision 与分页材料")]
-    Entries,
-    Objects {
-        source_id: String,
-        publication_scope: String,
-        #[arg(long, default_value = "")]
-        after: String,
-        #[arg(long, default_value_t = 128)]
-        limit: u32,
-    },
-}
-
 #[derive(Debug)]
 enum Failure {
     Browser(trove_management::browser_credentials::Error),
@@ -720,109 +666,6 @@ where
             cancel_session,
             SessionId {
                 command_id,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Prepare) => {
-            let request = stdin_json::<ScanPrepare>()?;
-            let command_id = request.command_id.clone();
-            tokio::select! { result=client.prepare_scan(request)=>output(&result?.into_owned()),
-                signal=tokio::signal::ctrl_c()=>{signal.map_err(|_|Failure::Local("无法监听中断"))?;
-                    let _=client.cancel_scan(ScanId {command_id,..Default::default()}).await?;Err(Failure::Local("已取消并等待收尾")) }
-            }
-        }
-        Command::Scan(ScanCommand::Commit) => {
-            let request = stdin_json::<ScanCommit>()?;
-            let command_id = request.command_id.clone();
-            tokio::select! { result=client.commit_scan(request)=>output(&result?.into_owned()),
-                signal=tokio::signal::ctrl_c()=>{signal.map_err(|_|Failure::Local("无法监听中断"))?;
-                    let _=client.cancel_scan(ScanId {command_id,..Default::default()}).await?;Err(Failure::Local("已取消并等待收尾")) }
-            }
-        }
-        Command::Scan(ScanCommand::Get { command_id }) => call!(
-            get_scan,
-            ScanId {
-                command_id,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Publication {
-            command_id,
-            record_ordinal,
-            targets,
-            after,
-            limit,
-        }) => call!(
-            get_scan_publication,
-            ScanPublicationQuery {
-                command_id,
-                record_ordinal,
-                targets: targets
-                    .then_some(ScanPublicationTargetPage {
-                        after,
-                        limit,
-                        ..Default::default()
-                    })
-                    .into(),
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Wait { command_id }) => call!(
-            wait_scan,
-            ScanId {
-                command_id,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Cancel { command_id }) => call!(
-            cancel_scan,
-            ScanId {
-                command_id,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Archive { command_id }) => call!(
-            archive_scan,
-            ScanId {
-                command_id,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::List {
-            scope_id,
-            after,
-            limit,
-        }) => call!(
-            list_scans,
-            ScanPage {
-                scope_id,
-                after,
-                limit,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Checkpoint { scope_id }) => call!(
-            get_checkpoint,
-            ScanCheckpointKey {
-                scope_id,
-                ..Default::default()
-            }
-        ),
-        Command::Scan(ScanCommand::Entries) => {
-            call!(read_checkpoint_entries, stdin_json::<ScanCheckpointRead>()?)
-        }
-        Command::Scan(ScanCommand::Objects {
-            source_id,
-            publication_scope,
-            after,
-            limit,
-        }) => call!(
-            list_source_objects,
-            ScanSourceObjectPage {
-                source_id,
-                publication_scope,
-                after,
-                limit,
                 ..Default::default()
             }
         ),
@@ -1788,47 +1631,6 @@ mod credential_arguments {
                 Cli::try_parse_from(args.into_iter().chain(["live-status", flag, "synthetic"]))
                     .is_err()
             );
-        }
-    }
-
-    #[test]
-    fn scan_publication_arguments_require_explicit_bounded_targets() {
-        let base = [
-            "trove",
-            "--socket",
-            "/fixture.sock",
-            "scan",
-            "publication",
-            "command",
-            "0",
-        ];
-        assert!(matches!(
-            Cli::try_parse_from(base).unwrap().command,
-            Command::Scan(ScanCommand::Publication {
-                targets: false,
-                limit: 128,
-                record_ordinal: 0,
-                ..
-            })
-        ));
-        let cli = Cli::try_parse_from(base.into_iter().chain([
-            "--targets",
-            "--after",
-            "key",
-            "--limit",
-            "1",
-        ]))
-        .unwrap();
-        assert!(matches!(cli.command,
-            Command::Scan(ScanCommand::Publication { targets: true, after, limit: 1, .. }) if after == "key"));
-        assert!(Cli::try_parse_from(base.into_iter().chain(["--targets"])).is_ok());
-        for flags in [
-            vec!["--after", "key"],
-            vec!["--limit", "1"],
-            vec!["--targets", "--limit", "0"],
-            vec!["--targets", "--limit", "129"],
-        ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain(flags)).is_err());
         }
     }
 

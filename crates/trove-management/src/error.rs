@@ -18,7 +18,7 @@ pub enum Error {
     Catalog(#[source] Arc<weft_core::ConnectError>),
     #[error("private state committed but owner invalidation failed")]
     PrivateWake(#[source] Arc<connectrpc::ConnectError>),
-    #[error("scan evidence rejected: {0}")]
+    #[error("management evidence rejected: {0}")]
     Evidence(&'static str),
     #[error("management identity or revision conflicts")]
     Conflict,

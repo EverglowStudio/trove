@@ -2,8 +2,8 @@
 
 `trove-host` composes `weft-file-host` and `trove-management`. The
 `trove-daemon` executable owns their native lifetime. Management keeps all account,
-source, subscription, explicit account/route selection, scan/external and job policy;
-this crate adds no alternate management API or persistent facts.
+source, subscription, explicit account/route selection, external operations and job policy.
+The daemon runs the Management API against the same persistent store.
 
 `TroveHost::initialize(Config)` creates a fresh library and initializes Management's
 schema through `ManagementStore::open`. `TroveHost::open(Config)` first uses
@@ -342,7 +342,7 @@ The checks have separate, limited scopes:
 - SQLite's real integrity check and the platform's current schemas, SQL entity
   references and offline state, through `Store::check_offline`.
 - Product schemas, record indices/references, receipt envelopes/digests,
-  binding references and real stored scan payload decoding, through
+  binding references and stored external operation evidence, through
   `ManagementStore::check_offline`. Its documentation describes the boundary.
 - Only Ready-referenced CAS, using `Store::offline_ready_files` with a keyset
   page size of 128 and `weft_core::files::check_ready_read_only` against the
@@ -351,13 +351,9 @@ The checks have separate, limited scopes:
 
 The platform rejects unapplied/undurable state, downloading files, active job
 claims or leases (including expired leases), running jobs and relay revisions
-awaiting ACK. Unclaimed pending/paused jobs and scans without a live owner can
-remain legitimate durable work. Interrupted observation requires a new explicit
-scan; prepared work retains its original frozen inputs and publication proofs.
-A `pending:0` boundary result means no rejected active/pending state was
-found; it does not mean all durable plans or jobs have completed. No scan is
-resumed, repaired or cancelled by a check. These checks do not reconstruct
-CRDTs or audit unreferenced CAS.
+awaiting ACK. Unclaimed pending or paused jobs can remain as durable work.
+A `pending:0` result means the offline check found no active ownership or
+unsettled state that would prevent opening the library.
 
 `recover` is an explicit finite write operation, separate from normal
 `check`/`run` and from the product converter's conversion-log recovery. It requires the selected
@@ -375,7 +371,7 @@ states of the database's own node are allowed; no caller supplies a node identit
 Owner, listener, route or plugin. weft-ingest's business method reclaims local abandoned
 claims in keyset pages of at most 128. The single
 `ManagementStore::recover_offline` wrapper uses that pool and one metadata-locked
-transaction for scan/external maintenance, retaining primary/rollback errors.
+transaction for external dispatch recovery, retaining primary and rollback errors.
 These are separate business transactions, not an atomic transaction over all
 weft-ingest and Management work. Failure can leave already committed weft-ingest pages to be
 checked on a later explicit attempt; no new intent or dispatch is created.
@@ -427,11 +423,10 @@ Existing mount-cache or mount-dirty directories are rejected because their offli
 implemented here. General SQLite journal recovery, old-format conversion,
 dispatch reconciliation and production/NAS handoff are separate work.
 
-The `product_runtime_contract` and frozen management `offline_contract` sources
-use fresh temporary SQLite/CAS, actual subprocesses and the existing scan
-fixture. They cover DB/WAL/SHM/CAS hashes before/after checks, rejected formats,
+The `product_runtime_contract` and Management `offline_contract` tests
+use fresh temporary SQLite databases, CAS and actual subprocesses. They cover DB/WAL/SHM/CAS hashes before/after checks, rejected formats,
 identities and pending WAL, actual health/drain, abandoned observers, writer
-release, listener startup failure, corrupt scan payloads and durable plans.
+release, listener startup failure and read-only product schema checks.
 A unit contract closes the real SQLx pool to check retained health/close
 failure. The original eight adapter contracts retain their behavior assertions
 and deadlines; their metadata/request fixtures now create strict v2 generations.

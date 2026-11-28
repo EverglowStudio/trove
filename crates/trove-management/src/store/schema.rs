@@ -16,9 +16,9 @@ const COMMON_TABLES: [&str; 9] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 9;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 10;
 
-// Scan, retention and external tables have their own product-specific constraints.
+// Retention and external tables have their own product-specific constraints.
 // The shared schema owns the singleton metadata row and durable UUID reservations.
 fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::ProductSchema {
     weft_storage::schema::ProductSchema::new(
@@ -75,7 +75,6 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
     let tables = COMMON_TABLES
         .iter()
         .copied()
-        .chain(crate::scan::schema::TABLES.iter().copied())
         .chain(crate::external::schema::TABLES.iter().copied())
         .collect::<Vec<_>>();
     let names = table_names(connection).await?;
@@ -114,7 +113,6 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .limit(0)
         .all(connection)
         .await?;
-    crate::scan::schema::validate_layout(connection).await?;
     crate::external::schema::validate_layout(connection).await?;
     crate::placement::retention::schema::validate_layout(connection).await?;
     Ok(())
@@ -449,7 +447,6 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             .await?;
         }
         binding_projection::create_indexes(&tx).await?;
-        crate::scan::schema::create(&tx).await?;
         crate::external::schema::create(&tx).await?;
         crate::placement::retention::schema::create(&tx).await?;
         Ok(())
