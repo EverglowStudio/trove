@@ -5,6 +5,19 @@ use weft_core::items::{
     ItemSchemaValueType, SCHEMA_DEFINITION_PROPERTY, schema::SchemaSet,
 };
 
+/// The base Catalog seed is a durable command. Install the subscription declarations
+/// once alongside it, keeping existing public identities and schema UUIDs addressable.
+pub(super) fn subscriptions() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:catalog:subscription-schema:v1");
+    set.item_type(SUBSCRIPTION_TYPE).property(
+        SUBSCRIPTION_CONFIG_PROPERTY,
+        ItemSchemaValueType::Object,
+        ItemSchemaCardinality::One,
+        false,
+    );
+    set
+}
+
 /// The seed command's immutable payload and identities are independent of the
 /// current index policy. A normal schema edit projects existing owners through
 /// the same storage contract used for later property writes.

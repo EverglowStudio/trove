@@ -87,7 +87,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
     assert_eq!(initialized.created_items.len(), 52);
-    assert_eq!(initialized.state.item_count, 54);
+    assert_eq!(initialized.state.item_count, 56);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -96,7 +96,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         )
         .await
         .unwrap();
-    assert_eq!(registered_types.entries.len(), 7);
+    assert_eq!(registered_types.entries.len(), 8);
     assert!(!registered_types.has_more);
     let mut type_names = std::collections::BTreeSet::new();
     for entry in registered_types.entries {
@@ -112,6 +112,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             PERSON_TYPE,
             PUBLIC_IDENTITY_TYPE,
             AUTHOR_TYPE,
+            SUBSCRIPTION_TYPE,
             WORK_TYPE,
             TAG_TYPE,
             DIRECTORY_TYPE
@@ -133,7 +134,17 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         let item = library.get(entry.item.id).await.unwrap();
         let definition: ItemPropertyDefinition =
             serde_json::from_value(item.properties[SCHEMA_DEFINITION_PROPERTY].clone()).unwrap();
-        assert_eq!(definition.value_index, definition.name != facts::DATE_FACTS);
+        assert_eq!(
+            definition.value_index,
+            !matches!(
+                definition.name.as_str(),
+                facts::DATE_FACTS | SUBSCRIPTION_CONFIG_PROPERTY
+            )
+        );
+        if definition.name == SUBSCRIPTION_CONFIG_PROPERTY {
+            assert_eq!(definition.value_type, ItemSchemaValueType::Object);
+            assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
+        }
         if definition.name == facts::SOURCE_DIR_COMPONENTS {
             assert_eq!(definition.value_type, ItemSchemaValueType::String);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::Many);
@@ -144,6 +155,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         property_names,
         [
             EXTERNAL_ID_PROPERTY,
+            SUBSCRIPTION_CONFIG_PROPERTY,
             SOURCE_PROPERTY,
             CONFIRMED_PROPERTY,
             ROLE_PROPERTY,

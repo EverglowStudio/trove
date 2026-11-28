@@ -6,8 +6,10 @@
 pub mod facts;
 pub mod normalize;
 mod schema;
+mod subscription;
 
 pub use schema::schema;
+pub use subscription::*;
 
 use super::{
     Item, ItemList, ItemMutation, ItemMutationResult, ItemProperties, ItemQueryPage,
@@ -52,7 +54,8 @@ pub struct ExternalId {
 }
 
 impl ExternalId {
-    fn key(&self) -> Result<String, ConnectError> {
+    /// The canonical scalar stored and indexed under the Catalog external-ID property.
+    pub fn key(&self) -> Result<String, ConnectError> {
         nonempty(&self.namespace, 1024, "external ID namespace")?;
         nonempty(&self.value, 2048, "external ID value")?;
         serde_json::to_string(&(&self.namespace, &self.value))
@@ -98,6 +101,7 @@ fn reserved(properties: &ItemProperties) -> Result<(), ConnectError> {
         SOURCE_PROPERTY,
         CONFIRMED_PROPERTY,
         ROLE_PROPERTY,
+        SUBSCRIPTION_CONFIG_PROPERTY,
     ]
     .iter()
     .any(|key| properties.contains_key(*key))
@@ -116,6 +120,11 @@ pub fn record_mutation(temp_id: String, record: Record) -> Result<ItemMutation, 
     if record.type_id.starts_with("trove:management_") {
         return Err(ConnectError::invalid_argument(
             "private Management types are not catalog records",
+        ));
+    }
+    if record.type_id == SUBSCRIPTION_TYPE {
+        return Err(ConnectError::invalid_argument(
+            "subscription records require a typed subscription configuration",
         ));
     }
     reserved(&record.properties)?;
@@ -228,6 +237,16 @@ pub(crate) fn equal(property: &str, value: ItemScalar) -> ItemPropertyFilter {
     }
 }
 
+fn external_id_filter(external_id: &ExternalId) -> Result<ItemFilter, ConnectError> {
+    Ok(ItemFilter {
+        types: vec![CATALOG_TYPE.into()],
+        properties: vec![equal(
+            EXTERNAL_ID_PROPERTY,
+            ItemScalar::String(external_id.key()?),
+        )],
+    })
+}
+
 /// Borrows the existing Library; it owns no database, worker or transport.
 pub struct Catalog<'a> {
     library: &'a Library,
@@ -245,6 +264,10 @@ impl<'a> Catalog<'a> {
         self.library
             .client
             .item_apply(weft_core::items::schema::SchemaSet::directories().command(space.clone())?)
+            .await?;
+        self.library
+            .client
+            .item_apply(schema::subscriptions().command(space.clone())?)
             .await?;
         let installed = self
             .library
@@ -315,20 +338,13 @@ impl<'a> Catalog<'a> {
         after: String,
         limit: u32,
     ) -> Result<ItemList, ConnectError> {
-        let mut types = vec![CATALOG_TYPE.into()];
-        types.extend(type_id);
+        let mut filter = external_id_filter(&external_id)?;
+        filter.types.extend(type_id);
         self.library
             .query(
                 ItemQuery {
                     scope: ItemQueryScope::All,
-                    predicate: ItemFilter {
-                        types,
-                        properties: vec![equal(
-                            EXTERNAL_ID_PROPERTY,
-                            ItemScalar::String(external_id.key()?),
-                        )],
-                    }
-                    .into(),
+                    predicate: filter.into(),
                     order: Vec::new(),
                 },
                 after,
