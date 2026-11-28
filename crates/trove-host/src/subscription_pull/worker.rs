@@ -434,6 +434,7 @@ impl Execution<'_> {
             },
         );
         let result = async {
+            let mut delays = [Duration::from_secs(1), Duration::from_secs(2)].into_iter();
             loop {
                 let outcome = tokio::select! {
                     biased;
@@ -442,10 +443,18 @@ impl Execution<'_> {
                 };
                 match outcome {
                     Ok(_) => return Ok(()),
-                    Err(error) if transient(&error) => tokio::select! {
-                        _ = self.cancel.cancelled() => return Err(cancelled()),
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                    },
+                    Err(error) if transient(&error) => {
+                        let Some(delay) = delays.next() else {
+                            // Leave the durable frontier eligible for another attempt.
+                            return Err(ConnectError::unavailable(
+                                "subscription delivery unconfirmed",
+                            ));
+                        };
+                        tokio::select! {
+                            _ = self.cancel.cancelled() => return Err(cancelled()),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             }

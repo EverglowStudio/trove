@@ -9,7 +9,7 @@ use weft_core::{
     managed_files::{ManagedFileError, ManagedFiles},
     service::Owner,
 };
-use weft_ingest::jobs::{FileDelivery, JobLeaseProof, SubmitJob};
+use weft_ingest::jobs::{FileDelivery, JobLeaseProof, PublicationReceipt, SubmitJob};
 
 pub struct Receiver {
     management: Arc<Management>,
@@ -106,14 +106,17 @@ impl Receiver {
         expected: &Manifest,
         proof: &JobLeaseProof,
         delivery: &FileDelivery,
-    ) -> Result<(), ConnectError> {
+        guard: &weft_core::files::FileUse,
+    ) -> Result<Option<PublicationReceipt>, ConnectError> {
+        let mut replay = None;
         match self.files.ready_path(&expected.hash).await {
             Ok(_) => {}
             Err(ManagedFileError::File(FileError::Io(e)))
                 if e.kind() == std::io::ErrorKind::NotFound =>
             {
-                self.management
-                    .admit_pull_download(proof, delivery)
+                replay = self
+                    .management
+                    .admit_pull_download(proof, delivery, guard)
                     .await
                     .map_err(rpc_error)?;
                 identify(&self.mac, &self.workspace, &self.node).await?;
@@ -141,7 +144,7 @@ impl Receiver {
         if reader.manifest() != expected {
             return Err(ConnectError::data_loss("delivered size or hash differs"));
         }
-        Ok(())
+        Ok(replay)
     }
 }
 
@@ -271,13 +274,14 @@ impl wire::SubscriptionPull for Receiver {
             size: delivery.file.size,
         };
         let guard = self.files.acquire_use().await.map_err(cas_error)?;
-        self.verify(&expected, &proof, &delivery).await?;
-        // Do not bind the lease here. A lost ACK can arrive after completion or compaction.
-        let receipt = self
-            .management
-            .publish_subscription_pull(&proof, &delivery, &guard)
-            .await
-            .map_err(rpc_error)?;
+        let receipt = match self.verify(&expected, &proof, &delivery, &guard).await? {
+            Some(receipt) => receipt,
+            None => self
+                .management
+                .publish_subscription_pull(&proof, &delivery, &guard)
+                .await
+                .map_err(rpc_error)?,
+        };
         Ok(Response::new(wire::Value {
             value_json: encode(&receipt)?,
             ..Default::default()

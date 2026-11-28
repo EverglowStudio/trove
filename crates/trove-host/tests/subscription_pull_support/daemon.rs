@@ -93,6 +93,8 @@ impl Daemon {
         let child = Command::new(env!("CARGO_BIN_EXE_trove-daemon"))
             .arg("--data-root")
             .arg(path.join("mac"))
+            .arg("--staging-bytes")
+            .arg("1048576")
             .arg("run")
             .arg("--plugins")
             .arg(plugins)

@@ -204,72 +204,63 @@ impl Management {
         Ok(())
     }
 
-    /// Before cold I/O, reject an unpublished target without a current claim.
-    /// A completed target can race this read and compaction can remove it.
-    /// The publication transaction is authoritative in both cases.
+    /// Only a compacting or compacted job can use its immutable delivery receipt
+    /// before cold I/O. These states cannot acquire another lease or publish a new file.
     pub async fn admit_pull_download(
         &self,
         proof: &JobLeaseProof,
         file: &FileDelivery,
-    ) -> Result<()> {
+        file_use: &weft_core::files::FileUse,
+    ) -> Result<Option<PublicationReceipt>> {
         let jobs = self.ingest.jobs();
-        match jobs.target(&proof.key, &file.target_key).await {
-            Ok(target) => {
-                if target.source.directory
-                    || target.source.version != file.source_version
-                    || target.parent_item_id != file.parent_item_id
-                    || target.name != file.name
-                    || target.source.size.is_some_and(|n| n != file.file.size)
-                {
+        let mut lease_lost = false;
+        loop {
+            let target = match jobs.target(&proof.key, &file.target_key).await {
+                Ok(target) => target,
+                Err(JobError::NotFound) => {
+                    return match jobs.query(&proof.key).await? {
+                        JobRecord::Full(_) => Err(Error::NotFound),
+                        JobRecord::Compacting(_) | JobRecord::Compacted(_) => self
+                            .publish_subscription_pull(proof, file, file_use)
+                            .await
+                            .map(Some),
+                    };
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if target.source.directory
+                || target.source.version != file.source_version
+                || target.parent_item_id != file.parent_item_id
+                || target.name != file.name
+                || target.source.size.is_some_and(|n| n != file.file.size)
+            {
+                return Err(Error::Conflict);
+            }
+            if let Some(receipt) = target.publication {
+                if receipt.object.file.as_ref() != Some(&file.file) {
                     return Err(Error::Conflict);
                 }
-                if target.publication.is_none() {
-                    match jobs.bind_lease(proof).await {
-                        Ok(_) => return Ok(()),
-                        Err(JobError::LeaseLost) => {
-                            match jobs.target(&proof.key, &file.target_key).await {
-                                Ok(latest) if latest.publication.is_none() => {
-                                    return Err(JobError::LeaseLost.into());
-                                }
-                                Ok(_) | Err(JobError::NotFound) => {}
-                                Err(error) => return Err(error.into()),
-                            }
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+                return Ok(None);
             }
-            Err(JobError::NotFound) => {
-                if matches!(jobs.query(&proof.key).await?, JobRecord::Full(_)) {
-                    return Err(Error::NotFound);
-                }
-                // Compaction retains the scope's authorized target keys. Its latest file
-                // may have changed, so only the delivery transaction compares content.
-                let reference = jobs::PublicationRef {
-                    namespace: proof.key.namespace.clone(),
-                    publication_scope: file.publication_scope.clone(),
-                    target_key: file.target_key.clone(),
-                };
-                if jobs
-                    .publication_object(&reference)
-                    .await?
-                    .is_none_or(|object| object.file.is_none())
-                {
-                    return Err(Error::NotFound);
-                }
+            if lease_lost {
+                return Err(JobError::LeaseLost.into());
             }
-            Err(error) => return Err(error.into()),
+            match jobs.bind_lease(proof).await {
+                Ok(_) => return Ok(None),
+                // Publication or compaction can race the lease check. Read its outcome once.
+                Err(JobError::LeaseLost) => lease_lost = true,
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok(())
     }
 
     pub async fn publish_subscription_pull(
         &self,
         proof: &JobLeaseProof,
-        verified: &FileDelivery,
+        delivery: &FileDelivery,
         _use: &weft_core::files::FileUse,
     ) -> Result<PublicationReceipt> {
-        Ok(jobs::publish_delivered_file(&self.platform, proof, verified).await?)
+        Ok(jobs::publish_delivered_file(&self.platform, proof, delivery).await?)
     }
 
     pub async fn complete_subscription_pull(&self, proof: &JobLeaseProof) -> Result<()> {

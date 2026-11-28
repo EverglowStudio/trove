@@ -13,6 +13,10 @@ use weft_core::{
 };
 use weft_plugin_host::{Endpoint, Registration};
 use weft_plugin_sdk::*;
+#[cfg(target_os = "macos")]
+mod ack_proxy;
+#[cfg(target_os = "macos")]
+pub use ack_proxy::{AckProxy, Event};
 mod lost_ack;
 pub use lost_ack::interrupt_delivery;
 #[cfg(target_os = "macos")]
@@ -134,6 +138,7 @@ impl Plugin for Provider {
             ]
             .map(|id| entry(id, len))
             .to_vec(),
+            (true, "oversize" | "retry") => vec![entry(&format!("{}/part.bin", r.target), len)],
             (true, "automatic/album") => vec![entry("automatic/part.bin", len)],
             _ => vec![],
         };

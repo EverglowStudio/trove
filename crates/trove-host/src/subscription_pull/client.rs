@@ -151,8 +151,22 @@ impl PullClient {
         let receipt: PublicationReceipt = decode(
             &self
                 .rpc
-                .deliver_with_options(message(proof, delivery)?, options(proof)?)
-                .await?
+                .deliver_with_options(
+                    message(proof, delivery)?,
+                    options(proof)?.with_timeout(Duration::from_secs(3600)),
+                )
+                .await
+                .map_err(|error| {
+                    // A truncated unary response body is reported as Internal after headers.
+                    // The exact command can already have committed on the NAS.
+                    if error.code == weft_core::ErrorCode::Internal {
+                        ConnectError::unavailable(
+                            "subscription delivery acknowledgement incomplete",
+                        )
+                    } else {
+                        error
+                    }
+                })?
                 .into_owned()
                 .value_json,
         )?;

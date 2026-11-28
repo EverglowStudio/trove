@@ -405,16 +405,25 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         allowed.deliver(&current.proof, &delivery).await.unwrap(),
         receipt
     );
+    let alternate = path.join("alternate.bin");
+    std::fs::write(&alternate, vec![5u8; bytes.len()]).unwrap();
+    let mut conflict = delivery.clone();
+    conflict.file.hash = stage.import_file(&alternate).unwrap().hash;
+    assert_eq!(
+        allowed
+            .deliver(&current.proof, &conflict)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert!(cas.open_reader(&conflict.file.hash).await.is_err());
     allowed.complete(&current.proof).await.unwrap();
     compacted(&manager, ingest.jobs(), original).await;
     assert_eq!(
         allowed.deliver(&first.proof, &delivery).await.unwrap(),
         receipt
     );
-    let alternate = path.join("alternate.bin");
-    std::fs::write(&alternate, vec![5u8; bytes.len()]).unwrap();
-    let mut conflict = delivery.clone();
-    conflict.file.hash = stage.import_file(&alternate).unwrap().hash;
     let unassigned = second.file_delivery(
         &source(&entry("outside/absent.bin", bytes.len() as u64)),
         delivery.parent_item_id.clone(),
@@ -427,7 +436,7 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
             .await
             .unwrap_err()
             .code,
-        ErrorCode::NotFound
+        ErrorCode::Aborted
     );
     assert!(
         nas.files()
@@ -444,6 +453,14 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
             .code,
         ErrorCode::Aborted
     );
+    assert!(cas.open_reader(&conflict.file.hash).await.is_err());
+    // The immutable receipt authorizes recovery of the exact file after compaction.
+    cas.try_release_exact(&verified)
+        .await
+        .unwrap()
+        .remove_exact()
+        .unwrap();
+    assert!(cas.open_reader(&verified.hash).await.is_err());
     assert_eq!(
         allowed.deliver(&first.proof, &delivery).await.unwrap(),
         receipt
@@ -460,12 +477,15 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     // Run the actual autonomous worker, including provider context, enumeration,
     // body reads, staged TLS FileService, delivery ACK and whole-job completion.
     #[cfg(target_os = "macos")]
+    let mut proxy = AckProxy::start(&nas_tls, nas_port).await;
+    #[cfg(target_os = "macos")]
     let daemon = {
+        proxy.cuts.store(1, std::sync::atomic::Ordering::SeqCst);
         mac.close().await.unwrap();
         Daemon::launch(
             path,
             (&mac_tls, mac_owner.identity(), mac_addr),
-            (&nas_tls, nas.identity(), nas_port),
+            (&nas_tls, nas.identity(), proxy.port),
             &file,
         )
     };
@@ -578,7 +598,89 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         fresh
     );
     #[cfg(target_os = "macos")]
-    daemon.close().await;
+    {
+        let (first_request, first_receipt, cut) = proxy.delivery().await;
+        assert!(cut);
+        let (retry_request, retry_receipt, cut) = proxy.delivery().await;
+        assert!(!cut);
+        assert_eq!(
+            (first_request, first_receipt),
+            (retry_request, retry_receipt)
+        );
+        assert!(!proxy.delivery().await.2);
+
+        // Every trial commits at the real NAS. Three truncated bodies must return
+        // the daemon to claiming, without failing this job or spinning on Deliver.
+        proxy.cuts.store(3, std::sync::atomic::Ordering::SeqCst);
+        let retry_sub = ensure(&manager, mac_owner.identity(), "retry").await;
+        let (body, ack, cut) = proxy.delivery().await;
+        assert!(cut);
+        for _ in 0..2 {
+            assert_eq!(proxy.delivery().await, (body.clone(), ack.clone(), true));
+        }
+        assert!(matches!(proxy.event().await, Event::Claim));
+        let command = manager
+            .get_subscription(retry_sub.clone())
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap()
+            .active_command_id
+            .unwrap();
+        let key = JobKey {
+            namespace: "trove".into(),
+            command_id: command,
+        };
+        let JobRecord::Full(running) = ingest.jobs().query(&key).await.unwrap() else {
+            panic!("unsettled delivery")
+        };
+        assert_eq!(running.state, weft_ingest::jobs::JobState::Running);
+        assert!(running.failure.is_none());
+        assert_eq!(running.published_files, 1);
+        expire(&db, &key).await;
+        compacted(&manager, ingest.jobs(), retry_sub).await;
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(1048577)
+            .unwrap();
+        let over = ensure(&manager, mac_owner.identity(), "oversize").await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let history = manager
+                    .list_subscription_runs(trove_management::api::SubscriptionHistoryRequest {
+                        key: Some(over.clone()).into(),
+                        limit: 1,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                if let Some(run) = history.runs.first() {
+                    let key = JobKey {
+                        namespace: "trove".into(),
+                        command_id: run.command_id.clone(),
+                    };
+                    if let JobRecord::Full(job) = ingest.jobs().query(&key).await.unwrap()
+                        && job.state == weft_ingest::jobs::JobState::Failed
+                    {
+                        assert_eq!(
+                            job.failure.unwrap().kind,
+                            weft_ingest::jobs::FailureKind::Capacity
+                        );
+                        assert_eq!((job.attempt, job.published_files), (1, 0));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("oversized file must be a terminal capacity failure");
+        daemon.close().await;
+    }
     #[cfg(not(target_os = "macos"))]
     {
         stop.cancel();
