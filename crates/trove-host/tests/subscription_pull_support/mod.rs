@@ -13,31 +13,40 @@ use weft_core::{
 };
 use weft_plugin_host::{Endpoint, Registration};
 use weft_plugin_sdk::*;
+mod lost_ack;
+pub use lost_ack::interrupt_delivery;
+#[cfg(target_os = "macos")]
+mod daemon;
+#[cfg(target_os = "macos")]
+pub use daemon::{Daemon, run_provider};
 
 pub const SCOPE: &str = "pull-fixture";
 pub const PROVIDER: &str = "subscription-fixture";
 pub const LIBRARY: &str = "test-library-0123456789abcdef0123456789abcdef";
 pub const WORKER: &str = "test-worker-0123456789abcdef0123456789abcdef";
+pub const MAC_FILES: &str = "test-mac-staging-0123456789abcdef0123456789abcdef";
 pub const WAIT: Duration = Duration::from_secs(45);
 
 pub struct Tls {
     cert: String,
     key: String,
+    token: &'static str,
 }
 impl Tls {
-    pub fn new() -> Self {
+    pub fn new(token: &'static str) -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         Self {
             cert: cert.pem(),
             key: signing_key.serialize_pem(),
+            token,
         }
     }
     pub fn config(&self) -> LanConfig {
-        LanConfig::from_pem(self.cert.as_bytes(), self.key.as_bytes(), LIBRARY).unwrap()
+        LanConfig::from_pem(self.cert.as_bytes(), self.key.as_bytes(), self.token).unwrap()
     }
     pub fn client(&self, port: u16) -> Client {
-        Client::peer(&format!("https://localhost:{port}"), &self.cert, LIBRARY).unwrap()
+        Client::peer(&format!("https://localhost:{port}"), &self.cert, self.token).unwrap()
     }
 }
 pub async fn listen() -> TcpListener {
@@ -56,7 +65,7 @@ pub fn router(owner: &Arc<Owner>) -> connectrpc::Router {
 }
 
 pub fn entry(id: &str, bytes: u64) -> Target {
-    let directory = !id.contains('/');
+    let directory = !id.contains('/') || id.ends_with("/album");
     Target {
         id: id.into(),
         display_name: id.rsplit('/').next().unwrap().into(),
@@ -69,7 +78,7 @@ pub fn entry(id: &str, bytes: u64) -> Target {
             serde_json::to_vec(&serde_json::json!({
             "author":{"external_id":{"namespace":"author","value":"fixture"}},
             "work":{"external_id":{"namespace":"work","value":id},"title":id},
-            "media":{"external_id":{"namespace":"file","value":id},"name":"part.bin","kind":"file"}
+            "media":{"external_id":{"namespace":"file","value":id},"name":id.rsplit('/').next().unwrap(),"kind":"file"}
         })).unwrap()
         },
         ..Default::default()
@@ -89,6 +98,7 @@ pub fn source(target: &Target) -> weft_ingest::jobs::SourceTarget {
 struct Provider {
     file: PathBuf,
     execute: bool,
+    first_read: Option<(PathBuf, std::sync::OnceLock<()>)>,
 }
 impl Plugin for Provider {
     fn manifest(&self) -> Manifest {
@@ -113,13 +123,19 @@ impl Plugin for Provider {
         assert_eq!(route.attempt, call.invocation.attempt);
         let len = tokio::fs::metadata(&self.file).await.unwrap().len();
         let listing = !r.describe_only;
-        if listing {
+        if listing && !r.target.ends_with("/album") {
             assert!(r.incremental.is_set());
         }
-        let children = if listing {
-            vec![entry(&format!("{}/part.bin", r.target), len)]
-        } else {
-            vec![]
+        let children = match (listing, r.target.as_str()) {
+            (true, "automatic") => [
+                "automatic/part.bin",
+                "automatic/alternate.bin",
+                "automatic/album",
+            ]
+            .map(|id| entry(id, len))
+            .to_vec(),
+            (true, "automatic/album") => vec![entry("automatic/part.bin", len)],
+            _ => vec![],
         };
         Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
@@ -127,7 +143,7 @@ impl Plugin for Provider {
             entry: Some(entry(&r.target, len)).into(),
             targets: children,
             r#final: true,
-            candidate_checkpoint: if listing {
+            candidate_checkpoint: if listing && r.incremental.is_set() {
                 b"finished".to_vec()
             } else {
                 vec![]
@@ -137,6 +153,13 @@ impl Plugin for Provider {
     }
     async fn read(&self, call: Call, r: ReadRequest) -> Result<PluginStream, ConnectError> {
         assert!(self.execute);
+        if let Some((socket, first)) = &self.first_read
+            && first.set(()).is_ok()
+        {
+            use tokio::io::AsyncReadExt;
+            let mut gate = tokio::net::UnixStream::connect(socket).await.unwrap();
+            assert_eq!(gate.read_u8().await.unwrap(), 1);
+        }
         let bytes = tokio::fs::read(&self.file).await.unwrap();
         assert_eq!(r.offset, 0);
         assert_eq!(r.length, Some(bytes.len() as u64));
@@ -175,6 +198,7 @@ pub async fn register(
     let server = Server::new(Provider {
         file: file.to_owned(),
         execute,
+        first_read: None,
     })
     .unwrap();
     let task = tokio::spawn(server.serve(endpoint, stop.clone()));

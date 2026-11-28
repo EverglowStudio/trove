@@ -2,7 +2,7 @@
 
 Start the Mac host with `trove-daemon --data-root <library> run --plugins <manifest> --subscription-pull <config>`. The NAS schedules subscriptions in the configured workspace. The Mac uses its own registered provider, account credentials and selected route. Local filesystem subscriptions also require an absolute root, indexed by the subscription Item UUID in the Mac configuration.
 
-An example owner-only Mac configuration follows.
+Set permissions to `0600` on the Mac configuration, peer configuration, tokens and private key. A Mac configuration can contain these fields.
 
 ```json
 {

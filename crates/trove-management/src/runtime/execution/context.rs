@@ -300,7 +300,15 @@ impl Management {
             start,
         );
         let result = async {
-            let context = prep.prepare(&attempt, &stopped).await.map_err(rpc_error)?;
+            let context = prep
+                .prepare(&attempt, &stopped)
+                .await
+                .map_err(|error| match error {
+                    Error::CredentialUnavailable(_) => connectrpc::ConnectError::unauthenticated(
+                        "subscription credentials unavailable",
+                    ),
+                    other => rpc_error(other),
+                })?;
             let cancel = stopped.child_token();
             let operation = work(plugin, attempt.clone(), context, cancel.clone());
             tokio::pin!(operation);

@@ -59,6 +59,7 @@ pub(super) async fn serve(
     host: &Arc<TroveHost>,
     signals: &mut weft_host::Signals,
     staging_bytes: u64,
+    status: serde_json::Value,
 ) -> trove_host::Result<()> {
     let result = (|| {
         let config: Config = private_file::json(config)?;
@@ -77,13 +78,14 @@ pub(super) async fn serve(
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| Error::Io(Arc::new(e)))?;
+    weft_host::announce(status).map_err(Error::from)?;
     let stop = tokio_util::sync::CancellationToken::new();
     let running = worker.run(listener, tls, stop.clone());
     tokio::pin!(running);
     let result = tokio::select! {
-        result=&mut running=>return result.map_err(Error::from),
-        result=host.wait_stopped()=>result,
-        _=signals.wait()=>Ok(()),
+        result = &mut running => return result.map_err(Error::from),
+        result = host.wait_stopped() => result,
+        _ = signals.wait() => Ok(()),
     };
     stop.cancel();
     Error::combine(result, running.await.map_err(Error::from))

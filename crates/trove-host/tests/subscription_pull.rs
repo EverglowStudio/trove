@@ -3,9 +3,9 @@
 //! publisher with independently authenticated HTTPS control and file services.
 #[path = "subscription_pull_support/mod.rs"]
 mod support;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use support::*;
-use trove_host::subscription_pull::{Assignment, PullClient, Receiver, Worker};
+use trove_host::subscription_pull::{Assignment, PullClient, Receiver};
 use trove_management::{
     Management, ManagementStore,
     api::{EnsureSubscriptionRequest, SubscriptionKey},
@@ -27,10 +27,25 @@ use weft_storage::{
 };
 
 async fn ensure(management: &Management, node: &str, root: &str) -> SubscriptionKey {
-    management.ensure_subscription(EnsureSubscriptionRequest{command_id:uuid::Uuid::now_v7().to_string(),workspace_id:SCOPE.into(),
-        draft_json:serde_json::to_vec(&serde_json::json!({"kind":"collection","title":root,"external_id":{"namespace":"subscription","value":root},
-            "source_provider":PROVIDER,"config":{"enabled":true,"interval_secs":86400,"route_policy":"direct","execution_node_id":node,
-            "parent_item_id":null,"account_ref":null}})).unwrap().into(),..Default::default()}).await.unwrap().key.into_option().unwrap()
+    let draft = serde_json::json!({
+        "kind": "collection", "title": root, "external_id": {"namespace":"subscription", "value":root},
+        "source_provider": PROVIDER, "config": {
+            "enabled":true, "interval_secs":86400, "route_policy":"direct",
+            "execution_node_id":node, "parent_item_id":null, "account_ref":null
+        }
+    });
+    management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            workspace_id: SCOPE.into(),
+            draft_json: serde_json::to_vec(&draft).unwrap().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap()
 }
 
 async fn claim(client: &PullClient) -> Assignment {
@@ -39,12 +54,28 @@ async fn claim(client: &PullClient) -> Assignment {
             if let Some(a) = client.claim().await.unwrap() {
                 return a;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .expect("assigned job")
 }
+
+async fn expire(db: &Store, key: &JobKey) {
+    let result = db
+        .connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_job"))
+                .value(Alias::new("lease_until_ms"), 0_i64)
+                .and_where(Expr::col(Alias::new("namespace")).eq(&key.namespace))
+                .and_where(Expr::col(Alias::new("command_id")).eq(&key.command_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.rows_affected(), 1);
+}
+
 async fn compacted(
     management: &Management,
     ingest: &JobStore,
@@ -81,7 +112,7 @@ async fn compacted(
                 }
                 assert_ne!(run.state, "failed", "subscription failed: {:?}", run.error);
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await;
@@ -92,6 +123,14 @@ async fn compacted(
         )
     })
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "SDK subprocess started by the Mac daemon"]
+async fn assigned_sdk_provider() {
+    run_provider().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a fresh isolated TROVE_TEST_DATABASE_URL PostgreSQL database"]
 async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction() {
@@ -147,9 +186,10 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     let bytes: Vec<_> = (0..730_091).map(|i| (i % 251) as u8).collect();
     std::fs::write(&file, &bytes).unwrap();
     let (ps1, p1) = register(&manager, path.join("nas-plugin.sock"), &file, false).await;
+    #[cfg(not(target_os = "macos"))]
     let (ps2, p2) = register(&mac.management(), path.join("mac-plugin.sock"), &file, true).await;
-    let nas_tls = Tls::new();
-    let mac_tls = Tls::new();
+    let nas_tls = Tls::new(LIBRARY);
+    let mac_tls = Tls::new(MAC_FILES);
     let nas_listen = listen().await;
     let mac_listen = listen().await;
     let mac_addr = mac_listen.local_addr().unwrap();
@@ -191,15 +231,34 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     ));
     let allowed = client(WORKER);
     let original = ensure(&manager, mac_owner.identity(), "manual").await;
-    let _other = ensure(&manager, "other-mac", "outside").await;
+    let other = ensure(&manager, "other-mac", "outside").await;
     manager.start_scheduler(SCOPE);
     let first = claim(&allowed).await;
     assert_eq!(first.subscription_id, original.item_id);
     assert!(allowed.claim().await.unwrap().is_none());
     allowed.heartbeat(&first.proof).await.unwrap();
     let mut foreign = first.proof.clone();
-    foreign.key.command_id = uuid::Uuid::now_v7().to_string();
-    assert!(allowed.heartbeat(&foreign).await.is_err());
+    foreign.key.command_id = tokio::time::timeout(WAIT, async {
+        loop {
+            let runtime = manager
+                .get_subscription(other.clone())
+                .await
+                .unwrap()
+                .runtime
+                .into_option()
+                .unwrap();
+            if let Some(command) = runtime.active_command_id {
+                return command;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("other Mac has an admitted command");
+    assert_eq!(
+        allowed.heartbeat(&foreign).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
     let mut forged = first.proof.clone();
     forged.token = "0".repeat(64);
     assert!(allowed.heartbeat(&forged).await.is_err());
@@ -258,16 +317,7 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         mac_stop.clone(),
         mac_tls.config().with_files(stage.clone()),
     ));
-    db.connection()
-        .execute(
-            Query::update()
-                .table(Alias::new("weft_ingest_job"))
-                .value(Alias::new("lease_until_ms"), 0_i64)
-                .and_where(Expr::col(Alias::new("namespace")).eq(&first.proof.key.namespace))
-                .and_where(Expr::col(Alias::new("command_id")).eq(&first.proof.key.command_id)),
-        )
-        .await
-        .unwrap();
+    expire(&db, &first.proof.key).await;
     assert_eq!(
         allowed.heartbeat(&first.proof).await.unwrap_err().code,
         ErrorCode::Aborted
@@ -308,12 +358,54 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
             .is_none()
     );
     assert!(allowed.complete(&second.proof).await.is_err());
-    let receipt = allowed.deliver(&second.proof, &delivery).await.unwrap();
+    // Allow a live, authorized transfer through admission and hold the metadata
+    // fence until its bytes exist on the NAS. Expiry must still abort first publication.
+    let fence = ingest.jobs().begin().await.unwrap();
+    let cas = nas.files().unwrap();
+    let send = allowed.deliver(&second.proof, &delivery);
+    tokio::pin!(send);
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            _ = &mut send => panic!("publication passed the held reference fence"),
+            _ = async {
+                loop {
+                    if cas.ready_path(&verified.hash).await.is_ok() { break; }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("NAS fully verified file before publication");
+    expire(&db, &second.proof.key).await;
+    fence.commit().await.unwrap();
+    assert_eq!(send.await.unwrap_err().code, ErrorCode::Aborted);
+    assert!(
+        ingest
+            .jobs()
+            .target(&second.proof.key, &target.key())
+            .await
+            .unwrap()
+            .publication
+            .is_none()
+    );
+    let current = claim(&allowed).await;
+    assert_eq!(current.proof.key, second.proof.key);
+    assert_eq!(current.proof.attempt, second.proof.attempt + 1);
+    let receipt = interrupt_delivery(
+        &nas_tls,
+        &nas,
+        nas_port,
+        ingest.jobs(),
+        &current.proof,
+        &delivery,
+    )
+    .await;
     assert_eq!(
-        allowed.deliver(&second.proof, &delivery).await.unwrap(),
+        allowed.deliver(&current.proof, &delivery).await.unwrap(),
         receipt
     );
-    allowed.complete(&second.proof).await.unwrap();
+    allowed.complete(&current.proof).await.unwrap();
     compacted(&manager, ingest.jobs(), original).await;
     assert_eq!(
         allowed.deliver(&first.proof, &delivery).await.unwrap(),
@@ -323,6 +415,27 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     std::fs::write(&alternate, vec![5u8; bytes.len()]).unwrap();
     let mut conflict = delivery.clone();
     conflict.file.hash = stage.import_file(&alternate).unwrap().hash;
+    let unassigned = second.file_delivery(
+        &source(&entry("outside/absent.bin", bytes.len() as u64)),
+        delivery.parent_item_id.clone(),
+        "absent.bin".into(),
+        conflict.file.clone(),
+    );
+    assert_eq!(
+        allowed
+            .deliver(&second.proof, &unassigned)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert!(
+        nas.files()
+            .unwrap()
+            .open_reader(&conflict.file.hash)
+            .await
+            .is_err()
+    );
     assert_eq!(
         allowed
             .deliver(&second.proof, &conflict)
@@ -335,7 +448,6 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         allowed.deliver(&first.proof, &delivery).await.unwrap(),
         receipt
     );
-    let cas = nas.files().unwrap();
     assert_eq!(
         tokio::fs::read(cas.ready_path(&verified.hash).await.unwrap())
             .await
@@ -347,24 +459,93 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
 
     // Run the actual autonomous worker, including provider context, enumeration,
     // body reads, staged TLS FileService, delivery ACK and whole-job completion.
-    let listener = tokio::net::TcpListener::bind(mac_addr).await.unwrap();
-    let worker = Worker::new(
-        mac.management(),
-        mac_owner.clone(),
-        client(WORKER),
-        BTreeMap::new(),
-        8 * 1024 * 1024,
-    )
-    .unwrap();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let stopping = stop.clone();
-    let tls = mac_tls.config();
-    let task = tokio::spawn(async move { worker.run(listener, tls, stopping).await });
+    #[cfg(target_os = "macos")]
+    let daemon = {
+        mac.close().await.unwrap();
+        Daemon::launch(
+            path,
+            (&mac_tls, mac_owner.identity(), mac_addr),
+            (&nas_tls, nas.identity(), nas_port),
+            &file,
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (stop, task) = {
+        let listener = tokio::net::TcpListener::bind(mac_addr).await.unwrap();
+        let worker = trove_host::subscription_pull::Worker::new(
+            mac.management(),
+            mac_owner.clone(),
+            client(WORKER),
+            Default::default(),
+            8 * 1024 * 1024,
+        )
+        .unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stopping = stop.clone();
+        let tls = mac_tls.config();
+        (
+            stop,
+            tokio::spawn(async move { worker.run(listener, tls, stopping).await }),
+        )
+    };
     // Different bytes force a real HTTPS download from the autonomous worker.
     let fresh = vec![37u8; bytes.len() + 123];
     std::fs::write(&file, &fresh).unwrap();
     let sub = ensure(&manager, mac_owner.identity(), "automatic").await;
-    let job = compacted(&manager, ingest.jobs(), sub).await;
+    #[cfg(target_os = "macos")]
+    {
+        use tokio::io::AsyncWriteExt;
+        let (mut release, _) = tokio::time::timeout(WAIT, daemon.first_read.accept())
+            .await
+            .expect("daemon provider read")
+            .unwrap();
+        let runtime = manager
+            .get_subscription(sub.clone())
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap();
+        let key = JobKey {
+            namespace: "trove".into(),
+            command_id: runtime.active_command_id.unwrap(),
+        };
+        let lease = || async {
+            let JobRecord::Full(job) = ingest.jobs().query(&key).await.unwrap() else {
+                panic!("file read still held")
+            };
+            (job.attempt, job.lease_until_ms.unwrap())
+        };
+        let first = lease().await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let current = lease().await;
+                assert_eq!(current.0, first.0);
+                if current.1 > first.1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("heartbeat renewed during provider read");
+        release.write_all(&[1]).await.unwrap();
+    }
+    let job = compacted(&manager, ingest.jobs(), sub.clone()).await;
+    let JobRecord::Compacted(done) = ingest.jobs().query(&job).await.unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(done.published_files, 2);
+    assert_eq!(done.targets, 4);
+    assert_eq!(done.placements, 1);
+    let runtime = manager
+        .get_subscription(sub)
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(&runtime.checkpoint[..], b"finished");
     let projection = ingest
         .jobs()
         .publication_object(&weft_ingest::jobs::PublicationRef {
@@ -396,21 +577,26 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
             .unwrap(),
         fresh
     );
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(15), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    #[cfg(target_os = "macos")]
+    daemon.close().await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        stop.cancel();
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        mac.close().await.unwrap();
+        ps2.cancel();
+        p2.await.unwrap().unwrap();
+    }
     nas_stop.cancel();
     nas_server.await.unwrap().unwrap();
     manager.close().await.unwrap();
-    mac.close().await.unwrap();
     plugins.close().await.unwrap();
     ps1.cancel();
-    ps2.cancel();
     p1.await.unwrap().unwrap();
-    p2.await.unwrap().unwrap();
     nas.close().await.unwrap();
     drop(receiver);
     drop(manager);

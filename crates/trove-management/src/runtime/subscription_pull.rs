@@ -243,6 +243,20 @@ impl Management {
                 if matches!(jobs.query(&proof.key).await?, JobRecord::Full(_)) {
                     return Err(Error::NotFound);
                 }
+                // Compaction retains the scope's authorized target keys. Its latest file
+                // may have changed, so only the delivery transaction compares content.
+                let reference = jobs::PublicationRef {
+                    namespace: proof.key.namespace.clone(),
+                    publication_scope: file.publication_scope.clone(),
+                    target_key: file.target_key.clone(),
+                };
+                if jobs
+                    .publication_object(&reference)
+                    .await?
+                    .is_none_or(|object| object.file.is_none())
+                {
+                    return Err(Error::NotFound);
+                }
             }
             Err(error) => return Err(error.into()),
         }

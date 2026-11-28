@@ -44,8 +44,11 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ConnectError> {
 }
 
 fn secret(value: &str) -> Result<http::HeaderValue, ConnectError> {
-    let value = value.trim_end_matches(['\n', '\r']);
     weft_core::lan::AccessConfig::new(value)?;
+    let value = value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(value);
     let mut header = http::HeaderValue::from_str(value)
         .map_err(|_| ConnectError::invalid_argument("invalid pull capability"))?;
     header.set_sensitive(true);

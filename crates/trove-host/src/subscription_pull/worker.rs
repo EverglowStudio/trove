@@ -92,14 +92,14 @@ impl Worker {
         let poll = self.poll(&stop);
         tokio::pin!(server, poll);
         let result = tokio::select! {
-            result=&mut server => {
+            result = &mut server => {
                 stop.cancel();
-                let _=poll.await;
-                result.map_err(|_|ConnectError::unavailable("Mac subscription file listener stopped"))
+                let _ = poll.await;
+                result.map_err(|_| ConnectError::unavailable("Mac subscription file listener stopped"))
             },
-            result=&mut poll => {
+            result = &mut poll => {
                 server_stop.cancel();
-                let closed=server.await.map_err(|_|ConnectError::unavailable("Mac subscription file listener stopped"));
+                let closed = server.await.map_err(|_| ConnectError::unavailable("Mac subscription file listener stopped"));
                 result.and(closed)
             }
         };
@@ -109,22 +109,27 @@ impl Worker {
 
     async fn poll(&self, stop: &CancellationToken) -> Result<(), ConnectError> {
         while !stop.is_cancelled() {
-            let claim =
-                tokio::select! {_ = stop.cancelled()=>break, result=self.client.claim()=>result};
+            let claim = tokio::select! {
+                _ = stop.cancelled() => break,
+                result = self.client.claim() => result,
+            };
             match claim {
                 Ok(Some(assignment)) => {
                     if let Err(error) = self.execute(assignment, stop.child_token()).await {
-                        tracing::warn!(target:"trove::subscription_pull",code=?error.code,"subscription attempt stopped");
+                        tracing::warn!(target: "trove::subscription_pull", code = ?error.code, "subscription attempt stopped");
                     } else {
                         continue;
                     }
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(target:"trove::subscription_pull",code=?error.code,"subscription claim failed")
+                    tracing::warn!(target: "trove::subscription_pull", code = ?error.code, "subscription claim failed");
                 }
             }
-            tokio::select! {_ = stop.cancelled()=>break, _=tokio::time::sleep(Duration::from_secs(2))=>{}}
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
         Ok(())
     }
@@ -191,23 +196,31 @@ impl Worker {
             timer.tick().await;
             loop {
                 timer.tick().await;
-                if let Err(error) = self.client.heartbeat(&assignment.proof).await {
-                    return Err::<(), _>(error);
-                }
+                self.client.heartbeat(&assignment.proof).await?;
             }
         };
         tokio::pin!(work, heartbeat);
-        let result = tokio::select! { biased;
-            result=&mut work => result,
-            err=&mut heartbeat => {stop.cancel();let _=work.await;return err;}
+        let result = tokio::select! {
+            biased;
+            result = &mut work => result,
+            error = &mut heartbeat => {
+                stop.cancel();
+                let _ = work.await;
+                return error;
+            }
         };
         if stop.is_cancelled() {
             return result;
         }
         if let Err(error) = &result {
             // Unknown transport outcomes are retried under the durable NAS frontier.
-            if !transient(error) && !matches!(error.code, ErrorCode::Aborted | ErrorCode::Canceled)
-            {
+            if !matches!(
+                error.code,
+                ErrorCode::Unavailable
+                    | ErrorCode::DeadlineExceeded
+                    | ErrorCode::Aborted
+                    | ErrorCode::Canceled
+            ) {
                 let kind = match error.code {
                     ErrorCode::Unauthenticated | ErrorCode::PermissionDenied => {
                         FailureKind::Authentication
@@ -215,6 +228,7 @@ impl Worker {
                     ErrorCode::DataLoss | ErrorCode::FailedPrecondition => {
                         FailureKind::SourceChanged
                     }
+                    ErrorCode::OutOfRange | ErrorCode::ResourceExhausted => FailureKind::Capacity,
                     _ => FailureKind::Provider,
                 };
                 let _ = self
@@ -222,7 +236,6 @@ impl Worker {
                     .record(&assignment.proof, &PullUpdate::Failed(kind))
                     .await;
             }
-            return result;
         }
         result
     }
@@ -241,7 +254,11 @@ impl Execution<'_> {
         let client = &self.worker.client;
         let proof = &self.assignment.proof;
         loop {
-            let next = tokio::select! {biased; _=self.cancel.cancelled()=>return Err(cancelled()),next=client.next(proof)=>next?};
+            let next = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(cancelled()),
+                next = client.next(proof) => next?,
+            };
             match next {
                 PullWork::Root => {
                     let target = self.describe(&self.assignment.request.source).await?;
@@ -357,6 +374,11 @@ impl Execution<'_> {
         name: String,
     ) -> Result<(), ConnectError> {
         let resolved = self.describe(&target.id).await?;
+        if resolved.id != target.id || resolved.directory {
+            return Err(ConnectError::failed_precondition(
+                "subscription file changed",
+            ));
+        }
         let mut pinned = source(&resolved);
         pinned.size = pinned.size.or(target.size);
         let limit = self
@@ -365,7 +387,7 @@ impl Execution<'_> {
             .max_file_bytes
             .min(self.worker.max_file_bytes);
         if pinned.size.is_some_and(|size| size > limit) {
-            return Err(ConnectError::resource_exhausted(
+            return Err(ConnectError::out_of_range(
                 "subscription file exceeds staging limit",
             ));
         }
@@ -389,9 +411,14 @@ impl Execution<'_> {
                 .files
                 .import_file_cancellable(scratch.path(), stop.clone());
             tokio::pin!(import);
-            tokio::select! {biased;
-                _=self.cancel.cancelled()=>{stop.cancel();let _=import.await;return Err(cancelled());}
-                manifest=&mut import=>manifest.map_err(cas_error)?,
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    stop.cancel();
+                    let _ = import.await;
+                    return Err(cancelled());
+                }
+                manifest = &mut import => manifest.map_err(cas_error)?,
             }
         };
         drop(scratch);
@@ -406,19 +433,26 @@ impl Execution<'_> {
                 media_type: "application/octet-stream".into(),
             },
         );
-        let result=async {
+        let result = async {
             loop {
-                let attempt=tokio::select!{biased;_=self.cancel.cancelled()=>return Err(cancelled()),r=self.worker.client.deliver(proof,&delivery)=>r};
-                match attempt {
-                    Ok(_)=>return Ok(()),
-                    Err(error) if transient(&error)=>tokio::select!{_=self.cancel.cancelled()=>return Err(cancelled()),_=tokio::time::sleep(Duration::from_secs(1))=>{}},
-                    Err(error)=>return Err(error),
+                let outcome = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Err(cancelled()),
+                    result = self.worker.client.deliver(proof, &delivery) => result,
+                };
+                match outcome {
+                    Ok(_) => return Ok(()),
+                    Err(error) if transient(&error) => tokio::select! {
+                        _ = self.cancel.cancelled() => return Err(cancelled()),
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    },
+                    Err(error) => return Err(error),
                 }
             }
-        }.await;
+        }
+        .await;
         // Only this temporary staging CAS contains this copy. NAS owns the published file.
-        let files = self.worker.files.clone();
-        let cleanup = remove_staged(&files, manifest).await;
+        let cleanup = remove_staged(&self.worker.files, manifest).await;
         result.and(cleanup)
     }
     async fn read(
@@ -455,7 +489,12 @@ impl Execution<'_> {
                     offset = offset
                         .checked_add(frame.data.len() as u64)
                         .ok_or_else(|| ConnectError::data_loss("subscription file length"))?;
-                    if offset > limit || end.is_some_and(|n| offset > n) {
+                    if offset > limit {
+                        return Err(ConnectError::out_of_range(
+                            "subscription file exceeds staging limit",
+                        ));
+                    }
+                    if end.is_some_and(|n| offset > n) {
                         return Err(ConnectError::data_loss("subscription read exceeds limit"));
                     }
                     destination.write_all(&frame.data).await.map_err(io_error)?;

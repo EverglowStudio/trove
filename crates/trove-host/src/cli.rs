@@ -355,11 +355,11 @@ async fn run(
                     status["mount_session"] = serde_json::json!(mounted.info.session.session_id);
                     status
                 } else { status };
-                weft_host::announce(status).map_err(Error::from)?;
                 #[cfg(target_os = "macos")]
                 if let Some(path) = &command.runtime().expect("run command").subscription_pull {
-                    return pull::serve(path, &host, &mut signals, args.staging_bytes).await;
+                    return pull::serve(path, &host, &mut signals, args.staging_bytes, status).await;
                 }
+                weft_host::announce(status).map_err(Error::from)?;
                 tokio::select! {
                     result = host.wait_stopped() => result,
                     _ = signals.wait() => Ok(()),
