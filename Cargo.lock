@@ -4658,6 +4658,7 @@ dependencies = [
  "futures",
  "hyper",
  "hyper-util",
+ "nix",
  "reqwest",
  "rustix",
  "sea-orm",

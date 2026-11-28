@@ -133,6 +133,8 @@ impl TroveHost {
                 let mut store =
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
+                store
+                    .attach_host_operations(files.root().join("logs"), files.cas_root().to_owned());
                 let routes = weft_route::attach_routes(&owner, config.routes).await?;
                 let management = Management::new(
                     store,

@@ -453,6 +453,7 @@ impl Harness {
             .unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
         store.attach_owner(&route_owner);
+        store.attach_host_operations(root.path().join("logs"), root.path().join("cas"));
         let routes = weft_route::attach_routes(&route_owner, None).await.unwrap();
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),

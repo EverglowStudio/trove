@@ -815,6 +815,39 @@ impl ManagementService for Rpc {
         }
     );
     unary!(
+        get_status_digest,
+        StatusDigestRequest,
+        StatusDigest,
+        |m: Arc<Management>, r| async move { m.status_digest(r).await }
+    );
+    unary!(
+        query_logs,
+        QueryLogsRequest,
+        LogPage,
+        |m: Arc<Management>, r| async move { m.query_logs(r).await }
+    );
+    async fn tail_logs(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, TailLogsRequest>,
+    ) -> ServiceResult<connectrpc::ServiceStream<impl Encodable<HostLogEntry> + Send + use<>>> {
+        use futures::TryStreamExt;
+        (self.authorize)(&context)?;
+        let stream = self
+            .finish(
+                "tail_logs",
+                self.management.tail_logs(request.to_owned_message()),
+            )
+            .await?
+            .body;
+        let dispatch = self.management.dispatch();
+        Response::stream_ok(stream.map_err(move |error| {
+            tracing::dispatcher::with_default(&dispatch, || {
+                Failure::record(error, "tail_logs").connect_error()
+            })
+        }))
+    }
+    unary!(
         set_log_filter,
         LogFilter,
         LogStatus,

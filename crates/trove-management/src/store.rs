@@ -9,6 +9,7 @@ mod credential_contract;
 pub(crate) mod entities;
 pub(crate) mod jobs;
 mod named_uuid;
+mod operations;
 mod private_admin;
 mod schema;
 mod session;
@@ -40,12 +41,19 @@ pub(crate) struct CredentialSnapshot {
     pub(crate) payload: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub(crate) struct HostPaths {
+    pub(crate) logs: std::path::PathBuf,
+    pub(crate) cas: std::path::PathBuf,
+}
+
 /// Borrows the platform pool. It does not close the database or start workers.
 #[derive(Clone)]
 pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
+    pub(crate) operations: Option<HostPaths>,
     job_budget: JobBudget,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
@@ -93,6 +101,7 @@ impl ManagementStore {
         let store = Self {
             owner: None,
             subscription_gate: Default::default(),
+            operations: None,
             schedule_changed: Default::default(),
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
@@ -127,6 +136,7 @@ impl ManagementStore {
         let this = Self {
             owner: None,
             subscription_gate: Default::default(),
+            operations: None,
             schedule_changed: Default::default(),
             job_budget,
             connection: store.connection().clone(),
@@ -135,6 +145,11 @@ impl ManagementStore {
         schema::open(&this).await?;
         Ok(this)
     }
+    /// Bind the same native directories the logging owner and FileStore opened.
+    pub fn attach_host_operations(&mut self, logs: std::path::PathBuf, cas: std::path::PathBuf) {
+        self.operations = Some(HostPaths { logs, cas });
+    }
+
     pub fn job_budget(&self) -> JobBudget {
         self.job_budget
     }

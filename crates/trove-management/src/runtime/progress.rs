@@ -82,7 +82,13 @@ impl ProgressState {
             }
             current.attempt = input.attempt;
             current.target_key.clone_from(&input.target_key);
+            let previous_phase = current.stage.as_option().and_then(|s| s.phase.as_known());
             current.stage = input.stage.as_ref().map(stage).into();
+            if let Some(phase) = current.stage.as_option().and_then(|s| s.phase.as_known())
+                && previous_phase != Some(phase)
+            {
+                super::operations::JobLog::phase(phase, Some(input.received_bytes));
+            }
             current.provider = input.provider.as_ref().map(provider).into();
             current.received_bytes = input.received_bytes;
             current.received_total = input.received_total;

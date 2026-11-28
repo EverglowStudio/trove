@@ -1,0 +1,326 @@
+mod logs;
+mod record;
+
+use super::*;
+use crate::store::HostPaths;
+use futures::Stream;
+use std::{
+    collections::{BTreeSet, VecDeque},
+    path::PathBuf,
+};
+use weft_core::diagnostics::file_io::{self, Counter, TaskKind};
+use weft_route::RouteStore;
+
+#[derive(Clone)]
+pub(crate) struct JobLog {
+    pub(crate) job_id: String,
+    pub(crate) provider_id: String,
+}
+tokio::task_local! { pub(crate) static JOB_LOG: JobLog; }
+
+impl JobLog {
+    pub(crate) fn current() -> Option<Self> {
+        JOB_LOG.try_with(Clone::clone).ok()
+    }
+
+    pub(super) fn phase(phase: TaskPhase, received: Option<u64>) {
+        let _ = JOB_LOG.try_with(|job| {
+            tracing::info!(target: "trove::management", job_id = %job.job_id,
+                provider_id = %job.provider_id, phase = phase as i32, received_bytes = received);
+        });
+    }
+}
+
+fn page_limit(limit: u32) -> Result<u32> {
+    match limit {
+        0 => Ok(32),
+        1..=store::MAX_PAGE => Ok(limit),
+        _ => Err(Error::Invalid("page limit exceeds 128")),
+    }
+}
+
+impl Management {
+    fn log_directory(&self) -> Result<PathBuf> {
+        self.store
+            .operations
+            .as_ref()
+            .map(|p| p.logs.clone())
+            .ok_or(Error::NotFound)
+    }
+
+    pub(crate) async fn query_logs(&self, request: QueryLogsRequest) -> Result<LogPage> {
+        let limit = page_limit(request.limit)? as usize;
+        let after = logs::Cursor::parse(&request.after)?;
+        let filter = request.filter.into_option().unwrap_or_default();
+        record::validate(&filter)?;
+        let dir = self.log_directory()?;
+        let filter_provider = filter.provider_id.is_some();
+        let stop = self.stop.child_token();
+        let _request = stop.clone().drop_guard();
+        let mut batch = tokio::task::spawn_blocking(move || {
+            logs::read(&dir, &filter, after.as_ref(), limit + 1, &stop)
+        })
+        .await??;
+        verify_providers(
+            &self.store,
+            &self.plugins,
+            &mut batch.entries,
+            filter_provider,
+        )
+        .await?;
+        let next = if batch.entries.len() > limit {
+            batch.entries.pop();
+            batch
+                .entries
+                .last()
+                .expect("nonempty full page")
+                .cursor
+                .clone()
+        } else {
+            String::new()
+        };
+        Ok(LogPage {
+            entries: batch.entries,
+            next,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) async fn tail_logs(
+        &self,
+        request: TailLogsRequest,
+    ) -> Result<impl Stream<Item = Result<HostLogEntry>> + Send + use<>> {
+        let after = logs::Cursor::parse(&request.after)?;
+        let filter = request.filter.into_option().unwrap_or_default();
+        record::validate(&filter)?;
+        let dir = self.log_directory()?;
+        let (dir, position) = tokio::task::spawn_blocking(move || {
+            logs::tail_start(&dir, after).map(|position| (dir, position))
+        })
+        .await??;
+        let stop = self.stop.child_token();
+        let tail = Tail {
+            dir,
+            filter,
+            position,
+            buffered: VecDeque::new(),
+            at_end: false,
+            store: self.store.clone(),
+            plugins: self.plugins.clone(),
+            _request: stop.clone().drop_guard(),
+            stop,
+        };
+        Ok(futures::stream::try_unfold(tail, |mut tail| async move {
+            loop {
+                if tail.stop.is_cancelled() {
+                    return Ok(None);
+                }
+                if let Some(entry) = tail.buffered.pop_front() {
+                    return Ok(Some((entry, tail)));
+                }
+                if tail.at_end {
+                    if tail
+                        .filter
+                        .until_ms
+                        .is_some_and(|end| scheduler::now_ms() > end)
+                    {
+                        return Ok(None);
+                    }
+                    tokio::select! {
+                        _ = tail.stop.cancelled() => return Ok(None),
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+                let dir = tail.dir.clone();
+                let filter = tail.filter.clone();
+                let cursor = tail.position.clone();
+                let stop = tail.stop.clone();
+                let mut batch = tokio::task::spawn_blocking(move || {
+                    logs::read(&dir, &filter, Some(&cursor), 32, &stop)
+                })
+                .await??;
+                verify_providers(
+                    &tail.store,
+                    &tail.plugins,
+                    &mut batch.entries,
+                    tail.filter.provider_id.is_some(),
+                )
+                .await?;
+                tail.buffered = batch.entries.into();
+                tail.position = batch.position;
+                tail.at_end = batch.at_end;
+            }
+        }))
+    }
+
+    pub(crate) async fn status_digest(&self, request: StatusDigestRequest) -> Result<StatusDigest> {
+        let limit = page_limit(request.limit)?;
+        for after in [&request.after_subscription, &request.after_account] {
+            if !after.is_empty() {
+                store::uuid(after)?;
+            }
+        }
+        let (credentials, next_account) = self
+            .store
+            .credential_digests(&request.after_account, limit)
+            .await?;
+        let catalog = self
+            .platform
+            .route_catalog()
+            .await
+            .map_err(weft_route::RouteError::from)?;
+        let routes = self
+            .routes
+            .as_ref()
+            .map(|runtime| runtime.status().borrow().clone());
+        let routes = RouteDigest {
+            generation: catalog.generation,
+            direct_enabled: catalog.active.direct_enabled,
+            enabled_nodes: catalog.active.nodes.iter().filter(|n| n.enabled).count() as u64,
+            total_nodes: catalog.active.nodes.len() as u64,
+            active_leases: routes.as_ref().map_or(0, |s| s.active_leases as u64),
+            queued_leases: routes.as_ref().map_or(0, |s| s.queued_leases as u64),
+            closed: routes.as_ref().is_none_or(|s| s.closed),
+            failed: routes.is_some_and(|s| s.failure.is_some()),
+            ..Default::default()
+        };
+        let paths = self.store.operations.clone();
+        let mut storage = tokio::task::spawn_blocking(move || host_storage(paths)).await??;
+        storage.database_bytes = self.store.database_bytes().await?;
+        storage.cas_ready_bytes = self.store.cas_ready_bytes().await?;
+        let active_jobs = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .values()
+            .filter(|run| run.done.completed().is_none())
+            .count() as u64;
+        let workload = WorkloadDigest {
+            active_jobs,
+            queued_jobs: self.store.queued_jobs().await?,
+            registered_providers: self.plugins.lock().await.len() as u64,
+            received_bytes_per_second: file_io::snapshot()
+                .active
+                .iter()
+                .filter(|t| t.kind == TaskKind::Ingest && t.elapsed_us > 0)
+                .map(|t| t.count(Counter::ReceivedBytes) as f64 * 1_000_000.0 / t.elapsed_us as f64)
+                .sum(),
+            ..Default::default()
+        };
+        Ok(StatusDigest {
+            workload: Some(workload).into(),
+            routes: Some(routes).into(),
+            storage: Some(storage).into(),
+            credentials,
+            next_account,
+            ..Default::default()
+        })
+    }
+}
+
+// A syntactically valid string in a log field can still be private material.
+// Only registered manifests and the durable ingest ledger attest public IDs.
+async fn verify_providers(
+    store: &ManagementStore,
+    plugins: &RegisteredPlugins,
+    entries: &mut Vec<HostLogEntry>,
+    filtered: bool,
+) -> Result<()> {
+    let mut candidates: BTreeSet<_> = entries
+        .iter()
+        .filter_map(|entry| entry.provider_id.clone())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut known = BTreeSet::new();
+    {
+        let registered = plugins.lock().await;
+        candidates.retain(|id| {
+            if registered.contains_key(id) {
+                known.insert(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !candidates.is_empty() {
+        known.extend(
+            store
+                .log_provider_ids(candidates.into_iter().collect())
+                .await?,
+        );
+    }
+    entries.retain_mut(|entry| {
+        if entry
+            .provider_id
+            .as_ref()
+            .is_some_and(|id| !known.contains(id))
+        {
+            entry.provider_id = None;
+        }
+        !filtered || entry.provider_id.is_some()
+    });
+    Ok(())
+}
+
+// Stream ownership is the request's. Dropping it releases the cursor and stops
+// polling. Each blocking read owns only its bounded retained-file snapshot.
+struct Tail {
+    dir: PathBuf,
+    filter: HostLogFilter,
+    position: logs::Cursor,
+    buffered: VecDeque<HostLogEntry>,
+    at_end: bool,
+    store: ManagementStore,
+    plugins: RegisteredPlugins,
+    _request: tokio_util::sync::DropGuard,
+    stop: CancellationToken,
+}
+
+fn host_storage(paths: Option<HostPaths>) -> Result<HostStorageDigest> {
+    let mut storage = HostStorageDigest {
+        load_one_minute: load_one_minute(),
+        ..Default::default()
+    };
+    if let Some(paths) = paths {
+        let fs = nix::sys::statvfs::statvfs(&paths.cas).map_err(std::io::Error::from)?;
+        storage.cas_volume_available_bytes =
+            Some((fs.blocks_available() as u64).saturating_mul(fs.fragment_size() as u64));
+        storage.cas_volume_total_bytes =
+            Some((fs.blocks() as u64).saturating_mul(fs.fragment_size() as u64));
+    }
+    Ok(storage)
+}
+
+#[cfg(target_os = "linux")]
+fn load_one_minute() -> Option<f64> {
+    nix::sys::sysinfo::sysinfo()
+        .ok()
+        .map(|info| info.load_average().0)
+}
+
+#[cfg(target_os = "macos")]
+fn load_one_minute() -> Option<f64> {
+    let result = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&result.stdout)
+        .ok()?
+        .trim_start_matches('{')
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn load_one_minute() -> Option<f64> {
+    None
+}

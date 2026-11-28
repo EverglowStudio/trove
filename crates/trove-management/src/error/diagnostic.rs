@@ -267,6 +267,8 @@ impl<'a> Node<'a> {
             Self::Leaf(cause) => Leaf(cause),
             Self::Management(error) => match error {
                 Error::Invalid(_) => Leaf(Cause::plain("management.invalid")),
+                Error::LogCursorExpired => Leaf(Cause::plain("management.log.cursor_expired")),
+                Error::LogCorrupt => Leaf(Cause::plain("management.log.corrupt")),
                 Error::BrowserCredential(error) => Leaf(Cause::plain(match error.as_ref() {
                     trove_browser_contract::Error::Capacity => {
                         "management.invalid/browser.capacity"

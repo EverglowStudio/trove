@@ -274,6 +274,7 @@ impl Services {
         let routes = weft_route::attach_routes(owner, engine).await?;
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
+        store.attach_host_operations(layout.root.join("logs"), layout.root.join("cas"));
         self.management = Some(Management::new(
             store,
             platform.clone(),

@@ -439,6 +439,21 @@ shared plugin host, route runtime/Owner, files and database; close the one
 logging owner last. Management does not own those shared services' final close.
 Drop signals cancellation; explicit close is required to observe cleanup.
 
+`GetStatusDigest` reads the live route, admitted execution and public credential state.
+Queued jobs are durable pending rows on this node. Throughput is the sum of the
+mean received-byte rates of active observed ingest tasks. Database size is the
+PostgreSQL database size or SQLite page count times page size. CAS size counts
+distinct Ready content bytes. Volume capacity and availability come from the
+filesystem hosting the attached CAS.
+
+`QueryLogs` reads the active host JSONL and its retained rotations in append
+order. Its time bounds are inclusive. Level, provider, subscription and job
+filters are exact and combine with AND. A page defaults to 32 entries and
+accepts up to 128. Use its next cursor to read another page. `TailLogs` starts
+at the current end or resumes after an entry cursor. An expired cursor returns
+`OutOfRange`. Both calls project structured host fields, typed codes and
+verified public provider IDs. Private diagnostics stay in the host files.
+
 `log_status` (Connect `GetLogStatus`, CLI `logs status`) exports
 `weft_core::diagnostics::emit_snapshot` synchronously while the logger is running,
 including bounded `file_io.active` and `file_io.active_phase` events with phase

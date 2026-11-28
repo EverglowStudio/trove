@@ -7,6 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_management::{JobProgressStream, Management, ManagementStore, api::*, rpc};
 use weft_plugin_sdk::{CancellationToken, Server};
 
+#[path = "progress_contract/operations.rs"]
+mod operations;
 #[path = "progress_contract/replacement.rs"]
 mod replacement;
 

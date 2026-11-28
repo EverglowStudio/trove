@@ -8,6 +8,7 @@ mod controls;
 mod dispatch;
 pub(crate) mod execution;
 mod external;
+pub(crate) mod operations;
 mod processing;
 mod progress;
 #[path = "placement/release/admission.rs"]
@@ -65,6 +66,16 @@ pub(crate) fn owned<T: Clone + Send + Sync + 'static>(
     logging: &Logging,
     first_failure: Arc<Mutex<Option<Failure>>>,
 ) -> Completion<T> {
+    owned_with_job(work, operation, logging, first_failure, None)
+}
+
+fn owned_with_job<T: Clone + Send + Sync + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+    operation: &'static str,
+    logging: &Logging,
+    first_failure: Arc<Mutex<Option<Failure>>>,
+    job: Option<operations::JobLog>,
+) -> Completion<T> {
     use tracing::instrument::WithSubscriber;
     let retain = move |error: Error| {
         let failure = Failure::record(error, operation);
@@ -76,7 +87,14 @@ pub(crate) fn owned<T: Clone + Send + Sync + 'static>(
     };
     let task_retain = retain.clone();
     let task = tokio::spawn(
-        async move { work.await.map_err(task_retain) }.with_subscriber(logging.dispatch()),
+        async move {
+            let work = async move { work.await.map_err(task_retain) };
+            match job {
+                Some(job) => operations::JOB_LOG.scope(job, work).await,
+                None => work.await,
+            }
+        }
+        .with_subscriber(logging.dispatch()),
     );
     Owned::observe(
         async move { task.await.map_err(|error| retain(error.into()))? }

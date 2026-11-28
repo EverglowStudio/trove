@@ -159,11 +159,16 @@ impl Management {
             }
             admission.execution_capacity(&request.command_id)?;
             let id = request.command_id.clone();
+            let log = super::operations::JobLog {
+                job_id: id.clone(),
+                provider_id: binding.request.plugin_id.clone(),
+            };
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
-                done: owned(
+                done: owned_with_job(
                     async move {
+                        super::operations::JobLog::phase(TaskPhase::Queued, None);
                         // This pair is already captured before the owned task's first poll.
                         // Retain the guard through run/route cleanup and the entire tail.
                         let (processor, _file_use) = match processor {
@@ -212,11 +217,20 @@ impl Management {
                                 )
                                 .await?;
                         }
+                        let phase = match job.state.as_str() {
+                            "completed" => TaskPhase::Done,
+                            "cancelled" => TaskPhase::Cancelled,
+                            "paused" => TaskPhase::Paused,
+                            "failed" => TaskPhase::Failed,
+                            _ => TaskPhase::Queued,
+                        };
+                        super::operations::JobLog::phase(phase, None);
                         Ok(job)
                     },
                     "run_job",
                     &self.logging,
                     self.first_failure.clone(),
+                    Some(log),
                 ),
                 cancel,
                 progress,

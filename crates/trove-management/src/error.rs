@@ -22,6 +22,10 @@ pub enum Error {
     Evidence(&'static str),
     #[error("management identity or revision conflicts")]
     Conflict,
+    #[error("host log cursor is outside retention")]
+    LogCursorExpired,
+    #[error("host log record is corrupt")]
+    LogCorrupt,
     #[error("management record not found")]
     NotFound,
     #[error("management record is disabled")]
@@ -211,6 +215,8 @@ impl Error {
             },
             Self::Ingest(weft_ingest::Error::ContextPreparation(error)) => error.code,
             Self::Invalid(_) => C::InvalidArgument,
+            Self::LogCursorExpired => C::OutOfRange,
+            Self::LogCorrupt => C::DataLoss,
             Self::BrowserCredential(_) => C::InvalidArgument,
             Self::CredentialUnavailable(_) => C::FailedPrecondition,
             Self::PrivateWake(error) | Self::Catalog(error) => error.code,
@@ -274,7 +280,10 @@ impl Failure {
     pub(crate) fn record(cause: Error, operation: &'static str) -> Self {
         let id = weft_host_logging::ErrorId::new().to_string();
         let diagnostic = diagnostic::project(&cause);
-        tracing::error!(target: "trove::management", error_id = %id, operation,
+        let job = crate::runtime::operations::JobLog::current();
+        tracing::error!(target: "trove::management", error_id = %id, error_code = cause.code().grpc_code(),
+            job_id = job.as_ref().map(|j| j.job_id.as_str()), provider_id = job.as_ref().map(|j| j.provider_id.as_str()),
+            phase = job.as_ref().map(|_| crate::api::TaskPhase::Failed as i32), operation,
             error = diagnostic.primary.as_str(), cleanup_error = diagnostic.cleanup.as_str(),
             diagnostic_truncated = diagnostic.truncated, "management operation failed");
         Self { id, cause }
