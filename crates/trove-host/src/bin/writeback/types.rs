@@ -17,6 +17,18 @@ pub struct Receipt {
     pub catalog_revision: u64,
 }
 
+#[cfg(target_os = "macos")]
+impl From<&weft_writeback::FileReceipt> for Receipt {
+    fn from(receipt: &weft_writeback::FileReceipt) -> Self {
+        Self {
+            operation_id: receipt.operation_id.clone(),
+            canonical_item_id: receipt.canonical_item_id.clone(),
+            file: receipt.file.clone(),
+            catalog_revision: receipt.catalog_revision,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub source: PeerInstance,

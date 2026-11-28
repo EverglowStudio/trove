@@ -2,7 +2,10 @@
 #[cfg(test)]
 mod contracts;
 
-use super::{Binding, decode_binding, encode, encode_binding, entities::binding, job_key, uuid};
+use super::{
+    Binding, CaptureWriteback, decode_binding, encode, encode_binding, entities::binding, job_key,
+    uuid,
+};
 use crate::{
     Error, Result,
     api::Submit,
@@ -60,8 +63,25 @@ fn validate(value: &Binding) -> Result<()> {
         || value.source_revision > i64::MAX as u64
         || value.request.key != job_key(&value.request.key.command_id).map_err(|_| Error::Schema)?
         || value.request.space.app_id != "trove"
+        || value.capture_writeback.is_some()
+            && (value.placement.is_some()
+                || value.association_id.is_some()
+                || value.recovery_start.is_some()
+                || value.request.plugin_id != "trove.browser")
     {
         return Err(Error::Schema);
+    }
+    if let Some(CaptureWriteback::Published { receipt, .. }) = &value.capture_writeback {
+        uuid(&receipt.operation_id).map_err(|_| Error::Schema)?;
+        uuid(&receipt.canonical_item_id).map_err(|_| Error::Schema)?;
+        weft_storage::items::publication::validate_publication_file(&receipt.file)
+            .map_err(|_| Error::Schema)?;
+        if receipt.catalog_revision == 0
+            || receipt.catalog_revision > i64::MAX as u64
+            || receipt.file.size > value.request.max_file_bytes
+        {
+            return Err(Error::Schema);
+        }
     }
     match &value.placement {
         Some(placement) => placement.validate_binding(value).map_err(|_| Error::Schema),
@@ -70,11 +90,33 @@ fn validate(value: &Binding) -> Result<()> {
     }
 }
 
+fn release_phase(value: &Binding) -> Option<&'static str> {
+    value
+        .capture_writeback
+        .as_ref()
+        .map(CaptureWriteback::phase)
+        .or_else(|| crate::placement::release::phase(value.placement.as_ref()))
+}
+
 fn columns(value: &Binding, role: PlacementFileRole) -> Result<(Option<String>, Option<i64>)> {
-    match value.placement.as_ref().and_then(|p| file(p, role)) {
+    let candidate = match (&value.capture_writeback, role) {
+        (
+            Some(CaptureWriteback::Published {
+                receipt,
+                acknowledged: false,
+            }),
+            PlacementFileRole::Original,
+        ) => Some(&receipt.file),
+        _ => value
+            .placement
+            .as_ref()
+            .and_then(|p| file(p, role))
+            .map(|f| &f.file),
+    };
+    match candidate {
         Some(file) => Ok((
-            Some(file.file.hash.clone()),
-            Some(i64::try_from(file.file.size).map_err(|_| Error::Schema)?),
+            Some(file.hash.clone()),
+            Some(i64::try_from(file.size).map_err(|_| Error::Schema)?),
         )),
         None => Ok((None, None)),
     }
@@ -90,8 +132,7 @@ pub(crate) fn set(row: &mut binding::ActiveModel, value: &Binding) -> Result<()>
     row.original_size = Set(original.1);
     row.output_hash = Set(output.0);
     row.output_size = Set(output.1);
-    row.release_phase =
-        Set(crate::placement::release::phase(value.placement.as_ref()).map(str::to_owned));
+    row.release_phase = Set(release_phase(value).map(str::to_owned));
     Ok(())
 }
 
@@ -126,8 +167,7 @@ pub(crate) fn decode(row: &binding::Model) -> Result<Binding> {
         || row.original_size != original.1
         || row.output_hash != output.0
         || row.output_size != output.1
-        || row.release_phase.as_deref()
-            != crate::placement::release::phase(value.placement.as_ref())
+        || row.release_phase.as_deref() != release_phase(&value)
     {
         return Err(Error::Schema);
     }

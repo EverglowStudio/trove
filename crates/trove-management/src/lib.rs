@@ -42,7 +42,9 @@ pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::ScanExecution;
 #[cfg(unix)]
-pub use runtime::{Execution, JobProgressStream, Management, provider_views_from_plugins};
+pub use runtime::{
+    CaptureWritebackPage, Execution, JobProgressStream, Management, provider_views_from_plugins,
+};
 #[cfg(unix)]
 pub use store::ManagementStore;
 

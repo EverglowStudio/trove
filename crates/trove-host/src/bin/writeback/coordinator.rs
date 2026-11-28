@@ -1,16 +1,21 @@
-//! Mac writeback remains the durable queue. This task only coordinates existing APIs.
+//! Deliver original mount and capture publications through the same verified NAS receiver.
 use super::{
     Completion, POLL, cancelled, completion, mismatch,
     observation::Observation,
     peer,
     rpc::ReceiverClient,
-    types::{PeerInstance, Receipt, Reply, Request},
+    types::{PeerInstance, Reply, Request},
 };
 use crate::host_support::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use weft_core::{client::Client, items::ItemSpaceKey};
+use trove_host::TroveHost;
+use trove_management::ManagementStore;
+use weft_core::{
+    client::Client,
+    items::{ItemSpaceKey, ItemVersion},
+};
 use weft_file_host::FileHost;
 use weft_writeback::Phase;
 
@@ -38,18 +43,33 @@ pub struct Coordinator {
 
 struct Worker {
     files: Arc<FileHost>,
+    captures: ManagementStore,
     config: Config,
     stop: CancellationToken,
     status: watch::Sender<Status>,
     observations: Arc<Observation>,
 }
 
+enum Origin {
+    Mount,
+    Capture,
+}
+
+struct Publication<'a> {
+    origin: Origin,
+    session: &'a str,
+    receipt: &'a weft_writeback::FileReceipt,
+    epoch: &'a str,
+    applied: &'a ItemVersion,
+}
+
 impl Coordinator {
     pub fn start(
-        files: Arc<FileHost>,
+        host: &TroveHost,
         config: Config,
         observations: Arc<Observation>,
     ) -> Result<Arc<Self>> {
+        let files = host.files();
         if files.owner().identity() != config.source.node_id
             || config.space.app_id != "trove"
             || !super::types::component(&config.space.workspace_id)
@@ -70,6 +90,7 @@ impl Coordinator {
         });
         let worker = Worker {
             files,
+            captures: host.management().store.clone(),
             config,
             stop: stop.clone(),
             status: send,
@@ -143,6 +164,11 @@ impl Worker {
     }
 
     async fn sweep(&self) -> Result<bool> {
+        let mounts_retrying = self.sweep_mounts().await?;
+        Ok(self.sweep_captures().await? || mounts_retrying)
+    }
+
+    async fn sweep_mounts(&self) -> Result<bool> {
         let mut after = String::new();
         let mut retrying = false;
         loop {
@@ -184,27 +210,15 @@ impl Worker {
                     }
                     continue;
                 }
-                self.publish("local_published_pending_nas", Some(session), None);
-                let result = self.deliver(&page, session, &receipt).await;
-                match result {
-                    Ok(()) => {}
-                    Err(Error::Connect(error))
-                        if self.stop.is_cancelled()
-                            && error.code == weft_core::ErrorCode::Canceled =>
-                    {
-                        return Ok(true);
-                    }
-                    Err(Error::Connect(error)) => {
-                        // Transport, identity, data and unknown remote outcomes never ACK.
-                        self.publish(
-                            "local_published_pending_nas",
-                            Some(session),
-                            Some(category(error.code)),
-                        );
-                        retrying = true;
-                    }
-                    Err(error) => return Err(error),
-                }
+                retrying |= self
+                    .deliver(Publication {
+                        origin: Origin::Mount,
+                        session,
+                        receipt: &receipt,
+                        epoch: &page.source_epoch,
+                        applied: &page.required_applied,
+                    })
+                    .await?;
             }
             if page.exhausted {
                 return Ok(retrying);
@@ -216,45 +230,91 @@ impl Worker {
         }
     }
 
-    async fn deliver(
-        &self,
-        page: &weft_file_host::mount::WritebackPage,
-        session: &str,
-        receipt: &weft_writeback::FileReceipt,
-    ) -> Result<()> {
-        let client = Client::direct(self.files.owner())
-            .via_pair(
-                "trove",
-                &self.config.space.workspace_id,
-                &self.config.pairing_id,
-            )
-            .await?;
-        let result = self.deliver_to(page, session, receipt, &client).await;
-        client.close().await;
-        result
+    async fn sweep_captures(&self) -> Result<bool> {
+        let mut after = String::new();
+        let mut retrying = false;
+        while !self.stop.is_cancelled() {
+            let page = self
+                .captures
+                .pending_capture_writebacks(&self.config.space, &after, 128)
+                .await?;
+            if !page.entries.is_empty() {
+                // Read the same Owner's causal fence AFTER reading these original publications.
+                let state = self
+                    .files
+                    .owner()
+                    .item_state(self.config.space.clone())
+                    .await?;
+                for (session, receipt) in &page.entries {
+                    if self.stop.is_cancelled() {
+                        return Ok(retrying);
+                    }
+                    retrying |= self
+                        .deliver(Publication {
+                            origin: Origin::Capture,
+                            session,
+                            receipt,
+                            epoch: &state.epoch,
+                            applied: &state.applied_version,
+                        })
+                        .await?;
+                }
+            }
+            let Some(next) = page.next else { break };
+            after = next;
+        }
+        Ok(retrying)
     }
 
-    async fn deliver_to(
-        &self,
-        page: &weft_file_host::mount::WritebackPage,
-        session: &str,
-        receipt: &weft_writeback::FileReceipt,
-        client: &Client,
-    ) -> Result<()> {
+    async fn deliver(&self, publication: Publication<'_>) -> Result<bool> {
+        let session = publication.session;
+        self.publish("local_published_pending_nas", Some(session), None);
+        let result = async {
+            let client = Client::direct(self.files.owner())
+                .via_pair(
+                    "trove",
+                    &self.config.space.workspace_id,
+                    &self.config.pairing_id,
+                )
+                .await?;
+            let result = self.deliver_to(publication, &client).await;
+            client.close().await;
+            result
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(false),
+            Err(Error::Connect(error)) => {
+                if !self.stop.is_cancelled() {
+                    self.publish(
+                        "local_published_pending_nas",
+                        Some(session),
+                        Some(category(error.code)),
+                    );
+                }
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn deliver_to(&self, publication: Publication<'_>, client: &Client) -> Result<()> {
+        let Publication {
+            origin,
+            session,
+            receipt,
+            epoch,
+            applied,
+        } = publication;
         let request = Request {
             source: self.config.source.clone(),
             target: peer::identify(client, &self.config.space, &self.config.target_node_id).await?,
-            space: page.space.clone(),
-            mount_id: page.mount_id.clone(),
+            space: self.config.space.clone(),
+            mount_id: self.config.mount_id.clone(),
             session_id: session.into(),
-            receipt: Receipt {
-                operation_id: receipt.operation_id.clone(),
-                canonical_item_id: receipt.canonical_item_id.clone(),
-                file: receipt.file.clone(),
-                catalog_revision: receipt.catalog_revision,
-            },
-            source_epoch: page.source_epoch.clone(),
-            required_applied: page.required_applied.clone(),
+            receipt: receipt.into(),
+            source_epoch: epoch.to_owned(),
+            required_applied: applied.clone(),
         };
         request.validate()?;
         let rpc = ReceiverClient::new(client.clone())?;
@@ -273,12 +333,20 @@ impl Worker {
                     }
                     // This is the only ACK transition. Preserve all four receipt fields.
                     // Once admitted, await it through cancellation/observer drop.
-                    self.files
-                        .acknowledge_writeback(session.into(), receipt.clone())
-                        .await?;
+                    match origin {
+                        Origin::Mount => {
+                            self.files
+                                .acknowledge_writeback(session.into(), receipt.clone())
+                                .await?
+                        }
+                        Origin::Capture => {
+                            self.captures
+                                .acknowledge_capture_writeback(&request.space, session, receipt)
+                                .await?
+                        }
+                    }
                     self.observations.acknowledged(&ready);
                     self.publish("nas_confirmed", Some(session), None);
-                    // Retirement is a separate next-sweep writeback operation with its own pin gate.
                     return Ok(());
                 }
             }

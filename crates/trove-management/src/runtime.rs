@@ -4,6 +4,7 @@ mod subscriptions;
 pub use scans::ScanExecution;
 mod browser_credentials;
 mod capture;
+pub use capture::CaptureWritebackPage;
 mod controls;
 mod dispatch;
 pub(crate) mod execution;

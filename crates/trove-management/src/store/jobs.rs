@@ -13,6 +13,30 @@ pub(crate) struct Binding {
     pub association_id: Option<String>,
     pub request: SubmitJob,
     pub placement: Option<crate::placement::PlacementSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_writeback: Option<CaptureWriteback>,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaptureWriteback {
+    AwaitingPublication,
+    Published {
+        receipt: weft_mount_catalog::FileReceipt,
+        acknowledged: bool,
+    },
+}
+
+impl CaptureWriteback {
+    pub(crate) const PENDING: &'static str = "capture_pending";
+    pub(crate) fn phase(&self) -> &'static str {
+        match self {
+            Self::Published {
+                acknowledged: true, ..
+            } => "capture_acknowledged",
+            _ => Self::PENDING,
+        }
+    }
 }
 fn anonymous_start(command_id: &str, provider: &str) -> Start {
     Start {
@@ -166,6 +190,7 @@ impl ManagementStore {
                 source_revision: revision,
                 association_id: submit.association_id,
                 placement: None,
+                capture_writeback: None,
                 request: SubmitJob {
                     key,
                     incremental: None,
@@ -240,6 +265,16 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::NotFound)?;
             let mut binding = binding_projection::decode(&row)?;
+            // A one-shot capture cannot start a new provider attempt with ordinary selectors.
+            // Replaying a terminal job only observes its already committed result.
+            if binding.capture_writeback.is_some() && !captured {
+                let job =
+                    weft_ingest::JobStore::query_connection(&tx, &binding.request.key).await?;
+                return match job.state() {
+                    weft_ingest::JobState::Completed | weft_ingest::JobState::Cancelled => Ok(()),
+                    _ => Err(Error::Conflict),
+                };
+            }
             weft_ingest::jobs::JobStore::resume_by_user_in_transaction(&tx, &binding.request.key)
                 .await?;
             if binding.recovery_start == selectors {

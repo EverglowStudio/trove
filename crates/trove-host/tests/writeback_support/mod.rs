@@ -69,31 +69,7 @@ impl Fixture {
             .await
             .unwrap();
         let item = created.created_items["file"].clone();
-        let options = MountOptions {
-            filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into())
-                .expect("fixed filesystem type"),
-            catalog: weft_mount_catalog::MountConfig {
-                mount_id: support::id(),
-                space: support::space(),
-                root_item_id: created.created_items["root"].clone(),
-                max_realized_entries: 128,
-            },
-            cache: weft_file_cache::CacheLimits {
-                disk_bytes: 8 * 1024 * 1024,
-                resident_bytes: 4 * 1024 * 1024,
-                blocks: 32,
-            },
-            writeback: weft_writeback::Limits {
-                max_dirty_bytes: 32 * 1024 * 1024,
-                max_sessions: 16,
-                max_operations_per_session: 128,
-            },
-            uid: nix::unistd::geteuid().as_raw(),
-            gid: nix::unistd::getegid().as_raw(),
-            volume_name: "P19 writeback contract".into(),
-            remote: None,
-            derived_namespace: None,
-        };
+        let options = mount_options(created.created_items["root"].clone());
         // Real FileHost layout/catalog/writeback startup, without claiming an OS mount.
         host.files()
             .initialize_mount(options.clone())
@@ -229,13 +205,36 @@ impl Fixture {
             session_id: row.request.session_id.clone(),
             source_epoch: page.source_epoch,
             required_applied: page.required_applied,
-            receipt: writeback::types::Receipt {
-                operation_id: receipt.operation_id,
-                canonical_item_id: receipt.canonical_item_id,
-                file: receipt.file,
-                catalog_revision: receipt.catalog_revision,
-            },
+            receipt: (&receipt).into(),
         }
+    }
+}
+
+pub fn mount_options(root_item_id: String) -> MountOptions {
+    MountOptions {
+        filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into())
+            .expect("fixed filesystem type"),
+        catalog: weft_mount_catalog::MountConfig {
+            mount_id: support::id(),
+            space: support::space(),
+            root_item_id: root_item_id,
+            max_realized_entries: 128,
+        },
+        cache: weft_file_cache::CacheLimits {
+            disk_bytes: 8 * 1024 * 1024,
+            resident_bytes: 4 * 1024 * 1024,
+            blocks: 32,
+        },
+        writeback: weft_writeback::Limits {
+            max_dirty_bytes: 32 * 1024 * 1024,
+            max_sessions: 16,
+            max_operations_per_session: 128,
+        },
+        uid: nix::unistd::geteuid().as_raw(),
+        gid: nix::unistd::getegid().as_raw(),
+        volume_name: "P19 writeback contract".into(),
+        remote: None,
+        derived_namespace: None,
     }
 }
 

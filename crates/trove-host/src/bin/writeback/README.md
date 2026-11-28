@@ -4,7 +4,7 @@ This product composition reuses writeback publication/receipt/ACK/retire, FileHo
 owned public gates, Owner Pair/metadata synchronization/PeerService, ManagedFiles and authenticated
 FileService/FileHttp. It has no SQL, business publisher, second transfer protocol,
 shared database file or persisted receiver receipt. The NAS role never opens the
-Mac's writeback schema. Source is prepared; compilation and all execution are central.
+Mac's writeback schema.
 
 ## Evidence flow
 
@@ -35,6 +35,33 @@ Mac's writeback schema. Source is prepared; compilation and all execution are ce
    then awaits `acknowledge_writeback(session, original_receipt)`. A later sweep
    calls the existing retire gate. V1 and V2 are independent acknowledgements,
    including consecutive local publications while NAS was offline.
+
+### One-time browser captures
+
+The local Mac browser provider enrolls its one-file Job in the Management binding
+before receiving the ephemeral capture context. When ingest publishes the file,
+Management retains the original target's Item, object revision, hash, size, media
+type and Item batch UUID. When publication produces no new Item batch, the
+receipt uses the capture command UUID. The command is also the Writeback session ID.
+The pending binding protects the original hash through the file release gate,
+including after Job compaction and subsequent edits to the Item.
+
+The configured Mac coordinator sweeps these bindings alongside mount sessions.
+It recovers an interrupted handoff from the Job's original target, samples the
+local Owner fence after reading the receipt, and sends the same ReceivePublished
+request as a mount publication. Matching Ready evidence and the final peer probe
+allow an exact, idempotent acknowledgement on the binding. This removes the
+capture's retention obligation and leaves byte reclamation to the usual release
+checks. ReadAcknowledgements exposes the verified receipt.
+
+The `capture::captured_publication_replays_through_writeback_after_a_lost_nas_reply`
+case in `writeback_contract` runs with the `nas` feature. Supply a fresh
+`TROVE_TEST_DATABASE_URL_FILE`, the production browser plugin's
+`TROVE_BROWSER_BIN`, `TROVE_BROWSER_SHA256` and `TROVE_BROWSER_ARTIFACT`,
+and `TROVE_BROWSER_TEST_PACKAGE` pointing to the web package with Playwright.
+The test runs the extension scanner in a fresh Chrome profile, posts the
+captured envelope through the loopback helper, then reads the original bytes
+on both peers after compaction, Item replacement, a discarded reply and restart.
 
 ## Capacity, failures and ownership
 

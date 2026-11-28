@@ -1,6 +1,4 @@
-//! Direct input admission against the real Store and persisted Binding.
-//! No plugin, RouteLease or successful ingest is simulated here. The existing
-//! browser_capture_product_contract and close_contract cover owned execution.
+//! Direct input admission and publication recovery against the real local stores.
 use super::*;
 use trove_browser_contract::{CapturedMedia, CapturedPage, ScopedHeaders};
 use weft_ingest::jobs::SourceTarget;
@@ -280,6 +278,127 @@ async fn matching_provider_checks_the_real_source_and_persisted_binding() {
             .await
             .unwrap();
     }
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_handoff() {
+    use weft_core::files::FileStore;
+    use weft_ingest::jobs::{JobStore, publish_job_target};
+    use weft_storage::items::ItemFile;
+
+    let temp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", temp.path().join("library.sqlite").display());
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let source = source(&store, &capture("browser"));
+    put_source(&store, &source, 0).await;
+    let path = temp.path().join("media");
+    std::fs::write(&path, b"same media across captures").unwrap();
+    let cas = FileStore::open(temp.path().join("cas")).unwrap();
+    let manifest = cas.import_file(path).unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "application/octet-stream".into(),
+    };
+    let target = SourceTarget {
+        id: source.remote_id.clone(),
+        name: source.entry_name.clone(),
+        version: "v1".into(),
+        size: Some(file.size),
+        directory: false,
+    };
+    let jobs = JobStore::new(&platform);
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let binding = bind(&store, &source).await;
+        store.enroll_capture_writeback(&binding).await.unwrap();
+        let key = &binding.request.key;
+        let claim = jobs
+            .claim(key, &store.node_id, "capture-fixture", 60_000)
+            .await
+            .unwrap();
+        let root = jobs.record_root(&claim, target.clone()).await.unwrap().key;
+        jobs.pin_publication(&claim, &root).await.unwrap();
+        let stage = format!("{}.part", id());
+        jobs.start_staging(&claim, &root, &stage).await.unwrap();
+        jobs.progress(&claim, &root, &stage, file.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &root, Some(file.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&claim, &root, &file.hash, file.size)
+            .await
+            .unwrap();
+        let published = publish_job_target(&platform, &claim, &root).await.unwrap();
+        let operation_id = if expected.is_empty() {
+            published.item_receipt.unwrap().batch_id
+        } else {
+            assert!(published.item_receipt.is_none());
+            key.command_id.clone()
+        };
+        expected.push((
+            key.command_id.clone(),
+            weft_mount_catalog::FileReceipt {
+                operation_id,
+                canonical_item_id: published.object.item_id,
+                catalog_revision: published.object.revision,
+                file: file.clone(),
+            },
+        ));
+        jobs.complete(&claim).await.unwrap();
+    }
+    assert_eq!(
+        expected[0].1.canonical_item_id,
+        expected[1].1.canonical_item_id
+    );
+    assert_eq!(
+        expected[0].1.catalog_revision,
+        expected[1].1.catalog_revision
+    );
+    drop(jobs);
+    drop(store);
+    platform.close().await.unwrap();
+
+    // No capture completion callback ran. Recover using only the durable binding and target.
+    let platform = Store::open_existing(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let space = weft_storage::items::ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: source.workspace_id,
+    };
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    let page = store
+        .pending_capture_writebacks(&space, "", 1)
+        .await
+        .unwrap();
+    assert_eq!(page.entries, expected[..1]);
+    let next = store
+        .pending_capture_writebacks(&space, &page.next.unwrap(), 1)
+        .await
+        .unwrap();
+    assert_eq!(next.entries, expected[1..]);
+    assert!(matches!(
+        store
+            .acknowledge_capture_writeback(&space, &expected[0].0, &expected[1].1)
+            .await,
+        Err(Error::Conflict)
+    ));
+    store
+        .acknowledge_capture_writeback(&space, &expected[0].0, &expected[0].1)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .pending_capture_writebacks(&space, "", 128)
+            .await
+            .unwrap()
+            .entries,
+        expected[1..]
+    );
     drop(store);
     platform.close().await.unwrap();
 }

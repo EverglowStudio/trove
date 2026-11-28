@@ -1,7 +1,7 @@
 use super::{PlacementKey, PlacementSnapshot, PublishedFile};
 use crate::{
     Error, ManagementStore, Result,
-    store::{binding_projection, entities::binding},
+    store::{CaptureWriteback, binding_projection, entities::binding},
 };
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -67,6 +67,11 @@ impl ManagementStore {
         };
         let rows = binding::Entity::find()
             .filter(column.eq(hash))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(binding::Column::ReleasePhase.is_null())
+                    .add(binding::Column::ReleasePhase.ne(CaptureWriteback::PENDING)),
+            )
             .order_by_asc(binding::Column::CommandId)
             .limit(u64::from(limit) + 1)
             .all(tx)

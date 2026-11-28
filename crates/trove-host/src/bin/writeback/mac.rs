@@ -139,7 +139,7 @@ impl MacRole {
             return Err(mismatch());
         }
         let coordinator = Coordinator::start(
-            self.services.host.files(),
+            &self.services.host,
             coordinator::Config {
                 source: self.services.identity.clone(),
                 target_node_id: self.services.config.expected_nas_node_id.clone(),

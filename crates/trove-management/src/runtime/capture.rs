@@ -6,6 +6,9 @@ use trove_browser_contract::{Capture, encode_ingest_context, media_id, unix_ms};
 use weft_plugin_host::Attempt;
 use weft_route::{AcquireRoute, RouteError, RoutePermit, RouteSelection};
 
+mod writeback;
+pub use writeback::CaptureWritebackPage;
+
 // No Debug and no serialized product record: these fields contain upstream
 // authorization material, not node Account credentials or durable job input.
 pub(super) struct Input {
@@ -119,6 +122,13 @@ struct Preparation {
 }
 
 impl Preparation {
+    fn writeback(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.store.connection.get_database_backend() == sea_orm::DbBackend::Sqlite
+            && self.input.capture.provider == "browser"
+            && self.binding.association_id.is_none()
+    }
+
     fn callback(self: &Arc<Self>) -> weft_ingest::ContextPreparation {
         let retained = self.clone();
         Arc::new(move |attempt, stopped| {
@@ -184,6 +194,11 @@ impl Preparation {
             encode_ingest_context(&self.input.capture, &lease, now()?).map_err(contract_error)?;
         if bytes.len() > store::MAX_CONTEXT_BYTES {
             return Err(Error::Capacity);
+        }
+        // Enroll the validated first attempt before the provider receives any input.
+        // A process exit immediately after publication is recoverable from the Job target.
+        if self.writeback() {
+            self.store.enroll_capture_writeback(&self.binding).await?;
         }
         current(attempt, stopped)?;
         Ok(bytes)
@@ -349,7 +364,17 @@ pub(super) async fn execute(
         Some(permit) => permit.release().await.map_err(Error::from),
         None => Ok(()),
     };
-    Error::combine(running, release)
+    let result = Error::combine(running, release);
+    if retained.writeback() {
+        // Freeze the proof before a joined Job can be compacted. The coordinator
+        // also reconciles the admission marker after an interrupted publication.
+        let frozen = retained
+            .store
+            .freeze_capture_writeback(&binding.request.key.command_id)
+            .await;
+        return Error::combine(result, frozen.map(|_| ()));
+    }
+    result
 }
 
 async fn cancel_join(

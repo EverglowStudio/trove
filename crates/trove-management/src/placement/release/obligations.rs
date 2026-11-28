@@ -30,7 +30,11 @@ pub(super) async fn check(
     if artifact.original.file.hash == file.file.hash && artifact.original != *file {
         return Err(Refusal::SharedReference.error());
     }
-    if weft_mount_catalog::CatalogStore::derived_file_in_use(tx, &file.file.hash).await? {
+    if weft_mount_catalog::CatalogStore::derived_file_in_use(tx, &file.file.hash).await?
+        || store
+            .capture_retains_file_in_transaction(tx, &file.file.hash)
+            .await?
+    {
         return Err(Refusal::LocalRetention.error());
     }
     let items = Store::item_file_obligations_in_transaction(tx, &file.file.hash, OBLIGATION_LIMIT)

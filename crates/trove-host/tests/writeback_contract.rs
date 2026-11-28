@@ -1,5 +1,9 @@
 #![cfg(all(target_os = "macos", feature = "nas"))]
 //! Direct real writeback/FileHost and PostgreSQL/metadata synchronization/TLS/CAS contracts, not FSKit evidence.
+#[allow(dead_code)]
+mod browser_capture_support;
+#[path = "writeback_support/capture.rs"]
+mod capture;
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
 #[path = "writeback_support/mod.rs"]
