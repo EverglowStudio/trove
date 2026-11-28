@@ -563,6 +563,7 @@ impl ManagementStore {
                     association_id: None,
                     request: request.clone(),
                     placement: None,
+                    capture_writeback: None,
                 };
                 let mut row = binding::ActiveModel {
                     command_id: Set(command.clone()),
