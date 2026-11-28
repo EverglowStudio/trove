@@ -929,13 +929,14 @@ async fn explicit_node_and_pool_choices_do_not_fall_back_to_direct() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saturated_route_queue_obeys_thirty_second_query_deadline_without_sdk_action() {
-    use weft_route::{AcquireRoute, MAX_PLUGIN_LEASES, RouteSelection};
+    use std::collections::BTreeSet;
+    use weft_route::{AcquireRoute, RouteSelection};
 
-    assert_eq!(MAX_PLUGIN_LEASES, 2);
     let h = Harness::open().await;
+    let capacity = h.host.capacity().per_provider();
     let before = changes(&h).await;
     let mut held = Vec::new();
-    for slot in 0..MAX_PLUGIN_LEASES {
+    for slot in 0..capacity {
         held.push(
             bounded(h.routes.acquire(
                 AcquireRoute {
@@ -954,11 +955,12 @@ async fn saturated_route_queue_obeys_thirty_second_query_deadline_without_sdk_ac
         .iter()
         .map(|permit| (permit.lease().clone(), permit.cancellation()))
         .collect();
-    assert_ne!(leases[0].0.lease_id, leases[1].0.lease_id);
-    support::route_counts(&h, 2, 0).await;
+    let ids: BTreeSet<_> = leases.iter().map(|(lease, _)| &lease.lease_id).collect();
+    assert_eq!(ids.len(), capacity);
+    support::route_counts(&h, capacity, 0).await;
 
     let input = input(UNUSED_URL);
-    // Keep both permits until the query completes. Only the production
+    // Keep every permit until the query completes. Only the production
     // deadline may remove the queued acquisition; no simulated clock is used.
     let started = std::time::Instant::now();
     let outer_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
@@ -967,7 +969,7 @@ async fn saturated_route_queue_obeys_thirty_second_query_deadline_without_sdk_ac
         tokio::select! {
             event = h.events.accept() => panic!("Action ran while routes were saturated: {event:?}"),
             result = &mut task => panic!("query ended before entering the route queue: {result:?}"),
-            _ = support::route_counts(&h, 2, 1) => {},
+            _ = support::route_counts(&h, capacity, 1) => {},
         }
     })
     .await;
@@ -991,7 +993,7 @@ async fn saturated_route_queue_obeys_thirty_second_query_deadline_without_sdk_ac
         Error::Plugin(weft_plugin_host::Error::Timeout)
     ));
     assert_eq!(failure.connect_error().code, ErrorCode::DeadlineExceeded);
-    support::route_counts(&h, 2, 0).await;
+    support::route_counts(&h, capacity, 0).await;
 
     let cancelled = bounded(h.management.cancel_page_metadata_query(input.command_id))
         .await
