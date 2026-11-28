@@ -758,7 +758,7 @@ async fn explicit_cancel_drains_provider_and_prevents_publication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied() {
+async fn queued_job_cancel_finishes_while_all_provider_slots_stay_occupied() {
     let h = Harness::open().await;
     let source = source("blocked", h.platform.identity().await.unwrap());
     h.management
@@ -767,7 +767,8 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
         .await
         .unwrap();
     let mut running = Vec::new();
-    for _ in 0..2 {
+    let capacity = h.host.capacity().per_provider();
+    for _ in 0..capacity {
         let request = submit(&source);
         h.management.submit(request.clone()).await.unwrap();
         let execution = h
@@ -781,7 +782,7 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
             .unwrap();
         running.push((request.command_id, execution));
     }
-    route_counts(&h, 2, 0).await;
+    route_counts(&h, capacity, 0).await;
     let request = submit(&source);
     h.management.submit(request.clone()).await.unwrap();
     let execution = h
@@ -789,7 +790,7 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
         .start(start(&request.command_id))
         .await
         .unwrap();
-    route_counts(&h, 2, 0).await;
+    route_counts(&h, capacity, 0).await;
     // The plugin limit holds this job before its durable claim or route request.
     let queued = h.management.job(&request.command_id).await.unwrap();
     assert_eq!(queued.state, "pending");
@@ -827,7 +828,7 @@ async fn queued_job_cancel_finishes_while_two_real_provider_slots_stay_occupied(
         cancelled,
         h.management.cancel(&request.command_id).await.unwrap()
     );
-    route_counts(&h, 2, 0).await;
+    route_counts(&h, capacity, 0).await;
     for (id, execution) in &running {
         assert!(execution.wait().now_or_never().is_none());
         assert_eq!(h.management.job(id).await.unwrap().state, "running");
