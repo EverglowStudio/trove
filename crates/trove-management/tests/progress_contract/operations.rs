@@ -435,14 +435,14 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
     let mut failure_id = None;
     for (sub, (id, target)) in digest.subscriptions.iter().zip(&items) {
         assert_eq!(&sub.subscription_id, id);
+        let key = SubscriptionKey {
+            workspace_id: "operations".into(),
+            item_id: id.clone(),
+            ..Default::default()
+        };
         let history = client
             .list_subscription_runs(SubscriptionHistoryRequest {
-                key: Some(SubscriptionKey {
-                    workspace_id: "operations".into(),
-                    item_id: id.clone(),
-                    ..Default::default()
-                })
-                .into(),
+                key: Some(key.clone()).into(),
                 ..Default::default()
             })
             .await
@@ -451,16 +451,24 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
         let [run] = history.runs.as_slice() else {
             panic!("one run for this backfill")
         };
-        assert!(run.finished_at_ms.is_some());
         assert_eq!(sub.last_run_at_ms, Some(run.started_at_ms));
         assert_eq!(sub.last_error, run.error);
         let phase = if *target == EMPTY_RANGE_TARGET {
+            assert_eq!(run.state, "completed");
             assert_eq!((sub.backfill_pending, sub.backfill_completed), (0, 1));
             assert!(!sub.paused_for_credentials);
             assert!(sub.next_run_at_ms.unwrap() > run.finished_at_ms.unwrap());
             assert!(sub.last_error.is_none());
             TaskPhase::Done
         } else {
+            assert_eq!(run.state, "failed");
+            assert!(run.finished_at_ms.is_none());
+            let entry = client.get_subscription(key).await.unwrap().into_owned();
+            assert_eq!(
+                entry.runtime.active_command_id.as_deref(),
+                Some(run.command_id.as_str())
+            );
+            assert_eq!(entry.runtime.checkpoint, run.previous_checkpoint);
             assert_eq!((sub.backfill_pending, sub.backfill_completed), (1, 0));
             assert!(sub.paused_for_credentials);
             assert!(sub.next_run_at_ms.is_none());
