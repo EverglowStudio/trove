@@ -545,6 +545,100 @@ message RouteImport { string subscription_id = 1; string url = 2; bytes content 
 message LogFilter { string filter = 1; }
 message LogStatus { string state = 1; uint64 dropped = 2; uint64 oversized = 3; uint64 io_errors = 4; }
 
+// An empty page cursor starts at the oldest retained complete record. Both time
+// bounds are inclusive and level is an exact match. All supplied filters AND.
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;
+  LOG_LEVEL_DEBUG = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_WARN = 4;
+  LOG_LEVEL_ERROR = 5;
+}
+message HostLogFilter {
+  optional int64 since_ms = 1;
+  optional int64 until_ms = 2;
+  optional LogLevel level = 3;
+  optional string provider_id = 4;
+  optional string subscription_id = 5;
+  optional string job_id = 6;
+}
+message QueryLogsRequest { HostLogFilter filter = 1; string after = 2; uint32 limit = 3; }
+message TailLogsRequest { HostLogFilter filter = 1; string after = 2; }
+// The cursor is exclusive and opaque. Empty tail cursor follows new appends.
+// A cursor outside retention fails explicitly; it never restarts at the head.
+message HostLogEntry {
+  string cursor = 1;
+  int64 timestamp_ms = 2;
+  LogLevel level = 3;
+  string component = 4; // Fixed host categories; unrecognized targets are "other".
+  optional string provider_id = 5;
+  optional string subscription_id = 6;
+  optional string job_id = 7;
+  optional string error_id = 8;
+  optional TaskErrorCode error_code = 9;
+  optional TaskPhase phase = 10;
+  optional uint64 received_bytes = 11;
+}
+message LogPage { repeated HostLogEntry entries = 1; string next = 2; }
+
+// Zero limits select the default (32); explicit limits must be at most 128.
+// Both cursors are exclusive canonical UUIDs.
+message StatusDigestRequest {
+  string after_subscription = 1;
+  string after_account = 2;
+  uint32 limit = 3;
+}
+message SubscriptionRunDigest {
+  string subscription_id = 1;
+  string provider_id = 2;
+  optional int64 last_run_at_ms = 3;
+  optional int64 next_run_at_ms = 4;
+  optional TaskErrorCode last_error = 5;
+  bool paused_for_credentials = 6;
+  uint64 backfill_pending = 7;
+  uint64 backfill_completed = 8;
+}
+message CredentialDigest {
+  string account_id = 1;
+  CredentialStatus status = 2;
+}
+message WorkloadDigest {
+  uint64 active_jobs = 1;
+  uint64 queued_jobs = 2;
+  uint64 registered_providers = 3;
+  // Sum of the mean writer-received bytes/second of active ingest attempts.
+  double received_bytes_per_second = 4;
+}
+message RouteDigest {
+  uint64 generation = 1;
+  bool direct_enabled = 2;
+  uint64 enabled_nodes = 3;
+  uint64 total_nodes = 4;
+  uint64 active_leases = 5;
+  uint64 queued_leases = 6;
+  bool closed = 7;
+  bool failed = 8;
+}
+message HostStorageDigest {
+  uint64 database_bytes = 1;
+  // Unique content bytes recorded Ready on this node (excludes staging/metadata).
+  uint64 cas_ready_bytes = 2;
+  optional uint64 cas_volume_available_bytes = 3;
+  optional uint64 cas_volume_total_bytes = 4;
+  optional double load_one_minute = 5;
+}
+message StatusDigest {
+  WorkloadDigest workload = 1;
+  RouteDigest routes = 2;
+  HostStorageDigest storage = 3;
+  repeated CredentialDigest credentials = 4;
+  string next_account = 5;
+  repeated SubscriptionRunDigest subscriptions = 6;
+  string next_subscription = 7;
+  bool subscription_runtime_available = 8;
+}
+
 // Preparing observes and verifies a window; only CommitScan advances its heads.
 // The caller explicitly opts into back-number. Omitting it preserves that head.
 // Message fragments for trove.management.v1; assembled into the existing service.
@@ -693,6 +787,9 @@ service ManagementService {
   rpc ImportRoutes(RouteImport) returns (Empty);
   rpc SetLogFilter(LogFilter) returns (LogStatus);
   rpc GetLogStatus(Empty) returns (LogStatus);
+  rpc GetStatusDigest(StatusDigestRequest) returns (StatusDigest);
+  rpc QueryLogs(QueryLogsRequest) returns (LogPage);
+  rpc TailLogs(TailLogsRequest) returns (stream HostLogEntry);
   rpc PrepareScan(ScanPrepare) returns (ScanReceipt);
   rpc GetScan(ScanId) returns (ScanReceipt);
   rpc GetScanPublication(ScanPublicationQuery) returns (ScanPublication);
