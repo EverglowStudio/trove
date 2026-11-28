@@ -195,7 +195,7 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
                 || value.request.plugin_id != source.provider
                 || value.request.source != source.remote_id
                 || value.request.target_node != source.execution_node_id
-                || value.request.publication_scope != jobs::publication_scope(&source)?
+                || value.request.publication_scope != jobs::publication_scope(&source.id, &source.provider, &source.workspace_id, &value.request.target_node)?
                 || (value.placement.is_none() && value.request.expected_root.is_some())
             {
                 return Err(Error::Schema);

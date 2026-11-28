@@ -428,6 +428,13 @@ impl Harness {
         database: Option<String>,
         completion: Option<weft_ingest::CompletionObserver>,
     ) -> Self {
+        Self::database_with_budget(database, completion, weft_ingest::jobs::JobBudget::default()).await
+    }
+    pub async fn database_with_budget(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+        budget: weft_ingest::jobs::JobBudget,
+    ) -> Self {
         // Keep UDS paths below macOS sockaddr_un's limit.
         let root = tempfile::Builder::new()
             .prefix("p17-")
@@ -436,7 +443,7 @@ impl Harness {
         let url =
             database.unwrap_or_else(|| format!("sqlite:{}", root.path().join("data.db").display()));
         let platform = Arc::new(Store::open(&url).await.unwrap());
-        let mut store = ManagementStore::open(&platform).await.unwrap();
+        let mut store = ManagementStore::open_with_job_budget(&platform, budget).await.unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
         store.attach_owner(&route_owner);
         let routes = weft_route::attach_routes(&route_owner, None).await.unwrap();
@@ -467,6 +474,7 @@ impl Harness {
             .await
             .unwrap(),
         });
+        ingest.jobs().set_job_budget(budget);
         let host = Arc::new(Host::new());
         let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
         let events_path = root.path().join("events.sock");

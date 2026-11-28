@@ -31,14 +31,19 @@ fn anonymous_start(command_id: &str, provider: &str) -> Start {
     }
 }
 
-pub(super) fn publication_scope(source: &Source) -> Result<String> {
+pub(crate) fn publication_scope(
+    source_id: &str,
+    provider: &str,
+    workspace: &str,
+    publication_node_id: &str,
+) -> Result<String> {
     Ok(blake3::hash(&encode(&(
-        "trove.management-file.scope.v1",
-        &source.id,
-        &source.provider,
-        &source.execution_node_id,
+        "trove.management-file.scope.v2",
+        source_id,
+        provider,
+        publication_node_id,
         "trove",
-        &source.workspace_id,
+        workspace,
     ))?)
     .to_hex()
     .to_string())
@@ -126,10 +131,8 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
-            use sea_orm::PaginatorTrait;
-            if binding::Entity::find().count(&tx).await? >= u64::from(self.job_budget.max_jobs()) {
-                return Err(Error::Capacity);
-            }
+            // The platform reserves quota in this binding transaction and releases
+            // it only in the final compaction transaction. Retain the binding for replay.
             if !source.enabled {
                 return Err(Error::Disabled);
             }
@@ -149,7 +152,7 @@ impl ManagementStore {
                     return Err(Error::Disabled);
                 }
             }
-            let publication_scope = publication_scope(&source)?;
+            let publication_scope = publication_scope(&source.id, &source.provider, &source.workspace_id, &self.node_id)?;
             let mut binding = Binding {
                 start_on_submit,
                 recovery_start: start_on_submit

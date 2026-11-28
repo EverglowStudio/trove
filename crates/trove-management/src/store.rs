@@ -114,7 +114,7 @@ impl ManagementStore {
         Self::open_with_job_budget(store, JobBudget::default()).await
     }
 
-    /// Bound retained immutable file intents, including completed jobs.
+    /// Bound full and compacting jobs. Compacted command receipts remain replayable.
     /// The host must give its ingest JobStore the same admission budget.
     /// Existing bindings remain replayable even when a smaller budget is selected.
     pub async fn open_with_job_budget(
