@@ -353,6 +353,9 @@ impl<'a> Node<'a> {
                     E::Closed => Leaf(Cause::plain("ingest.closed")),
                     E::Cancelled => Leaf(Cause::plain("ingest.cancelled")),
                     E::Capacity => Leaf(Cause::plain("ingest.capacity")),
+                    E::DownloadAdmission(error) => {
+                        Leaf(Cause::connect("ingest.download_admission", error.code))
+                    }
                     E::Invalid(_) => Leaf(Cause::plain("ingest.invalid")),
                     E::SourceChanged => Leaf(Cause::plain("ingest.source_changed")),
                     E::Job(error) => Next(Self::Job(error)),

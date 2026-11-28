@@ -213,7 +213,10 @@ impl Error {
                     Self::Plugin(error.clone()).code()
                 }
             },
-            Self::Ingest(weft_ingest::Error::ContextPreparation(error)) => error.code,
+            Self::Ingest(
+                weft_ingest::Error::ContextPreparation(error)
+                | weft_ingest::Error::DownloadAdmission(error),
+            ) => error.code,
             Self::Invalid(_) => C::InvalidArgument,
             Self::LogCursorExpired => C::OutOfRange,
             Self::LogCorrupt => C::DataLoss,
