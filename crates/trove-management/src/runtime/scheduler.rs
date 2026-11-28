@@ -475,15 +475,17 @@ impl Management {
             }
             for file in files {
                 let receipt = file.publication.ok_or(Error::Schema)?;
-                library
-                    .catalog()
-                    .project_publication(
-                        &job.request.plugin_id,
-                        &receipt.object.item_id,
-                        &file.source.public_metadata,
-                    )
-                    .await
-                    .map_err(super::subscriptions::catalog_error)?;
+                if !file.source.public_metadata.is_empty() {
+                    library
+                        .catalog()
+                        .project_publication(
+                            &job.request.plugin_id,
+                            &receipt.object.item_id,
+                            &file.source.public_metadata,
+                        )
+                        .await
+                        .map_err(super::subscriptions::catalog_error)?;
+                }
                 self.ingest.jobs().mark_projected(key, &file.key).await?;
             }
         }
