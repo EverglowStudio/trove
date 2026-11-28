@@ -1,6 +1,5 @@
 use super::*;
 use sea_orm::sea_query::{Alias, Asterisk, Func, Query, SelectStatement};
-use sea_orm::{AccessMode, IsolationLevel, TransactionTrait};
 
 impl ManagementStore {
     pub(crate) async fn credential_digests(
@@ -8,15 +7,11 @@ impl ManagementStore {
         after: &str,
         limit: u32,
     ) -> Result<(Vec<CredentialDigest>, String)> {
-        let pg = self.connection.get_database_backend() == DbBackend::Postgres;
-        let tx = self
-            .connection
-            .begin_with_config(
-                pg.then_some(IsolationLevel::RepeatableRead),
-                pg.then_some(AccessMode::ReadOnly),
-            )
-            .await?;
+        // The credential progress projection locks each private scope. Acquire
+        // the same outer fences and in the same order as credential_state.
+        let tx = self.begin().await?;
         let result = async {
+            Self::lock(&tx).await?;
             let ids = rows::Entity::find()
                 .select_only()
                 .column(rows::Column::Id)

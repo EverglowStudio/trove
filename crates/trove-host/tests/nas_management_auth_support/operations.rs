@@ -64,6 +64,71 @@ async fn postgres_tls_operators_read_digest_and_logs_with_both_proofs() {
     );
     assert_eq!(digest.storage.cas_ready_bytes, 0);
     assert_eq!(digest.workload.active_jobs, 0);
+    let id = || uuid::Uuid::now_v7().to_string();
+    let mut accounts = [id(), id()];
+    accounts.sort();
+    for account_id in &accounts {
+        client
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::Account(
+                        Account {
+                            id: account_id.clone(),
+                            provider: "operations-fixture".into(),
+                            remote_id: account_id.clone(),
+                            label: "private account label".into(),
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .put_credential(CredentialWrite {
+            account_id: accounts[0].clone(),
+            command_id: id(),
+            context_json: br#"{"credentials":{"token":"synthetic-pg-credential"}}"#.to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut after_account = String::new();
+    for (account_id, phase) in accounts
+        .iter()
+        .zip([CredentialPhase::Ready, CredentialPhase::Missing])
+    {
+        let page = client
+            .get_status_digest(StatusDigestRequest {
+                limit: 1,
+                after_account,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        let [credential] = page.credentials.as_slice() else {
+            panic!("one account per digest page")
+        };
+        assert_eq!(&credential.account_id, account_id);
+        assert_eq!(credential.status.phase, phase);
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(
+            !json.contains("private account label") && !json.contains("synthetic-pg-credential")
+        );
+        after_account = page.next_account;
+        if phase == CredentialPhase::Ready {
+            assert_eq!(&after_account, account_id);
+        }
+    }
+    assert!(after_account.is_empty());
     assert_eq!(
         client
             .get_browser_watch_live_status(Empty::default())
