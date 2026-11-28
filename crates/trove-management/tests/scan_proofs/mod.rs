@@ -37,6 +37,7 @@ async fn request(store: &Store, file: Option<&ItemFile>) -> SubmitJob {
         .await
         .unwrap();
     SubmitJob {
+        incremental: None,
         key: JobKey {
             namespace: "trove".into(),
             command_id: Uuid::now_v7().to_string(),
@@ -49,6 +50,7 @@ async fn request(store: &Store, file: Option<&ItemFile>) -> SubmitJob {
         parent_item_id: Some(parent.created_items["parent"].clone()),
         source: "canonical-object".into(),
         expected_root: Some(SourceTarget {
+            public_metadata: Vec::new(),
             id: "canonical-object".into(),
             name: "stable-name".into(),
             version: "source-v1".into(),
@@ -97,7 +99,7 @@ async fn completed_target(
         .await
         .unwrap();
     if file.is_none() {
-        jobs.record_page(&claim, &target.key, &[], Vec::new(), &[])
+        jobs.record_page(&claim, &target.key, &[], Default::default())
             .await
             .unwrap();
     }

@@ -5,7 +5,7 @@ use trove_management::{
     api as common,
     placement::{FixedArtifact, PlacementKey, PublishedFile, retention::*},
 };
-use weft_ingest::jobs::{JobKey, SourceTarget, SubmitJob};
+use weft_ingest::jobs::{IncrementalDiscovery, JobKey, SourceTarget, SubmitJob};
 use weft_storage::items::{ItemFile, ItemPeerVersion, ItemSpaceKey, ItemVersion};
 
 mod artifact;
@@ -48,6 +48,7 @@ pub(crate) fn source(v: common::PublicationSourceTarget) -> Result<SourceTarget,
         version: v.version,
         size: v.size,
         directory: v.directory,
+        public_metadata: v.public_metadata,
     };
     value.validate().map_err(|_| missing())?;
     Ok(value)
@@ -64,12 +65,30 @@ pub(crate) fn publication(v: common::PublicationSubmitJob) -> Result<SubmitJob, 
         parent_item_id: v.parent_item_id,
         source: v.source,
         expected_root: v.expected_root.into_option().map(source).transpose()?,
+        incremental: v.incremental_discovery.map(incremental).transpose()?,
         name: v.name,
         max_file_bytes: v.max_file_bytes,
     };
     value.validate().map_err(|_| missing())?;
     Ok(value)
 }
+fn incremental(bytes: Vec<u8>) -> Result<IncrementalDiscovery, ConnectError> {
+    use weft_plugin_sdk::{IncrementalDiscovery as Wire, incremental_discovery::Start};
+    let wire = Wire::decode_from_slice(&bytes).map_err(|_| missing())?;
+    checked(&wire)?;
+    Ok(match wire.start {
+        None => IncrementalDiscovery::Initial,
+        Some(Start::Checkpoint(value)) => IncrementalDiscovery::Checkpoint(value),
+        Some(Start::Backfill(range)) => {
+            checked(&*range)?;
+            IncrementalDiscovery::Backfill {
+                after: range.after,
+                through: range.through,
+            }
+        }
+    })
+}
+
 fn file(v: common::PublicationFile) -> Result<ItemFile, ConnectError> {
     checked(&v)?;
     Ok(ItemFile {
@@ -106,4 +125,55 @@ fn version_wire(v: ItemVersion) -> Vec<pb::ItemPeerVersion> {
             ..Default::default()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod subscription_inputs {
+    use super::*;
+
+    #[test]
+    fn retention_roundtrips_the_original_publication_intent() {
+        let ordinary = SubmitJob {
+            key: JobKey {
+                namespace: "test".into(),
+                command_id: "command".into(),
+            },
+            publication_scope: "stable".into(),
+            target_node: "node".into(),
+            plugin_id: "fixture".into(),
+            artifact: "build".into(),
+            space: ItemSpaceKey {
+                app_id: "test".into(),
+                workspace_id: "space".into(),
+            },
+            parent_item_id: None,
+            source: "root".into(),
+            expected_root: Some(SourceTarget {
+                id: "root".into(),
+                name: "Root".into(),
+                version: "v1".into(),
+                size: None,
+                directory: true,
+                public_metadata: b"public".to_vec(),
+            }),
+            name: "Root".into(),
+            max_file_bytes: 1024,
+            incremental: None,
+        };
+        for bounds in [
+            None,
+            Some(IncrementalDiscovery::Initial),
+            Some(IncrementalDiscovery::Checkpoint(vec![3])),
+            Some(IncrementalDiscovery::Backfill {
+                after: vec![3],
+                through: vec![7],
+            }),
+        ] {
+            let submitted = SubmitJob {
+                incremental: bounds,
+                ..ordinary.clone()
+            };
+            assert_eq!(publication(submitted.clone().into()).unwrap(), submitted);
+        }
+    }
 }

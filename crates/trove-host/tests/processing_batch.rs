@@ -413,6 +413,7 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
             artifact: "batch-v1".into(),
             max_file_bytes: 4 << 20,
             expected_root: weft_ingest::jobs::SourceTarget {
+                public_metadata: Vec::new(),
                 id: remote,
                 name,
                 version: "v1".into(),

@@ -10,6 +10,7 @@ use weft_storage::{
 
 fn directory(id: &str, version: &str) -> SourceTarget {
     SourceTarget {
+        public_metadata: Vec::new(),
         id: id.into(),
         name: id.into(),
         version: version.into(),
@@ -56,17 +57,33 @@ async fn completed(
     let children: Vec<_> = (0..children)
         .map(|index| directory(&format!("child-{index:03}"), version))
         .collect();
-    jobs.record_page(&claim, &target.key, &[], Vec::new(), &children)
-        .await
-        .unwrap();
+    jobs.record_page(
+        &claim,
+        &target.key,
+        &[],
+        weft_ingest::jobs::DiscoveryPage {
+            targets: &children,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     for (index, child) in children.iter().enumerate() {
         let parent = publish_directory(store, &jobs, &claim, &child.key()).await;
         if index == 1 {
             // The first parent lives on the target. Only this second parent
             // creates an ingest placement that compaction deletes before targets.
-            jobs.record_page(&claim, &child.key(), &[], Vec::new(), &children[..1])
-                .await
-                .unwrap();
+            jobs.record_page(
+                &claim,
+                &child.key(),
+                &[],
+                weft_ingest::jobs::DiscoveryPage {
+                    targets: &children[..1],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
             let alias = weft_ingest::jobs::publish_job_placement(
                 store,
                 &claim,
@@ -78,7 +95,7 @@ async fn completed(
             assert!(alias.created);
             assert_eq!(alias.parent_item_id, parent.object.item_id);
         } else {
-            jobs.record_page(&claim, &child.key(), &[], Vec::new(), &[])
+            jobs.record_page(&claim, &child.key(), &[], Default::default())
                 .await
                 .unwrap();
         }
@@ -127,6 +144,7 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
     host.try_lock().unwrap();
     let store = super::store(&fixture).await;
     let request = SubmitJob {
+        incremental: None,
         key: JobKey {
             namespace: "p22-compaction".into(),
             command_id: uuid::Uuid::now_v7().to_string(),
@@ -163,6 +181,8 @@ async fn interrupted_compacting_recovers_original_receipt_then_check_and_run() {
         Some(proof.clone())
     );
     let receipt = CompletedJobReceipt {
+        candidate_checkpoint: original.candidate_checkpoint.clone(),
+        confirmed_skips: original.confirmed_skips,
         key: request.key.clone(),
         request_digest: original.request_digest.clone(),
         root: proof.object.reference.clone(),

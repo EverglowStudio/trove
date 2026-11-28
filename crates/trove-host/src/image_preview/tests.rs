@@ -512,6 +512,8 @@ mod receipt_contracts {
         };
         ReadyDerivation {
             job: JobSnapshot {
+                candidate_checkpoint: None,
+                confirmed_skips: 0,
                 paused_by_user: false,
                 request_digest: submitted.digest().unwrap(),
                 request: submitted,

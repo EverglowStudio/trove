@@ -29,6 +29,7 @@ impl From<j::SourceTarget> for a::PublicationSourceTarget {
             version: v.version,
             size: v.size,
             directory: v.directory,
+            public_metadata: v.public_metadata,
             ..Default::default()
         }
     }
@@ -47,6 +48,9 @@ impl From<j::SubmitJob> for a::PublicationSubmitJob {
             key: Some(v.key.into()).into(),
             space: Some(v.space.into()).into(),
             expected_root: v.expected_root.map(Into::into).into(),
+            incremental_discovery: v.incremental.as_ref().map(|bounds| {
+                buffa::Message::encode_to_vec(&weft_plugin_sdk::IncrementalDiscovery::from(bounds))
+            }),
             ..Default::default()
         }
     }
@@ -98,6 +102,8 @@ impl From<j::CompletedJobReceipt> for a::PublicationCompleted {
             request_digest: v.request_digest,
             root_item_id: v.root_item_id,
             root_object_revision: v.root_object_revision,
+            candidate_checkpoint: v.candidate_checkpoint,
+            confirmed_skips: v.confirmed_skips,
             targets: v.targets,
             placements: v.placements,
             published_files: v.published_files,
@@ -121,6 +127,7 @@ impl From<j::TargetSnapshot> for a::PublicationTarget {
             stage_name: v.stage_name,
             staged_bytes: v.staged_bytes,
             sealed: v.sealed,
+            projected: v.projected,
             source: Some(v.source.into()).into(),
             intent: v.intent.map(Into::into).into(),
             publication: v.publication.map(Into::into).into(),
@@ -216,6 +223,8 @@ impl From<j::JobSnapshot> for a::PublicationSnapshot {
             lease_until_ms: v.lease_until_ms,
             revision: v.revision,
             root_target: v.root_target,
+            candidate_checkpoint: v.candidate_checkpoint,
+            confirmed_skips: v.confirmed_skips,
             targets: v.targets,
             placements: v.placements,
             published_files: v.published_files,

@@ -48,6 +48,7 @@ async fn claims(fixture: &Fixture, count: usize) -> Vec<JobSnapshot> {
     let mut snapshots = Vec::new();
     for index in 0..count {
         let request = SubmitJob {
+            incremental: None,
             key: JobKey {
                 namespace: "p22-recovery".into(),
                 command_id: uuid::Uuid::now_v7().to_string(),

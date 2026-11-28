@@ -17,6 +17,7 @@ fn id() -> String {
 
 fn placement() -> PlacementSnapshot {
     let target = SourceTarget {
+        public_metadata: Vec::new(),
         id: "fixture-file".into(),
         name: "file.bin".into(),
         version: "v1".into(),
@@ -44,6 +45,7 @@ fn placement() -> PlacementSnapshot {
     .canonical()
     .unwrap();
     let publication = SubmitJob {
+        incremental: None,
         key: key.job.clone(),
         publication_scope: "fixture".into(),
         target_node: "execution".into(),
@@ -346,6 +348,8 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
         file: Some(file.file.clone()),
     };
     let job = JobSnapshot {
+        candidate_checkpoint: None,
+        confirmed_skips: 0,
         request: file.publication.clone(),
         request_digest: file.publication.digest().unwrap(),
         state: JobState::Completed,
@@ -362,6 +366,8 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
         failure: None,
     };
     let completed = CompletedJobReceipt {
+        candidate_checkpoint: None,
+        confirmed_skips: 0,
         key: file.publication.key.clone(),
         request_digest: job.request_digest.clone(),
         root: object.reference.clone(),
@@ -375,6 +381,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
     let row = JobTargetFileObligation {
         job: JobRecord::Full(Box::new(job.clone())),
         target: TargetSnapshot {
+            projected: false,
             key: file.target_key.clone(),
             source: file.target.clone(),
             parent_item_id: None,

@@ -585,6 +585,7 @@ message ScanSourceObjects { repeated ScanSourceObject objects = 1; }
 message IntegrationTarget {
   string id = 1; string display_name = 2; string version = 3;
   bool directory = 4; optional uint64 size = 5; bytes metadata = 6;
+  bytes public_metadata = 7;
 }
 
 service ManagementService {
@@ -819,10 +820,12 @@ message ExternalPublication { PublicationSubmitJob request = 1; ExternalReadyVer
 // These do not implement another job state machine or publish API.
 message PublicationJobKey { string namespace = 1; string command_id = 2; }
 message PublicationItemSpace { string app_id = 1; string workspace_id = 2; }
-message PublicationSourceTarget { string id = 1; string name = 2; string version = 3; optional uint64 size = 4; bool directory = 5; }
+message PublicationSourceTarget { string id = 1; string name = 2; string version = 3; optional uint64 size = 4; bool directory = 5; bytes public_metadata = 6; }
 message PublicationSubmitJob {
   PublicationJobKey key = 1; string publication_scope = 2; string target_node = 3; string plugin_id = 4; string artifact = 5;
   PublicationItemSpace space = 6; optional string parent_item_id = 7; string source = 8; PublicationSourceTarget expected_root = 9; string name = 10; uint64 max_file_bytes = 11;
+  // Encoded weft.plugin.v1.IncrementalDiscovery; present and empty starts a first run.
+  optional bytes incremental_discovery = 12;
 }
 enum PublicationJobState { PUBLICATION_JOB_STATE_UNSPECIFIED = 0; PUBLICATION_JOB_STATE_PENDING = 1; PUBLICATION_JOB_STATE_RUNNING = 2; PUBLICATION_JOB_STATE_PAUSED = 3; PUBLICATION_JOB_STATE_COMPLETED = 4; PUBLICATION_JOB_STATE_CANCELLED = 5; PUBLICATION_JOB_STATE_FAILED = 6; }
 enum PublicationFailureKind { PUBLICATION_FAILURE_KIND_UNSPECIFIED = 0; PUBLICATION_FAILURE_KIND_AUTHENTICATION = 1; PUBLICATION_FAILURE_KIND_ROUTE = 2; PUBLICATION_FAILURE_KIND_PROVIDER = 3; PUBLICATION_FAILURE_KIND_PROTOCOL = 4; PUBLICATION_FAILURE_KIND_SOURCE_CHANGED = 5; PUBLICATION_FAILURE_KIND_DISK = 6; PUBLICATION_FAILURE_KIND_DATABASE = 7; PUBLICATION_FAILURE_KIND_ITEM = 8; PUBLICATION_FAILURE_KIND_CAPACITY = 9; PUBLICATION_FAILURE_KIND_WORKER = 10; }
@@ -831,9 +834,14 @@ message PublicationSnapshot {
   PublicationSubmitJob request = 1; string request_digest = 2; PublicationJobState state = 3; uint64 attempt = 4;
   optional string worker_id = 5; optional int64 lease_until_ms = 6; uint64 revision = 7; optional string root_target = 8;
   uint64 targets = 9; uint64 placements = 10; uint64 published_files = 11; uint64 published_bytes = 12; PublicationFailure failure = 13;
+  optional bytes candidate_checkpoint = 14; uint64 confirmed_skips = 15;
 }
 message PublicationReference { string namespace = 1; string publication_scope = 2; string target_key = 3; }
-message PublicationCompleted { PublicationJobKey key = 1; string request_digest = 2; PublicationReference root = 3; string root_item_id = 4; uint64 root_object_revision = 5; uint64 targets = 6; uint64 placements = 7; uint64 published_files = 8; uint64 published_bytes = 9; }
+message PublicationCompleted {
+  PublicationJobKey key = 1; string request_digest = 2; PublicationReference root = 3; string root_item_id = 4; uint64 root_object_revision = 5;
+  uint64 targets = 6; uint64 placements = 7; uint64 published_files = 8; uint64 published_bytes = 9;
+  optional bytes candidate_checkpoint = 10; uint64 confirmed_skips = 11;
+}
 message PublicationJobRecord { oneof record { PublicationSnapshot full = 1; PublicationCompleted compacting = 2; PublicationCompleted compacted = 3; } }
 enum PublicationContentKind { PUBLICATION_CONTENT_KIND_UNSPECIFIED = 0; PUBLICATION_CONTENT_KIND_METADATA = 1; PUBLICATION_CONTENT_KIND_TEXT = 2; PUBLICATION_CONTENT_KIND_STRUCTURED = 3; PUBLICATION_CONTENT_KIND_FILE = 4; }
 message PublicationFile { string hash = 1; uint64 size = 2; string media_type = 3; }
@@ -846,4 +854,5 @@ message PublicationTarget {
   string key = 1; PublicationSourceTarget source = 2; optional string parent_item_id = 3; string name = 4;
   bytes cursor = 5; bool enumerated = 6; optional string item_id = 7; optional string edge_id = 8;
   optional string stage_name = 9; uint64 staged_bytes = 10; PublicationIntent intent = 11; bool sealed = 12; PublicationReceipt publication = 13;
+  bool projected = 14;
 }

@@ -291,6 +291,7 @@ async fn intent(services: &Services) -> PlacementIntent {
         artifact: "fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: SourceTarget {
+            public_metadata: Vec::new(),
             id: "file".into(),
             name: "file.bin".into(),
             version: "v1".into(),
@@ -617,6 +618,7 @@ fn failure_request(node: &str) -> trove_management::placement::retention::Retent
         },
     };
     let target = SourceTarget {
+        public_metadata: Vec::new(),
         id: "failure-only".into(),
         name: "file.bin".into(),
         version: "v1".into(),
@@ -625,6 +627,7 @@ fn failure_request(node: &str) -> trove_management::placement::retention::Retent
     };
     let file = PublishedFile {
         publication: SubmitJob {
+            incremental: None,
             key: key.job.clone(),
             publication_scope: "failure-only".into(),
             target_node: node.into(),

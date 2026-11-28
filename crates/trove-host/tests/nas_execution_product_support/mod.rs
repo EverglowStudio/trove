@@ -281,6 +281,7 @@ impl Fixture {
             artifact: "v1".into(),
             max_file_bytes: 512 * 1024 * 1024,
             expected_root: weft_ingest::jobs::SourceTarget {
+                public_metadata: Vec::new(),
                 id: "file".into(),
                 name: "fixture.bin".into(),
                 version: "v1".into(),

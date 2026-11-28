@@ -234,6 +234,7 @@ async fn placement_worker() {
             artifact: "fixture-v1".into(),
             max_file_bytes: 1 << 20,
             expected_root: SourceTarget {
+                public_metadata: Vec::new(),
                 id: "file-0".into(),
                 name: "File 0".into(),
                 version: "synthetic-v1".into(),

@@ -353,6 +353,7 @@ async fn changed_binding_fields_cannot_reinterpret_the_current_source() {
             "name" => changed.request.name.push_str("-different"),
             "root" => {
                 changed.request.expected_root = Some(SourceTarget {
+                    public_metadata: Vec::new(),
                     id: source.remote_id.clone(),
                     name: source.entry_name.clone(),
                     version: "pinned-v1".into(),

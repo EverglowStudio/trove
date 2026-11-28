@@ -330,6 +330,7 @@ impl From<weft_plugin_sdk::Target> for a::IntegrationTarget {
             directory: v.directory,
             size: v.size,
             metadata: v.metadata,
+            public_metadata: v.public_metadata,
             ..Default::default()
         }
     }
@@ -343,6 +344,7 @@ impl From<a::IntegrationTarget> for weft_plugin_sdk::Target {
             directory: v.directory,
             size: v.size,
             metadata: v.metadata,
+            public_metadata: v.public_metadata,
             ..Default::default()
         }
     }

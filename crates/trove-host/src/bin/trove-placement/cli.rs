@@ -139,6 +139,7 @@ async fn execute(
                 artifact: s.artifact,
                 max_file_bytes: s.max_file_bytes,
                 expected_root: weft_ingest::jobs::SourceTarget {
+                    public_metadata: Vec::new(),
                     id: s.target_id,
                     name: s.target_name,
                     version: s.target_version,

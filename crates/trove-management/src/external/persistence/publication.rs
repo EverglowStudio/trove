@@ -43,6 +43,7 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             let request = SubmitJob {
+                incremental: None,
                 key: JobKey {
                     namespace: "trove".into(),
                     command_id: input.command_id.to_string(),
@@ -60,6 +61,7 @@ impl ManagementStore {
                 name: input.name.clone(),
                 max_file_bytes: input.max_file_bytes,
                 expected_root: Some(SourceTarget {
+                    public_metadata: ready.target.public_metadata.clone(),
                     id: ready.target.id.clone(),
                     name: ready.target.display_name.clone(),
                     directory: ready.target.directory,

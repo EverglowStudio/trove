@@ -125,6 +125,7 @@ async fn pending_at(
         artifact: "projection-fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: SourceTarget {
+            public_metadata: Vec::new(),
             id: "input".into(),
             name: "input.mp4".into(),
             version: "v1".into(),

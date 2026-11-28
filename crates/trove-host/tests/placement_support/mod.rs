@@ -363,6 +363,7 @@ impl Harness {
             artifact: "v1".into(),
             max_file_bytes: 512 * 1024 * 1024,
             expected_root: weft_ingest::jobs::SourceTarget {
+                public_metadata: Vec::new(),
                 id: resolved.id,
                 name: resolved.display_name,
                 version: resolved.version,

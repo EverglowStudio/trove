@@ -22,6 +22,7 @@ fn intent(node: &str, source: &str) -> PlacementIntent {
         artifact: "fixture-v1".into(),
         max_file_bytes: 1024,
         expected_root: SourceTarget {
+            public_metadata: Vec::new(),
             id: "file".into(),
             name: "file.bin".into(),
             version: "v1".into(),

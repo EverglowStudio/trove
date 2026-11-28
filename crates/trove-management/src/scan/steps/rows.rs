@@ -268,6 +268,7 @@ pub(super) async fn decision(
             let (source, _) = guard_binding(store, tx, &request.execution).await?;
             let scope = publication_scope(&request.execution)?;
             let reference = weft_ingest::jobs::SourceTarget {
+                public_metadata: target.public_metadata.clone(),
                 id: target.id.clone(),
                 name: target.display_name.clone(),
                 version: target.version.clone(),
@@ -302,6 +303,7 @@ pub(super) async fn decision(
                 .await?;
             }
             let job = SubmitJob {
+                incremental: None,
                 key: JobKey {
                     namespace: "trove".into(),
                     command_id: Uuid::now_v7().to_string(),

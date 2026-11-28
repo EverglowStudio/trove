@@ -72,6 +72,7 @@ impl Fixture {
             .await
             .unwrap();
         let target = SourceTarget {
+            public_metadata: Vec::new(),
             id: source.remote_id.clone(),
             name: source.entry_name.clone(),
             version: "v1".into(),

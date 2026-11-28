@@ -312,6 +312,8 @@ pub(crate) async fn publish(
                         .as_ref()
                         .ok_or(Error::Evidence("root has no durable publication"))?;
                     let terminal = CompletedJobReceipt {
+                        candidate_checkpoint: snapshot.candidate_checkpoint.clone(),
+                        confirmed_skips: snapshot.confirmed_skips,
                         key: request.key.clone(),
                         request_digest: snapshot.request_digest.clone(),
                         root: publication.object.reference.clone(),
