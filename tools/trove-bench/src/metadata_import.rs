@@ -152,6 +152,8 @@ struct Audit {
     schema_items: u64,
     ready_files: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ready_files_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     candidate_baseline: Option<candidate::Baseline>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bound_items: Option<u64>,
@@ -718,6 +720,12 @@ async fn execute_operation(
             .await
             .map_err(|_| Failure("owner_open"))?;
     }
+    // A separate byte-adoption pass can legitimately verify Files between runs.
+    let ready_before = if candidate.is_some() {
+        Some(ready_files(owner, library.space()).await?)
+    } else {
+        None
+    };
     let schema_items = if let Some(schema_items) = schema_complete {
         schema_items
     } else {
@@ -727,7 +735,7 @@ async fn execute_operation(
             target.baseline = Some(candidate::Baseline {
                 items: state.item_count,
                 edges: state.edge_count,
-                ready_files: ready_files(owner, library.space()).await?,
+                ready_files: ready_before.ok_or(Failure("availability_audit"))?,
             });
             pg.frontier.replace(Some(state.applied_version));
         }
@@ -768,6 +776,7 @@ async fn execute_operation(
         edges: state.edge_count,
         schema_items,
         ready_files: None,
+        ready_files_before: ready_before,
         candidate_baseline: baseline,
         bound_items,
     });
@@ -801,7 +810,7 @@ async fn execute_operation(
     if let Some(audit) = &mut report.audit {
         audit.ready_files = Some(ready_files);
     }
-    if ready_files != baseline.ready_files {
+    if ready_files != ready_before.unwrap_or(0) {
         return Err(Failure("unexpected_ready_files"));
     }
     let issues = library

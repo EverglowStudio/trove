@@ -631,6 +631,70 @@ async fn exercise(
     let summary = json!({"interrupted":interrupted,"source_rows":result["tables"].as_object().unwrap().values().map(|v|v["selected"].as_u64().unwrap()).sum::<u64>(),"before_items":before.item_count,"before_edges":before.edge_count,"after_items":final_state.item_count,"after_edges":final_state.edge_count,"schema_added":1,"entities_created":3,"entities_bound":3,"edges_created":4,"ready_files":1,"replay_writes":0,"recovered_duplicates":u64::from(lost),"rejected_stale":u64::from(stale)});
     println!("candidate counts {summary}");
     if !interrupted {
+        // Model the verified local fact supplied by the separate byte-adoption consumer.
+        // The importer must neither set this fact nor bind future audits to its first value.
+        let old_bytes = b"another revision";
+        let hash = blake3::hash(old_bytes).to_hex().to_string();
+        let page = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::FileHash {
+                        value: hash.clone(),
+                        prefix: false,
+                    },
+                    order: vec![],
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        let id = page.entries[0].item.id.clone();
+        let space = library.space();
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    use weft_storage::items::{LocalFileFact, LocalFileStatus};
+                    assert!(
+                        store
+                            .item_local_file(&space, &id)
+                            .await
+                            .unwrap()
+                            .is_none_or(|old| old.status == LocalFileStatus::Missing)
+                    );
+                    let fact = LocalFileFact {
+                        hash,
+                        size: old_bytes.len() as u64,
+                        status: LocalFileStatus::Ready,
+                        verified_bytes: old_bytes.len() as u64,
+                    };
+                    let (saved, changed) = store
+                        .item_record_file_fact(&space, &id, &fact, false)
+                        .await
+                        .unwrap();
+                    assert!(changed);
+                    assert_eq!(saved.unwrap().status, LocalFileStatus::Ready);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        let ready_state = library.state().await.unwrap();
+        for op in ["import", "audit", "reopen"] {
+            let out = cli(&fixture, op, Some(&root), Some(&descriptor));
+            passed(&out);
+            assert_eq!(
+                out["result"]["audit"]["candidate_baseline"]["ready_files"],
+                1
+            );
+            assert_eq!(out["result"]["audit"]["ready_files_before"], 2);
+            assert_eq!(out["result"]["audit"]["ready_files"], 2);
+            assert_eq!(out["result"]["metrics"]["normal"]["apply_calls"], 0);
+            assert_eq!(library.state().await.unwrap(), ready_state);
+        }
+        println!("candidate ready history 1 2 2");
         // A later, distinct File can have the same revision. Check the whole
         // state, including the conflicting File, before and after rejection.
         library
