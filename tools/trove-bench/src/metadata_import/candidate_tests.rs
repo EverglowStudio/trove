@@ -30,10 +30,14 @@ fn private(path: &Path, bytes: &[u8]) {
 }
 
 fn cli(fixture: &Fixture, phase: &str, root: Option<&Path>, descriptor: Option<&Path>) -> Value {
+    cli_from(&fixture.source_path, phase, root, descriptor)
+}
+
+fn cli_from(source: &Path, phase: &str, root: Option<&Path>, descriptor: Option<&Path>) -> Value {
     let mut command = std::process::Command::new(
         std::env::var_os("TROVE_METADATA_TEST_BIN").expect("metadata_import binary required"),
     );
-    command.arg(phase).arg("--source").arg(&fixture.source_path);
+    command.arg(phase).arg("--source").arg(source);
     if let Some(root) = root {
         command.arg("--data-root").arg(root);
     }
@@ -785,6 +789,10 @@ fn fixture_path(name: &str) -> PathBuf {
 #[tokio::test]
 #[ignore = "provisions a new isolated fixture from an explicitly supplied frozen file"]
 async fn candidate_fixture_prepare() {
+    prepare_fixture().await;
+}
+
+async fn prepare_fixture() {
     use std::os::unix::fs::DirBuilderExt;
     let dir = fixture_path("TROVE_METADATA_FIXTURE_DIR");
     fs::DirBuilder::new()
@@ -900,3 +908,6 @@ async fn candidate_fixture_verify() {
 
 #[path = "candidate_batch_tests.rs"]
 mod batch_capacity;
+
+#[path = "candidate_ready_tests.rs"]
+mod ready_files;

@@ -1,10 +1,10 @@
-//! A metadata-only file-store importer using Trove's catalog and real Item commands.
+//! Import file-store metadata and optionally verify adopted bytes for journaled Files.
 //!
 //! CLI: inspect|import|audit|reopen --source PATH [--data-root PATH]
 //!      [--page-size 64] [--batch-size 1024] [--limit N]. Limit applies independently to each source table.
 //! Stdout is one redacted JSON receipt; help and generic diagnostics use stderr.
 //! Candidate PostgreSQL imports require an explicit private descriptor and source-bound journal.
-//! No Management, CAS, provider, mount, byte reader or availability writer is started.
+//! Only mark-ready opens the supplied CAS and records local availability.
 #![forbid(unsafe_code)]
 
 #[path = "metadata_import/apply_timing.rs"]
@@ -21,6 +21,8 @@ mod journal;
 mod mapping;
 #[path = "metadata_import/progress.rs"]
 mod progress;
+#[path = "metadata_import/ready.rs"]
+mod ready;
 #[path = "metadata_import/source.rs"]
 mod source;
 #[path = "metadata_import/source_records.rs"]
@@ -93,7 +95,7 @@ struct Args {
     apply_timing: bool,
 }
 
-#[derive(Clone, Copy, Subcommand, Serialize)]
+#[derive(Subcommand, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Command {
     #[command(about = "一致只读事务内检查 schema 和计数")]
@@ -104,6 +106,8 @@ enum Command {
     Audit,
     #[command(about = "在新进程严格重开已有库，执行同一核验")]
     Reopen,
+    #[command(about = "按 cas_adopt 的 JSONL 回执校验已有 CAS 字节，并标记原 journal 指定的 File")]
+    MarkReady(#[serde(skip)] ready::Options),
 }
 
 #[derive(Default, Serialize)]
@@ -161,8 +165,8 @@ struct Audit {
 
 #[derive(Serialize)]
 struct Report {
-    #[serde(skip)]
-    command: Command,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready: Option<ready::Summary>,
     source_id: Option<String>,
     source_evidence: Option<String>,
     workspace_id: Option<String>,
@@ -197,7 +201,7 @@ struct ResourceReport {
 struct Receipt<'a> {
     schema_version: u32,
     suite: &'static str,
-    phase: Command,
+    phase: &'a Command,
     status: &'static str,
     resources: ResourceReport,
     operation: &'a Outcome,
@@ -621,6 +625,9 @@ async fn execute_operation(
         .as_deref()
         .map(candidate::Candidate::read)
         .transpose()?;
+    if matches!(args.command, Command::MarkReady(_)) && candidate.is_none() {
+        return Err(Failure("candidate_required"));
+    }
     if let Some(pg) = &candidate {
         source_check?;
         pg.check_source(source)?;
@@ -669,6 +676,17 @@ async fn execute_operation(
     );
     let owner = resources.owner.as_ref().ok_or(Failure("owner_open"))?;
     let library = Library::local(owner.clone(), marker.workspace_id.clone());
+    let engine = engine::Engine {
+        candidate: candidate.as_ref(),
+        source: resources.source.as_ref().ok_or(Failure("source_open"))?,
+        journal,
+        library: &library,
+        page_size: args.page_size,
+        batch_target: args.batch_size,
+        limit: args.limit,
+        write,
+        cancel,
+    };
     if let Some(pg) = &candidate {
         let state = pg.existing_state(owner, &library).await?;
         let target = marker
@@ -691,6 +709,19 @@ async fn execute_operation(
             .is_some();
         if !claimed && schema_complete.is_some() {
             return Err(Failure("candidate_journal_conflict"));
+        }
+        if let Command::MarkReady(options) = &args.command {
+            if target.epoch.as_ref() != Some(&state.epoch) || state.key != library.space() {
+                return Err(Failure("candidate_workspace"));
+            }
+            journal.require_identity(&engine.scope()?).await?;
+            return ready::run(
+                options,
+                &engine,
+                owner,
+                report.ready.get_or_insert_with(Default::default),
+            )
+            .await;
         }
         pg.verify(
             &library,
@@ -742,17 +773,6 @@ async fn execute_operation(
         marker.schema_items = Some(schema_items);
         write_marker(&root, &marker, false)?;
         schema_items
-    };
-    let engine = engine::Engine {
-        candidate: candidate.as_ref(),
-        source: resources.source.as_ref().ok_or(Failure("source_open"))?,
-        journal,
-        library: &library,
-        page_size: args.page_size,
-        batch_target: args.batch_size,
-        limit: args.limit,
-        write,
-        cancel,
     };
     engine.recover(&mut report.metrics.recovery).await?;
     source_check?;
@@ -888,7 +908,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let mut report = Report {
-        command: args.command,
+        ready: None,
         source_id: None,
         source_evidence: None,
         workspace_id: None,
@@ -964,7 +984,7 @@ async fn main() -> ExitCode {
     let receipt = Receipt {
         schema_version: 1,
         suite: "metadata_import",
-        phase: report.command,
+        phase: &args.command,
         status: if ok { "passed" } else { "failed" },
         resources: resource_report,
         operation: &report.operation,

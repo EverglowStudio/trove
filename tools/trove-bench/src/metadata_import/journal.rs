@@ -593,6 +593,30 @@ impl Journal {
         read_many(&self.connection, keys).await
     }
 
+    async fn identity(connection: &impl ConnectionTrait) -> Result<Option<String>> {
+        let query = Query::select()
+            .column(Alias::new("identity"))
+            .from(Alias::new(IDENTITY))
+            .and_where(Expr::col(Alias::new("singleton")).eq(1))
+            .to_owned();
+        connection
+            .query_one(&query)
+            .await
+            .map_err(|_| Failure("journal_read"))?
+            .map(|row| {
+                row.try_get("", "identity")
+                    .map_err(|_| Failure("journal_read"))
+            })
+            .transpose()
+    }
+
+    pub async fn require_identity(&self, scope: &Scope) -> Result<()> {
+        if Self::identity(&self.connection).await? != Some(scope.identity()?) {
+            return Err(Failure("journal_identity"));
+        }
+        Ok(())
+    }
+
     /// Called only after replaying every original pending command.
     pub async fn scope_progress(
         &self,
@@ -606,19 +630,7 @@ impl Journal {
             .begin()
             .await
             .map_err(|_| Failure("journal_read"))?;
-        let query = Query::select()
-            .column(Alias::new("identity"))
-            .from(Alias::new(IDENTITY))
-            .and_where(Expr::col(Alias::new("singleton")).eq(1))
-            .to_owned();
-        if let Some(row) = tx
-            .query_one(&query)
-            .await
-            .map_err(|_| Failure("journal_read"))?
-        {
-            let actual: String = row
-                .try_get("", "identity")
-                .map_err(|_| Failure("journal_read"))?;
+        if let Some(actual) = Self::identity(&tx).await? {
             if actual != identity {
                 return Err(Failure("source_changed"));
             }

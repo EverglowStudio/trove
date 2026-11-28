@@ -700,7 +700,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn scope(&self) -> Result<Scope> {
+    pub(super) fn scope(&self) -> Result<Scope> {
         let space = self.library.space();
         if self.candidate.is_none() && space.workspace_id != self.source.source_id {
             return Err(Failure("source_changed"));

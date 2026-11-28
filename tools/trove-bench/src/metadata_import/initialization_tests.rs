@@ -47,7 +47,7 @@ pub(super) async fn execute_command(
         apply_timing: false,
     };
     let mut report = crate::Report {
-        command: args.command,
+        ready: None,
         source_id: None,
         source_evidence: None,
         workspace_id: None,

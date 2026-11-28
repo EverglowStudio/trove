@@ -180,7 +180,7 @@ impl Anchor {
 }
 
 impl Record {
-    fn read(properties: &ItemProperties) -> Result<Self> {
+    pub(super) fn read(properties: &ItemProperties) -> Result<Self> {
         // A derived assertion cannot become another anchor: no chains or cycles.
         if properties.contains_key(RECORD_KEY) {
             return Err(Failure("source_record_anchor"));

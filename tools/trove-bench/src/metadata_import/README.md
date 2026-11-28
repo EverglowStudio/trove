@@ -1,6 +1,6 @@
 # Content metadata import
 
-`metadata_import` is a Unix validation example for importing the allowlisted content metadata from a file-store SQLite database into an independent Trove Library. It opens a consistent read-only source transaction and does not read CAS bytes, credentials or provider state. Imported File Items are not marked locally ready.
+`metadata_import` imports allowlisted content metadata from a read-only file-store SQLite snapshot. Import, audit and reopen operate on metadata. A separate `mark-ready` operation verifies adopted CAS bytes in an existing candidate.
 
 ```sh
 cargo run --locked --release --manifest-path tools/trove-bench/Cargo.toml --bin metadata_import -- \
@@ -44,6 +44,16 @@ The descriptor and the PostgreSQL URL file must be absolute, owner-only regular 
 Supply verified overlaps. `resources` accepts the same public evidence as `actor_accounts`. Each public pair requires its exact source provider. A File accepts its current publication reference, its projected public pair and provider, or both. The tool verifies every supplied identity, the File UUID, the source hash and byte length. An unbound overlapping hash or ambiguous result fails preflight. Rows outside the crosswalk keep the ordinary source-scoped mapping. A matched Item retains its original title, external ID, properties and File revision. It gains missing derived facts, source types and the full legacy row. Edges use the original UUIDs and carry independent source assertions.
 
 One native command receipt binds the journal to the Owner, workspace incarnation, frozen source and crosswalk. The audit reports the post-schema baseline and the number of source entities bound to existing Items. It compares the Ready File count at entry and exit for each invocation, so files verified by a separate byte-adoption pass can be audited after reopening. The candidate is isolated for the merge. Commands check the observed Item version. Recovery replays each prepared command with its original arguments. A definitive native stale-version rejection retires that unapplied plan and leaves its source row eligible for replanning.
+
+After adoption, pass the successful `cas_adopt` output and the same source, journal and candidate to the local verifier.
+
+```sh
+metadata_import mark-ready --source /frozen/source.sqlite --data-root /candidate/journal \
+  --candidate-postgres /candidate/candidate.json --cas-root /candidate/cas \
+  --receipts /candidate/adopted.jsonl
+```
+
+Use `--receipts -` to stream the JSONL through standard input. Each newline-terminated JSON object contains `outcome` (`linked` or `reused`), `hash` and `size`. The tool processes one line at a time and resolves the File UUID from the original journal's `entity/blobs` receipt. It verifies the chunks and complete BLAKE3 and holds the CAS in use until the conditional local write commits. The summary reports the last attempted line, changed and already-ready counts, and the last committed File state. A failure stops at that line. Retrying the input verifies earlier bytes again and preserves the current selection and source.
 
 ## One source record per row
 

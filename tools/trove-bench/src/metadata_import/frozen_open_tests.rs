@@ -29,7 +29,7 @@ fn args(fixture: &Fixture, root: &Path, limit: Option<u64>) -> crate::Args {
 async fn invoke(args: &crate::Args) -> (Result<()>, crate::Resources, crate::Report) {
     let mut resources = crate::Resources::default();
     let mut report = crate::Report {
-        command: args.command,
+        ready: None,
         source_id: None,
         source_evidence: None,
         workspace_id: None,
