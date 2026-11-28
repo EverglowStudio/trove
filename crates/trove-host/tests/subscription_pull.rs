@@ -1,0 +1,419 @@
+#![cfg(all(unix, feature = "nas"))]
+//! Real subscription admission, a Mac SQLite owner and an isolated PostgreSQL
+//! publisher with independently authenticated HTTPS control and file services.
+#[path = "subscription_pull_support/mod.rs"]
+mod support;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use support::*;
+use trove_host::subscription_pull::{Assignment, PullClient, Receiver, Worker};
+use trove_management::{
+    Management, ManagementStore,
+    api::{EnsureSubscriptionRequest, SubscriptionKey},
+    subscription_pull::{PullUpdate, PullWork},
+};
+use weft_core::{
+    ConnectError, ErrorCode,
+    files::FileStore,
+    items::{GetItem, ItemFile},
+    service::Owner,
+};
+use weft_ingest::jobs::{JobKey, JobRecord, JobStore};
+use weft_storage::{
+    Store,
+    sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    },
+};
+
+async fn ensure(management: &Management, node: &str, root: &str) -> SubscriptionKey {
+    management.ensure_subscription(EnsureSubscriptionRequest{command_id:uuid::Uuid::now_v7().to_string(),workspace_id:SCOPE.into(),
+        draft_json:serde_json::to_vec(&serde_json::json!({"kind":"collection","title":root,"external_id":{"namespace":"subscription","value":root},
+            "source_provider":PROVIDER,"config":{"enabled":true,"interval_secs":86400,"route_policy":"direct","execution_node_id":node,
+            "parent_item_id":null,"account_ref":null}})).unwrap().into(),..Default::default()}).await.unwrap().key.into_option().unwrap()
+}
+
+async fn claim(client: &PullClient) -> Assignment {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(a) = client.claim().await.unwrap() {
+                return a;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("assigned job")
+}
+async fn compacted(
+    management: &Management,
+    ingest: &JobStore,
+    subscription: SubscriptionKey,
+) -> JobKey {
+    let mut last_state = None;
+    let result = tokio::time::timeout(WAIT, async {
+        loop {
+            let history = management
+                .list_subscription_runs(trove_management::api::SubscriptionHistoryRequest {
+                    key: Some(subscription.clone()).into(),
+                    limit: 5,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if let Some(run) = history.runs.first() {
+                let key = JobKey {
+                    namespace: "trove".into(),
+                    command_id: run.command_id.clone(),
+                };
+                match ingest.query(&key).await.unwrap() {
+                    JobRecord::Compacted(_) => return key,
+                    JobRecord::Compacting(_) => {}
+                    JobRecord::Full(job) => {
+                        last_state = Some((
+                            run.state.clone(),
+                            job.state,
+                            job.attempt,
+                            job.targets,
+                            job.published_files,
+                        ));
+                    }
+                }
+                assert_ne!(run.state, "failed", "subscription failed: {:?}", run.error);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    result.unwrap_or_else(|_| {
+        panic!(
+            "subscription {} failed to compact: {last_state:?}",
+            subscription.item_id
+        )
+    })
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated TROVE_TEST_DATABASE_URL PostgreSQL database"]
+async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path();
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    Store::migrate(&url).await.unwrap();
+    let db = Arc::new(Store::open_existing(&url).await.unwrap());
+    let nas = Owner::open_existing(&url).await.unwrap();
+    nas.attach_files(FileStore::open(path.join("nas-cas")).unwrap())
+        .unwrap();
+    let mut ms = ManagementStore::open(&db).await.unwrap();
+    ms.attach_owner(&nas);
+    let ingest_cfg = weft_ingest::Config {
+        lease_ms: 30_000,
+        call_timeout: WAIT,
+        max_staging_bytes: 8 * 1024 * 1024,
+    };
+    let ingest = Arc::new(
+        weft_ingest::IngestRuntime::open(
+            db.clone(),
+            nas.files().unwrap(),
+            path.join("staging"),
+            ingest_cfg.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let plugins = Arc::new(weft_plugin_host::Host::new());
+    let logging = Arc::new(weft_host_logging::Logging::open(path.join("logs"), "info").unwrap());
+    let manager = Management::new(
+        ms,
+        db.clone(),
+        ingest.clone(),
+        plugins.clone(),
+        None,
+        logging.clone(),
+    );
+    let mac = trove_host::TroveHost::initialize(trove_host::Config {
+        files: weft_file_host::Config {
+            data_root: path.join("mac"),
+            log_filter: "info".into(),
+            ingest: ingest_cfg,
+        },
+        routes: None,
+    })
+    .await
+    .unwrap();
+    let mac_owner = mac.files().owner();
+    let file = path.join("authorized-file.bin");
+    let bytes: Vec<_> = (0..730_091).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file, &bytes).unwrap();
+    let (ps1, p1) = register(&manager, path.join("nas-plugin.sock"), &file, false).await;
+    let (ps2, p2) = register(&mac.management(), path.join("mac-plugin.sock"), &file, true).await;
+    let nas_tls = Tls::new();
+    let mac_tls = Tls::new();
+    let nas_listen = listen().await;
+    let mac_listen = listen().await;
+    let mac_addr = mac_listen.local_addr().unwrap();
+    let nas_port = nas_listen.local_addr().unwrap().port();
+    let receiver = Receiver::new(
+        manager.clone(),
+        nas.clone(),
+        SCOPE.into(),
+        mac_owner.identity().into(),
+        WORKER,
+        mac_tls.client(mac_addr.port()),
+    )
+    .unwrap();
+    let nas_stop = weft_core::CancellationToken::new();
+    let nas_server = tokio::spawn(weft_core::lan::serve_lan_service(
+        nas_listen,
+        weft_core::rpc::configured_service(receiver.register(router(&nas))),
+        nas_stop.clone(),
+        nas_tls.config(),
+    ));
+    let client = |token: &str| {
+        PullClient::new(
+            nas_tls.client(nas_port),
+            SCOPE.into(),
+            nas.identity().into(),
+            token,
+        )
+        .unwrap()
+    };
+    let denied = client("other-capability-0123456789abcdef0123456789abcdef")
+        .claim()
+        .await;
+    assert!(matches!(
+        denied,
+        Err(ConnectError {
+            code: ErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    let allowed = client(WORKER);
+    let original = ensure(&manager, mac_owner.identity(), "manual").await;
+    let _other = ensure(&manager, "other-mac", "outside").await;
+    manager.start_scheduler(SCOPE);
+    let first = claim(&allowed).await;
+    assert_eq!(first.subscription_id, original.item_id);
+    assert!(allowed.claim().await.unwrap().is_none());
+    allowed.heartbeat(&first.proof).await.unwrap();
+    let mut foreign = first.proof.clone();
+    foreign.key.command_id = uuid::Uuid::now_v7().to_string();
+    assert!(allowed.heartbeat(&foreign).await.is_err());
+    let mut forged = first.proof.clone();
+    forged.token = "0".repeat(64);
+    assert!(allowed.heartbeat(&forged).await.is_err());
+    let src = source(&entry("manual", bytes.len() as u64));
+    allowed
+        .record(&first.proof, &PullUpdate::Root(src.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        allowed.next(&first.proof).await.unwrap(),
+        PullWork::Directory { .. }
+    ));
+    let child = source(&entry("manual/part.bin", bytes.len() as u64));
+    allowed
+        .record(
+            &first.proof,
+            &PullUpdate::Page {
+                directory: src.key(),
+                cursor: vec![],
+                next_cursor: vec![],
+                targets: vec![child.clone()],
+                candidate_checkpoint: b"manual-finished".to_vec(),
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let PullWork::File {
+        target,
+        parent_item_id,
+        name,
+    } = allowed.next(&first.proof).await.unwrap()
+    else {
+        panic!("expected a file")
+    };
+    allowed
+        .record(&first.proof, &PullUpdate::Resolved(target.clone()))
+        .await
+        .unwrap();
+    let stage = FileStore::open(path.join("mac-staged-cas")).unwrap();
+    let verified = stage.import_file(&file).unwrap();
+    let delivery = first.file_delivery(
+        &target,
+        parent_item_id,
+        name,
+        ItemFile {
+            hash: verified.hash.clone(),
+            size: verified.size,
+            media_type: "application/octet-stream".into(),
+        },
+    );
+    let mac_stop = weft_core::CancellationToken::new();
+    let mac_server = tokio::spawn(weft_core::lan::serve_lan_service(
+        mac_listen,
+        weft_core::rpc::configured_service(router(&mac_owner)),
+        mac_stop.clone(),
+        mac_tls.config().with_files(stage.clone()),
+    ));
+    db.connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_job"))
+                .value(Alias::new("lease_until_ms"), 0_i64)
+                .and_where(Expr::col(Alias::new("namespace")).eq(&first.proof.key.namespace))
+                .and_where(Expr::col(Alias::new("command_id")).eq(&first.proof.key.command_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.heartbeat(&first.proof).await.unwrap_err().code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(
+        allowed
+            .deliver(&first.proof, &delivery)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert!(
+        nas.files()
+            .unwrap()
+            .open_reader(&verified.hash)
+            .await
+            .is_err()
+    );
+    let second = claim(&allowed).await;
+    assert_eq!(second.proof.key, first.proof.key);
+    assert!(second.proof.attempt > first.proof.attempt);
+    assert_eq!(
+        allowed
+            .deliver(&first.proof, &delivery)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert!(
+        ingest
+            .jobs()
+            .target(&second.proof.key, &target.key())
+            .await
+            .unwrap()
+            .publication
+            .is_none()
+    );
+    assert!(allowed.complete(&second.proof).await.is_err());
+    let receipt = allowed.deliver(&second.proof, &delivery).await.unwrap();
+    assert_eq!(
+        allowed.deliver(&second.proof, &delivery).await.unwrap(),
+        receipt
+    );
+    allowed.complete(&second.proof).await.unwrap();
+    compacted(&manager, ingest.jobs(), original).await;
+    assert_eq!(
+        allowed.deliver(&first.proof, &delivery).await.unwrap(),
+        receipt
+    );
+    let alternate = path.join("alternate.bin");
+    std::fs::write(&alternate, vec![5u8; bytes.len()]).unwrap();
+    let mut conflict = delivery.clone();
+    conflict.file.hash = stage.import_file(&alternate).unwrap().hash;
+    assert_eq!(
+        allowed
+            .deliver(&second.proof, &conflict)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(
+        allowed.deliver(&first.proof, &delivery).await.unwrap(),
+        receipt
+    );
+    let cas = nas.files().unwrap();
+    assert_eq!(
+        tokio::fs::read(cas.ready_path(&verified.hash).await.unwrap())
+            .await
+            .unwrap(),
+        bytes
+    );
+    mac_stop.cancel();
+    mac_server.await.unwrap().unwrap();
+
+    // Run the actual autonomous worker, including provider context, enumeration,
+    // body reads, staged TLS FileService, delivery ACK and whole-job completion.
+    let listener = tokio::net::TcpListener::bind(mac_addr).await.unwrap();
+    let worker = Worker::new(
+        mac.management(),
+        mac_owner.clone(),
+        client(WORKER),
+        BTreeMap::new(),
+        8 * 1024 * 1024,
+    )
+    .unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stopping = stop.clone();
+    let tls = mac_tls.config();
+    let task = tokio::spawn(async move { worker.run(listener, tls, stopping).await });
+    // Different bytes force a real HTTPS download from the autonomous worker.
+    let fresh = vec![37u8; bytes.len() + 123];
+    std::fs::write(&file, &fresh).unwrap();
+    let sub = ensure(&manager, mac_owner.identity(), "automatic").await;
+    let job = compacted(&manager, ingest.jobs(), sub).await;
+    let projection = ingest
+        .jobs()
+        .publication_object(&weft_ingest::jobs::PublicationRef {
+            namespace: job.namespace,
+            publication_scope: manager
+                .store
+                .pull_subscription_assignment(mac_owner.identity(), &job.command_id)
+                .await
+                .unwrap()
+                .request
+                .publication_scope,
+            target_key: source(&entry("automatic/part.bin", fresh.len() as u64)).key(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let actual = nas
+        .item_get_file_meta(GetItem {
+            space: first.request.space.clone(),
+            item_id: projection.item_id,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(actual.hash, blake3::hash(&fresh).to_hex().as_str());
+    assert_eq!(
+        tokio::fs::read(cas.ready_path(&actual.hash).await.unwrap())
+            .await
+            .unwrap(),
+        fresh
+    );
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    nas_stop.cancel();
+    nas_server.await.unwrap().unwrap();
+    manager.close().await.unwrap();
+    mac.close().await.unwrap();
+    plugins.close().await.unwrap();
+    ps1.cancel();
+    ps2.cancel();
+    p1.await.unwrap().unwrap();
+    p2.await.unwrap().unwrap();
+    nas.close().await.unwrap();
+    drop(receiver);
+    drop(manager);
+    drop(ingest);
+    Arc::try_unwrap(db).ok().unwrap().close().await.unwrap();
+    logging.close().await.unwrap();
+}

@@ -57,7 +57,11 @@ impl Preparation {
         })
     }
 
-    pub(super) async fn prepare(&self, attempt: &Attempt, stopped: &CancellationToken) -> Result<Vec<u8>> {
+    pub(super) async fn prepare(
+        &self,
+        attempt: &Attempt,
+        stopped: &CancellationToken,
+    ) -> Result<Vec<u8>> {
         {
             let mut state = self.state.lock().expect("job context");
             if state.entered {
@@ -252,5 +256,69 @@ fn restore_cause(error: Error, cause: &Error) -> Error {
             cause: Arc::new(cause.clone()),
             cleanup: Arc::new(other),
         },
+    }
+}
+
+impl Management {
+    /// Prepare credentials and route on the assigned Mac. The NAS receives
+    /// only public discovery data and the verified file descriptor.
+    pub async fn with_subscription_pull_provider<F, Fut>(
+        &self,
+        request: &weft_ingest::jobs::SubmitJob,
+        start: Start,
+        number: u64,
+        stopped: CancellationToken,
+        work: F,
+    ) -> std::result::Result<(), connectrpc::ConnectError>
+    where
+        F: FnOnce(weft_plugin_host::PluginHandle, Attempt, Vec<u8>, CancellationToken) -> Fut,
+        Fut: Future<Output = std::result::Result<(), connectrpc::ConnectError>>,
+    {
+        use super::super::subscription_pull::rpc_error;
+        let plugin = self.plugin(&request.plugin_id).await.map_err(rpc_error)?;
+        if plugin.manifest().artifact != request.artifact
+            || start.command_id != request.key.command_id
+            || start.anonymous == start.account_id.is_some()
+            || start.captured_file.is_set()
+        {
+            return Err(rpc_error(Error::Conflict));
+        }
+        let attempt = Attempt::new(
+            request
+                .key
+                .request_id()
+                .map_err(Error::from)
+                .map_err(rpc_error)?,
+            number,
+        )
+        .map_err(Error::from)
+        .map_err(rpc_error)?;
+        let prep = Preparation::new(
+            self.store.clone(),
+            self.routes.clone(),
+            request.plugin_id.clone(),
+            start,
+        );
+        let result = async {
+            let context = prep.prepare(&attempt, &stopped).await.map_err(rpc_error)?;
+            let cancel = stopped.child_token();
+            let operation = work(plugin, attempt.clone(), context, cancel.clone());
+            tokio::pin!(operation);
+            tokio::select! { biased;
+                _ = stopped.cancelled() => {},
+                _ = prep.revoked() => {},
+                _ = self.stop.cancelled() => {},
+                result = &mut operation => return result,
+            }
+            cancel.cancel();
+            attempt.cancel();
+            let _ = operation.await;
+            Err(connectrpc::ConnectError::canceled(
+                "subscription provider stopped",
+            ))
+        }
+        .await;
+        let released = prep.release().await.map_err(rpc_error);
+        result.and(released)
     }
 }

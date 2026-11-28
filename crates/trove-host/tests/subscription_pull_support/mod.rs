@@ -1,0 +1,195 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::net::{TcpListener, UnixListener};
+use trove_management::Management;
+use weft_core::{
+    client::Client,
+    lan::LanConfig,
+    peer::{PeerScope, PeerService},
+    service::Owner,
+};
+use weft_plugin_host::{Endpoint, Registration};
+use weft_plugin_sdk::*;
+
+pub const SCOPE: &str = "pull-fixture";
+pub const PROVIDER: &str = "subscription-fixture";
+pub const LIBRARY: &str = "test-library-0123456789abcdef0123456789abcdef";
+pub const WORKER: &str = "test-worker-0123456789abcdef0123456789abcdef";
+pub const WAIT: Duration = Duration::from_secs(45);
+
+pub struct Tls {
+    cert: String,
+    key: String,
+}
+impl Tls {
+    pub fn new() -> Self {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        Self {
+            cert: cert.pem(),
+            key: signing_key.serialize_pem(),
+        }
+    }
+    pub fn config(&self) -> LanConfig {
+        LanConfig::from_pem(self.cert.as_bytes(), self.key.as_bytes(), LIBRARY).unwrap()
+    }
+    pub fn client(&self, port: u16) -> Client {
+        Client::peer(&format!("https://localhost:{port}"), &self.cert, LIBRARY).unwrap()
+    }
+}
+pub async fn listen() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+pub fn router(owner: &Arc<Owner>) -> connectrpc::Router {
+    PeerService::new(
+        owner.clone(),
+        PeerScope {
+            app_id: "trove".into(),
+            workspace_id: SCOPE.into(),
+        },
+    )
+    .unwrap()
+    .register(connectrpc::Router::new())
+}
+
+pub fn entry(id: &str, bytes: u64) -> Target {
+    let directory = !id.contains('/');
+    Target {
+        id: id.into(),
+        display_name: id.rsplit('/').next().unwrap().into(),
+        version: "v1".into(),
+        directory,
+        size: (!directory).then_some(bytes),
+        public_metadata: if directory {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&serde_json::json!({
+            "author":{"external_id":{"namespace":"author","value":"fixture"}},
+            "work":{"external_id":{"namespace":"work","value":id},"title":id},
+            "media":{"external_id":{"namespace":"file","value":id},"name":"part.bin","kind":"file"}
+        })).unwrap()
+        },
+        ..Default::default()
+    }
+}
+pub fn source(target: &Target) -> weft_ingest::jobs::SourceTarget {
+    weft_ingest::jobs::SourceTarget {
+        id: target.id.clone(),
+        name: target.display_name.clone(),
+        version: target.version.clone(),
+        directory: target.directory,
+        size: target.size,
+        public_metadata: target.public_metadata.clone(),
+    }
+}
+
+struct Provider {
+    file: PathBuf,
+    execute: bool,
+}
+impl Plugin for Provider {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: PROVIDER.into(),
+            artifact: "fixture-v1".into(),
+            incremental_discovery: true,
+            capabilities: vec!["discover".into(), "read".into()],
+            ..Default::default()
+        }
+    }
+    async fn discover_stream(
+        &self,
+        call: Call,
+        r: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        assert!(self.execute, "NAS ran a Mac-assigned subscription");
+        let ctx: serde_json::Value = serde_json::from_slice(&r.context).unwrap();
+        let route: weft_route::RouteLease = serde_json::from_value(ctx["route"].clone()).unwrap();
+        assert_eq!(route.request_id, call.invocation.request_id);
+        assert_eq!(route.attempt, call.invocation.attempt);
+        let len = tokio::fs::metadata(&self.file).await.unwrap().len();
+        let listing = !r.describe_only;
+        if listing {
+            assert!(r.incremental.is_set());
+        }
+        let children = if listing {
+            vec![entry(&format!("{}/part.bin", r.target), len)]
+        } else {
+            vec![]
+        };
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: 1,
+            entry: Some(entry(&r.target, len)).into(),
+            targets: children,
+            r#final: true,
+            candidate_checkpoint: if listing {
+                b"finished".to_vec()
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        })])))
+    }
+    async fn read(&self, call: Call, r: ReadRequest) -> Result<PluginStream, ConnectError> {
+        assert!(self.execute);
+        let bytes = tokio::fs::read(&self.file).await.unwrap();
+        assert_eq!(r.offset, 0);
+        assert_eq!(r.length, Some(bytes.len() as u64));
+        let mut frames = vec![];
+        for (i, chunk) in bytes.chunks(16384).enumerate() {
+            let offset = i * 16384;
+            frames.push(Ok(ReadFrame {
+                invocation: Some(call.invocation.clone()).into(),
+                sequence: (i + 1) as u64,
+                offset: offset as u64,
+                data: chunk.to_vec(),
+                ..Default::default()
+            }));
+        }
+        frames.push(Ok(ReadFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: (frames.len() + 1) as u64,
+            offset: bytes.len() as u64,
+            complete: true,
+            ..Default::default()
+        }));
+        Ok(Box::pin(futures::stream::iter(frames)))
+    }
+}
+pub async fn register(
+    manager: &Management,
+    socket: PathBuf,
+    file: &Path,
+    execute: bool,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let endpoint = UnixListener::bind(&socket).unwrap();
+    let stop = CancellationToken::new();
+    let server = Server::new(Provider {
+        file: file.to_owned(),
+        execute,
+    })
+    .unwrap();
+    let task = tokio::spawn(server.serve(endpoint, stop.clone()));
+    manager
+        .register(
+            Registration {
+                plugin_id: PROVIDER.into(),
+                artifact: "fixture-v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(socket),
+                startup_timeout: WAIT,
+                shutdown_timeout: WAIT,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    (stop, task)
+}

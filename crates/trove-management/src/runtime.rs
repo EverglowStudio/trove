@@ -11,6 +11,7 @@ mod external;
 pub(crate) mod operations;
 mod processing;
 mod progress;
+pub mod subscription_pull;
 #[path = "placement/release/admission.rs"]
 mod release_admission;
 pub use progress::JobProgressStream;

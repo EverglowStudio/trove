@@ -12,6 +12,7 @@ pub mod processing_worker;
 pub mod product_runtime;
 pub mod remote_remux;
 pub mod startup;
+pub mod subscription_pull;
 mod transport;
 pub use error::{Error, Result};
 use std::{

@@ -7,6 +7,9 @@ use weft_plugin_host::{Endpoint, Executable, Registration};
 
 use trove_host::startup_plugins as plugins;
 #[cfg(target_os = "macos")]
+#[path = "cli/pull.rs"]
+mod pull;
+#[cfg(target_os = "macos")]
 #[path = "cli/remote_read.rs"]
 mod remote_read;
 #[cfg(all(target_os = "macos", test))]
@@ -52,6 +55,10 @@ enum Command {
 
 #[derive(ClapArgs)]
 struct RunArgs {
+    /// Run the assigned Mac subscription worker with its private TLS peer configuration.
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "FILE")]
+    subscription_pull: Option<PathBuf>,
     /// Restore explicit provider registrations from a local JSON manifest.
     #[arg(long, value_name = "FILE")]
     plugins: Option<PathBuf>,
@@ -348,6 +355,10 @@ async fn run(
                     status
                 } else { status };
                 weft_host::announce(status).map_err(Error::from)?;
+                #[cfg(target_os = "macos")]
+                if let Some(path) = &command.runtime().expect("run command").subscription_pull {
+                    return pull::serve(path, &host, &mut signals, args.staging_bytes).await;
+                }
                 tokio::select! {
                     result = host.wait_stopped() => result,
                     _ = signals.wait() => Ok(()),

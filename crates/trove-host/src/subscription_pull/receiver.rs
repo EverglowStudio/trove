@@ -1,0 +1,298 @@
+use super::*;
+use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use trove_management::{Management, subscription_pull::rpc_error};
+use weft_core::{
+    files::{FileError, Manifest, fixed_file_remote},
+    managed_files::{ManagedFileError, ManagedFiles},
+    service::Owner,
+};
+use weft_ingest::jobs::{FileDelivery, JobLeaseProof, SubmitJob};
+
+pub struct Receiver {
+    management: Arc<Management>,
+    files: Arc<ManagedFiles>,
+    workspace: String,
+    node: String,
+    worker_token: http::HeaderValue,
+    mac: Client,
+    transfer: Semaphore,
+}
+impl Receiver {
+    pub fn new(
+        management: Arc<Management>,
+        owner: Arc<Owner>,
+        workspace_id: String,
+        mac_node_id: String,
+        token: &str,
+        mac: Client,
+    ) -> Result<Arc<Self>, ConnectError> {
+        PeerScope {
+            app_id: "trove".into(),
+            workspace_id: workspace_id.clone(),
+        }
+        .validate()
+        .map_err(|_| ConnectError::invalid_argument("invalid pull workspace"))?;
+        if mac_node_id.is_empty() || mac_node_id.len() > 256 || mac_node_id == owner.identity() {
+            return Err(ConnectError::invalid_argument(
+                "invalid assigned Mac identity",
+            ));
+        }
+        https(&mac)?;
+        Ok(Arc::new(Self {
+            management,
+            files: owner.files()?,
+            workspace: workspace_id,
+            node: mac_node_id,
+            worker_token: secret(token)?,
+            mac,
+            transfer: Semaphore::new(1),
+        }))
+    }
+    pub fn register(self: &Arc<Self>, router: connectrpc::Router) -> connectrpc::Router {
+        wire::SubscriptionPullExt::register(self.clone(), router)
+    }
+    fn authorize(&self, ctx: &RequestContext) -> Result<(), ConnectError> {
+        let mut tokens = ctx.headers().get_all(AUTH).iter();
+        if !tokens
+            .next()
+            .is_some_and(|h| bool::from(h.as_bytes().ct_eq(self.worker_token.as_bytes())))
+            || tokens.next().is_some()
+            || ctx.headers().contains_key("x-weft-pair")
+            || ctx.headers().contains_key("x-weft-remote")
+        {
+            return Err(ConnectError::permission_denied(
+                "assigned worker capability required",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn binding(
+        &self,
+        ctx: &RequestContext,
+        lease: &wire::Lease,
+    ) -> Result<(JobLeaseProof, SubmitJob), ConnectError> {
+        self.authorize(ctx)?;
+        let mut values = ctx.headers().get_all(CLAIM).iter();
+        let token = values
+            .next()
+            .and_then(|h| h.to_str().ok())
+            .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| ConnectError::permission_denied("claim proof required"))?;
+        if values.next().is_some() || lease.attempt == 0 {
+            return Err(ConnectError::permission_denied("invalid claim proof"));
+        }
+        let proof = JobLeaseProof {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: lease.command_id.clone(),
+            },
+            attempt: lease.attempt,
+            token: token.into(),
+        };
+        let request = self
+            .management
+            .pull_request(&self.node, &self.workspace, &proof)
+            .await
+            .map_err(rpc_error)?;
+        Ok((proof, request))
+    }
+
+    async fn verify(
+        &self,
+        expected: &Manifest,
+        proof: &JobLeaseProof,
+        delivery: &FileDelivery,
+    ) -> Result<(), ConnectError> {
+        match self.files.ready_path(&expected.hash).await {
+            Ok(_) => {}
+            Err(ManagedFileError::File(FileError::Io(e)))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                self.management
+                    .admit_pull_download(proof, delivery)
+                    .await
+                    .map_err(rpc_error)?;
+                identify(&self.mac, &self.workspace, &self.node).await?;
+                let remote =
+                    fixed_file_remote(self.mac.clone(), expected.clone()).map_err(file_error)?;
+                self.files
+                    .download(remote, &expected.hash)
+                    .await
+                    .map_err(cas_error)?
+                    .wait()
+                    .await
+                    .map_err(cas_error)?;
+                self.files
+                    .ready_path(&expected.hash)
+                    .await
+                    .map_err(cas_error)?;
+            }
+            Err(error) => return Err(cas_error(error)),
+        }
+        let reader = self
+            .files
+            .open_reader(&expected.hash)
+            .await
+            .map_err(cas_error)?;
+        if reader.manifest() != expected {
+            return Err(ConnectError::data_loss("delivered size or hash differs"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn file_error(error: FileError) -> ConnectError {
+    match error {
+        FileError::Remote(e) => ConnectError::new(e.code, "subscription file transfer failed"),
+        FileError::Integrity(_) => ConnectError::data_loss("subscription file verification failed"),
+        FileError::Invalid(_) => ConnectError::invalid_argument("invalid subscription file"),
+        FileError::Busy => ConnectError::resource_exhausted("subscription file busy"),
+        FileError::Cancelled => ConnectError::canceled("subscription file transfer cancelled"),
+        _ => ConnectError::internal("subscription file I/O failed"),
+    }
+}
+pub(super) fn cas_error(error: ManagedFileError) -> ConnectError {
+    match error {
+        ManagedFileError::File(error) => file_error(error),
+        ManagedFileError::Capacity => ConnectError::resource_exhausted("subscription CAS busy"),
+        _ => ConnectError::unavailable("subscription CAS unavailable"),
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl wire::SubscriptionPull for Receiver {
+    async fn claim(
+        &self,
+        ctx: RequestContext,
+        _: ServiceRequest<'_, wire::Empty>,
+    ) -> ServiceResult<wire::Assignment> {
+        self.authorize(&ctx)?;
+        let Some((subscription_id, start, claim)) = self
+            .management
+            .claim_subscription_pull(&self.node, &self.workspace)
+            .await
+            .map_err(rpc_error)?
+        else {
+            return Ok(Response::new(wire::Assignment::default()));
+        };
+        let proof = claim.lease_proof();
+        Ok(Response::new(wire::Assignment {
+            subscription_id,
+            request_json: encode(&claim.snapshot().request)?,
+            start_json: encode(&start)?,
+            attempt: proof.attempt,
+            ..Default::default()
+        })
+        .with_header(CLAIM, secret(&proof.token)?))
+    }
+    async fn heartbeat(
+        &self,
+        ctx: RequestContext,
+        input: ServiceRequest<'_, wire::Lease>,
+    ) -> ServiceResult<wire::Empty> {
+        let (proof, _) = self.binding(&ctx, &input.to_owned_message()).await?;
+        self.management
+            .heartbeat_subscription_pull(&proof)
+            .await
+            .map_err(rpc_error)?;
+        Ok(Response::new(wire::Empty::default()))
+    }
+    async fn next(
+        &self,
+        ctx: RequestContext,
+        input: ServiceRequest<'_, wire::Lease>,
+    ) -> ServiceResult<wire::Value> {
+        let (proof, _) = self.binding(&ctx, &input.to_owned_message()).await?;
+        let work = self
+            .management
+            .next_subscription_pull_work(&proof)
+            .await
+            .map_err(rpc_error)?;
+        Ok(Response::new(wire::Value {
+            value_json: encode(&work)?,
+            ..Default::default()
+        }))
+    }
+    async fn record(
+        &self,
+        ctx: RequestContext,
+        input: ServiceRequest<'_, wire::Update>,
+    ) -> ServiceResult<wire::Empty> {
+        self.authorize(&ctx)?;
+        let op = input.to_owned_message();
+        let (proof, _) = self
+            .binding(
+                &ctx,
+                op.lease
+                    .as_option()
+                    .ok_or_else(|| ConnectError::invalid_argument("missing lease"))?,
+            )
+            .await?;
+        self.management
+            .record_subscription_pull(&proof, decode(&op.value_json)?)
+            .await
+            .map_err(rpc_error)?;
+        Ok(Response::new(wire::Empty::default()))
+    }
+    async fn deliver(
+        &self,
+        ctx: RequestContext,
+        input: ServiceRequest<'_, wire::Update>,
+    ) -> ServiceResult<wire::Value> {
+        self.authorize(&ctx)?;
+        let op = input.to_owned_message();
+        let (proof, request) = self
+            .binding(
+                &ctx,
+                op.lease
+                    .as_option()
+                    .ok_or_else(|| ConnectError::invalid_argument("missing lease"))?,
+            )
+            .await?;
+        let delivery: FileDelivery = decode(&op.value_json)?;
+        if delivery.publication_scope != request.publication_scope
+            || delivery.file.size > request.max_file_bytes
+            || delivery.command_id != delivery_id(&proof.key, &delivery.target_key)
+        {
+            return Err(ConnectError::failed_precondition(
+                "file is outside the subscription delivery",
+            ));
+        }
+        let _slot = self
+            .transfer
+            .try_acquire()
+            .map_err(|_| ConnectError::resource_exhausted("subscription delivery busy"))?;
+        let expected = Manifest {
+            hash: delivery.file.hash.clone(),
+            size: delivery.file.size,
+        };
+        let guard = self.files.acquire_use().await.map_err(cas_error)?;
+        self.verify(&expected, &proof, &delivery).await?;
+        // Do not bind the lease here. A lost ACK can arrive after completion or compaction.
+        let receipt = self
+            .management
+            .publish_subscription_pull(&proof, &delivery, &guard)
+            .await
+            .map_err(rpc_error)?;
+        Ok(Response::new(wire::Value {
+            value_json: encode(&receipt)?,
+            ..Default::default()
+        }))
+    }
+    async fn complete(
+        &self,
+        ctx: RequestContext,
+        input: ServiceRequest<'_, wire::Lease>,
+    ) -> ServiceResult<wire::Empty> {
+        let (proof, _) = self.binding(&ctx, &input.to_owned_message()).await?;
+        self.management
+            .complete_subscription_pull(&proof)
+            .await
+            .map_err(rpc_error)?;
+        Ok(Response::new(wire::Empty::default()))
+    }
+}
