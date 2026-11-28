@@ -3,6 +3,8 @@
 mod browser_provider;
 #[path = "browser_rule_support/rules.rs"]
 mod browser_rules;
+#[path = "subscription_runs/mod.rs"]
+mod subscription_runs;
 mod support;
 use futures::FutureExt;
 use std::time::Duration;

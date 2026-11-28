@@ -162,6 +162,19 @@ pub async fn route_counts(h: &Harness, active: usize, queued: usize) {
     .unwrap();
 }
 
+fn subscription_file() -> Target {
+    let metadata = serde_json::json!({"author":{"external_id":{"namespace":"fixture","value":"subscription-source"}},
+                        "work":{"external_id":{"namespace":"fixture","value":"work"},"title":"Work"},
+                        "media":{"external_id":{"namespace":"fixture","value":"media"},"name":"fixture.bin","kind":"file"}});
+    Target {
+        id: "subscription-file".into(),
+        display_name: "fixture.bin".into(),
+        size: Some(CONTENT.len() as u64),
+        version: "1".into(),
+        public_metadata: serde_json::to_vec(&metadata).unwrap(),
+        ..Default::default()
+    }
+}
 pub struct Fixture;
 impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
@@ -170,6 +183,7 @@ impl Plugin for Fixture {
             plugin_id: "management-fixture".into(),
             artifact: "v1".into(),
             capabilities: vec!["discover".into(), "read".into()],
+            incremental_discovery: true,
             ..Default::default()
         }
     }
@@ -189,6 +203,49 @@ impl Plugin for Fixture {
         assert_eq!(route.request_id, call.invocation.request_id);
         assert_eq!(route.attempt, call.invocation.attempt);
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
+        if request.target == "subscription-file" {
+            return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(subscription_file()).into(),
+                ..Default::default()
+            })])));
+        }
+        if request.target == "subscription-source" {
+            let root = Target {
+                id: request.target.clone(),
+                display_name: "fixture".into(),
+                version: "v1".into(),
+                directory: true,
+                ..Default::default()
+            };
+            let mut frame = DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(root).into(),
+                ..Default::default()
+            };
+            if !request.describe_only {
+                let incremental = request.incremental.as_option().ok_or_else(|| {
+                    ConnectError::invalid_argument("incremental request required")
+                })?;
+                let skip = context["skip_keys"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|v| v == "skipped"));
+                if !skip {
+                    return Err(ConnectError::invalid_argument("missing skip selector"));
+                }
+                let already = matches!(incremental.start.as_ref(),Some(incremental_discovery::Start::Checkpoint(head)) if head==b"head-2");
+                if !already {
+                    frame.targets.push(subscription_file());
+                }
+                frame.confirmed_skips = 1;
+                frame.candidate_checkpoint = b"head-2".to_vec();
+            }
+            return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+        }
         if request.target == "progress-gated" {
             progress_stages(&call).await?;
         }
@@ -217,6 +274,9 @@ impl Plugin for Fixture {
             request.target.id, QUERY_TARGET,
             "account query must not Read"
         );
+        if request.target.id == "subscription-file" {
+            progress_gate(&call, b's').await?;
+        }
         if request.target.id == "blocked" {
             let _event =
                 tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())

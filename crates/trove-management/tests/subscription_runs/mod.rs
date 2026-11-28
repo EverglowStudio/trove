@@ -1,0 +1,381 @@
+//! Actual Control RPCs, provider streams, File publication and local progress.
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use trove_core::library::catalog::{
+    ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionKind, SubscriptionRoute,
+};
+use weft_ingest::jobs::{JobBudget, JobRecord};
+
+const SPACE: &str = "subscription-contract";
+
+fn draft(node: &str) -> SubscriptionDraft {
+    SubscriptionDraft {
+        kind: SubscriptionKind::PublicIdentity,
+        title: "Fixture".into(),
+        source_provider: "management-fixture".into(),
+        external_id: ExternalId {
+            namespace: "fixture".into(),
+            value: "subscription-source".into(),
+        },
+        config: SubscriptionConfig {
+            enabled: false,
+            interval_secs: 3600,
+            execution_node_id: node.into(),
+            parent_item_id: None,
+            account_ref: None,
+            route_policy: SubscriptionRoute::Direct,
+            filters: Default::default(),
+        },
+    }
+}
+
+fn update(key: &SubscriptionKey, config: &SubscriptionConfig) -> UpdateSubscriptionRequest {
+    UpdateSubscriptionRequest {
+        command_id: id(),
+        key: Some(key.clone()).into(),
+        config_json: serde_json::to_vec(config).unwrap(),
+        ..Default::default()
+    }
+}
+
+async fn until<T>(mut check: impl AsyncFnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(60));
+        loop {
+            poll.tick().await;
+            if let Some(value) = check().await {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for committed subscription state")
+}
+
+async fn contract(database: Option<String>) {
+    if let Some(url) = &database {
+        weft_core::service::Owner::migrate(url).await.unwrap();
+    }
+    let h = Harness::database_with_budget(database, None, JobBudget::new(1).unwrap()).await;
+    let local = h.platform.identity().await.unwrap();
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let mut draft = draft(&local);
+    let ensure = EnsureSubscriptionRequest {
+        workspace_id: SPACE.into(),
+        command_id: id(),
+        draft_json: serde_json::to_vec(&draft).unwrap(),
+        ..Default::default()
+    };
+    let entry = client
+        .ensure_subscription(ensure.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let key = entry.key.into_option().unwrap();
+    let seed = SeedSubscriptionRuntimeRequest {
+        key: Some(key.clone()).into(),
+        checkpoint: b"head-1".to_vec(),
+        skip_keys: vec!["skipped".into()],
+        retry_keys: vec!["subscription-file".into(), "unseen".into()],
+        ..Default::default()
+    };
+    client
+        .seed_subscription_runtime(seed.clone())
+        .await
+        .unwrap();
+    client
+        .seed_subscription_runtime(seed.clone())
+        .await
+        .unwrap();
+    let mut other_seed = seed;
+    other_seed.checkpoint.push(42);
+    assert_eq!(
+        client
+            .seed_subscription_runtime(other_seed)
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Aborted
+    );
+    let window = PutSubscriptionBackfillRequest {
+        key: Some(key.clone()).into(),
+        window_id: id(),
+        after: b"lo".to_vec(),
+        through: b"hi".to_vec(),
+        dry_run: true,
+        ..Default::default()
+    };
+    client
+        .put_subscription_backfill(window.clone())
+        .await
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    until(async || {
+        let state = client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .runtime
+            .into_option()
+            .unwrap();
+        state.backfills[0].previewed.then_some(())
+    })
+    .await;
+    let state = client
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert!(!state.backfills[0].completed);
+    assert_eq!(state.checkpoint, b"head-1");
+    assert!(
+        h.management
+            .jobs(JobPage {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+    let mut live = window;
+    live.expected_revision = 1;
+    live.dry_run = false;
+    client
+        .put_subscription_backfill(live.clone())
+        .await
+        .unwrap();
+    client
+        .put_subscription_backfill(live.clone())
+        .await
+        .unwrap();
+    draft.config.enabled = true;
+    client
+        .update_subscription(update(&key, &draft.config))
+        .await
+        .unwrap();
+    let mut gate = match tokio::time::timeout(Duration::from_secs(10), h.events.accept()).await {
+        Ok(gate) => gate.unwrap().0,
+        Err(_) => {
+            let history = client
+                .list_subscription_runs(SubscriptionHistoryRequest {
+                    key: Some(key.clone()).into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_owned();
+            let runtime = client
+                .get_subscription(key.clone())
+                .await
+                .unwrap()
+                .into_owned()
+                .runtime
+                .into_option()
+                .unwrap();
+            let logs =
+                std::fs::read_to_string(h.root.path().join("logs/host.jsonl")).unwrap_or_default();
+            panic!(
+                "file Read was not admitted, history={history:?} runtime={runtime:?} logs={logs}"
+            );
+        }
+    };
+    assert_eq!(gate.read_u8().await.unwrap(), b's');
+    draft.config.enabled = false;
+    client
+        .update_subscription(update(&key, &draft.config))
+        .await
+        .unwrap();
+    let mut remote = draft.config.clone();
+    remote.execution_node_id = "peer-mac".into();
+    assert_eq!(
+        client
+            .update_subscription(update(&key, &remote))
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Aborted
+    );
+    gate.write_all(b"r").await.unwrap();
+    drop(gate);
+    let history = until(async || {
+        let h = client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        h.runs.iter().any(|r| r.state == "completed").then_some(h)
+    })
+    .await;
+    assert_eq!(history.runs.len(), 2);
+    let run = history.runs.last().unwrap();
+    assert_eq!(run.published, 1);
+    assert_eq!(run.skipped, 1);
+    assert_eq!(run.previous_checkpoint, b"head-1");
+    assert_eq!(run.committed_checkpoint, b"head-1");
+    let local_command = run.command_id.clone();
+    let job_key = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: local_command.clone(),
+    };
+    until(async || {
+        matches!(
+            h.ingest.jobs().query(&job_key).await.unwrap(),
+            JobRecord::Compacted(_)
+        )
+        .then_some(())
+    })
+    .await;
+    let state = client
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert!(state.backfills[0].completed);
+    assert_eq!(state.retry_keys, ["unseen"]);
+    assert_eq!(state.skip_keys, ["skipped"]);
+    assert_eq!(state.checkpoint, b"head-1");
+    let (digest, next) = h
+        .management
+        .store
+        .subscription_digests("", 1)
+        .await
+        .unwrap();
+    assert!(next.is_empty());
+    assert_eq!(digest[0].backfill_completed, 1);
+    assert!(digest[0].last_run_at_ms.is_some());
+    let before = client
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        client
+            .ensure_subscription(ensure)
+            .await
+            .unwrap()
+            .into_owned(),
+        before
+    );
+    client
+        .update_subscription(update(&key, &remote))
+        .await
+        .unwrap();
+    remote.enabled = true;
+    client
+        .update_subscription(update(&key, &remote))
+        .await
+        .unwrap();
+    let assignment = until(async || {
+        h.management
+            .store
+            .pull_subscription_assignments("peer-mac", "", 1)
+            .await
+            .unwrap()
+            .pop()
+    })
+    .await;
+    assert_eq!(assignment.request.target_node, local);
+    assert_eq!(assignment.subscription_id, key.item_id);
+    let cmd = assignment.request.key.command_id.clone();
+    let local_scope = h.ingest.jobs().query(&job_key).await.unwrap();
+    let JobRecord::Compacted(local_receipt) = local_scope else {
+        panic!("missing compacted receipt");
+    };
+    assert_eq!(
+        assignment.request.publication_scope,
+        local_receipt.root.publication_scope
+    );
+    assert!(
+        h.management
+            .store
+            .pull_subscription_assignment("peer-else", &cmd)
+            .await
+            .is_err()
+    );
+    assert!(
+        h.management
+            .store
+            .pull_subscription_assignment("peer-mac", &local_command)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&assignment.start.context_json).unwrap()["retry_keys"],
+        serde_json::json!(["unseen"])
+    );
+    remote.enabled = false;
+    client
+        .update_subscription(update(&key, &remote))
+        .await
+        .unwrap();
+    h.management.cancel(&cmd).await.unwrap();
+    until(async || {
+        client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .runtime
+            .active_command_id
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    client
+        .update_subscription(update(&key, &draft.config))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.management
+            .store
+            .pull_subscription_assignment("peer-mac", &cmd)
+            .await
+            .unwrap()
+            .request,
+        assignment.request
+    );
+    assert!(
+        h.management
+            .store
+            .pull_subscription_assignments("peer-mac", "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .runtime
+            .checkpoint,
+        b"head-1"
+    );
+    drop(client);
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn sqlite_subscription_run_contract() {
+    contract(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh, isolated PostgreSQL database"]
+async fn pg_subscription_run_contract() {
+    contract(Some(std::env::var("TROVE_TEST_DATABASE_URL").unwrap())).await;
+}

@@ -7,7 +7,7 @@ use nix::{
 use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -380,7 +380,7 @@ async fn kill_restart(root: &Path, worker: &str, ready: &str, recovered: &str) -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measures a native management host with 1000 real idle subscriptions"]
-async fn subscription_auto_download_and_idle_cpu() {
+async fn subscription_incremental_check_and_idle_cpu() {
     use nix::sys::time::TimeValLike;
     let root = tempfile::Builder::new()
         .prefix("s1-h-")
@@ -388,79 +388,108 @@ async fn subscription_auto_download_and_idle_cpu() {
         .unwrap();
     let host = open(root.path(), true, None).await;
     let m = host.management();
-    let source_id = source(&host, 0).await;
-    let subscription_id = id();
+    use trove_core::library::catalog::{
+        ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionKind, SubscriptionRoute,
+    };
+    let mut exe = Executable::new(std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap());
+    exe.env
+        .insert("WEFT_FIXTURE_ID".into(), "subscription-fixture".into());
+    exe.env
+        .insert("WEFT_FIXTURE_MODE".into(), "incremental".into());
+    m.register(
+        Registration {
+            plugin_id: "subscription-fixture".into(),
+            artifact: "fixture-v1".into(),
+            endpoint: Endpoint::Executable(exe),
+            startup_timeout: WAIT,
+            shutdown_timeout: WAIT,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let owner = host.files().owner();
+    let library = trove_core::library::Library::local(owner.clone(), "scheduler");
+    library.catalog().initialize().await.unwrap();
+    let mut draft = SubscriptionDraft {
+        kind: SubscriptionKind::Collection,
+        title: "Idle".into(),
+        external_id: ExternalId {
+            namespace: "subscription-fixture".into(),
+            value: String::new(),
+        },
+        source_provider: "subscription-fixture".into(),
+        config: SubscriptionConfig {
+            enabled: false,
+            interval_secs: 3600,
+            execution_node_id: owner.identity().into(),
+            route_policy: SubscriptionRoute::Direct,
+            account_ref: None,
+            parent_item_id: None,
+            filters: Default::default(),
+        },
+    };
+    for i in 0..1000 {
+        draft.external_id.value = format!("idle-{i}");
+        library
+            .catalog()
+            .ensure_subscription(id(), draft.clone())
+            .await
+            .unwrap();
+    }
+    draft.external_id.value = "root".into();
+    let active = m
+        .ensure_subscription(EnsureSubscriptionRequest {
+            command_id: id(),
+            workspace_id: "scheduler".into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap();
+    // The fixture has 257 source records. An up-to-date subscription reads only the frontier.
+    m.seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+        key: Some(active.clone()).into(),
+        checkpoint: 257u64.to_le_bytes().to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    draft.config.enabled = true;
+    m.update_subscription(UpdateSubscriptionRequest {
+        command_id: id(),
+        key: Some(active.clone()).into(),
+        config_json: serde_json::to_vec(&draft.config).unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let start = Instant::now();
-    mutate(
-        &m,
-        record::Value::Subscription(
-            Subscription {
-                id: subscription_id.clone(),
-                workspace_id: "scheduler".into(),
-                label: "Active".into(),
-                enabled: true,
-                ..Default::default()
-            }
-            .into(),
-        ),
-    )
-    .await;
-    mutate(
-        &m,
-        record::Value::Association(
-            Association {
-                id: id(),
-                source_id,
-                subscription_id,
-                enabled: true,
-                ..Default::default()
-            }
-            .into(),
-        ),
-    )
-    .await;
-    let job = tokio::time::timeout(Duration::from_secs(2), async {
+    m.start_scheduler("scheduler");
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let page = m
-                .jobs(JobPage {
-                    limit: 4,
+            let history = m
+                .list_subscription_runs(SubscriptionHistoryRequest {
+                    key: Some(active.clone()).into(),
                     ..Default::default()
                 })
                 .await
                 .unwrap();
-            if let Some(job) = page.jobs.into_iter().find(|j| j.state == "completed") {
-                return job;
+            if let Some(run) = history.runs.iter().find(|r| r.state == "completed") {
+                assert_eq!(run.published, 0);
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(job.published_files, 1);
-    let immediate = start.elapsed().as_secs_f64() * 1000.0;
-    let future = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-        + 3_600_000;
-    for i in 0..1000 {
-        mutate(
-            &m,
-            record::Value::Subscription(
-                Subscription {
-                    id: id(),
-                    workspace_id: "scheduler".into(),
-                    label: format!("Idle {i}"),
-                    enabled: true,
-                    first_check_at_ms: Some(future),
-                    ..Default::default()
-                }
-                .into(),
-            ),
-        )
-        .await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let immediate = start.elapsed().as_secs_f64() * 1000.;
+    // Let the Item version containing the published root finish the initial reconciliation.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let clock = || {
         clock_gettime(ClockId::CLOCK_PROCESS_CPUTIME_ID)
             .unwrap()

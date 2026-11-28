@@ -4,12 +4,13 @@ use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
     subscriptions::{self as storage, RunOutcome},
 };
-use futures::{StreamExt, stream::FuturesUnordered};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use std::{
     collections::BTreeSet,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::task::JoinSet;
+use tracing::instrument::WithSubscriber;
 use weft_ingest::jobs::{FailureKind, JobKey as DurableKey, JobSnapshot};
 
 pub(crate) fn now_ms() -> i64 {
@@ -32,7 +33,7 @@ impl Management {
         let store = self.store.clone();
         *slot = Some(owned(
             async move {
-                let mut pending = FuturesUnordered::new();
+                let mut pending = JoinSet::new();
                 let mut active = BTreeSet::new();
                 let mut catalog_version = None;
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -40,7 +41,8 @@ impl Management {
                 loop {
                     tokio::select! { biased;
                         _=stop.cancelled()=>break,
-                        Some((id,result))=pending.next(),if !pending.is_empty()=>{
+                        Some(joined)=pending.join_next(),if !pending.is_empty()=>{
+                            let (id,result) = joined.map_err(Error::from)?;
                             active.remove(&id);
                             if let Err(error)=result {Failure::record(error,"check_subscription");}
                             continue;
@@ -126,14 +128,25 @@ impl Management {
                         if active.insert(id.clone()) {
                             let workspace = workspace.clone();
                             let manager = manager.clone();
-                            pending.push(async move {
-                                let result = manager.check_subscription(&workspace, &id).await;
-                                (id, result)
-                            });
+                            let dispatch = manager.dispatch();
+                            pending.spawn(
+                                async move {
+                                    let result = manager.check_subscription(&workspace, &id).await;
+                                    (id, result)
+                                }
+                                .with_subscriber(dispatch),
+                            );
                         }
                     }
                 }
-                while pending.next().await.is_some() {}
+                while let Some(joined) = pending.join_next().await {
+                    let (_, result) = joined.map_err(Error::from)?;
+                    if let Err(error) = result
+                        && !matches!(error, Error::Closed)
+                    {
+                        Failure::record(error, "drain_subscription");
+                    }
+                }
                 Ok(())
             },
             "subscription_scheduler",

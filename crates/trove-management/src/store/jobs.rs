@@ -97,14 +97,6 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            let source = read(&tx, "source", &submit.source_id).await?;
-            let revision = source.revision;
-            let Some(record::Value::Source(source)) = source.value else {
-                return Err(Error::Schema);
-            };
-            if source.execution_node_id != self.node_id {
-                return Err(Error::Conflict);
-            }
             if let Some(row) = binding::Entity::find_by_id(submit.command_id.clone())
                 .one(&tx)
                 .await?
@@ -113,7 +105,7 @@ impl ManagementStore {
                     return Err(Error::Conflict);
                 }
                 let binding = binding_projection::decode(&row)?;
-                if binding.request.target_node != source.execution_node_id {
+                if binding.request.target_node != self.node_id {
                     return Err(Error::Conflict);
                 }
                 match (&placement, &binding.placement) {
@@ -124,6 +116,14 @@ impl ManagementStore {
                     _ => return Err(Error::Conflict),
                 }
                 return Ok(binding);
+            }
+            let source = read(&tx, "source", &submit.source_id).await?;
+            let revision = source.revision;
+            let Some(record::Value::Source(source)) = source.value else {
+                return Err(Error::Schema);
+            };
+            if source.execution_node_id != self.node_id {
+                return Err(Error::Conflict);
             }
             if placement
                 .as_ref()
