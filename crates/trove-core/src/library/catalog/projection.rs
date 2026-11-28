@@ -1,0 +1,522 @@
+//! Project a provider's public metadata onto an already published File.
+use super::{
+    facts::{self, FactOrigin, Facts, MediaKind, SourceFacts, TimeField, TimeInput},
+    normalize::{normalize_mime, normalize_time},
+    *,
+};
+use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde_json::Value;
+use std::fmt;
+use weft_core::{
+    ErrorCode,
+    items::{ItemPredicate, MAX_ITEM_TITLE_BYTES},
+};
+
+pub const SUMMARY_PROPERTY: &str = "trove:summary";
+const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
+
+// Require a JSON object at each record boundary. Serde's derived struct
+// deserializer also accepts positional arrays, including for ExternalId.
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+// Optional fields may be omitted. A present field has its declared JSON type.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn media_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<MediaKind, D::Error> {
+    MediaKind::deserialize(String::deserialize(deserializer)?.into_deserializer())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicMetadata {
+    #[serde(deserialize_with = "object")]
+    author: PublicAuthor,
+    #[serde(deserialize_with = "object")]
+    work: PublicWork,
+    #[serde(deserialize_with = "object")]
+    media: PublicMedia,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicAuthor {
+    #[serde(deserialize_with = "object")]
+    external_id: ExternalId,
+    #[serde(default, deserialize_with = "present")]
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicWork {
+    #[serde(deserialize_with = "object")]
+    external_id: ExternalId,
+    title: String,
+    #[serde(default, deserialize_with = "present")]
+    summary: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    published_at_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicMedia {
+    #[serde(deserialize_with = "object")]
+    external_id: ExternalId,
+    name: String,
+    #[serde(deserialize_with = "media_kind")]
+    kind: MediaKind,
+    #[serde(default, deserialize_with = "present")]
+    mime: Option<String>,
+}
+
+impl PublicMetadata {
+    fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
+        if bytes.len() > MAX_PUBLIC_METADATA_BYTES {
+            return Err(ConnectError::invalid_argument(
+                "public metadata exceeds the target size limit",
+            ));
+        }
+        let mut json = serde_json::Deserializer::from_slice(bytes);
+        let mut metadata: Self = object(&mut json)
+            .and_then(|value| json.end().map(|()| value))
+            .map_err(|_| ConnectError::invalid_argument("invalid public publication metadata"))?;
+        metadata.author.external_id.key()?;
+        metadata.work.external_id.key()?;
+        metadata.media.external_id.key()?;
+        if let Some(title) = &metadata.author.title {
+            nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
+        }
+        nonempty(&metadata.work.title, MAX_ITEM_TITLE_BYTES, "work title")?;
+        if let Some(summary) = &metadata.work.summary
+            && summary.contains('\0')
+        {
+            return Err(ConnectError::invalid_argument("invalid work summary"));
+        }
+        nonempty(&metadata.media.name, MAX_ITEM_TITLE_BYTES, "media filename")?;
+        if metadata.media.name.contains(['/', '\\'])
+            || matches!(metadata.media.name.as_str(), "." | "..")
+        {
+            return Err(ConnectError::invalid_argument("invalid media filename"));
+        }
+        if let Some(mime) = &mut metadata.media.mime {
+            *mime = normalize_mime(mime)
+                .ok_or_else(|| ConnectError::invalid_argument("invalid media MIME type"))?;
+        }
+        metadata.tags.sort_unstable();
+        metadata.tags.dedup();
+        for tag in &metadata.tags {
+            nonempty(tag, MAX_ITEM_TITLE_BYTES, "public tag")?;
+        }
+        Ok(metadata)
+    }
+}
+
+impl PublicWork {
+    fn properties(&self, provider: &str) -> Result<ItemProperties, ConnectError> {
+        let key = self.external_id.key()?;
+        let times = self.published_at_ms.map(|ms| {
+            normalize_time(
+                TimeField::Published,
+                Some(TimeInput::EpochMilliseconds(ms)),
+                FactOrigin {
+                    source_key: key.clone(),
+                    field: "/work/published_at_ms".into(),
+                },
+                None,
+            )
+        });
+        let mut properties = facts::fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some(provider.into()),
+                key,
+            }),
+            times: times.into_iter().collect(),
+            ..Facts::default()
+        })?;
+        if let Some(summary) = &self.summary {
+            properties.insert(SUMMARY_PROPERTY.into(), summary.clone().into());
+        }
+        Ok(properties)
+    }
+}
+
+fn check_binding(item: &Item, key: &str, value: &str) -> Result<(), ConnectError> {
+    if item
+        .properties
+        .get(key)
+        .is_some_and(|stored| stored.as_str() != Some(value))
+    {
+        return Err(ConnectError::failed_precondition(
+            "publication conflicts with an existing catalog identity",
+        ));
+    }
+    Ok(())
+}
+
+fn update_properties(
+    item: &Item,
+    mut properties: ItemProperties,
+    mutations: &mut Vec<ItemMutation>,
+) {
+    if let Some(dates) = properties
+        .get_mut(facts::DATE_FACTS)
+        .and_then(Value::as_object_mut)
+    {
+        // Only the Published entry belongs to this envelope.
+        if let Some(previous) = item
+            .properties
+            .get(facts::DATE_FACTS)
+            .and_then(Value::as_object)
+        {
+            for (field, fact) in previous {
+                dates.entry(field.clone()).or_insert_with(|| fact.clone());
+            }
+        }
+        let civil = TimeField::Published.civil_property();
+        if item.properties.contains_key(civil) {
+            mutations.push(ItemMutation::SetProperty {
+                item: ItemRef::Id(item.summary.id.clone()),
+                key: civil.into(),
+                value: None,
+            });
+        }
+    }
+    for (key, value) in properties {
+        if item.properties.get(&key) != Some(&value) {
+            mutations.push(ItemMutation::SetProperty {
+                item: ItemRef::Id(item.summary.id.clone()),
+                key,
+                value: Some(value),
+            });
+        }
+    }
+}
+
+impl Catalog<'_> {
+    /// Apply the allowlisted JSON envelope to the live File UUID from the
+    /// publication receipt. Initialize the catalog before processing a job.
+    /// The caller may acknowledge the pending projection after this succeeds.
+    pub async fn project_publication(
+        &self,
+        provider: &str,
+        file_item_id: &str,
+        public_metadata: &[u8],
+    ) -> Result<(), ConnectError> {
+        nonempty(provider, 1024, "publication provider")?;
+        let public = PublicMetadata::parse(public_metadata)?;
+        loop {
+            let version = self.library.state().await?.applied_version;
+            let mutations = self
+                .publication_mutations(provider, file_item_id, &public)
+                .await?;
+            if mutations.is_empty() {
+                // Queries above are individually consistent. Only acknowledge
+                // a no-op if their combined snapshot also stayed current.
+                if self.library.state().await?.applied_version == version {
+                    return Ok(());
+                }
+                continue;
+            }
+            // Weft binds command replay to the expected version and mutations.
+            let payload = serde_json::to_vec(&(&version, &mutations))
+                .map_err(|_| ConnectError::internal("invalid publication command"))?;
+            let command = format!("trove:catalog:publication:{}", blake3::hash(&payload));
+            match self.library.apply(command, Some(version), mutations).await {
+                Ok(result) if result.receipt.applied && result.receipt.durable => return Ok(()),
+                Ok(_) => {
+                    return Err(ConnectError::failed_precondition(
+                        "publication was not applied",
+                    ));
+                }
+                Err(error) if error.code == ErrorCode::Aborted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn publication_mutations(
+        &self,
+        provider: &str,
+        file_item_id: &str,
+        public: &PublicMetadata,
+    ) -> Result<Vec<ItemMutation>, ConnectError> {
+        let file = self.library.get(file_item_id.into()).await?;
+        if !file.summary.alive || file.summary.kind != ItemContentKind::File {
+            return Err(ConnectError::invalid_argument(
+                "publication requires a live File item",
+            ));
+        }
+        let media_key = public.media.external_id.key()?;
+        check_binding(&file, EXTERNAL_ID_PROPERTY, &media_key)?;
+        check_binding(&file, facts::SOURCE_PROVIDER, provider)?;
+        let mut mutations = Vec::new();
+        let mut file_properties = ItemProperties::from([
+            (EXTERNAL_ID_PROPERTY.into(), media_key.into()),
+            (facts::SOURCE_PROVIDER.into(), provider.into()),
+            (
+                facts::MEDIA_KIND.into(),
+                serde_json::to_value(public.media.kind)
+                    .map_err(|_| ConnectError::internal("invalid media kind"))?,
+            ),
+        ]);
+        if let Some(mime) = &public.media.mime {
+            file_properties.insert(facts::MEDIA_MIME.into(), mime.clone().into());
+        }
+        update_properties(&file, file_properties, &mut mutations);
+        let author = self
+            .publication_record(
+                "author".into(),
+                PUBLIC_IDENTITY_TYPE,
+                &public.author.external_id,
+                public.author.title.as_deref(),
+                [(facts::SOURCE_PROVIDER.into(), provider.into())].into(),
+                &mut mutations,
+            )
+            .await?;
+        let work = self
+            .publication_record(
+                "work".into(),
+                WORK_TYPE,
+                &public.work.external_id,
+                Some(&public.work.title),
+                public.work.properties(provider)?,
+                &mut mutations,
+            )
+            .await?;
+        self.publication_edge(
+            AUTHORED_RELATION,
+            &author,
+            &work,
+            provider,
+            None,
+            &mut mutations,
+        )
+        .await?;
+        self.publication_edge(
+            WORK_FILE_RELATION,
+            &work,
+            &ItemRef::Id(file_item_id.into()),
+            provider,
+            Some(&public.media.name),
+            &mut mutations,
+        )
+        .await?;
+        for (index, tag) in public.tags.iter().enumerate() {
+            let external_id = ExternalId {
+                namespace: provider.into(),
+                value: tag.clone(),
+            };
+            let target = self
+                .publication_record(
+                    format!("tag-{index}"),
+                    TAG_TYPE,
+                    &external_id,
+                    Some(tag),
+                    [(facts::SOURCE_PROVIDER.into(), provider.into())].into(),
+                    &mut mutations,
+                )
+                .await?;
+            self.publication_edge(
+                WORK_TAG_RELATION,
+                &work,
+                &target,
+                provider,
+                None,
+                &mut mutations,
+            )
+            .await?;
+        }
+        Ok(mutations)
+    }
+
+    async fn publication_record(
+        &self,
+        temp: String,
+        type_id: &str,
+        external_id: &ExternalId,
+        title: Option<&str>,
+        properties: ItemProperties,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<ItemRef, ConnectError> {
+        if type_id == PUBLIC_IDENTITY_TYPE {
+            let subscriptions = self
+                .lookup(
+                    Some(SUBSCRIPTION_TYPE.into()),
+                    external_id.clone(),
+                    String::new(),
+                    2,
+                )
+                .await?;
+            if subscriptions
+                .entries
+                .iter()
+                .any(|entry| !entry.item.types.iter().any(|ty| ty == PUBLIC_IDENTITY_TYPE))
+            {
+                return Err(ConnectError::failed_precondition(
+                    "author identity already belongs to a collection subscription",
+                ));
+            }
+        }
+        let matches = self
+            .lookup(Some(type_id.into()), external_id.clone(), String::new(), 2)
+            .await?;
+        match matches.entries.as_slice() {
+            [] => {
+                mutations.push(record_mutation(
+                    temp.clone(),
+                    Record {
+                        type_id: type_id.into(),
+                        title: title.unwrap_or_default().into(),
+                        external_id: Some(external_id.clone()),
+                        properties,
+                    },
+                )?);
+                Ok(ItemRef::Temp(temp))
+            }
+            [entry] => {
+                let item = self.library.get(entry.item.id.clone()).await?;
+                if item.summary.kind != ItemContentKind::Metadata
+                    || (type_id == PUBLIC_IDENTITY_TYPE
+                        && !item.summary.types.iter().any(|ty| ty == AUTHOR_TYPE))
+                {
+                    return Err(ConnectError::failed_precondition(
+                        "catalog identity is not metadata",
+                    ));
+                }
+                if let Some(source) = properties
+                    .get(facts::SOURCE_PROVIDER)
+                    .and_then(|v| v.as_str())
+                {
+                    check_binding(&item, facts::SOURCE_PROVIDER, source)?;
+                }
+                update_properties(&item, properties, mutations);
+                let id = ItemRef::Id(entry.item.id.clone());
+                if let Some(title) = title
+                    && type_id == WORK_TYPE
+                    && item.summary.title != title
+                {
+                    mutations.push(ItemMutation::SetTitle {
+                        item: id.clone(),
+                        title: title.into(),
+                    });
+                }
+                Ok(id)
+            }
+            _ => Err(ConnectError::failed_precondition(
+                "ambiguous catalog external identity",
+            )),
+        }
+    }
+
+    async fn publication_edge(
+        &self,
+        relation: &str,
+        parent: &ItemRef,
+        child: &ItemRef,
+        provider: &str,
+        name: Option<&str>,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<(), ConnectError> {
+        let role = (relation == AUTHORED_RELATION).then_some("author");
+        if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (parent, child) {
+            let mut properties = vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))];
+            if let Some(role) = role {
+                properties.push(equal(ROLE_PROPERTY, ItemScalar::String(role.into())));
+            }
+            let page = self
+                .library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::Children {
+                            parent: parent_id.clone(),
+                            relation: relation.into(),
+                        },
+                        predicate: ItemPredicate::And {
+                            predicates: vec![
+                                ItemPredicate::Ids {
+                                    ids: vec![child_id.clone()],
+                                },
+                                ItemPredicate::ScopeEdge {
+                                    predicate: ItemFilter {
+                                        types: Vec::new(),
+                                        properties,
+                                    }
+                                    .into(),
+                                },
+                            ],
+                        },
+                        order: Vec::new(),
+                    },
+                    String::new(),
+                    2,
+                )
+                .await?;
+            match page.entries.as_slice() {
+                [] => {}
+                [entry] => {
+                    let edge = entry
+                        .edge
+                        .as_ref()
+                        .ok_or_else(|| ConnectError::internal("missing catalog edge"))?;
+                    if let Some(name) = name
+                        && edge.name != name
+                    {
+                        mutations.push(ItemMutation::SetEdgeName {
+                            edge_id: edge.id.clone(),
+                            name: name.into(),
+                        });
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    return Err(ConnectError::failed_precondition(
+                        "ambiguous publication assertion",
+                    ));
+                }
+            }
+        }
+        let temp = format!("edge-{}", mutations.len());
+        let mut mutation = assertion_mutation(
+            temp,
+            relation.into(),
+            parent.clone(),
+            child.clone(),
+            Assertion {
+                source: provider.into(),
+                confirmed: false,
+                role: role.map(str::to_owned),
+                properties: Default::default(),
+            },
+        )?;
+        if let (Some(filename), ItemMutation::Link { name, .. }) = (name, &mut mutation) {
+            *name = filename.into();
+        }
+        mutations.push(mutation);
+        Ok(())
+    }
+}

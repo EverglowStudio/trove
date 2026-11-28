@@ -5,6 +5,7 @@
 
 pub mod facts;
 pub mod normalize;
+pub mod projection;
 mod schema;
 mod subscription;
 
