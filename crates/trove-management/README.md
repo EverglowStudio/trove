@@ -430,11 +430,21 @@ changes wake that owner's observers without starting another worker or pool.
 | `routes`, `enable_route`, `put_route_pool`, `import_routes` | Real shared route catalog/runtime; direct routing still requires an explicit selection. |
 | `log_status`, `set_log_filter` | The existing host logger's bounded output/status and dynamic filter. While running, the returned status also requests a shared diagnostic snapshot through this logger's dispatch. |
 
-Management uses one timer and a min-heap of subscription deadlines. Enabling an
-association schedules its first check at the requested future time, or immediately
-when that time has passed. A failed subscription retries its original occurrence
-independently. Management reserves a UUIDv7 for each subscription occurrence,
-association and source before submission. A retry or restart reuses that command ID.
+The NAS starts one subscription scheduler for its configured workspace. Catalog
+Items hold public configuration. The local runtime row holds the committed
+head, retry and skip keys, backfill windows, pause reason and active command.
+A due run freezes its command, provider artifact, execution node and selectors
+together with the Weft Job. Pausing prevents new admissions. Reassignment
+requires a disabled subscription and a drained run. A remote assignee can
+retrieve the original binding after completion or a later reassignment.
+
+A successful job projects its published files into Catalog before committing
+its run summary and checkpoint. A backfill completes its own window. A preview
+performs discovery and records counts while preserving the head and file store.
+Only a projected file with the exact retry key can clear that key. After the
+summary commits, the scheduler compacts the job outside the completion observer.
+Compacted commands retain their original receipt and release a quota slot.
+The host reads the two local tables for run history and subscription digests.
 
 The dispatcher owns each accepted submission through its SQL commit and retries
 when execution capacity becomes available. An admitted Start records its account

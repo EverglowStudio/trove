@@ -62,6 +62,13 @@ impl Management {
                     };
                     let mut due = Vec::new();
                     let refreshed = async {
+                        if catalog_version.is_none() {
+                            library
+                                .catalog()
+                                .initialize()
+                                .await
+                                .map_err(super::subscriptions::catalog_error)?;
+                        }
                         let version = library
                             .state()
                             .await
@@ -166,7 +173,13 @@ impl Management {
             .all(&self.store.connection)
             .await?;
         for id in pending {
-            self.ingest.compact_completed(&store::job_key(&id)?).await?;
+            if let Err(error) = self.ingest.compact_completed(&store::job_key(&id)?).await {
+                if self.stop.is_cancelled() {
+                    return Ok(());
+                }
+                Failure::record(error.into(), "compact_subscription");
+                continue;
+            }
             runs::Entity::update_many()
                 .col_expr(runs::Column::CompactPending, Expr::val(false))
                 .filter(runs::Column::CommandId.eq(&id))
@@ -185,6 +198,9 @@ impl Management {
         let library = self.store.library(workspace)?;
         let (item, run) = {
             let _gate = self.store.subscription_gate.lock().await;
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
             let item = library
                 .catalog()
                 .subscription(id.to_owned())
@@ -203,15 +219,27 @@ impl Management {
             } else {
                 let config = &item.subscription.config;
                 if state.paused_reason.as_deref() == Some("credentials") {
-                    let Some(account) = &config.account_ref else {
+                    if !config.enabled {
                         return Ok(());
-                    };
-                    let credential = self.store.credential_state(account).await?;
-                    if !credential.present
-                        || state
-                            .paused_credential_revision
-                            .is_some_and(|r| credential.revision <= r as u64)
-                    {
+                    }
+                    let paused = runs::Entity::find()
+                        .filter(runs::Column::SubscriptionItemId.eq(id))
+                        .order_by_desc(runs::Column::CommandId)
+                        .one(&self.store.connection)
+                        .await?
+                        .ok_or(Error::Schema)?;
+                    let previous = storage::selectors(&paused)?.account_id;
+                    if let Some(account) = &config.account_ref {
+                        let credential = self.store.credential_state(account).await?;
+                        if !credential.present
+                            || (previous.as_ref() == Some(account)
+                                && state
+                                    .paused_credential_revision
+                                    .is_some_and(|r| credential.revision <= r as u64))
+                        {
+                            return Ok(());
+                        }
+                    } else if previous.is_none() {
                         return Ok(());
                     }
                     states::Entity::update_many()
@@ -268,7 +296,7 @@ impl Management {
                     fulfilled: Default::default(),
                 },
                 Err(e) if self.stop.is_cancelled() => return Err(e),
-                Err(e) => failure_outcome(e.code(), credentials),
+                Err(e) => failure_outcome(subscription_error_code(&e), credentials),
             }
         } else {
             let mut record = self.ingest.jobs().query(&key).await?;
@@ -298,7 +326,7 @@ impl Management {
                 };
                 if let Err(e) = execution.wait().await {
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
-                    failure = Some(e.cause.code());
+                    failure = Some(subscription_error_code(&e.cause));
                 }
                 if self.stop.is_cancelled() {
                     return Ok(());
@@ -309,7 +337,22 @@ impl Management {
                 return Err(Error::Schema);
             };
             if job.state == JobState::Completed {
-                self.project_subscription(&library, &key, &job).await?;
+                if let Err(error) = self.project_subscription(&library, &key, &job).await {
+                    let code = error.code().grpc_code() as i32;
+                    if run.state != "projecting" || run.error != Some(code) {
+                        runs::Entity::update_many()
+                            .col_expr(runs::Column::State, Expr::val("projecting"))
+                            .col_expr(runs::Column::Error, Expr::val(code))
+                            .col_expr(runs::Column::Failed, Expr::val(1i64))
+                            .filter(runs::Column::CommandId.eq(&run.command_id))
+                            .filter(runs::Column::FinishedAtMs.is_null())
+                            .exec(&self.store.connection)
+                            .await?;
+                        let failure = Failure::record(error, "subscription_projection");
+                        tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%failure.id,error_code=code,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
+                    }
+                    return Ok(());
+                }
                 let skipped = job.confirmed_skips;
                 let retry = storage::runtime_wire(
                     &states::Entity::find_by_id(id)
@@ -405,6 +448,11 @@ impl Management {
         self.store
             .finish_subscription(&current, &run, outcome, now_ms())
             .await?;
+        self.admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .remove(&run.command_id);
         tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=stage as i32,"subscription finished");
         self.wake_subscription_scheduler();
         Ok(())
@@ -439,6 +487,14 @@ impl Management {
                 self.ingest.jobs().mark_projected(key, &file.key).await?;
             }
         }
+    }
+}
+
+fn subscription_error_code(error: &Error) -> connectrpc::ErrorCode {
+    if matches!(error, Error::CredentialUnavailable(_)) {
+        connectrpc::ErrorCode::Unauthenticated
+    } else {
+        error.code()
     }
 }
 

@@ -49,6 +49,24 @@ impl Management {
         entry(workspace, item, Some(runtime_wire(&state)?))
     }
 
+    async fn subscription_receipt(
+        &self,
+        library: &trove_core::library::Library,
+        receipt: SubscriptionItem,
+    ) -> Result<SubscriptionEntry> {
+        let current = library
+            .catalog()
+            .subscription(receipt.item_id.clone())
+            .await
+            .map_err(catalog_error)?;
+        let workspace = library.space().workspace_id;
+        let state = self
+            .store
+            .observe_subscription(&workspace, &current, scheduler::now_ms())
+            .await?;
+        entry(&workspace, receipt, Some(runtime_wire(&state)?))
+    }
+
     pub async fn ensure_subscription(
         &self,
         r: EnsureSubscriptionRequest,
@@ -67,7 +85,7 @@ impl Management {
             .ensure_subscription(r.command_id, draft)
             .await
             .map_err(catalog_error)?;
-        let entry = self.subscription_entry(&r.workspace_id, item).await?;
+        let entry = self.subscription_receipt(&library, item).await?;
         self.wake_subscription_scheduler();
         Ok(entry)
     }
@@ -85,6 +103,14 @@ impl Management {
         let config: SubscriptionConfig = payload(&r.config_json)?;
         let library = self.store.library(&key.workspace_id)?;
         let _gate = self.store.subscription_gate.lock().await;
+        if let Some(receipt) = library
+            .catalog()
+            .subscription_update_receipt(&r.command_id, &key.item_id, &config)
+            .await
+            .map_err(catalog_error)?
+        {
+            return self.subscription_receipt(&library, receipt).await;
+        }
         let current = library
             .catalog()
             .subscription(key.item_id.clone())
@@ -106,7 +132,7 @@ impl Management {
             .update_subscription(r.command_id, key.item_id, config)
             .await
             .map_err(catalog_error)?;
-        let entry = self.subscription_entry(&key.workspace_id, item).await?;
+        let entry = self.subscription_receipt(&library, item).await?;
         self.wake_subscription_scheduler();
         Ok(entry)
     }

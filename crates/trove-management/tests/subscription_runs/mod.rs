@@ -262,14 +262,15 @@ async fn contract(database: Option<String>) {
         .into_owned();
     assert_eq!(
         client
-            .ensure_subscription(ensure)
+            .ensure_subscription(ensure.clone())
             .await
             .unwrap()
             .into_owned(),
         before
     );
+    let move_to_mac = update(&key, &remote);
     client
-        .update_subscription(update(&key, &remote))
+        .update_subscription(move_to_mac.clone())
         .await
         .unwrap();
     remote.enabled = true;
@@ -314,6 +315,44 @@ async fn contract(database: Option<String>) {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&assignment.start.context_json).unwrap()["retry_keys"],
         serde_json::json!(["unseen"])
+    );
+    let receipt = client
+        .update_subscription(move_to_mac.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let original: SubscriptionDraft = serde_json::from_slice(&receipt.draft_json).unwrap();
+    assert!(!original.config.enabled);
+    assert_eq!(original.config.execution_node_id, "peer-mac");
+    let created = client
+        .ensure_subscription(ensure)
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(created.key.as_option(), Some(&key));
+    let initial: SubscriptionDraft = serde_json::from_slice(&created.draft_json).unwrap();
+    assert_eq!(initial.config, draft.config);
+    assert_eq!(initial.config.execution_node_id, local);
+    assert_eq!(
+        created.runtime.active_command_id.as_deref(),
+        Some(cmd.as_str())
+    );
+    let current = client
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let current_draft: SubscriptionDraft = serde_json::from_slice(&current.draft_json).unwrap();
+    assert_eq!(current_draft.config, remote);
+    assert_eq!(
+        current.runtime.active_command_id.as_deref(),
+        Some(cmd.as_str())
+    );
+    let mut conflict = move_to_mac;
+    conflict.config_json = serde_json::to_vec(&remote).unwrap();
+    assert_eq!(
+        client.update_subscription(conflict).await.unwrap_err().code,
+        connectrpc::ErrorCode::Aborted
     );
     remote.enabled = false;
     client
@@ -378,4 +417,143 @@ async fn sqlite_subscription_run_contract() {
 #[ignore = "requires a fresh, isolated PostgreSQL database"]
 async fn pg_subscription_run_contract() {
     contract(Some(std::env::var("TROVE_TEST_DATABASE_URL").unwrap())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
+    let h = Harness::open().await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let account = id();
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: account.clone(),
+                        provider: "management-fixture".into(),
+                        remote_id: "account".into(),
+                        label: "Account".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let old = h
+        .management
+        .store
+        .put_credential(
+            &account,
+            0,
+            br#"{"credentials":{"status":"expired"}}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+    let mut draft = draft(&h.platform.identity().await.unwrap());
+    draft.external_id.value = "subscription-auth".into();
+    draft.config.account_ref = Some(account.clone());
+    draft.config.interval_secs = 1;
+    draft.config.enabled = true;
+    let key = client
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .key
+        .into_option()
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    until(async || {
+        let (rows, _) = h
+            .management
+            .store
+            .subscription_digests("", 10)
+            .await
+            .unwrap();
+        let row = rows.first()?;
+        (row.paused_for_credentials
+            && row.last_error == Some(TaskErrorCode::Unauthenticated)
+            && row.next_run_at_ms.is_none())
+        .then_some(())
+    })
+    .await;
+    assert!(
+        client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .runtime
+            .checkpoint
+            .is_empty()
+    );
+    h.management
+        .store
+        .put_credential(
+            &account,
+            old.revision,
+            br#"{"credentials":{"status":"ready"}}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        let history = client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        (history
+            .runs
+            .iter()
+            .filter(|r| r.state == "completed")
+            .count()
+            >= 2)
+            .then_some(history)
+    })
+    .await;
+    let history = client
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let last = history.runs.last().unwrap();
+    assert_eq!(last.previous_checkpoint, b"auth-head");
+    assert_eq!(last.committed_checkpoint, b"auth-head");
+    assert_eq!(last.published, 0);
+    let (rows, _) = h
+        .management
+        .store
+        .subscription_digests("", 1)
+        .await
+        .unwrap();
+    assert!(!rows[0].paused_for_credentials);
+    // Host close retains the original observed business failure through recovery.
+    let failure = h.management.close().await.unwrap_err();
+    assert_eq!(
+        failure.connect_error().code,
+        connectrpc::ErrorCode::Unauthenticated
+    );
+    assert_eq!(h.finish().await.as_deref(), Some(failure.id.as_str()));
 }

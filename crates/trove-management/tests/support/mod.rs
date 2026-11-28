@@ -204,6 +204,31 @@ impl Plugin for Fixture {
         assert_eq!(route.request_id, call.invocation.request_id);
         assert_eq!(route.attempt, call.invocation.attempt);
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
+        if request.target == "subscription-auth" {
+            if context["credentials"]["status"] != "ready" {
+                return Err(ConnectError::unauthenticated("fixture credential rejected"));
+            }
+            let root = Target {
+                id: request.target.clone(),
+                display_name: "auth fixture".into(),
+                directory: true,
+                version: "1".into(),
+                ..Default::default()
+            };
+            let head = if request.describe_only {
+                Vec::new()
+            } else {
+                b"auth-head".to_vec()
+            };
+            return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(root).into(),
+                candidate_checkpoint: head,
+                ..Default::default()
+            })])));
+        }
         if request.target == "subscription-file" {
             return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
                 invocation: Some(call.invocation).into(),

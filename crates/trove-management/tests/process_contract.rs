@@ -1110,7 +1110,9 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_ingest_rows()
     };
     use weft_ingest::{JobKey as DurableKey, JobRecord};
 
-    let h = Harness::open().await;
+    let h =
+        Harness::database_with_budget(None, None, weft_ingest::jobs::JobBudget::new(2).unwrap())
+            .await;
     let client = rpc::connect(&h.socket).await.unwrap();
     let source = source("file", h.platform.identity().await.unwrap());
     h.management
@@ -1200,6 +1202,15 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_ingest_rows()
         panic!("actual ingest row must remain compacting");
     };
     assert_eq!(original.request_digest, frozen.request.digest().unwrap());
+    let second = Submit {
+        start: Some(false),
+        command_id: id(),
+        artifact: "v2".into(),
+        max_file_bytes: 2 * 1024 * 1024,
+        ..request.clone()
+    };
+    let full = client.submit_job(second.clone()).await.unwrap_err();
+    assert_eq!(full.code, connectrpc::ErrorCode::ResourceExhausted);
     for compacted in [false, true] {
         if compacted {
             assert_eq!(h.ingest.compact_completed(&key).await.unwrap(), original);
@@ -1235,13 +1246,6 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_ingest_rows()
             .into_owned();
         assert_eq!(listed.jobs, vec![actual]);
     }
-    let second = Submit {
-        start: Some(false),
-        command_id: id(),
-        artifact: "v2".into(),
-        max_file_bytes: 2 * 1024 * 1024,
-        ..request
-    };
     h.management.submit(second.clone()).await.unwrap();
     let later = h
         .ingest
