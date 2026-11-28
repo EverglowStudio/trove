@@ -18,7 +18,8 @@ const WAIT: Duration = Duration::from_secs(30);
 
 fn input(root: &Path) -> config::Config {
     serde_json::from_value(serde_json::json!({
-        "workspace_id": "p25", "data_root": root.join("nas"),
+        "workspace_id": "p25", "health_listen": "127.0.0.1:0", "volume": {"id": uuid::Uuid::now_v7()},
+        "data_root": root.join("nas"),
         "database_url_file": root.join("database-url"), "listen": "127.0.0.1:0",
         "tls_cert_file": root.join("certificate.pem"), "tls_key_file": root.join("key.pem"),
         "token_file": root.join("token"), "staging_bytes": 16 * 1024 * 1024,
@@ -536,6 +537,7 @@ async fn startup_rejection_retains_partial_pair_and_typed_cleanup() {
     // Only a transport failure is injected; no business success is fabricated.
     services.transport = Some(Transport {
         endpoints: Endpoints {
+            health: "127.0.0.1:0".parse().unwrap(),
             management_socket: root.path().join("management.sock"),
             platform_socket: root.path().join("platform.sock"),
             listen: "127.0.0.1:0".parse().unwrap(),

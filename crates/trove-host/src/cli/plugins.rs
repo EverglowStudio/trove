@@ -1,4 +1,5 @@
 //! Operator-owned startup configuration; registration and cleanup stay with Host.
+use crate::{Error, Result};
 use serde::{Deserialize, Deserializer, de};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,7 +7,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-use trove_host::{Error, Result};
 use weft_plugin_host::{Endpoint, Registration};
 
 // These are the existing plugin SDK registry and browser declaration limits.
@@ -37,14 +37,23 @@ struct Prepared {
     declaration: Option<Vec<u8>>,
 }
 
-pub(super) struct Manifest(Vec<Prepared>);
+pub struct Manifest(Vec<Prepared>);
 
 impl Manifest {
-    pub(super) fn read(path: &Path, local_import: bool) -> Result<Self> {
+    pub fn read(path: &Path, local_import: bool) -> Result<Self> {
         let bytes = read_file(path, trove_management::rpc::MAX_CONTROL_BYTES)?;
-        let config: Config = serde_json::from_slice(&bytes)
+        Self::prepare(&bytes, MAX_PLUGINS - usize::from(local_import), false)
+    }
+
+    /// The NAS registers every configured provider on its single Management host.
+    pub fn from_nas_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::prepare(bytes, MAX_PLUGINS, true)
+    }
+
+    fn prepare(bytes: &[u8], slots: usize, allow_local_import: bool) -> Result<Self> {
+        let config: Config = serde_json::from_slice(bytes)
             .map_err(|_| Error::Invalid("invalid startup plugin manifest"))?;
-        if config.plugins.len() > MAX_PLUGINS - usize::from(local_import) {
+        if config.plugins.len() > slots {
             return Err(Error::Invalid("startup plugin registry capacity exceeded"));
         }
         let mut ids = BTreeSet::new();
@@ -58,7 +67,7 @@ impl Manifest {
             {
                 return Err(Error::Invalid("invalid startup plugin identity"));
             }
-            if plugin.plugin_id == weft_file_host::LOCAL_IMPORT_PLUGIN {
+            if !allow_local_import && plugin.plugin_id == weft_file_host::LOCAL_IMPORT_PLUGIN {
                 return Err(Error::Invalid(
                     "local-import requires its dedicated daemon options",
                 ));
@@ -98,7 +107,7 @@ impl Manifest {
         Ok(Self(prepared))
     }
 
-    pub(super) async fn restore(self, management: &trove_management::Management) -> Result<()> {
+    pub async fn restore(self, management: &trove_management::Management) -> Result<()> {
         // Infer the original Declaration from register, without another DTO or
         // dependency. Strict Deserialize runs before any manifest provider starts;
         // Management still validates the declaration/provider/artifact binding.

@@ -127,6 +127,14 @@ impl Admission {
     }
 }
 
+type DownloadAdmission = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+async fn check_download(admit: &Option<DownloadAdmission>) -> Result<()> {
+    if let Some(check) = admit.clone() {
+        tokio::task::spawn_blocking(move || check()).await??;
+    }
+    Ok(())
+}
+
 type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugin>>>;
 #[derive(Clone)]
 struct RegisteredPlugin {
@@ -146,6 +154,7 @@ pub struct Management {
     pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
     admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<Completion<()>>>,
+    download_admission: Option<DownloadAdmission>,
     platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
     host: Arc<Host>,
@@ -167,6 +176,28 @@ impl Management {
         routes: Option<Arc<RouteRuntime>>,
         logging: Arc<Logging>,
     ) -> Arc<Self> {
+        Self::new_with_download_admission(store, platform, ingest, host, routes, logging, None)
+    }
+
+    pub fn scheduler_running(&self) -> bool {
+        !self.stop.is_cancelled()
+            && self
+                .scheduler
+                .lock()
+                .expect("subscription scheduler")
+                .as_ref()
+                .is_some_and(|task| task.completed().is_none())
+    }
+
+    pub fn new_with_download_admission(
+        store: ManagementStore,
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+        host: Arc<Host>,
+        routes: Option<Arc<RouteRuntime>>,
+        logging: Arc<Logging>,
+        download_admission: Option<DownloadAdmission>,
+    ) -> Arc<Self> {
         let (dispatcher, receiver) = tokio::sync::mpsc::channel(128);
         let this = Arc::new(Self {
             store,
@@ -177,6 +208,7 @@ impl Management {
             scheduler: Mutex::new(None),
             processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
+            download_admission,
             ingest,
             host,
             routes,

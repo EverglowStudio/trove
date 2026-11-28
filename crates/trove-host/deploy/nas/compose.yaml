@@ -1,0 +1,68 @@
+services:
+  pg:
+    image: ${PG_IMAGE:?immutable PostgreSQL image required}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trove
+      POSTGRES_DB: trove
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg-password
+    volumes:
+      - type: bind
+        source: ${PG_ROOT:?dedicated PostgreSQL directory required}
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CONFIG_ROOT:?private configuration required}/pg-password
+        target: /run/secrets/pg-password
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "trove", "-d", "trove"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  nas:
+    image: ${NAS_IMAGE:?immutable Trove image required}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      pg:
+        condition: service_healthy
+    ports:
+      - "${LAN_IP:?LAN IPv4 required}:${LAN_PORT:?LAN port required}:8787"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    volumes:
+      - type: bind
+        source: ${VOLUME_ROOT:?dedicated store directory required}
+        target: /volume
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CONFIG_ROOT:?private configuration required}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PLUGIN_ROOT:?plugin executables required}
+        target: /plugins
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${INPUT_ROOT:?local import input directory required}
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trove-healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3

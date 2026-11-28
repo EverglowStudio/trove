@@ -32,6 +32,7 @@ impl Worker {
             {
                 record = self.ingest.cancel_and_wait(&key).await?;
             } else {
+                check_download(&self.download_admission).await?;
                 let row = self.store.external_plan(input.operation_id).await?;
                 let client = self.client(&row.provider).await?;
                 self.descriptor(&row, &client)?;

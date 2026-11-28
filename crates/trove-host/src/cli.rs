@@ -5,8 +5,7 @@ use trove_host::{Config, Error, Result, TroveHost};
 use weft_file_cache::ReadPeer;
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
-#[path = "cli/plugins.rs"]
-mod plugins;
+use trove_host::startup_plugins as plugins;
 #[cfg(target_os = "macos")]
 #[path = "cli/remote_read.rs"]
 mod remote_read;

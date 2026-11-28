@@ -110,6 +110,7 @@ async fn execute(args: Args) -> Result<()> {
                     "management_socket": endpoints.management_socket,
                     "platform_socket": endpoints.platform_socket,
                     "listen": endpoints.listen,
+                    "health": endpoints.health,
                     "writeback_enabled": host.receiver().is_some(),
                     "image_preview_enabled": host.image_preview_enabled(),
                     "remote_remux_enabled": host.remote_remux_enabled(),

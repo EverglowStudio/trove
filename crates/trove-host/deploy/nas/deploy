@@ -1,0 +1,40 @@
+#!/bin/sh
+# Run from the deployment directory. Release files and prior images are retained.
+set -eu
+exec 9>.deploy.lock
+flock -n 9
+action=${1:?init, deploy or rollback required}
+case "$action" in
+    init|deploy) release=${2:?release name required} ;;
+    rollback) release=$(cat previous) ;;
+    *) exit 2 ;;
+esac
+case "$release" in ''|.|..|*[!a-zA-Z0-9._-]*) exit 2 ;; esac
+envfile="releases/$release.env"
+compose() { docker compose --env-file "$envfile" -f compose.yaml "$@"; }
+images=$(compose config --images)
+test -n "$images"
+for image in $images; do
+    case "$image" in sha256:*) id=${image#sha256:} ;; *) exit 2 ;; esac
+    case "$id" in *[!0-9a-f]*) exit 2 ;; esac
+    test "${#id}" = 64
+    test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
+done
+if test "$action" = init; then
+    compose up --wait --wait-timeout 90 pg
+    compose run --rm --no-deps nas --config /config/nas.json init
+    exit
+fi
+old=
+if test -f current; then old=$(cat current); fi
+if ! compose up --wait --wait-timeout 90; then
+    if test -n "$old" && test "$old" != "$release"; then
+        envfile="releases/$old.env"
+        compose up --wait --wait-timeout 90
+    fi
+    exit 1
+fi
+if test -n "$old" && test "$old" != "$release"; then
+    printf '%s\n' "$old" > previous.new && mv previous.new previous
+fi
+printf '%s\n' "$release" > current.new && mv current.new current

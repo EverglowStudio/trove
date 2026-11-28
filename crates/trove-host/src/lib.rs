@@ -531,3 +531,7 @@ impl Drop for TroveHost {
         }
     }
 }
+
+#[cfg(unix)]
+#[path = "cli/plugins.rs"]
+pub mod startup_plugins;

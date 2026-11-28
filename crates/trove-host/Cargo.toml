@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-nas = ["postgres"]
+nas = ["postgres", "dep:axum"]
 postgres = ["trove-management/postgres", "weft-ingest/postgres", "weft-route/postgres", "weft-account-private/postgres"]
 
 [[bin]]
@@ -47,6 +47,7 @@ path = "src/bin/trove-product-runtime.rs"
 [target.'cfg(unix)'.dependencies]
 trove-browser-contract = { path = "../trove-browser-contract" }
 http = "1"
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio"] }
 subtle = "2.6"
 buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
 uuid.workspace = true

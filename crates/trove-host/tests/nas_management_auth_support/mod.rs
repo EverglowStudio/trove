@@ -44,12 +44,15 @@ impl Input {
             &root.path().join("management-token"),
             format!("{MANAGEMENT_TOKEN}\r\n").as_bytes(),
         );
+        let volume = uuid::Uuid::now_v7();
+        std::fs::write(root.path().join(".trove-volume-id"), volume.to_string()).unwrap();
         let path = root.path().join("config.json");
         // Omission means the optional capability is disabled, with no secret read.
         write(
             &path,
             &serde_json::to_vec(&serde_json::json!({
                 "workspace_id": WORKSPACE,
+                "health_listen": "127.0.0.1:0", "volume": {"id": volume},
                 "data_root": root.path().join("nas"),
                 "database_url_file": root.path().join("unused-database-url"),
                 "listen": "127.0.0.1:0",
@@ -62,7 +65,11 @@ impl Input {
             .unwrap(),
         );
         Self {
-            config: Config::read(&path).unwrap(),
+            config: {
+                let mut config = Config::read(&path).unwrap();
+                config.volume.test_reserve = Some(1);
+                config
+            },
             cert: cert.pem(),
             root,
         }

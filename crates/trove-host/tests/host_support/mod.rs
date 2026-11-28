@@ -44,11 +44,14 @@ pub fn input(root: &Path) -> Input {
     write(&tls_key_file, signing_key.serialize_pem().as_bytes());
     write(&token_file, format!("{TOKEN}\n").as_bytes());
     fs::set_permissions(&token_file, fs::Permissions::from_mode(0o400)).unwrap();
+    let volume = uuid::Uuid::now_v7();
+    std::fs::write(root.join(".trove-volume-id"), volume.to_string()).unwrap();
     let path = root.join("nas-config.json");
     write(
         &path,
         &serde_json::to_vec(&serde_json::json!({
             "workspace_id": space().workspace_id,
+            "health_listen": "127.0.0.1:0", "volume": {"id": volume},
             "data_root": root.join("nas"), "database_url_file": database_url_file,
             "listen": "127.0.0.1:0", "tls_cert_file": tls_cert_file,
             "tls_key_file": tls_key_file, "token_file": token_file,
@@ -57,7 +60,11 @@ pub fn input(root: &Path) -> Input {
         .unwrap(),
     );
     Input {
-        config: config::Config::read(&path).unwrap(),
+        config: {
+            let mut config = config::Config::read(&path).unwrap();
+            config.volume.test_reserve = Some(1);
+            config
+        },
         path,
         cert: cert.pem(),
     }

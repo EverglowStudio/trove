@@ -1,7 +1,7 @@
 use crate::host_support::{Error, Result, private_file};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{DirBuilder, File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
@@ -12,17 +12,31 @@ pub struct Layout {
     pub root: PathBuf,
     lease: weft_host::RootLease,
     identity: Option<String>,
+    filesystem_id: u64,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
     format: u32,
+    filesystem_id: u64,
     identity: String,
 }
 
 impl Layout {
-    pub fn open(root: PathBuf, initialize: bool) -> Result<Self> {
+    pub fn open(
+        root: PathBuf,
+        initialize: bool,
+        volume: &super::config::volume::Volume,
+    ) -> Result<Self> {
+        volume.device(&root)?;
+        let filesystem_id =
+            nix::sys::statvfs::statvfs(root.parent().expect("validated volume parent"))
+                .map_err(|e| Error::io("read NAS filesystem ID", e.into()))?
+                .filesystem_id();
+        if !initialize {
+            volume.check_layout(&root)?;
+        }
         let lease = weft_host::RootLease::open(&root, initialize)
             .map_err(|e| Error::io("open NAS root", e))?;
         for name in ["cas", "staging", "logs", "routes"] {
@@ -39,17 +53,11 @@ impl Layout {
         let identity = if initialize {
             None
         } else {
-            // FileStore::open creates missing directories. Product reopen must
-            // reject their absence before entering that shared API.
-            for name in ["objects", "manifests", "progress", "staging"] {
-                let metadata = fs::symlink_metadata(root.join("cas").join(name))
-                    .map_err(|e| Error::io("inspect existing CAS layout", e))?;
-                if !metadata.is_dir() {
-                    return Err(Error::Invalid("existing nonsymlink CAS layout required"));
-                }
-            }
             let marker: Marker = private_file::json(&root.join("nas.json"))?;
-            if marker.format != 1 || marker.identity.is_empty() {
+            if marker.format != 2
+                || marker.filesystem_id != filesystem_id
+                || marker.identity.is_empty()
+            {
                 return Err(Error::Invalid("unsupported NAS root identity"));
             }
             Some(marker.identity)
@@ -58,6 +66,7 @@ impl Layout {
             root,
             lease,
             identity,
+            filesystem_id,
         })
     }
 
@@ -72,7 +81,8 @@ impl Layout {
 
     pub fn finish_initialize(&self, identity: String) -> Result<()> {
         let marker = serde_json::to_vec(&Marker {
-            format: 1,
+            format: 2,
+            filesystem_id: self.filesystem_id,
             identity,
         })
         .map_err(|_| Error::Invalid("NAS root identity encoding failed"))?;

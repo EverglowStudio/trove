@@ -1,3 +1,5 @@
+#[path = "health.rs"]
+mod health;
 use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::host_support::{Error, Result};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -49,6 +51,7 @@ pub struct Endpoints {
     pub management_socket: PathBuf,
     pub platform_socket: PathBuf,
     pub listen: SocketAddr,
+    pub health: SocketAddr,
 }
 
 pub struct Transport {
@@ -57,6 +60,8 @@ pub struct Transport {
 }
 
 pub struct Lan {
+    pub health_listen: SocketAddr,
+    pub volume: super::config::volume::Volume,
     pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
     pub management_authorizer: Option<Authorizer>,
@@ -119,7 +124,13 @@ impl Transport {
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|e| Error::io("bind TLS listener", e))?;
+        let health = tokio::net::TcpListener::bind(lan.health_listen)
+            .await
+            .map_err(|e| Error::io("bind NAS health listener", e))?;
         let endpoints = Endpoints {
+            health: health
+                .local_addr()
+                .map_err(|e| Error::io("read NAS health address", e))?,
             management_socket: layout.root.join("management.sock"),
             platform_socket: layout.root.join("platform.sock"),
             listen: listener
@@ -127,6 +138,13 @@ impl Transport {
                 .map_err(|e| Error::io("read TLS listen address", e))?,
         };
         let platform_stop = weft_core::CancellationToken::new();
+        let health_task = tokio::spawn(health::serve(
+            health,
+            management.clone(),
+            layout.root.clone(),
+            lan.volume,
+            stop.clone(),
+        ));
         let local_task = tokio::spawn(
             trove_management::rpc::serve_local(management, local, stop.clone())
                 .with_subscriber(logging.dispatch()),
@@ -169,7 +187,16 @@ impl Transport {
                 async move { lan_task.await?.map_err(|e| Error::io("TLS server", e)) },
                 Error::task_lost,
             );
+            let health = weft_core::task::Owned::observe(
+                async move {
+                    health_task
+                        .await?
+                        .map_err(|e| Error::io("NAS health server", e))
+                },
+                Error::task_lost,
+            );
             let first = tokio::select! {
+                result = health.clone() => Some(result),
                 result = local.clone() => Some(result),
                 result = platform.clone() => Some(result),
                 result = lan.clone() => Some(result),
@@ -185,8 +212,11 @@ impl Transport {
             stop.cancel();
             platform_stop.cancel();
             // Never drop a losing JoinHandle: every accepted request drains before DB/CAS.
-            let (local, platform, lan) = tokio::join!(local, platform, lan);
-            Error::combine(result, Error::combine(local, Error::combine(platform, lan)))
+            let (local, platform, lan, health) = tokio::join!(local, platform, lan, health);
+            Error::combine(
+                result,
+                Error::combine(local, Error::combine(platform, Error::combine(lan, health))),
+            )
         });
         Ok(Self {
             endpoints,

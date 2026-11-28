@@ -5,20 +5,12 @@ ManagedFiles, plugin Host, durable ingest, Management management, routes and aut
 TLS Connect/FileHttp services. It contains no provider or download implementation.
 The independent `trove-nas-mount` consumer uses the existing TroveHost/FSKit path.
 
-This is source preparation, not a NAS deployment or playback acceptance result.
-Compile, contract tests, Linux artifact production, live provider/routing, FSKit
-and IINA execution are scheduled centrally. The first slice serves NAS-to-Mac
-reads. The second slice adds an opt-in exact published-version receiver and Mac
-ACK coordinator; its source and direct contracts are prepared, not executed.
-A metadata sync, local durable write, successful close, Pair status or diagnostic
-counter is not a NAS byte receipt. Full NAS integration writeback and remaining read acceptance
-stay open until their real executions complete.
+The [NAS deployment](../../../deploy/nas/README.md) uses an isolated PostgreSQL
+database and an independently identified volume for CAS and ingest staging.
 
 ## Configuration and commands
 
-Build the NAS binary with the `trove-host/nas` feature after the separately
-delivered `wiring.patch` has been integrated. The host library, its Error, root
-manifest, lockfile and pinned Weft revision are not edited by this slice.
+Build `trove-nas` with the `trove-host/nas` feature.
 
 Supply a regular owner-only JSON configuration file (at most 32 KiB), with
 absolute paths. Unknown fields are rejected. This example contains paths only:
@@ -29,6 +21,9 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
   "data_root": "/srv/trove-p19/nas",
   "database_url_file": "/srv/trove-p19/private/database-url",
   "listen": "0.0.0.0:8787",
+  "health_listen": "127.0.0.1:8788",
+  "volume": {"id": "c37ab3ad-f818-406e-aaf5-50a178332daa"},
+  "plugins_file": "/srv/trove-p19/private/plugins.json",
   "tls_cert_file": "/srv/trove-p19/private/server.pem",
   "tls_key_file": "/srv/trove-p19/private/server-key.pem",
   "token_file": "/srv/trove-p19/private/token",
@@ -43,7 +38,7 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
 }
 ```
 
-The parent directory must already exist. `init` requires a nonexistent data root
+The data root parent must contain `.trove-volume-id` with the configured volume UUID. `init` requires a nonexistent data root
 and a dedicated empty PostgreSQL schema/database provisioned by the operator.
 It migrates through `Owner::migrate`, opens the existing shared schema, creates
 Management through `ManagementStore`, then records the PG node identity in `nas.json`.
@@ -127,8 +122,10 @@ owns both OpenRead's ticket registry and its GET/HEAD/Range endpoint.
 The initial stdout JSON receipt lists the actual bound address (including a
 kernel-assigned port when configured as `0`), both UDS paths and `writeback_enabled`. It follows
 successful service initialization and a real Management/PG route query. It contains no
-token, certificate, database URL or resource URL. There is no static `/healthz`
-success route. Service, logging, route, file-worker and PG change-stream failures
+token, certificate, database URL or resource URL. The separate loopback-only
+`GET /healthz` returns 200 while the PG query succeeds, the scheduler is running,
+and the identified CAS and staging directories accept a write with at least 500 GiB
+available. Failed checks return 503. Service, logging, route, file-worker and PG change-stream failures
 stop the role and are retained for `close`/process exit.
 
 `routes: null` enables the existing route runtime without a proxy engine, useful
@@ -151,8 +148,8 @@ Read the [Management API/CLI contract](../../../../trove-management/README.md) f
 typed inputs. The Source has the explicitly resolved remote video/directory ID,
 workspace and existing Item graph mount-root Item as `parent_item_id`. Submit a bounded
 `max_file_bytes`; first run one video, not an account-wide crawl. Credentials and
-route/account policy remain in Management. On restart, register the provider
-again to resume eligible durable jobs. The node scheduler submits enabled
+route/account policy remain in Management. On each start, the host restores the
+private plugin manifest before starting the scheduler or admitting remote clients. The node scheduler submits enabled
 subscription occurrences and preserves user pauses. Paired processing setup
 is documented in the [host README](../../../README.md#paired-processing-for-nas-placements).
 

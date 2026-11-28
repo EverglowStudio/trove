@@ -198,8 +198,25 @@ impl Services {
         .await??;
         // Invalid TLS or management secrets cannot create directories or touch PG.
         let root = config.data_root.clone();
+        let volume = config.volume.clone();
+        let manifest = if !initialize && let Some(path) = config.plugins_file.clone() {
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let bytes = crate::host_support::private_file::read(
+                        &path,
+                        trove_management::rpc::MAX_CONTROL_BYTES as u64,
+                        true,
+                    )?;
+                    trove_host::startup_plugins::Manifest::from_nas_bytes(&bytes)
+                        .map_err(Error::from)
+                })
+                .await??,
+            )
+        } else {
+            None
+        };
         self.layout = Some(Arc::new(
-            tokio::task::spawn_blocking(move || Layout::open(root, initialize)).await??,
+            tokio::task::spawn_blocking(move || Layout::open(root, initialize, &volume)).await??,
         ));
         let layout = self.layout.as_ref().expect("opened root");
         let logs = layout.root.join("logs");
@@ -220,6 +237,9 @@ impl Services {
         }
         let cas = layout.root.join("cas");
         let file_store = tokio::task::spawn_blocking(move || FileStore::open(cas)).await??;
+        let checked = layout.root.clone();
+        let volume = config.volume.clone();
+        tokio::task::spawn_blocking(move || volume.check_layout(&checked)).await??;
         trove_host::startup::check(platform.clone(), file_store.clone(), initialize).await?;
         self.owner = Some(Owner::open_existing(&url).await?);
         let owner = self.owner.as_ref().expect("opened Owner");
@@ -275,14 +295,26 @@ impl Services {
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
         store.attach_host_operations(layout.root.join("logs"), layout.root.join("cas"));
-        self.management = Some(Management::new(
+        let download_root = layout.root.clone();
+        let volume = config.volume.clone();
+        self.management = Some(Management::new_with_download_admission(
             store,
             platform.clone(),
             self.ingest.as_ref().expect("opened ingest").clone(),
             self.plugins.as_ref().expect("opened plugins").clone(),
             Some(routes),
             logging.clone(),
+            Some(Arc::new(move || {
+                volume
+                    .admit(&download_root)
+                    .map_err(|_| trove_management::Error::Capacity)
+            })),
         ));
+        if let Some(manifest) = manifest {
+            manifest
+                .restore(self.management.as_ref().expect("opened management"))
+                .await?;
+        }
         if !initialize {
             self.management
                 .as_ref()
@@ -424,6 +456,8 @@ impl Services {
                     config.listen,
                     super::transport::Lan {
                         workspace_id: config.workspace_id.clone(),
+                        health_listen: config.health_listen,
+                        volume: config.volume.clone(),
                         config: lan.config.with_files(file_store),
                         management_authorizer: lan.management_authorizer,
                         account_private: control_authorizer,

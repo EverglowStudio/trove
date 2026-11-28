@@ -128,6 +128,15 @@ impl Management {
             cancel: cancel.clone(),
             progress: progress.clone(),
         };
+        // Perform disk I/O outside the admission lock. An existing execution or
+        // terminal receipt takes precedence over a new transfer reservation.
+        let download = if previous.as_ref().is_some_and(|(record, _)| {
+            matches!(record.state(), JobState::Completed | JobState::Cancelled)
+        }) {
+            Ok(())
+        } else {
+            check_download(&self.download_admission).await
+        };
         let (saved, persisted) = tokio::sync::oneshot::channel();
         let execution = {
             let mut admission = self.admission.lock().expect("management admission");
@@ -157,6 +166,7 @@ impl Management {
                     _ => return Err(Error::Conflict),
                 }
             }
+            download?;
             admission.execution_capacity(&request.command_id)?;
             let id = request.command_id.clone();
             let log = super::operations::JobLog {

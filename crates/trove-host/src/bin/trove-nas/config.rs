@@ -1,6 +1,8 @@
 use crate::host_support::{Error, Result, private_file};
 #[path = "execution.rs"]
 pub mod execution;
+#[path = "volume.rs"]
+pub mod volume;
 use serde::Deserialize;
 use std::{
     net::SocketAddr,
@@ -16,6 +18,9 @@ pub struct Config {
     pub data_root: PathBuf,
     pub database_url_file: PathBuf,
     pub listen: SocketAddr,
+    pub health_listen: SocketAddr,
+    pub volume: volume::Volume,
+    pub plugins_file: Option<PathBuf>,
     pub tls_cert_file: PathBuf,
     pub tls_key_file: PathBuf,
     pub token_file: PathBuf,
@@ -72,6 +77,18 @@ impl Config {
             return Err(Error::Invalid(
                 "management token requires a separate absolute file path",
             ));
+        }
+        if !self.health_listen.ip().is_loopback() || self.volume.id.is_nil() {
+            return Err(Error::Invalid(
+                "NAS requires a loopback health listener and a reserved volume",
+            ));
+        }
+        if self
+            .plugins_file
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::Invalid("NAS plugin manifest path must be absolute"));
         }
         if self.staging_bytes == 0 || self.staging_bytes > i64::MAX as u64 {
             return Err(Error::Invalid("invalid staging budget"));

@@ -40,6 +40,7 @@ pub(super) struct ExternalAdmission {
 
 #[derive(Clone)]
 struct Worker {
+    download_admission: Option<DownloadAdmission>,
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
     plugins: RegisteredPlugins,
@@ -112,6 +113,7 @@ impl Management {
         }
         let cancel = self.stop.child_token();
         let worker = Worker {
+            download_admission: self.download_admission.clone(),
             store: self.store.clone(),
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
