@@ -106,7 +106,6 @@ impl TroveHost {
                 native_directory,
             ),
         );
-        self.management.start_scheduler();
         Ok(endpoints)
     }
     /// Observe route and file failures while mount preparation precedes local listeners.

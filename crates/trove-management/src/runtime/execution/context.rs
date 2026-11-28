@@ -57,7 +57,7 @@ impl Preparation {
         })
     }
 
-    async fn prepare(&self, attempt: &Attempt, stopped: &CancellationToken) -> Result<Vec<u8>> {
+    pub(super) async fn prepare(&self, attempt: &Attempt, stopped: &CancellationToken) -> Result<Vec<u8>> {
         {
             let mut state = self.state.lock().expect("job context");
             if state.entered {

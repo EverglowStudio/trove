@@ -1263,22 +1263,57 @@ async fn file_job_projects_full_compacting_and_compacted_from_real_ingest_rows()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compaction_frees_the_only_slot_and_keeps_the_command_receipt() {
-    let h = Harness::database_with_budget(None, None, weft_ingest::jobs::JobBudget::new(1).unwrap()).await;
+    let h =
+        Harness::database_with_budget(None, None, weft_ingest::jobs::JobBudget::new(1).unwrap())
+            .await;
     let source = source("file", h.platform.identity().await.unwrap());
-    h.management.store.mutate(mutation(source.clone())).await.unwrap();
+    h.management
+        .store
+        .mutate(mutation(source.clone()))
+        .await
+        .unwrap();
     let first = submit(&source);
     let second = submit(&source);
     h.management.submit(first.clone()).await.unwrap();
-    let done = h.management.start(start(&first.command_id)).await.unwrap().wait().await.unwrap();
+    let done = h
+        .management
+        .start(start(&first.command_id))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     assert_eq!(done.state, "completed");
-    assert!(matches!(h.management.submit(second.clone()).await, Err(trove_management::Error::Capacity | trove_management::Error::Job(weft_ingest::jobs::JobError::Capacity))));
-    let receipt = h.ingest.compact_completed(&weft_ingest::JobKey {
-        namespace: "trove".into(), command_id: first.command_id.clone()
-    }).await.unwrap();
+    assert!(matches!(
+        h.management.submit(second.clone()).await,
+        Err(trove_management::Error::Capacity
+            | trove_management::Error::Job(weft_ingest::jobs::JobError::Capacity))
+    ));
+    let receipt = h
+        .ingest
+        .compact_completed(&weft_ingest::JobKey {
+            namespace: "trove".into(),
+            command_id: first.command_id.clone(),
+        })
+        .await
+        .unwrap();
     h.management.submit(second).await.unwrap();
     let replay = h.management.submit(first.clone()).await.unwrap();
-    assert_eq!(replay.compacted_result, Some(job::CompactedResult::Compacted(PublicationCompleted::from(receipt).into())));
-    assert!(matches!(h.management.submit(Submit { artifact: "changed".into(), ..first }).await, Err(trove_management::Error::Conflict)));
+    assert_eq!(
+        replay.compacted_result,
+        Some(job::CompactedResult::Compacted(
+            PublicationCompleted::from(receipt).into()
+        ))
+    );
+    assert!(matches!(
+        h.management
+            .submit(Submit {
+                artifact: "changed".into(),
+                ..first
+            })
+            .await,
+        Err(trove_management::Error::Conflict)
+    ));
     assert!(h.finish().await.is_none());
 }
 

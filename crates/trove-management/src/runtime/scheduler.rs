@@ -1,13 +1,16 @@
-//! One node timer owns the subscription frontier. The SQL due time is the
-//! occurrence identity, so a restart can replay a partially submitted check.
+//! The publishing node owns each occurrence through projection, history and compaction.
 use super::*;
-use crate::store::entities::record as rows;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr};
+use crate::store::{
+    entities::{subscription_run as runs, subscription_runtime as states},
+    subscriptions::{self as storage, RunOutcome},
+};
+use futures::{StreamExt, stream::FuturesUnordered};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::BTreeSet,
     time::{SystemTime, UNIX_EPOCH},
 };
+use weft_ingest::jobs::{FailureKind, JobKey as DurableKey, JobSnapshot};
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -17,96 +20,120 @@ pub(crate) fn now_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-pub(super) fn occurrence_key(
-    subscription: &str,
-    due: i64,
-    association: &str,
-    source: &str,
-) -> Result<[u8; 32]> {
-    Ok(blake3::derive_key(
-        "trove.management.subscription-occurrence.v1",
-        &store::encode(&(subscription, due, association, source))?,
-    ))
-}
-
 impl Management {
-    pub fn start_scheduler(self: &Arc<Self>) {
+    pub fn start_scheduler(self: &Arc<Self>, workspace: &str) {
         let mut slot = self.scheduler.lock().expect("subscription scheduler");
         if slot.is_some() || self.stop.is_cancelled() {
             return;
         }
-        let lifetime = self.stop.clone();
+        let workspace = workspace.to_owned();
+        let manager = Arc::downgrade(self);
+        let stop = self.stop.clone();
         let store = self.store.clone();
-        let weak = Arc::downgrade(self);
         *slot = Some(owned(
             async move {
-                let mut heap = BinaryHeap::<Reverse<(i64, i64, String)>>::new();
-                let mut retries = HashMap::<String, (i64, i64)>::new();
-                let mut reload = true;
+                let mut pending = FuturesUnordered::new();
+                let mut active = BTreeSet::new();
+                let mut catalog_version = None;
+                let mut timer = tokio::time::interval(Duration::from_secs(2));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    if lifetime.is_cancelled() {
-                        return Ok(());
-                    }
-                    if reload {
-                        let due = rows::Entity::find()
-                            .select_only()
-                            .column(rows::Column::NextCheckAtMs)
-                            .column(rows::Column::Id)
-                            .filter(rows::Column::NextCheckAtMs.is_not_null())
-                            .into_tuple::<(i64, String)>()
-                            .all(&store.connection)
-                            .await;
-                        let due = match due {
-                            Ok(due) => due,
-                            Err(error) => {
-                                Failure::record(error.into(), "load_subscription_schedule");
-                                tokio::select! {
-                                    _ = lifetime.cancelled() => return Ok(()),
-                                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                                }
-                            }
-                        };
-                        let mut next_retries = HashMap::new();
-                        heap = due
-                            .into_iter()
-                            .map(|(due, id)| {
-                                let mut wake = due;
-                                if let Some((occurrence, retry)) = retries.remove(&id)
-                                    && occurrence == due
-                                {
-                                    wake = retry;
-                                    next_retries.insert(id.clone(), (due, retry));
-                                }
-                                Reverse((wake, due, id))
-                            })
-                            .collect();
-                        retries = next_retries;
-                        reload = false;
-                    }
-                    let deadline = heap.peek().map(|Reverse((due, _, _))| {
-                        Duration::from_millis((*due - now_ms()).max(0) as u64)
-                    });
                     tokio::select! { biased;
-                        _ = lifetime.cancelled() => return Ok(()),
-                        _ = store.schedule_changed.notified() => { reload = true; }
-                        _ = async { match deadline { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } } => {
-                            let Some(Reverse((_,due,id))) = heap.pop() else { continue };
-                            let Some(management) = weak.upgrade() else { return Ok(()) };
-                            retries.remove(&id);
-                            match management.check_subscription(&id, due).await {
-                                Ok(Some(next)) => heap.push(Reverse((next, next, id))),
-                                Ok(None) | Err(Error::NotFound | Error::Disabled) => {}
-                                Err(error) => {
-                                    Failure::record(error, "check_subscription");
-                                    // Keep the occurrence key for idempotent replay after partial submission.
-                                    let retry = now_ms().saturating_add(2_000);
-                                    retries.insert(id.clone(), (due, retry));
-                                    heap.push(Reverse((retry, due, id)));
+                        _=stop.cancelled()=>break,
+                        Some((id,result))=pending.next(),if !pending.is_empty()=>{
+                            active.remove(&id);
+                            if let Err(error)=result {Failure::record(error,"check_subscription");}
+                            continue;
+                        }
+                        _=timer.tick()=>{},
+                        _=store.schedule_changed.notified()=>{},
+                    }
+                    let Some(manager) = manager.upgrade() else {
+                        break;
+                    };
+                    // Work outside completion observers: a compactor waits for the complete worker.
+                    if let Err(error) = manager.compact_subscriptions().await {
+                        Failure::record(error, "compact_subscription");
+                    }
+                    let Ok(library) = store.library(&workspace) else {
+                        continue;
+                    };
+                    let refreshed = async {
+                        let version = library
+                            .state()
+                            .await
+                            .map_err(super::subscriptions::catalog_error)?
+                            .applied_version;
+                        if catalog_version.as_ref() != Some(&version) {
+                            let mut after = String::new();
+                            loop {
+                                let page = library
+                                    .catalog()
+                                    .subscriptions(after, store::MAX_PAGE)
+                                    .await
+                                    .map_err(super::subscriptions::catalog_error)?;
+                                for entry in page.entries {
+                                    let _gate = store.subscription_gate.lock().await;
+                                    let item = library
+                                        .catalog()
+                                        .subscription(entry.item.id)
+                                        .await
+                                        .map_err(super::subscriptions::catalog_error)?;
+                                    store
+                                        .observe_subscription(&workspace, &item, now_ms())
+                                        .await?;
+                                }
+                                if !page.has_more {
+                                    break;
+                                }
+                                after = page.through;
+                            }
+                            catalog_version = Some(version);
+                        }
+                        let mut after = String::new();
+                        loop {
+                            use sea_orm::Condition;
+                            let page = states::Entity::find()
+                                .select_only()
+                                .column(states::Column::SubscriptionItemId)
+                                .filter(states::Column::WorkspaceId.eq(&workspace))
+                                .filter(states::Column::SubscriptionItemId.gt(&after))
+                                .filter(
+                                    Condition::any()
+                                        .add(states::Column::NextCheckAtMs.lte(now_ms()))
+                                        .add(states::Column::ActiveCommandId.is_not_null())
+                                        .add(states::Column::PausedReason.is_not_null()),
+                                )
+                                .order_by_asc(states::Column::SubscriptionItemId)
+                                .limit(u64::from(store::MAX_PAGE))
+                                .into_tuple::<String>()
+                                .all(&store.connection)
+                                .await?;
+                            let Some(last) = page.last() else {
+                                break;
+                            };
+                            after = last.clone();
+                            for id in page {
+                                if active.insert(id.clone()) {
+                                    let workspace = workspace.clone();
+                                    let manager = manager.clone();
+                                    pending.push(async move {
+                                        let result =
+                                            manager.check_subscription(&workspace, &id).await;
+                                        (id, result)
+                                    });
                                 }
                             }
                         }
+                        Ok::<_, Error>(())
+                    }
+                    .await;
+                    if let Err(error) = refreshed {
+                        Failure::record(error, "load_subscription_schedule");
                     }
                 }
+                while pending.next().await.is_some() {}
+                Ok(())
             },
             "subscription_scheduler",
             &self.logging,
@@ -114,98 +141,307 @@ impl Management {
         ));
     }
 
-    async fn check_subscription(&self, id: &str, due: i64) -> Result<Option<i64>> {
-        let record = self
-            .store
-            .get(Key {
-                id: id.to_owned(),
-                kind: "subscription".into(),
-                ..Default::default()
-            })
+    async fn compact_subscriptions(&self) -> Result<()> {
+        let pending = runs::Entity::find()
+            .select_only()
+            .column(runs::Column::CommandId)
+            .filter(runs::Column::CompactPending.eq(true))
+            .order_by_asc(runs::Column::CommandId)
+            .limit(u64::from(store::MAX_PAGE))
+            .into_tuple::<String>()
+            .all(&self.store.connection)
             .await?;
-        let Some(record::Value::Subscription(subscription)) = record.value else {
-            return Err(Error::Schema);
-        };
-        if !subscription.enabled {
-            return Ok(None);
+        for id in pending {
+            self.ingest.compact_completed(&store::job_key(&id)?).await?;
+            runs::Entity::update_many()
+                .col_expr(runs::Column::CompactPending, Expr::val(false))
+                .filter(runs::Column::CommandId.eq(&id))
+                .exec(&self.store.connection)
+                .await?;
+            self.admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .remove(&id);
         }
-        let mut after = String::new();
-        let mut waiting_for_plugin = false;
-        loop {
-            let page = self
+        Ok(())
+    }
+
+    async fn check_subscription(&self, workspace: &str, id: &str) -> Result<()> {
+        let library = self.store.library(workspace)?;
+        let (item, run) = {
+            let _gate = self.store.subscription_gate.lock().await;
+            let item = library
+                .catalog()
+                .subscription(id.to_owned())
+                .await
+                .map_err(super::subscriptions::catalog_error)?;
+            let now = now_ms();
+            let state = self
                 .store
-                .list(Page {
-                    kind: "association".into(),
-                    subscription_id: id.to_owned(),
-                    after,
-                    limit: store::MAX_PAGE,
-                    ..Default::default()
-                })
+                .observe_subscription(workspace, &item, now)
                 .await?;
-            for entry in page.records {
-                let Some(record::Value::Association(a)) = entry.value else {
-                    return Err(Error::Schema);
-                };
-                if !a.enabled {
-                    continue;
+            let run = if let Some(active) = state.active_command_id {
+                runs::Entity::find_by_id(active)
+                    .one(&self.store.connection)
+                    .await?
+                    .ok_or(Error::Schema)?
+            } else {
+                let config = &item.subscription.config;
+                if state.paused_reason.as_deref() == Some("credentials") {
+                    let Some(account) = &config.account_ref else {
+                        return Ok(());
+                    };
+                    let credential = self.store.credential_state(account).await?;
+                    if !credential.present
+                        || state
+                            .paused_credential_revision
+                            .is_some_and(|r| credential.revision <= r as u64)
+                    {
+                        return Ok(());
+                    }
+                    states::Entity::update_many()
+                        .col_expr(states::Column::PausedReason, Expr::val(None::<String>))
+                        .col_expr(
+                            states::Column::PausedCredentialRevision,
+                            Expr::val(None::<i64>),
+                        )
+                        .col_expr(states::Column::NextCheckAtMs, Expr::val(now))
+                        .filter(states::Column::SubscriptionItemId.eq(id))
+                        .exec(&self.store.connection)
+                        .await?;
+                } else if state.next_check_at_ms.is_none_or(|due| due > now) {
+                    return Ok(());
                 }
-                let record = self
+                let plugin = match self.plugin(&item.subscription.source_provider).await {
+                    Ok(p) => p,
+                    Err(Error::NotFound) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let Some(run) = self
                     .store
-                    .get(Key {
-                        id: a.source_id,
-                        kind: "source".into(),
-                        ..Default::default()
-                    })
-                    .await?;
-                let Some(record::Value::Source(source)) = record.value else {
-                    return Err(Error::Schema);
+                    .admit_subscription(workspace, &item, &plugin.manifest().artifact, now)
+                    .await?
+                else {
+                    return Ok(());
                 };
-                if !source.enabled || source.execution_node_id != self.store.node_id {
-                    continue;
+                tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=TaskPhase::Queued as i32,"subscription admitted");
+                run
+            };
+            (item, run)
+        };
+        let key = store::job_key(&run.command_id)?;
+        let start = storage::selectors(&run)?;
+        let credentials = if let Some(account) = &start.account_id {
+            self.store
+                .credential_state(account)
+                .await
+                .ok()
+                .map(|s| s.revision as i64)
+        } else {
+            None
+        };
+        let outcome = if let Some(request) = storage::preview_request(&run)? {
+            match self.preview_subscription(&request, start).await {
+                Ok((discovered, skipped)) => RunOutcome {
+                    state: "previewed",
+                    discovered,
+                    skipped,
+                    published: 0,
+                    candidate: None,
+                    error: None,
+                    paused_credential_revision: None,
+                    fulfilled: Default::default(),
+                },
+                Err(e) if self.stop.is_cancelled() => return Err(e),
+                Err(e) => failure_outcome(e.code(), credentials),
+            }
+        } else {
+            let mut record = self.ingest.jobs().query(&key).await?;
+            let mut failure = None;
+            if let JobRecord::Full(job) = &record
+                && !job.paused_by_user
+                && matches!(
+                    job.state,
+                    JobState::Pending | JobState::Paused | JobState::Running
+                )
+            {
+                if run.execution_node_id != self.store.node_id {
+                    return Ok(());
                 }
-                let plugin = self
-                    .plugins
-                    .lock()
+                if self.stop.is_cancelled() {
+                    return Ok(());
+                }
+                let binding = self.store.binding(&run.command_id).await?;
+                let previous = self.ingest.jobs().query_with_transfer(&key).await?;
+                let execution = match self
+                    .start_file(start, None, Some(binding), Some(previous))
                     .await
-                    .get(&source.provider)
-                    .map(|p| p.handle.clone());
-                let Some(plugin) = plugin else {
-                    waiting_for_plugin = true;
-                    continue;
+                {
+                    Ok(execution) => execution,
+                    Err(Error::Capacity | Error::NotFound) => return Ok(()),
+                    Err(e) => return Err(e),
                 };
-                let command = self
-                    .store
-                    .reserve_named_uuid(occurrence_key(id, due, &a.id, &source.id)?)
-                    .await?;
-                self.submit(Submit {
-                    command_id: command,
-                    source_id: source.id,
-                    association_id: Some(a.id),
-                    artifact: plugin.manifest().artifact.clone(),
-                    max_file_bytes: weft_core::files::MAX_FILE_SIZE,
-                    start: Some(true),
-                    ..Default::default()
-                })
-                .await?;
+                if let Err(e) = execution.wait().await {
+                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
+                    failure = Some(e.cause.code());
+                }
+                if self.stop.is_cancelled() {
+                    return Ok(());
+                }
+                record = self.ingest.jobs().query(&key).await?;
             }
-            if page.next.is_empty() {
-                break;
+            let JobRecord::Full(job) = record else {
+                return Err(Error::Schema);
+            };
+            if job.state == JobState::Completed {
+                self.project_subscription(&library, &key, &job).await?;
+                let skipped = job.confirmed_skips;
+                let retry = storage::runtime_wire(
+                    &states::Entity::find_by_id(id)
+                        .one(&self.store.connection)
+                        .await?
+                        .ok_or(Error::Schema)?,
+                )?
+                .retry_keys;
+                let mut fulfilled = BTreeSet::new();
+                if !retry.is_empty() {
+                    let wanted: BTreeSet<_> = retry.into_iter().collect();
+                    let mut after = String::new();
+                    loop {
+                        let page = self
+                            .ingest
+                            .jobs()
+                            .targets(&key, &after, store::MAX_PAGE)
+                            .await?;
+                        if page.is_empty() {
+                            break;
+                        }
+                        for target in page {
+                            after = target.key;
+                            if !target.source.directory
+                                && target.projected
+                                && target.publication.is_some()
+                                && wanted.contains(&target.source.id)
+                            {
+                                fulfilled.insert(target.source.id);
+                            }
+                        }
+                    }
+                }
+                RunOutcome {
+                    state: "completed",
+                    discovered: job.targets.saturating_sub(1).saturating_add(skipped),
+                    skipped,
+                    published: job.published_files,
+                    candidate: job.candidate_checkpoint,
+                    error: None,
+                    paused_credential_revision: None,
+                    fulfilled,
+                }
+            } else if job.state == JobState::Cancelled {
+                failure_outcome(connectrpc::ErrorCode::Canceled, None)
+            } else if job.paused_by_user {
+                RunOutcome {
+                    state: "paused",
+                    discovered: 0,
+                    skipped: 0,
+                    published: 0,
+                    candidate: None,
+                    error: None,
+                    paused_credential_revision: None,
+                    fulfilled: Default::default(),
+                }
+            } else if job.state == JobState::Failed || failure.is_some() {
+                let auth = job
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.kind == FailureKind::Authentication);
+                let mut out = failure_outcome(
+                    if auth {
+                        connectrpc::ErrorCode::Unauthenticated
+                    } else {
+                        failure.unwrap_or(connectrpc::ErrorCode::Unknown)
+                    },
+                    credentials,
+                );
+                out.discovered = job
+                    .targets
+                    .saturating_sub(1)
+                    .saturating_add(job.confirmed_skips);
+                out.skipped = job.confirmed_skips;
+                out.published = job.published_files;
+                out
+            } else {
+                return Ok(());
             }
-            after = page.next;
-        }
-        // Registration wakes this same heap. Keep the occurrence timestamp in SQL
-        // so associations already submitted retain their command IDs on replay.
-        if waiting_for_plugin {
-            return Ok(None);
-        }
-        let seconds = subscription.check_interval_seconds.unwrap_or(3600);
-        let next = now_ms().saturating_add(i64::from(seconds) * 1000);
-        let saved = rows::Entity::update_many()
-            .col_expr(rows::Column::NextCheckAtMs, Expr::val(next))
-            .filter(rows::Column::Id.eq(id))
-            .filter(rows::Column::NextCheckAtMs.eq(due))
-            .exec(&self.store.connection)
+        };
+        let _gate = self.store.subscription_gate.lock().await;
+        let current = library
+            .catalog()
+            .subscription(id.to_owned())
+            .await
+            .map_err(super::subscriptions::catalog_error)?;
+        let stage = match outcome.state {
+            "failed" => TaskPhase::Failed,
+            "cancelled" => TaskPhase::Cancelled,
+            "paused" => TaskPhase::Paused,
+            _ => TaskPhase::Done,
+        };
+        self.store
+            .finish_subscription(&current, &run, outcome, now_ms())
             .await?;
-        Ok((saved.rows_affected == 1).then_some(next))
+        tracing::info!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,phase=stage as i32,"subscription finished");
+        self.wake_subscription_scheduler();
+        Ok(())
+    }
+
+    async fn project_subscription(
+        &self,
+        library: &trove_core::library::Library,
+        key: &DurableKey,
+        job: &JobSnapshot,
+    ) -> Result<()> {
+        loop {
+            let files = self
+                .ingest
+                .jobs()
+                .pending_projections(key, "", store::MAX_PAGE)
+                .await?;
+            if files.is_empty() {
+                return Ok(());
+            }
+            for file in files {
+                let receipt = file.publication.ok_or(Error::Schema)?;
+                library
+                    .catalog()
+                    .project_publication(
+                        &job.request.plugin_id,
+                        &receipt.object.item_id,
+                        &file.source.public_metadata,
+                    )
+                    .await
+                    .map_err(super::subscriptions::catalog_error)?;
+                self.ingest.jobs().mark_projected(key, &file.key).await?;
+            }
+        }
+    }
+}
+
+fn failure_outcome(code: connectrpc::ErrorCode, credentials: Option<i64>) -> RunOutcome {
+    RunOutcome {
+        state: if code == connectrpc::ErrorCode::Canceled {
+            "cancelled"
+        } else {
+            "failed"
+        },
+        discovered: 0,
+        skipped: 0,
+        published: 0,
+        candidate: None,
+        error: Some(code),
+        paused_credential_revision: (code == connectrpc::ErrorCode::Unauthenticated)
+            .then_some(credentials.unwrap_or(0)),
+        fulfilled: Default::default(),
     }
 }

@@ -7,11 +7,12 @@ mod credential;
 #[cfg(test)]
 mod credential_contract;
 pub(crate) mod entities;
-mod jobs;
+pub(crate) mod jobs;
 mod named_uuid;
 mod private_admin;
 mod schema;
 mod session;
+pub(crate) mod subscriptions;
 mod validate;
 pub(crate) use jobs::{Binding, decode_binding, encode_binding, job_key};
 
@@ -46,6 +47,7 @@ pub struct ManagementStore {
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
     job_budget: JobBudget,
+    pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 impl ManagementStore {
@@ -90,6 +92,7 @@ impl ManagementStore {
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
             owner: None,
+            subscription_gate: Default::default(),
             schedule_changed: Default::default(),
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
@@ -123,6 +126,7 @@ impl ManagementStore {
     ) -> Result<Self> {
         let this = Self {
             owner: None,
+            subscription_gate: Default::default(),
             schedule_changed: Default::default(),
             job_budget,
             connection: store.connection().clone(),

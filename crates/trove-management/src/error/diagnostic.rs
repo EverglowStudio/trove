@@ -289,6 +289,7 @@ impl<'a> Node<'a> {
                         "management.credentials.bootstrapping"
                     }
                 })),
+                Error::Catalog(_) => Leaf(Cause::plain("management.subscription.catalog")),
                 Error::PrivateWake(_) => Leaf(Cause::plain("management.private.wake_after_commit")),
                 Error::Private(error) => Leaf(Cause::plain(match error {
                     weft_account_private::PrivateError::Invalid => "management.private.invalid",

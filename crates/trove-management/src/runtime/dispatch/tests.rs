@@ -1,6 +1,4 @@
 use super::*;
-use crate::store::entities::record as rows;
-use sea_orm::EntityTrait;
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
@@ -133,35 +131,6 @@ impl Fixture {
         source_id
     }
 
-    async fn subscribe(&self, source: &str, due: i64) -> (String, String) {
-        let subscription = id();
-        let association = id();
-        self.mutate(record::Value::Subscription(
-            Subscription {
-                id: subscription.clone(),
-                workspace_id: "test".into(),
-                label: "files".into(),
-                enabled: true,
-                first_check_at_ms: Some(due),
-                ..Default::default()
-            }
-            .into(),
-        ))
-        .await;
-        self.mutate(record::Value::Association(
-            Association {
-                id: association.clone(),
-                source_id: source.into(),
-                subscription_id: subscription.clone(),
-                enabled: true,
-                ..Default::default()
-            }
-            .into(),
-        ))
-        .await;
-        (subscription, association)
-    }
-
     async fn close(self) {
         self.manager.close().await.unwrap();
         self.host.close().await.unwrap();
@@ -209,74 +178,6 @@ async fn wait_job(manager: &Management, command: &str) -> Job {
     })
     .await
     .unwrap()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the real protocol fixture executable"]
-async fn subscriber_conflict_and_future_first_check_are_isolated() {
-    let f = Fixture::open(None).await;
-    let source = f.source("file-0").await;
-    let healthy_source = f.source("file-1").await;
-    let due = scheduler::now_ms() + 600;
-    let (failed, bad_association) = f.subscribe(&source, due).await;
-    let (healthy, good_association) = f.subscribe(&healthy_source, due + 100).await;
-    let mut conflict = submit(&source, false);
-    conflict.command_id = f
-        .manager
-        .store
-        .reserve_named_uuid(
-            scheduler::occurrence_key(&failed, due, &bad_association, &source).unwrap(),
-        )
-        .await
-        .unwrap();
-    let conflicting_id = conflict.command_id.clone();
-    f.manager.submit(conflict).await.unwrap();
-    let healthy_key =
-        scheduler::occurrence_key(&healthy, due + 100, &good_association, &healthy_source).unwrap();
-    assert_eq!(
-        rows::Entity::find_by_id(&healthy)
-            .one(&f.manager.store.connection)
-            .await
-            .unwrap()
-            .unwrap()
-            .next_check_at_ms,
-        Some(due + 100)
-    );
-    let mut admitted = f.manager.admitted.subscribe();
-    f.manager.start_scheduler();
-    let healthy_id = tokio::time::timeout(WAIT, async {
-        loop {
-            match f.manager.store.lookup_named_uuid(healthy_key).await {
-                Ok(id) => break id,
-                Err(Error::NotFound) => admitted.changed().await.unwrap(),
-                Err(error) => panic!("{error}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        uuid::Uuid::parse_str(&healthy_id)
-            .unwrap()
-            .get_version_num(),
-        7
-    );
-    assert_eq!(wait_job(&f.manager, &healthy_id).await.state, "completed");
-    assert!(scheduler::now_ms() >= due + 100);
-    assert_eq!(
-        f.manager.job(&conflicting_id).await.unwrap().attempt,
-        Some(0)
-    );
-    assert_eq!(
-        rows::Entity::find_by_id(&failed)
-            .one(&f.manager.store.connection)
-            .await
-            .unwrap()
-            .unwrap()
-            .next_check_at_ms,
-        Some(due)
-    );
-    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

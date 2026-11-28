@@ -1,5 +1,6 @@
 mod scans;
 pub(crate) mod scheduler;
+mod subscriptions;
 pub use scans::ScanExecution;
 mod browser_credentials;
 mod capture;

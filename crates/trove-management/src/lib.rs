@@ -41,3 +41,6 @@ pub use runtime::ScanExecution;
 pub use runtime::{Execution, JobProgressStream, Management, provider_views_from_plugins};
 #[cfg(unix)]
 pub use store::ManagementStore;
+
+#[cfg(unix)]
+pub use store::subscriptions::{PullSubscriptionAssignment, SubscriptionDigestRow};

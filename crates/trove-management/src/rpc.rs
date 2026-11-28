@@ -113,6 +113,48 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    unary!(
+        ensure_subscription,
+        EnsureSubscriptionRequest,
+        SubscriptionEntry,
+        |m: Arc<Management>, r| async move { m.ensure_subscription(r).await }
+    );
+    unary!(
+        update_subscription,
+        UpdateSubscriptionRequest,
+        SubscriptionEntry,
+        |m: Arc<Management>, r| async move { m.update_subscription(r).await }
+    );
+    unary!(
+        get_subscription,
+        SubscriptionKey,
+        SubscriptionEntry,
+        |m: Arc<Management>, r| async move { m.get_subscription(r).await }
+    );
+    unary!(
+        list_subscriptions,
+        ListSubscriptionsRequest,
+        SubscriptionEntries,
+        |m: Arc<Management>, r| async move { m.list_subscriptions(r).await }
+    );
+    unary!(
+        put_subscription_backfill,
+        PutSubscriptionBackfillRequest,
+        SubscriptionEntry,
+        |m: Arc<Management>, r| async move { m.put_subscription_backfill(r).await }
+    );
+    unary!(
+        seed_subscription_runtime,
+        SeedSubscriptionRuntimeRequest,
+        SubscriptionEntry,
+        |m: Arc<Management>, r| async move { m.seed_subscription_runtime(r).await }
+    );
+    unary!(
+        list_subscription_runs,
+        SubscriptionHistoryRequest,
+        SubscriptionHistory,
+        |m: Arc<Management>, r| async move { m.list_subscription_runs(r).await }
+    );
     external_unary!(
         query_page_metadata,
         PageMetadataQuery,

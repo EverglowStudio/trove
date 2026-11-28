@@ -56,7 +56,7 @@ fn validate(value: &Binding) -> Result<()> {
     if let Some(id) = &value.association_id {
         uuid(id).map_err(|_| Error::Schema)?;
     }
-    if value.source_revision == 0
+    if (value.source_revision == 0) != value.request.incremental.is_some()
         || value.source_revision > i64::MAX as u64
         || value.request.key != job_key(&value.request.key.command_id).map_err(|_| Error::Schema)?
         || value.request.space.app_id != "trove"
@@ -103,6 +103,7 @@ pub(crate) fn decode(row: &binding::Model) -> Result<Binding> {
     let output = columns(&value, PlacementFileRole::Output)?;
     let digest = match &value.placement {
         Some(placement) => placement.placement_digest.clone(),
+        None if value.request.incremental.is_some() => value.request.digest()?,
         None => {
             let submit = Submit {
                 command_id: value.request.key.command_id.clone(),

@@ -4,7 +4,9 @@ use sea_orm::{
     sea_query::{Alias, Func, Index, Query},
 };
 
-const COMMON_TABLES: [&str; 7] = [
+const COMMON_TABLES: [&str; 9] = [
+    "trove_subscription_runtime",
+    "trove_subscription_run_history",
     "trove_management_metadata",
     "trove_management_record",
     "trove_management_named_uuid",
@@ -14,7 +16,7 @@ const COMMON_TABLES: [&str; 7] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 8;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 9;
 
 // Scan, retention and external tables have their own product-specific constraints.
 // The shared schema owns the singleton metadata row and durable UUID reservations.
@@ -79,7 +81,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
     let names = table_names(connection).await?;
     let existing: Vec<_> = names
         .iter()
-        .filter(|s| s.starts_with("trove_management_"))
+        .filter(|s| s.starts_with("trove_management_") || s.starts_with("trove_subscription_"))
         .collect();
     if existing.len() != tables.len() || tables.iter().any(|name| !names.iter().any(|n| n == name))
     {
@@ -101,6 +103,14 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
     receipt::Entity::find().limit(1).all(connection).await?;
     binding::Entity::find().limit(1).all(connection).await?;
     entities::browser_watch::Entity::find()
+        .limit(0)
+        .all(connection)
+        .await?;
+    entities::subscription_runtime::Entity::find()
+        .limit(0)
+        .all(connection)
+        .await?;
+    entities::subscription_run::Entity::find()
         .limit(0)
         .all(connection)
         .await?;
@@ -179,34 +189,50 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
             value.request.validate()?;
             if value.request.key != job_key(&row.command_id)?
                 || value.source_id != row.source_id
-                || value.source_revision == 0
+                || (value.source_revision == 0) != value.request.incremental.is_some()
                 || value.request.space.app_id != "trove"
             {
                 return Err(Error::Schema);
             }
-            let source = read(connection, "source", &value.source_id).await?;
-            if source.revision < value.source_revision {
-                return Err(Error::Schema);
-            }
-            let Some(record::Value::Source(source)) = source.value else {
-                return Err(Error::Schema);
-            };
-            if value.request.space.workspace_id != source.workspace_id
-                || value.request.plugin_id != source.provider
-                || value.request.source != source.remote_id
-                || value.request.target_node != source.execution_node_id
-                || value.request.publication_scope != jobs::publication_scope(&source.id, &source.provider, &source.workspace_id, &value.request.target_node)?
-                || (value.placement.is_none() && value.request.expected_root.is_some())
-            {
-                return Err(Error::Schema);
-            }
-            if let Some(id) = &value.association_id {
-                let association = read(connection, "association", id).await?;
-                let Some(record::Value::Association(association)) = association.value else {
+            if value.request.incremental.is_some() {
+                let run = entities::subscription_run::Entity::find_by_id(&row.command_id)
+                    .one(connection)
+                    .await?
+                    .ok_or(Error::Schema)?;
+                if run.subscription_item_id != value.source_id || run.dry_request.is_some() {
+                    return Err(Error::Schema);
+                }
+            } else {
+                let source = read(connection, "source", &value.source_id).await?;
+                if source.revision < value.source_revision {
+                    return Err(Error::Schema);
+                }
+                let Some(record::Value::Source(source)) = source.value else {
                     return Err(Error::Schema);
                 };
-                if association.source_id != value.source_id {
+                if value.request.space.workspace_id != source.workspace_id
+                    || value.request.plugin_id != source.provider
+                    || value.request.source != source.remote_id
+                    || value.request.target_node != source.execution_node_id
+                    || value.request.publication_scope
+                        != jobs::publication_scope(
+                            &source.id,
+                            &source.provider,
+                            &source.workspace_id,
+                            &value.request.target_node,
+                        )?
+                    || (value.placement.is_none() && value.request.expected_root.is_some())
+                {
                     return Err(Error::Schema);
+                }
+                if let Some(id) = &value.association_id {
+                    let association = read(connection, "association", id).await?;
+                    let Some(record::Value::Association(association)) = association.value else {
+                        return Err(Error::Schema);
+                    };
+                    if association.source_id != value.source_id {
+                        return Err(Error::Schema);
+                    }
                 }
             }
             if let Some(placement) = &value.placement {
@@ -304,7 +330,10 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
     let tx = store.begin().await?;
     let result = async {
         let names = table_names(&tx).await?;
-        if names.iter().any(|s| s.starts_with("trove_management_")) {
+        if names
+            .iter()
+            .any(|s| s.starts_with("trove_management_") || s.starts_with("trove_subscription_"))
+        {
             validate_connection(&tx).await?;
             browser_watch::check(&tx).await?;
             crate::placement::retention::schema::check(&tx, Some(&store.node_id)).await?;
@@ -322,6 +351,8 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             schema.create_table_from_entity(rows::Entity),
             schema.create_table_from_entity(receipt::Entity),
             schema.create_table_from_entity(binding::Entity),
+            schema.create_table_from_entity(entities::subscription_runtime::Entity),
+            schema.create_table_from_entity(entities::subscription_run::Entity),
             schema
                 .create_table_from_entity(entities::browser_watch::Entity)
                 .check(Expr::col(entities::browser_watch::Column::Revision).gte(1))
@@ -393,6 +424,30 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
                 .unique(),
         )
         .await?;
+        use entities::subscription_run as history;
+        for (name, first) in [
+            (
+                "trove_subscription_history_page",
+                history::Column::SubscriptionItemId,
+            ),
+            (
+                "trove_subscription_pull_page",
+                history::Column::ExecutionNodeId,
+            ),
+            (
+                "trove_subscription_compaction",
+                history::Column::CompactPending,
+            ),
+        ] {
+            tx.execute(
+                Index::create()
+                    .name(name)
+                    .table(history::Entity)
+                    .col(first)
+                    .col(history::Column::CommandId),
+            )
+            .await?;
+        }
         binding_projection::create_indexes(&tx).await?;
         crate::scan::schema::create(&tx).await?;
         crate::external::schema::create(&tx).await?;

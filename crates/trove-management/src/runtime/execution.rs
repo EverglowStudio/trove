@@ -65,6 +65,9 @@ impl Management {
         if let Some(input) = &captured {
             input.check_binding(&self.store, &binding).await?;
         }
+        if binding.request.incremental.is_some() && dispatched.is_none() {
+            return Err(Error::Conflict);
+        }
         if binding.placement.is_some() != processor.is_some() {
             return Err(Error::Conflict);
         }
@@ -510,5 +513,43 @@ mod tests {
         lock.rollback().await.unwrap();
         drop(store);
         platform.close().await.unwrap();
+    }
+}
+
+impl Management {
+    /// Enumerate and acknowledge only control frames. No Job, CAS writer or publication is created.
+    pub(super) async fn preview_subscription(
+        &self,
+        request: &weft_ingest::jobs::SubmitJob,
+        start: Start,
+    ) -> Result<(u64, u64)> {
+        let plugin = self.plugin(&request.plugin_id).await?;
+        let attempt = weft_plugin_host::Attempt::new(request.key.command_id.clone(), 1)?;
+        let prepared = Arc::new(Preparation::new(
+            self.store.clone(),
+            self.routes.clone(),
+            request.plugin_id.clone(),
+            start,
+        ));
+        let result=async {
+            let context=prepared.prepare(&attempt,&self.stop).await?;
+            let mut stream=plugin.discover_stream(&attempt,weft_plugin_sdk::DiscoverRequest{
+                target:request.source.clone(),context:context.into(),page_size:store::MAX_PAGE,
+                incremental:request.incremental.as_ref().map(Into::into).into(),..Default::default()
+            },Duration::from_secs(30))?;
+            let mut targets=0u64;let mut skipped=0u64;
+            loop {
+                let frame=tokio::select! {
+                    _=self.stop.cancelled()=>{attempt.cancel();stream.cancel_and_wait().await?;return Err(Error::Closed);}
+                    _=prepared.revoked()=>{attempt.cancel();stream.cancel_and_wait().await?;return Err(Error::Route(RouteError::Cancelled));}
+                    frame=stream.message()=>frame?,
+                };
+                let Some(frame)=frame else{break;};
+                targets=targets.checked_add(frame.targets.len() as u64).ok_or(Error::Capacity)?;
+                skipped=skipped.checked_add(frame.confirmed_skips).ok_or(Error::Capacity)?;
+            }
+            Ok((targets.checked_add(skipped).ok_or(Error::Capacity)?,skipped))
+        }.await;
+        Error::combine(result, prepared.release().await)
     }
 }

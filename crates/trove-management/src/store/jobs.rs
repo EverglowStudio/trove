@@ -152,7 +152,12 @@ impl ManagementStore {
                     return Err(Error::Disabled);
                 }
             }
-            let publication_scope = publication_scope(&source.id, &source.provider, &source.workspace_id, &self.node_id)?;
+            let publication_scope = publication_scope(
+                &source.id,
+                &source.provider,
+                &source.workspace_id,
+                &self.node_id,
+            )?;
             let mut binding = Binding {
                 start_on_submit,
                 recovery_start: start_on_submit
@@ -163,6 +168,7 @@ impl ManagementStore {
                 placement: None,
                 request: SubmitJob {
                     key,
+                    incremental: None,
                     publication_scope,
                     expected_root: placement
                         .as_ref()
@@ -284,6 +290,12 @@ impl ManagementStore {
             .await?
             .ok_or(Error::NotFound)?;
         let value = binding_projection::decode(&row)?;
+        if value.request.incremental.is_some() {
+            if value.request.target_node != self.node_id {
+                return Err(Error::Conflict);
+            }
+            return Ok(value);
+        }
         let source = read(connection, "source", &value.source_id).await?;
         let Some(record::Value::Source(source)) = source.value else {
             return Err(Error::Schema);
@@ -300,7 +312,7 @@ impl ManagementStore {
 // Only placement binding envelopes use the existing one-MiB control budget.
 // The ordinary record limit and all public record mutation limits stay unchanged.
 pub(crate) fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
-    if binding.placement.is_none() {
+    if binding.placement.is_none() && binding.request.incremental.is_none() {
         return encode(binding);
     }
     let bytes = serde_json::to_vec(binding).map_err(|_| Error::Schema)?;
@@ -314,7 +326,10 @@ pub(crate) fn decode_binding(bytes: &[u8]) -> Result<Binding> {
         return Err(Error::Schema);
     }
     let binding: Binding = serde_json::from_slice(bytes).map_err(|_| Error::Schema)?;
-    if binding.placement.is_none() && bytes.len() > MAX_RECORD_BYTES {
+    if binding.placement.is_none()
+        && binding.request.incremental.is_none()
+        && bytes.len() > MAX_RECORD_BYTES
+    {
         return Err(Error::Schema);
     }
     // M5 reads only the exact persisted encoding. This also rejects ignored

@@ -99,7 +99,6 @@ impl TroveHost {
         job_budget: JobBudget,
     ) -> Result<Arc<Self>> {
         let host = Self::prepare(config, initialize, cas_root, job_budget).await?;
-        host.management.start_scheduler();
         Ok(host)
     }
 

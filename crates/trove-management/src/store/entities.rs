@@ -105,3 +105,56 @@ pub mod named_uuid {
     pub enum Relation {}
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+pub mod subscription_runtime {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_subscription_runtime")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub subscription_item_id: String,
+        pub workspace_id: String,
+        pub provider_id: String,
+        pub checkpoint_bytes: Vec<u8>,
+        pub backfill_windows: Vec<u8>,
+        pub retry_keys: Vec<u8>,
+        pub skip_keys: Vec<u8>,
+        pub seeded: bool,
+        pub next_check_at_ms: Option<i64>,
+        pub active_command_id: Option<String>,
+        pub paused_reason: Option<String>,
+        pub paused_credential_revision: Option<i64>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod subscription_run {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_subscription_run_history")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub command_id: String,
+        pub subscription_item_id: String,
+        pub execution_node_id: String,
+        pub window_id: Option<String>,
+        pub dry_request: Option<Vec<u8>>,
+        pub start_selectors: Vec<u8>,
+        pub started_at_ms: i64,
+        pub finished_at_ms: Option<i64>,
+        pub state: String,
+        pub discovered: i64,
+        pub skipped: i64,
+        pub published: i64,
+        pub failed: i64,
+        pub error: Option<i32>,
+        pub previous_checkpoint: Vec<u8>,
+        pub committed_checkpoint: Vec<u8>,
+        pub compact_pending: bool,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}

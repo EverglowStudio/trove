@@ -286,7 +286,7 @@ impl Services {
             self.management
                 .as_ref()
                 .expect("opened management")
-                .start_scheduler();
+                .start_scheduler(&config.workspace_id);
         }
         if initialize {
             let layout = layout.clone();
