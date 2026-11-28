@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 
 /// Only file paths carry secrets. Deliberately has no Debug implementation.
 #[derive(Clone, Deserialize)]
@@ -21,6 +22,7 @@ pub struct Config {
     pub health_listen: SocketAddr,
     pub volume: volume::Volume,
     pub plugins_file: Option<PathBuf>,
+    pub subscription_pull: Option<SubscriptionPull>,
     pub tls_cert_file: PathBuf,
     pub tls_key_file: PathBuf,
     pub token_file: PathBuf,
@@ -35,10 +37,25 @@ pub struct Config {
     pub writeback: Option<crate::writeback::config::ReceiverConfig>,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionPull {
+    pub mac_node_id: String,
+    pub mac_pair_file: PathBuf,
+    pub token_file: PathBuf,
+}
+
+pub(super) struct PullPeer {
+    pub node: String,
+    pub token: String,
+    pub client: weft_core::client::Client,
+}
+
 /// TLS and optional Management authority validated from one Library token load.
 pub struct Lan {
     pub config: weft_core::lan::LanConfig,
     pub management_authorizer: Option<trove_management::rpc::Authorizer>,
+    pub(super) pull: Option<PullPeer>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -106,6 +123,16 @@ impl Config {
         {
             return Err(Error::Invalid("NAS plugin manifest path must be absolute"));
         }
+        if let Some(pull) = &self.subscription_pull
+            && (pull.mac_node_id.is_empty()
+                || pull.mac_node_id.len() > 256
+                || !pull.mac_pair_file.is_absolute()
+                || !pull.token_file.is_absolute())
+        {
+            return Err(Error::Invalid(
+                "invalid NAS subscription pull configuration",
+            ));
+        }
         if self.staging_bytes == 0 || self.staging_bytes > i64::MAX as u64 {
             return Err(Error::Invalid("invalid staging budget"));
         }
@@ -152,12 +179,50 @@ impl Config {
         let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
         let token = private_file::text(&self.token_file, 514, true)?;
         let lan = weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?;
-        let management_authorizer = self
+        let management_token = self
             .management_token_file
             .as_ref()
-            .map(|path| {
-                let secret = private_file::text(path, 514, true)?;
-                super::transport::management_authorizer(&secret, &token)
+            .map(|path| private_file::text(path, 514, true))
+            .transpose()?;
+        let management_authorizer = management_token
+            .as_deref()
+            .map(|secret| super::transport::management_authorizer(secret, &token))
+            .transpose()?;
+        let pull = self
+            .subscription_pull
+            .as_ref()
+            .map(|pull| -> Result<PullPeer> {
+                use std::os::unix::fs::PermissionsExt;
+                let permissions = std::fs::symlink_metadata(&pull.token_file)
+                    .map_err(|e| Error::io("inspect subscription pull token", e))?
+                    .permissions();
+                if permissions.mode() & 0o7777 != 0o600 {
+                    return Err(Error::Invalid(
+                        "subscription pull token must have mode 0600",
+                    ));
+                }
+                let secret = private_file::text(&pull.token_file, 514, true)?;
+                weft_core::lan::AccessConfig::new(&secret)?;
+                let distinct = |other: &str| {
+                    !bool::from(
+                        secret
+                            .trim_end_matches(['\r', '\n'])
+                            .as_bytes()
+                            .ct_eq(other.trim_end_matches(['\r', '\n']).as_bytes()),
+                    )
+                };
+                if !distinct(&token) || management_token.as_deref().is_some_and(|t| !distinct(t)) {
+                    return Err(Error::Invalid(
+                        "subscription pull requires a distinct worker token",
+                    ));
+                }
+                let peer =
+                    crate::host_support::peer::read(&pull.mac_pair_file, &self.workspace_id)?;
+                Ok(PullPeer {
+                    node: pull.mac_node_id.clone(),
+                    token: secret,
+                    client: crate::host_support::peer::client(&peer)?,
+                })
             })
             .transpose()?;
         // Private account RPCs and optional controls share this same token load.
@@ -167,6 +232,7 @@ impl Config {
             Lan {
                 config: lan,
                 management_authorizer,
+                pull,
             },
             authorize,
         ))

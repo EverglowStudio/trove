@@ -31,6 +31,7 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
   "provider_capacity": {"global": 12, "per_provider": 4},
   "staging_bytes": 17179869184,
   "log_filter": "info",
+  "subscription_pull": null,
   "writeback": null,
   "routes": {
     "mihomo_archive": "/srv/trove-p19/artifacts/mihomo-linux-amd64-v1-v1.19.31.gz",
@@ -38,6 +39,12 @@ absolute paths. Unknown fields are rejected. This example contains paths only:
   }
 }
 ```
+
+The optional `subscription_pull` object supplies `mac_node_id`, `mac_pair_file`
+and `token_file`. The fixed HTTPS peer file uses this NAS workspace and the
+Mac FileService certificate and bearer. Give the worker a separate mode-0600
+token distinct from the NAS Library and Management tokens. The receiver is
+served on the authenticated LAN listener.
 
 The data root parent must contain `.trove-volume-id` with the configured volume UUID. `init` requires a nonexistent data root
 and a dedicated empty PostgreSQL schema/database provisioned by the operator.

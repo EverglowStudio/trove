@@ -66,6 +66,7 @@ pub struct Lan {
     pub config: weft_core::lan::LanConfig,
     pub management_authorizer: Option<Authorizer>,
     pub account_private: weft_account_private::Authorizer,
+    pub pull: Option<Arc<trove_host::subscription_pull::Receiver>>,
     pub receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     pub retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
     pub execution: Option<execution::Controls>,
@@ -95,6 +96,10 @@ impl Transport {
             )
             .map_err(|_| Error::Invalid("invalid NAS peer scope"))?
             .register(router),
+        };
+        let router = match lan.pull {
+            Some(pull) => pull.register(router),
+            None => router,
         };
         let router = match lan.preview {
             Some(preview) => preview.register(router),

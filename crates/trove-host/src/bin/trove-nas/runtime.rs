@@ -460,6 +460,19 @@ impl Services {
                         config: lan.config.with_files(file_store),
                         management_authorizer: lan.management_authorizer,
                         account_private: control_authorizer,
+                        pull: lan
+                            .pull
+                            .map(|peer| {
+                                trove_host::subscription_pull::Receiver::new(
+                                    self.management.as_ref().expect("opened Management").clone(),
+                                    owner.clone(),
+                                    config.workspace_id.clone(),
+                                    peer.node,
+                                    &peer.token,
+                                    peer.client,
+                                )
+                            })
+                            .transpose()?,
                         retention,
                         execution,
                         receiver: self.receiver.clone(),

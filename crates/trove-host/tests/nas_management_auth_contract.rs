@@ -30,6 +30,43 @@ use transport::MANAGEMENT_HEADER;
 use trove_management::{api::*, rpc as management_rpc};
 use weft_core::{ErrorCode, client::Client, service::Owner};
 
+#[tokio::test]
+async fn optional_pull_uses_a_scoped_https_peer_and_an_independent_private_token() {
+    let mut input = Input::new();
+    input.enable();
+    assert!(input.config.lan().unwrap().0.pull.is_none());
+    let token = input.root.path().join("worker-token");
+    let pair = input.root.path().join("mac-pair.json");
+    write(&token, b"nas-worker-contract-only-0123456789abcdef\n");
+    let mut peer = serde_json::json!({
+        "workspace_id": WORKSPACE,
+        "pairing_id": "reverse-files",
+        "base_url": "https://127.0.0.1:19443",
+        "trusted_cert_file": input.config.tls_cert_file,
+        "token_file": input.config.token_file,
+    });
+    write(&pair, &serde_json::to_vec(&peer).unwrap());
+    input.config.subscription_pull = Some(config::SubscriptionPull {
+        mac_node_id: "mac-contract".into(),
+        mac_pair_file: pair.clone(),
+        token_file: token.clone(),
+    });
+    input.config.validate().unwrap();
+    assert!(input.config.lan().unwrap().0.pull.is_some());
+    peer["workspace_id"] = "other-workspace".into();
+    fs::write(&pair, serde_json::to_vec(&peer).unwrap()).unwrap();
+    assert!(input.config.lan().is_err());
+    peer["workspace_id"] = WORKSPACE.into();
+    fs::write(&pair, serde_json::to_vec(&peer).unwrap()).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(input.config.lan().is_err());
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    for value in [LIBRARY_TOKEN, MANAGEMENT_TOKEN] {
+        fs::write(&token, format!("{value}\n")).unwrap();
+        assert!(input.config.lan().is_err());
+    }
+}
+
 #[test]
 fn optional_management_file_is_private_bounded_and_independent() {
     let mut input = Input::new();
