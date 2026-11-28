@@ -85,6 +85,9 @@ pub struct PendingRecord {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Output {
+    BoundItem {
+        id: String,
+    },
     Item {
         temp_id: String,
     },
@@ -123,6 +126,27 @@ impl Pending {
             }) {
                 return Err(Failure("journal_progress"));
             }
+        }
+        if let [
+            PendingRecord {
+                phase,
+                output: Output::BoundItem { id },
+                ..
+            },
+        ] = self.records.as_slice()
+        {
+            if phase != "entity"
+                || self.expected_version.is_none()
+                || self.mutations.is_empty()
+                || !self.mutations.iter().all(|mutation| {
+                    matches!(mutation,
+                    ItemMutation::EditProperties { item: ItemRef::Id(target), .. }
+                    | ItemMutation::AddType { item: ItemRef::Id(target), .. } if target == id)
+                })
+            {
+                return Err(Failure("journal_pending"));
+            }
+            return Ok(());
         }
         let mutations = self.record_mutations()?;
         if self.records.is_empty()
@@ -186,6 +210,7 @@ impl PendingRecord {
                 .ok_or(Failure("command_receipt")),
         };
         let (id, source, target, relation) = match &self.output {
+            Output::BoundItem { id } => (Some(id), None, None, None),
             Output::Item { temp_id } => (result.created_items.get(temp_id), None, None, None),
             Output::Edge {
                 temp_id,
@@ -670,6 +695,30 @@ impl Journal {
         Ok(())
     }
 
+    /// A native StaleVersion proves that this exact CAS command never committed.
+    /// Keep receipts and watermarks at their previous boundary for a fresh plan.
+    pub async fn discard_stale(&self, pending: &Pending) -> Result<()> {
+        let statement = Query::delete()
+            .from_table(Alias::new(PENDING))
+            .and_where(Expr::col(Alias::new("command_id")).eq(&pending.command_id))
+            .and_where(
+                Expr::col(Alias::new("payload"))
+                    .eq(serde_json::to_string(pending).map_err(|_| Failure("encoding"))?),
+            )
+            .to_owned();
+        if self
+            .connection
+            .execute(&statement)
+            .await
+            .map_err(|_| Failure("journal_write"))?
+            .rows_affected()
+            != 1
+        {
+            return Err(Failure("journal_conflict"));
+        }
+        Ok(())
+    }
+
     /// Discovery is independent of source pages, their limit and even row existence.
     pub async fn next_pending(&self) -> Result<Option<Pending>> {
         let query = Query::select()
@@ -714,7 +763,12 @@ impl Journal {
             .filter(|record| matches!(record.output, Output::Item { .. }))
             .count();
         if result.created_items.len() != entities
-            || result.created_edges.len() != pending.records.len() - entities
+            || result.created_edges.len()
+                != pending
+                    .records
+                    .iter()
+                    .filter(|record| matches!(record.output, Output::Edge { .. }))
+                    .count()
         {
             return Err(Failure("command_receipt"));
         }

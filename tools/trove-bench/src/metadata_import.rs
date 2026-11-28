@@ -3,12 +3,14 @@
 //! CLI: inspect|import|audit|reopen --source PATH [--data-root PATH]
 //!      [--page-size 64] [--batch-size 1024] [--limit N]. Limit applies independently to each source table.
 //! Stdout is one redacted JSON receipt; help and generic diagnostics use stderr.
-//! Existing destinations require this importer's source-bound ownership marker.
+//! Candidate PostgreSQL imports require an explicit private descriptor and source-bound journal.
 //! No Management, CAS, provider, mount, byte reader or availability writer is started.
 #![forbid(unsafe_code)]
 
 #[path = "metadata_import/apply_timing.rs"]
 mod apply_timing;
+#[path = "metadata_import/candidate.rs"]
+mod candidate;
 #[path = "metadata_import/engine.rs"]
 mod engine;
 #[path = "metadata_import/frozen.rs"]
@@ -74,6 +76,13 @@ struct Args {
     source: Option<PathBuf>,
     #[arg(long, global = true, help = "本导入器专用的新目录；inspect 不需要")]
     data_root: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help = "私有 PG 候选清单，含专用 URL 文件路径、已有 workspace 和冻结来源的原件对照"
+    )]
+    candidate_postgres: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=128), help = "每页记录数，范围 1..128")]
     page_size: u32,
     #[arg(long, global = true, default_value_t = 1024, value_parser = parse_batch_size, help = "每命令 mutation 目标数：1..1024，默认1024；仍受完整命令字节上限约束")]
@@ -142,6 +151,10 @@ struct Audit {
     edges: u64,
     schema_items: u64,
     ready_files: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_baseline: Option<candidate::Baseline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_items: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -198,6 +211,8 @@ struct Marker {
     source_id: String,
     workspace_id: String,
     schema_items: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate: Option<candidate::Target>,
 }
 
 const MARKER: &str = "metadata-import.json";
@@ -331,7 +346,8 @@ fn destination(
     resources: &mut Resources,
     source_id: &str,
     source_check: Result<()>,
-) -> Result<(PathBuf, Option<Marker>)> {
+    candidate: Option<&candidate::Candidate>,
+) -> Result<(PathBuf, Marker, bool)> {
     let input = args
         .data_root
         .as_ref()
@@ -352,22 +368,12 @@ fn destination(
             }
             // Check ownership before touching a lock, SQLite file or any mounted library.
             regular(&root.join(MARKER)).map_err(|_| Failure("destination_not_owned"))?;
-            let bytes = fs::read(root.join(MARKER)).map_err(|_| Failure("destination_marker"))?;
-            let marker: Marker =
-                serde_json::from_slice(&bytes).map_err(|_| Failure("destination_marker"))?;
-            if marker.format != FORMAT {
-                return Err(Failure("destination_format"));
-            }
-            // Keep the original destination scope so pending commands can recover
-            // before Engine checks the newly supplied source's identity/evidence.
-            if marker.source_id != marker.workspace_id {
-                return Err(Failure("destination_identity"));
-            }
-            if marker.schema_items.is_none() && !matches!(args.command, Command::Import) {
-                return Err(Failure("destination_incomplete"));
-            }
-            for name in ["library.sqlite", "import.sqlite", "import.lock"] {
+            let marker = read_marker(&root, args, candidate)?;
+            for name in ["import.sqlite", "import.lock"] {
                 regular(&root.join(name))?;
+            }
+            if candidate.is_none() {
+                regular(&root.join("library.sqlite"))?;
             }
             Some(marker)
         }
@@ -395,21 +401,52 @@ fn destination(
     };
     lock.try_lock().map_err(|_| Failure("destination_busy"))?;
     resources.lock = Some(lock);
-    if existing.is_none() {
-        create_file(&root.join("library.sqlite"))?;
-        create_file(&root.join("import.sqlite"))?;
-        write_marker(
-            &root,
-            &Marker {
-                format: FORMAT.into(),
-                source_id: source_id.into(),
-                workspace_id: source_id.into(),
-                schema_items: None,
-            },
-            true,
-        )?;
+    if existing.is_some() {
+        // A previous holder may have completed initialization before we acquired the lock.
+        let marker = read_marker(&root, args, candidate)?;
+        return Ok((root, marker, false));
     }
-    Ok((root, existing))
+    if candidate.is_none() {
+        create_file(&root.join("library.sqlite"))?;
+    }
+    create_file(&root.join("import.sqlite"))?;
+    let marker = Marker {
+        format: FORMAT.into(),
+        source_id: source_id.into(),
+        workspace_id: candidate
+            .map_or(source_id, |pg| &pg.config.workspace_id)
+            .into(),
+        schema_items: None,
+        candidate: candidate.map(candidate::Candidate::target),
+    };
+    write_marker(&root, &marker, true)?;
+    Ok((root, marker, true))
+}
+
+fn read_marker(
+    root: &Path,
+    args: &Args,
+    candidate: Option<&candidate::Candidate>,
+) -> Result<Marker> {
+    let bytes = fs::read(root.join(MARKER)).map_err(|_| Failure("destination_marker"))?;
+    let marker: Marker =
+        serde_json::from_slice(&bytes).map_err(|_| Failure("destination_marker"))?;
+    if marker.format != FORMAT {
+        return Err(Failure("destination_format"));
+    }
+    match (marker.candidate.as_ref(), candidate) {
+        (None, None) if marker.workspace_id == marker.source_id => {}
+        (Some(target), Some(pg))
+            if target.binding_digest == pg.binding_digest
+                && marker.workspace_id == pg.config.workspace_id
+                && marker.source_id == pg.config.source_id
+                && marker.schema_items.is_some() == target.baseline.is_some() => {}
+        _ => return Err(Failure("destination_identity")),
+    }
+    if marker.schema_items.is_none() && !matches!(args.command, Command::Import) {
+        return Err(Failure("destination_incomplete"));
+    }
+    Ok(marker)
 }
 
 async fn directory_schema_receipt(library: &Library) -> Result<ItemMutationResult> {
@@ -449,6 +486,47 @@ fn confirm_schema_items(
     Ok(())
 }
 
+/// Catalog may install declarations in multiple commands. Read the actual schema
+/// Items, including commands whose created UUIDs are not in its final receipt.
+async fn schema_item_ids(library: &Library) -> Result<BTreeSet<String>> {
+    use weft_core::items::{
+        ItemFilter, ItemPredicate, ItemQuery, ItemQueryScope, PROPERTY_SCHEMA_TYPE,
+        RELATION_SCHEMA_TYPE, TYPE_SCHEMA_TYPE,
+    };
+    let query = ItemQuery {
+        scope: ItemQueryScope::All,
+        order: vec![],
+        predicate: ItemPredicate::Or {
+            predicates: [TYPE_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE, RELATION_SCHEMA_TYPE]
+                .into_iter()
+                .map(|ty| {
+                    ItemFilter {
+                        types: vec![ty.into()],
+                        properties: vec![],
+                    }
+                    .into()
+                })
+                .collect(),
+        },
+    };
+    let mut ids = BTreeSet::new();
+    let mut after = String::new();
+    loop {
+        let page = library
+            .query(query.clone(), after.clone(), 128)
+            .await
+            .map_err(|_| Failure("schema_audit"))?;
+        ids.extend(page.entries.into_iter().map(|entry| entry.item.id));
+        if !page.has_more {
+            return Ok(ids);
+        }
+        if page.through == after {
+            return Err(Failure("schema_audit"));
+        }
+        after = page.through;
+    }
+}
+
 async fn initialize_schema(library: &Library) -> Result<u64> {
     let mut item_ids = BTreeSet::new();
     let catalog_failure = Failure("catalog_initialize");
@@ -470,7 +548,11 @@ async fn initialize_schema(library: &Library) -> Result<u64> {
     engine::tests::initialization_tests::checkpoint(
         engine::tests::initialization_tests::Checkpoint::SchemaInitialized,
     )?;
-    Ok(item_ids.len() as u64)
+    let installed = schema_item_ids(library).await?;
+    if !item_ids.is_subset(&installed) {
+        return Err(Failure("schema_audit"));
+    }
+    Ok(installed.len() as u64)
 }
 
 async fn execute(
@@ -522,6 +604,9 @@ async fn execute_operation(
         })
         .collect();
     if matches!(args.command, Command::Inspect) {
+        if args.candidate_postgres.is_some() {
+            return Err(Failure("inspect_source_only"));
+        }
         source_check?;
         report.schema = Some(std::mem::take(&mut source.schema));
         return Ok(());
@@ -529,27 +614,34 @@ async fn execute_operation(
     if cancel.is_cancelled() {
         return Err(Failure("cancelled"));
     }
-    let (root, marker) = destination(args, resources, &source_id, source_check)?;
-    let workspace_id = marker
-        .as_ref()
-        .map_or(source_id.clone(), |marker| marker.workspace_id.clone());
-    report.workspace_id = Some(workspace_id.clone());
+    let candidate = args
+        .candidate_postgres
+        .as_deref()
+        .map(candidate::Candidate::read)
+        .transpose()?;
+    if let Some(pg) = &candidate {
+        source_check?;
+        pg.check_source(source)?;
+    }
+    let (root, mut marker, _created) = destination(
+        args,
+        resources,
+        &source_id,
+        source_check,
+        candidate.as_ref(),
+    )?;
+    report.workspace_id = Some(marker.workspace_id.clone());
     #[cfg(test)]
-    if marker.is_none() {
+    if _created {
         engine::tests::initialization_tests::checkpoint(
             engine::tests::initialization_tests::Checkpoint::DestinationCreated,
         )?;
     }
     let write = matches!(args.command, Command::Import);
-    let schema_complete = marker.as_ref().and_then(|marker| marker.schema_items);
+    let schema_complete = marker.schema_items;
     if schema_complete.is_none() {
-        // An incomplete destination has no import commands to replay. Reject a
-        // different source before initializing its schema or completing its marker.
         source_check?;
-        if marker
-            .as_ref()
-            .is_some_and(|marker| marker.source_id != source_id)
-        {
+        if marker.source_id != source_id {
             return Err(Failure("source_changed"));
         }
     }
@@ -560,10 +652,13 @@ async fn execute_operation(
     if schema_complete.is_none() {
         journal.initialize().await?;
     }
-    let url = source::sqlite_url(&root.join("library.sqlite"), "rw")?;
+    let url = match &candidate {
+        Some(pg) => candidate::database_url(&pg.config.database_url_file)?,
+        None => source::sqlite_url(&root.join("library.sqlite"), "rw")?,
+    };
     resources.store_open_attempted = true;
     resources.owner = Some(
-        if schema_complete.is_some() {
+        if candidate.is_some() || schema_complete.is_some() {
             Owner::open_existing(&url).await
         } else {
             Owner::open(&url).await
@@ -571,33 +666,77 @@ async fn execute_operation(
         .map_err(|_| Failure("owner_open"))?,
     );
     let owner = resources.owner.as_ref().ok_or(Failure("owner_open"))?;
-    owner
-        .storage(|store| {
-            Box::pin(async move {
-                store
-                    .set_sqlite_cache_kib(131_072)
-                    .await
-                    .map_err(|_| weft_core::ConnectError::internal("sqlite cache"))
+    let library = Library::local(owner.clone(), marker.workspace_id.clone());
+    if let Some(pg) = &candidate {
+        let state = pg.existing_state(owner, &library).await?;
+        let target = marker
+            .candidate
+            .as_mut()
+            .ok_or(Failure("destination_identity"))?;
+        if state.pending != 0
+            || target
+                .epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch != &state.epoch)
+        {
+            return Err(Failure("candidate_workspace"));
+        }
+        let intent = pg.journal_intent(&state, target)?;
+        let claimed = owner
+            .item_replay_intent(intent.clone())
+            .await
+            .map_err(|_| Failure("candidate_journal_conflict"))?
+            .is_some();
+        if !claimed && schema_complete.is_some() {
+            return Err(Failure("candidate_journal_conflict"));
+        }
+        pg.verify(
+            &library,
+            resources.source.as_ref().ok_or(Failure("source_open"))?,
+            schema_complete.is_none(),
+            owner,
+        )
+        .await?;
+        if target.epoch.is_none() {
+            target.epoch = Some(state.epoch.clone());
+            write_marker(&root, &marker, false)?;
+        }
+        if !claimed {
+            candidate::Candidate::claim(owner, &state, intent).await?;
+        }
+        pg.frontier.replace(Some(state.applied_version));
+    } else {
+        owner
+            .storage(|store| {
+                Box::pin(async move {
+                    store
+                        .set_sqlite_cache_kib(131_072)
+                        .await
+                        .map_err(|_| weft_core::ConnectError::internal("sqlite cache"))
+                })
             })
-        })
-        .await
-        .map_err(|_| Failure("owner_open"))?;
-    let library = Library::local(owner.clone(), workspace_id);
+            .await
+            .map_err(|_| Failure("owner_open"))?;
+    }
     let schema_items = if let Some(schema_items) = schema_complete {
         schema_items
     } else {
         let schema_items = initialize_schema(&library).await?;
-        let mut marker = marker.unwrap_or_else(|| Marker {
-            format: FORMAT.into(),
-            source_id: source_id.clone(),
-            workspace_id: source_id.clone(),
-            schema_items: None,
-        });
+        if let (Some(pg), Some(target)) = (&candidate, &mut marker.candidate) {
+            let state = library.state().await.map_err(|_| Failure("state_audit"))?;
+            target.baseline = Some(candidate::Baseline {
+                items: state.item_count,
+                edges: state.edge_count,
+                ready_files: ready_files(owner, library.space()).await?,
+            });
+            pg.frontier.replace(Some(state.applied_version));
+        }
         marker.schema_items = Some(schema_items);
         write_marker(&root, &marker, false)?;
         schema_items
     };
     let engine = engine::Engine {
+        candidate: candidate.as_ref(),
         source: resources.source.as_ref().ok_or(Failure("source_open"))?,
         journal,
         library: &library,
@@ -614,15 +753,32 @@ async fn execute_operation(
         .await?;
     let state = library.state().await.map_err(|_| Failure("state_audit"))?;
     let (entities, edges) = journal.counts().await?;
+    let baseline = marker.candidate.as_ref().and_then(|target| target.baseline);
+    let bound_items = if let Some(pg) = &candidate {
+        let mut recorded = 0;
+        for group in pg.keys().chunks(256) {
+            recorded += journal.get_many(group).await?.len() as u64;
+        }
+        Some(recorded)
+    } else {
+        None
+    };
     report.audit = Some(Audit {
         items: state.item_count,
         edges: state.edge_count,
         schema_items,
         ready_files: None,
+        candidate_baseline: baseline,
+        bound_items,
+    });
+    let baseline = baseline.unwrap_or(candidate::Baseline {
+        items: schema_items,
+        edges: 0,
+        ready_files: 0,
     });
     if state.pending != 0
-        || state.item_count != entities + schema_items
-        || state.edge_count != edges
+        || baseline.items + entities != state.item_count + bound_items.unwrap_or(0)
+        || state.edge_count != baseline.edges + edges
     {
         return Err(Failure("count_audit"));
     }
@@ -641,8 +797,25 @@ async fn execute_operation(
             return Err(Failure("source_changed"));
         }
     }
-    let space = library.space();
-    let ready_files = owner
+    let ready_files = ready_files(owner, library.space()).await?;
+    if let Some(audit) = &mut report.audit {
+        audit.ready_files = Some(ready_files);
+    }
+    if ready_files != baseline.ready_files {
+        return Err(Failure("unexpected_ready_files"));
+    }
+    let issues = library
+        .schema_issues(String::new(), 1)
+        .await
+        .map_err(|_| Failure("schema_audit"))?;
+    if !issues.entries.is_empty() || issues.has_more {
+        return Err(Failure("schema_audit"));
+    }
+    Ok(())
+}
+
+async fn ready_files(owner: &Owner, space: trove_core::library::ItemSpaceKey) -> Result<u64> {
+    owner
         .storage(move |store| {
             Box::pin(async move {
                 let mut after = String::new();
@@ -673,21 +846,7 @@ async fn execute_operation(
             })
         })
         .await
-        .map_err(|_| Failure("availability_audit"))?;
-    if let Some(audit) = &mut report.audit {
-        audit.ready_files = Some(ready_files);
-    }
-    if ready_files != 0 {
-        return Err(Failure("unexpected_ready_files"));
-    }
-    let issues = library
-        .schema_issues(String::new(), 1)
-        .await
-        .map_err(|_| Failure("schema_audit"))?;
-    if !issues.entries.is_empty() || issues.has_more {
-        return Err(Failure("schema_audit"));
-    }
-    Ok(())
+        .map_err(|_| Failure("availability_audit"))
 }
 
 #[tokio::main(flavor = "current_thread")]

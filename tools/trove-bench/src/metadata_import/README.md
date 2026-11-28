@@ -15,6 +15,36 @@ cargo run --locked --release --manifest-path tools/trove-bench/Cargo.toml --bin 
 
 Reusing the same frozen source and data root resumes the persisted journal with its original commands, payloads and expected versions. Source reads remain bounded to `--page-size 1..128`; commands aggregate across pages within one table, targeting `--batch-size 1024` (default), with `1..1024` accepted. Actual command JSON remains bounded to 4 MiB and the platform keeps its existing mutation, shard and assembly limits. Tables, entity/relation phases and canonical-reference dependencies flush in order. A prepared command is never split or assigned a new ID after an unknown result. A retry after completion creates no new Items or Edges. Cancellation joins accepted operations and closes the Store, source transaction, journal and lock; the JSON receipt reports operation and cleanup outcomes separately. `--limit` selects a prefix of each source table for limited checks. Such prefixes can omit relation endpoints; they are not a complete import or a representative sample.
 
+## Merge into an existing candidate PostgreSQL workspace
+
+Pass `--candidate-postgres /absolute/candidate.json` to `import`, `audit` and `reopen`. Keep the same frozen SQLite file at the inspected path and use the same `--data-root` for its private SQLite journal. The PostgreSQL Owner and Trove workspace must already exist. The tool opens the current storage format with `Owner::open_existing`.
+
+The descriptor and the PostgreSQL URL file must be absolute, owner-only regular files. The URL file holds a single PostgreSQL connection URL. Fill the descriptor with the persistent Owner ID, workspace, and source ID and evidence from the `inspect` receipt. The following structure shows the source's native composite keys and the candidate's public identity and publication fields.
+
+```json
+{
+  "database_url_file": "/private/fixture/pg-url",
+  "owner_id": "<candidate Owner ID>",
+  "workspace_id": "<candidate workspace>",
+  "source_id": "<inspect.result.source_id>",
+  "source_evidence": "<inspect.result.source_evidence>",
+  "bindings": [
+    {
+      "table": "actor_accounts", "key": [1], "item_id": "<existing author UUID>",
+      "source_provider": "fixture", "external_id": {"namespace": "fixture:public", "value": "author/1"}
+    },
+    {
+      "table": "blobs", "key": ["<64-digit source hash>"], "item_id": "<published File UUID>",
+      "publication": {"namespace": "<job namespace>", "publication_scope": "<scope>", "target_key": "<target key>"}
+    }
+  ]
+}
+```
+
+Supply verified overlaps. `resources` accepts the same public evidence as `actor_accounts`. Each public pair requires its exact source provider. A File accepts its current publication reference, its projected public pair and provider, or both. The tool verifies every supplied identity, the File UUID, the source hash and byte length. An unbound overlapping hash or ambiguous result fails preflight. Rows outside the crosswalk keep the ordinary source-scoped mapping. A matched Item retains its original title, external ID, properties and File revision. It gains missing derived facts, source types and the full legacy row. Edges use the original UUIDs and carry independent source assertions.
+
+One native command receipt binds the journal to the Owner, workspace incarnation, frozen source and crosswalk. The audit reports the post-schema baseline and the number of source entities bound to existing Items. The candidate is isolated for the merge. Commands check the observed Item version. Recovery replays each prepared command with its original arguments. A definitive native stale-version rejection retires that unapplied plan and leaves its source row eligible for replanning.
+
 ## One source record per row
 
 The v10 mapping uses Weft Item storage schema 17 and organization schema 5. It keeps the complete allowlisted source row, source key and fingerprint once: on the existing entity Item, or on the primary existing assertion Edge for a relation-only row. It adds no source-record Items or domain tables. Derived Edges retain their endpoints, relation, assertion identity, roles and confirmation properties, with an explicit `file-store:source_record` address to the anchor. Each tagging produces one primary tagged Edge. Its canonical `trove:tag_scope_ref` and `trove:provider_tag_ref` properties replace the independent tag-scope and tag-provider edges; provider-tag Items, explicit mapping assertions and concept hierarchy remain independent business facts.

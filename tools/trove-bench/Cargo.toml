@@ -46,7 +46,7 @@ unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v7"] }
 weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f17a3781e8461a2ad5074b51f845a67fea6fff1" }
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f17a3781e8461a2ad5074b51f845a67fea6fff1" }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f17a3781e8461a2ad5074b51f845a67fea6fff1", features = ["postgres"] }
 weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f17a3781e8461a2ad5074b51f845a67fea6fff1" }
 weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f17a3781e8461a2ad5074b51f845a67fea6fff1" }
 weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "7f17a3781e8461a2ad5074b51f845a67fea6fff1" }

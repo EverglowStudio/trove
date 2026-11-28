@@ -1,5 +1,7 @@
 use super::{
-    Failure, Result, TableReport, digest,
+    Failure, Result, TableReport,
+    candidate::Candidate,
+    digest,
     journal::{Journal, Key, Output, Pending, PendingRecord, Saved},
     mapping,
     progress::{Counts, MAPPING_VERSION, Progress, Scope},
@@ -62,6 +64,7 @@ pub struct BatchMetrics {
     pub applied_entities: u64,
     pub applied_edges: u64,
     pub duplicate_batches: u64,
+    pub stale_batches: u64,
     pub duplicate_mutations: u64,
     pub journal_prepare_seconds: f64,
     pub apply_seconds: f64,
@@ -198,6 +201,7 @@ mod batching {
             };
             match &mut self.record.output {
                 Output::Item { temp_id } | Output::Edge { temp_id, .. } => *temp_id = id,
+                Output::BoundItem { .. } => return Err(Failure("batch_plan")),
             }
             let new_temp_id = match &self.mutation {
                 ItemMutation::Create { temp_id, .. } | ItemMutation::Link { temp_id, .. } => {
@@ -458,6 +462,7 @@ struct PageReceipts {
 #[derive(Clone, Copy)]
 pub struct Engine<'a> {
     pub source: &'a Source,
+    pub candidate: Option<&'a Candidate>,
     pub journal: &'a Journal,
     pub library: &'a Library,
     pub page_size: u32,
@@ -688,7 +693,7 @@ impl Engine<'_> {
 
     fn scope(&self) -> Result<Scope> {
         let space = self.library.space();
-        if space.workspace_id != self.source.source_id {
+        if self.candidate.is_none() && space.workspace_id != self.source.source_id {
             return Err(Failure("source_changed"));
         }
         Ok(Scope {
@@ -822,15 +827,24 @@ impl Engine<'_> {
             .iter()
             .filter(|record| matches!(record.output, Output::Item { .. }))
             .count() as u64;
-        let edges = pending.records.len() as u64 - entities;
+        let edges = pending
+            .records
+            .iter()
+            .filter(|record| matches!(record.output, Output::Edge { .. }))
+            .count() as u64;
         metrics.apply_calls += 1;
-        metrics.entity_batches += u64::from(entities != 0);
+        metrics.entity_batches += u64::from(pending.records.len() as u64 != edges);
         metrics.edge_batches += u64::from(edges != 0);
         metrics.max_mutations = metrics.max_mutations.max(pending.records.len() as u64);
         let start = Instant::now();
         let applied = self.apply_pending(pending).await;
         metrics.apply_seconds += start.elapsed().as_secs_f64();
         let result = applied?;
+        if let Some(candidate) = self.candidate {
+            candidate
+                .frontier
+                .replace(Some(result.state.applied_version.clone()));
+        }
         if result.receipt.duplicate {
             metrics.duplicate_batches += 1;
             metrics.duplicate_mutations += pending.records.len() as u64;
@@ -863,7 +877,17 @@ impl Engine<'_> {
                 return Err(Failure("pending_command"));
             }
             self.check_cancel()?;
-            let result = self.apply_measured(&pending, metrics).await?;
+            let result = match self.apply_measured(&pending, metrics).await {
+                Err(Failure("command_apply:stale_version"))
+                    if self.candidate.is_some() && pending.expected_version.is_some() =>
+                {
+                    self.check_pending_source(&pending).await?;
+                    self.journal.discard_stale(&pending).await?;
+                    metrics.stale_batches += 1;
+                    continue;
+                }
+                result => result?,
+            };
             let source_check = self.check_pending_source(&pending).await;
             self.finish_measured(&pending, &result, source_check.is_err(), metrics)
                 .await?;
@@ -906,20 +930,15 @@ impl Engine<'_> {
             }
             return Ok(());
         }
-        let (pending, samples) = batch.take()?;
-        metrics.prepare_calls += 1;
-        let start = Instant::now();
-        let prepared = self.journal.prepare(&pending).await;
-        metrics.journal_prepare_seconds += start.elapsed().as_secs_f64();
-        prepared?;
-        // Do not cancel between durable prepare, apply and atomic receipt saving.
-        // Any unknown result leaves this exact full command for startup recovery.
-        let result = self.apply_measured(&pending, metrics).await?;
-        let source_check = self.source.evidence();
-        let saved = self
-            .finish_measured(&pending, &result, source_check.is_err(), metrics)
-            .await?;
-        source_check?;
+        let (mut pending, samples) = batch.take()?;
+        if let Some(candidate) = self.candidate {
+            pending.expected_version = candidate.frontier.borrow().clone();
+            // Recheck new File revisions after a stop between importer sessions.
+            candidate
+                .check_new_files(self.library, pending.record_mutations()?)
+                .await?;
+        }
+        let (result, saved) = self.commit(&pending, metrics).await?;
         if saved.len() != pending.records.len() || samples.len() != saved.len() {
             return Err(Failure("command_receipt"));
         }
@@ -936,6 +955,31 @@ impl Engine<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn commit(
+        &self,
+        pending: &Pending,
+        metrics: &mut BatchMetrics,
+    ) -> Result<(ItemMutationResult, Vec<Saved>)> {
+        self.check_cancel()?;
+        if self.candidate.is_some() {
+            batching::command_len(pending)?;
+        }
+        metrics.prepare_calls += 1;
+        let start = Instant::now();
+        let prepared = self.journal.prepare(pending).await;
+        metrics.journal_prepare_seconds += start.elapsed().as_secs_f64();
+        prepared?;
+        // Do not cancel between durable prepare, apply and atomic receipt saving.
+        // Any unknown result leaves this exact full command for startup recovery.
+        let result = self.apply_measured(pending, metrics).await?;
+        let source_check = self.source.evidence();
+        let saved = self
+            .finish_measured(pending, &result, source_check.is_err(), metrics)
+            .await?;
+        source_check?;
+        Ok((result, saved))
     }
 
     fn record_count(&self, mutation: &ItemMutation, report: &mut TableReport, reused: bool) {
@@ -981,7 +1025,7 @@ impl Engine<'_> {
         }
         if !self.write {
             return Err(Failure(match plan.record.output {
-                Output::Item { .. } => "missing_entity_receipt",
+                Output::Item { .. } | Output::BoundItem { .. } => "missing_entity_receipt",
                 Output::Edge { .. } => "missing_edge_receipt",
             }));
         }
@@ -1017,6 +1061,70 @@ impl Engine<'_> {
         Ok(())
     }
 
+    async fn bound_entity(
+        &self,
+        row: &Row,
+        candidate: &Candidate,
+        binding: &super::candidate::Binding,
+        previous: Option<&Saved>,
+        report: &mut TableReport,
+        metrics: &mut BatchMetrics,
+    ) -> Result<()> {
+        let mutations = candidate
+            .merge(self.library, self.source, row, binding)
+            .await?;
+        if let Some(saved) = previous {
+            if saved.fingerprint != row.fingerprint
+                || saved.id != binding.item_id
+                || !mutations.is_empty()
+            {
+                return Err(Failure("candidate_bound_audit"));
+            }
+        } else {
+            if !self.write {
+                return Err(Failure("missing_entity_receipt"));
+            }
+            if mutations.is_empty() {
+                return Err(Failure("candidate_missing_journal"));
+            }
+            let scope = self.scope()?;
+            let record = PendingRecord {
+                phase: "entity".into(),
+                source_table: row.table.name.into(),
+                source_key: row.key.clone(),
+                fingerprint: row.fingerprint.clone(),
+                output: Output::BoundItem {
+                    id: binding.item_id.clone(),
+                },
+            };
+            let command_id = format!(
+                "file-store:bound:{}",
+                digest(&(&scope.space, &scope.source_id, &record, &mutations))?
+            );
+            let pending = Pending {
+                source_id: scope.source_id.clone(),
+                space: scope.space.clone(),
+                scope,
+                through: None,
+                command_id,
+                expected_version: candidate.frontier.borrow().clone(),
+                mutations,
+                records: vec![record],
+            };
+            self.commit(&pending, metrics).await?;
+            if !candidate
+                .merge(self.library, self.source, row, binding)
+                .await?
+                .is_empty()
+            {
+                return Err(Failure("candidate_bound_audit"));
+            }
+        }
+        report.entities_reused += 1;
+        report.entities_sampled += 1;
+        Ok(())
+    }
+
     async fn entities_page(
         &self,
         page: &[Row],
@@ -1038,7 +1146,21 @@ impl Engine<'_> {
         for row in page {
             self.check_cancel()?;
             report.selected += 1;
-            if let Some(mutation) = mapping::entity(&self.source.source_id, row)? {
+            if let Some(candidate) = self.candidate
+                && let Some(binding) = candidate.binding(row.table.name, &row.key)
+            {
+                self.flush(batch, report, metrics).await?;
+                self.bound_entity(
+                    row,
+                    candidate,
+                    binding,
+                    saved.get(&Key::new("entity", row.table.name, &row.key)),
+                    report,
+                    metrics,
+                )
+                .await?;
+                through.counts.entities += 1;
+            } else if let Some(mutation) = mapping::entity(&self.source.source_id, row)? {
                 let plan = Planned::new(row, "entity", mutation, through.seen < SAMPLES_PER_TABLE)?;
                 if !self
                     .reused(

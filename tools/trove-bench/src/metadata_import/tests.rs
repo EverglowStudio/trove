@@ -1,6 +1,8 @@
 //! Synthetic SQLite/Library contracts. No external source, mount or CAS is used.
 #[path = "batch_tests.rs"]
 mod batch_tests;
+#[path = "candidate_tests.rs"]
+mod candidate_tests;
 #[path = "frozen_open_tests.rs"]
 pub(crate) mod frozen_open_tests;
 #[path = "initialization_tests.rs"]
@@ -65,6 +67,7 @@ fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage
         let root = directory.path().join("old-destination");
         std::fs::create_dir(&root).unwrap();
         let marker = crate::Marker {
+            candidate: None,
             format: format.into(),
             source_id: "synthetic-source".into(),
             workspace_id: "synthetic-source".into(),
@@ -78,6 +81,7 @@ fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage
             crate::Command::Reopen,
         ] {
             let args = crate::Args {
+                candidate_postgres: None,
                 apply_timing: false,
                 command,
                 source: None,
@@ -87,7 +91,7 @@ fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage
                 limit: None,
             };
             let mut resources = crate::Resources::default();
-            let error = crate::destination(&args, &mut resources, "synthetic-source", Ok(()))
+            let error = crate::destination(&args, &mut resources, "synthetic-source", Ok(()), None)
                 .err()
                 .unwrap();
             assert_eq!(error.0, "destination_format");
@@ -242,6 +246,7 @@ struct Opened {
 impl Opened {
     fn engine(&self, write: bool, limit: Option<u64>) -> Engine<'_> {
         Engine {
+            candidate: None,
             source: &self.source,
             journal: &self.journal,
             library: &self.library,

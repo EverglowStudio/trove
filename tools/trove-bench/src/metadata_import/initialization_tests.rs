@@ -37,6 +37,7 @@ pub(super) async fn execute_command(
     interrupt: Option<Checkpoint>,
 ) -> crate::Report {
     let args = crate::Args {
+        candidate_postgres: None,
         command,
         source: Some(fixture.source_path.clone()),
         data_root: Some(root.to_owned()),
@@ -148,6 +149,7 @@ async fn schema_snapshot(
     } else {
         None
     };
+    let installed = crate::schema_item_ids(&library).await.unwrap();
     let after = library.state().await;
     drop(library);
     owner.close().await.unwrap();
@@ -165,12 +167,13 @@ async fn schema_snapshot(
         crate::confirm_schema_items(&mut item_ids, receipt, crate::Failure("schema_receipt"))
             .unwrap();
     }
+    assert!(item_ids.is_subset(&installed));
     Some(SchemaSnapshot {
         state,
         catalog,
         directory,
         assertion,
-        item_ids,
+        item_ids: installed,
     })
 }
 

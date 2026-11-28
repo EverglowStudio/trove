@@ -15,6 +15,7 @@ pub(crate) fn after_source_open(path: &Path) {
 
 fn args(fixture: &Fixture, root: &Path, limit: Option<u64>) -> crate::Args {
     crate::Args {
+        candidate_postgres: None,
         command: crate::Command::Import,
         source: Some(fixture.source_path.clone()),
         data_root: Some(root.into()),
@@ -167,6 +168,7 @@ async fn execute_replacement_preserves_pending_barrier_and_resumes_original_byte
         );
         let cancel = Default::default();
         let engine = Engine {
+            candidate: None,
             source: resources.source.as_ref().unwrap(),
             journal: resources.journal.as_ref().unwrap(),
             library: &library,
