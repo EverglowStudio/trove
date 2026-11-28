@@ -15,6 +15,7 @@ use weft_plugin_sdk::*;
 use weft_route::RouteRuntime;
 use weft_storage::Store;
 pub const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
+pub const EMPTY_RANGE_TARGET: &str = "empty-backfill-collection";
 pub const QUERY_TARGET: &str = "account-query-gated";
 pub const QUERY_CONTEXT: &[u8] =
     br#"{"version":1,"credentials":{"token":"synthetic-account-query-secret"}}"#;
@@ -254,6 +255,7 @@ impl Plugin for Fixture {
                 "fixture authentication rejected",
             ));
         }
+        let directory = request.target == EMPTY_RANGE_TARGET;
         Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
             sequence: 1,
@@ -262,7 +264,8 @@ impl Plugin for Fixture {
                 id: request.target,
                 display_name: "fixture.bin".into(),
                 version: "v1".into(),
-                size: Some(CONTENT.len() as u64),
+                directory,
+                size: (!directory).then_some(CONTENT.len() as u64),
                 ..Default::default()
             })
             .into(),

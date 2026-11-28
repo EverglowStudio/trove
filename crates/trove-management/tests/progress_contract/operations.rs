@@ -337,17 +337,17 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
     let h = Harness::open().await;
     let client = rpc::connect(&h.socket).await.unwrap();
     let mut items = Vec::new();
-    for i in 0..2 {
+    for target in [EMPTY_RANGE_TARGET, "auth-failure"] {
         let draft = SubscriptionDraft {
             kind: SubscriptionKind::Collection,
-            title: format!("digest fixture {i}"),
+            title: "Digest fixture".into(),
             external_id: ExternalId {
                 namespace: "fixture:catalog".into(),
-                value: format!("sub-{i}"),
+                value: target.into(),
             },
             source_provider: "management-fixture".into(),
             config: SubscriptionConfig {
-                enabled: false,
+                enabled: true,
                 interval_secs: 3600,
                 filters: SubscriptionFilters::default(),
                 route_policy: SubscriptionRoute::Direct,
@@ -379,11 +379,11 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
             .unwrap()
             .into_owned();
         assert_eq!(window.runtime.backfills.len(), 1);
-        items.push(key.item_id);
+        items.push((key.item_id, target));
     }
     items.sort();
     let mut after = String::new();
-    for expected in &items {
+    for (expected, _) in &items {
         let digest = client
             .get_status_digest(StatusDigestRequest {
                 after_subscription: after,
@@ -400,7 +400,7 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
         assert_eq!(sub.provider_id, "management-fixture");
         assert_eq!((sub.backfill_pending, sub.backfill_completed), (1, 0));
         assert_eq!(sub.last_run_at_ms, None);
-        assert_eq!(sub.next_run_at_ms, None);
+        assert!(sub.next_run_at_ms.is_some());
         assert_eq!(sub.last_error, None);
         assert!(
             !serde_json::to_string(&digest)
@@ -410,5 +410,95 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
         after = digest.next_subscription;
     }
     assert!(after.is_empty());
-    assert_eq!(h.finish().await, None);
+
+    h.management.start_scheduler("operations");
+    let digest = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let page = client
+                .get_status_digest(StatusDigestRequest::default())
+                .await
+                .unwrap()
+                .into_owned();
+            if page.subscriptions.len() == 2
+                && page
+                    .subscriptions
+                    .iter()
+                    .all(|s| s.backfill_completed > 0 || s.last_error.is_some())
+            {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("completed backfill and credential pause in durable run history");
+    let mut failure_id = None;
+    for (sub, (id, target)) in digest.subscriptions.iter().zip(&items) {
+        assert_eq!(&sub.subscription_id, id);
+        let history = client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(SubscriptionKey {
+                    workspace_id: "operations".into(),
+                    item_id: id.clone(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        let [run] = history.runs.as_slice() else {
+            panic!("one run for this backfill")
+        };
+        assert!(run.finished_at_ms.is_some());
+        assert_eq!(sub.last_run_at_ms, Some(run.started_at_ms));
+        assert_eq!(sub.last_error, run.error);
+        let phase = if *target == EMPTY_RANGE_TARGET {
+            assert_eq!((sub.backfill_pending, sub.backfill_completed), (0, 1));
+            assert!(!sub.paused_for_credentials);
+            assert!(sub.next_run_at_ms.unwrap() > run.finished_at_ms.unwrap());
+            assert!(sub.last_error.is_none());
+            TaskPhase::Done
+        } else {
+            assert_eq!((sub.backfill_pending, sub.backfill_completed), (1, 0));
+            assert!(sub.paused_for_credentials);
+            assert!(sub.next_run_at_ms.is_none());
+            assert_eq!(sub.last_error, Some(TaskErrorCode::Unauthenticated.into()));
+            TaskPhase::Failed
+        };
+        let request = QueryLogsRequest {
+            filter: Some(HostLogFilter {
+                provider_id: Some(sub.provider_id.clone()),
+                subscription_id: Some(id.clone()),
+                job_id: Some(run.command_id.clone()),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let logs = client
+                    .query_logs(request.clone())
+                    .await
+                    .unwrap()
+                    .into_owned();
+                if let Some(entry) = logs
+                    .entries
+                    .into_iter()
+                    .find(|e| e.phase == Some(phase.into()) && e.error_code == sub.last_error)
+                {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host log correlates the durable run");
+        if sub.last_error.is_some() {
+            failure_id = Some(terminal.error_id.expect("original job failure ID"));
+        }
+    }
+    assert_eq!(h.finish().await, failure_id);
 }
