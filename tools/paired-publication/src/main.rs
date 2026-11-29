@@ -21,9 +21,9 @@ use weft_ingest::jobs::paired_publication::{
 use weft_storage::{
     Store,
     items::{
-        Item, ItemContentKind, ItemEdge, ItemFilter, ItemPeerVersion, ItemPropertyFilter,
-        ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemReadVersion, ItemScalar, ItemSpaceKey,
-        publication::{publication_edge, publication_item},
+        Item, ItemContentKind, ItemEdge, ItemFilter, ItemPeerVersion, ItemPredicate,
+        ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemReadVersion,
+        ItemScalar, ItemSpaceKey, publication::publication_item,
     },
 };
 
@@ -158,6 +158,14 @@ async fn snapshot(store: &Store, identity: &DatabaseIdentity) -> Result<Database
     Ok(tx)
 }
 
+fn equals(property: &str, value: &str) -> ItemPropertyFilter {
+    ItemPropertyFilter {
+        path: vec![property.into()],
+        operator: ItemPropertyOperator::Eq,
+        value: ItemScalar::String(value.into()),
+    }
+}
+
 async fn one_item(
     store: &Store,
     tx: &DatabaseTransaction,
@@ -166,18 +174,36 @@ async fn one_item(
     id: &str,
     provider: &str,
     external_id: &str,
-    types: &[&str],
+    record_type: Option<&str>,
 ) -> Result<Item> {
     let key = serde_json::to_string(&(provider, external_id)).map_err(|_| "catalog_key")?;
+    // Projection resolves records through Catalog::lookup, but gets the File by receipt UUID.
+    let expected_kind = if let Some(type_id) = record_type {
+        let query = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemFilter {
+                types: vec!["trove:catalog".into(), type_id.into()],
+                properties: vec![equals("trove:external_id", &key)],
+            }
+            .into(),
+            order: vec![],
+        };
+        let found = store
+            .item_query_checked(space, snapshot, &query, "", 2)
+            .await
+            .map_err(|_| "catalog_query_changed")?;
+        require(
+            matches!(found.entries.as_slice(), [entry] if entry.item.id == id),
+            "ambiguous_catalog_identity",
+        )?;
+        ItemContentKind::Metadata
+    } else {
+        ItemContentKind::File
+    };
     let item = publication_item(tx, space, id)
         .await
         .map_err(|_| "item_read")?
         .ok_or("missing_item")?;
-    let expected_kind = if types.is_empty() {
-        ItemContentKind::File
-    } else {
-        ItemContentKind::Metadata
-    };
     require(
         item.summary.alive
             && item.summary.kind == expected_kind
@@ -190,59 +216,60 @@ async fn one_item(
                 .properties
                 .get("trove:external_id")
                 .and_then(Value::as_str)
-                == Some(&key)
-            && types
-                .iter()
-                .all(|ty| item.summary.types.iter().any(|v| v == ty)),
+                == Some(&key),
         "catalog_identity",
-    )?;
-    let predicate = ItemFilter {
-        types: types.iter().copied().map(str::to_owned).collect(),
-        properties: vec![ItemPropertyFilter {
-            path: vec!["trove:external_id".into()],
-            operator: ItemPropertyOperator::Eq,
-            value: ItemScalar::String(key),
-        }],
-    };
-    let query = ItemQuery {
-        scope: ItemQueryScope::All,
-        predicate: predicate.into(),
-        order: vec![],
-    };
-    let found = store
-        .item_query_checked(space, snapshot, &query, "", 2)
-        .await
-        .map_err(|_| "catalog_query_changed")?;
-    require(
-        found.entries.len() == 1 && found.entries[0].item.id == id,
-        "ambiguous_catalog_identity",
     )?;
     Ok(item)
 }
 
 async fn edge(
-    tx: &DatabaseTransaction,
+    store: &Store,
     space: &ItemSpaceKey,
+    snapshot: &ItemReadVersion,
     id: &str,
     parent: &str,
     child: &str,
     rel: &str,
     provider: &str,
 ) -> Result<ItemEdge> {
-    let e = publication_edge(tx, space, id)
+    let mut properties = vec![equals("trove:source", provider)];
+    if rel == "trove:authored" {
+        properties.push(equals("trove:role", "author"));
+    }
+    let query = ItemQuery {
+        scope: ItemQueryScope::Children {
+            parent: parent.into(),
+            relation: rel.into(),
+        },
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                ItemPredicate::Ids {
+                    ids: vec![child.into()],
+                },
+                ItemPredicate::ScopeEdge {
+                    predicate: ItemFilter {
+                        types: vec![],
+                        properties,
+                    }
+                    .into(),
+                },
+            ],
+        },
+        order: vec![],
+    };
+    let found = store
+        .item_query_checked(space, snapshot, &query, "", 2)
         .await
-        .map_err(|_| "edge_read")?
-        .ok_or("missing_edge")?;
-    require(
-        e.alive
-            && e.visible
-            && e.parent == parent
-            && e.child == child
-            && e.relation == rel
-            && e.properties.get("trove:source").and_then(Value::as_str) == Some(provider),
-        "catalog_edge",
-    )?;
-    Ok(e)
+        .map_err(|_| "catalog_query_changed")?;
+    let [entry] = found.entries.as_slice() else {
+        return Err("ambiguous_catalog_edge");
+    };
+    entry
+        .edge
+        .as_ref()
+        .filter(|e| e.id == id)
+        .cloned()
+        .ok_or("catalog_edge")
 }
 
 async fn graph(
@@ -276,13 +303,15 @@ async fn graph(
         &p.subscription,
         &s.plugin_id,
         &p.subscription_external_id,
-        &[
-            "trove:public_identity",
-            "trove:author",
-            "trove:subscription",
-        ],
+        Some("trove:public_identity"),
     )
     .await?;
+    require(
+        ["trove:author", "trove:subscription"]
+            .iter()
+            .all(|ty| sub.summary.types.iter().any(|v| v == ty)),
+        "catalog_identity",
+    )?;
     if destination {
         let cfg = sub
             .properties
@@ -303,7 +332,7 @@ async fn graph(
         &p.work,
         &s.plugin_id,
         &p.work_external_id,
-        &["trove:work"],
+        Some("trove:work"),
     )
     .await?;
     let f = one_item(
@@ -314,13 +343,14 @@ async fn graph(
         &s.object.item_id,
         &s.plugin_id,
         &s.canonical_id,
-        &[],
+        None,
     )
     .await?;
     require(f.summary.file == s.object.file, "file_version")?;
     let authored = edge(
-        tx,
+        store,
         &s.space,
+        &snapshot,
         &p.authored_edge,
         &p.subscription,
         &p.work,
@@ -328,17 +358,10 @@ async fn graph(
         &s.plugin_id,
     )
     .await?;
-    require(
-        authored
-            .properties
-            .get("trove:role")
-            .and_then(Value::as_str)
-            == Some("author"),
-        "author_role",
-    )?;
     let media = edge(
-        tx,
+        store,
         &s.space,
+        &snapshot,
         &p.file_edge,
         &p.work,
         &s.object.item_id,
