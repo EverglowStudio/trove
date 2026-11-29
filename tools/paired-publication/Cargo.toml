@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "trove-bind-paired-publication"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[dependencies]
+blake3 = "1"
+clap = { version = "4.6", features = ["derive"] }
+sea-orm = { version = "=2.0.2", default-features = false, features = ["sqlx-postgres", "runtime-tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "0713677d63551510d2b2968aba1fbffea94eed5d", features = ["postgres"] }
+weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "0713677d63551510d2b2968aba1fbffea94eed5d", features = ["postgres"] }
+weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "0713677d63551510d2b2968aba1fbffea94eed5d", features = ["postgres"] }
+
+[patch.crates-io]
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "0713677d63551510d2b2968aba1fbffea94eed5d" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "0713677d63551510d2b2968aba1fbffea94eed5d" }
+
+[profile.release]
+strip = "debuginfo"
