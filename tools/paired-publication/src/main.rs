@@ -5,7 +5,7 @@ use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseTransaction, DbBackend, IsolationLevel, Statement,
     TransactionTrait,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -23,7 +23,8 @@ use weft_storage::{
     items::{
         Item, ItemContentKind, ItemEdge, ItemFilter, ItemPeerVersion, ItemPredicate,
         ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemReadVersion,
-        ItemScalar, ItemSpaceKey, publication::publication_item,
+        ItemScalar, ItemSpaceKey,
+        publication::{publication_edge, publication_item},
     },
 };
 
@@ -53,15 +54,21 @@ struct Evidence {
     destination_volume_id: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Projection {
     subscription: String,
-    subscription_external_id: String,
+    author_external_id: String,
     work: String,
     work_external_id: String,
     authored_edge: String,
     file_edge: String,
+}
+
+struct CheckedGraph {
+    version: Vec<ItemPeerVersion>,
+    subscription_key: (String, String),
+    edges: [ItemEdge; 2],
 }
 
 #[derive(Deserialize)]
@@ -277,7 +284,7 @@ async fn graph(
     tx: &DatabaseTransaction,
     e: &Evidence,
     destination: bool,
-) -> Result<(Vec<ItemPeerVersion>, [ItemEdge; 2])> {
+) -> Result<CheckedGraph> {
     let (s, p) = (&e.source, &e.projection);
     let state = Store::item_state_in_transaction(tx, &s.space)
         .await
@@ -295,22 +302,48 @@ async fn graph(
         epoch: state.epoch,
         change_head: state.change_head,
     };
-    let sub = one_item(
-        store,
-        tx,
-        &s.space,
-        &snapshot,
-        &p.subscription,
-        &s.plugin_id,
-        &p.subscription_external_id,
-        Some("trove:public_identity"),
-    )
-    .await?;
+    // Management selects the scheduling subscription by UUID, including collection subscriptions.
+    let sub = publication_item(tx, &s.space, &p.subscription)
+        .await
+        .map_err(|_| "item_read")?
+        .ok_or("missing_subscription")?;
+    let has_type = |ty: &str| sub.summary.types.iter().any(|v| v == ty);
+    let provider = sub
+        .properties
+        .get("trove:source_provider")
+        .and_then(Value::as_str)
+        .ok_or("scheduling_subscription")?;
     require(
-        ["trove:author", "trove:subscription"]
-            .iter()
-            .all(|ty| sub.summary.types.iter().any(|v| v == ty)),
-        "catalog_identity",
+        sub.summary.alive
+            && sub.summary.kind == ItemContentKind::Metadata
+            && has_type("trove:catalog")
+            && has_type("trove:subscription")
+            && has_type("trove:public_identity") == has_type("trove:author")
+            && provider == s.plugin_id,
+        "scheduling_subscription",
+    )?;
+    let (owner, published_scope) = if destination {
+        (&e.destination.owner, &e.destination.publication_scope)
+    } else {
+        (&s.owner, &s.object.reference.publication_scope)
+    };
+    require(
+        scope(&sub.summary.id, provider, owner, &s.space.workspace_id)? == *published_scope,
+        "subscription_scope",
+    )?;
+    let stored_key = sub
+        .properties
+        .get("trove:external_id")
+        .and_then(Value::as_str)
+        .ok_or("subscription_identity")?;
+    let subscription_key: (String, String) =
+        serde_json::from_str(stored_key).map_err(|_| "subscription_identity")?;
+    require(
+        !subscription_key.0.is_empty()
+            && !subscription_key.1.is_empty()
+            && serde_json::to_string(&subscription_key).map_err(|_| "subscription_identity")?
+                == stored_key,
+        "subscription_identity",
     )?;
     if destination {
         let cfg = sub
@@ -324,6 +357,26 @@ async fn graph(
             "destination_subscription_must_be_disabled_and_assigned",
         )?;
     }
+    // The original assertion pins the author UUID. Catalog resolves its public key independently.
+    let original = publication_edge(tx, &s.space, &p.authored_edge)
+        .await
+        .map_err(|_| "edge_read")?
+        .ok_or("missing_authored_edge")?;
+    let author = one_item(
+        store,
+        tx,
+        &s.space,
+        &snapshot,
+        &original.parent,
+        &s.plugin_id,
+        &p.author_external_id,
+        Some("trove:public_identity"),
+    )
+    .await?;
+    require(
+        author.summary.types.iter().any(|ty| ty == "trove:author"),
+        "catalog_author",
+    )?;
     one_item(
         store,
         tx,
@@ -352,7 +405,7 @@ async fn graph(
         &s.space,
         &snapshot,
         &p.authored_edge,
-        &p.subscription,
+        &author.summary.id,
         &p.work,
         "trove:authored",
         &s.plugin_id,
@@ -369,7 +422,11 @@ async fn graph(
         &s.plugin_id,
     )
     .await?;
-    Ok((state.applied_version, [authored, media]))
+    Ok(CheckedGraph {
+        version: state.applied_version,
+        subscription_key,
+        edges: [authored, media],
+    })
 }
 
 async fn run(args: Args) -> Result<PairedPublicationReceipt> {
@@ -377,19 +434,8 @@ async fn run(args: Args) -> Result<PairedPublicationReceipt> {
     let nas: Nas = json_file(&args.target_nas_config)?;
     let s = &e.source;
     let p = &e.projection;
-    let space = &s.space;
     require(
-        space.app_id == "trove"
-            && s.object.reference.namespace == "trove"
-            && s.object.reference.publication_scope
-                == scope(&p.subscription, &s.plugin_id, &s.owner, &space.workspace_id)?
-            && e.destination.publication_scope
-                == scope(
-                    &p.subscription,
-                    &s.plugin_id,
-                    &e.destination.owner,
-                    &space.workspace_id,
-                )?,
+        s.space.app_id == "trove" && s.object.reference.namespace == "trove",
         "subscription_scope",
     )?;
     let mount = nas.data_root.parent().ok_or("missing_volume_root")?;
@@ -417,14 +463,21 @@ async fn run(args: Args) -> Result<PairedPublicationReceipt> {
         .await
         .map_err(|_| "destination_open")?;
     let src = snapshot(&source, &e.source_database).await?;
-    let (_, source_edges) = graph(&source, &src, &e, false).await?;
+    let source_graph = graph(&source, &src, &e, false).await?;
     let proof = read_paired_publication(&src, s)
         .await
         .map_err(|_| "source_publication_conflict")?;
     src.commit().await.map_err(|_| "source_snapshot_close")?;
     let dst = snapshot(&dest, &e.destination_database).await?;
-    let (frontier, dest_edges) = graph(&dest, &dst, &e, true).await?;
-    require(source_edges == dest_edges, "paired_edges_differ")?;
+    let target_graph = graph(&dest, &dst, &e, true).await?;
+    require(
+        source_graph.edges == target_graph.edges,
+        "paired_edges_differ",
+    )?;
+    require(
+        source_graph.subscription_key == target_graph.subscription_key,
+        "paired_subscriptions_differ",
+    )?;
     dst.commit()
         .await
         .map_err(|_| "destination_snapshot_close")?;
@@ -434,8 +487,14 @@ async fn run(args: Args) -> Result<PairedPublicationReceipt> {
         &files,
         proof,
         &e.destination,
-        &frontier,
-        &json!({"projection":p}),
+        &target_graph.version,
+        // Keep the durable evidence for the same binding stable across operator builds.
+        // The original authored assertion identifies its parent in the frozen source.
+        &json!({"projection": {
+            "subscription": p.subscription, "subscription_external_id": source_graph.subscription_key.1,
+            "work": p.work, "work_external_id": p.work_external_id,
+            "authored_edge": p.authored_edge, "file_edge": p.file_edge
+        }}),
     )
     .await
     .map_err(|error| match error {
