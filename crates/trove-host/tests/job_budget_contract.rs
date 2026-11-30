@@ -158,9 +158,9 @@ async fn assert_capacity_without_insert(host: &TroveHost, command: &Submit) {
     let management = host.management();
     assert!(matches!(
         management.submit(command.clone()).await,
-        Err(Error::Capacity)
+        Err(Error::Job(JobError::Capacity))
     ));
-    // Management rejects before creating a binding or dispatching to ingest.
+    // The failed quota reservation rolls back both the binding and the job.
     assert!(matches!(
         management.job(&command.command_id).await,
         Err(Error::NotFound)
