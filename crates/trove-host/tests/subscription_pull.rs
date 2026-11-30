@@ -74,6 +74,68 @@ async fn claim(client: &PullClient) -> Assignment {
     .expect("assigned job")
 }
 
+#[cfg(target_os = "macos")]
+async fn check_partial_pull(
+    manager: &Management,
+    jobs: &JobStore,
+    partial: SubscriptionKey,
+    denied_file: &str,
+    expected_code: ErrorCode,
+    expected_kind: weft_ingest::jobs::FailureKind,
+) {
+    let run = tokio::time::timeout(WAIT, async {
+        loop {
+            let history = manager
+                .list_subscription_runs(trove_management::api::SubscriptionHistoryRequest {
+                    key: Some(partial.clone()).into(),
+                    limit: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if let Some(run) = history
+                .runs
+                .into_iter()
+                .find(|r| r.finished_at_ms.is_some())
+            {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("partially published Mac pull settled on NAS");
+    assert_eq!((&*run.state, run.published, run.failed), ("failed", 2, 1));
+    assert_eq!(run.committed_checkpoint, [0xff, 1]);
+    let runtime = manager
+        .get_subscription(partial)
+        .await
+        .unwrap()
+        .runtime
+        .into_option()
+        .unwrap();
+    assert_eq!(runtime.checkpoint, run.committed_checkpoint);
+    assert_eq!(runtime.retry_keys, [denied_file]);
+    assert!(runtime.paused_reason.is_none());
+    let key = JobKey {
+        namespace: "trove".into(),
+        command_id: run.command_id,
+    };
+    let files = jobs.targets(&key, "", 16).await.unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .filter(|f| f.projected && f.publication.is_some())
+            .count(),
+        2
+    );
+    let failed = files.iter().find(|f| f.source.id == denied_file).unwrap();
+    assert!(failed.publication.is_none() && !failed.projected);
+    let failure = failed.failure.as_ref().unwrap();
+    assert_eq!(failure.kind, expected_kind);
+    assert_eq!(failure.detail, expected_code.as_str());
+}
+
 async fn expire(db: &Store, key: &JobKey) {
     let result = db
         .connection()
@@ -630,57 +692,15 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         compacted(&manager, ingest.jobs(), retry_sub).await;
 
         let partial = ensure(&manager, mac_owner.identity(), "partial").await;
-        let run = tokio::time::timeout(WAIT, async {
-            loop {
-                let history = manager
-                    .list_subscription_runs(trove_management::api::SubscriptionHistoryRequest {
-                        key: Some(partial.clone()).into(),
-                        limit: 1,
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap();
-                if let Some(run) = history
-                    .runs
-                    .into_iter()
-                    .find(|r| r.finished_at_ms.is_some())
-                {
-                    break run;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("partially published Mac pull settled on NAS");
-        assert_eq!((&*run.state, run.published, run.failed), ("failed", 2, 1));
-        assert_eq!(run.committed_checkpoint, [0xff, 1]);
-        let runtime = manager
-            .get_subscription(partial)
-            .await
-            .unwrap()
-            .runtime
-            .into_option()
-            .unwrap();
-        assert_eq!(runtime.checkpoint, run.committed_checkpoint);
-        assert_eq!(runtime.retry_keys, ["partial/b"]);
-        let key = JobKey {
-            namespace: "trove".into(),
-            command_id: run.command_id,
-        };
-        let files = ingest.jobs().targets(&key, "", 16).await.unwrap();
-        assert_eq!(
-            files
-                .iter()
-                .filter(|f| f.projected && f.publication.is_some())
-                .count(),
-            2
-        );
-        let failed = files.iter().find(|f| f.source.id == "partial/b").unwrap();
-        assert!(failed.publication.is_none() && !failed.projected);
-        assert_eq!(
-            failed.failure.as_ref().unwrap().kind,
-            weft_ingest::jobs::FailureKind::SourceChanged
-        );
+        check_partial_pull(
+            &manager,
+            ingest.jobs(),
+            partial,
+            "partial/b",
+            ErrorCode::DataLoss,
+            weft_ingest::jobs::FailureKind::SourceChanged,
+        )
+        .await;
 
         std::fs::OpenOptions::new()
             .write(true)

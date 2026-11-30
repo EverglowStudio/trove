@@ -398,6 +398,7 @@ async fn progress_gate(call: &Call, marker: u8) -> Result<(), ConnectError> {
         result = event.read_exact(&mut release) => match result {
             Ok(_) if release == *b"!" => Err(ConnectError::unavailable("fixture upstream unavailable")),
             Ok(_) if release == *b"?" => Err(ConnectError::not_found("fixture file unavailable")),
+            Ok(_) if release == *b"x" => Err(weft_plugin_sdk::target_permission_denied("post access revoked")),
             Ok(_) => Ok(()),
             Err(_) => Err(ConnectError::internal("fixture event read")),
         },

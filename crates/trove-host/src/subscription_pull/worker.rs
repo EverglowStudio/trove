@@ -624,14 +624,9 @@ enum FileError {
 
 impl FileError {
     fn provider(error: weft_plugin_host::Error) -> Self {
-        use weft_plugin_host::Error as Host;
-        let scoped = matches!(error, Host::Rpc(_) | Host::RemoteTimeout(_) | Host::Timeout)
-            && !error.requires_quarantine();
-        let e = provider_error(error);
-        if scoped && trove_management::subscription_pull::target_failure_kind(e.code).is_some() {
-            Self::Target(e.code)
-        } else {
-            Self::Job(e)
+        match weft_ingest::provider_file_failure(&error) {
+            Some((code, _)) => Self::Target(code),
+            None => Self::Job(provider_error(error)),
         }
     }
 }

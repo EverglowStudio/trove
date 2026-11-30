@@ -509,16 +509,7 @@ impl Management {
             )
             .await?;
         }
-        if let Some(failure) = jobs.first_target_failure(&proof.key).await? {
-            if jobs.next_directory(&proof.key).await?.is_some()
-                || !jobs.pending_files(&proof.key, "", 1).await?.is_empty()
-            {
-                return Err(Error::Conflict);
-            }
-            jobs.fail(&claim, failure).await?;
-        } else {
-            jobs.complete(&claim).await?;
-        }
+        jobs.complete_pull(&claim).await?;
         self.wake_subscription_scheduler();
         Ok(())
     }

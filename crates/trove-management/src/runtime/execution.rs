@@ -1,6 +1,6 @@
 use super::*;
 mod context;
-use context::Preparation;
+use context::{Preparation, SubscriptionExecution};
 use weft_route::RouteError;
 
 pub(super) struct Control {
@@ -351,7 +351,11 @@ async fn run(
         routes,
         binding.request.plugin_id.clone(),
         input.start,
-        binding.request.incremental.is_some(),
+        binding
+            .request
+            .incremental
+            .is_some()
+            .then_some(SubscriptionExecution::Local),
     ));
     let result = execute(&ingest, &binding, plugin, &prepared, &control).await;
     // Preparation and provider work have joined before the explicit Release ACK.
@@ -513,7 +517,7 @@ impl Management {
             self.routes.clone(),
             request.plugin_id.clone(),
             start,
-            true,
+            Some(SubscriptionExecution::Local),
         ));
         let result = async {
             let context = prepared.prepare(&attempt, &self.stop).await?;

@@ -4,12 +4,18 @@ use tokio::sync::watch;
 use weft_plugin_host::Attempt;
 use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubscriptionExecution {
+    Local,
+    Pull,
+}
+
 pub(super) struct Preparation {
     store: ManagementStore,
     routes: Option<Arc<RouteRuntime>>,
     plugin_id: String,
     request: Start,
-    local_subscription: bool,
+    subscription: Option<SubscriptionExecution>,
     credential_revision: std::sync::OnceLock<u64>,
     state: Mutex<State>,
     ready: watch::Sender<Option<CancellationToken>>,
@@ -28,14 +34,14 @@ impl Preparation {
         routes: Option<Arc<RouteRuntime>>,
         plugin_id: String,
         request: Start,
-        local_subscription: bool,
+        subscription: Option<SubscriptionExecution>,
     ) -> Self {
         Self {
             store,
             routes,
             plugin_id,
             request,
-            local_subscription,
+            subscription,
             credential_revision: Default::default(),
             state: Mutex::default(),
             ready: watch::channel(None).0,
@@ -48,7 +54,7 @@ impl Preparation {
             let retained = retained.clone();
             async move {
                 retained.prepare(&attempt, &stopped).await.map_err(|error| {
-                    let code = if retained.local_subscription {
+                    let code = if retained.subscription == Some(SubscriptionExecution::Local) {
                         super::super::scheduler::subscription_error_code(&error)
                     } else {
                         error.code()
@@ -80,12 +86,12 @@ impl Preparation {
         }
         current(attempt, stopped)?;
         attempt.bind_account_ref(self.request.account_id.as_deref())?;
-        let mut context = account_context(
+        let (mut context, has_retry_selector) = account_context(
             &self.store,
             &self.plugin_id,
             &self.request,
             stopped,
-            self.local_subscription,
+            self.subscription == Some(SubscriptionExecution::Local),
             &self.credential_revision,
         )
         .await?;
@@ -167,6 +173,9 @@ impl Preparation {
             }
         }
         current(attempt, stopped)?;
+        if self.subscription.is_some() && has_retry_selector {
+            return store::subscriptions::encode_retry_context(context, store::MAX_CONTEXT_BYTES);
+        }
         let bytes = serde_json::to_vec(&context).map_err(|_| Error::Invalid("context JSON"))?;
         if bytes.len() > store::MAX_CONTEXT_BYTES {
             return Err(Error::Capacity);
@@ -223,7 +232,7 @@ pub(super) async fn account_context(
     stopped: &CancellationToken,
     local_subscription: bool,
     revision: &std::sync::OnceLock<u64>,
-) -> Result<serde_json::Map<String, serde_json::Value>> {
+) -> Result<(serde_json::Map<String, serde_json::Value>, bool)> {
     let mut context = if let Some(account) = &request.account_id {
         let credentials = tokio::select! { biased;
             _ = stopped.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
@@ -235,8 +244,11 @@ pub(super) async fn account_context(
     } else {
         serde_json::Map::new()
     };
+    let mut has_retry_selector = false;
     if !request.context_json.is_empty() {
-        for (key, value) in store::json_context(&request.context_json)? {
+        let selectors = store::json_context(&request.context_json)?;
+        has_retry_selector = selectors.contains_key("retry_keys");
+        for (key, value) in selectors {
             if context.insert(key, value).is_some() {
                 return Err(Error::Invalid("call context overrides account context"));
             }
@@ -245,7 +257,7 @@ pub(super) async fn account_context(
     if request.anonymous && context.contains_key("credentials") {
         return Err(Error::Invalid("anonymous context must omit credentials"));
     }
-    Ok(context)
+    Ok((context, has_retry_selector))
 }
 
 fn current(attempt: &Attempt, stopped: &CancellationToken) -> Result<()> {
@@ -320,7 +332,10 @@ impl Management {
             self.routes.clone(),
             request.plugin_id.clone(),
             start,
-            false,
+            request
+                .incremental
+                .is_some()
+                .then_some(SubscriptionExecution::Pull),
         );
         let result = async {
             let context = prep

@@ -399,6 +399,16 @@ async fn mac_refresh_reclaims_the_original_failed_command() {
         .unwrap();
     assert_eq!(item.checkpoint.as_slice(), b"finished");
     assert!(item.active_command_id.is_none());
+    let revoked = ensure_account(&manager, owner.identity(), "revoked", Some(&account)).await;
+    check_partial_pull(
+        &manager,
+        ingest.jobs(),
+        revoked,
+        "revoked/b",
+        ErrorCode::PermissionDenied,
+        FailureKind::Provider,
+    )
+    .await;
     let hash = blake3::hash(&bytes).to_hex().to_string();
     assert_eq!(
         tokio::fs::read(nas.files().unwrap().ready_path(&hash).await.unwrap())

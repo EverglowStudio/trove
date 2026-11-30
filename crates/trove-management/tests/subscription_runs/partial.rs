@@ -45,7 +45,14 @@ async fn read_gate(h: &Harness) -> (u8, tokio::net::UnixStream) {
 async fn ordinary_partial_batch_projects_before_completion_and_recovers_its_prefix() {
     let disk = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", disk.path().join("library").display());
-    ordinary_batch(url).await;
+    ordinary_batch(url, b'?').await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn revoked_post_keeps_its_account_running_and_siblings_projected() {
+    let disk = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", disk.path().join("library").display());
+    ordinary_batch(url, b'x').await;
 }
 
 #[cfg(feature = "postgres")]
@@ -54,12 +61,14 @@ async fn ordinary_partial_batch_projects_before_completion_and_recovers_its_pref
 async fn pg_ordinary_partial_batch() {
     let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
     weft_core::service::Owner::migrate(&url).await.unwrap();
-    ordinary_batch(url).await;
+    ordinary_batch(url, b'?').await;
 }
 
-async fn ordinary_batch(url: String) {
+async fn ordinary_batch(url: String, middle_reply: u8) {
     let h = Harness::database(Some(url.clone())).await;
     let mut draft = draft(&h.platform.identity().await.unwrap());
+    let (account, _) = fixture_account(&h, "valid").await;
+    draft.config.account_ref = Some(account);
     draft.external_id.value = ROOT.into();
     let key = h
         .management
@@ -95,7 +104,7 @@ async fn ordinary_batch(url: String) {
     for _ in 0..2 {
         let (marker, mut stream) = read_gate(&h).await;
         match marker {
-            b'm' => stream.write_u8(b'?').await.unwrap(),
+            b'm' => stream.write_u8(middle_reply).await.unwrap(),
             b'l' => {
                 assert!(last.replace(stream).is_none());
             }
@@ -168,6 +177,12 @@ async fn ordinary_batch(url: String) {
     assert_eq!(run.previous_checkpoint, b"previous");
     assert_eq!(run.committed_checkpoint, PREFIX);
     let targets = jobs.targets(&job, "", 8).await.unwrap();
+    let middle = targets.iter().find(|t| t.source.id == MIDDLE).unwrap();
+    assert_eq!(
+        middle.failure.as_ref().unwrap().kind,
+        weft_ingest::jobs::FailureKind::Provider
+    );
+    assert!(middle.publication.is_none() && !middle.projected);
     let last = targets.iter().find(|t| t.source.id == LAST).unwrap();
     assert!(last.projected);
     let last_id = last.item_id.clone().unwrap();
@@ -187,6 +202,7 @@ async fn ordinary_batch(url: String) {
         .unwrap();
     assert_eq!(state.checkpoint, PREFIX);
     assert_eq!(state.retry_keys, [MIDDLE, "unseen"]);
+    assert!(state.paused_reason.is_none());
     assert_eq!(state.skip_keys, ["skipped"]);
     assert_eq!(graph(&h, &first).await, first_graph);
     assert_eq!(graph(&h, &last_id).await, last_graph);

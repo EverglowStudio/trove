@@ -213,6 +213,103 @@ async fn preparation_capacity_keeps_typed_primary_completion_failure_and_release
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_retries_fit_after_binding_the_execution_account_and_route() {
+    let h = Harness::open().await;
+    register(&h, PROVIDER, "account_plugin", "complete").await;
+    let payload = serde_json::json!({"credentials":{"padding":"p".repeat(60 * 1024)}});
+    let account = account(&h, payload.clone()).await;
+    let command = submit(&h, PROVIDER, TARGET).await;
+    let mut input = start(&command, &account);
+    let keys: Vec<_> = (0..16)
+        .map(|i| format!("{i:02}-{}", "r".repeat(1000)))
+        .collect();
+    input.context_json = serde_json::to_vec(&serde_json::json!({
+        "skip_keys":["skip"], "retry_keys":keys
+    }))
+    .unwrap();
+    let mut subscription = h
+        .ingest
+        .jobs()
+        .query(&key(&command))
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap()
+        .request;
+    subscription.incremental = Some(weft_ingest::jobs::IncrementalDiscovery::Initial);
+    h.management
+        .with_subscription_pull_provider(
+            &subscription,
+            input.clone(),
+            1,
+            weft_plugin_sdk::CancellationToken::new(),
+            |_, attempt, bytes, _| async move {
+                assert!(bytes.len() <= 64 * 1024);
+                let context: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(context["credentials"], payload["credentials"]);
+                assert_eq!(context["skip_keys"], serde_json::json!(["skip"]));
+                let lease: weft_route::RouteLease =
+                    serde_json::from_value(context["route"].clone()).unwrap();
+                assert_eq!(lease.request_id, attempt.invocation().request_id);
+                let sent: Vec<String> =
+                    serde_json::from_value(context["retry_keys"].clone()).unwrap();
+                assert!(!sent.is_empty() && sent.len() < keys.len());
+                assert_eq!(sent, keys[..sent.len()]);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    route_counts(&h, 0, 0).await;
+
+    // The ordinary job has its own route attempt, independent of the Pull claim.
+    input.command_id = submit(&h, PROVIDER, "file:ordinary-capacity").await;
+    let failure = h
+        .management
+        .start(input)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.connect_error().code,
+        connectrpc::ErrorCode::ResourceExhausted,
+        "{:?}",
+        failure.cause
+    );
+    route_counts(&h, 0, 0).await;
+
+    let mut account_keys = serde_json::json!({"retry_keys":["a".repeat(2048)], "padding":""});
+    let padding = 64 * 1024 - serde_json::to_vec(&account_keys).unwrap().len();
+    account_keys["padding"] = "p".repeat(padding).into();
+    h.management
+        .store
+        .put_credential(
+            &account,
+            1,
+            serde_json::to_vec(&account_keys).unwrap(),
+            &support::id(),
+        )
+        .await
+        .unwrap();
+    let (error, _) = h
+        .management
+        .with_subscription_pull_provider(
+            &subscription,
+            start(&command, &account),
+            2,
+            weft_plugin_sdk::CancellationToken::new(),
+            |_, _, _, _| async { panic!("account-owned keys must survive the size check") },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, connectrpc::ErrorCode::ResourceExhausted);
+    route_counts(&h, 0, 0).await;
+    assert_eq!(h.finish().await, Some(failure.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_provider_dto_and_anonymous_local_root_dispatch_remain_intact() {
     let h = Harness::open().await;
     let command = submit(&h, "management-fixture", "ordinary").await;

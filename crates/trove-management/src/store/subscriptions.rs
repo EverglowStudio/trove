@@ -6,7 +6,7 @@ use super::{
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use std::collections::BTreeSet;
 use trove_core::library::catalog::{SubscriptionItem, SubscriptionRoute};
-use weft_ingest::jobs::{IncrementalDiscovery, JobStore, SubmitJob};
+use weft_ingest::jobs::{IncrementalDiscovery, JobState, JobStore, SubmitJob};
 
 const MAX_STATE_BYTES: usize = 128 * 1024;
 
@@ -59,16 +59,28 @@ fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
     Ok(row.paused_reason.is_none() && (enabled || has_pending_preview(row)?))
 }
 pub(crate) fn runtime_wire(state: &states::Model) -> Result<SubscriptionRuntimeState> {
+    let mut retry_keys = retry_queue(state)?;
+    retry_keys.sort_unstable();
     Ok(SubscriptionRuntimeState {
         checkpoint: state.checkpoint_bytes.clone(),
         backfills: windows(state)?,
-        retry_keys: unpack(&state.retry_keys)?,
+        retry_keys,
         skip_keys: unpack(&state.skip_keys)?,
         next_check_at_ms: state.next_check_at_ms,
         paused_reason: state.paused_reason.clone(),
         active_command_id: state.active_command_id.clone(),
         ..Default::default()
     })
+}
+
+// This queue is settlement data across any number of discovery frames and runs.
+// Its order is the next dispatch order. Wire selectors and user seeds are bounded separately.
+pub(crate) fn retry_queue(state: &states::Model) -> Result<Vec<String>> {
+    serde_json::from_slice(&state.retry_keys).map_err(|_| Error::Schema)
+}
+
+fn pack_queue(keys: &[String]) -> Result<Vec<u8>> {
+    serde_json::to_vec(keys).map_err(|_| Error::Schema)
 }
 
 fn checked_keys(mut keys: Vec<String>) -> Result<Vec<String>> {
@@ -178,8 +190,8 @@ impl ManagementStore {
         if input.checkpoint.len() > 16 * 1024 {
             return Err(Error::Capacity);
         }
-        let retry = pack(&checked_keys(input.retry_keys)?)?;
-        let retry_keys: Vec<String> = unpack(&retry)?;
+        let retry_keys = checked_keys(input.retry_keys)?;
+        let retry = pack(&retry_keys)?;
         let skip_keys = checked_keys(input.skip_keys)?;
         if retry_keys
             .iter()
@@ -193,8 +205,10 @@ impl ManagementStore {
             Self::lock(&tx).await?;
             let row = state_in(&tx, key).await?;
             if row.seeded {
+                let mut seeded_retry = retry_queue(&row)?;
+                seeded_retry.sort_unstable();
                 return if row.checkpoint_bytes == input.checkpoint
-                    && row.retry_keys == retry
+                    && seeded_retry == retry_keys
                     && row.skip_keys == skip
                 {
                     Ok(())
@@ -444,6 +458,105 @@ fn run_wire(row: runs::Model) -> Result<SubscriptionRun> {
     })
 }
 
+/// Fit generated retry selectors around mandatory fields, including any credentials and lease
+/// that only the execution owner can see. A key too large for the remainder yields to later keys.
+pub(crate) fn encode_retry_context(
+    mut context: serde_json::Map<String, serde_json::Value>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let keys = take_retry_keys(&mut context)?;
+    context_with_retries(context, &keys, limit)
+}
+
+fn take_retry_keys(
+    context: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<String>> {
+    Ok(context
+        .remove("retry_keys")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::Schema)?
+        .unwrap_or_default())
+}
+
+fn offered_retries(run: &runs::Model) -> Result<BTreeSet<String>> {
+    let bytes = selectors(run)?.context_json;
+    if bytes.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut context = serde_json::from_slice(&bytes).map_err(|_| Error::Schema)?;
+    Ok(take_retry_keys(&mut context)?.into_iter().collect())
+}
+
+fn context_with_retries(
+    mut context: serde_json::Map<String, serde_json::Value>,
+    keys: &[String],
+    limit: usize,
+) -> Result<Vec<u8>> {
+    if !keys.is_empty() {
+        context.insert("retry_keys".into(), serde_json::Value::Array(Vec::new()));
+        let framing = serde_json::to_vec(&context)
+            .map_err(|_| Error::Schema)?
+            .len();
+        let mut available = limit.saturating_sub(framing);
+        let mut selected = Vec::new();
+        for key in keys {
+            if available < 2 {
+                break;
+            }
+            let size = serde_json::to_vec(key).map_err(|_| Error::Schema)?.len()
+                + usize::from(!selected.is_empty());
+            if size <= available {
+                available -= size;
+                selected.push(serde_json::Value::String(key.clone()));
+            }
+        }
+        if selected.is_empty() {
+            context.remove("retry_keys");
+        } else {
+            context.insert("retry_keys".into(), serde_json::Value::Array(selected));
+        }
+    }
+    let bytes = serde_json::to_vec(&context).map_err(|_| Error::Schema)?;
+    if bytes.len() > limit {
+        return Err(Error::Capacity);
+    }
+    Ok(bytes)
+}
+
+fn run_context(
+    filters: &trove_core::library::catalog::SubscriptionFilters,
+    state: &states::Model,
+    retry: &[String],
+) -> Result<Vec<u8>> {
+    let mut context = serde_json::Map::new();
+    let filters = serde_json::to_value(filters).map_err(|_| Error::Schema)?;
+    if filters.as_object().is_some_and(|fields| !fields.is_empty()) {
+        context.insert("filters".into(), filters);
+    }
+    let skip: Vec<String> = unpack(&state.skip_keys)?;
+    if !skip.is_empty() {
+        context.insert("skip_keys".into(), serde_json::json!(skip));
+    }
+
+    if context.is_empty() && retry.is_empty() {
+        return Ok(Vec::new());
+    }
+    context_with_retries(context, retry, MAX_CONTEXT_BYTES)
+}
+
+async fn settle_run_details(tx: &DatabaseTransaction, command: &str) -> Result<()> {
+    let key = job_key(command)?;
+    let state = JobStore::query_connection(tx, &key).await?.state();
+    if matches!(state, JobState::Failed | JobState::Cancelled) {
+        // A full archive keeps the evidence charged. Both dispositions settle this occurrence.
+        JobStore::settle_unsuccessful_in_transaction(tx, &key).await?;
+    } else {
+        JobStore::release_details_in_transaction(tx, &key).await?;
+    }
+    Ok(())
+}
+
 /// Freeze an occurrence, its source of authority, selectors and platform quota together.
 impl ManagementStore {
     pub(crate) async fn admit_subscription(
@@ -527,20 +640,8 @@ impl ManagementStore {
                 SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
                 SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
             };
-            let mut context = serde_json::Map::new();
-            let filters = serde_json::to_value(&config.filters).map_err(|_| Error::Schema)?;
-            if filters.as_object().is_some_and(|v| !v.is_empty()) {
-                context.insert("filters".into(), filters);
-            }
-            for (name, keys) in [
-                ("retry_keys", &state.retry_keys),
-                ("skip_keys", &state.skip_keys),
-            ] {
-                let values: Vec<String> = unpack(keys)?;
-                if !values.is_empty() {
-                    context.insert(name.into(), serde_json::json!(values));
-                }
-            }
+            let mut retry = retry_queue(&state)?;
+            let context = run_context(&config.filters, &state, &retry)?;
             let start = Start {
                 command_id: command.clone(),
                 account_id: config.account_ref.clone(),
@@ -550,11 +651,7 @@ impl ManagementStore {
                     ..Default::default()
                 })
                 .into(),
-                context_json: if context.is_empty() {
-                    Vec::new()
-                } else {
-                    pack(&context)?
-                },
+                context_json: context,
                 ..Default::default()
             };
             let dry_request = if dry { Some(pack(&request)?) } else { None };
@@ -605,6 +702,11 @@ impl ManagementStore {
             .insert(&tx)
             .await?;
             let mut runtime = state.into_active_model();
+            if !dry && retry.len() > 1 {
+                // An executor's account and route may leave none of the offered retries visible.
+                retry.rotate_left(1);
+                runtime.retry_keys = Set(pack_queue(&retry)?);
+            }
             runtime.active_command_id = Set(Some(command));
             runtime.update(&tx).await?;
             Ok(Some(row))
@@ -665,13 +767,12 @@ impl ManagementStore {
                 if run.finished_at_ms.is_none() {
                     history.finished_at_ms = Set(Some(now));
                 }
-                if run.dry_request.is_none() {
-                    JobStore::release_details_in_transaction(&tx, &job_key(&run.command_id)?)
-                        .await?;
-                }
             }
             runtime.update(&tx).await?;
             history.update(&tx).await?;
+            if !reuse && run.dry_request.is_none() {
+                settle_run_details(&tx, &run.command_id).await?;
+            }
             Ok(true)
         }
         .await;
@@ -737,21 +838,34 @@ impl ManagementStore {
             } else {
                 Some(now.saturating_add(i64::from(item.subscription.config.interval_secs) * 1000))
             };
-            let mut retry: BTreeSet<String> = unpack(&state.retry_keys)?;
             let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
-            retry.retain(|key| !outcome.files.fulfilled.contains(key));
             let failed = outcome
                 .files
                 .failed
                 .len()
                 .max(usize::from(outcome.error.is_some()));
-            retry.extend(outcome.files.failed.difference(&skip).cloned());
+            let mut new_failures = outcome.files.failed;
+            new_failures.retain(|key| !skip.contains(key));
+            let offered = offered_retries(&current)?;
+            let mut retry = Vec::new();
+            let mut attempted = Vec::new();
+            for key in retry_queue(&state)? {
+                let failed = new_failures.remove(&key);
+                // Discovery can fail an unoffered key again. Keep its place until it gets a turn.
+                if failed && offered.contains(&key) {
+                    attempted.push(key);
+                } else if failed || !outcome.files.fulfilled.contains(&key) {
+                    retry.push(key);
+                }
+            }
+            retry.extend(new_failures);
+            retry.extend(attempted);
             let failed_revision = outcome
                 .paused_credential_revision
                 .or(state.paused_credential_revision)
                 .unwrap_or(0);
             let mut model = state.into_active_model();
-            model.retry_keys = Set(pack(&retry)?);
+            model.retry_keys = Set(pack_queue(&retry)?);
             model.checkpoint_bytes = Set(checkpoint.clone());
             model.active_command_id = Set(retry_job.then(|| run.command_id.clone()));
             model.backfill_windows = Set(pack(&queue)?);
@@ -772,7 +886,7 @@ impl ManagementStore {
             history.committed_checkpoint = Set(checkpoint);
             history.update(&tx).await?;
             if run.dry_request.is_none() && !retry_job {
-                JobStore::release_details_in_transaction(&tx, &job_key(&run.command_id)?).await?;
+                settle_run_details(&tx, &run.command_id).await?;
             }
             Ok(())
         }
@@ -803,4 +917,69 @@ pub(crate) fn selectors(run: &runs::Model) -> Result<Start> {
 }
 pub(crate) fn preview_request(run: &runs::Model) -> Result<Option<SubmitJob>> {
     run.dry_request.as_deref().map(unpack).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retry_selectors_fit_the_exact_merged_context() {
+        let mut exact = json!({
+            "credentials": { "session": "" }, "route": {"id": "fixture"},
+            "skip_keys": ["keep"], "retry_keys": ["\""],
+        });
+        let padding = MAX_CONTEXT_BYTES - serde_json::to_vec(&exact).unwrap().len();
+        exact["credentials"]["session"] = json!("s".repeat(padding));
+        let mut context = exact.as_object().unwrap().clone();
+        context.insert(
+            "retry_keys".into(),
+            json!(["\u{1}".repeat(4096), "\"", "tail"]),
+        );
+        let bytes = encode_retry_context(context.clone(), MAX_CONTEXT_BYTES).unwrap();
+        assert_eq!(bytes.len(), MAX_CONTEXT_BYTES);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            exact
+        );
+
+        exact.as_object_mut().unwrap().remove("retry_keys");
+        let required = serde_json::to_vec(&exact).unwrap();
+        assert_eq!(
+            encode_retry_context(context.clone(), required.len()).unwrap(),
+            required
+        );
+        assert!(matches!(
+            encode_retry_context(context, required.len() - 1),
+            Err(Error::Capacity)
+        ));
+    }
+
+    #[test]
+    fn full_size_escaped_selectors_fit_the_frozen_start_envelope() {
+        let keys: Vec<_> = (0..16)
+            .map(|i| format!("{i:02}{}", "\\".repeat(2044)))
+            .collect();
+        let mut selectors = json!({"retry_keys": keys, "skip_keys": [""]});
+        let padding = MAX_CONTEXT_BYTES - serde_json::to_vec(&selectors).unwrap().len();
+        assert!((1..=1024).contains(&padding));
+        selectors["skip_keys"][0] = json!("s".repeat(padding));
+        let context_json = serde_json::to_vec(&selectors).unwrap();
+        assert_eq!(context_json.len(), MAX_CONTEXT_BYTES);
+        let start = Start {
+            command_id: ::uuid::Uuid::now_v7().to_string(),
+            account_id: Some(::uuid::Uuid::now_v7().to_string()),
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Pool("r".repeat(128))),
+                ..Default::default()
+            })
+            .into(),
+            context_json,
+            ..Default::default()
+        };
+        let packed = pack(&start).unwrap();
+        assert!(packed.len() <= MAX_STATE_BYTES);
+        assert_eq!(unpack::<Start>(&packed).unwrap(), start);
+    }
 }

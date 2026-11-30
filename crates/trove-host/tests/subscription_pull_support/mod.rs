@@ -162,8 +162,8 @@ impl Plugin for Provider {
                 .map(|id| entry(id, len))
                 .to_vec(),
             (true, "malformed") => vec![entry("malformed/file.bin", len)],
-            (true, "partial") => ["partial/a", "partial/b", "partial/c"]
-                .map(|id| entry(id, len))
+            (true, root @ ("partial" | "revoked")) => ["a", "b", "c"]
+                .map(|child| entry(&format!("{root}/{child}"), len))
                 .to_vec(),
             (true, "automatic") => [
                 "automatic/part.bin",
@@ -176,7 +176,7 @@ impl Plugin for Provider {
             (true, "automatic/album") => vec![entry("automatic/part.bin", len)],
             _ => vec![],
         };
-        let checkpoints = if listing && r.target == "partial" {
+        let checkpoints = if listing && matches!(r.target.as_str(), "partial" | "revoked") {
             children
                 .iter()
                 .enumerate()
@@ -209,6 +209,12 @@ impl Plugin for Provider {
         assert!(self.execute);
         if r.target.id == "partial/b" {
             return Err(ConnectError::data_loss("corrupt source body"));
+        }
+        if r.target.id == "revoked/b" {
+            assert!(call.account_ref().is_some());
+            let context: serde_json::Value = serde_json::from_slice(&r.context).unwrap();
+            assert_eq!(context["credentials"]["status"], "valid");
+            return Err(target_permission_denied("post access revoked"));
         }
         if let Some((socket, first)) = &self.first_read
             && first.set(()).is_ok()

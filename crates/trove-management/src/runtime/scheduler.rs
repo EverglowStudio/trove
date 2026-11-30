@@ -508,10 +508,7 @@ impl Management {
                 .one(&self.store.connection)
                 .await?
                 .ok_or(Error::Schema)?;
-            let retry = storage::runtime_wire(&runtime)?
-                .retry_keys
-                .into_iter()
-                .collect();
+            let retry = storage::retry_queue(&runtime)?.into_iter().collect();
             let files =
                 publications::settle(self.ingest.jobs(), &job, &retry, run.window_id.is_none())
                     .await?;

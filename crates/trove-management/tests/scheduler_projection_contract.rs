@@ -1,6 +1,8 @@
 #![cfg(unix)]
 #[path = "scheduler_projection_contract/prefix.rs"]
 mod prefix;
+#[path = "scheduler_projection_contract/retry_queue.rs"]
+mod retry_queue;
 #[allow(dead_code)]
 mod support;
 
@@ -68,7 +70,11 @@ async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
 }
 
 async fn subscribe(h: &Harness, source: &str) -> SubscriptionKey {
-    let mut draft = SubscriptionDraft {
+    subscribe_with_skip(h, source, Vec::new()).await
+}
+
+async fn ensure_disabled(h: &Harness, source: &str) -> (SubscriptionKey, SubscriptionConfig) {
+    let draft = SubscriptionDraft {
         kind: SubscriptionKind::PublicIdentity,
         title: source.into(),
         source_provider: "management-fixture".into(),
@@ -99,20 +105,26 @@ async fn subscribe(h: &Harness, source: &str) -> SubscriptionKey {
         .key
         .into_option()
         .unwrap();
+    (key, draft.config)
+}
+
+async fn subscribe_with_skip(h: &Harness, source: &str, skip_keys: Vec<String>) -> SubscriptionKey {
+    let (key, mut config) = ensure_disabled(h, source).await;
     h.management
         .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
             key: Some(key.clone()).into(),
             checkpoint: PREVIOUS.into(),
+            skip_keys,
             ..Default::default()
         })
         .await
         .unwrap();
-    draft.config.enabled = true;
+    config.enabled = true;
     h.management
         .update_subscription(UpdateSubscriptionRequest {
             command_id: id(),
             key: Some(key.clone()).into(),
-            config_json: serde_json::to_vec(&draft.config).unwrap(),
+            config_json: serde_json::to_vec(&config).unwrap(),
             ..Default::default()
         })
         .await
