@@ -116,8 +116,11 @@ async fn preview_reassignment(h: &Harness) {
     assert!(moved.runtime.backfills.iter().all(|w| !w.completed));
 }
 
-async fn interrupt_after_publication(h: &Harness, state: &str) {
-    let (key, mut config) = seeded(h, state).await;
+async fn partial_publication(
+    h: &Harness,
+    namespace: &str,
+) -> (SubscriptionKey, tokio::net::UnixStream, weft_ingest::JobKey) {
+    let (key, mut config) = seeded(h, namespace).await;
     let client = rpc::connect(&h.socket).await.unwrap();
     config.filters.include_attachments = Some(true);
     config.enabled = true;
@@ -159,6 +162,21 @@ async fn interrupt_after_publication(h: &Harness, state: &str) {
         running.candidate_checkpoint.as_deref(),
         Some(b"head-2".as_slice())
     );
+    (key, read, job)
+}
+
+async fn interrupt_after_publication(h: &Harness, state: &str) {
+    let (key, read, job) = partial_publication(h, state).await;
+    until(async || {
+        let targets = h.ingest.jobs().targets(&job, "", 3).await.unwrap();
+        targets
+            .iter()
+            .any(|t| t.source.id == "subscription-attachment" && t.projected)
+            .then_some(())
+    })
+    .await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let command = &job.command_id;
     let control = JobKey {
         command_id: command.clone(),
         ..Default::default()
@@ -184,7 +202,7 @@ async fn interrupt_after_publication(h: &Harness, state: &str) {
             .into_owned()
             .runs
             .into_iter()
-            .find(|r| r.command_id == command && r.finished_at_ms.is_some())
+            .find(|r| &r.command_id == command && r.finished_at_ms.is_some())
     })
     .await;
     assert_eq!(run.state, state);
@@ -206,7 +224,7 @@ async fn interrupt_after_publication(h: &Harness, state: &str) {
     let JobRecord::Full(snapshot) = h.ingest.jobs().query(&job).await.unwrap() else {
         panic!("interrupted job must retain its snapshot")
     };
-    let object = h
+    let target = h
         .ingest
         .jobs()
         .targets(&job, "", 3)
@@ -214,10 +232,9 @@ async fn interrupt_after_publication(h: &Harness, state: &str) {
         .unwrap()
         .into_iter()
         .find(|t| t.source.id == "subscription-attachment")
-        .unwrap()
-        .publication
-        .unwrap()
-        .object;
+        .unwrap();
+    assert!(target.projected);
+    let object = target.publication.unwrap().object;
     let file = h
         .route_owner
         .item_get_file_meta(weft_core::items::GetItem {
@@ -269,6 +286,86 @@ async fn pause_history_retains_partial_publication() {
 async fn cancel_history_retains_partial_publication() {
     let h = Harness::open().await;
     interrupt_after_publication(&h, "cancelled").await;
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn projection_retry_after_restart_preserves_the_failed_read() {
+    use sea_orm::ConnectionTrait;
+
+    let disk = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", disk.path().join("db").display());
+    let h = Harness::database(Some(url.clone())).await;
+    h.platform
+        .connection()
+        .execute_unprepared(
+            "CREATE TRIGGER hold_projection_ack BEFORE UPDATE OF projected ON weft_ingest_target
+         WHEN NEW.projected BEGIN SELECT RAISE(ABORT, 'fixture projection unavailable'); END",
+        )
+        .await
+        .unwrap();
+    let (key, mut read, job) = partial_publication(&h, "retry-projection").await;
+    // Exhaust the single file retry while the publication ACK fails in storage.
+    read.write_u8(b'!').await.unwrap();
+    let (mut retry, _) = tokio::time::timeout(Duration::from_secs(10), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.read_u8().await.unwrap(), b's');
+    retry.write_u8(b'!').await.unwrap();
+    let history = || SubscriptionHistoryRequest {
+        key: Some(key.clone()).into(),
+        ..Default::default()
+    };
+    let pending = until(async || {
+        h.management
+            .list_subscription_runs(history())
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == job.command_id && r.state == "projecting")
+    })
+    .await;
+    assert_eq!(
+        pending.error.and_then(|v| v.as_known()),
+        Some(TaskErrorCode::Unavailable)
+    );
+    assert!(pending.finished_at_ms.is_none());
+    assert!(h.finish().await.is_some());
+
+    let h = Harness::database(Some(url)).await;
+    h.platform
+        .connection()
+        .execute_unprepared("DROP TRIGGER hold_projection_ack")
+        .await
+        .unwrap();
+    h.management.start_scheduler(SPACE);
+    let done = until(async || {
+        h.management
+            .list_subscription_runs(history())
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == job.command_id && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(done.state, "failed");
+    assert_eq!(
+        done.error.and_then(|v| v.as_known()),
+        Some(TaskErrorCode::Unavailable)
+    );
+    assert_eq!((done.published, done.failed), (1, 1));
+    assert_eq!(done.committed_checkpoint, b"head-1");
+    assert!(
+        h.ingest
+            .jobs()
+            .pending_projections(&job, "", 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(h.finish().await.is_none());
 }
 

@@ -1,18 +1,19 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
+mod publications;
 use super::*;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
     subscriptions::{self as storage, RunOutcome},
 };
+use publications::Publications;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, btree_map::Entry},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
-use trove_core::library::catalog::projection::PublicationMetadata;
-use weft_ingest::jobs::{FailureKind, JobKey as DurableKey, JobSnapshot};
+use weft_ingest::jobs::{FailureKind, JobSnapshot};
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -24,7 +25,7 @@ pub(crate) fn now_ms() -> i64 {
 
 enum Activity {
     Checking,
-    // The first invalid, unacknowledged target of this completed command is immutable.
+    // The public envelope on a durable publication receipt is immutable.
     InvalidEnvelope(BlockedCommand),
 }
 
@@ -73,7 +74,7 @@ async fn record_projection_error(store: &ManagementStore, command: &str, code: i
 }
 
 enum ProjectionFailure {
-    InvalidEnvelope(weft_core::ConnectError),
+    InvalidEnvelope(Error),
     Retry(Error),
 }
 
@@ -398,10 +399,9 @@ impl Management {
                     discovered,
                     skipped,
                     published: 0,
-                    candidate: None,
+                    files: Default::default(),
                     error: None,
                     paused_credential_revision: None,
-                    fulfilled: Default::default(),
                 },
                 Err(e) if self.stop.is_cancelled() => return Err(e),
                 Err(e) => failure_outcome(subscription_error_code(&e), None),
@@ -409,18 +409,21 @@ impl Management {
         } else {
             let mut record = self.ingest.jobs().query(&key).await?;
             let mut failure = None;
+            let mut publications = Publications::default();
             if let JobRecord::Full(job) = &record
+                && run.execution_node_id == self.store.node_id
                 && !job.paused_by_user
                 && (matches!(
                     job.state,
                     JobState::Pending | JobState::Paused | JobState::Running
                 ) || (job.state == JobState::Failed && run.state == "retrying"))
             {
-                if run.execution_node_id != self.store.node_id {
-                    return Ok(None);
-                }
                 if self.stop.is_cancelled() {
                     return Ok(None);
+                }
+                // A recovered publication does not depend on the provider being available again.
+                if job.published_files > 0 {
+                    let _ = publications.drain(&library, self.ingest.jobs(), job).await;
                 }
                 let binding = self.store.binding(&run.command_id).await?;
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
@@ -432,7 +435,10 @@ impl Management {
                     Err(Error::Capacity | Error::NotFound) => return Ok(None),
                     Err(e) => return Err(e),
                 };
-                if let Err(e) = execution.wait().await {
+                let result = publications
+                    .observe(&execution, &library, self.ingest.jobs(), job)
+                    .await;
+                if let Err(e) = result {
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
                     failure = Some(subscription_error_code(&e.cause));
                 }
@@ -447,116 +453,80 @@ impl Management {
             let skipped = job.confirmed_skips;
             let discovered = job.targets.saturating_sub(1).saturating_add(skipped);
             let published = job.published_files;
-            if job.state == JobState::Completed {
-                if let Err(failure) = self.project_subscription(&library, &key, &job).await {
-                    let (error, invalid_envelope) = match failure {
-                        ProjectionFailure::InvalidEnvelope(error) => {
-                            (super::subscriptions::catalog_error(error), true)
-                        }
-                        ProjectionFailure::Retry(error) => (error, false),
-                    };
-                    let code = error.code().grpc_code() as i32;
-                    let status_changed = run.state != "projecting" || run.error != Some(code);
-                    let mut blocked = invalid_envelope.then(|| BlockedCommand {
-                        command_id: run.command_id.clone(),
-                        pending_status: status_changed.then_some(code),
-                    });
-                    if status_changed {
-                        if let Some(blocked) = &mut blocked {
-                            blocked.record_pending_status(&self.store).await;
-                        } else {
-                            record_projection_error(&self.store, &run.command_id, code).await?;
-                        }
-                        let failure = Failure::record(error, "subscription_projection");
-                        tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%failure.id,error_code=code,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
+            let failure = match job.state {
+                JobState::Failed => Some(failed_run_code(&job, &run, failure)),
+                JobState::Cancelled => Some(connectrpc::ErrorCode::Canceled),
+                JobState::Completed => None,
+                _ => failure,
+            };
+            let retry_pending = job.state == JobState::Failed
+                && run.state == "retrying"
+                && run.execution_node_id != self.store.node_id;
+            let settling = !retry_pending
+                && (job.state.is_terminal() || job.paused_by_user || failure.is_some());
+            if published > 0
+                && let Err(projection) =
+                    publications.drain(&library, self.ingest.jobs(), &job).await
+            {
+                // A remote worker may still publish other files. Its next delivery wakes us.
+                if !settling {
+                    return Ok(None);
+                }
+                let (error, invalid_envelope) = match projection {
+                    ProjectionFailure::InvalidEnvelope(error) => (error, true),
+                    ProjectionFailure::Retry(error) => (error, false),
+                };
+                let projection_code = error.code();
+                let code = failure.unwrap_or(projection_code).grpc_code() as i32;
+                let status_changed = run.state != "projecting" || run.error != Some(code);
+                let mut blocked = invalid_envelope.then(|| BlockedCommand {
+                    command_id: run.command_id.clone(),
+                    pending_status: status_changed.then_some(code),
+                });
+                if status_changed {
+                    if let Some(blocked) = &mut blocked {
+                        blocked.record_pending_status(&self.store).await;
+                    } else {
+                        record_projection_error(&self.store, &run.command_id, code).await?;
                     }
-                    return Ok(blocked);
+                    let failure = Failure::record(error, "subscription_projection");
+                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%failure.id,error_code=projection_code.grpc_code(),phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
                 }
-                let retry = storage::runtime_wire(
-                    &states::Entity::find_by_id(id)
-                        .one(&self.store.connection)
-                        .await?
-                        .ok_or(Error::Schema)?,
-                )?
-                .retry_keys;
-                let mut fulfilled = BTreeSet::new();
-                if !retry.is_empty() {
-                    let wanted: BTreeSet<_> = retry.into_iter().collect();
-                    let mut after = String::new();
-                    loop {
-                        let page = self
-                            .ingest
-                            .jobs()
-                            .targets(&key, &after, store::MAX_PAGE)
-                            .await?;
-                        if page.is_empty() {
-                            break;
-                        }
-                        for target in page {
-                            after = target.key;
-                            if !target.source.directory
-                                && target.projected
-                                && target.publication.is_some()
-                                && wanted.contains(&target.source.id)
-                            {
-                                fulfilled.insert(target.source.id);
-                            }
-                        }
-                    }
-                }
-                RunOutcome {
-                    state: "completed",
-                    discovered,
-                    skipped,
-                    published,
-                    candidate: job.candidate_checkpoint,
-                    error: None,
-                    paused_credential_revision: None,
-                    fulfilled,
-                }
-            } else if job.state == JobState::Cancelled {
-                RunOutcome {
-                    discovered,
-                    skipped,
-                    published,
-                    ..failure_outcome(connectrpc::ErrorCode::Canceled, None)
-                }
-            } else if job.paused_by_user {
-                RunOutcome {
-                    state: "paused",
-                    discovered,
-                    skipped,
-                    published,
-                    candidate: None,
-                    error: None,
-                    paused_credential_revision: None,
-                    fulfilled: Default::default(),
-                }
-            } else if job.state == JobState::Failed || failure.is_some() {
-                let auth = job
+                return Ok(blocked);
+            }
+            if !settling {
+                return Ok(None);
+            }
+            let state = match job.state {
+                JobState::Completed => "completed",
+                JobState::Cancelled => "cancelled",
+                _ if job.paused_by_user => "paused",
+                _ if failure == Some(connectrpc::ErrorCode::Canceled) => "cancelled",
+                _ => "failed",
+            };
+            let runtime = states::Entity::find_by_id(id)
+                .one(&self.store.connection)
+                .await?
+                .ok_or(Error::Schema)?;
+            let retry = storage::runtime_wire(&runtime)?
+                .retry_keys
+                .into_iter()
+                .collect();
+            let files =
+                publications::settle(self.ingest.jobs(), &job, &retry, run.window_id.is_none())
+                    .await?;
+            RunOutcome {
+                state,
+                discovered,
+                skipped,
+                published,
+                files,
+                error: if state == "paused" { None } else { failure },
+                paused_credential_revision: job
                     .failure
                     .as_ref()
-                    .is_some_and(|f| f.kind == FailureKind::Authentication);
-                let mut out = failure_outcome(
-                    if auth {
-                        connectrpc::ErrorCode::Unauthenticated
-                    } else {
-                        failure.unwrap_or(connectrpc::ErrorCode::Unknown)
-                    },
-                    if run.execution_node_id != self.store.node_id {
-                        job.failure
-                            .as_ref()
-                            .and_then(super::subscription_pull::failed_credential_revision)
-                    } else {
-                        None
-                    },
-                );
-                out.discovered = discovered;
-                out.skipped = skipped;
-                out.published = published;
-                out
-            } else {
-                return Ok(None);
+                    .filter(|_| run.execution_node_id != self.store.node_id)
+                    .and_then(super::subscription_pull::failed_credential_revision),
             }
         };
         let _gate = self.store.subscription_gate.lock().await;
@@ -583,38 +553,34 @@ impl Management {
         self.wake_subscription_scheduler();
         Ok(None)
     }
+}
 
-    async fn project_subscription(
-        &self,
-        library: &trove_core::library::Library,
-        key: &DurableKey,
-        job: &JobSnapshot,
-    ) -> std::result::Result<(), ProjectionFailure> {
-        loop {
-            let files = self
-                .ingest
-                .jobs()
-                .pending_projections(key, "", store::MAX_PAGE)
-                .await?;
-            if files.is_empty() {
-                return Ok(());
-            }
-            for file in files {
-                let receipt = file.publication.ok_or(Error::Schema)?;
-                if !file.source.public_metadata.is_empty() {
-                    tracing::trace!(job_id=%key.command_id,target_key=%file.key,"checking pending publication");
-                    let public = PublicationMetadata::parse(&file.source.public_metadata)
-                        .map_err(ProjectionFailure::InvalidEnvelope)?;
-                    library
-                        .catalog()
-                        .project_metadata(&job.request.plugin_id, &receipt.object.item_id, &public)
-                        .await
-                        .map_err(super::subscriptions::catalog_error)?;
-                }
-                self.ingest.jobs().mark_projected(key, &file.key).await?;
-            }
-        }
+fn failed_run_code(
+    job: &JobSnapshot,
+    run: &runs::Model,
+    observed: Option<connectrpc::ErrorCode>,
+) -> connectrpc::ErrorCode {
+    use connectrpc::ErrorCode;
+    if job
+        .failure
+        .as_ref()
+        .is_some_and(|f| f.kind == FailureKind::Authentication)
+    {
+        return ErrorCode::Unauthenticated;
     }
+    // The worker may be gone when a projection is retried after restart.
+    let saved = run
+        .error
+        .filter(|_| run.state == "projecting")
+        .and_then(|code| ErrorCode::from_grpc_code(code as u32));
+    observed
+        .or(saved)
+        .or_else(|| {
+            job.failure
+                .as_ref()
+                .and_then(super::subscription_pull::target_failure_code)
+        })
+        .unwrap_or(ErrorCode::Unknown)
 }
 
 pub(super) fn subscription_error_code(error: &Error) -> connectrpc::ErrorCode {
@@ -635,10 +601,9 @@ fn failure_outcome(code: connectrpc::ErrorCode, credentials: Option<i64>) -> Run
         discovered: 0,
         skipped: 0,
         published: 0,
-        candidate: None,
+        files: Default::default(),
         error: Some(code),
         paused_credential_revision: credentials,
-        fulfilled: Default::default(),
     }
 }
 

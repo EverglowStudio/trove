@@ -14,6 +14,7 @@ use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 use weft_plugin_sdk::*;
 use weft_route::RouteRuntime;
 use weft_storage::Store;
+pub mod partial;
 pub const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
 pub const EMPTY_RANGE_TARGET: &str = "empty-backfill-collection";
 pub const QUERY_TARGET: &str = "account-query-gated";
@@ -177,6 +178,9 @@ fn subscription_file() -> Target {
     }
 }
 fn fixture_target(id: String) -> Target {
+    if let Some(file) = partial::file(&id) {
+        return file;
+    }
     let directory = id == EMPTY_RANGE_TARGET;
     let name = if id == "subscription-attachment" {
         "attachment.bin"
@@ -219,6 +223,9 @@ impl Plugin for Fixture {
         assert_eq!(route.plugin_id, "management-fixture");
         assert_eq!(route.request_id, call.invocation.request_id);
         assert_eq!(route.attempt, call.invocation.attempt);
+        if request.target == partial::ROOT {
+            return partial::discover(&call, &request);
+        }
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
         if request.target == "subscription-auth" {
             if context["credentials"]["status"] == "expired-gated" {
@@ -320,6 +327,12 @@ impl Plugin for Fixture {
         if request.target.id == "subscription-file" {
             progress_gate(&call, b's').await?;
         }
+        if request.target.id == partial::MIDDLE {
+            progress_gate(&call, b'm').await?;
+        }
+        if request.target.id == partial::LAST {
+            progress_gate(&call, b'l').await?;
+        }
         if request.target.id == "blocked" {
             let _event =
                 tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
@@ -382,7 +395,12 @@ async fn progress_gate(call: &Call, marker: u8) -> Result<(), ConnectError> {
     let mut release = [0];
     tokio::select! {
         _ = call.cancelled.cancelled() => Err(ConnectError::canceled("fixture cancelled")),
-        result = event.read_exact(&mut release) => result.map(|_| ()).map_err(|_| ConnectError::internal("fixture event read")),
+        result = event.read_exact(&mut release) => match result {
+            Ok(_) if release == *b"!" => Err(ConnectError::unavailable("fixture upstream unavailable")),
+            Ok(_) if release == *b"?" => Err(ConnectError::not_found("fixture file unavailable")),
+            Ok(_) => Ok(()),
+            Err(_) => Err(ConnectError::internal("fixture event read")),
+        },
     }
 }
 

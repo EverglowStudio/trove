@@ -78,12 +78,25 @@ pub enum PullUpdate {
         targets: Vec<SourceTarget>,
         candidate_checkpoint: Vec<u8>,
         confirmed_skips: u64,
+        checkpoints: Vec<weft_plugin_sdk::TargetCheckpoint>,
     },
     Resolved(SourceTarget),
+    TargetFailed {
+        target_key: String,
+        code: i32,
+    },
     Failed {
         kind: FailureKind,
         credential_revision: Option<u64>,
     },
+}
+
+pub use weft_ingest::target_failure_kind;
+
+pub(super) fn target_failure_code(failure: &jobs::JobFailure) -> Option<connectrpc::ErrorCode> {
+    let code = failure.detail.parse().ok()?;
+    (failure.operation == OPERATION && target_failure_kind(code).as_ref() == Some(&failure.kind))
+        .then_some(code)
 }
 
 impl Management {
@@ -362,6 +375,7 @@ impl Management {
                 targets,
                 candidate_checkpoint,
                 confirmed_skips,
+                checkpoints,
             } => {
                 jobs.record_page(
                     &claim,
@@ -372,12 +386,29 @@ impl Management {
                         next_cursor: &next_cursor,
                         candidate_checkpoint: &candidate_checkpoint,
                         confirmed_skips,
+                        checkpoints: &checkpoints,
                     },
                 )
                 .await?;
             }
             PullUpdate::Resolved(source) => {
                 jobs.resolved(&claim, &source.key(), source).await?;
+            }
+            PullUpdate::TargetFailed { target_key, code } => {
+                let code = connectrpc::ErrorCode::from_grpc_code(code as u32)
+                    .ok_or(Error::Invalid("invalid target failure code"))?;
+                let kind = target_failure_kind(code)
+                    .ok_or(Error::Invalid("invalid target failure code"))?;
+                jobs.mark_target_failed(
+                    &claim,
+                    &target_key,
+                    jobs::JobFailure {
+                        kind,
+                        operation: OPERATION.into(),
+                        detail: code.as_str().into(),
+                    },
+                )
+                .await?;
             }
             PullUpdate::Failed {
                 kind,
@@ -461,7 +492,9 @@ impl Management {
         delivery: &FileDelivery,
         _use: &weft_core::files::FileUse,
     ) -> Result<PublicationReceipt> {
-        Ok(jobs::publish_delivered_file(&self.platform, proof, delivery).await?)
+        let receipt = jobs::publish_delivered_file(&self.platform, proof, delivery).await?;
+        self.wake_subscription_scheduler();
+        Ok(receipt)
     }
 
     pub async fn complete_subscription_pull(&self, proof: &JobLeaseProof) -> Result<()> {
@@ -476,7 +509,16 @@ impl Management {
             )
             .await?;
         }
-        jobs.complete(&claim).await?;
+        if let Some(failure) = jobs.first_target_failure(&proof.key).await? {
+            if jobs.next_directory(&proof.key).await?.is_some()
+                || !jobs.pending_files(&proof.key, "", 1).await?.is_empty()
+            {
+                return Err(Error::Conflict);
+            }
+            jobs.fail(&claim, failure).await?;
+        } else {
+            jobs.complete(&claim).await?;
+        }
         self.wake_subscription_scheduler();
         Ok(())
     }

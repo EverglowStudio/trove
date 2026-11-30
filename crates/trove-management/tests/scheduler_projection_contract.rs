@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "scheduler_projection_contract/prefix.rs"]
+mod prefix;
 #[allow(dead_code)]
 mod support;
 
@@ -17,8 +19,11 @@ use trove_management::api::{
     EnsureSubscriptionRequest, SeedSubscriptionRuntimeRequest, SubscriptionHistoryRequest,
     SubscriptionKey, UpdateSubscriptionRequest,
 };
+use trove_management::subscription_pull::PullUpdate;
 use weft_core::items::{ItemFile, ItemMutation, ItemQuery, ItemQueryScope, ItemRef};
-use weft_ingest::jobs::{DiscoveryPage, JobKey, JobRecord, SourceTarget, publish_job_target};
+use weft_ingest::jobs::{
+    DiscoveryPage, FailureKind, JobKey, JobRecord, SourceTarget, publish_job_target,
+};
 
 const SPACE: &str = "projection-retries";
 const PREVIOUS: &[u8] = b"previous";
@@ -115,12 +120,21 @@ async fn subscribe(h: &Harness, source: &str) -> SubscriptionKey {
     key
 }
 
-async fn publish(
+#[derive(Clone, Copy)]
+enum AfterFile {
+    Complete,
+    TombstoneAndComplete,
+    CredentialFailure,
+    Cancel,
+}
+
+async fn claim_root(
     h: &Harness,
     sub: &SubscriptionKey,
-    metadata: &[u8],
-    tombstone: bool,
-) -> (JobKey, String) {
+) -> (
+    weft_ingest::jobs::JobClaim,
+    weft_ingest::jobs::TargetSnapshot,
+) {
     let assignment = until(async || {
         h.management
             .store
@@ -161,40 +175,24 @@ async fn publish(
     publish_job_target(&h.platform, &claim, &root.key)
         .await
         .unwrap();
-    let child = jobs
-        .record_page(
-            &claim,
-            &root.key,
-            &[],
-            DiscoveryPage {
-                next_cursor: &[],
-                candidate_checkpoint: b"next",
-                confirmed_skips: 0,
-                targets: &[SourceTarget {
-                    id: format!("file-{}", sub.item_id),
-                    name: "entry.bin".into(),
-                    directory: false,
-                    version: "1".into(),
-                    size: Some(3),
-                    public_metadata: metadata.to_vec(),
-                }],
-            },
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
+    (claim, root)
+}
+
+async fn publish_file(
+    h: &Harness,
+    claim: &weft_ingest::jobs::JobClaim,
+    child: &weft_ingest::jobs::TargetSnapshot,
+) -> weft_ingest::jobs::PublicationReceipt {
+    let jobs = h.ingest.jobs();
     let path = h.root.path().join("input");
     fs::write(&path, b"abc").unwrap();
     let manifest = h.files.import_file(path).await.unwrap();
     let stage = format!("{}.part", id());
-    jobs.pin_publication(&claim, &child.key).await.unwrap();
-    jobs.start_staging(&claim, &child.key, &stage)
-        .await
-        .unwrap();
-    jobs.progress(&claim, &child.key, &stage, 3).await.unwrap();
+    jobs.pin_publication(claim, &child.key).await.unwrap();
+    jobs.start_staging(claim, &child.key, &stage).await.unwrap();
+    jobs.progress(claim, &child.key, &stage, 3).await.unwrap();
     jobs.prepare(
-        &claim,
+        claim,
         &child.key,
         Some(ItemFile {
             hash: manifest.hash.clone(),
@@ -204,13 +202,57 @@ async fn publish(
     )
     .await
     .unwrap();
-    jobs.sealed(&claim, &child.key, &manifest.hash, manifest.size)
+    jobs.sealed(claim, &child.key, &manifest.hash, manifest.size)
         .await
         .unwrap();
-    let receipt = publish_job_target(&h.platform, &claim, &child.key)
+    publish_job_target(&h.platform, claim, &child.key)
+        .await
+        .unwrap()
+}
+
+async fn publish(
+    h: &Harness,
+    sub: &SubscriptionKey,
+    metadata: &[u8],
+    after: AfterFile,
+) -> (JobKey, String) {
+    let (claim, root) = claim_root(h, sub).await;
+    let key = claim.snapshot().request.key.clone();
+    let jobs = h.ingest.jobs();
+    let mut children = vec![SourceTarget {
+        id: format!("file-{}", sub.item_id),
+        name: "entry.bin".into(),
+        directory: false,
+        version: "1".into(),
+        size: Some(3),
+        public_metadata: metadata.to_vec(),
+    }];
+    if matches!(after, AfterFile::CredentialFailure | AfterFile::Cancel) {
+        children.push(SourceTarget {
+            id: "unpublished".into(),
+            name: "sibling.bin".into(),
+            ..children[0].clone()
+        });
+    }
+    let targets = jobs
+        .record_page(
+            &claim,
+            &root.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"next",
+                confirmed_skips: 0,
+                targets: &children,
+                checkpoints: &[],
+            },
+        )
         .await
         .unwrap();
-    if tombstone {
+    let child = &targets[0];
+    assert_eq!(child.source.id, children[0].id);
+    let receipt = publish_file(h, &claim, child).await;
+    if matches!(after, AfterFile::TombstoneAndComplete) {
         Library::local(h.route_owner.clone(), SPACE)
             .apply(
                 id(),
@@ -222,7 +264,26 @@ async fn publish(
             .await
             .unwrap();
     }
-    jobs.complete(&claim).await.unwrap();
+    match after {
+        AfterFile::Complete | AfterFile::TombstoneAndComplete => {
+            jobs.complete(&claim).await.unwrap();
+        }
+        AfterFile::CredentialFailure => {
+            h.management
+                .record_subscription_pull(
+                    &claim.lease_proof(),
+                    PullUpdate::Failed {
+                        kind: FailureKind::Authentication,
+                        credential_revision: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        AfterFile::Cancel => {
+            jobs.cancel(&key).await.unwrap();
+        }
+    }
     (key, receipt.object.item_id)
 }
 
@@ -349,8 +410,8 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
          WHEN NEW.state = 'projecting' BEGIN SELECT RAISE(ABORT, 'fixture history unavailable'); END"
     ).await.unwrap();
     start(&h);
-    let (bad_job, bad_file) = publish(&h, &bad, INVALID, false).await;
-    let (live_job, live_file) = publish(&h, &live, VALID, true).await;
+    let (bad_job, bad_file) = publish(&h, &bad, INVALID, AfterFile::Complete).await;
+    let (live_job, live_file) = publish(&h, &live, VALID, AfterFile::TombstoneAndComplete).await;
     let blocked = (
         "projecting".into(),
         connectrpc::ErrorCode::InvalidArgument.grpc_code() as i32,
@@ -459,4 +520,85 @@ async fn frozen_bytes_stop_until_restart_and_live_file_errors_retry() {
     assert_eq!(parents.entries[0].item.title, "Work");
     drop(library);
     assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn terminal_partial_runs_project_only_published_files_and_keep_the_checkpoint() {
+    for (after, expected_state, expected_code) in [
+        (
+            AfterFile::CredentialFailure,
+            "failed",
+            connectrpc::ErrorCode::Unauthenticated,
+        ),
+        (
+            AfterFile::Cancel,
+            "cancelled",
+            connectrpc::ErrorCode::Canceled,
+        ),
+    ] {
+        let h = Harness::open().await;
+        let sub = subscribe(&h, "repairable").await;
+        start(&h);
+        let (job, file_id) = publish(&h, &sub, VALID, after).await;
+        let (_, code) = until(async || {
+            let history = run_state(&h, &sub).await;
+            (history.0 == expected_state).then_some(history)
+        })
+        .await;
+        assert_eq!(code, expected_code.grpc_code() as i32);
+        let runtime = h
+            .management
+            .get_subscription(sub)
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap();
+        assert_eq!(runtime.checkpoint, PREVIOUS);
+        let paused = matches!(after, AfterFile::CredentialFailure);
+        assert_eq!(
+            runtime.active_command_id.as_deref(),
+            paused.then_some(job.command_id.as_str())
+        );
+        assert_eq!(
+            runtime.paused_reason.as_deref(),
+            paused.then_some("credentials")
+        );
+
+        let targets = h.ingest.jobs().targets(&job, "", 8).await.unwrap();
+        assert_eq!(targets.len(), 3);
+        for target in targets {
+            let is_published_file = target.item_id.as_deref() == Some(file_id.as_str());
+            assert_eq!(target.projected, is_published_file);
+            if is_published_file {
+                assert_eq!(target.publication.unwrap().object.item_id, file_id);
+            } else {
+                assert!(
+                    h.ingest
+                        .jobs()
+                        .mark_projected(&job, &target.key)
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        let parents = Library::local(h.route_owner.clone(), SPACE)
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: file_id,
+                        relation: WORK_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: vec![],
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(parents.entries.len(), 1);
+        assert_eq!(parents.entries[0].item.title, "Work");
+        assert!(h.finish().await.is_none());
+    }
 }

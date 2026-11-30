@@ -162,6 +162,9 @@ impl Plugin for Provider {
                 .map(|id| entry(id, len))
                 .to_vec(),
             (true, "malformed") => vec![entry("malformed/file.bin", len)],
+            (true, "partial") => ["partial/a", "partial/b", "partial/c"]
+                .map(|id| entry(id, len))
+                .to_vec(),
             (true, "automatic") => [
                 "automatic/part.bin",
                 "automatic/alternate.bin",
@@ -173,11 +176,26 @@ impl Plugin for Provider {
             (true, "automatic/album") => vec![entry("automatic/part.bin", len)],
             _ => vec![],
         };
+        let checkpoints = if listing && r.target == "partial" {
+            children
+                .iter()
+                .enumerate()
+                .map(|(i, child)| TargetCheckpoint {
+                    target_id: child.id.clone(),
+                    position: i as u64 + 1,
+                    checkpoint: vec![0xff, i as u8],
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
             invocation: Some(call.invocation).into(),
             sequence: 1,
             entry: Some(entry(&r.target, len)).into(),
             targets: children,
+            checkpoints,
             r#final: true,
             candidate_checkpoint: if listing && r.incremental.is_set() {
                 b"finished".to_vec()
@@ -189,6 +207,9 @@ impl Plugin for Provider {
     }
     async fn read(&self, call: Call, r: ReadRequest) -> Result<PluginStream, ConnectError> {
         assert!(self.execute);
+        if r.target.id == "partial/b" {
+            return Err(ConnectError::data_loss("corrupt source body"));
+        }
         if let Some((socket, first)) = &self.first_read
             && first.set(()).is_ok()
         {

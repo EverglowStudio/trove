@@ -4,6 +4,7 @@ use super::{
     *,
 };
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
+use std::collections::BTreeSet;
 use trove_core::library::catalog::{SubscriptionItem, SubscriptionRoute};
 use weft_ingest::jobs::{IncrementalDiscovery, JobStore, SubmitJob};
 
@@ -578,6 +579,8 @@ impl ManagementStore {
                     .exec_without_returning(&tx)
                     .await?;
                 JobStore::submit_in_transaction(&tx, &request, self.job_budget).await?;
+                // Even the last live projection may be acknowledged before history is settled.
+                JobStore::retain_details_in_transaction(&tx, &request.key).await?;
                 weft_storage::notify_changed(&tx).await?;
             }
             let row = runs::ActiveModel {
@@ -662,6 +665,10 @@ impl ManagementStore {
                 if run.finished_at_ms.is_none() {
                     history.finished_at_ms = Set(Some(now));
                 }
+                if run.dry_request.is_none() {
+                    JobStore::release_details_in_transaction(&tx, &job_key(&run.command_id)?)
+                        .await?;
+                }
             }
             runtime.update(&tx).await?;
             history.update(&tx).await?;
@@ -693,29 +700,29 @@ impl ManagementStore {
                 return Ok(());
             }
             if state.active_command_id.as_deref() != Some(&run.command_id)
-                || state.checkpoint_bytes != run.previous_checkpoint
+                || state.checkpoint_bytes != current.committed_checkpoint
             {
                 return Err(Error::Conflict);
             }
             let completed = outcome.state == "completed";
             let mut queue = windows(&state)?;
             let mut checkpoint = state.checkpoint_bytes.clone();
-            if completed {
-                if let Some(window) = &run.window_id {
+            if let Some(window) = &run.window_id {
+                if completed {
                     queue
                         .iter_mut()
                         .find(|v| &v.window_id == window)
                         .ok_or(Error::Schema)?
                         .completed = true;
-                } else if let Some(candidate) = outcome.candidate {
-                    checkpoint = candidate;
+                } else if outcome.state == "previewed" {
+                    queue
+                        .iter_mut()
+                        .find(|v| &v.window_id == window && v.dry_run)
+                        .ok_or(Error::Schema)?
+                        .previewed = true;
                 }
-            } else if outcome.state == "previewed" {
-                queue
-                    .iter_mut()
-                    .find(|v| Some(&v.window_id) == run.window_id.as_ref() && v.dry_run)
-                    .ok_or(Error::Schema)?
-                    .previewed = true;
+            } else if let Some(candidate) = outcome.files.checkpoint {
+                checkpoint = candidate;
             }
             let auth_failed = outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
             let retry_job = auth_failed && run.dry_request.is_none();
@@ -730,10 +737,15 @@ impl ManagementStore {
             } else {
                 Some(now.saturating_add(i64::from(item.subscription.config.interval_secs) * 1000))
             };
-            let mut retry: Vec<String> = unpack(&state.retry_keys)?;
-            if completed && !retry.is_empty() {
-                retry.retain(|key| !outcome.fulfilled.contains(key));
-            }
+            let mut retry: BTreeSet<String> = unpack(&state.retry_keys)?;
+            let skip: BTreeSet<String> = unpack(&state.skip_keys)?;
+            retry.retain(|key| !outcome.files.fulfilled.contains(key));
+            let failed = outcome
+                .files
+                .failed
+                .len()
+                .max(usize::from(outcome.error.is_some()));
+            retry.extend(outcome.files.failed.difference(&skip).cloned());
             let failed_revision = outcome
                 .paused_credential_revision
                 .or(state.paused_credential_revision)
@@ -755,10 +767,13 @@ impl ManagementStore {
                 Set(i64::try_from(outcome.discovered).map_err(|_| Error::Capacity)?);
             history.skipped = Set(i64::try_from(outcome.skipped).map_err(|_| Error::Capacity)?);
             history.published = Set(i64::try_from(outcome.published).map_err(|_| Error::Capacity)?);
-            history.failed = Set(i64::from(outcome.error.is_some()));
+            history.failed = Set(i64::try_from(failed).map_err(|_| Error::Capacity)?);
             history.error = Set(outcome.error.map(|e| e.grpc_code() as i32));
             history.committed_checkpoint = Set(checkpoint);
             history.update(&tx).await?;
+            if run.dry_request.is_none() && !retry_job {
+                JobStore::release_details_in_transaction(&tx, &job_key(&run.command_id)?).await?;
+            }
             Ok(())
         }
         .await;
@@ -771,10 +786,16 @@ pub(crate) struct RunOutcome {
     pub discovered: u64,
     pub skipped: u64,
     pub published: u64,
-    pub candidate: Option<Vec<u8>>,
+    pub files: FileSettlement,
     pub error: Option<connectrpc::ErrorCode>,
     pub paused_credential_revision: Option<i64>,
-    pub fulfilled: std::collections::BTreeSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct FileSettlement {
+    pub checkpoint: Option<Vec<u8>>,
+    pub failed: BTreeSet<String>,
+    pub fulfilled: BTreeSet<String>,
 }
 
 pub(crate) fn selectors(run: &runs::Model) -> Result<Start> {

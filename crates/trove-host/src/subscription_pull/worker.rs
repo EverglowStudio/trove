@@ -304,7 +304,10 @@ impl Execution<'_> {
             };
             match next {
                 PullWork::Root => {
-                    let target = self.describe(&self.assignment.request.source).await?;
+                    let target = self
+                        .describe(&self.assignment.request.source)
+                        .await
+                        .map_err(provider_error)?;
                     client
                         .record(proof, &PullUpdate::Root(source(&target)))
                         .await?;
@@ -318,12 +321,15 @@ impl Execution<'_> {
                     target,
                     parent_item_id,
                     name,
-                } => self.file(target, parent_item_id, name).await?,
+                } => {
+                    self.transfer_file(&target, parent_item_id.as_deref(), &name)
+                        .await?
+                }
                 PullWork::Complete => return Ok(()),
             }
         }
     }
-    async fn describe(&self, id: &str) -> Result<Target, ConnectError> {
+    async fn describe(&self, id: &str) -> Result<Target, weft_plugin_host::Error> {
         self.plugin
             .describe(
                 &self.attempt,
@@ -335,7 +341,6 @@ impl Execution<'_> {
                 PROVIDER_TIMEOUT,
             )
             .await
-            .map_err(provider_error)
     }
 
     async fn directory(
@@ -394,6 +399,7 @@ impl Execution<'_> {
                             cursor,
                             next_cursor: next_cursor.clone(),
                             targets: frame.targets.iter().map(source).collect(),
+                            checkpoints: frame.checkpoints,
                             candidate_checkpoint: frame.candidate_checkpoint,
                             confirmed_skips: frame.confirmed_skips,
                         },
@@ -410,17 +416,60 @@ impl Execution<'_> {
         result.and(closed)
     }
 
+    async fn transfer_file(
+        &self,
+        target: &SourceTarget,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<(), ConnectError> {
+        let mut retried = false;
+        loop {
+            match self.file(target, parent, name).await {
+                Ok(()) => return Ok(()),
+                Err(FileError::Job(e)) => return Err(e),
+                Err(FileError::Target(code))
+                    if !retried
+                        && matches!(code, ErrorCode::Unavailable | ErrorCode::DeadlineExceeded) =>
+                {
+                    retried = true;
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return Err(cancelled()),
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+                Err(FileError::Target(code)) => {
+                    return self
+                        .worker
+                        .client
+                        .record(
+                            &self.assignment.proof,
+                            &PullUpdate::TargetFailed {
+                                target_key: target.key(),
+                                code: code.grpc_code() as i32,
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
     async fn file(
         &self,
-        target: SourceTarget,
-        parent_item_id: Option<String>,
-        name: String,
-    ) -> Result<(), ConnectError> {
-        let resolved = self.describe(&target.id).await?;
-        if resolved.id != target.id || resolved.directory {
-            return Err(ConnectError::failed_precondition(
-                "subscription file changed",
-            ));
+        target: &SourceTarget,
+        parent_item_id: Option<&str>,
+        name: &str,
+    ) -> Result<(), FileError> {
+        let resolved = self
+            .describe(&target.id)
+            .await
+            .map_err(FileError::provider)?;
+        if resolved.id != target.id
+            || resolved.directory
+            || (!target.version.is_empty() && resolved.version != target.version)
+            || target.size.zip(resolved.size).is_some_and(|(a, b)| a != b)
+        {
+            return Err(FileError::Target(ErrorCode::Aborted));
         }
         let mut pinned = source(&resolved);
         pinned.size = pinned.size.or(target.size);
@@ -430,9 +479,7 @@ impl Execution<'_> {
             .max_file_bytes
             .min(self.worker.max_file_bytes);
         if pinned.size.is_some_and(|size| size > limit) {
-            return Err(ConnectError::out_of_range(
-                "subscription file exceeds staging limit",
-            ));
+            return Err(FileError::Target(ErrorCode::OutOfRange));
         }
         self.worker
             .client
@@ -459,7 +506,7 @@ impl Execution<'_> {
                 _ = self.cancel.cancelled() => {
                     stop.cancel();
                     let _ = import.await;
-                    return Err(cancelled());
+                    return Err(cancelled().into());
                 }
                 manifest = &mut import => manifest.map_err(cas_error)?,
             }
@@ -468,8 +515,8 @@ impl Execution<'_> {
         let proof = &self.assignment.proof;
         let delivery = self.assignment.file_delivery(
             &pinned,
-            parent_item_id,
-            name,
+            parent_item_id.map(str::to_owned),
+            name.to_owned(),
             ItemFile {
                 hash: manifest.hash.clone(),
                 size: manifest.size,
@@ -505,7 +552,8 @@ impl Execution<'_> {
         .await;
         // Only this temporary staging CAS contains this copy. NAS owns the published file.
         let cleanup = remove_staged(&self.worker.files, manifest).await;
-        result.and(cleanup)
+        cleanup?;
+        result.map_err(FileError::Job)
     }
     async fn read(
         &self,
@@ -513,7 +561,7 @@ impl Execution<'_> {
         size: Option<u64>,
         limit: u64,
         destination: &mut tokio::fs::File,
-    ) -> Result<(), ConnectError> {
+    ) -> Result<(), FileError> {
         let mut offset = 0u64;
         loop {
             let length = size.map(|size| (size - offset).min(WINDOW));
@@ -531,39 +579,66 @@ impl Execution<'_> {
                     },
                     PROVIDER_TIMEOUT,
                 )
-                .map_err(provider_error)?;
+                .map_err(FileError::provider)?;
             let result = async {
                 let mut complete = false;
-                while let Some(frame) = stream.message().await.map_err(provider_error)? {
+                while let Some(frame) = stream.message().await.map_err(FileError::provider)? {
                     if complete || frame.offset != offset {
-                        return Err(ConnectError::data_loss("subscription read offset"));
+                        return Err(FileError::Target(ErrorCode::DataLoss));
                     }
                     offset = offset
                         .checked_add(frame.data.len() as u64)
-                        .ok_or_else(|| ConnectError::data_loss("subscription file length"))?;
+                        .ok_or(FileError::Target(ErrorCode::DataLoss))?;
                     if offset > limit {
-                        return Err(ConnectError::out_of_range(
-                            "subscription file exceeds staging limit",
-                        ));
+                        return Err(FileError::Target(ErrorCode::OutOfRange));
                     }
                     if end.is_some_and(|n| offset > n) {
-                        return Err(ConnectError::data_loss("subscription read exceeds limit"));
+                        return Err(FileError::Target(ErrorCode::DataLoss));
                     }
                     destination.write_all(&frame.data).await.map_err(io_error)?;
                     complete = frame.complete;
                 }
                 if !complete || end.is_some_and(|n| offset != n) {
-                    return Err(ConnectError::data_loss("incomplete subscription file"));
+                    return Err(FileError::Target(ErrorCode::DataLoss));
                 }
                 Ok(())
             }
             .await;
-            let closed = stream.cancel_and_wait().await.map_err(provider_error);
+            let closed = stream.cancel_and_wait().await.map_err(FileError::provider);
+            if let Err(FileError::Job(e)) = closed {
+                return Err(FileError::Job(e));
+            }
             result.and(closed)?;
             if end == size {
                 return Ok(());
             }
         }
+    }
+}
+
+enum FileError {
+    // Only a known failure of the current source may advance the NAS frontier.
+    Target(ErrorCode),
+    Job(ConnectError),
+}
+
+impl FileError {
+    fn provider(error: weft_plugin_host::Error) -> Self {
+        use weft_plugin_host::Error as Host;
+        let scoped = matches!(error, Host::Rpc(_) | Host::RemoteTimeout(_) | Host::Timeout)
+            && !error.requires_quarantine();
+        let e = provider_error(error);
+        if scoped && trove_management::subscription_pull::target_failure_kind(e.code).is_some() {
+            Self::Target(e.code)
+        } else {
+            Self::Job(e)
+        }
+    }
+}
+
+impl From<ConnectError> for FileError {
+    fn from(e: ConnectError) -> Self {
+        Self::Job(e)
     }
 }
 

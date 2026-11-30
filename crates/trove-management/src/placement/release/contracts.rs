@@ -381,6 +381,8 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
         job: JobRecord::Full(Box::new(job.clone())),
         target: TargetSnapshot {
             projected: false,
+            failure: None,
+            checkpoint_before: None,
             key: file.target_key.clone(),
             source: file.target.clone(),
             parent_item_id: None,

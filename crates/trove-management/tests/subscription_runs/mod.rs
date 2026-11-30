@@ -1,6 +1,7 @@
 //! Actual Control RPCs, provider streams, File publication and local progress.
 mod interrupts;
 mod pair;
+mod partial;
 
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

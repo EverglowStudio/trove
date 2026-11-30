@@ -51,7 +51,7 @@ async fn ensure_account(
         .ensure_subscription(EnsureSubscriptionRequest {
             command_id: uuid::Uuid::now_v7().to_string(),
             workspace_id: SCOPE.into(),
-            draft_json: serde_json::to_vec(&draft).unwrap().into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
             ..Default::default()
         })
         .await
@@ -267,6 +267,7 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
                 cursor: vec![],
                 next_cursor: vec![],
                 targets: vec![child.clone()],
+                checkpoints: vec![],
                 candidate_checkpoint: b"manual-finished".to_vec(),
                 confirmed_skips: 0,
             },
@@ -627,6 +628,59 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         assert_eq!(running.published_files, 1);
         expire(&db, &key).await;
         compacted(&manager, ingest.jobs(), retry_sub).await;
+
+        let partial = ensure(&manager, mac_owner.identity(), "partial").await;
+        let run = tokio::time::timeout(WAIT, async {
+            loop {
+                let history = manager
+                    .list_subscription_runs(trove_management::api::SubscriptionHistoryRequest {
+                        key: Some(partial.clone()).into(),
+                        limit: 1,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                if let Some(run) = history
+                    .runs
+                    .into_iter()
+                    .find(|r| r.finished_at_ms.is_some())
+                {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("partially published Mac pull settled on NAS");
+        assert_eq!((&*run.state, run.published, run.failed), ("failed", 2, 1));
+        assert_eq!(run.committed_checkpoint, [0xff, 1]);
+        let runtime = manager
+            .get_subscription(partial)
+            .await
+            .unwrap()
+            .runtime
+            .into_option()
+            .unwrap();
+        assert_eq!(runtime.checkpoint, run.committed_checkpoint);
+        assert_eq!(runtime.retry_keys, ["partial/b"]);
+        let key = JobKey {
+            namespace: "trove".into(),
+            command_id: run.command_id,
+        };
+        let files = ingest.jobs().targets(&key, "", 16).await.unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .filter(|f| f.projected && f.publication.is_some())
+                .count(),
+            2
+        );
+        let failed = files.iter().find(|f| f.source.id == "partial/b").unwrap();
+        assert!(failed.publication.is_none() && !failed.projected);
+        assert_eq!(
+            failed.failure.as_ref().unwrap().kind,
+            weft_ingest::jobs::FailureKind::SourceChanged
+        );
 
         std::fs::OpenOptions::new()
             .write(true)
