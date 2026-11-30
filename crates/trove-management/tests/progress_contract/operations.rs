@@ -360,7 +360,7 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
             .ensure_subscription(EnsureSubscriptionRequest {
                 command_id: id(),
                 workspace_id: "operations".into(),
-                draft_json: serde_json::to_vec(&draft).unwrap().into(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
                 ..Default::default()
             })
             .await
@@ -371,8 +371,8 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
             .put_subscription_backfill(PutSubscriptionBackfillRequest {
                 key: Some(key.clone()).into(),
                 window_id: id(),
-                after: PRIVATE_TEXT.as_bytes().to_vec().into(),
-                through: b"end".to_vec().into(),
+                after: PRIVATE_TEXT.as_bytes().to_vec(),
+                through: b"end".to_vec(),
                 ..Default::default()
             })
             .await

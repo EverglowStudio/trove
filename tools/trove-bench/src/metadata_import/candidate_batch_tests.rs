@@ -49,12 +49,10 @@ async fn postgres_default_batches_include_the_current_frontier_and_replay() {
     let url = candidate::database_url(&path).unwrap();
     Owner::migrate(&url)
         .await
-        .ok()
-        .expect("isolated fixture database");
+        .unwrap_or_else(|_| panic!("isolated fixture database"));
     let owner = Owner::open_existing(&url)
         .await
-        .ok()
-        .expect("existing fixture database");
+        .unwrap_or_else(|_| panic!("existing fixture database"));
     let library = Library::local(owner.clone(), uuid::Uuid::now_v7().to_string());
     crate::initialize_schema(&library).await.unwrap();
     let before = library.state().await.unwrap();

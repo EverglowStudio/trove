@@ -59,7 +59,7 @@ fn scheduled(row: &states::Model, enabled: bool) -> Result<bool> {
 }
 pub(crate) fn runtime_wire(state: &states::Model) -> Result<SubscriptionRuntimeState> {
     Ok(SubscriptionRuntimeState {
-        checkpoint: state.checkpoint_bytes.clone().into(),
+        checkpoint: state.checkpoint_bytes.clone(),
         backfills: windows(state)?,
         retry_keys: unpack(&state.retry_keys)?,
         skip_keys: unpack(&state.skip_keys)?,
@@ -437,8 +437,8 @@ fn run_wire(row: runs::Model) -> Result<SubscriptionRun> {
         skipped: row.skipped.try_into().map_err(|_| Error::Schema)?,
         failed: row.failed.try_into().map_err(|_| Error::Schema)?,
         error: row.error.map(|v| v.into()),
-        previous_checkpoint: row.previous_checkpoint.into(),
-        committed_checkpoint: row.committed_checkpoint.into(),
+        previous_checkpoint: row.previous_checkpoint,
+        committed_checkpoint: row.committed_checkpoint,
         ..Default::default()
     })
 }
@@ -553,8 +553,7 @@ impl ManagementStore {
                     Vec::new()
                 } else {
                     pack(&context)?
-                }
-                .into(),
+                },
                 ..Default::default()
             };
             let dry_request = if dry { Some(pack(&request)?) } else { None };

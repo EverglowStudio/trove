@@ -272,8 +272,7 @@ async fn exercise(
     passed(&inspect);
     let owner = Owner::open_existing(url)
         .await
-        .ok()
-        .expect("isolated PG owner");
+        .unwrap_or_else(|_| panic!("isolated PG owner"));
     let workspace_id = uuid::Uuid::now_v7().to_string();
     let library = Library::local(owner.clone(), &workspace_id);
     let catalog = library.catalog();
@@ -737,8 +736,7 @@ async fn candidate_postgres_frozen_import_replay_reopen_and_conflicts() {
     let url = candidate::database_url(&url_file).unwrap();
     Owner::migrate(&url)
         .await
-        .ok()
-        .expect("provision disposable fixture");
+        .unwrap_or_else(|_| panic!("provision disposable fixture"));
     let file = ItemFile {
         hash: blake3::hash(BYTES).to_hex().to_string(),
         size: BYTES.len() as u64,
@@ -812,8 +810,7 @@ async fn prepare_fixture() {
     let url = candidate::database_url(&path).unwrap();
     Owner::migrate(&url)
         .await
-        .ok()
-        .expect("isolated fixture database");
+        .unwrap_or_else(|_| panic!("isolated fixture database"));
     exercise(&path, &url, Stop::None, file, Some(&dir)).await;
 }
 
@@ -829,8 +826,7 @@ async fn candidate_fixture_verify() {
         candidate::database_url(&fixture_path("TROVE_METADATA_TEST_POSTGRES_URL_FILE")).unwrap();
     let owner = Owner::open_existing(&url)
         .await
-        .ok()
-        .expect("existing fixture database");
+        .unwrap_or_else(|_| panic!("existing fixture database"));
     assert_eq!(owner.identity(), field("owner_id"));
     let library = Library::local(owner.clone(), field("workspace_id"));
     let before = library.state().await.unwrap();

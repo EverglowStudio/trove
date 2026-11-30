@@ -26,9 +26,7 @@ fn entry(
             ..Default::default()
         })
         .into(),
-        draft_json: serde_json::to_vec(&item.subscription)
-            .map_err(|_| Error::Schema)?
-            .into(),
+        draft_json: serde_json::to_vec(&item.subscription).map_err(|_| Error::Schema)?,
         runtime: state.into(),
         ..Default::default()
     })

@@ -30,8 +30,7 @@ async fn context(dir: &Path) -> (Arc<Owner>, Library) {
         candidate::database_url(&fixture_path("TROVE_METADATA_TEST_POSTGRES_URL_FILE")).unwrap();
     let owner = Owner::open_existing(&url)
         .await
-        .ok()
-        .expect("isolated candidate database");
+        .unwrap_or_else(|_| panic!("isolated candidate database"));
     assert_eq!(owner.identity(), config["owner_id"].as_str().unwrap());
     let library = Library::local(owner.clone(), config["workspace_id"].as_str().unwrap());
     (owner, library)
