@@ -60,6 +60,13 @@ and keeps one generation for the listener lifetime, including when writeback is
 disabled. When writeback is enabled its workspace must match; its existing peer
 service supplies the same endpoint without registering a second generation.
 
+An account receiver can configure `private_pull_sources` in its role JSON.
+Each entry specifies `source_node`, an HTTPS `base_url`, `trusted_cert_file`
+and `token_file` for that issuer's account endpoint. Use the issuer's dedicated
+transport token. The role reads these files at startup. During a pull the
+receiver selects the connection by the admitted source Owner, verifies its
+identity and workspace, then presents the grant for the account.
+
 ```sh
 trove-nas --config /srv/trove-p19/private/nas.json init
 trove-nas --config /srv/trove-p19/private/nas.json run

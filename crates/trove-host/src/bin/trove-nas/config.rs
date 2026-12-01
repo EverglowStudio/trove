@@ -1,6 +1,8 @@
 use crate::host_support::{Error, Result, private_file};
 #[path = "execution.rs"]
 pub mod execution;
+#[path = "private_pull_source.rs"]
+pub mod private_pull_source;
 #[path = "volume.rs"]
 pub mod volume;
 use serde::Deserialize;
@@ -23,6 +25,8 @@ pub struct Config {
     pub volume: volume::Volume,
     pub plugins_file: Option<PathBuf>,
     pub subscription_pull: Option<SubscriptionPull>,
+    #[serde(default)]
+    pub private_pull_sources: Vec<private_pull_source::PrivatePullSource>,
     pub tls_cert_file: PathBuf,
     pub tls_key_file: PathBuf,
     pub token_file: PathBuf,

@@ -300,6 +300,11 @@ impl Services {
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
         store.bind_private_pull_workspace(&config.workspace_id)?;
+        if !initialize {
+            for source in &config.private_pull_sources {
+                source.attach(&store)?;
+            }
+        }
         store.attach_host_operations(layout.root.join("logs"), layout.root.join("cas"));
         self.management = Some(Management::new_with_download_admission(
             store,
