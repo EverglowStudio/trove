@@ -1422,8 +1422,8 @@ async fn ordinary_authorizer_cannot_issue_accept_or_revoke_private_configuration
         assert_eq!(error.code, connectrpc::ErrorCode::PermissionDenied);
         assert!(!error.to_string().contains("synthetic"));
     }
-    drop(client);
     stop.cancel();
     server.await.unwrap();
+    drop(client);
     assert!(h.finish().await.is_none());
 }
