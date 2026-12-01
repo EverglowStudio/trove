@@ -1,0 +1,115 @@
+//! Dedicated source endpoint for one-way account pulls.
+use crate::host_support::{Error, Result, private_file};
+use serde::Deserialize;
+use std::{collections::BTreeSet, io, net::SocketAddr, path::PathBuf, sync::Arc};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+use weft_account_private::{CAPABILITY_HEADER, PrivateService};
+use weft_core::{
+    CancellationToken, ConnectError,
+    lan::{LanConfig, serve_lan_service},
+    peer::{PeerScope, PeerService},
+    rpc::configured_service,
+    service::Owner,
+};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    listen: SocketAddr,
+    token_file: PathBuf,
+    grant_ids: BTreeSet<Uuid>,
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        if !self.token_file.is_absolute() || self.grant_ids.iter().any(Uuid::is_nil) {
+            return Err(Error::Invalid("invalid account pull issuer configuration"));
+        }
+        Ok(())
+    }
+
+    pub fn load(
+        &self,
+        cert: &[u8],
+        key: &[u8],
+        library: &str,
+        management: Option<&str>,
+        worker: Option<&str>,
+    ) -> Result<Endpoint> {
+        let token = private_file::text(&self.token_file, 514, true)?;
+        let tls = LanConfig::from_pem(cert, key, &token)?;
+        // All four token loads have already passed the platform bearer grammar.
+        let secret = token.trim_end_matches(['\r', '\n']).as_bytes();
+        for other in [Some(library), management, worker].into_iter().flatten() {
+            if bool::from(secret.ct_eq(other.trim_end_matches(['\r', '\n']).as_bytes())) {
+                return Err(Error::Invalid(
+                    "account pull issuer requires a distinct token",
+                ));
+            }
+        }
+        Ok(Endpoint {
+            listen: self.listen,
+            tls,
+            grant_ids: self.grant_ids.clone(),
+        })
+    }
+}
+
+pub struct Endpoint {
+    listen: SocketAddr,
+    tls: LanConfig,
+    grant_ids: BTreeSet<Uuid>,
+}
+
+impl Endpoint {
+    pub async fn bind(
+        self,
+        owner: Arc<Owner>,
+        workspace: &str,
+        stop: CancellationToken,
+    ) -> Result<impl Future<Output = io::Result<()>> + use<>> {
+        let peer = PeerService::new(
+            owner.clone(),
+            PeerScope {
+                app_id: "trove".into(),
+                workspace_id: workspace.into(),
+            },
+        )
+        .map_err(|_| Error::Invalid("invalid NAS peer scope"))?;
+        let router = peer.register(connectrpc::Router::new());
+        let authorize = Arc::new(move |ctx: &connectrpc::RequestContext| {
+            let denied = || ConnectError::permission_denied("account pull issuer access denied");
+            if !matches!(
+                ctx.path(),
+                Some(
+                    "/weft.account_private.v1.AccountPrivateService/PrivatePage"
+                        | "/weft.account_private.v1.AccountPrivateService/PrivateAck"
+                )
+            ) {
+                return Err(denied());
+            }
+            // PrivateService checks the full capability and authorizes this exact
+            // request against the live grant in the Page or Ack transaction.
+            let grant = ctx
+                .header(CAPABILITY_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split_once(':'))
+                .and_then(|(id, _)| Uuid::parse_str(id).ok());
+            if !grant.is_some_and(|id| self.grant_ids.contains(&id)) {
+                return Err(denied());
+            }
+            Ok(())
+        });
+        let router = PrivateService::register(owner, authorize, router);
+        let socket = tokio::net::TcpListener::bind(self.listen)
+            .await
+            .map_err(|e| Error::io("bind account pull issuer TLS listener", e))?;
+        Ok(serve_lan_service(
+            socket,
+            configured_service(router),
+            stop,
+            self.tls,
+        ))
+    }
+}

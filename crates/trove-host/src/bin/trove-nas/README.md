@@ -79,6 +79,43 @@ and contents are never changed. URL files are limited to 16 KiB; PEM files to
 The certificate may be readable by others. Input/parse errors never echo values.
 The role has no plaintext or unauthenticated public listener.
 
+## Optional account pull issuer
+
+A source Owner can serve receivers on a separate HTTPS port. Add the following
+field to the source role JSON, using the public grant IDs returned by local
+account grant issuance for the intended receivers.
+
+```json
+{
+  "account_pull_issuer": {
+    "listen": "0.0.0.0:8789",
+    "token_file": "/srv/trove-p19/private/account-pull-issuer-token",
+    "grant_ids": ["048198b2-af2a-45e1-a095-c2ee473f7aa7"]
+  }
+}
+```
+
+Use the existing TLS certificate and key, an available port and a separate
+owner-only token file under an absolute path. In a container, mount the token
+read-only and publish the issuer port to the intended receivers. The token
+uses the Library bearer grammar. Startup checks its value against the configured
+Library, Management and subscription pull worker tokens.
+
+Point the receiver at this HTTPS origin using a name covered by the certificate.
+Its issuer bearer authorizes `PeerService/Identify` for the source's
+`trove` application and `workspace_id`. For `PrivatePage` and `PrivateAck`
+it must also present the listed grant's normal account capability. Each page
+and acknowledgment uses the source database's current grant, scope, resource
+and binding checks. Acknowledgment updates the issuing Owner's progress for
+that receiver. These three RPCs are the entire issuer interface. An empty
+`grant_ids` array serves Identify alone.
+
+Use the existing `trove-nas --config <path> run` command. Restart to change the
+configured IDs or ingress token. A grant revocation takes effect on the next
+account request. To restore the original listeners, stop the role normally,
+remove `account_pull_issuer` (or set it to `null`), and run it again against the
+same role root and PostgreSQL database.
+
 ## Optional remote management
 
 Set `management_token_file` to a separate absolute owner-only file path to
@@ -291,7 +328,7 @@ are not durable receipts. The supervision wait and timer end before cleanup;
 after resource drainage, close exports a final snapshot before draining logging.
 
 SIGINT/SIGTERM are installed before startup. Shutdown stops receiver admission,
-cancels and awaits any owned receipt transfer, joins all three servers and
+cancels and awaits any owned receipt transfer, joins every configured listener and
 management, drains ingest/plugins, then closes Owner,
 ManagedFiles, the extra platform pool and logging before releasing the root
 lock. Runtime failures are combined with cleanup failures while retaining the

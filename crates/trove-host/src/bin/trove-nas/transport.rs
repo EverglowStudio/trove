@@ -1,7 +1,10 @@
 #[path = "health.rs"]
 mod health;
+#[path = "account_pull_issuer.rs"]
+pub(super) mod issuer;
 use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::host_support::{Error, Result};
+use futures::{StreamExt, stream::FuturesUnordered};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tracing::instrument::WithSubscriber;
@@ -64,6 +67,7 @@ pub struct Lan {
     pub volume: super::config::volume::Volume,
     pub workspace_id: String,
     pub config: weft_core::lan::LanConfig,
+    pub account_pull_issuer: Option<issuer::Endpoint>,
     pub management_authorizer: Option<Authorizer>,
     pub account_private: weft_account_private::Authorizer,
     pub pull: Option<Arc<trove_host::subscription_pull::Receiver>>,
@@ -84,6 +88,15 @@ impl Transport {
         lan: Lan,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Self> {
+        let platform_stop = weft_core::CancellationToken::new();
+        let issuer = match lan.account_pull_issuer {
+            Some(issuer) => Some(
+                issuer
+                    .bind(owner.clone(), &lan.workspace_id, platform_stop.clone())
+                    .await?,
+            ),
+            None => None,
+        };
         let router = trove_host::platform_router(owner.clone(), false, lan.account_private);
         let router = match lan.receiver {
             Some(receiver) => receiver.register(router),
@@ -142,7 +155,8 @@ impl Transport {
                 .local_addr()
                 .map_err(|e| Error::io("read TLS listen address", e))?,
         };
-        let platform_stop = weft_core::CancellationToken::new();
+        let issuer_task =
+            issuer.map(|serve| tokio::spawn(serve.with_subscriber(logging.dispatch())));
         let health_task = tokio::spawn(health::serve(
             health,
             management.clone(),
@@ -172,42 +186,23 @@ impl Transport {
             .with_subscriber(logging.dispatch()),
         );
         let task = tokio::spawn(async move {
-            let local = weft_core::task::Owned::observe(
-                async move {
-                    local_task
-                        .await?
-                        .map_err(|e| Error::io("management UDS server", e))
-                },
-                Error::task_lost,
-            );
-            let platform = weft_core::task::Owned::observe(
-                async move {
-                    platform_task
-                        .await?
-                        .map_err(|e| Error::io("platform UDS server", e))
-                },
-                Error::task_lost,
-            );
-            let lan = weft_core::task::Owned::observe(
-                async move { lan_task.await?.map_err(|e| Error::io("TLS server", e)) },
-                Error::task_lost,
-            );
-            let health = weft_core::task::Owned::observe(
-                async move {
-                    health_task
-                        .await?
-                        .map_err(|e| Error::io("NAS health server", e))
-                },
-                Error::task_lost,
-            );
+            let join = |name, task: tokio::task::JoinHandle<std::io::Result<()>>| async move {
+                task.await?.map_err(|e| Error::io(name, e))
+            };
+            let mut servers = FuturesUnordered::from_iter([
+                join("management UDS server", local_task),
+                join("platform UDS server", platform_task),
+                join("TLS server", lan_task),
+                join("NAS health server", health_task),
+            ]);
+            if let Some(task) = issuer_task {
+                servers.push(join("account pull issuer TLS server", task));
+            }
             let first = tokio::select! {
-                result = health.clone() => Some(result),
-                result = local.clone() => Some(result),
-                result = platform.clone() => Some(result),
-                result = lan.clone() => Some(result),
+                result = servers.next() => result,
                 _ = stop.cancelled() => None,
             };
-            let result = match first {
+            let mut result = match first {
                 Some(Err(error)) => Err(error),
                 Some(Ok(())) if !stop.is_cancelled() => {
                     Err(Error::Invalid("NAS listener stopped unexpectedly"))
@@ -217,11 +212,10 @@ impl Transport {
             stop.cancel();
             platform_stop.cancel();
             // Never drop a losing JoinHandle: every accepted request drains before DB/CAS.
-            let (local, platform, lan, health) = tokio::join!(local, platform, lan, health);
-            Error::combine(
-                result,
-                Error::combine(local, Error::combine(platform, Error::combine(lan, health))),
-            )
+            while let Some(closed) = servers.next().await {
+                result = Error::combine(result, closed);
+            }
+            result
         });
         Ok(Self {
             endpoints,

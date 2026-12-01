@@ -35,6 +35,7 @@ pub struct Config {
     pub retention: Option<super::retention::Config>,
     pub execution: Option<execution::Config>,
     pub writeback: Option<crate::writeback::config::ReceiverConfig>,
+    pub account_pull_issuer: Option<super::transport::issuer::Config>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -56,6 +57,7 @@ pub struct Lan {
     pub config: weft_core::lan::LanConfig,
     pub management_authorizer: Option<trove_management::rpc::Authorizer>,
     pub(super) pull: Option<PullPeer>,
+    pub(super) account_pull_issuer: Option<super::transport::issuer::Endpoint>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -148,6 +150,9 @@ impl Config {
         if let Some(retention) = &self.retention {
             retention.validate(&self.workspace_id)?;
         }
+        if let Some(issuer) = &self.account_pull_issuer {
+            issuer.validate()?;
+        }
         if let Some(execution) = &self.execution {
             execution.validate(&self.workspace_id)?;
         }
@@ -228,11 +233,25 @@ impl Config {
         // Private account RPCs and optional controls share this same token load.
         // A transport bearer alone does not grant access to account data.
         let authorize = super::retention::authorizer(&token);
+        let account_pull_issuer = self
+            .account_pull_issuer
+            .as_ref()
+            .map(|issuer| {
+                issuer.load(
+                    &cert,
+                    &key,
+                    &token,
+                    management_token.as_deref(),
+                    pull.as_ref().map(|peer| peer.token.as_str()),
+                )
+            })
+            .transpose()?;
         Ok((
             Lan {
                 config: lan,
                 management_authorizer,
                 pull,
+                account_pull_issuer,
             },
             authorize,
         ))

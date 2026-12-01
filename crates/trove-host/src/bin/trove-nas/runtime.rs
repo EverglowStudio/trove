@@ -458,6 +458,7 @@ impl Services {
                         health_listen: config.health_listen,
                         volume: config.volume.clone(),
                         config: lan.config.with_files(file_store),
+                        account_pull_issuer: lan.account_pull_issuer,
                         management_authorizer: lan.management_authorizer,
                         account_private: control_authorizer,
                         pull: lan
