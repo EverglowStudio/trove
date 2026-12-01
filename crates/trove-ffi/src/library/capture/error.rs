@@ -107,6 +107,7 @@ fn management(error: &trove_management::Error, out: &mut Vec<CaptureFailure>) {
         E::BrowserCredential(_) => push(out, Kind::InvalidArgument),
         E::CredentialUnavailable(_) => push(out, Kind::FailedPrecondition),
         E::Private(error) => private(error, out),
+        E::PrivatePull(status) => push(out, code(*status)),
         E::PrivateWake(error) | E::Catalog(error) => rpc(error, out),
         E::LogCursorExpired => push(out, Kind::OutOfRange),
         E::LogCorrupt => push(out, Kind::DataLoss),

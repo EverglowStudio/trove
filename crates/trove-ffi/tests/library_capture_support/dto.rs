@@ -427,6 +427,14 @@ fn current_management_variants_keep_public_categories() {
             CaptureErrorKind::FailedPrecondition,
         ),
         (
+            E::PrivatePull(ErrorCode::PermissionDenied),
+            CaptureErrorKind::PermissionDenied,
+        ),
+        (
+            E::PrivatePull(ErrorCode::Unavailable),
+            CaptureErrorKind::Unavailable,
+        ),
+        (
             E::PrivateWake(Arc::new(ConnectError::new(
                 ErrorCode::Unavailable,
                 "private invalidation diagnostic",
