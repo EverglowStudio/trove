@@ -293,6 +293,7 @@ impl<'a> Node<'a> {
                 })),
                 Error::Catalog(_) => Leaf(Cause::plain("management.subscription.catalog")),
                 Error::PrivateWake(_) => Leaf(Cause::plain("management.private.wake_after_commit")),
+                Error::PrivatePull(_) => Leaf(Cause::plain("management.private.pull")),
                 Error::Private(error) => Leaf(Cause::plain(match error {
                     weft_account_private::PrivateError::Invalid => "management.private.invalid",
                     weft_account_private::PrivateError::Capacity => "management.private.capacity",

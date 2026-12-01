@@ -14,6 +14,8 @@ pub enum Error {
     CredentialUnavailable(#[from] crate::account_private::CredentialUnavailable),
     #[error(transparent)]
     Private(#[from] weft_account_private::PrivateError),
+    #[error("account-private pull failed")]
+    PrivatePull(connectrpc::ErrorCode),
     #[error("catalog subscription operation failed")]
     Catalog(#[source] Arc<weft_core::ConnectError>),
     #[error("private state committed but owner invalidation failed")]
@@ -223,6 +225,7 @@ impl Error {
             Self::BrowserCredential(_) => C::InvalidArgument,
             Self::CredentialUnavailable(_) => C::FailedPrecondition,
             Self::PrivateWake(error) | Self::Catalog(error) => error.code,
+            Self::PrivatePull(code) => *code,
             Self::Private(error) => match error {
                 weft_account_private::PrivateError::Invalid => C::InvalidArgument,
                 weft_account_private::PrivateError::Capacity => C::ResourceExhausted,

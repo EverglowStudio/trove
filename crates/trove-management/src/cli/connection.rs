@@ -17,7 +17,6 @@ pub(super) const LOCAL_ONLY: Failure =
 pub(super) struct Connection {
     #[arg(
         long,
-        required_unless_present = "remote",
         conflicts_with = "remote",
         help = "宿主私有 Unix socket；catalog 使用 platform.sock，管理命令使用 management.sock"
     )]
@@ -49,6 +48,10 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub fn specified(&self) -> bool {
+        self.socket.is_some() || self.remote.is_some()
+    }
+
     pub fn local_socket(&self) -> Result<&Path, Failure> {
         self.socket.as_deref().ok_or(LOCAL_ONLY)
     }
@@ -115,7 +118,6 @@ fn read_file(path: &Path, limit: u64, private: bool) -> Result<String, Failure> 
 mod tests {
     use super::*;
     use crate::cli::{Cli, run};
-    use clap::Parser;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]

@@ -11,6 +11,7 @@ pub(crate) mod jobs;
 mod named_uuid;
 mod operations;
 mod private_admin;
+mod private_pull;
 mod schema;
 mod session;
 pub(crate) mod subscriptions;
@@ -53,6 +54,7 @@ pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
+    pull_receiver: std::sync::Arc<private_pull::Receiver>,
     pub(crate) operations: Option<HostPaths>,
     job_budget: JobBudget,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -96,6 +98,7 @@ impl ManagementStore {
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
             owner: None,
+            pull_receiver: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
@@ -130,6 +133,7 @@ impl ManagementStore {
     ) -> Result<Self> {
         let this = Self {
             owner: None,
+            pull_receiver: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),

@@ -164,11 +164,16 @@ trove --socket SOCKET credential restore ACCOUNT_UUID --expected-revision REV --
 ```
 
 `issue` reads `GrantRequest { account_id, peer_id }` and writes its capability only
-to a newly created 0600 file. `accept` reads the full
+to a newly created 0600 file. The grant binds the issuing Owner, peer, exact
+Account identity and `credentials` resource. A holder on the authorized transport
+can read, send and acknowledge credential states through `PrivatePage`,
+`PrivateReceive` and `PrivateAck`. `accept` reads the full
 [`AcceptBinding`](src/account_private.rs): explicit shared Account identity/local
 settings, stable binding UUID, actual Library `pair_space`/`pairing_id`, pinned
-remote node, issued grant and both expected revisions. New Accounts start
-Bootstrapping until the authorized initial pull completes. Private input is
+remote node, issued grant and both expected revisions. The receiving Owner
+creates a new Account as Bootstrapping in the same transaction that verifies
+the enabled Library Pair. A failed admission rolls back the Account. The
+authorized initial pull completes Bootstrap. Private input is
 bounded to 64 KiB; omit `--input` to use private stdin. Input files must be regular
 files without group/other permissions. Resolve/Restore read complete context JSON
 from private stdin. Capabilities and payloads never enter CLI diagnostics.
@@ -178,7 +183,97 @@ sync state/counts. Saved/Ready means local material is available. Pending means
 authorized peers have not durably confirmed the current state; Synchronized
 requires those confirmations. No configured members means LocalOnly. None of
 these states proves site authentication or paid access. Each Management consumes
-its local admitted projection; synchronization uses the existing Weft Pair/Owner.
+its local admitted projection.
+
+### One-way credential pull
+
+Issue on the source's local Management UDS with the exact Account UUID and the
+receiving Owner as `peer_id`. Keep the original request and its issuing receipt
+together. The source grant binds the Account and its `credentials` resource.
+The direction restriction comes from the dedicated authenticated HTTPS source
+endpoint, which permits Identify, PrivatePage and PrivateAck. A source exposing
+only the original Library endpoint needs the dedicated endpoint for this mode.
+
+On the receiving host, feed the following structure to
+`trove --socket "$DEST_MGMT" credential private accept` on private stdin.
+The two Owner IDs must be distinct. Copy provider and remote ID from the
+source's registered Account. Select the local label and enabled flag explicitly.
+
+```json
+{
+  "account_pull_only": {
+    "account": {
+      "command_id": "<command UUID>", "account_id": "<account UUID>",
+      "provider": "<provider>", "remote_id": "<remote ID>",
+      "label": "<local label>", "enabled": true, "expected_account_revision": 0
+    },
+    "binding_id": "<binding UUID>",
+    "destination_node": "owner-<destination UUID>", "destination_workspace": "<destination workspace>",
+    "source_node": "owner-<source UUID>", "source_workspace": "<source workspace>",
+    "issuance": {
+      "request": {"account_id": "<account UUID>", "peer_id": "owner-<destination UUID>"},
+      "provider": "<provider>", "remote_id": "<remote ID>",
+      "receipt": {"grant_id": "<issued UUID>", "audience": "owner-<source UUID>", "revision": 1, "token": "<issued token>"}
+    },
+    "expected_binding_revision": 0
+  }
+}
+```
+
+Local admission creates the Account in Bootstrap and provisions the independent
+pull relation in one transaction. The receipt contains `binding_id`,
+`binding_revision` and `account_revision`. Exact admission replay returns the
+same revisions. Normal Pair restoration only uses its own registered Pairs.
+The receiving host can register up to two source Clients by Owner, each with its
+own HTTPS certificate and dedicated transport token.
+
+Run the CLI on the destination with `trove credential private sync`. Omit
+`--input` or pass `--input -` to read private stdin. `--input PRIVATE_FILE`
+accepts an owner-private regular file. The five required fields are
+
+```json
+{
+  "management_socket": "<absolute path to destination management.sock>",
+  "binding_id": "<binding UUID>", "expected_revision": 1,
+  "destination_node": "owner-<destination UUID>", "destination_workspace": "<destination workspace>"
+}
+```
+
+Each pull checks the actual local Owner and workspace, resolves the persisted
+source Owner and verifies its Identify response for the bound source workspace
+before sending the account capability. The first page starts without a cursor.
+Each request admits one resource. A source ACK follows the destination commit.
+The source can supersede an entry before confirming it, in which case the CLI
+drives another page. The same protocol handles updates, conflicts and tombstones.
+
+Success writes one JSON line to stdout. `state` is `confirmed` with
+`confirmed: 1` for a current source ACK, or `idle` with `confirmed: 0` on
+an empty poll. `applied` holds the last committed credentials entry's
+`epoch`, `position` and `digest` (or `null` before one is available).
+An empty replay retains that entry. `through` carries the page's scan cursor
+and can advance beyond the credentials position.
+
+For an independent read on the issuer, run
+`trove --socket "$SOURCE_MGMT" credential private ack-status` with the
+original `{"account_id":"<UUID>","peer_id":"owner-<destination UUID>"}`
+on stdin. It returns the issuing `owner` and the single matching public
+`progress` row. Match `scope`, `peer_id`, `resource` and `status: "synced"`,
+then compare `acknowledged` and `acknowledged_digest` with the receiving
+`applied` entry. Source hosts running the original issue command support its
+four-field grant receipt. The separate per-member status command requires the
+updated source Management service and CLI.
+
+`--watch` polls every two seconds after success. Transient errors and
+superseded entries back off from 250 ms up to ten seconds. A one-shot run
+returns `conflict` after eight consecutive superseded pages. Sync failures
+exit nonzero and write only `{"state":"failed","code":"<code>"}` to stderr.
+Watch retries use `"state":"retrying"`. The public codes are `invalid_input`,
+`permission_denied`, `conflict`, `unavailable`, `deadline_exceeded`,
+`failed_precondition`, `not_found`, `unsupported`, `invalid_receipt`,
+`interrupted` and `internal`. SIGINT and SIGTERM stop the watch.
+To revoke the receiving relation, feed the four sync fields after
+`management_socket` to `trove --socket "$DEST_MGMT" credential private revoke-pull`.
+Source grant revocation uses the original `credential private revoke` command.
 
 ## Explicit browser credential refresh
 

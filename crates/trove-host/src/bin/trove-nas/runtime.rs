@@ -299,6 +299,7 @@ impl Services {
         let routes = weft_route::attach_routes(owner, engine, config.provider_capacity).await?;
         let mut store = ManagementStore::open(platform).await?;
         store.attach_owner(owner);
+        store.bind_private_pull_workspace(&config.workspace_id)?;
         store.attach_host_operations(layout.root.join("logs"), layout.root.join("cas"));
         self.management = Some(Management::new_with_download_admission(
             store,

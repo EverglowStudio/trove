@@ -10,6 +10,8 @@ mod layout;
 mod operations;
 #[path = "../src/bin/trove-nas-mount/pair.rs"]
 mod pair;
+#[path = "nas_management_auth_support/private_pull.rs"]
+mod private_pull;
 #[path = "../src/bin/trove-nas/retention.rs"]
 mod retention;
 #[path = "../src/bin/trove-nas/runtime.rs"]

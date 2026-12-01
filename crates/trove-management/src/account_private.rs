@@ -160,6 +160,73 @@ pub struct AcceptBinding {
     pub enabled: bool,
 }
 
+/// The issuer's local management request, observed Account identity, and its
+/// corresponding receipt. Only the receiver's local administrator admits this.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Issuance {
+    pub request: GrantRequest,
+    pub provider: String,
+    pub remote_id: String,
+    pub receipt: GrantReceipt,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptPull {
+    pub account: AccountPrivateBinding,
+    pub binding_id: String,
+    pub destination_node: String,
+    pub destination_workspace: String,
+    pub source_node: String,
+    pub source_workspace: String,
+    pub issuance: Issuance,
+    pub expected_binding_revision: u64,
+}
+
+// The explicit wrapper keeps a pull-only admission outside the grammar of
+// the frozen Library Pair server, including when both speak the same RPC.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Admission {
+    Pull { account_pull_only: AcceptPull },
+    Library(AcceptBinding),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullKey {
+    pub binding_id: String,
+    pub expected_revision: u64,
+    pub destination_node: String,
+    pub destination_workspace: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullReceipt {
+    pub confirmed: u32,
+    pub has_more: bool,
+    pub through: weft_account_private::PrivateCursor,
+    pub applied: Option<AppliedCredential>,
+}
+
+/// Public issuer evidence for one authorized peer and the credentials resource.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerAck {
+    pub owner: String,
+    pub progress: PrivateProgress,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedCredential {
+    pub epoch: String,
+    pub position: u64,
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindingReceipt {

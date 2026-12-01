@@ -5,6 +5,8 @@ mod browser_provider;
 mod browser_rules;
 #[path = "process_contract/ordinary.rs"]
 mod ordinary;
+#[path = "process_contract/private_admission.rs"]
+mod private_admission;
 #[path = "subscription_runs/mod.rs"]
 mod subscription_runs;
 mod support;
@@ -1390,6 +1392,18 @@ async fn ordinary_authorizer_cannot_issue_accept_or_revoke_private_configuration
                 grant_id: "synthetic-invalid-id".into(),
                 ..Default::default()
             })
+            .await
+            .unwrap_err(),
+        client
+            .sync_private_pull(PrivateAccountInput::default())
+            .await
+            .unwrap_err(),
+        client
+            .revoke_private_pull(PrivateAccountInput::default())
+            .await
+            .unwrap_err(),
+        client
+            .private_ack_status(PrivateAccountInput::default())
             .await
             .unwrap_err(),
         client

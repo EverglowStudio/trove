@@ -241,9 +241,57 @@ impl ManagementService for Rpc {
         PrivateAccountInput,
         PrivateAccountOutput,
         |m: Arc<Management>, r: PrivateAccountInput| async move {
+            use crate::account_private::{Admission, decode};
+            let receipt = match decode(&r.private_json)? {
+                Admission::Library(input) => m.store.accept_private_binding(input).await?,
+                Admission::Pull { account_pull_only } => {
+                    m.store.accept_private_pull(account_pull_only).await?
+                }
+            };
+            Ok(PrivateAccountOutput {
+                private_json: crate::account_private::encode(&receipt)?,
+                ..Default::default()
+            })
+        }
+    );
+    local_admin_unary!(
+        sync_private_pull,
+        PrivateAccountInput,
+        PrivateAccountOutput,
+        |m: Arc<Management>, r: PrivateAccountInput| async move {
             let receipt = m
                 .store
-                .accept_private_binding(crate::account_private::decode(&r.private_json)?)
+                .sync_private_pull(crate::account_private::decode(&r.private_json)?)
+                .await?;
+            Ok(PrivateAccountOutput {
+                private_json: crate::account_private::encode(&receipt)?,
+                ..Default::default()
+            })
+        }
+    );
+    local_admin_unary!(
+        revoke_private_pull,
+        PrivateAccountInput,
+        PrivateAccountOutput,
+        |m: Arc<Management>, r: PrivateAccountInput| async move {
+            let revision = m
+                .store
+                .revoke_private_pull(crate::account_private::decode(&r.private_json)?)
+                .await?;
+            Ok(PrivateAccountOutput {
+                private_json: crate::account_private::encode(&revision)?,
+                ..Default::default()
+            })
+        }
+    );
+    local_admin_unary!(
+        private_ack_status,
+        PrivateAccountInput,
+        PrivateAccountOutput,
+        |m: Arc<Management>, r: PrivateAccountInput| async move {
+            let receipt = m
+                .store
+                .private_ack_status(crate::account_private::decode(&r.private_json)?)
                 .await?;
             Ok(PrivateAccountOutput {
                 private_json: crate::account_private::encode(&receipt)?,

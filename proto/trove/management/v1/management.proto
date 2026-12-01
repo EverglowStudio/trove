@@ -700,6 +700,11 @@ service ManagementService {
   rpc CredentialState(AccountKey) returns (CredentialStatus);
   rpc IssuePrivateGrant(PrivateAccountInput) returns (PrivateAccountOutput);
   rpc AcceptPrivateBinding(PrivateAccountInput) returns (PrivateAccountOutput);
+  // Receiver-local operations on an admitted account-only relationship.
+  rpc SyncPrivatePull(PrivateAccountInput) returns (PrivateAccountOutput);
+  rpc RevokePrivatePull(PrivateAccountInput) returns (PrivateAccountOutput);
+  // Issuer-local public progress for a single account and authorized peer.
+  rpc PrivateAckStatus(PrivateAccountInput) returns (PrivateAccountOutput);
   rpc RevokePrivateGrant(PrivateGrantKey) returns (Empty);
   rpc PutBrowserWatchBinding(PutBrowserWatchBindingRequest) returns (BrowserWatchBindingRecord);
   rpc ListBrowserWatchBindings(Empty) returns (BrowserWatchBindings);

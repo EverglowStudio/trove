@@ -15,6 +15,8 @@ mod catalog;
 mod connection;
 #[path = "cli/operations.rs"]
 mod operations;
+#[path = "cli/private_pull.rs"]
+mod private_pull;
 #[path = "cli/progress.rs"]
 mod progress;
 #[path = "cli/replies.rs"]
@@ -34,6 +36,36 @@ struct Cli {
     connection: connection::Connection,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        use clap::{CommandFactory, error::ErrorKind};
+        let cli = <Self as Parser>::try_parse_from(args)?;
+        let sync = matches!(
+            cli.command,
+            Command::Credential(CredentialCommand::Private(
+                PrivateCredentialCommand::Sync { .. }
+            ))
+        );
+        if sync && cli.connection.specified() {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "private sync reads its local management_socket from private input",
+            ));
+        }
+        if !sync && !cli.connection.specified() {
+            return Err(Self::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "one of --socket or --remote is required",
+            ));
+        }
+        Ok(cli)
+    }
 }
 
 #[derive(Subcommand)]
@@ -240,6 +272,23 @@ enum BrowserWatchCommand {
 }
 #[derive(Subcommand)]
 enum PrivateCredentialCommand {
+    #[command(about = "从签发端读取所选账号和接收成员的 credentials 持久确认")]
+    AckStatus {
+        #[arg(long)]
+        input: Option<PathBuf>,
+    },
+    #[command(about = "从目的机的真实本地 Management 拉取已接纳的 credentials；默认读取私有 stdin")]
+    Sync {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        watch: bool,
+    },
+    #[command(about = "撤销目的端的单向账号接纳；从私有 stdin 读取关系及修订")]
+    RevokePull {
+        #[arg(long)]
+        input: Option<PathBuf>,
+    },
     #[command(about = "读取 GrantRequest；能力输出到新建的 0600 文件，不输出到终端")]
     Issue {
         #[arg(long)]
@@ -247,7 +296,7 @@ enum PrivateCredentialCommand {
         #[arg(long)]
         output: PathBuf,
     },
-    #[command(about = "读取完整 AcceptBinding；同一事务接纳 UUID/身份并开始 Bootstrap")]
+    #[command(about = "读取本地接纳配置，在同一事务登记账号、关系并开始 Bootstrap")]
     Accept {
         #[arg(long)]
         input: Option<PathBuf>,
@@ -380,6 +429,7 @@ enum LogCommand {
 }
 #[derive(Debug)]
 enum Failure {
+    Sync(private_pull::Problem),
     Browser(trove_management::browser_credentials::Error),
     Local(&'static str),
     Remote(connectrpc::ConnectError),
@@ -410,7 +460,15 @@ fn private_input(path: Option<&std::path::Path>) -> Result<Vec<u8>, Failure> {
     let Some(path) = path else {
         return stdin_bytes(64 * 1024);
     };
-    let file = std::fs::File::open(path).map_err(|_| Failure::Local("无法读取私有输入文件"))?;
+    use rustix::fs::{Mode, OFlags, open};
+    let file = std::fs::File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| Failure::Local("无法读取私有输入文件"))?,
+    );
     let metadata = file
         .metadata()
         .map_err(|_| Failure::Local("无法检查私有输入文件"))?;
@@ -495,7 +553,7 @@ fn output(value: &impl serde::Serialize) -> Result<(), Failure> {
     writeln!(stdout).map_err(|_| Failure::Local("无法输出结果"))
 }
 pub async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -506,6 +564,7 @@ pub async fn main() -> ExitCode {
 }
 fn report_failure(error: &Failure) {
     match error {
+        Failure::Sync(problem) => problem.report(),
         Failure::Browser(error) => browser_credentials::report(error),
         Failure::Cleanup { cause, cleanup } => {
             eprintln!("primary:");
@@ -535,6 +594,12 @@ fn report_failure(error: &Failure) {
 }
 async fn run(cli: Cli) -> Result<(), Failure> {
     match cli.command {
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Sync {
+            input,
+            watch,
+        })) => private_pull::run(input.as_deref(), watch)
+            .await
+            .map_err(Failure::Sync),
         Command::Catalog(args) => {
             catalog::run(cli.connection.local_socket()?.to_owned(), args).await
         }
@@ -932,6 +997,44 @@ where
                 .and_then(|_| file.sync_all())
                 .map_err(|_| Failure::Local("无法保存私有能力文件"))?;
             Ok(())
+        }
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Sync {
+            ..
+        })) => {
+            unreachable!("private sync uses the receiver's local socket")
+        }
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::RevokePull {
+            input,
+        })) => {
+            let reply = client
+                .revoke_private_pull(PrivateAccountInput {
+                    private_json: private_input(input.as_deref())?,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            let revision: u64 = serde_json::from_slice(&reply.private_json)
+                .map_err(|_| Failure::Local("撤销回执无效"))?;
+            output(&serde_json::json!({"binding_revision":revision}))
+        }
+        Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::AckStatus {
+            input,
+        })) => {
+            let bytes =
+                private_input(input.as_deref().filter(|p| *p != std::path::Path::new("-")))?;
+            let request = serde_json::from_slice(&bytes)
+                .map_err(|_| Failure::Sync(private_pull::Problem::InvalidInput))?;
+            let reply = client
+                .private_ack_status(PrivateAccountInput {
+                    private_json: bytes,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| Failure::Sync(private_pull::Problem::rpc(e)))?
+                .into_owned();
+            let receipt = private_pull::issuer_receipt(&reply.private_json, &request)
+                .map_err(Failure::Sync)?;
+            output(&receipt)
         }
         Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Accept {
             input,
