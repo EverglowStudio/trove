@@ -31,6 +31,7 @@ use weft_storage::{
 };
 
 mod crash;
+mod publication;
 
 const WORKSPACE: &str = "expired-member-reclamation";
 const WAIT: Duration = Duration::from_secs(45);
@@ -484,6 +485,7 @@ async fn exercise(root: &Path, url: &str, backend: &str) {
         i128::from(available_after) - i128::from(available_before),
         first_receipt.allocated_bytes(false)
     );
+    Box::pin(publication::exercise(&node, root, &workspace, backend)).await;
     node.close().await;
 }
 
