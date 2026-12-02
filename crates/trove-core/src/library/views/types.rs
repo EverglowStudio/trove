@@ -134,6 +134,11 @@ pub enum Grouping {
     Relation {
         steps: Vec<DateRelationStep>,
     },
+    /// Group by a related Item's identity and render a name from that exact Item.
+    NamedRelation {
+        steps: Vec<DateRelationStep>,
+        name: NameTemplate,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

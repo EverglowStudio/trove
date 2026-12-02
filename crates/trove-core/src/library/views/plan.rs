@@ -371,6 +371,12 @@ fn validate_node(
                 Grouping::Calendar { .. } => {}
                 Grouping::Property { path, .. } if !path.is_empty() && path.len() <= 32 => {}
                 Grouping::Relation { steps } if !steps.is_empty() && steps.len() <= 4 => {}
+                Grouping::NamedRelation { steps, name }
+                    if !steps.is_empty() && steps.len() <= 4 =>
+                {
+                    super::readable_names::validate_template(name)?;
+                    name.render(&names::NameFacts::default())?;
+                }
                 _ => return Err(invalid("invalid group selector")),
             }
             validate_node(next, depth + 1, ids)?;

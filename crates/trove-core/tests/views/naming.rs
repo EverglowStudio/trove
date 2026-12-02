@@ -2,6 +2,218 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[tokio::test]
+async fn saved_date_type_exposes_each_binding_on_its_own_shanghai_import_day() {
+    boxed_fixture(saved_members_fixture).await;
+}
+
+async fn saved_members_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("saved-members.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "saved-members");
+    initialize(&library).await;
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let definition = presets::date_type_with_providers(&test_providers());
+    let query = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let view = saved
+        .create("date-type".into(), None, definition.clone(), query, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+
+    let initial = library
+        .apply(
+            "work-and-file".into(),
+            None,
+            vec![
+                item(
+                    "Old source message",
+                    fact_properties(&Facts {
+                        source: Some(source("fixture-work")),
+                        times: vec![publication("2020-02-01")],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                    vec![WORK_TYPE.into()],
+                    "work",
+                ),
+                composite::file(),
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+
+    for (id, time, file, kind) in [
+        (
+            "early",
+            "2026-05-31T15:59:59Z",
+            "early.mp4",
+            MediaKind::Video,
+        ),
+        (
+            "video",
+            "2026-06-01T15:59:59Z",
+            "clip.mp4",
+            MediaKind::Video,
+        ),
+        (
+            "document",
+            "2026-06-01T16:00:01Z",
+            "note.pdf",
+            MediaKind::Document,
+        ),
+    ] {
+        let source = SourceFacts {
+            provider: Some("stream".into()),
+            key: id.into(),
+        };
+        let media = MediaFacts {
+            kind,
+            mime: None,
+            role: MediaRole::Primary,
+            display_unit_ref: None,
+            page_ordinal: None,
+        };
+        let properties = fact_properties(&Facts {
+            source: Some(source.clone()),
+            times: vec![normalize_time(
+                TimeField::LatestImport,
+                Some(TimeInput::Text(time.into())),
+                FactOrigin {
+                    source_key: id.into(),
+                    field: "imported_at".into(),
+                },
+                None,
+            )],
+            media: Some(media.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let artifact = library
+            .apply(
+                format!("member-{id}"),
+                None,
+                vec![item(
+                    file,
+                    properties,
+                    vec!["fixture:artifact".into()],
+                    "media",
+                )],
+            )
+            .await
+            .unwrap()
+            .created_items["media"]
+            .clone();
+        library
+            .apply(
+                format!("binding-{id}"),
+                None,
+                vec![
+                    link(
+                        "work",
+                        &initial["work"],
+                        &artifact,
+                        presets::ARTIFACT_RELATION,
+                        ItemProperties::new(),
+                    ),
+                    link(
+                        "file",
+                        &artifact,
+                        &initial["file"],
+                        presets::FILE_RELATION,
+                        fact_properties(&Facts {
+                            source: Some(source),
+                            media: Some(media),
+                            presentation: Some(PresentationFacts {
+                                original_name: Some(file.into()),
+                                collection: Some("素材组".into()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    let plan = saved.open(view.clone()).await.unwrap();
+    let list = |directory| ViewPageRequest {
+        view: definition.identity.clone(),
+        directory,
+        generation: Some(plan.generation.clone()),
+        after: String::new(),
+        limit: 8,
+    };
+    let days = saved
+        .page(view.clone(), list(plan.root.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        days.entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["2026-06-02", "2026-06-01"],
+    );
+    let mut members = BTreeSet::new();
+    for (day, kind, name) in [
+        (&days.entries[0], "other", "st.素材组 note.pdf"),
+        (&days.entries[1], "video", "st.素材组 clip.mp4"),
+    ] {
+        let types = saved
+            .page(view.clone(), list(directory(day)))
+            .await
+            .unwrap();
+        let folder = directory(
+            types
+                .entries
+                .iter()
+                .find(|entry| entry.name == kind)
+                .unwrap(),
+        );
+        let found = saved
+            .lookup(
+                view.clone(),
+                ViewLookupRequest {
+                    view: definition.identity.clone(),
+                    directory: folder.clone(),
+                    generation: plan.generation.clone(),
+                    name: name.into(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let page = saved.page(view.clone(), list(folder)).await.unwrap();
+        assert_eq!(page.entries, vec![found.clone()]);
+        let EntryIdentity::Representation {
+            work,
+            artifact,
+            file,
+            ..
+        } = found.identity
+        else {
+            panic!("date type must use the selected media binding");
+        };
+        assert_eq!(work, initial["work"]);
+        assert_eq!(file, initial["file"]);
+        assert!(members.insert(artifact));
+        assert!(matches!(found.target, ViewTarget::File { item } if item.file.is_some()));
+    }
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn date_type_video_uses_binding_filename_and_identity_without_neighbor_source_labels() {
     boxed_fixture(date_type_video_names_fixture).await;
 }
@@ -48,14 +260,21 @@ async fn date_type_video_names_fixture() {
                     fact_properties(&Facts {
                         source: Some(provider("artifact")),
                         times: vec![normalize_time(
-                            TimeField::FirstImport,
+                            TimeField::LatestImport,
                             Some(TimeInput::Text("2026-06-01".into())),
                             FactOrigin {
                                 source_key: "artifact".into(),
-                                field: "first_imported_at".into(),
+                                field: "imported_at".into(),
                             },
                             None,
                         )],
+                        media: Some(MediaFacts {
+                            kind: MediaKind::Video,
+                            mime: None,
+                            role: MediaRole::Primary,
+                            display_unit_ref: None,
+                            page_ordinal: None,
+                        }),
                         ..Default::default()
                     })
                     .unwrap(),
@@ -144,11 +363,11 @@ async fn date_type_video_names_fixture() {
     );
     let mut duplicate_bindings = ["first", "second", "third"].map(|key| edges[key].clone());
     duplicate_bindings.sort();
-    let mut expected = ["clip.mp4", "clip (2).mp4", "clip (3).mp4"]
+    let mut expected = ["st clip.mp4", "st clip (2).mp4", "st clip (3).mp4"]
         .into_iter()
         .zip(duplicate_bindings)
         .collect::<BTreeMap<_, _>>();
-    expected.insert("unknown-file", edges["unknown"].clone());
+    expected.insert("st unknown-file", edges["unknown"].clone());
     // Resolve every filename before the video directory has been listed.
     let mut cold = BTreeMap::new();
     for (name, binding) in expected {

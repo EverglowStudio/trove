@@ -45,7 +45,7 @@ pub struct Fixture {
     pub root: String,
     pub old_file: ItemSummary,
     pub new_file: ItemSummary,
-    pub first_import_schema: String,
+    pub latest_import_schema: String,
 }
 
 impl Fixture {
@@ -57,17 +57,17 @@ impl Fixture {
             .into_iter()
             .find_map(|mutation| match mutation {
                 ItemMutation::Create { temp_id, title, .. }
-                    if title == TimeField::FirstImport.property() =>
+                    if title == TimeField::LatestImport.property() =>
                 {
                     Some(temp_id)
                 }
                 _ => None,
             })
-            .ok_or("first-import schema mutation missing")?;
-        let first_import_schema = installed
+            .ok_or("latest-import schema mutation missing")?;
+        let latest_import_schema = installed
             .created_items
             .get(&schema_key)
-            .ok_or("first-import schema receipt missing")?
+            .ok_or("latest-import schema receipt missing")?
             .clone();
         relations(
             &library,
@@ -196,7 +196,7 @@ impl Fixture {
             root,
             old_file: files.remove("old.bin").ok_or("old imported item absent")?,
             new_file: files.remove("new.bin").ok_or("new imported item absent")?,
-            first_import_schema,
+            latest_import_schema,
         })
     }
 }
@@ -262,25 +262,25 @@ pub async fn relations(library: &Library, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub fn facts(provider: &str, key: &str, first_import: bool) -> Result<ItemProperties> {
+pub fn facts(provider: &str, key: &str, imported: bool) -> Result<ItemProperties> {
     Ok(fact_properties(&Facts {
         source: Some(SourceFacts {
             provider: Some(provider.into()),
             key: key.into(),
         }),
         times: vec![normalize_time(
-            if first_import {
-                TimeField::FirstImport
+            if imported {
+                TimeField::LatestImport
             } else {
                 TimeField::Published
             },
             Some(TimeInput::Text(
-                if first_import { DAY } else { "2026-08-30" }.into(),
+                if imported { DAY } else { "2026-08-30" }.into(),
             )),
             FactOrigin {
                 source_key: key.into(),
-                field: if first_import {
-                    "first_imported_at"
+                field: if imported {
+                    "imported_at"
                 } else {
                     "published_at"
                 }
@@ -537,10 +537,13 @@ pub async fn entries(library: &Library, selection: &Selection) -> Result<Vec<Vie
 }
 
 pub fn work_entry<'a>(entries: &'a [ViewEntry], unit: &Unit) -> Result<&'a ViewEntry> {
-    let suffix = unit.work.replace('-', "");
     entries
         .iter()
-        .find(|entry| entry.name.ends_with(&suffix))
+        .find(|entry| {
+            matches!(&entry.identity, EntryIdentity::Directory { key }
+                if key.groups.iter().any(|group|
+                    matches!(&group.value, GroupValue::Item { id } if id == &unit.work)))
+        })
         .ok_or_else(|| "work entry missing".into())
 }
 

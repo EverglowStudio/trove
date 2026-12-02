@@ -108,6 +108,7 @@ pub async fn prepare(fixture: &Fixture) -> Result<Prepared> {
         layout: NativeViewLayout::SourceTree,
         creator_role: None,
         group_as_work_in_date_type: false,
+        date_source_label: None,
     }];
     let selection = fixture::select_with_providers(
         &fixture.library,

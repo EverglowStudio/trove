@@ -1,5 +1,5 @@
 //! Finite presentation tokens. Names do not identify queries or directories.
-use super::presets::ProviderViewSpec;
+use super::presets::{DateSourceLabel, ProviderViewSpec};
 use crate::library::catalog::facts::{
     MediaRole, PresentationFacts, TimeFact, TimePrecision, TimeValue, ZoneOrigin,
 };
@@ -37,7 +37,10 @@ pub enum NameToken {
     ProviderCode,
     /// Optional explicitly selected namespace label; absent without that proof.
     SourceLabel,
+    /// A short code and a source name drawn from this media's own facts.
+    DateSourceLabel,
     Publication,
+    DatePublication,
     OriginalName,
     /// The selected canonical File's content hash.
     FileHash,
@@ -99,7 +102,9 @@ impl NameTemplate {
                     provider_code_with(facts.provider.as_deref(), providers).to_owned()
                 }
                 NameToken::SourceLabel => facts.source_label.clone().unwrap_or_default(),
+                NameToken::DateSourceLabel => date_source_label(facts, providers),
                 NameToken::Publication => publication_name(facts.publication.as_ref()),
+                NameToken::DatePublication => date_publication_name(facts.publication.as_ref()),
                 NameToken::OriginalName => original_name(facts),
                 NameToken::FileHash => facts.file_hash.clone().unwrap_or_default(),
                 NameToken::WorkLeaf => work_leaf(facts),
@@ -132,6 +137,80 @@ pub fn provider_code_with<'a>(
         Some("local") => "lc",
         Some(other) => other,
         None => "unknown-source",
+    }
+}
+
+fn date_source_label(facts: &NameFacts, providers: &[ProviderViewSpec]) -> String {
+    let provider = facts.provider.as_deref();
+    let local = DateSourceLabel {
+        code: None,
+        separator: Some(".".into()),
+        max_chars: 18,
+    };
+    let default = DateSourceLabel {
+        code: None,
+        separator: Some(" ".into()),
+        max_chars: 24,
+    };
+    let rule = providers
+        .iter()
+        .find(|spec| Some(spec.id.as_str()) == provider)
+        .and_then(|spec| spec.date_source_label.as_ref())
+        .unwrap_or(if provider == Some("local") {
+            &local
+        } else {
+            &default
+        });
+    let max = usize::from(rule.max_chars);
+    let code = rule
+        .code
+        .as_deref()
+        .unwrap_or_else(|| provider_code_with(provider, providers));
+    let Some(separator) = rule.separator.as_deref() else {
+        return shorten_source(code, max);
+    };
+    let Some(source) = facts
+        .source_label
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return shorten_source(code, max);
+    };
+    let source = shorten_source(source, max);
+    shorten_source(&format!("{code}{separator}{source}"), max)
+}
+
+fn shorten_source(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    let mut cleaned = trimmed.replace(|ch: char| ch == '/' || ch == '\\' || ch.is_control(), "_");
+    if matches!(cleaned.as_str(), "" | "." | "..") {
+        cleaned = "_".into();
+    }
+    if cleaned == trimmed && cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let hash = blake3::hash(value.as_bytes()).to_hex();
+    if max_chars <= 9 {
+        return hash[..max_chars].into();
+    }
+    let prefix: String = cleaned.chars().take(max_chars - 9).collect();
+    format!("{prefix}~{}", &hash[..8])
+}
+
+fn date_publication_name(fact: Option<&TimeFact>) -> String {
+    if let Some(fact) = fact
+        && let TimeValue::LocalDateTime { components } = &fact.value
+        && let Some(date) =
+            NaiveDate::from_ymd_opt(components.year, components.month, components.day)
+        && let Some(time) = date.and_hms_opt(components.hour, components.minute, components.second)
+    {
+        return time.format("%y-%m-%d %H:%M").to_string();
+    }
+    let name = publication_name(fact);
+    if name == "unknown-date" {
+        "unknown_datetime".into()
+    } else {
+        name
     }
 }
 

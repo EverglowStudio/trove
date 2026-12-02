@@ -13,6 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
+const DATE_TYPE_VIEW_VERSION: u32 = 2;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -28,6 +29,17 @@ pub enum NativeViewLayout {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DateSourceLabel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Separator between the short code and the source name. When absent the
+    /// code is the whole label. An empty string joins the two directly.
+    pub separator: Option<String>,
+    pub max_chars: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderViewSpec {
     pub id: String,
     #[serde(default)]
@@ -39,6 +51,8 @@ pub struct ProviderViewSpec {
     pub creator_role: Option<String>,
     #[serde(default)]
     pub group_as_work_in_date_type: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_source_label: Option<DateSourceLabel>,
 }
 
 impl ProviderViewSpec {
@@ -77,6 +91,23 @@ impl ProviderViewSpec {
         }
         if let Some(role) = &self.creator_role {
             validate_identifier(role, 32, "invalid provider view creator_role")?;
+        }
+        if let Some(label) = &self.date_source_label
+            && (!(1..=80).contains(&label.max_chars)
+                || label.separator.as_ref().is_some_and(|separator| {
+                    separator.len() > 8
+                        || separator.contains(['/', '\\'])
+                        || separator.chars().any(char::is_control)
+                }))
+        {
+            return Err(plan::invalid("invalid date view source label"));
+        }
+        if let Some(code) = self
+            .date_source_label
+            .as_ref()
+            .and_then(|label| label.code.as_deref())
+        {
+            validate_identifier(code, 16, "invalid date view source code")?;
         }
         Ok(())
     }
@@ -221,19 +252,22 @@ fn validate_identifier(
 }
 
 pub fn registry() -> Result<QueryRegistry, weft_core::ConnectError> {
-    QueryRegistry::new(vec![QuerySpec {
-        identity: QueryRef {
-            id: "trove:visible_works".into(),
-            version: 1,
+    QueryRegistry::new(vec![
+        QuerySpec {
+            identity: QueryRef {
+                id: "trove:visible_works".into(),
+                version: 1,
+            },
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::from(ItemFilter {
+                types: vec![WORK_TYPE.into()],
+                properties: Vec::new(),
+            })
+            .into(),
+            result_unit: ResultUnit::Work,
         },
-        scope: ItemQueryScope::All,
-        predicate: ItemPredicate::from(ItemFilter {
-            types: vec![WORK_TYPE.into()],
-            properties: Vec::new(),
-        })
-        .into(),
-        result_unit: ResultUnit::Work,
-    }])
+        date_type_query(date_type_query_ref(), ItemPredicate::default())?,
+    ])
 }
 
 pub fn builtins() -> Vec<ViewDefinition> {
@@ -405,55 +439,124 @@ pub fn date_type() -> ViewDefinition {
     date_type_with_providers(&[])
 }
 
+fn date_type_query_ref() -> QueryRef {
+    QueryRef {
+        id: "trove:visible_date_members".into(),
+        version: 1,
+    }
+}
+
+/// An optional caller predicate selects the Works eligible for this saved view.
+/// The result still consists of dated media members, each with its own binding.
+pub fn date_type_query(
+    identity: QueryRef,
+    works: ItemPredicate,
+) -> Result<QuerySpec, weft_core::ConnectError> {
+    let work = date_type_work(works);
+    let policy = date_type_bindings();
+    let binding = read::binding_step(&policy.relation, &policy.roles)?;
+    let exists = |step: DateRelationStep| ItemPredicate::Exists {
+        relation: step.relation,
+        direction: step.direction,
+        edge_predicate: step.edge_predicate,
+        target_predicate: Box::new(step.target_predicate),
+    };
+    Ok(QuerySpec {
+        identity,
+        scope: ItemQueryScope::All,
+        predicate: plan::predicate_and(exists(work), exists(binding)).into(),
+        result_unit: ResultUnit::Artifact,
+    })
+}
+
+pub(super) fn date_type_work(predicate: ItemPredicate) -> DateRelationStep {
+    let mut step = step(
+        ARTIFACT_RELATION,
+        ItemRelationDirection::Incoming,
+        ItemEdgePredicate::default(),
+    );
+    step.target_predicate = plan::predicate_and(
+        ItemFilter {
+            types: vec![WORK_TYPE.into()],
+            properties: Vec::new(),
+        }
+        .into(),
+        predicate,
+    );
+    step
+}
+
+fn date_type_bindings() -> BindingPolicy {
+    let policy = representations();
+    BindingPolicy {
+        relation: policy.files,
+        roles: policy.roles,
+        order: policy.order,
+    }
+}
+
+fn date_type_files(id: &str, tokens: Vec<NameToken>) -> Node {
+    node(
+        id,
+        Operation::Representations {
+            policy: date_type_bindings(),
+            name: template(tokens),
+        },
+    )
+}
+
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
-    let work_predicates: Vec<ItemPredicate> = providers
-        .iter()
-        .filter(|spec| spec.group_as_work_in_date_type)
-        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
-        .collect();
-    let (video, other_branches) = if work_predicates.is_empty() {
-        let video = property(MEDIA_KIND, "video");
-        let other_branches = vec![Branch {
-            id: "generic".into(),
+    let work = ItemPredicate::Or {
+        predicates: providers
+            .iter()
+            .filter(|spec| spec.group_as_work_in_date_type)
+            .map(|spec| property(SOURCE_PROVIDER, &spec.id))
+            .collect(),
+    };
+    let video = plan::predicate_and(
+        property(MEDIA_KIND, "video"),
+        ItemPredicate::Not {
+            predicate: Box::new(work.clone()),
+        },
+    );
+    let mut other_branches = Vec::new();
+    if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
+        other_branches.push(Branch {
+            id: "work".into(),
             date_sources: Vec::new(),
-            label: "files".into(),
-            predicate: ItemPredicate::default(),
-            next: work_members("date_type:other:flat", true),
-        }];
-        (video, other_branches)
-    } else {
-        let provider_work = ItemPredicate::Or {
-            predicates: work_predicates,
-        };
-        let video = plan::predicate_and(
-            ItemPredicate::Not {
-                predicate: Box::new(provider_work.clone()),
-            },
-            property(MEDIA_KIND, "video"),
-        );
-        let other_branches = vec![
-            Branch {
-                id: "provider_work".into(),
-                date_sources: Vec::new(),
-                label: "works".into(),
-                predicate: provider_work.clone(),
-                next: work_members("date_type:provider:works", true),
-            },
-            Branch {
-                id: "generic".into(),
-                date_sources: Vec::new(),
-                label: "files".into(),
-                predicate: ItemPredicate::Not {
-                    predicate: Box::new(provider_work),
+            label: "works".into(),
+            predicate: work,
+            next: node(
+                "date_type:works",
+                Operation::Group {
+                    key: Grouping::NamedRelation {
+                        steps: vec![date_type_work(ItemPredicate::default())],
+                        name: template(vec![
+                            NameToken::ProviderCode,
+                            NameToken::DatePublication,
+                            NameToken::Creator,
+                            NameToken::Title,
+                        ]),
+                    },
+                    direction: ItemSortDirection::Asc,
+                    next: Box::new(date_type_files(
+                        "date_type:work:files",
+                        vec![NameToken::WorkLeaf],
+                    )),
                 },
-                next: work_members("date_type:other:flat", true),
-            },
-        ];
-        (video, other_branches)
-    };
-    let other = ItemPredicate::Not {
-        predicate: Box::new(video.clone()),
-    };
+            ),
+        });
+    }
+    other_branches.push(Branch {
+        id: "files".into(),
+        date_sources: Vec::new(),
+        label: "files".into(),
+        predicate: ItemPredicate::default(),
+        next: date_type_files(
+            "date_type:other:files",
+            vec![NameToken::DateSourceLabel, NameToken::OriginalName],
+        ),
+    });
     let mut view = definition(
         DATE_TYPE_VIEW,
         providers.to_vec(),
@@ -474,21 +577,16 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                                 date_sources: Vec::new(),
                                 label: "video".into(),
                                 predicate: video,
-                                next: node(
-                                    "date_type:video:flat",
-                                    Operation::ExpandWork {
-                                        policy: representations(),
-                                        // A binding has no unique Source association. Its own
-                                        // original name and complete identity are sufficient.
-                                        name: template(vec![NameToken::OriginalName]),
-                                    },
+                                next: date_type_files(
+                                    "date_type:video:files",
+                                    vec![NameToken::DateSourceLabel, NameToken::OriginalName],
                                 ),
                             },
                             Branch {
                                 id: "other".into(),
                                 date_sources: Vec::new(),
                                 label: "other".into(),
-                                predicate: other,
+                                predicate: ItemPredicate::default(),
                                 next: node(
                                     "date_type:other:policy",
                                     Operation::Branch {
@@ -503,8 +601,12 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             },
         ),
     );
+    let imported = field(TimeField::LatestImport, DateSourceSelector::Unit);
+    view.identity.version = DATE_TYPE_VIEW_VERSION;
+    view.query = date_type_query_ref();
+    view.dates.fields = vec![imported.clone()];
     view.minimum_date = Some(MinimumDate {
-        field: field(TimeField::FirstImport, artifact_dates()),
+        field: imported,
         day: DateGroupKey::Day {
             year: 2026,
             month: 6,

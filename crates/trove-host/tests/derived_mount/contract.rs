@@ -17,7 +17,8 @@ use std::{
 use trove_core::library::{
     ItemMutation, ItemRef,
     views::{
-        Node, Operation, ResultUnit, ViewEntry, ViewTarget, Views,
+        BindingPolicy, NativeViewLayout, Node, Operation, ProviderViewSpec, ResultUnit, ViewEntry,
+        ViewTarget, Views,
         names::{NameTemplate, NameToken},
         presets,
     },
@@ -54,30 +55,48 @@ pub async fn prepare_failure(fixture: &Fixture) -> Result<Prepared> {
 }
 
 async fn date_selection(fixture: &Fixture) -> Result<Selection> {
-    fixture::select(
+    let providers = date_providers();
+    fixture::select_with_providers(
         &fixture.library,
         presets::date_type().identity,
+        &providers,
         &[fixture::DAY, "other"],
     )
     .await
 }
 
+fn date_providers() -> [ProviderViewSpec; 1] {
+    [ProviderViewSpec {
+        id: fixture::PROVIDER.into(),
+        label: fixture::PROVIDER.into(),
+        short_code: None,
+        layout: NativeViewLayout::FlatWorks,
+        creator_role: None,
+        group_as_work_in_date_type: true,
+        date_source_label: None,
+    }]
+}
+
 async fn failure_selection(fixture: &Fixture) -> Result<Selection> {
-    let mut definition = presets::date_type();
+    let mut definition = presets::date_type_with_providers(&date_providers());
     definition.identity.id = "fixture:required-date-index".into();
     // The two-member failure fixture explicitly exercises the supported custom
-    // count operation. Its selected child requires the FirstImport SQL index
+    // count operation. Its selected child requires the LatestImport SQL index
     // during prepare, independently of the built-in list layout.
     definition.tree = Node {
         id: "failure:required-index".into(),
         operation: Operation::Adaptive {
             threshold: 2,
-            count_unit: ResultUnit::Work,
+            count_unit: ResultUnit::Artifact,
             flat: Box::new(definition.tree),
             split: Box::new(Node {
                 id: "failure:overflow-files".into(),
-                operation: Operation::ExpandWork {
-                    policy: presets::representations(),
+                operation: Operation::Representations {
+                    policy: BindingPolicy {
+                        relation: presets::FILE_RELATION.into(),
+                        roles: presets::representations().roles,
+                        order: Vec::new(),
+                    },
                     name: NameTemplate {
                         tokens: vec![NameToken::WorkLeaf],
                         separator: " ".into(),
@@ -658,7 +677,7 @@ pub async fn exercise_failure(
             id(),
             None,
             vec![ItemMutation::Delete {
-                item: ItemRef::Id(fixture.first_import_schema.clone()),
+                item: ItemRef::Id(fixture.latest_import_schema.clone()),
             }],
         )
         .await?;
@@ -724,7 +743,7 @@ pub async fn exercise_failure(
             id(),
             None,
             vec![ItemMutation::Restore {
-                item: ItemRef::Id(fixture.first_import_schema.clone()),
+                item: ItemRef::Id(fixture.latest_import_schema.clone()),
             }],
         )
         .await?;

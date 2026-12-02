@@ -1241,20 +1241,24 @@ impl<R: QueryRead> ViewRead for R {
         let (value, prefix) = readable_names::decode(&base)?;
         let mut rows = Vec::new();
         match &key {
-            Grouping::Relation { steps } => {
+            Grouping::Relation { steps } | Grouping::NamedRelation { steps, .. } => {
                 // Restrict the target witness itself, not merely units that
                 // happen to have another relation with the requested title.
                 let mut steps = steps.clone();
                 let terminal = steps
                     .last_mut()
                     .ok_or_else(|| plan::invalid("empty group path"))?;
-                terminal.target_predicate = plan::predicate_and(
-                    terminal.target_predicate.clone(),
-                    ItemPredicate::Title {
+                let title = match &key {
+                    Grouping::NamedRelation { name, .. } => {
+                        readable_names::title_predicate(&base, name)?
+                    }
+                    _ => ItemPredicate::Title {
                         value: value.clone(),
                         prefix,
                     },
-                );
+                };
+                terminal.target_predicate =
+                    plan::predicate_and(terminal.target_predicate.clone(), title);
                 let narrowed = Grouping::Relation { steps };
                 let mut selected = selection.clone();
                 selected.narrow_units(ItemPredicate::Not {
@@ -1370,7 +1374,9 @@ impl<R: QueryRead> ViewRead for R {
         }
         let mut matched = std::collections::BTreeMap::new();
         for row in rows {
-            if super::executor::group_name(&row)? == base {
+            if matches!(key, Grouping::NamedRelation { .. })
+                || super::executor::group_name(&row)? == base
+            {
                 let identity =
                     serde_json::to_string(&row.key).map_err(|_| plan::invalid("group identity"))?;
                 matched.insert(identity, row);
@@ -1432,7 +1438,7 @@ fn assertion_order(order: Vec<ItemQueryOrder>) -> Result<Vec<ItemAssertionOrder>
 
 async fn read_bindings<R: QueryRead>(
     library: &R,
-    selection: Selection,
+    mut selection: Selection,
     mut steps: Vec<DateRelationStep>,
     order: Vec<ItemQueryOrder>,
     filter: Option<FileNamePredicate>,
@@ -1467,6 +1473,16 @@ async fn read_bindings<R: QueryRead>(
         };
         terminal.target_predicate =
             plan::predicate_and(terminal.target_predicate.clone(), filter.file);
+        if !whole_work && selection.binding.is_none() {
+            // Cold name probes can admit matching Artifact anchors before the
+            // date query. The same filter still applies to the returned edge.
+            selection.narrow_units(ItemPredicate::Exists {
+                relation: terminal.relation.clone(),
+                direction: terminal.direction,
+                edge_predicate: terminal.edge_predicate.clone(),
+                target_predicate: Box::new(terminal.target_predicate.clone()),
+            });
+        }
     }
     let order = assertion_order(order)?;
     let page = library
@@ -1486,15 +1502,63 @@ async fn read_bindings<R: QueryRead>(
         &page.version.epoch,
         page.version.change_head,
     )?;
+    // A new member can link its Work and File in one mutation. Resolve the
+    // Work from that committed relation when a binding has no Work Ref.
+    let mut works = std::collections::BTreeMap::new();
+    if !whole_work {
+        let unit_ids = page
+            .entries
+            .iter()
+            .filter(|row| {
+                !row.edge
+                    .properties
+                    .contains_key(crate::library::catalog::facts::DISPLAY_UNIT_REF)
+            })
+            .map(|row| row.unit_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if !unit_ids.is_empty() {
+            let expected = read_version(&selection.generation);
+            let related = library
+                .first_related_raw(FirstRelated {
+                    space: library.space(),
+                    request: ItemFirstRelatedRequest {
+                        unit_ids: unit_ids.clone(),
+                        steps: vec![presets::date_type_work(ItemPredicate::default())],
+                        expected: expected.clone(),
+                    },
+                })
+                .await?;
+            if related.version != expected || related.entries.len() != unit_ids.len() {
+                return Err(plan::stale());
+            }
+            for (unit, row) in unit_ids.into_iter().zip(related.entries) {
+                if row.unit_id != unit || row.edge_id.is_none() {
+                    return Err(plan::stale());
+                }
+                let work = row.target.ok_or_else(plan::stale)?;
+                works.insert(unit, work.id);
+            }
+        }
+    }
     let entries = page
         .entries
         .into_iter()
         .map(|row| {
-            let work = row
+            let work_ref = row
                 .edge
                 .properties
                 .get(crate::library::catalog::facts::DISPLAY_UNIT_REF)
-                .and_then(serde_json::Value::as_str)
+                .and_then(serde_json::Value::as_str);
+            let work = work_ref
+                .or_else(|| {
+                    if whole_work {
+                        Some(row.unit_id.as_str())
+                    } else {
+                        works.get(&row.unit_id).map(String::as_str)
+                    }
+                })
                 .ok_or_else(|| plan::invalid("binding has no display unit"))?
                 .to_owned();
             if (whole_work && work != row.unit_id)
@@ -1532,9 +1596,11 @@ pub(crate) fn selector(group: &Grouping) -> Result<ItemGroupSelector, ConnectErr
             source: source.clone(),
             path: path.clone(),
         }),
-        Grouping::Relation { steps } => Ok(ItemGroupSelector::Target {
-            steps: steps.clone(),
-        }),
+        Grouping::Relation { steps } | Grouping::NamedRelation { steps, .. } => {
+            Ok(ItemGroupSelector::Target {
+                steps: steps.clone(),
+            })
+        }
         Grouping::Calendar { .. } => Err(plan::invalid("calendar is not a scalar selector")),
     }
 }

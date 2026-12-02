@@ -23,7 +23,8 @@ pub use compiler::ViewCompiler;
 pub use executor::{Views, validate_components};
 pub use plan::{ViewPlan, split_group};
 pub use presets::{
-    NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata, ProviderViewSpec,
+    DateSourceLabel, NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata,
+    ProviderViewSpec,
 };
 pub use query::{CompiledQuery, Match, OccurrenceMatch, QueryRef, QueryRegistry, QuerySpec};
 pub use saved::{SavedView, SavedViewList, SavedViews};

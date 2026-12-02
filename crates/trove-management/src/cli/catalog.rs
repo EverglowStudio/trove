@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use trove_core::library::{
     ItemMutation, ItemQuery, ItemRef, Library,
     catalog::{Assertion, ExternalId, Record},
-    views::{ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewRef},
+    views::{ProviderViewSpec, ViewDefinition, ViewLookupRequest, ViewPageRequest, ViewRef},
 };
 use trove_management::{
     api::{CatalogRelationsRequest, Empty, ManagementServiceClient},
@@ -42,8 +42,16 @@ enum CatalogCommand {
     #[command(about = "打开视图并返回稳定根 key 和当前 generation")]
     ViewOpen {
         view_id: String,
-        #[arg(long, default_value_t = 1)]
-        version: u32,
+        #[arg(long)]
+        version: Option<u32>,
+    },
+    #[command(about = "保存内置视图及已注册的来源声明，返回可用于挂载的 View Item")]
+    ViewSave {
+        view_id: String,
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        command_id: String,
     },
     #[command(about = "stdin 读取严格 ViewPageRequest；返回有界同代目录页")]
     ViewPage,
@@ -155,6 +163,7 @@ impl CatalogArgs {
             | CatalogCommand::Issues { .. }
             | CatalogCommand::Stats { .. } => true,
             CatalogCommand::Init
+            | CatalogCommand::ViewSave { .. }
             | CatalogCommand::Create { .. }
             | CatalogCommand::Link { .. }
             | CatalogCommand::Delete { .. }
@@ -224,6 +233,7 @@ pub(super) async fn run(
             args.command,
             CatalogCommand::Views
                 | CatalogCommand::ViewOpen { .. }
+                | CatalogCommand::ViewSave { .. }
                 | CatalogCommand::ViewPage
                 | CatalogCommand::ViewLookup
                 | CatalogCommand::Stats { .. }
@@ -267,15 +277,27 @@ async fn execute(
     let catalog = library.catalog();
     match command {
         CatalogCommand::Views => output(&library.views_with_providers(specs)?.definitions()),
-        CatalogCommand::ViewOpen { view_id, version } => output(
-            &library
-                .views_with_providers(specs)?
-                .open(&ViewRef {
-                    id: view_id,
-                    version,
-                })
-                .await?,
-        ),
+        CatalogCommand::ViewOpen { view_id, version } => {
+            let views = library.views_with_providers(specs)?;
+            let identity = builtin_identity(views.definitions(), view_id, version)?;
+            output(&views.open(&identity).await?)
+        }
+        CatalogCommand::ViewSave {
+            view_id,
+            version,
+            command_id,
+        } => {
+            let views = library.views_with_providers(specs)?;
+            let identity = builtin_identity(views.definitions(), view_id, version)?;
+            let saved = library.saved_views();
+            saved.initialize().await?;
+            let plan = views.open(&identity).await?;
+            output(
+                &saved
+                    .create(command_id, None, plan.definition, plan.matching, true)
+                    .await?,
+            )
+        }
         CatalogCommand::ViewPage => {
             let request: ViewPageRequest =
                 serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
@@ -396,6 +418,21 @@ async fn execute(
                 .await?,
         ),
     }
+}
+
+fn builtin_identity(
+    definitions: &[ViewDefinition],
+    id: String,
+    version: Option<u32>,
+) -> Result<ViewRef, Failure> {
+    if let Some(version) = version {
+        return Ok(ViewRef { id, version });
+    }
+    definitions
+        .iter()
+        .find(|definition| definition.identity.id == id)
+        .map(|definition| definition.identity.clone())
+        .ok_or(Failure::Local("未知的内置视图"))
 }
 
 async fn stats(

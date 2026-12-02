@@ -41,26 +41,36 @@ async fn save_program(
     Ok(id)
 }
 
-fn file_store_matching(definition: &ViewDefinition, snapshot: &str) -> Result<CompiledQuery> {
-    let registry = QueryRegistry::new(vec![QuerySpec {
-        identity: definition.query.clone(),
-        scope: ItemQueryScope::All,
-        predicate: ItemPredicate::And {
-            predicates: vec![
-                ItemFilter {
-                    types: vec![WORK_TYPE.into()],
-                    properties: Vec::new(),
-                }
-                .into(),
-                ItemPredicate::Not {
-                    predicate: Box::new(metadata::snapshot_predicate(snapshot)),
-                },
-            ],
+fn file_store_matching(
+    definition: &ViewDefinition,
+    snapshot: &str,
+    date_type: bool,
+) -> Result<CompiledQuery> {
+    let exclude = ItemPredicate::Not {
+        predicate: Box::new(metadata::snapshot_predicate(snapshot)),
+    };
+    let spec = if date_type {
+        presets::date_type_query(definition.query.clone(), exclude)
+            .map_err(|_| Failure("daily_view_query"))?
+    } else {
+        QuerySpec {
+            identity: definition.query.clone(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    ItemFilter {
+                        types: vec![WORK_TYPE.into()],
+                        properties: Vec::new(),
+                    }
+                    .into(),
+                    exclude,
+                ],
+            }
+            .into(),
+            result_unit: ResultUnit::Work,
         }
-        .into(),
-        result_unit: ResultUnit::Work,
-    }])
-    .map_err(|_| Failure("daily_view_query"))?;
+    };
+    let registry = QueryRegistry::new(vec![spec]).map_err(|_| Failure("daily_view_query"))?;
     registry
         .compile(&definition.query)
         .map_err(|_| Failure("daily_view_query"))
@@ -75,34 +85,25 @@ pub(super) async fn save(
 ) -> Result<Vec<Selection>> {
     let mut selections = Vec::new();
     let native = presets::native();
-    let mut date = presets::date_type();
-    // The retired daily presentation includes the complete calendar, grouped
-    // year/month/day. Keep that visible shape over the current formal engine.
-    date.minimum_date = None;
-    for (id, granularity) in [
-        ("daily:months", DateGranularity::Month),
-        ("daily:years", DateGranularity::Year),
-    ] {
-        date.tree = Node {
-            id: id.into(),
-            operation: Operation::Group {
-                key: Grouping::Calendar { granularity },
-                direction: ItemSortDirection::Desc,
-                next: Box::new(date.tree),
-            },
-        };
-    }
+    let date = presets::date_type();
     for (name, mut definition) in [("date-type", date), ("native", native)] {
+        let date_type = name == "date-type";
+        let version = if date_type { 3 } else { 2 };
         definition.identity = ViewRef {
             id: format!("stash:daily:{name}:{key}"),
-            version: 2,
+            version,
         };
         definition.query = QueryRef {
             id: format!("stash:daily-query:{name}:{key}"),
-            version: 2,
+            version,
         };
-        let matching = file_store_matching(&definition, snapshot)?;
-        let item_id = save_program(library, &format!("{name}:{key}"), definition, matching).await?;
+        let matching = file_store_matching(&definition, snapshot, date_type)?;
+        let key = if date_type {
+            format!("{name}:v{version}:{key}")
+        } else {
+            format!("{name}:{key}")
+        };
+        let item_id = save_program(library, &key, definition, matching).await?;
         selections.push(Selection {
             item_id,
             name: name.into(),

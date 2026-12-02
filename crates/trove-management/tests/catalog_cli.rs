@@ -7,7 +7,11 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
-use trove_core::library::{Library, catalog::*};
+use trove_core::library::{
+    Library,
+    catalog::*,
+    views::{ResultUnit, presets, saved::CREATED_VIEW},
+};
 use weft_core::{CancellationToken, client::Client, service::Owner};
 
 async fn cli_bytes(socket: &Path, args: &[&str], input: Option<Vec<u8>>) -> Output {
@@ -76,6 +80,31 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
     );
     let definitions = cli(&socket, &["views"], None).await;
     assert_eq!(definitions.as_array().unwrap().len(), 2);
+    let date = cli(&socket, &["view-open", presets::DATE_TYPE_VIEW], None).await;
+    let saved = cli(
+        &socket,
+        &[
+            "view-save",
+            presets::DATE_TYPE_VIEW,
+            "--command-id",
+            "cli-date-view",
+        ],
+        None,
+    )
+    .await;
+    let item = saved["created_items"][CREATED_VIEW].as_str().unwrap();
+    let catalog_library = Library::new(Client::direct(owner.clone()), "cli-catalog");
+    let plan = catalog_library
+        .saved_views()
+        .open(item.into())
+        .await
+        .unwrap();
+    assert_eq!(plan.definition.identity, presets::date_type().identity);
+    assert_eq!(plan.matching.result_unit, ResultUnit::Artifact);
+    assert_eq!(
+        date["definition"],
+        serde_json::to_value(plan.definition).unwrap()
+    );
     let opened = cli(&socket, &["view-open", "trove:native"], None).await;
     let request = json!({ "view": {"id":"trove:native","version":1}, "directory":opened["root"],
         "generation":opened["generation"], "after":"", "limit":2 });

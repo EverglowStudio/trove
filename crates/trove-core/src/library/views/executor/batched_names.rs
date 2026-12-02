@@ -9,6 +9,10 @@ fn supported_leaf(node: &Node) -> bool {
         Operation::Representations { name, .. } => matches!(
             name.tokens.as_slice(),
             [names::NameToken::OriginalName | names::NameToken::WorkLeaf]
+                | [
+                    names::NameToken::DateSourceLabel,
+                    names::NameToken::OriginalName
+                ]
         ),
         _ => false,
     }

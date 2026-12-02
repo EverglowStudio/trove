@@ -49,6 +49,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: None,
             group_as_work_in_date_type: true,
+            date_source_label: None,
         },
         ProviderViewSpec {
             id: "beta".into(),
@@ -57,6 +58,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: None,
             group_as_work_in_date_type: true,
+            date_source_label: None,
         },
         ProviderViewSpec {
             id: "gallery".into(),
@@ -65,6 +67,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: Some("uploader".into()),
             group_as_work_in_date_type: true,
+            date_source_label: None,
         },
         ProviderViewSpec {
             id: "stream".into(),
@@ -73,6 +76,11 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_source_label: Some(DateSourceLabel {
+                code: None,
+                separator: Some(".".into()),
+                max_chars: 18,
+            }),
         },
         ProviderViewSpec {
             id: "cloud".into(),
@@ -81,6 +89,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_source_label: None,
         },
     ]
 }
@@ -1054,7 +1063,7 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     assert_eq!(branches[0].id, "video");
     assert!(matches!(
         branches[0].next.operation,
-        Operation::ExpandWork { .. }
+        Operation::Representations { .. }
     ));
     let Operation::Branch {
         branches,
@@ -1063,19 +1072,22 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     else {
         panic!()
     };
-    assert_eq!(branches[0].id, "provider_work");
+    assert_eq!(branches[0].id, "work");
     assert!(matches!(
         branches[0].next.operation,
-        Operation::Members { .. }
+        Operation::Group {
+            key: Grouping::NamedRelation { .. },
+            ..
+        }
     ));
     assert!(matches!(
         branches[1].next.operation,
-        Operation::Members { .. }
+        Operation::Representations { .. }
     ));
 }
 
 #[tokio::test]
-async fn builtin_date_type_keeps_video_files_and_other_works_direct_above_800() {
+async fn builtin_date_type_keeps_unconfigured_files_flat_above_800() {
     boxed_fixture(builtin_date_type_fixture).await;
 }
 
@@ -1122,12 +1134,19 @@ async fn builtin_date_type_fixture() {
                     "artifact",
                     fact_properties(&Facts {
                         source: Some(source),
+                        media: Some(MediaFacts {
+                            kind,
+                            mime: None,
+                            role: MediaRole::Primary,
+                            display_unit_ref: None,
+                            page_ordinal: None,
+                        }),
                         times: vec![normalize_time(
-                            TimeField::FirstImport,
+                            TimeField::LatestImport,
                             Some(TimeInput::Text("2026-08-31".into())),
                             FactOrigin {
                                 source_key: format!("{branch}-{index}"),
-                                field: "first_imported_at".into(),
+                                field: "imported_at".into(),
                             },
                             None,
                         )],
@@ -1188,7 +1207,7 @@ async fn builtin_date_type_fixture() {
                     ids[&format!("w-{index}")].clone(),
                     (
                         edges[&format!("af-{index}")].clone(),
-                        format!("{branch}-{index:04}.bin"),
+                        format!("unknown-source {branch}-{index:04}.bin"),
                     ),
                 );
             }
@@ -1218,37 +1237,21 @@ async fn builtin_date_type_fixture() {
             );
             assert_eq!(current.has_more, page_index < 6);
             for entry in &current.entries {
-                let work = if branch == "video" {
-                    let EntryIdentity::Representation {
-                        work,
-                        binding,
-                        file: actual,
-                        ..
-                    } = &entry.identity
-                    else {
-                        panic!("built-in video must list bindings directly");
-                    };
-                    let (expected_binding, expected_name) = &bindings[work];
-                    assert_eq!(binding, expected_binding);
-                    assert_eq!(actual, &file);
-                    assert_eq!(&entry.name, expected_name);
-                    assert!(matches!(entry.target, ViewTarget::File { .. }));
-                    work.clone()
-                } else {
-                    assert!(matches!(entry.target, ViewTarget::Directory { .. }));
-                    let work = directory(entry)
-                        .groups
-                        .iter()
-                        .rev()
-                        .find_map(|group| match &group.value {
-                            GroupValue::Item { id } => Some(id.clone()),
-                            _ => None,
-                        })
-                        .unwrap();
-                    assert!(bindings.contains_key(&work));
-                    work
+                let EntryIdentity::Representation {
+                    work,
+                    binding,
+                    file: actual,
+                    ..
+                } = &entry.identity
+                else {
+                    panic!("unconfigured media must list bindings directly");
                 };
-                assert!(seen.insert(work));
+                let (expected_binding, expected_name) = &bindings[work];
+                assert_eq!(binding, expected_binding);
+                assert_eq!(actual, &file);
+                assert_eq!(&entry.name, expected_name);
+                assert!(matches!(entry.target, ViewTarget::File { .. }));
+                assert!(seen.insert(work.clone()));
             }
             let last = current.entries.last().unwrap();
             assert_eq!(
@@ -1326,11 +1329,41 @@ async fn daily_unknown_calendar_fixture() {
         .created_items;
     let (registry, mut definition) = adaptive_view(800, ResultUnit::Work);
     definition.identity.id = "test:daily-unknown".into();
-    let Operation::Group { next: types, .. } = presets::date_type().tree.operation else {
-        unreachable!()
+    let Operation::Branch { branches, .. } = presets::native().tree.operation else {
+        unreachable!();
     };
-    let types_node = types.id.clone();
-    let mut tree = *types;
+    let types_node = "daily:types".to_owned();
+    let mut tree = Node {
+        id: types_node.clone(),
+        operation: Operation::Branch {
+            directories: true,
+            branches: vec![
+                Branch {
+                    id: "video".into(),
+                    label: "video".into(),
+                    predicate: presets::property(MEDIA_KIND, "video"),
+                    date_sources: Vec::new(),
+                    next: Node {
+                        id: "daily:video".into(),
+                        operation: Operation::ExpandWork {
+                            policy: presets::representations(),
+                            name: NameTemplate {
+                                tokens: vec![NameToken::OriginalName],
+                                separator: " ".into(),
+                            },
+                        },
+                    },
+                },
+                Branch {
+                    id: "other".into(),
+                    label: "other".into(),
+                    predicate: ItemPredicate::default(),
+                    date_sources: Vec::new(),
+                    next: branches.into_iter().next().unwrap().next,
+                },
+            ],
+        },
+    };
     for (id, granularity) in [
         ("daily:days", DateGranularity::Day),
         ("daily:months", DateGranularity::Month),
@@ -1575,7 +1608,16 @@ async fn strict_calendar_fixture() {
         .unwrap();
 
     let views = library.views().unwrap();
-    let definition = presets::date_type();
+    let mut definition = presets::native();
+    definition.minimum_date = Some(MinimumDate {
+        field: presets::field(TimeField::FirstImport, presets::artifact_dates()),
+        day: DateGroupKey::Day {
+            year: 2026,
+            month: 6,
+            day: 1,
+        },
+        reduce: DateSourceReduce::Earliest,
+    });
     let plan = views.open(&definition.identity).await.unwrap();
     let mut selection = Selection {
         query: plan.matching.query.clone(),
@@ -2038,11 +2080,11 @@ async fn date_type_work_names_fixture() {
             key: "artifact".into(),
         }),
         times: vec![normalize_time(
-            TimeField::FirstImport,
+            TimeField::LatestImport,
             Some(TimeInput::Text("2026-08-31".into())),
             FactOrigin {
                 source_key: "artifact".into(),
-                field: "first_imported_at".into(),
+                field: "imported_at".into(),
             },
             None,
         )],
@@ -2139,13 +2181,7 @@ async fn date_type_work_names_fixture() {
         .await
         .unwrap();
     let views = library.views_with_providers(&test_providers()).unwrap();
-    let plan = views
-        .open(&ViewRef {
-            id: presets::DATE_TYPE_VIEW.into(),
-            version: presets::VIEW_VERSION,
-        })
-        .await
-        .unwrap();
+    let plan = views.open(&presets::date_type().identity).await.unwrap();
     let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
     assert_eq!(days.entries.len(), 1);
     assert_eq!(days.entries[0].name, "2026-08-31");

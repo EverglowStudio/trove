@@ -528,17 +528,29 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     )]
                 }
             }
-            Operation::Group { key, next, .. } => Box::pin(self.reader.group_name_candidates(
-                selection,
-                key.clone(),
-                base.into(),
-            ))
-            .await?
-            .into_iter()
-            .map(|row| {
-                directory_entry(plan::child_key(directory, node, row.key, next), base.into())
-            })
-            .collect(),
+            Operation::Group { key, next, .. } => {
+                let rows = Box::pin(self.reader.group_name_candidates(
+                    selection.clone(),
+                    key.clone(),
+                    base.into(),
+                ))
+                .await?;
+                Box::pin(self.group_entries(
+                    DirectoryRead {
+                        plan,
+                        directory,
+                        node,
+                    },
+                    &selection,
+                    key,
+                    next,
+                    rows,
+                ))
+                .await?
+                .into_iter()
+                .filter(|row| row.name == base)
+                .collect()
+            }
             Operation::OptionalLevel { key, next } => {
                 let mut known = selection.clone();
                 known.narrow_units(ItemPredicate::Not {
@@ -549,16 +561,26 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         },
                     )?),
                 });
-                let mut entries = Box::pin(self.reader.group_name_candidates(
-                    known,
+                let rows = Box::pin(self.reader.group_name_candidates(
+                    known.clone(),
                     key.clone(),
                     base.into(),
                 ))
+                .await?;
+                let mut entries = Box::pin(self.group_entries(
+                    DirectoryRead {
+                        plan,
+                        directory,
+                        node,
+                    },
+                    &known,
+                    key,
+                    next,
+                    rows,
+                ))
                 .await?
                 .into_iter()
-                .map(|row| {
-                    directory_entry(plan::child_key(directory, node, row.key, next), base.into())
-                })
+                .filter(|row| row.name == base)
                 .collect::<Vec<_>>();
                 let child = plan::child_key(directory, node, GroupValue::Missing, next);
                 let (_, selected) = self.resolve(plan, &child).await?;
@@ -883,45 +905,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
             directory,
             node,
         } = context;
-        let owners = rows
-            .iter()
-            .map(|row| PropertyOwner::Item {
-                id: row.item.id.clone(),
-            })
-            .collect::<Vec<_>>();
-        let facts = property_map(
-            self.reader
-                .properties(owners.clone(), &plan.generation)
-                .await?,
-            &owners,
-        )?;
-        let creators = if name.tokens.contains(&names::NameToken::Creator) {
-            let owners = rows
-                .iter()
-                .map(|row| {
-                    let properties = &facts[&PropertyOwner::Item {
-                        id: row.item.id.clone(),
-                    }];
-                    let provider = properties.get(SOURCE_PROVIDER).and_then(|v| v.as_str());
-                    let role = presets::creator_role_for(provider, &plan.definition.providers);
-                    (row.item.id.clone(), role.to_owned())
-                })
-                .collect::<Vec<_>>();
-            Some(self.reader.creator_names(selection, &owners).await?)
-        } else {
-            None
-        };
+        let mut facts = Box::pin(self.item_name_facts(
+            plan,
+            selection,
+            name,
+            rows.iter().map(|row| row.item.id.clone()).collect(),
+        ))
+        .await?;
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            let properties = &facts[&PropertyOwner::Item {
-                id: row.item.id.clone(),
-            }];
-            let mut naming = name_facts(properties)?;
+            let mut naming = facts.remove(&row.item.id).ok_or_else(plan::stale)?;
             naming.title = row.item.title.clone();
             naming.file_hash = row.item.file.as_ref().map(|file| file.hash.clone());
-            if let Some(creators) = &creators {
-                naming.creator = creators.get(&row.item.id).ok_or_else(plan::stale)?.clone();
-            }
             let rendered = match open {
                 MemberOpen::Directory { .. } => {
                     readable_names::render_with(name, &naming, &plan.definition.providers)?
@@ -965,6 +960,98 @@ impl<'a, R: ViewRead> Views<'a, R> {
             });
         }
         Ok(entries)
+    }
+
+    async fn item_name_facts(
+        &self,
+        plan: &ViewPlan,
+        selection: &Selection,
+        name: &names::NameTemplate,
+        ids: Vec<String>,
+    ) -> Result<BTreeMap<String, names::NameFacts>, ConnectError> {
+        let owners = ids
+            .iter()
+            .cloned()
+            .map(|id| PropertyOwner::Item { id })
+            .collect::<Vec<_>>();
+        let facts = property_map(
+            self.reader
+                .properties(owners.clone(), &plan.generation)
+                .await?,
+            &owners,
+        )?;
+        let mut facts = ids
+            .into_iter()
+            .map(|id| {
+                let naming = name_facts(&facts[&PropertyOwner::Item { id: id.clone() }])?;
+                Ok((id, naming))
+            })
+            .collect::<Result<BTreeMap<_, _>, ConnectError>>()?;
+        if name.tokens.contains(&names::NameToken::Creator) {
+            let owners = facts
+                .iter()
+                .map(|(id, naming)| {
+                    let role = presets::creator_role_for(
+                        naming.provider.as_deref(),
+                        &plan.definition.providers,
+                    );
+                    (id.clone(), role.to_owned())
+                })
+                .collect::<Vec<_>>();
+            let mut creators = self.reader.creator_names(selection, &owners).await?;
+            for (id, naming) in &mut facts {
+                naming.creator = creators.remove(id).ok_or_else(plan::stale)?;
+            }
+        }
+        Ok(facts)
+    }
+
+    async fn group_entries(
+        &self,
+        context: DirectoryRead<'_>,
+        selection: &Selection,
+        key: &Grouping,
+        next: &Node,
+        rows: Vec<GroupRow>,
+    ) -> Result<Vec<ViewEntry>, ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
+        let mut facts = if let Grouping::NamedRelation { name, .. } = key {
+            let owners = rows
+                .iter()
+                .filter_map(|row| match &row.key {
+                    GroupValue::Item { id } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if owners.is_empty() {
+                BTreeMap::new()
+            } else {
+                Box::pin(self.item_name_facts(plan, selection, name, owners)).await?
+            }
+        } else {
+            BTreeMap::new()
+        };
+        rows.into_iter()
+            .map(|row| {
+                let label = match (key, &row.key) {
+                    (_, GroupValue::Date { .. }) => row.title,
+                    (Grouping::NamedRelation { name, .. }, GroupValue::Item { id }) => {
+                        let mut naming = facts.remove(id).ok_or_else(plan::stale)?;
+                        naming.title = row.title;
+                        readable_names::render_with(name, &naming, &plan.definition.providers)?
+                    }
+                    _ => group_name(&row)?,
+                };
+                Ok(directory_entry(
+                    plan::child_key(directory, node, row.key, next),
+                    label,
+                ))
+            })
+            .collect()
     }
 
     /// Read the complete bounded name bucket for a cold lookup or partial page.
@@ -1165,16 +1252,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         limit,
                     )
                     .await?;
-                let mut entries = Vec::new();
-                for row in page.entries {
-                    let child = plan::child_key(directory, node, row.key.clone(), next);
-                    let name = if matches!(row.key, GroupValue::Date { .. }) {
-                        row.title.clone()
-                    } else {
-                        group_name(&row)?
-                    };
-                    entries.push(directory_entry(child, name));
-                }
+                let entries = Box::pin(self.group_entries(
+                    DirectoryRead {
+                        plan,
+                        directory,
+                        node,
+                    },
+                    &selection,
+                    key,
+                    next,
+                    page.entries,
+                ))
+                .await?;
                 Ok((entries, page.through, page.has_more))
             }
             Operation::OptionalLevel { key, next } => {
@@ -1210,13 +1299,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
                             limit,
                         )
                         .await?;
-                    for row in page.entries {
-                        let name = group_name(&row)?;
-                        entries.push(directory_entry(
-                            plan::child_key(directory, node, row.key.clone(), next),
-                            name,
-                        ));
-                    }
+                    entries = Box::pin(self.group_entries(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
+                        },
+                        &known,
+                        key,
+                        next,
+                        page.entries,
+                    ))
+                    .await?;
                     if page.has_more {
                         return Ok((
                             entries,
@@ -1649,18 +1743,28 @@ fn representation_entries(
             }
             let mut facts = name_facts(&row.properties)?;
             facts.file_hash = row.file.file.as_ref().map(|file| file.hash.clone());
-            // No unique binding -> Source proof exists. An optional SourceLabel
-            // is absent; it never selects a neighboring Source or its namespace.
+            // The collection belongs to this exact media binding. Never name
+            // the file using an unrelated Source or a sibling binding.
+            if name.tokens.contains(&names::NameToken::DateSourceLabel) {
+                facts
+                    .source_label
+                    .clone_from(&facts.presentation.collection);
+            }
             if row
                 .properties
                 .get(DISPLAY_UNIT_REF)
                 .and_then(|value| value.as_str())
-                != Some(row.work.as_str())
+                .is_some_and(|id| id != row.work)
                 || facts
                     .presentation
                     .artifact_ref
                     .as_deref()
                     .is_some_and(|id| id != row.artifact)
+                || facts
+                    .presentation
+                    .work_ref
+                    .as_deref()
+                    .is_some_and(|id| id != row.work)
             {
                 return Err(plan::invalid(
                     "binding presentation conflicts with its Work/Artifact path",

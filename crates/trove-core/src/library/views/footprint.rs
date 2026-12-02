@@ -229,6 +229,13 @@ impl ViewFootprint {
                 self.steps(steps);
                 self.related_titles = true;
             }
+            Grouping::NamedRelation { steps, name } => {
+                self.steps(steps);
+                let unit_titles = self.reads_work_titles;
+                self.name(name);
+                self.reads_work_titles = unit_titles;
+                self.related_titles = true;
+            }
         }
     }
     fn name(&mut self, name: &NameTemplate) {
@@ -245,7 +252,9 @@ impl ViewFootprint {
                 NameToken::Literal { .. }
                 | NameToken::ProviderCode
                 | NameToken::SourceLabel
+                | NameToken::DateSourceLabel
                 | NameToken::Publication
+                | NameToken::DatePublication
                 | NameToken::OriginalName
                 | NameToken::WorkLeaf => {}
             }
@@ -297,6 +306,7 @@ impl ViewFootprint {
             Operation::Representations { policy, name } => {
                 self.name(name);
                 self.relations.insert(policy.relation.clone());
+                self.relations.insert(presets::ARTIFACT_RELATION.into());
                 self.orders(&policy.order);
                 self.reads_files = true;
             }
