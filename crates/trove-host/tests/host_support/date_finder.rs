@@ -172,12 +172,6 @@ impl Observer {
             .ok_or(Error::Invalid("Finder probe required"))?;
         let cli = std::env::var_os("TROVE_TEST_MANAGEMENT_CLI")
             .ok_or(Error::Invalid("management CLI required"))?;
-        let targets = samples().map(|(source, body)| {
-            json!({
-                "name":format!("fx.Sample room {source}.bin"), "offset":0, "size":body.len(),
-                "length":body.len(), "sha256":format!("{:x}", Sha256::digest(body)),
-            })
-        });
         let spec = root.join("finder.json");
         let events = root.join("finder-events.jsonl");
         let endpoints = nas
@@ -187,7 +181,7 @@ impl Observer {
             &spec,
             &serde_json::to_vec(&json!({
                 "trove":PathBuf::from(cli), "socket":endpoints.management_socket,
-                "workspace":key.workspace_id, "subscription":key.item_id, "targets":targets,
+                "workspace":key.workspace_id, "subscription":key.item_id,
             }))
             .map_err(|_| Error::Invalid("invalid Finder sample"))?,
         );
@@ -196,7 +190,7 @@ impl Observer {
             .arg(folder)
             .arg(spec)
             .arg(&events)
-            .args(["--timeout", "90"])
+            .args(["--timeout", "90", "--discover-new"])
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
@@ -212,7 +206,7 @@ impl Observer {
         Ok(observer)
     }
 
-    async fn event(&mut self, name: &str, index: Option<usize>) -> Result<Value> {
+    async fn event(&mut self, name: &str, leaf: Option<&str>) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(100), async {
             let mut poll = tokio::time::interval(Duration::from_millis(50));
             loop {
@@ -226,7 +220,7 @@ impl Observer {
                 for line in text.lines() {
                     if let Ok(event) = serde_json::from_str::<Value>(line)
                         && event["event"] == name
-                        && index.is_none_or(|i| event["index"] == i)
+                        && leaf.is_none_or(|name| event["name"] == name)
                     {
                         return Ok(event);
                     }
@@ -239,13 +233,21 @@ impl Observer {
     }
 
     pub(super) async fn sample(&mut self, index: usize, command: &str) -> Result<()> {
-        let sample = self.event("sample", Some(index)).await?;
+        let (source, body) = samples()[index];
+        let name = format!("fx.Sample room {source}.bin");
+        let sample = self.event("sample", Some(&name)).await?;
         let read = &sample["read"];
         check(
             sample["window_id"] == self.window
                 && read["status"] == "read"
                 && read["command_id"] == command
-                && read["published_files"] == index + 1,
+                && read["published_files"] == index + 1
+                && read["sha256"] == format!("{:x}", Sha256::digest(body))
+                && read["length"] == body.len()
+                && read["published_targets"]
+                    .as_object()
+                    .map(|targets| targets.len())
+                    == Some(index + 1),
             "Finder did not read the committed target during the same job",
         )?;
         eprintln!(
