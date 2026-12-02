@@ -5,24 +5,35 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [bindings, playwright] = process.argv.slice(2);
-assert(bindings && playwright, 'usage: node opfs.mjs WASM_BINDGEN_OUTPUT_DIR PLAYWRIGHT_INDEX_MJS');
+const [bindings, playwright, mode = 'contract'] = process.argv.slice(2);
+assert(bindings && playwright && ['contract', 'probe'].includes(mode),
+  'usage: node opfs.mjs WASM_BINDGEN_OUTPUT_DIR PLAYWRIGHT_INDEX_MJS [contract|probe]');
 const { chromium } = await import(pathToFileURL(resolve(playwright)).href);
-const generatedWorks = Number(process.env.TROVE_SEARCH_FIXTURE_ITEMS ?? 0);
-assert(Number.isSafeInteger(generatedWorks) && generatedWorks >= 0 && generatedWorks <= 0xffffffff);
+const rows = Number(process.env.TROVE_SEARCH_FIXTURE_ITEMS ?? (mode === 'probe' ? 1_000_000 : 0));
+const hotRounds = Number(process.env.TROVE_SEARCH_HOT_ROUNDS ?? 20);
+const coldRounds = Number(process.env.TROVE_SEARCH_COLD_ROUNDS ?? 3);
+assert(Number.isSafeInteger(rows) && rows >= 0 && rows <= 1_000_000);
+assert([hotRounds, coldRounds].every(rounds => Number.isSafeInteger(rounds) && rounds >= 1 && rounds <= 256));
 
 const assets = new Map([
   ['/bindings.js', ['text/javascript', 'bindings.js']],
   ['/bindings_bg.wasm', ['application/wasm', 'bindings_bg.wasm']],
 ]);
 const html = '<!doctype html><title>Catalog search OPFS fixture</title>';
-const worker = `import init, { catalog_search_contract, catalog_search_reopen } from '/bindings.js';
+const worker = `import init, { catalog_search_contract, catalog_search_reopen,
+  catalog_search_probe_prepare, catalog_search_probe_measure } from '/bindings.js';
 try {
   await init();
-  const result = self.location.search
-    ? { reopened: await catalog_search_reopen() }
-    : { report: JSON.parse(await catalog_search_contract(${generatedWorks})) };
-  self.postMessage(result);
+  const params = new URLSearchParams(self.location.search);
+  let result;
+  switch (params.get('operation')) {
+    case 'prepare': result = JSON.parse(await catalog_search_probe_prepare(${rows})); break;
+    case 'warm': result = JSON.parse(await catalog_search_probe_measure(undefined, ${hotRounds})); break;
+    case 'cold': result = JSON.parse(await catalog_search_probe_measure(Number(params.get('case')), 1)); break;
+    case 'reopen': result = { reopened: await catalog_search_reopen() }; break;
+    default: result = { report: JSON.parse(await catalog_search_contract(${rows})) };
+  }
+  self.postMessage({ result });
 } catch (error) { self.postMessage({ error: String(error) }); }`;
 
 const server = createServer(async (request, response) => {
@@ -58,21 +69,35 @@ try {
   browser = await chromium.launch({ channel: 'chrome', headless: true });
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${server.address().port}`);
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async ({ mode, coldRounds }) => {
     const run = (url) => new Promise((resolve, reject) => {
       const worker = new Worker(url, { type: 'module' });
       worker.onmessage = ({ data }) => {
         worker.terminate();
         if (data.error) reject(new Error(data.error));
-        else resolve(data);
+        else resolve(data.result);
       };
       worker.onerror = ({ message }) => {
         worker.terminate();
         reject(new Error(message));
       };
     });
-    const { report } = await run('/worker.js');
-    const { reopened } = await run('/worker.js?reopen');
+    let result;
+    if (mode === 'probe') {
+      const prepared = await run('/worker.js?operation=prepare');
+      const cold = [];
+      for (let round = 0; round < coldRounds; round++) {
+        for (let query = 0; query < prepared.queries; query++) {
+          cold.push(await run(`/worker.js?operation=cold&case=${query}`));
+        }
+      }
+      const hot = await run('/worker.js?operation=warm');
+      result = { prepared, cold, hot };
+    } else {
+      const { report } = await run('/worker.js');
+      const { reopened } = await run('/worker.js?operation=reopen');
+      result = { report, reopened };
+    }
     const root = await navigator.storage.getDirectory();
     const vfs = await root.getDirectoryHandle('.weft-demo-sqlite');
     const count = async (directory) => {
@@ -90,9 +115,9 @@ try {
       }
       return { files, bytes };
     };
-    return { report, reopened, opfs: await count(vfs) };
-  });
-  assert.equal(result.reopened, true);
+    return { ...result, opfs: await count(vfs) };
+  }, { mode, coldRounds });
+  if (mode === 'contract') assert.equal(result.reopened, true);
   assert(result.opfs.files > 0 && result.opfs.bytes > 0, 'expected physical OPFS files');
   console.log(JSON.stringify({ ...result, chrome: browser.version() }));
 } finally {

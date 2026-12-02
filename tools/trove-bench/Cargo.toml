@@ -25,6 +25,10 @@ path = "src/metadata_view_probe.rs"
 name = "metadata_transfer_view_probe"
 path = "src/metadata_transfer_view_probe.rs"
 
+[[bin]]
+name = "catalog_search_probe"
+path = "src/catalog_search_probe.rs"
+
 [dependencies]
 blake3 = "1"
 bytes = "1"
@@ -45,6 +49,7 @@ trove-management = { path = "../../crates/trove-management" }
 unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v7"] }
+web-time = "1"
 weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "f545a588eedc990529eee136e95d7d1535b3722d" }
 weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "f545a588eedc990529eee136e95d7d1535b3722d", features = ["postgres"] }
 weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "f545a588eedc990529eee136e95d7d1535b3722d" }
