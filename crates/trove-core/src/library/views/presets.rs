@@ -53,6 +53,8 @@ pub struct ProviderViewSpec {
     pub group_as_work_in_date_type: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_source_label: Option<DateSourceLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_creator_split_at: Option<u32>,
 }
 
 impl ProviderViewSpec {
@@ -91,6 +93,14 @@ impl ProviderViewSpec {
         }
         if let Some(role) = &self.creator_role {
             validate_identifier(role, 32, "invalid provider view creator_role")?;
+        }
+        if self
+            .date_creator_split_at
+            .is_some_and(|split| !(1..=100_000).contains(&split))
+        {
+            return Err(plan::invalid(
+                "invalid provider date creator split threshold",
+            ));
         }
         if let Some(label) = &self.date_source_label
             && (!(1..=80).contains(&label.max_chars)
@@ -505,21 +515,102 @@ fn date_type_files(id: &str, tokens: Vec<NameToken>) -> Node {
     )
 }
 
+fn scalar_group(id: &str, property: &str, next: Node) -> Node {
+    node(
+        id,
+        Operation::Group {
+            key: Grouping::Property {
+                source: DateSourceSelector::Unit,
+                path: vec![property.into()],
+            },
+            direction: ItemSortDirection::Asc,
+            next: Box::new(next),
+        },
+    )
+}
+
+fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Vec<Branch> {
+    providers
+        .iter()
+        .filter_map(|spec| {
+            let threshold = spec.date_creator_split_at?;
+            let id = format!("date_type:{type_group}:{}:creator", spec.id);
+            let files = |leaf, layout| {
+                date_type_files(
+                    &format!("{id}:{leaf}"),
+                    vec![NameToken::DateLeaf { layout }],
+                )
+            };
+            let node = scalar_group(
+                &id,
+                date_layout::CREATOR,
+                node(
+                    &format!("{id}:adapt"),
+                    Operation::Adaptive {
+                        threshold,
+                        count_unit: ResultUnit::Artifact,
+                        flat: Box::new(files("flat", date_layout::DateLeaf::CreatorFlat)),
+                        split: Box::new(scalar_group(
+                            &format!("{id}:assets"),
+                            date_layout::ASSET,
+                            files("split", date_layout::DateLeaf::CreatorPage),
+                        )),
+                    },
+                ),
+            );
+            Some(Branch {
+                id: format!("creator-{}", spec.id),
+                label: spec.effective_label().into(),
+                predicate: plan::predicate_and(
+                    property(SOURCE_PROVIDER, &spec.id),
+                    date_layout::present(date_layout::CREATOR),
+                ),
+                date_sources: Vec::new(),
+                next: node,
+            })
+        })
+        .collect()
+}
+
+fn loose_files(type_group: &str) -> Branch {
+    Branch {
+        id: "files".into(),
+        label: "files".into(),
+        predicate: ItemPredicate::default(),
+        date_sources: Vec::new(),
+        next: date_type_files(
+            &format!("date_type:{type_group}:files"),
+            vec![NameToken::DateSourceLabel, NameToken::OriginalName],
+        ),
+    }
+}
+
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
-    let work = ItemPredicate::Or {
-        predicates: providers
+    let work = plan::predicate_or(
+        providers
             .iter()
             .filter(|spec| spec.group_as_work_in_date_type)
-            .map(|spec| property(SOURCE_PROVIDER, &spec.id))
+            .map(|spec| {
+                let source = property(SOURCE_PROVIDER, &spec.id);
+                if spec.date_creator_split_at.is_none() {
+                    return source;
+                }
+                plan::predicate_and(
+                    source,
+                    ItemPredicate::Not {
+                        predicate: Box::new(date_layout::present(date_layout::CREATOR)),
+                    },
+                )
+            })
             .collect(),
-    };
+    );
     let video = plan::predicate_and(
         property(MEDIA_KIND, "video"),
         ItemPredicate::Not {
             predicate: Box::new(work.clone()),
         },
     );
-    let mut other_branches = Vec::new();
+    let mut other_branches = date_creator_branches(providers, "other");
     if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
         other_branches.push(Branch {
             id: "work".into(),
@@ -547,16 +638,20 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             ),
         });
     }
-    other_branches.push(Branch {
-        id: "files".into(),
-        date_sources: Vec::new(),
-        label: "files".into(),
-        predicate: ItemPredicate::default(),
-        next: date_type_files(
-            "date_type:other:files",
-            vec![NameToken::DateSourceLabel, NameToken::OriginalName],
-        ),
-    });
+    other_branches.push(loose_files("other"));
+    let mut video_branches = date_creator_branches(providers, "video");
+    let video_files = if video_branches.is_empty() {
+        loose_files("video").next
+    } else {
+        video_branches.push(loose_files("video"));
+        node(
+            "date_type:video:policy",
+            Operation::Branch {
+                branches: video_branches,
+                directories: false,
+            },
+        )
+    };
     let mut view = definition(
         DATE_TYPE_VIEW,
         providers.to_vec(),
@@ -577,10 +672,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                                 date_sources: Vec::new(),
                                 label: "video".into(),
                                 predicate: video,
-                                next: date_type_files(
-                                    "date_type:video:files",
-                                    vec![NameToken::DateSourceLabel, NameToken::OriginalName],
-                                ),
+                                next: video_files,
                             },
                             Branch {
                                 id: "other".into(),

@@ -303,6 +303,13 @@ pub(crate) fn predicate_and(left: ItemPredicate, right: ItemPredicate) -> ItemPr
     ItemPredicate::And { predicates }
 }
 
+pub(crate) fn predicate_or(mut predicates: Vec<ItemPredicate>) -> ItemPredicate {
+    if predicates.len() == 1 {
+        return predicates.remove(0);
+    }
+    ItemPredicate::Or { predicates }
+}
+
 pub fn split_group(count: u64, threshold: u32) -> bool {
     count > u64::from(threshold)
 }

@@ -54,6 +54,10 @@ impl<'a> SavedViews<'a> {
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
         self.library
             .client
+            .item_apply(date_layout::schema().command(self.library.space())?)
+            .await?;
+        self.library
+            .client
             .item_apply(schema().command(self.library.space())?)
             .await
     }

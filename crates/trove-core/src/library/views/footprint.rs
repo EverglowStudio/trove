@@ -249,6 +249,9 @@ impl ViewFootprint {
                     self.grouping(&presets::creator_group("creator"));
                 }
                 NameToken::FileHash => self.reads_files = true,
+                NameToken::DateLeaf { layout } => {
+                    self.properties.insert(layout.property().into());
+                }
                 NameToken::Literal { .. }
                 | NameToken::ProviderCode
                 | NameToken::SourceLabel

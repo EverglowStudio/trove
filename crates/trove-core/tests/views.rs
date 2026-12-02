@@ -4,6 +4,8 @@
 mod complete_page;
 #[path = "views/composite.rs"]
 mod composite;
+#[path = "views/date_layout.rs"]
+mod date_layout_tests;
 #[path = "views/naming.rs"]
 mod naming;
 #[path = "views/readable.rs"]
@@ -49,6 +51,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: None,
             group_as_work_in_date_type: true,
+            date_creator_split_at: None,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -58,6 +61,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: None,
             group_as_work_in_date_type: true,
+            date_creator_split_at: None,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -67,6 +71,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: Some("uploader".into()),
             group_as_work_in_date_type: true,
+            date_creator_split_at: None,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -76,6 +81,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_creator_split_at: None,
             date_source_label: Some(DateSourceLabel {
                 code: None,
                 separator: Some(".".into()),
@@ -89,6 +95,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_creator_split_at: None,
             date_source_label: None,
         },
     ]

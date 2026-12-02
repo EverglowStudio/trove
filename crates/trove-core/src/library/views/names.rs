@@ -1,10 +1,14 @@
 //! Finite presentation tokens. Names do not identify queries or directories.
-use super::presets::{DateSourceLabel, ProviderViewSpec};
+use super::{
+    date_layout::DateLeaf,
+    presets::{DateSourceLabel, ProviderViewSpec},
+};
 use crate::library::catalog::facts::{
     MediaRole, PresentationFacts, TimeFact, TimePrecision, TimeValue, ZoneOrigin,
 };
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use weft_core::ConnectError;
 
 /// Render a reversible directory component. Duplicate allocation belongs to
@@ -42,6 +46,9 @@ pub enum NameToken {
     Publication,
     DatePublication,
     OriginalName,
+    DateLeaf {
+        layout: DateLeaf,
+    },
     /// The selected canonical File's content hash.
     FileHash,
     WorkLeaf,
@@ -57,6 +64,7 @@ pub struct NameFacts {
     pub provider: Option<String>,
     pub publication: Option<TimeFact>,
     pub presentation: PresentationFacts,
+    pub date_leaf_names: BTreeMap<DateLeaf, String>,
     pub role: Option<MediaRole>,
     /// A proven positive display ordinal, not an untyped source index.
     pub page_ordinal: Option<i64>,
@@ -106,6 +114,11 @@ impl NameTemplate {
                 NameToken::Publication => publication_name(facts.publication.as_ref()),
                 NameToken::DatePublication => date_publication_name(facts.publication.as_ref()),
                 NameToken::OriginalName => original_name(facts),
+                NameToken::DateLeaf { layout } => facts
+                    .date_leaf_names
+                    .get(layout)
+                    .cloned()
+                    .unwrap_or_default(),
                 NameToken::FileHash => facts.file_hash.clone().unwrap_or_default(),
                 NameToken::WorkLeaf => work_leaf(facts),
             };

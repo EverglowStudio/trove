@@ -4,6 +4,7 @@ mod backend;
 mod calendar;
 #[cfg(not(target_arch = "wasm32"))]
 mod compiler;
+pub mod date_layout;
 mod executor;
 mod file_names;
 mod footprint;

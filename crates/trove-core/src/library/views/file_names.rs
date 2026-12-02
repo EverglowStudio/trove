@@ -155,26 +155,34 @@ pub(super) fn candidates_with(
     providers: &[ProviderViewSpec],
 ) -> Result<Vec<Candidate>, ConnectError> {
     labels::parse(base)?;
-    let anchor = [
-        NameToken::FileHash,
-        NameToken::WorkLeaf,
-        NameToken::OriginalName,
-        NameToken::Title,
-        NameToken::ProviderCode,
-        NameToken::Creator,
-    ]
-    .into_iter()
-    .filter(|token| {
-        !matches!(token, NameToken::Title | NameToken::Creator)
-            || matches!(context, Context::Member)
-    })
-    .find_map(|token| {
-        template
-            .tokens
-            .iter()
-            .position(|candidate| *candidate == token)
-            .map(|index| (index, token))
-    });
+    let anchor = template
+        .tokens
+        .iter()
+        .enumerate()
+        .find(|(_, token)| matches!(token, NameToken::DateLeaf { .. }))
+        .map(|(index, token)| (index, token.clone()))
+        .or_else(|| {
+            [
+                NameToken::FileHash,
+                NameToken::WorkLeaf,
+                NameToken::OriginalName,
+                NameToken::Title,
+                NameToken::ProviderCode,
+                NameToken::Creator,
+            ]
+            .into_iter()
+            .filter(|token| {
+                !matches!(token, NameToken::Title | NameToken::Creator)
+                    || matches!(context, Context::Member)
+            })
+            .find_map(|token| {
+                template
+                    .tokens
+                    .iter()
+                    .position(|candidate| *candidate == token)
+                    .map(|index| (index, token))
+            })
+        });
     let Some((index, token)) = anchor else {
         // A two-digit publication year alone has thousands of possible source
         // years and offsets. It cannot be expanded into a bounded indexed set.
@@ -200,6 +208,12 @@ pub(super) fn candidates_with(
             continue;
         }
         match token {
+            NameToken::DateLeaf { layout } => {
+                result.push(Candidate {
+                    owner: string_predicate(vec![layout.property().into()], value, prefix)?,
+                    ..Candidate::default()
+                });
+            }
             NameToken::FileHash => {
                 if !value.is_empty()
                     && value.len() <= 64

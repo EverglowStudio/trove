@@ -949,6 +949,7 @@ pub fn provider_specs(oracle: &Oracle) -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_creator_split_at: None,
             date_source_label: None,
         })
         .collect()

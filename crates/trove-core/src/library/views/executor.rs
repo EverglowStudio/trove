@@ -448,7 +448,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 [names::NameToken::Title
                     | names::NameToken::OriginalName
                     | names::NameToken::WorkLeaf
-                    | names::NameToken::FileHash]
+                    | names::NameToken::FileHash
+                    | names::NameToken::DateLeaf { .. }]
             ) {
                 return Ok(false);
             }
@@ -1526,17 +1527,22 @@ impl<'a, R: ViewRead> Views<'a, R> {
                         return Err(plan::invalid("date source constraint budget exceeded"));
                     }
                     // First matching branch wins, even when caller predicates overlap.
-                    let predicate = plan::predicate_and(
-                        branch.predicate.clone(),
-                        ItemPredicate::Not {
-                            predicate: Box::new(ItemPredicate::Or {
-                                predicates: branches[..index]
-                                    .iter()
-                                    .map(|b| b.predicate.clone())
-                                    .collect(),
-                            }),
-                        },
-                    );
+                    let predicate = if index == 0 {
+                        branch.predicate.clone()
+                    } else {
+                        let prior = plan::predicate_or(
+                            branches[..index]
+                                .iter()
+                                .map(|b| b.predicate.clone())
+                                .collect(),
+                        );
+                        plan::predicate_and(
+                            branch.predicate.clone(),
+                            ItemPredicate::Not {
+                                predicate: Box::new(prior),
+                            },
+                        )
+                    };
                     // Identity inputs are already the final unit, including
                     // dated selections. Admit this branch before date reduction
                     // so indexed kind/provider constraints can drive the query.
@@ -1707,6 +1713,15 @@ pub(crate) fn name_facts(
         .map_err(|_| plan::invalid("invalid media role"))?;
     Ok(names::NameFacts {
         presentation,
+        date_leaf_names: date_layout::DateLeaf::ALL
+            .into_iter()
+            .filter_map(|layout| {
+                properties
+                    .get(layout.property())?
+                    .as_str()
+                    .map(|name| (layout, name.to_owned()))
+            })
+            .collect(),
         publication: dates.get(&TimeField::Published).cloned(),
         role,
         provider: properties
