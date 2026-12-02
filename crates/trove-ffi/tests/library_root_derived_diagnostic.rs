@@ -167,6 +167,10 @@ fn host_error(error: &trove_host::Error, remaining: &mut usize) -> Value {
         #[cfg(target_os = "macos")]
         Error::MountCancelled => json!({"kind": "MountCancelled"}),
         #[cfg(target_os = "macos")]
+        Error::MountMetadataRoute(error) => {
+            json!({"kind": "MountMetadataRoute", "reason": format!("{error:?}")})
+        }
+        #[cfg(target_os = "macos")]
         Error::MountCommand { operation, code } => {
             json!({"kind": "MountCommand", "operation": operation, "code": code})
         }

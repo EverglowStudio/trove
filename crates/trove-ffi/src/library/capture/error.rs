@@ -73,6 +73,8 @@ fn host_error(error: &trove_host::Error, out: &mut Vec<CaptureFailure>) {
         #[cfg(target_os = "macos")]
         E::MountCancelled => push(out, Kind::Canceled),
         #[cfg(target_os = "macos")]
+        E::MountMetadataRoute(_) => push(out, Kind::Unavailable),
+        #[cfg(target_os = "macos")]
         E::MountCommand { .. } => push(out, Kind::Host),
     }
 }
@@ -113,7 +115,7 @@ fn management(error: &trove_management::Error, out: &mut Vec<CaptureFailure>) {
         E::LogCorrupt => push(out, Kind::DataLoss),
         E::Evidence(_) | E::Conflict => push(out, Kind::Conflict),
         E::NotFound => push(out, Kind::NotFound),
-        E::Disabled => push(out, Kind::FailedPrecondition),
+        E::Disabled | E::TrashExpired => push(out, Kind::FailedPrecondition),
         E::Schema => push(out, Kind::Schema),
         E::Capacity => push(out, Kind::ResourceExhausted),
         E::Closed => push(out, Kind::Closed),
