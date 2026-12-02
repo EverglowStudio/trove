@@ -403,6 +403,8 @@ async fn continue_rebuild(
     latest: &ItemReadVersion,
     mut current: State,
 ) -> Result<State, ConnectError> {
+    let before = current.clone();
+    let mut documents = Vec::new();
     for _ in 0..BUILD_PAGES_PER_TURN {
         let Some(after) = current
             .building_after
@@ -425,23 +427,23 @@ async fn continue_rebuild(
             )
             .await
             .map_err(item_error)?;
-        let documents = projection::documents(
-            store,
-            space,
-            latest,
-            page.entries.into_iter().map(|row| row.item).collect(),
-        )
-        .await?;
-        let next = State {
-            building_after: Some(if page.has_more {
-                page.through
-            } else {
-                FINISHED_SCAN.into()
-            }),
-            ..current.clone()
-        };
-        write(store, space, Some(&current), &next, Some(&[]), documents).await?;
-        current = next;
+        documents.extend(
+            projection::documents(
+                store,
+                space,
+                latest,
+                page.entries.into_iter().map(|row| row.item).collect(),
+            )
+            .await?,
+        );
+        current.building_after = Some(if page.has_more {
+            page.through
+        } else {
+            FINISHED_SCAN.into()
+        });
+    }
+    if current != before {
+        write(store, space, Some(&before), &current, Some(&[]), documents).await?;
     }
     Ok(current)
 }
@@ -544,21 +546,27 @@ pub(super) async fn candidates(
     space: &ItemSpaceKey,
     state: &State,
     keys: &BTreeSet<String>,
+    authorized: Option<&BTreeSet<String>>,
     after: &str,
     limit: usize,
 ) -> Result<Vec<Document>, ConnectError> {
+    if authorized.is_some_and(BTreeSet::is_empty) {
+        return Ok(Vec::new());
+    }
     // The smallest N IDs in the union must be in the smallest N of at
     // least one posting run. Bound each index seek before deduplication.
     let mut runs = keys.iter().map(|key| {
-        let seek = Query::select()
-            .column("item_id")
+        let mut seek = Query::select();
+        seek.column("item_id")
             .from(POSTING)
             .and_where(Expr::col("workspace").eq(&space.workspace_id))
             .and_where(Expr::col("token").eq(key))
             .and_where(Expr::col("item_id").gt(after))
             .order_by("item_id", Order::Asc)
-            .limit(limit as u64)
-            .to_owned();
+            .limit(limit as u64);
+        if let Some(ids) = authorized {
+            seek.and_where(Expr::col("item_id").is_in(ids));
+        }
         Query::select()
             .column("item_id")
             .from_subquery(seek, "posting")

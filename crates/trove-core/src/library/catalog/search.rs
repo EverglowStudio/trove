@@ -319,13 +319,38 @@ async fn page(
     }
 
     let keys = query.keys();
+    let constrained = !matches!(request.scope, ItemQueryScope::All)
+        || request.predicate != ItemPredicate::default();
+    let authorized = if constrained {
+        let scope = ItemQuery {
+            scope: request.scope.clone(),
+            predicate: request.predicate.clone(),
+            order: Vec::new(),
+        };
+        let rows = store
+            .item_query_checked(space, &version, &scope, "", HIT_BATCH as u32)
+            .await
+            .map_err(item_error)?;
+        (!rows.has_more).then(|| rows.entries.into_iter().map(|row| row.item.id).collect())
+    } else {
+        None
+    };
     let mut found = BTreeMap::new();
     let mut total = 0;
     let mut last = String::new();
     let limit = request.limit as usize;
     // Check every candidate batch before counting or taking the top page.
     loop {
-        let documents = index::candidates(store, space, &state, &keys, &last, HIT_BATCH).await?;
+        let documents = index::candidates(
+            store,
+            space,
+            &state,
+            &keys,
+            authorized.as_ref(),
+            &last,
+            HIT_BATCH,
+        )
+        .await?;
         if documents.is_empty() {
             break;
         }
@@ -335,15 +360,19 @@ async fn page(
                 .expect("candidate batch is nonempty")
                 .item_id,
         );
-        let admitted = allowed(
-            store,
-            space,
-            &version,
-            request.scope.clone(),
-            request.predicate.clone(),
-            documents.iter().map(|doc| doc.item_id.clone()).collect(),
-        )
-        .await?;
+        let admitted = if let Some(ids) = &authorized {
+            ids.clone()
+        } else {
+            allowed(
+                store,
+                space,
+                &version,
+                request.scope.clone(),
+                request.predicate.clone(),
+                documents.iter().map(|doc| doc.item_id.clone()).collect(),
+            )
+            .await?
+        };
         let evidence = evidence(
             store,
             space,
