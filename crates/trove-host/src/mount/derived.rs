@@ -25,7 +25,11 @@ mod tests;
 pub const FORMAT: u32 = 1;
 const MAX_DIRECTORY_ENTRIES: u32 = 1_000_000;
 const MAX_CACHED_DIRECTORIES: usize = 16;
+#[cfg(not(test))]
 const MAX_CACHED_ENTRIES: usize = 250_000;
+// Two full pages let the paging regression cross the budget in SQLite.
+#[cfg(test)]
+const MAX_CACHED_ENTRIES: usize = 256;
 const MAX_CURSOR_BYTES: usize = 4096;
 
 struct CachedDirectory {
@@ -33,6 +37,47 @@ struct CachedDirectory {
     version: ViewGeneration,
     directory: DerivedDirectory,
     entries: Arc<Vec<DerivedEntry>>,
+}
+
+#[derive(Default)]
+struct PendingPages {
+    ordinary: VecDeque<CachedDirectory>,
+    // One continuation can retain up to MAX_DIRECTORY_ENTRIES. Ordinary
+    // child directories use their own budget during depth-first traversal.
+    oversized: Option<CachedDirectory>,
+}
+
+impl PendingPages {
+    fn iter(&self) -> impl Iterator<Item = &CachedDirectory> {
+        self.ordinary.iter().chain(self.oversized.iter())
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&CachedDirectory) -> bool) {
+        self.ordinary.retain(&mut keep);
+        if self.oversized.as_ref().is_some_and(|row| !keep(row)) {
+            self.oversized = None;
+        }
+    }
+
+    fn insert(&mut self, directory: CachedDirectory) -> CatalogResult<()> {
+        let len = directory.entries.len();
+        if len > MAX_CACHED_ENTRIES {
+            self.oversized = Some(directory);
+            return Ok(());
+        }
+        let mut total = len
+            + self
+                .ordinary
+                .iter()
+                .map(|row| row.entries.len())
+                .sum::<usize>();
+        while self.ordinary.len() >= MAX_CACHED_DIRECTORIES || total > MAX_CACHED_ENTRIES {
+            let oldest = self.ordinary.pop_front().ok_or(CatalogError::Conflict)?;
+            total -= oldest.entries.len();
+        }
+        self.ordinary.push_back(directory);
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,7 +135,7 @@ impl PageCursor {
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
-    pending_pages: Mutex<VecDeque<CachedDirectory>>,
+    pending_pages: Mutex<PendingPages>,
 }
 
 impl Namespace {
@@ -197,19 +242,13 @@ impl Namespace {
         let mut cache = cache()?;
         if !has_more {
             cache.retain(|row| !matches(row));
-        } else if entries.len() <= MAX_CACHED_ENTRIES && !cache.iter().any(matches) {
-            let mut total =
-                entries.len() + cache.iter().map(|row| row.entries.len()).sum::<usize>();
-            while cache.len() >= MAX_CACHED_DIRECTORIES || total > MAX_CACHED_ENTRIES {
-                let oldest = cache.pop_front().ok_or(CatalogError::Conflict)?;
-                total -= oldest.entries.len();
-            }
-            cache.push_back(CachedDirectory {
+        } else if !cache.iter().any(matches) {
+            cache.insert(CachedDirectory {
                 generation_id: binding.generation_id.clone(),
                 version: plan.generation,
                 directory: directory.clone(),
                 entries,
-            });
+            })?;
         }
         Ok(result)
     }

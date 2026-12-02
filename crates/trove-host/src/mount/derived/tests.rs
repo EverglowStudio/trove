@@ -162,6 +162,7 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
     reopened.close().await.unwrap();
 }
 
+mod paging;
 mod refresh_scope;
 
 async fn published_names(
@@ -335,7 +336,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
     let root = &binding.plan.root;
     let first = ns.page(binding, root, "", 128).await.unwrap();
     assert!(first.has_more);
-    let cached = ns.pending_pages.lock().unwrap()[0].entries.clone();
+    let cached = ns.pending_pages.lock().unwrap().ordinary[0].entries.clone();
     for row in first.entries.iter().take(MAX_CACHED_DIRECTORIES + 1) {
         let DerivedTarget::Directory(child) = &row.target else {
             panic!("expected work directory")
@@ -349,8 +350,8 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
     }
     {
         let cache = ns.pending_pages.lock().unwrap();
-        assert_eq!(cache.len(), 1);
-        assert!(Arc::ptr_eq(&cache[0].entries, &cached));
+        assert_eq!(cache.iter().count(), 1);
+        assert!(Arc::ptr_eq(&cache.ordinary[0].entries, &cached));
     }
     let mut corrupted: PageCursor = serde_json::from_str(&first.through).unwrap();
     corrupted.offset -= 1;
@@ -373,7 +374,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
     ));
     let last = ns.page(binding, root, &first.through, 128).await.unwrap();
     assert!(!last.has_more && last.entries.len() + first.entries.len() == expected.len());
-    assert!(ns.pending_pages.lock().unwrap().is_empty());
+    assert!(ns.pending_pages.lock().unwrap().iter().next().is_none());
     assert_eq!(
         ns.page(binding, root, &first.through, 128).await.unwrap(),
         last
@@ -400,7 +401,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
         ns.page(binding, root, &first.through, 1).await,
         Err(CatalogError::StaleDirectory)
     ));
-    assert!(ns.pending_pages.lock().unwrap().is_empty());
+    assert!(ns.pending_pages.lock().unwrap().iter().next().is_none());
     drop(catalog);
     drop(ns);
     drop(views);
