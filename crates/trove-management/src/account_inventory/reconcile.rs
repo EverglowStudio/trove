@@ -1,6 +1,6 @@
 use super::{
     schema::{batch, observation, scope, staged},
-    store::verify_access,
+    store::{account, release_renewed_memberships, verify_access},
     *,
 };
 use crate::{ManagementStore, store::finish};
@@ -119,11 +119,27 @@ impl ManagementStore {
             {
                 return Err(Error::Capacity);
             }
+            let owner = access.account.id.to_string();
+            let base_revision = revision(&tx, &owner, collection).await?;
+            if base_revision == 0 {
+                scope::Entity::insert(scope::ActiveModel {
+                    account_id: Set(owner),
+                    collection: Set(collection.into()),
+                    revision: Set(0),
+                })
+                .on_conflict(
+                    OnConflict::columns([scope::Column::AccountId, scope::Column::Collection])
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec_without_returning(&tx)
+                .await?;
+            }
             let receipt = BatchReceipt {
                 batch_id: id,
                 account_id: access.account.id,
                 collection: collection.into(),
-                base_revision: revision(&tx, &access.account.id.to_string(), collection).await?,
+                base_revision,
                 rule_revision: super::publication::read_rule(&tx, access.account.id, collection)
                     .await?
                     .map_or(0, |rule| rule.revision),
@@ -260,7 +276,8 @@ impl ManagementStore {
             if receipt.applied_revision.is_some() {
                 return Ok(receipt);
             }
-            if revision(&tx, &owner, &receipt.collection).await? != base {
+            let current_revision = recorded_revision(&tx, &owner, &receipt.collection).await?;
+            if current_revision.unwrap_or(0) != base {
                 return Err(Error::Conflict);
             }
             let credentials = self
@@ -287,6 +304,10 @@ impl ManagementStore {
                 staged.values(),
             ))
             .await?;
+            if receipt.complete && current_revision.is_some() {
+                let (account, _) = account(&tx, receipt.account_id).await?;
+                Box::pin(release_renewed_memberships(&tx, &account, &staged)).await?;
+            }
             for (key, observed) in staged {
                 upsert_observation(
                     &tx,
@@ -431,7 +452,15 @@ pub(super) async fn update_verified_membership(
     let now = crate::external::facts::now_ms()?;
     for row in rows {
         upsert_observation(tx, &owner, &row.collection, identity.clone(), &value, now).await?;
-        let base = revision(tx, &owner, &row.collection).await?;
+    }
+    // A pull started before verification cannot prove a subsequent renewal,
+    // even if the plan had no observation when that pull began.
+    let scopes = scope::Entity::find()
+        .filter(scope::Column::AccountId.eq(&owner))
+        .all(tx)
+        .await?;
+    for row in scopes {
+        let base = u64::try_from(row.revision).map_err(|_| Error::Schema)?;
         bump(tx, &owner, &row.collection, base).await?;
     }
     Ok(())
@@ -442,12 +471,19 @@ fn sql_revision(value: u64) -> Result<i64> {
 }
 
 async fn revision(db: &impl ConnectionTrait, owner: &str, collection: &str) -> Result<u64> {
+    Ok(recorded_revision(db, owner, collection).await?.unwrap_or(0))
+}
+
+async fn recorded_revision(
+    db: &impl ConnectionTrait,
+    owner: &str,
+    collection: &str,
+) -> Result<Option<u64>> {
     scope::Entity::find_by_id((owner.to_owned(), collection.to_owned()))
         .one(db)
         .await?
-        .map_or(Ok(0), |row| {
-            u64::try_from(row.revision).map_err(|_| Error::Schema)
-        })
+        .map(|row| u64::try_from(row.revision).map_err(|_| Error::Schema))
+        .transpose()
 }
 
 async fn bump(tx: &DatabaseTransaction, owner: &str, collection: &str, base: u64) -> Result<u64> {

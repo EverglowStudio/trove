@@ -2,6 +2,8 @@ use super::*;
 use crate::{ManagementStore, api};
 use weft_storage::Store;
 
+mod billing;
+
 const COLLECTION: &str = "subscriptions";
 
 fn reference(format: &str, key: &str) -> p::TypedRef {

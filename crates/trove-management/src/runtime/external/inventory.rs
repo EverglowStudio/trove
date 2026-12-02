@@ -574,8 +574,11 @@ impl Worker {
         {
             return Err(Error::Conflict);
         }
-        if let Some((original, saved)) = review.confirm {
-            if original == id && saved != fingerprint {
+        if review.receipt.state != CancellationState::Reviewed {
+            if let Some((original, saved)) = review.confirm
+                && original == id
+                && saved != fingerprint
+            {
                 return Err(Error::Conflict);
             }
             let route = review.route.clone();

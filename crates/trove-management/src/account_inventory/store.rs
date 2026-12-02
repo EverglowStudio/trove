@@ -7,6 +7,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
     PaginatorTrait, QueryFilter, Set,
 };
+use std::collections::BTreeMap;
 
 pub(in crate::account_inventory) async fn account(
     tx: &DatabaseTransaction,
@@ -121,6 +122,9 @@ impl ManagementStore {
                 }
                 return Ok((review, false));
             }
+            if review.receipt.state != CancellationState::Reviewed {
+                return Ok((review, false));
+            }
             if cancellation::Entity::find()
                 .filter(cancellation::Column::ConfirmCommand.eq(command_id.to_string()))
                 .one(&tx)
@@ -233,25 +237,84 @@ fn membership_id(review: &BillingReview) -> Result<String> {
 
 fn billing_model(row: &cancellation::Model) -> Result<BillingReview> {
     let review: BillingReview = decode(&row.payload)?;
-    let fenced = matches!(
-        review.receipt.state,
-        CancellationState::PendingVerification
-            | CancellationState::RenewalOff
-            | CancellationState::Ended
-    );
+    let state_valid = match review.receipt.state {
+        CancellationState::Reviewed => !row.fenced && review.confirm.is_none(),
+        CancellationState::TermsChanged => !row.fenced,
+        CancellationState::PendingVerification | CancellationState::Ended => {
+            row.fenced && review.confirm.is_some()
+        }
+        CancellationState::RenewalOff => review.confirm.is_some(),
+    };
     if row.id != review.receipt.preview_id.to_string()
         || row.member != membership_id(&review)?
         || row.preview_digest != review.receipt.digest
         || review.terms_digest()? != review.receipt.digest
         || row.confirm_command != review.confirm.map(|(id, _)| id.to_string())
-        || row.fenced != fenced
+        || !state_valid
         || review.receipt.account_id != review.access.account.id
-        || (review.receipt.state == CancellationState::Reviewed) != review.confirm.is_none()
         || review.confirm.is_some() != review.receipt.confirmed_at_ms.is_some()
     {
         return Err(Error::Schema);
     }
     Ok(review)
+}
+
+async fn retire_open_reviews(tx: &DatabaseTransaction, member: &str) -> Result<()> {
+    let rows = cancellation::Entity::find()
+        .filter(cancellation::Column::Member.eq(member))
+        .filter(cancellation::Column::ConfirmCommand.is_null())
+        .all(tx)
+        .await?;
+    for row in rows {
+        let mut review = billing_model(&row)?;
+        if review.receipt.state == CancellationState::Reviewed {
+            review.receipt.state = CancellationState::TermsChanged;
+            save_review(tx, row, &review, false).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A complete snapshot at the current revision can start another billing cycle.
+/// Retire earlier open reviews even when the provider restores the same terms.
+pub(super) async fn release_renewed_memberships(
+    tx: &DatabaseTransaction,
+    account: &api::Account,
+    observations: &BTreeMap<String, p::InventoryObservation>,
+) -> Result<()> {
+    let renews = |value: &p::InventoryObservation| {
+        matches!(value, p::InventoryObservation::Membership { membership }
+            if membership.state == p::MembershipState::Active && membership.renews == Some(true))
+    };
+    if !observations.values().any(renews) {
+        return Ok(());
+    }
+    let rows = cancellation::Entity::find()
+        .filter(cancellation::Column::Fenced.eq(true))
+        .all(tx)
+        .await?;
+    for row in rows {
+        let review = billing_model(&row)?;
+        if review.receipt.state != CancellationState::RenewalOff
+            || review.receipt.account_id.to_string() != account.id
+            || review.access.provider.provider_id != account.provider
+            || review.access.remote_account.key != account.remote_id
+        {
+            continue;
+        }
+        let identity = p::InventoryObservation::Membership {
+            membership: review.receipt.terms.membership,
+        }
+        .identity()?
+        .to_hex();
+        if observations.get(&identity).is_some_and(renews) {
+            retire_open_reviews(tx, &row.member).await?;
+            let mut update = row.into_active_model();
+            update.fenced = Set(false);
+            update.update(tx).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn save_review(
