@@ -48,6 +48,7 @@ pub async fn catalog_search_probe_prepare(rows: u32) -> String {
         .await
         .unwrap();
     owner.close().await.unwrap();
+    assert_eq!(index_size.documents, i64::from(rows + corpus::FIXED_ITEMS));
     json!({"corpus_version": corpus::CORPUS_VERSION, "generated_items": rows, "graph_items": state.item_count,
         "index_size": index_size, "seed_ms": seed_ms, "rebuild_ms": rebuild_ms, "version": version,
         "queries": sample::QUERIES.len()}).to_string()

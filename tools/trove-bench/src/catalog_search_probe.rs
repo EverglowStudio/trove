@@ -143,10 +143,16 @@ async fn prepare(workspace: &str, file: &Path, rows: u32) -> Result<()> {
         let rebuild_ms = sample::milliseconds(start);
         let state = library.state().await?;
         let index_size = sample::index_size(&owner, workspace).await?;
+        if index_size.documents != i64::from(rows + corpus::FIXED_ITEMS) {
+            return Err(ConnectError::failed_precondition(
+                "benchmark index contains an unexpected number of searchable Items",
+            ));
+        }
         Ok::<_, ConnectError>(
             json!({"corpus_version": corpus::CORPUS_VERSION, "generated_items": rows,
             "graph_items": state.item_count, "index_size": index_size,
-            "seed_ms": seed_ms, "rebuild_ms": rebuild_ms, "version": version}),
+            "seed_ms": seed_ms, "rebuild_ms": rebuild_ms, "version": version,
+            "queries": sample::QUERIES.len()}),
         )
     }
     .await;

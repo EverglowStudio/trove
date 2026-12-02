@@ -1,6 +1,6 @@
 # Catalog search benchmark
 
-Run the release build on an isolated library. The shared corpus creates one million searchable Works, People, Tags, directories and Files by default. Its text, paths and public numbers are deterministic. A repeated preparation with the same size retains committed batches. Use a new workspace and database when changing the size. Record the source revision, host hardware, browser version, PostgreSQL version, network path and cache conditions with the measurements.
+Run the release build on an isolated library. The shared corpus creates one million searchable Works, People, Tags, directories and Files by default, plus 35 fixed search and directory records. Its text, paths and public numbers are deterministic. A repeated preparation with the same size and corpus version retains committed batches. Use a new workspace and database when changing the size or corpus version. Record the source revision, host hardware, browser version, PostgreSQL version, network path and cache conditions with the measurements.
 
 Build the native probe with the locked `tools/trove-bench` workspace.
 
@@ -28,7 +28,7 @@ wasm-bindgen --target web --out-dir "$bindings" --out-name bindings \
 node crates/trove-core/tests/search_support/opfs.mjs "$bindings" "$playwright_index" probe > opfs.json
 ```
 
-Set `TROVE_SEARCH_FIXTURE_ITEMS`, `TROVE_SEARCH_HOT_ROUNDS` and `TROVE_SEARCH_COLD_ROUNDS` for bounded browser smoke tests. The report verifies corpus size, query labels and exact result counts across backends. It emits overall and per-query P50 and P95, index payload sizes and preparation times. Use the first-connection fields when comparing cold end-to-end latency.
+Set `TROVE_SEARCH_FIXTURE_ITEMS`, `TROVE_SEARCH_HOT_ROUNDS` and `TROVE_SEARCH_COLD_ROUNDS` for bounded browser smoke tests. The report verifies corpus size, query coverage and exact result counts across backends, and stable first pages across repeated runs on each backend. It emits overall and per-query P50 and P95, index payload sizes and preparation times. Use the first-connection fields when comparing cold end-to-end latency.
 
 ```sh
 python3 tools/trove-bench/src/catalog_search/report.py --rows 1000000 \

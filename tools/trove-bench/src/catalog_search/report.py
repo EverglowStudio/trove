@@ -22,20 +22,30 @@ def percentiles(values):
 def summarize(prepared, hot, cold, expected):
     if prepared["generated_items"] != expected:
         raise ValueError("search corpus has a different number of generated Items")
-    stats = defaultdict(lambda: {"hot": [], "cold": [], "first_connection": [], "totals": set()})
+    documents = prepared["index_size"]["documents"]
+    if not expected <= documents <= prepared["graph_items"]:
+        raise ValueError("search index does not cover the prepared corpus")
+    stats = defaultdict(lambda: {"hot": [], "cold": [], "first_connection": [], "pages": set()})
     for row in hot:
         stats[row["query"]]["hot"].append(row["latency_ms"])
-        stats[row["query"]]["totals"].add(row["total"])
+        stats[row["query"]]["pages"].add((row["total"], row["page_digest"]))
     for item in cold:
         row = item["sample"]
         stats[row["query"]]["cold"].append(row["latency_ms"])
         stats[row["query"]]["first_connection"].append(item["opened_and_query_ms"])
-        stats[row["query"]]["totals"].add(row["total"])
+        stats[row["query"]]["pages"].add((row["total"], row["page_digest"]))
+    if len(stats) != prepared["queries"]:
+        raise ValueError("search samples do not cover all query cases")
+    for kind in ("hot", "cold"):
+        counts = {len(values[kind]) for values in stats.values()}
+        if 0 in counts or len(counts) != 1:
+            raise ValueError(f"incomplete {kind} search sampling rounds")
     per_query = {}
     for name, values in stats.items():
-        if len(values["totals"]) != 1:
-            raise ValueError(f"unstable matching count for {name}")
-        per_query[name] = dict(total=next(iter(values["totals"])), **{
+        if len(values["pages"]) != 1:
+            raise ValueError(f"unstable matching count or first page for {name}")
+        count, _ = next(iter(values["pages"]))
+        per_query[name] = dict(total=count, **{
             kind: percentiles(values[kind]) for kind in ("hot", "cold", "first_connection")})
     total = {kind: percentiles([ms for values in stats.values() for ms in values[kind]])
              for kind in ("hot", "cold", "first_connection")}
@@ -58,7 +68,8 @@ def main():
         engines[name] = summarize(prepared, hot["samples"], cold["samples"], args.rows)
     opfs = read(args.opfs)
     engines["opfs"] = summarize(opfs["prepared"], opfs["hot"], opfs["cold"], args.rows)
-    identities = {(result["corpus_version"], tuple(sorted((q, fact["total"]) for q, fact in result["queries"].items())))
+    identities = {(result["corpus_version"], result["index_size"]["documents"],
+                   tuple(sorted((q, fact["total"]) for q, fact in result["queries"].items())))
                   for result in engines.values()}
     if len(identities) != 1:
         raise ValueError("search corpus or matching counts differ across engines")

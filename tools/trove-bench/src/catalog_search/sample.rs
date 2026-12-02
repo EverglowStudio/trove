@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::BTreeSet;
 use trove_core::library::{ItemQueryScope, Library, catalog::search::SearchRequest};
 use web_time::Instant;
 use weft_core::{ConnectError, service::Owner};
@@ -30,6 +31,7 @@ pub struct Sample {
     pub latency_ms: f64,
     pub total: u64,
     pub returned: usize,
+    pub page_digest: String,
 }
 
 #[derive(Serialize)]
@@ -119,20 +121,26 @@ pub async fn read(library: &Library, case: usize) -> Result<Sample, ConnectError
         .await?;
     let latency_ms = milliseconds(start);
     let number_is_first = page.hits.first().is_some_and(|hit| hit.title == "重庆夜景");
+    let unique: BTreeSet<_> = page.hits.iter().map(|hit| &hit.item_id).collect();
     if (query == "identifier" && (!number_is_first || page.total != 1))
         || (query == "different_digits" && page.total != 0)
         || (query != "different_digits" && page.total == 0)
         || page.hits.len() as u64 != page.total.min(20)
+        || unique.len() != page.hits.len()
+        || page.next.is_some() != (page.total > 20)
     {
         return Err(ConnectError::failed_precondition(
             "benchmark query returned unexpected results",
         ));
     }
+    let encoded = serde_json::to_vec(&page.hits)
+        .map_err(|_| ConnectError::internal("encode measured search page"))?;
     Ok(Sample {
         query,
         latency_ms,
         total: page.total,
-        returned: page.hits.len(),
+        returned: unique.len(),
+        page_digest: blake3::hash(&encoded).to_hex().to_string(),
     })
 }
 

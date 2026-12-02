@@ -8,10 +8,11 @@ use weft_core::{
     items::{DIRECTORY_RELATION, DIRECTORY_TYPE},
 };
 
-pub const CORPUS_VERSION: u32 = 1;
+pub const CORPUS_VERSION: u32 = 2;
 pub const TARGET_ITEMS: u32 = 1_000_000;
-const BATCH: u32 = 256;
+const BATCH: u32 = 768;
 const FOLDERS: usize = 32;
+pub const FIXED_ITEMS: u32 = FOLDERS as u32 + 3;
 const TITLES: [&str; 8] = [
     "城市纪录",
     "音乐雨景",
@@ -82,6 +83,7 @@ pub async fn seed(library: &Library, rows: u32) -> Result<(), ConnectError> {
         ));
     }
     library.catalog().initialize().await?;
+    let mut root_links = Vec::with_capacity(FOLDERS);
     let mut roots = vec![
         item(
             "root",
@@ -108,13 +110,14 @@ pub async fn seed(library: &Library, rows: u32) -> Result<(), ConnectError> {
             title.clone(),
             None,
         ));
-        roots.push(link(
+        root_links.push(link(
             &format!("entry-{index}"),
             ItemRef::Temp("root".into()),
             &id,
             title,
         ));
     }
+    roots.extend(root_links);
     let roots = library
         .apply(
             format!("catalog-search:v{CORPUS_VERSION}:root"),
@@ -127,6 +130,7 @@ pub async fn seed(library: &Library, rows: u32) -> Result<(), ConnectError> {
         .collect();
     for start in (0..rows).step_by(BATCH as usize) {
         let mut batch = Vec::new();
+        let mut links = Vec::new();
         for row in start..(start + BATCH).min(rows) {
             let id = format!("row-{row}");
             let number = format!("QS{row:07}");
@@ -141,7 +145,7 @@ pub async fn seed(library: &Library, rows: u32) -> Result<(), ConnectError> {
                         title.clone(),
                         None,
                     ));
-                    batch.push(link(&format!("edge-{row}"), parent(), &id, title));
+                    links.push(link(&format!("edge-{row}"), parent(), &id, title));
                 }
                 1..=3 => {
                     let name = format!("{title}.mp4");
@@ -157,13 +161,16 @@ pub async fn seed(library: &Library, rows: u32) -> Result<(), ConnectError> {
                         name.clone(),
                         Some(file),
                     ));
-                    batch.push(link(&format!("edge-{row}"), parent(), &id, name));
+                    links.push(link(&format!("edge-{row}"), parent(), &id, name));
                 }
                 4 => batch.push(record(&id, PERSON_TYPE, title, Some(number))?),
                 5 => batch.push(record(&id, TAG_TYPE, title, Some(number))?),
                 _ => batch.push(record(&id, WORK_TYPE, title, Some(number))?),
             }
         }
+        // A full batch fits the graph command limit with all of its entries.
+        // Contiguous creates and appends use the graph's bulk projection path.
+        batch.extend(links);
         let result = library
             .apply(
                 format!("catalog-search:v{CORPUS_VERSION}:rows:{rows}:{start}"),
