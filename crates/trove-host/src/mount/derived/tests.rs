@@ -162,6 +162,7 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
     reopened.close().await.unwrap();
 }
 
+mod managed_trash;
 mod paging;
 mod refresh_scope;
 

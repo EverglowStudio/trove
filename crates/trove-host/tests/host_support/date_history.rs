@@ -338,7 +338,7 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
     let old = file_at_date(&replica, &view, "2026-06-02", historical_file).await;
     assert!(old.name.ends_with("old.bin"));
     let cache = FileCache::open(root.join("cache"), Default::default()).unwrap();
-    read_entry(&cache, &peer.bytes, &old, OLD).await;
+    read_entry(&cache, peer.volume.read_peer(), &old, OLD).await;
 
     let directory = root.join("source");
     fs::create_dir(&directory).unwrap();
@@ -359,7 +359,7 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
     .await;
     let current = file_at_date(&replica, &view, &day, new_file).await;
     assert!(current.name.starts_with("lc") && current.name.ends_with("new.bin"));
-    read_entry(&cache, &peer.bytes, &current, NEW).await;
+    read_entry(&cache, peer.volume.read_peer(), &current, NEW).await;
     assert_eq!(
         file_at_date(&replica, &view, "2026-06-02", historical_file).await,
         old
@@ -369,7 +369,7 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
         &replica,
         &local_owner,
         &view,
-        &peer.bytes,
+        peer.volume.read_peer(),
         root,
         events,
     )
@@ -377,6 +377,6 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
     cache.close().await.unwrap();
     session.close().await.unwrap();
     mac.close().await.unwrap();
-    peer.bytes.close().await;
+    peer.volume.close().await;
     nas.close().await.unwrap();
 }

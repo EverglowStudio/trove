@@ -1,5 +1,6 @@
 //! Product saved-plan adapter over the mount host's version-checked live input.
 //! Acquisition, retirement, native publication and refresh belong to MountHost.
+use super::trash::Authority;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
@@ -7,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use trove_core::library::views::{
-    DirectoryKey, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewTarget,
+    DirectoryKey, EntryIdentity, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewTarget,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -135,13 +136,19 @@ impl PageCursor {
 /// The caller already owns this Owner. No Store, task, token or registry is opened.
 pub struct Namespace {
     owner: Arc<Owner>,
+    authority: Option<Authority>,
     pending_pages: Mutex<PendingPages>,
 }
 
 impl Namespace {
     pub fn new(owner: Arc<Owner>) -> Self {
+        Self::with_authority(owner, None)
+    }
+
+    pub(super) fn with_authority(owner: Arc<Owner>, authority: Option<Authority>) -> Self {
         Self {
             owner,
+            authority,
             pending_pages: Mutex::default(),
         }
     }
@@ -271,6 +278,21 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 }
 
 impl DerivedNamespace for Namespace {
+    fn remove_file<'a>(
+        &'a self,
+        operation: &'a str,
+        selection: &'a weft_mount_catalog::DerivedFileSelection,
+    ) -> DerivedFuture<'a, ()> {
+        Box::pin(async move {
+            let authority = self
+                .authority
+                .as_ref()
+                .ok_or(CatalogError::PermissionDenied)?;
+            let request = trash_request(operation, selection)?;
+            authority.delete(request).await
+        })
+    }
+
     fn plan_refresh<'a>(
         &'a self,
         current: &'a DerivedBinding,
@@ -321,6 +343,69 @@ impl DerivedNamespace for Namespace {
             result
         })
     }
+}
+
+fn trash_request(
+    operation: &str,
+    selection: &weft_mount_catalog::DerivedFileSelection,
+) -> CatalogResult<trove_management::api::TrashMemberRequest> {
+    use trove_core::library::views::presets::DATE_TYPE_VIEW;
+    use trove_management::api::{PublicationFile, TrashMember, TrashMemberRequest, TrashOrigin};
+    canonical_uuid(operation)?;
+    let binding = &selection.binding;
+    let plan = decode_plan(&binding.plan)?;
+    let parent = directory_key(&plan, &binding.plan.root, &selection.directory)?;
+    if plan.definition.identity.id != DATE_TYPE_VIEW
+        || parent.view != DATE_TYPE_VIEW
+        || parent.library != binding.input.space
+        || parent.library.app_id != "trove"
+    {
+        return Err(CatalogError::PermissionDenied);
+    }
+    let EntryIdentity::Representation {
+        work,
+        artifact,
+        binding,
+        file,
+    } = decode(&selection.member_key, MAX_DERIVED_KEY_BYTES)?
+    else {
+        return Err(CatalogError::PermissionDenied);
+    };
+    let entry = &selection.entry;
+    if !entry.present
+        || entry.kind != weft_mount_catalog::EntryKind::File
+        || entry.canonical_item_id != file
+    {
+        return Err(CatalogError::Conflict);
+    }
+    let bytes = entry.file.as_ref().ok_or(CatalogError::NotFile)?;
+    let member = TrashMember {
+        work_id: work,
+        artifact_id: artifact,
+        binding_id: binding,
+        file_id: file,
+        file: Some(PublicationFile {
+            hash: bytes.hash.clone(),
+            size: bytes.size,
+            media_type: bytes.media_type.clone(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let origin = TrashOrigin {
+        view_version: plan.definition.identity.version,
+        parent_json: selection.directory.key.clone(),
+        name: entry.name.clone(),
+        ..Default::default()
+    };
+    Ok(TrashMemberRequest {
+        workspace_id: parent.library.workspace_id,
+        command_id: operation.to_owned(),
+        member: Some(member).into(),
+        origin: Some(origin).into(),
+        ..Default::default()
+    })
 }
 
 /// Product publication uses the shared host's acquisition, immutable generation

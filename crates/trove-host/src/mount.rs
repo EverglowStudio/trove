@@ -5,6 +5,8 @@
 mod command;
 pub mod derived;
 mod filesystem;
+mod trash;
+pub use trash::RemoteVolume;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -88,8 +90,8 @@ pub struct Config {
     pub max_realized_entries: u64,
     pub cache: CacheLimits,
     pub writeback: WritebackLimits,
-    /// An authenticated peer for non-local fixed versions. Metadata uses the local Owner.
-    pub remote: Option<weft_file_cache::ReadPeer>,
+    /// Paired remote bytes and, when explicitly configured, their library authority.
+    pub remote: Option<RemoteVolume>,
 }
 
 impl Config {
@@ -141,7 +143,7 @@ impl Config {
             uid: self.uid,
             gid: self.gid,
             volume_name: self.volume_name.clone(),
-            remote: self.remote.clone(),
+            remote: self.remote.as_ref().map(|remote| remote.bytes.clone()),
             derived_namespace: None,
         }
     }
@@ -179,10 +181,16 @@ struct Signals {
 }
 
 impl Lifetime {
-    fn start(files: Arc<FileHost>, config: Config, initialize: bool) -> Self {
+    fn start(
+        files: Arc<FileHost>,
+        management: Arc<trove_management::Management>,
+        config: Config,
+        initialize: bool,
+    ) -> Self {
         Self::spawn(move |stop, signals| async move {
             run(
                 &files,
+                management,
                 config,
                 initialize,
                 stop,
@@ -312,7 +320,7 @@ impl TroveHost {
         if admission.close.is_some() || admission.mount.is_some() {
             return Err(Error::Invalid("mount already started or host closing"));
         }
-        let mount = Lifetime::start(self.files.clone(), config, initialize);
+        let mount = Lifetime::start(self.files.clone(), self.management(), config, initialize);
         let opening = mount.opening.clone();
         admission.mount = Some(mount);
         Ok(opening)
@@ -344,6 +352,7 @@ fn cancelled(stop: &CancellationToken) -> Result<()> {
 
 async fn run<M, U>(
     files: &FileHost,
+    management: Arc<trove_management::Management>,
     config: Config,
     initialize: bool,
     stop: CancellationToken,
@@ -372,7 +381,11 @@ where
         // Register the product executor on the very same Owner for initial
         // publication and reopening saved derived generations.
         let mut options = config.options();
-        options.derived_namespace = Some(Arc::new(derived::Namespace::new(files.owner())));
+        let authority = match &config.remote {
+            Some(remote) => remote.authority(),
+            None => Some(trash::Authority::Local(management)),
+        };
+        options.derived_namespace = Some(Arc::new(derived::Namespace::with_authority(files.owner(), authority)));
         let mounted = if initialize {
             files.initialize_mount(options).await?
         } else {

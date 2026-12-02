@@ -188,7 +188,8 @@ impl Error {
         }
     }
 
-    pub(crate) fn code(&self) -> connectrpc::ErrorCode {
+    /// The same error classification for in-process callers and the Management service.
+    pub fn code(&self) -> connectrpc::ErrorCode {
         use connectrpc::ErrorCode as C;
         match self {
             Self::Cleanup { cause, .. } => cause.code(),

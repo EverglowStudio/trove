@@ -84,7 +84,7 @@ impl Config {
                 max_sessions: self.write_sessions,
                 max_operations_per_session: self.write_operations,
             },
-            remote: Some(remote.into()),
+            remote: Some(trove_host::mount::RemoteVolume::read_only(remote.into())),
         }
     }
 }

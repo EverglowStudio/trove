@@ -356,7 +356,7 @@ async fn six_saved_view_roots_and_selected_subdirectories_page_after_offline_reo
     let host = TroveHost::initialize(library(&data)).await.unwrap();
     let mut config = config(&host, temp.path().join("unused")).await;
     let initial_peer = peer(&endpoint, &cert);
-    config.remote = Some(initial_peer.clone());
+    config.remote = Some(crate::mount::RemoteVolume::read_only(initial_peer.clone()));
     let mut options = config.options();
     options.derived_namespace = Some(Arc::new(derived::Namespace::new(host.files().owner())));
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -374,7 +374,7 @@ async fn six_saved_view_roots_and_selected_subdirectories_page_after_offline_reo
     drop(host);
 
     let read_peer = peer(&endpoint, &cert);
-    config.remote = Some(read_peer.clone());
+    config.remote = Some(crate::mount::RemoteVolume::read_only(read_peer.clone()));
     let host = TroveHost::open(library(&data)).await.unwrap();
     let mut options = config.options();
     options.derived_namespace = Some(Arc::new(derived::Namespace::new(host.files().owner())));

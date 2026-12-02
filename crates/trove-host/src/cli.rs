@@ -1,8 +1,8 @@
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
-use trove_host::{Config, Error, Result, TroveHost};
 #[cfg(target_os = "macos")]
-use weft_file_cache::ReadPeer;
+use trove_host::mount::RemoteVolume;
+use trove_host::{Config, Error, Result, TroveHost};
 use weft_plugin_host::{Endpoint, Executable, Registration};
 
 use trove_host::startup_plugins as plugins;
@@ -157,7 +157,7 @@ impl MountArgs {
         .await?
     }
 
-    fn config(&self, remote: Option<&ReadPeer>) -> trove_host::mount::Config {
+    fn config(&self, remote: Option<&RemoteVolume>) -> trove_host::mount::Config {
         trove_host::mount::Config {
             workspace_id: self.workspace_id.clone(),
             root_item_id: self.root_item_id.clone(),
@@ -254,7 +254,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     if let Some(peer) = remote {
         // Host close has joined unmount and file-cache reads, even on a startup
         // or signal exit. HTTPS does not support a server cleanup ACK.
-        peer.bytes.close().await;
+        peer.volume.close().await;
     }
     result
 }
@@ -342,15 +342,15 @@ async fn run(
                     if let Some(peer) = remote.as_deref_mut() {
                         metadata_session = peer.start_metadata(&host.files().owner()).await?;
                     }
-                    let bytes = remote.as_ref().map(|peer| &peer.bytes);
+                    let volume = remote.as_ref().map(|peer| &peer.volume);
                     let mounted = tokio::select! {
                         result = async {
                             if metadata_session.is_some() {
                                 let ids: Vec<_> = views.iter().map(|selection| selection.item_id.as_str()).collect();
                                 trove_host::mount::wait_for_inputs(&host, &options.workspace_id, &options.root_item_id, &ids, Duration::from_secs(120)).await?;
                             }
-                            if initialize { host.initialize_mount(options.config(bytes)).await }
-                            else { host.open_mount(options.config(bytes)).await }
+                            if initialize { host.initialize_mount(options.config(volume)).await }
+                            else { host.open_mount(options.config(volume)).await }
                         } => result?,
                         error = host.wait_file_services_failure() => return Err(error),
                         _ = signals.wait() => return Ok(()),

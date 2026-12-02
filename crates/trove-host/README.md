@@ -641,6 +641,14 @@ historical members in one View, the history and subscriptions must belong to
 the same logical Item workspace. The metadata mode checks this before opening
 the library.
 
+To send managed date-view deletions to the NAS, add `management_token_file`
+to the synchronized mapping. Supply an absolute path to the separate, owner-only
+Management capability for this workspace. The host checks the node identity
+before each command. A mapping with only the Library credential grants read
+access to remote files. A standalone local mount sends deletions to its local
+library. Use `recently-deleted list` and `recently-deleted restore` with the
+corresponding library's CLI connection to inspect or restore a deleted member.
+
 After a clean unmount and full host close, keep the same local data root,
 SQLite library, mount storage and original mount arguments, including the
 workspace, root Item, mount ID and all six existing View selections. For the

@@ -85,10 +85,10 @@ async fn both_mount_commands_open_the_local_library_without_contacting_the_read_
         let (options, _) = args.command.mount().unwrap();
         let peer = options.remote_read().await.unwrap().unwrap();
         assert!(peer.metadata_route().is_none());
-        let config = options.config(Some(&peer.bytes));
+        let config = options.config(Some(&peer.volume));
         assert_eq!(config.workspace_id, local);
         assert!(config.remote.is_some());
-        peer.bytes.close().await;
+        peer.volume.close().await;
 
         // The first startup error must come from the local library, not the offline peer.
         assert!(
@@ -180,6 +180,28 @@ fn insecure_or_incomplete_credentials_cannot_open_a_client() {
             "an explicit trusted certificate is required"
         ))
     ));
+}
+
+#[tokio::test]
+async fn a_managed_volume_requires_the_synchronized_workspace_and_a_distinct_private_capability() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    credentials(root);
+    pair(root, PEER_WORKSPACE, "https://localhost");
+    let path = mapping(root, PEER_WORKSPACE, PEER_WORKSPACE);
+    let token = root.join("management-token");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["management_token_file"] = serde_json::json!(&token);
+    write_private(&path, &serde_json::to_vec(&config).unwrap());
+    write_private(&token, "x".repeat(32).as_bytes());
+    assert!(remote_read::read(&path, PEER_WORKSPACE, true).is_err());
+    write_private(&token, "y".repeat(32).as_bytes());
+    assert!(remote_read::read(&path, PEER_WORKSPACE, false).is_err());
+    let peer = remote_read::read(&path, PEER_WORKSPACE, true).unwrap();
+    assert!(peer.metadata_route().is_some());
+    peer.volume.close().await;
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(remote_read::read(&path, PEER_WORKSPACE, true).is_err());
 }
 
 #[tokio::test]

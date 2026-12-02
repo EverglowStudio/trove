@@ -158,7 +158,9 @@ async fn configured_mount_syncs_a_saved_date_view_and_reads_new_files_by_version
             size: observed.size,
         };
         assert_eq!(cache.coverage(&version).unwrap().cached_bytes, 0);
-        let reader = cache.open_remote(version, peer.bytes.clone(), 60).unwrap();
+        let reader = cache
+            .open_remote(version, peer.volume.read_peer().clone(), 60)
+            .unwrap();
         let bytes = reader
             .read_at(2, 9, Priority::Foreground, CancellationToken::new())
             .unwrap()
@@ -174,7 +176,7 @@ async fn configured_mount_syncs_a_saved_date_view_and_reads_new_files_by_version
         cache.close().await.unwrap();
         session.close().await.unwrap();
         mac.close().await.unwrap();
-        peer.bytes.close().await;
+        peer.volume.close().await;
         previous = Some(item);
     }
     nas.close().await.unwrap();

@@ -1025,6 +1025,7 @@ fn error_record(error: &Error) -> serde_json::Value {
         }),
         Error::Invalid(_) => serde_json::json!({"variant": "Invalid"}),
         Error::MountCancelled => serde_json::json!({"variant": "MountCancelled"}),
+        Error::MountMetadataRoute(_) => serde_json::json!({"variant": "MountMetadataRoute"}),
         Error::Files(_) => serde_json::json!({"variant": "Files"}),
         Error::Management(_) => serde_json::json!({"variant": "Management"}),
         Error::Automatic(_) => serde_json::json!({"variant": "Automatic"}),

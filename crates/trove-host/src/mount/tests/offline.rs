@@ -135,7 +135,7 @@ async fn six_local_roots_page_before_during_and_after_a_failed_cold_read() {
     let mut config = config(&host, temp.path().join("unused")).await;
     seed(&host, &config).await;
     let initial_peer = peer(&endpoint, &cert);
-    config.remote = Some(initial_peer.clone());
+    config.remote = Some(crate::mount::RemoteVolume::read_only(initial_peer.clone()));
     host.files()
         .initialize_mount(config.options())
         .await
@@ -145,7 +145,7 @@ async fn six_local_roots_page_before_during_and_after_a_failed_cold_read() {
     drop(host);
 
     let read_peer = peer(&endpoint, &cert);
-    config.remote = Some(read_peer.clone());
+    config.remote = Some(crate::mount::RemoteVolume::read_only(read_peer.clone()));
     let host = TroveHost::open(library(&data)).await.unwrap();
     let mount = host.files().open_mount(config.options()).await.unwrap();
     let info = mount

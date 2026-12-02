@@ -2,6 +2,7 @@ use crate::host_support::{Error, Result, peer, private_file};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use trove_host::mount::RemoteVolume;
 use weft_core::peer::{PeerScope, RouteConfig, RouteError, RouteSession};
 use weft_core::service::Owner;
 use weft_file_cache::ReadPeer;
@@ -14,10 +15,11 @@ struct Mapping {
     remote_workspace_id: String,
     expected_node_id: String,
     pair_file: PathBuf,
+    management_token_file: Option<PathBuf>,
 }
 
 pub(super) struct MountPeer {
-    pub(super) bytes: ReadPeer,
+    pub(super) volume: RemoteVolume,
     metadata: Option<(RouteConfig, PairingRecord)>,
 }
 
@@ -61,6 +63,11 @@ pub(super) fn read(
             "metadata synchronization requires the mount and NAS to use the same Item workspace",
         ));
     }
+    if mapping.management_token_file.is_some() && !sync_metadata {
+        return Err(Error::Invalid(
+            "managed file operations require synchronized metadata",
+        ));
+    }
     let scope = PeerScope {
         app_id: "trove".into(),
         workspace_id: mapping.remote_workspace_id,
@@ -76,8 +83,21 @@ pub(super) fn read(
         .validate()
         .map_err(|_| Error::Invalid("invalid HTTPS peer identity, origin or credentials"))?;
     let client = peer::client(&record)?;
-    let bytes = ReadPeer::scoped(client, scope.clone(), mapping.expected_node_id.clone())
-        .map_err(|_| Error::Invalid("invalid scoped read peer"))?;
+    let volume = match &mapping.management_token_file {
+        Some(path) => {
+            let token = private_file::text(path, 514, true)?;
+            RemoteVolume::managed(
+                client,
+                scope.clone(),
+                mapping.expected_node_id.clone(),
+                &token,
+            )?
+        }
+        None => RemoteVolume::read_only(
+            ReadPeer::scoped(client, scope.clone(), mapping.expected_node_id.clone())
+                .map_err(|_| Error::Invalid("invalid scoped read peer"))?,
+        ),
+    };
     let metadata = sync_metadata.then(|| {
         (
             RouteConfig {
@@ -95,5 +115,5 @@ pub(super) fn read(
             .validate()
             .map_err(|_| Error::Invalid("invalid metadata peer route"))?;
     }
-    Ok(MountPeer { bytes, metadata })
+    Ok(MountPeer { volume, metadata })
 }

@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod callback_loss;
 mod offline;
 
-fn library(root: &Path) -> crate::Config {
+pub(super) fn library(root: &Path) -> crate::Config {
     crate::Config {
         files: weft_file_host::Config {
             data_root: root.into(),
@@ -23,7 +23,7 @@ fn library(root: &Path) -> crate::Config {
     }
 }
 
-async fn config(host: &TroveHost, path: PathBuf) -> Config {
+pub(super) async fn config(host: &TroveHost, path: PathBuf) -> Config {
     use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
     let space = ItemSpaceKey {
         app_id: "trove".into(),
@@ -231,6 +231,7 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
     let (release, drain) = oneshot::channel();
     let (unmounted, unmount) = oneshot::channel();
     let files = host.files();
+    let management = host.management();
     let lifetime = Lifetime::spawn(move |stop, signals| async move {
         // Hold the OS mount command in flight. The ordinary worker owns the
         // real catalog, MountHost and authenticated listener.
@@ -259,7 +260,17 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
             assert!(!status.success());
             weft_core::ConnectError::unavailable(weft_route::RouteError::Engine.to_string()).into()
         };
-        run(&files, config, true, stop, signals, commands, route_failure).await
+        run(
+            &files,
+            management,
+            config,
+            true,
+            stop,
+            signals,
+            commands,
+            route_failure,
+        )
+        .await
     });
     host.admission.lock().unwrap().mount = Some(lifetime.clone());
 
