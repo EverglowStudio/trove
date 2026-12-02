@@ -13,7 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 5;
+const DATE_TYPE_VIEW_VERSION: u32 = 6;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -578,14 +578,14 @@ fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Ve
         .collect()
 }
 
-fn loose_files(type_group: &str) -> Branch {
+fn flat_files(type_group: &str, id: &str, predicate: ItemPredicate) -> Branch {
     Branch {
-        id: "files".into(),
-        label: "files".into(),
-        predicate: ItemPredicate::default(),
+        id: id.into(),
+        label: id.into(),
+        predicate,
         date_sources: Vec::new(),
         next: date_type_files(
-            &format!("date_type:{type_group}:files"),
+            &format!("date_type:{type_group}:{id}"),
             vec![NameToken::DateLeaf {
                 layout: date_layout::DateLeaf::FlatFile,
             }],
@@ -676,21 +676,18 @@ fn historical_other_branch() -> Branch {
 }
 
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
-    let work_providers = |keep_videos_flat| {
-        providers
-            .iter()
-            .filter(|spec| {
-                spec.group_as_work_in_date_type && spec.date_keep_videos_flat == keep_videos_flat
-            })
-            .map(|spec| property(SOURCE_PROVIDER, &spec.id))
-            .collect::<Vec<_>>()
-    };
-    let mut video = plan::predicate_and(
-        property(MEDIA_KIND, "video"),
-        ItemPredicate::Not {
-            predicate: Box::new(plan::predicate_or(work_providers(false))),
-        },
-    );
+    let grouped_videos = providers
+        .iter()
+        .filter(|spec| spec.group_as_work_in_date_type && !spec.date_keep_videos_flat)
+        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
+        .collect::<Vec<_>>();
+    let mut video_policies = Vec::new();
+    if !grouped_videos.is_empty() {
+        video_policies.push(ItemPredicate::Not {
+            predicate: Box::new(plan::predicate_or(grouped_videos)),
+        });
+        video_policies.push(date_layout::historical_flat());
+    }
     let adaptive_video = providers
         .iter()
         .filter(|spec| {
@@ -701,17 +698,19 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
         .map(|spec| property(SOURCE_PROVIDER, &spec.id))
         .collect::<Vec<_>>();
     if !adaptive_video.is_empty() {
-        video = plan::predicate_or(vec![
-            video,
-            plan::predicate_and(
-                property(MEDIA_KIND, "video"),
-                plan::predicate_and(
-                    plan::predicate_or(adaptive_video),
-                    date_layout::present(date_layout::CREATOR),
-                ),
-            ),
-        ]);
+        video_policies.push(plan::predicate_and(
+            plan::predicate_or(adaptive_video),
+            date_layout::present(date_layout::CREATOR),
+        ));
     }
+    let video = if video_policies.is_empty() {
+        property(MEDIA_KIND, "video")
+    } else {
+        plan::predicate_and(
+            property(MEDIA_KIND, "video"),
+            plan::predicate_or(video_policies),
+        )
+    };
     let work = plan::predicate_or(
         providers
             .iter()
@@ -739,8 +738,16 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             .collect(),
     );
     let mut other_branches = vec![historical_other_branch()];
+    let groups_works = providers.iter().any(|spec| spec.group_as_work_in_date_type);
+    if groups_works {
+        other_branches.push(flat_files(
+            "other",
+            "historical-flat",
+            date_layout::historical_flat(),
+        ));
+    }
     other_branches.extend(date_creator_branches(providers, "other"));
-    if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
+    if groups_works {
         other_branches.push(Branch {
             id: "work".into(),
             date_sources: Vec::new(),
@@ -792,13 +799,13 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             ),
         });
     }
-    other_branches.push(loose_files("other"));
+    other_branches.push(flat_files("other", "files", ItemPredicate::default()));
     let mut video_branches = historical_video_branches(providers);
     video_branches.extend(date_creator_branches(providers, "video"));
     let video_files = if video_branches.is_empty() {
-        loose_files("video").next
+        flat_files("video", "files", ItemPredicate::default()).next
     } else {
-        video_branches.push(loose_files("video"));
+        video_branches.push(flat_files("video", "files", ItemPredicate::default()));
         node(
             "date_type:video:policy",
             Operation::Branch {

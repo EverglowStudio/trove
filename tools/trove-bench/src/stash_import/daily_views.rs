@@ -91,11 +91,15 @@ pub(super) async fn save(
     for (name, mut definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
         let key = if date_type { date_key.as_str() } else { key };
-        let version = if date_type { 6 } else { 2 };
-        definition.identity = ViewRef {
-            id: format!("stash:daily:{name}:{key}"),
-            version,
-        };
+        let version = if date_type { 7 } else { 2 };
+        // The date preset identity routes mounted leaves to their member
+        // file numbers and the corresponding removal authority.
+        if !date_type {
+            definition.identity = ViewRef {
+                id: format!("stash:daily:{name}:{key}"),
+                version,
+            };
+        }
         definition.query = QueryRef {
             id: format!("stash:daily-query:{name}:{key}"),
             version,
@@ -185,4 +189,32 @@ pub(super) async fn save(
         path: vec!["Stash %2F".into(), "data".into()],
     });
     Ok(selections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daily_date_selection_keeps_the_managed_preset_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = format!("sqlite:{}", temp.path().join("library.sqlite").display());
+        let owner = weft_core::service::Owner::open(&database).await.unwrap();
+        let library = Library::local(owner.clone(), "fixture");
+        library.catalog().initialize().await.unwrap();
+        library.saved_views().initialize().await.unwrap();
+        let daily = save(&library, &[], "snapshot", "fixture", "rated", "stash")
+            .await
+            .unwrap();
+        let date = daily.iter().find(|view| view.name == "date-type").unwrap();
+        assert!(date.path.is_empty());
+        let plan = library
+            .saved_views()
+            .open(date.item_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(plan.definition.identity, presets::date_type().identity);
+        assert_eq!(plan.root.view, presets::DATE_TYPE_VIEW);
+        owner.close().await.unwrap();
+    }
 }

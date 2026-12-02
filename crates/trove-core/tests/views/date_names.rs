@@ -249,7 +249,9 @@ async fn grouped_date_names_preserve_same_work_and_distinguish_attachments() {
 async fn grouped_date_names() {
     let temp = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", temp.path().join("work-names.sqlite").display());
+    let cas = temp.path().join("cas");
     let owner = Owner::open(&url).await.unwrap();
+    owner.attach_files(FileStore::open(&cas).unwrap()).unwrap();
     let library = Library::local(owner.clone(), "date-work-names");
     library.catalog().initialize().await.unwrap();
     let spec = test_providers()
@@ -269,9 +271,13 @@ async fn grouped_date_names() {
         .unwrap()
         .created_items[saved::CREATED_VIEW]
         .clone();
+    let input = temp.path().join("input");
+    let bytes = b"{\"page\":1}";
+    std::fs::write(&input, bytes).unwrap();
+    let manifest = owner.files().unwrap().import_file(input).await.unwrap();
     let version = ItemFile {
-        hash: blake3::hash(b"shared json").to_hex().to_string(),
-        size: 11,
+        hash: manifest.hash,
+        size: manifest.size,
         media_type: "application/json".into(),
     };
     let shared = library
@@ -317,10 +323,134 @@ async fn grouped_date_names() {
             .await
             .unwrap();
     }
-    let plan = saved.open(saved_id.clone()).await.unwrap();
+    add_registered_flat_names(&library, &spec, shared).await;
+    let before = grouped_and_flat_entries(&library, &saved_id, shared).await;
+    owner.close().await.unwrap();
+
+    let reopened = Owner::open_existing(&url).await.unwrap();
+    reopened
+        .attach_files(FileStore::open(&cas).unwrap())
+        .unwrap();
+    let library = Library::local(reopened.clone(), "date-work-names");
+    let after = grouped_and_flat_entries(&library, &saved_id, shared).await;
+    assert_eq!(after, before);
+    for entry in after {
+        let ViewTarget::File { item } = entry.target else {
+            panic!("expected a readable leaf");
+        };
+        let selected = item.file.unwrap();
+        assert_eq!(selected, version);
+        let files = reopened.files().unwrap();
+        let mut reader = files.open_reader(&selected.hash).await.unwrap();
+        assert_eq!(reader.read_at(0, selected.size).unwrap().as_ref(), bytes);
+    }
+    reopened.close().await.unwrap();
+}
+
+async fn add_registered_flat_names(library: &Library, spec: &ProviderViewSpec, file: &str) {
+    use trove_core::library::views::date_layout::{historical_flat_alias, historical_flat_name};
+
+    let work = library
+        .apply(
+            "historical-work".into(),
+            None,
+            vec![item(
+                "Historical work",
+                ItemProperties::new(),
+                vec![WORK_TYPE.into()],
+                "work",
+            )],
+        )
+        .await
+        .unwrap()
+        .created_items["work"]
+        .clone();
+    let day = "2026-12-03";
+    for (id, kind, (coordinates, names)) in [
+        (
+            "old-document",
+            MediaKind::File,
+            historical_flat_alias(day, "other", "document-old.json", "document-retained.json")
+                .unwrap(),
+        ),
+        (
+            "old-video",
+            MediaKind::Video,
+            historical_flat_name(day, "video", "clip-old.mp4").unwrap(),
+        ),
+    ] {
+        let media = MediaFacts {
+            kind,
+            role: MediaRole::Primary,
+            mime: None,
+            display_unit_ref: None,
+            page_ordinal: None,
+        };
+        let mut properties = fact_properties(&Facts {
+            source: Some(SourceFacts {
+                provider: Some(spec.id.clone()),
+                key: id.into(),
+            }),
+            times: vec![normalize_time(
+                TimeField::LatestImport,
+                Some(TimeInput::Text("2026-12-03T01:30:00+08:00".into())),
+                FactOrigin {
+                    source_key: id.into(),
+                    field: "imported_at".into(),
+                },
+                None,
+            )],
+            media: Some(media.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        properties.extend(coordinates);
+        let artifact = library
+            .apply(
+                id.into(),
+                None,
+                vec![item(id, properties, vec![ARTIFACT_TYPE.into()], "member")],
+            )
+            .await
+            .unwrap()
+            .created_items["member"]
+            .clone();
+        let mut binding = fact_properties(&Facts {
+            media: Some(media),
+            ..Default::default()
+        })
+        .unwrap();
+        binding.extend(names);
+        library
+            .apply(
+                format!("bind-{id}"),
+                None,
+                vec![
+                    link(
+                        "work",
+                        &work,
+                        &artifact,
+                        presets::ARTIFACT_RELATION,
+                        ItemProperties::new(),
+                    ),
+                    link("file", &artifact, file, presets::FILE_RELATION, binding),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn grouped_and_flat_entries(
+    library: &Library,
+    saved_id: &str,
+    shared: &str,
+) -> Vec<ViewEntry> {
+    let saved = library.saved_views();
+    let plan = saved.open(saved_id.into()).await.unwrap();
     let look = |directory, name: &str| {
         saved.lookup(
-            saved_id.clone(),
+            saved_id.into(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
                 directory,
@@ -339,6 +469,53 @@ async fn grouped_date_names() {
         .unwrap()
         .entry
         .unwrap();
+    let video = look(directory(&dated), "video")
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let other = directory(&other);
+    let video = directory(&video);
+    let mut selected = Vec::new();
+    for (parent, names, total) in [
+        (
+            other.clone(),
+            &["document-old.json", "document-retained.json"][..],
+            4,
+        ),
+        (video, &["clip-old.mp4"][..], 1),
+    ] {
+        let page = saved
+            .page(
+                saved_id.into(),
+                ViewPageRequest {
+                    view: plan.definition.identity.clone(),
+                    generation: Some(plan.generation.clone()),
+                    directory: parent.clone(),
+                    after: String::new(),
+                    limit: 16,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), total);
+        assert!(!page.has_more);
+        for name in names {
+            let entry = look(parent.clone(), name).await.unwrap().entry.unwrap();
+            assert!(page.entries.contains(&entry));
+            assert_eq!(member_file(&entry), shared);
+            selected.push(entry);
+        }
+    }
+    let binding = |entry: &ViewEntry| match &entry.identity {
+        EntryIdentity::Representation {
+            artifact, binding, ..
+        } => (artifact.clone(), binding.clone()),
+        _ => panic!("expected the original content binding"),
+    };
+    assert_eq!(binding(&selected[0]), binding(&selected[1]));
+    assert_ne!(selected[0].identity, selected[1].identity);
+    assert_ne!(binding(&selected[0]), binding(&selected[2]));
     let mut members = BTreeSet::new();
     for (folder, expected_names) in [
         (
@@ -350,17 +527,14 @@ async fn grouped_date_names() {
             &["note.json"][..],
         ),
     ] {
-        let folder = look(directory(&other), folder)
-            .await
-            .unwrap()
-            .entry
-            .unwrap();
+        let folder = look(other.clone(), folder).await.unwrap().entry.unwrap();
         for &name in expected_names {
             let entry = look(directory(&folder), name).await.unwrap().entry.unwrap();
             assert_eq!(member_file(&entry), shared);
             assert!(members.insert(serde_json::to_string(&entry.identity).unwrap()));
+            selected.push(entry);
         }
     }
     assert_eq!(members.len(), 3);
-    owner.close().await.unwrap();
+    selected
 }

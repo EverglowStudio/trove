@@ -389,6 +389,21 @@ pub(super) fn present(property: &str) -> ItemPredicate {
     }
 }
 
+/// Flat imports have a name claim without a generated name request, a work
+/// folder, or a registered collection. The leaf itself belongs to the binding.
+pub(super) fn historical_flat() -> ItemPredicate {
+    let mut predicates = vec![present(NAME_CLAIM)];
+    predicates.extend(
+        [NAME_REQUEST, WORK_FOLDER, HISTORICAL_OTHER_COLLECTION]
+            .into_iter()
+            .map(|property| ItemPredicate::PropertyState {
+                property: property.into(),
+                state: ItemPropertyState::Missing,
+            }),
+    );
+    ItemPredicate::And { predicates }
+}
+
 /// Coordinates established by the source for a loose page. The importing
 /// transaction puts both grouping keys on the Artifact and the exact leaf
 /// names on its eligible binding. A proven provider Work uses its Work layout.

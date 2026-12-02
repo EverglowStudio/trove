@@ -1096,11 +1096,11 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
     else {
         panic!()
     };
-    assert_eq!(branches[0].id, "work");
+    let work = branches.iter().find(|branch| branch.id == "work").unwrap();
     let Operation::Branch {
         branches: layouts,
         directories: false,
-    } = &branches[0].next.operation
+    } = &work.next.operation
     else {
         panic!("date work layouts must remain at the same directory level");
     };
@@ -1119,8 +1119,9 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
             ..
         }
     ));
+    let files = branches.iter().find(|branch| branch.id == "files").unwrap();
     assert!(matches!(
-        branches[1].next.operation,
+        files.next.operation,
         Operation::Representations { .. }
     ));
 }
