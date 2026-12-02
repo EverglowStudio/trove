@@ -83,6 +83,32 @@ impl QueryText {
     }
 
     pub(super) fn keys(&self) -> BTreeSet<String> {
+        self.keys_with_tail(None)
+    }
+
+    pub(super) fn alternate_keys(&self) -> Option<BTreeSet<String>> {
+        let chars = self.fuzzy.as_deref()?;
+        if chars.iter().any(char::is_ascii_alphabetic) {
+            let mut han = chars.iter().copied().filter(|ch| is_han(*ch));
+            if let (Some(first), Some(second)) = (han.next(), han.next()) {
+                // Literal and mixed readings preserve both Han characters.
+                // A single edit still preserves at least one of them.
+                return Some(
+                    [first, second]
+                        .map(|ch| gram_key(std::iter::once(ch)))
+                        .into(),
+                );
+            }
+        }
+        if chars.len() > GRAM_WIDTH * 2 + 1 && chars.iter().all(char::is_ascii_alphabetic) {
+            // Leave a gap between the anchors so even an adjacent swap
+            // cannot change both.
+            return Some(self.keys_with_tail(Some(GRAM_WIDTH + 1)));
+        }
+        None
+    }
+
+    fn keys_with_tail(&self, tail: Option<usize>) -> BTreeSet<String> {
         let mut keys = BTreeSet::new();
         if let Some(identifier) = &self.identifier {
             keys.insert(format!("n{identifier}"));
@@ -96,9 +122,10 @@ impl QueryText {
             // One edit leaves one of these disjoint anchors. If a transposition
             // straddles adjacent anchors, admit the swapped prefix explicitly.
             let prefix = (chars.len() / 2).min(GRAM_WIDTH);
-            let suffix = chars.len() - (chars.len() - prefix).min(GRAM_WIDTH);
+            let suffix =
+                tail.unwrap_or_else(|| chars.len() - (chars.len() - prefix).min(GRAM_WIDTH));
             keys.insert(gram_key(chars[..prefix].iter().copied()));
-            keys.insert(gram_key(chars[suffix..].iter().copied()));
+            keys.insert(gram_key(chars[suffix..].iter().copied().take(GRAM_WIDTH)));
             if suffix == prefix {
                 keys.insert(gram_key(
                     chars[..prefix - 1].iter().copied().chain([chars[suffix]]),
@@ -389,6 +416,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alternate_anchors_admit_single_edits_and_adjacent_swaps() {
+        for (value, queries) in [
+            (
+                "重庆夜景",
+                &[
+                    "chxngqing",
+                    "chongx ing",
+                    "chongqign",
+                    "chonqging",
+                    "chongquing",
+                ][..],
+            ),
+            ("重庆yj", &["重良yj", "良庆yj", "庆重yj", "重庆jy"][..]),
+        ] {
+            let field = SearchText::new(value);
+            let mut tokens = BTreeSet::new();
+            field.keys(&mut tokens);
+            for needle in queries {
+                let query = QueryText::new(needle).unwrap();
+                assert_eq!(field.matches(&query), Some(SearchMatch::Typo), "{needle}");
+                assert!(
+                    !tokens.is_disjoint(&query.alternate_keys().unwrap()),
+                    "{needle}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn language_matches_are_recalled_by_the_same_keys() {
         use SearchMatch::*;
         let field = SearchText::new("旅行/重庆夜景-AB-012.mp4");
@@ -411,6 +467,9 @@ mod tests {
             let query = QueryText::new(needle).unwrap();
             assert_eq!(field.matches(&query), Some(expected), "{needle}");
             assert!(!keys.is_disjoint(&query.keys()), "{needle}");
+            if let Some(alternate) = query.alternate_keys() {
+                assert!(!keys.is_disjoint(&alternate), "{needle}");
+            }
         }
         for needle in ["AB021", "AB0123", "AB12", "AB-01", "019"] {
             assert_eq!(

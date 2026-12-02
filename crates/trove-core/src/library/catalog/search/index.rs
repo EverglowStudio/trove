@@ -592,6 +592,34 @@ pub(super) async fn synchronize(
     Ok(next)
 }
 
+pub(super) async fn posting_cost<'a>(
+    store: &Store,
+    space: &ItemSpaceKey,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<i64, ConnectError> {
+    let mut cost = 0;
+    for key in keys {
+        // A capped seek distinguishes rare keys without counting a common
+        // posting run on every request.
+        let sample = Query::select()
+            .expr(1)
+            .from(POSTING)
+            .and_where(Expr::col("workspace").eq(&space.workspace_id))
+            .and_where(Expr::col("token").eq(key))
+            .limit(64)
+            .to_owned();
+        let stmt = Query::select()
+            .expr_as(Func::count(Expr::val(1)), "hits")
+            .from_subquery(sample, "cost_sample")
+            .to_owned();
+        let row = db!(store.connection().query_one(&stmt))
+            .map_err(database_error)?
+            .ok_or_else(schema_error)?;
+        cost += row.try_get::<i64>("", "hits").map_err(database_error)?;
+    }
+    Ok(cost)
+}
+
 pub(super) async fn candidates(
     store: &Store,
     space: &ItemSpaceKey,

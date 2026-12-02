@@ -324,9 +324,16 @@ async fn page(
         });
     }
 
-    let keys = query.keys();
     let constrained = !matches!(request.scope, ItemQueryScope::All)
         || request.predicate != ItemPredicate::default();
+    let mut keys = query.keys();
+    if !constrained
+        && let Some(alternate) = query.alternate_keys()
+        && index::posting_cost(store, space, alternate.difference(&keys)).await?
+            < index::posting_cost(store, space, keys.difference(&alternate)).await?
+    {
+        keys = alternate;
+    }
     let authorized = if constrained {
         let scope = ItemQuery {
             scope: request.scope.clone(),
