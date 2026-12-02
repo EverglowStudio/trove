@@ -14,6 +14,9 @@ pub(crate) const GROUP_TZ: &str = "Asia/Shanghai";
 pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
 pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
 pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";
+pub(crate) const FOLDER_CLAIM: &str = "trove:date_work_folder_claim";
+pub(crate) const WORK_OWNER: &str = "trove:date_work_owner";
+pub(crate) const WORK_FOLDER: &str = "trove:date_work_folder";
 
 pub(super) const CREATOR: &str = "trove:date_creator";
 pub(super) const ASSET: &str = "trove:date_asset";
@@ -77,8 +80,14 @@ pub(super) fn schema() -> SchemaSet {
 }
 
 pub(crate) fn name_schema() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:date_names:schema:v1");
-    for name in [NAME_CLAIM, ASSIGNED_LEAF] {
+    let mut set = SchemaSet::new("trove:date_names:schema:v2");
+    for name in [
+        NAME_CLAIM,
+        ASSIGNED_LEAF,
+        FOLDER_CLAIM,
+        WORK_OWNER,
+        WORK_FOLDER,
+    ] {
         set.property(
             name,
             ItemSchemaValueType::String,
@@ -101,6 +110,103 @@ pub(crate) fn desired_name(
     file_names::render_with(&template, facts, providers)
 }
 
+pub(super) fn work_template() -> NameTemplate {
+    NameTemplate {
+        tokens: vec![
+            NameToken::ProviderCode,
+            NameToken::DatePublication,
+            NameToken::DateCreator,
+            NameToken::Title,
+        ],
+        separator: " ".into(),
+    }
+}
+
+pub(crate) fn desired_work_folder(
+    facts: &NameFacts,
+    spec: &super::ProviderViewSpec,
+) -> Result<String, ConnectError> {
+    group_component(&work_template().render_with(facts, std::slice::from_ref(spec))?)
+}
+
+pub(crate) fn work_folder_candidate(
+    base: &str,
+    work_key: &str,
+    by_hash: bool,
+    attempt: u32,
+) -> Result<String, ConnectError> {
+    if attempt == 0 {
+        return Ok(base.into());
+    }
+    let hash = blake3::hash(work_key.as_bytes()).to_hex();
+    let short = &hash[..8];
+    let id = work_key
+        .rsplit([':', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(work_key);
+    let id = &id[..id.floor_char_boundary(72)];
+    let suffix = match (by_hash, attempt) {
+        (true, 1) => format!("__{short}"),
+        (true, _) => format!("__{short}-{}", attempt - 1),
+        (false, 1) => format!(" [{id}]"),
+        (false, _) => format!(" [{id}-{short}-{}]", attempt - 1),
+    };
+    // Shrink at a source scalar, then test the real encoded byte count.
+    let ends = std::iter::once(base.len()).chain(base.char_indices().rev().map(|(end, _)| end));
+    for end in ends {
+        let candidate = format!("{}{suffix}", &base[..end]);
+        if !readable_names::decode(&readable_names::component(&candidate)?)?.1 {
+            return Ok(candidate);
+        }
+    }
+    Err(executor::name_capacity())
+}
+
+pub(crate) fn work_owner(day: &str, provider: &str, work_key: &str) -> String {
+    blake3::hash(format!("{day}\0{provider}\0{work_key}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+pub(crate) fn folder_assignment(
+    day: &str,
+    owner: String,
+    folder: String,
+) -> Result<ItemProperties, ConnectError> {
+    let claim = name_claim(
+        &format!("{day}/other"),
+        &readable_names::component(&folder)?,
+    );
+    Ok([
+        (WORK_FOLDER.into(), folder.into()),
+        (WORK_OWNER.into(), owner.into()),
+        (FOLDER_CLAIM.into(), claim.into()),
+    ]
+    .into())
+}
+
+pub(crate) fn work_scope(day: &str, folder: &str) -> Result<String, ConnectError> {
+    Ok(format!(
+        "{day}/other/{}",
+        readable_names::component(folder)?
+    ))
+}
+
+pub fn historical_work_name(
+    day: &str,
+    provider: &str,
+    work_key: &str,
+    folder: &str,
+    leaf: &str,
+) -> Result<(ItemProperties, ItemProperties), ConnectError> {
+    let folder = group_component(folder)?;
+    let scope = work_scope(day, &folder)?;
+    let leaf = file_names::component(leaf)?;
+    let mut artifact = folder_assignment(day, work_owner(day, provider, work_key), folder)?;
+    artifact.insert(NAME_CLAIM.into(), name_claim(&scope, &leaf).into());
+    Ok((artifact, assigned_leaf(leaf)))
+}
+
 pub(crate) fn ordinary_candidate(
     base: &str,
     salt: &str,
@@ -115,6 +221,20 @@ pub(crate) fn ordinary_candidate(
     } else {
         format!("__{}-{}", &hash[..8], attempt - 1)
     };
+    suffixed_file_name(base, &suffix)
+}
+
+pub(crate) fn attachment_candidate(base: &str, asset: &str) -> Result<String, ConnectError> {
+    let asset = asset
+        .rsplit([':', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(asset);
+    let asset = &asset[..asset.floor_char_boundary(72)];
+    let suffix = readable_names::component(&format!("__{asset}"))?;
+    suffixed_file_name(base, &suffix)
+}
+
+fn suffixed_file_name(base: &str, suffix: &str) -> Result<String, ConnectError> {
     let (stem, ext) = readable_names::split_extension(base);
     let budget = readable_names::BASE_BYTES
         .checked_sub(suffix.len() + ext.len())

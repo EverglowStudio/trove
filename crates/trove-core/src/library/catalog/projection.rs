@@ -258,25 +258,29 @@ fn kind_from_extension(name: &str) -> MediaKind {
 }
 
 impl PublicWork {
-    fn properties(&self, provider: &str) -> Result<ItemProperties, ConnectError> {
-        let key = self.external_id.key()?;
-        let times = self.published_at_ms.map(|ms| {
+    fn published_fact(&self, key: &str) -> Option<facts::TimeFact> {
+        self.published_at_ms.map(|ms| {
             normalize_time(
                 TimeField::Published,
                 Some(TimeInput::EpochMilliseconds(ms)),
                 FactOrigin {
-                    source_key: key.clone(),
+                    source_key: key.into(),
                     field: "/work/published_at_ms".into(),
                 },
                 None,
             )
-        });
+        })
+    }
+
+    fn properties(&self, provider: &str) -> Result<ItemProperties, ConnectError> {
+        let key = self.external_id.key()?;
+        let times = self.published_fact(&key).into_iter().collect();
         let mut properties = facts::fact_properties(&Facts {
             source: Some(SourceFacts {
                 provider: Some(provider.into()),
                 key,
             }),
-            times: times.into_iter().collect(),
+            times,
             ..Facts::default()
         })?;
         if let Some(summary) = &self.summary {

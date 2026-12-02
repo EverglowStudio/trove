@@ -13,7 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 3;
+const DATE_TYPE_VIEW_VERSION: u32 = 4;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -53,6 +53,8 @@ pub struct ProviderViewSpec {
     pub group_as_work_in_date_type: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub date_keep_videos_flat: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub date_work_folder_hash_suffix: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_source_label: Option<DateSourceLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -706,6 +708,24 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
     );
     let mut other_branches = date_creator_branches(providers, "other");
     if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
+        let stored =
+            plan::predicate_and(work.clone(), date_layout::present(date_layout::WORK_FOLDER));
+        other_branches.push(Branch {
+            id: "assigned-work".into(),
+            date_sources: Vec::new(),
+            label: "works".into(),
+            predicate: stored,
+            next: scalar_group(
+                "date_type:assigned_works",
+                date_layout::WORK_FOLDER,
+                date_type_files(
+                    "date_type:assigned_work:files",
+                    vec![NameToken::DateLeaf {
+                        layout: date_layout::DateLeaf::WorkFile,
+                    }],
+                ),
+            ),
+        });
         other_branches.push(Branch {
             id: "work".into(),
             date_sources: Vec::new(),
@@ -716,19 +736,12 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                 Operation::Group {
                     key: Grouping::NamedRelation {
                         steps: vec![date_type_work(ItemPredicate::default())],
-                        name: template(vec![
-                            NameToken::ProviderCode,
-                            NameToken::DatePublication,
-                            NameToken::DateCreator,
-                            NameToken::Title,
-                        ]),
+                        name: date_layout::work_template(),
                     },
                     direction: ItemSortDirection::Asc,
                     next: Box::new(date_type_files(
                         "date_type:work:files",
-                        vec![NameToken::DateLeaf {
-                            layout: date_layout::DateLeaf::WorkFile,
-                        }],
+                        vec![NameToken::WorkLeaf],
                     )),
                 },
             ),

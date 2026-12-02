@@ -84,6 +84,15 @@ async fn historical_date_fixture() {
             "source-image.jpg",
             Some("2026-06-02/other/ilAuthor"),
         ),
+        (
+            5,
+            "illustrator",
+            "other",
+            "2026-06-02/other/logical work/cover.png",
+            "2026-06-02/other/actual work/cover.png",
+            "original-cover.png",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(
@@ -97,6 +106,27 @@ async fn historical_date_fixture() {
             ],
         )
         .await;
+        let work_parent = (id == 5).then_some(id + 100);
+        if let Some(parent) = work_parent {
+            let folder = logical.rsplit_once('/').unwrap().0;
+            insert(&connection, "view_edges", &[
+                ("id", parent.into()), ("view_id", 1_i64.into()), ("child_node_id", parent.into()),
+                ("name", "logical work".into()), ("edge_kind", "date_type_dir".into()),
+                ("metadata_json", json!({"rule":"date_type","provider_work":{"provider":provider,"item_key":"work:42"}}).to_string().into()),
+            ]).await;
+            insert(
+                &connection,
+                "view_paths",
+                &[
+                    ("id", parent.into()),
+                    ("view_id", 1_i64.into()),
+                    ("node_id", parent.into()),
+                    ("edge_id", parent.into()),
+                    ("rel_path", folder.into()),
+                ],
+            )
+            .await;
+        }
         let leaf = logical.rsplit('/').next().unwrap();
         let (kind, mime, hash) = if folder == "video" {
             ("video", "video/mp4", &video_hash)
@@ -173,6 +203,7 @@ async fn historical_date_fixture() {
                 ("view_id", 1_i64.into()),
                 ("node_id", id.into()),
                 ("edge_id", id.into()),
+                ("parent_path_id", work_parent.into()),
                 ("rel_path", logical.into()),
                 ("artifact_id", id.into()),
                 ("blob_hash", hash.clone().into()),
@@ -206,6 +237,19 @@ async fn historical_date_fixture() {
         )
         .await;
     }
+    // The recorded path selects the content binding even when an alternate
+    // role of this Artifact resolves to the same body.
+    insert(
+        &connection,
+        "artifact_blobs",
+        &[
+            ("id", 90_i64.into()),
+            ("artifact_id", 1_i64.into()),
+            ("blob_hash", video_hash.clone().into()),
+            ("role", "original".into()),
+        ],
+    )
+    .await;
     // A stale registration and an unrelated owner share the video's hash.
     // Neither can furnish the selected member's displayed name.
     for (id, state, view, path) in [
@@ -307,7 +351,7 @@ async fn historical_date_fixture() {
                 name: (*leaf).into(),
             })
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("{path}: {error:?}"))
             .entry
             .unwrap();
         let page = views
@@ -329,6 +373,9 @@ async fn historical_date_fixture() {
             .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 16)
             .await
             .unwrap();
+        if path.starts_with("2026-06-02/video/stream/Recordings/") {
+            assert_eq!(compiled.len(), 2);
+        }
         assert!(
             compiled
                 .iter()
@@ -363,7 +410,12 @@ async fn historical_date_fixture() {
             )
             .await
             .unwrap();
-        let binding_edge = page.entries[0].edge.as_ref().unwrap();
+        let binding_edge = page
+            .entries
+            .iter()
+            .filter_map(|entry| entry.edge.as_ref())
+            .find(|edge| edge.id == binding)
+            .unwrap();
         assert_eq!(binding_edge.id, binding);
         assert_eq!(binding_edge.child, file);
         assert_eq!(
@@ -371,7 +423,7 @@ async fn historical_date_fixture() {
             original
         );
     }
-    assert_eq!(artifacts.len(), 4);
+    assert_eq!(artifacts.len(), members.len());
     assert_eq!(videos.len(), 1);
     let historical_file = videos.first().unwrap();
     live_content_keeps_historical_flat_name(&open, &view, &providers[0], historical_file, shared)

@@ -1404,9 +1404,20 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 ))
             }
             Operation::Representations { policy, name } => {
+                let filter = match name.tokens.as_slice() {
+                    [names::NameToken::DateLeaf { layout }]
+                        if *layout != date_layout::DateLeaf::FlatFile =>
+                    {
+                        Some(FileNamePredicate {
+                            owner: date_layout::present(layout.property()),
+                            file: ItemPredicate::default(),
+                        })
+                    }
+                    _ => None,
+                };
                 let page = self
                     .reader
-                    .bindings(selection, policy.clone(), None, after, limit)
+                    .bindings(selection, policy.clone(), filter, after, limit)
                     .await?;
                 Ok((
                     representation_entries(page.entries, name, &plan.definition.providers)?,

@@ -118,6 +118,22 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
         )
         .join_as(
             JoinType::LeftJoin,
+            Alias::new("view_paths"),
+            Alias::new("pp"),
+            on("pp", "parent_path_id").and(col("pp", "view_id").eq(col("p", "view_id"))),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            Alias::new("view_edges"),
+            Alias::new("pe"),
+            col("pe", "id")
+                .eq(col("pp", "edge_id"))
+                .and(col("pe", "view_id").eq(col("p", "view_id")))
+                .and(col("pe", "child_node_id").eq(col("e", "parent_node_id")))
+                .and(col("pe", "edge_kind").eq("date_type_dir")),
+        )
+        .join_as(
+            JoinType::LeftJoin,
             Alias::new("managed_output_owners"),
             Alias::new("w"),
             col("w", "view_name")
@@ -144,6 +160,15 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
         .expr_as(col("e", "name"), Alias::new("edge_name"))
         .expr_as(col("b", "id"), Alias::new("binding_id"))
         .expr_as(col("r", "provider_id"), Alias::new("provider"))
+        .expr_as(col("pp", "rel_path"), Alias::new("parent_path"))
+        .expr_as(
+            Expr::cust_with_values("pe.metadata_json ->> ?", ["$.provider_work.provider"]),
+            Alias::new("work_provider"),
+        )
+        .expr_as(
+            Expr::cust_with_values("pe.metadata_json ->> ?", ["$.provider_work.item_key"]),
+            Alias::new("work_key"),
+        )
         .expr_as(col("o", "destination_rel_path"), Alias::new("destination"))
         .expr_as(json_text("$.date"), Alias::new("day"))
         .expr_as(json_text("$.type"), Alias::new("type_group"))
@@ -213,6 +238,9 @@ struct Placement {
     day: String,
     type_group: String,
     destination: Option<String>,
+    parent_path: Option<String>,
+    work_provider: Option<String>,
+    work_key: Option<String>,
     creator_group: Option<String>,
     adaptive_layout: Option<String>,
 }
@@ -231,6 +259,9 @@ impl Placement {
             day: required("day")?,
             type_group: required("type_group")?,
             destination: text("destination")?,
+            parent_path: text("parent_path")?,
+            work_provider: text("work_provider")?,
+            work_key: text("work_key")?,
             creator_group: text("creator_group")?,
             adaptive_layout: text("adaptive_layout")?,
         })
@@ -244,9 +275,26 @@ impl Placement {
             return Ok(None);
         }
         let destination = self.destination.as_deref();
-        let placement = if let (Some(group), Some(layout)) =
-            (&self.creator_group, &self.adaptive_layout)
+        let placement = if let [day, "other", folder, logical_name] = components.as_slice()
+            && self.work_provider.as_deref() == Some(self.provider.as_str())
+            && let Some(key) = self.work_key.as_deref().filter(|key| !key.is_empty())
+            && self.parent_path.as_deref()
+                == self.logical.rsplit_once('/').map(|(parent, _)| parent)
         {
+            let (folder, leaf) = destination
+                .map(|dest| {
+                    let path: Vec<_> = dest.split('/').collect();
+                    match path.as_slice() {
+                        ["date-type", date, "other", folder, leaf] if date == day => {
+                            Ok((*folder, *leaf))
+                        }
+                        _ => Err(Failure("source_date_path")),
+                    }
+                })
+                .transpose()?
+                .unwrap_or((folder, logical_name));
+            date_layout::historical_work_name(day, &self.provider, key, folder, leaf).map(Some)
+        } else if let (Some(group), Some(layout)) = (&self.creator_group, &self.adaptive_layout) {
             date_layout::historical_creator_coordinates(&self.logical, group, layout, destination)
         } else if let [day, kind @ ("video" | "other"), leaf] = components.as_slice() {
             let managed = destination

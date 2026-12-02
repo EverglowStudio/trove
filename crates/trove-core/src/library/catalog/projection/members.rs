@@ -110,6 +110,18 @@ impl Catalog<'_> {
             .await?;
         let artifact = match existing {
             Some(existing) => {
+                use crate::library::views::date_layout::{FOLDER_CLAIM, WORK_FOLDER, WORK_OWNER};
+                for property in [FOLDER_CLAIM, WORK_FOLDER, WORK_OWNER] {
+                    if existing.properties.contains_key(property)
+                        && !date_names.contains_key(property)
+                    {
+                        mutations.push(ItemMutation::SetProperty {
+                            item: ItemRef::Id(existing.summary.id.clone()),
+                            key: property.into(),
+                            value: None,
+                        });
+                    }
+                }
                 let mut properties = facts::fact_properties(&artifact_facts)?;
                 properties.extend(date_names);
                 update_properties(&existing, properties, mutations);

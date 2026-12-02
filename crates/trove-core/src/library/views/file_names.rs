@@ -1,5 +1,5 @@
 //! Reversible file labels and bounded candidates over their proven fact owner.
-use super::presets::ProviderViewSpec;
+use super::{date_layout::DateLeaf, presets::ProviderViewSpec};
 use super::{names::*, readable_names as labels};
 use crate::library::{
     ItemEdgePredicate, ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator,
@@ -41,7 +41,10 @@ pub(super) fn render_with(
             labels::parse(name)?;
             return Ok(name.clone());
         }
-        return render_with(&fallback, facts, providers);
+        if *layout == DateLeaf::FlatFile {
+            return render_with(&fallback, facts, providers);
+        }
+        return Err(super::plan::invalid("missing assigned date work leaf"));
     }
     let raw = template.render_with(facts, providers)?;
     let base = component(&raw)?;
@@ -167,7 +170,11 @@ pub(super) fn candidates_with(
     if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
         && let Some(fallback) = layout.fallback()
     {
-        let mut candidates = candidates_with(base, &fallback, context, providers)?;
+        let mut candidates = if *layout == DateLeaf::FlatFile {
+            candidates_with(base, &fallback, context, providers)?
+        } else {
+            Vec::new()
+        };
         for candidate in &mut candidates {
             candidate.owner = super::plan::predicate_and(
                 std::mem::take(&mut candidate.owner),
