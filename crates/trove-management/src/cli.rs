@@ -63,7 +63,10 @@ impl Cli {
         if cli.connection.socket.is_none()
             && cli.connection.specified()
             && (matches!(&cli.command, Command::Catalog(args) if !args.remote_readable())
-                || matches!(&cli.command, Command::AccountInventory { .. }))
+                || matches!(
+                    &cli.command,
+                    Command::AccountInventory { .. } | Command::Maintenance { .. }
+                ))
         {
             return Err(
                 Self::command().error(ErrorKind::ArgumentConflict, connection::LOCAL_ONLY_MESSAGE)
@@ -91,6 +94,11 @@ impl Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "从 stdin 读取节点维护编排、触发、取消或报告命令；使用本机管理 socket")]
+    Maintenance {
+        #[arg(long, required = true)]
+        stdin: bool,
+    },
     #[command(subcommand, about = "列出或验证本机的远程连接配置")]
     Profile(connection::ProfileCommand),
     #[command(about = "分页读取订阅、凭据、负载、线路与存储摘要")]
@@ -721,6 +729,18 @@ where
         Command::Subscription(command) => subscriptions::run(&client, command, workspace).await,
         Command::RecentlyDeleted(command) => {
             recently_deleted::run(&client, command, workspace).await
+        }
+        Command::Maintenance { stdin: _ } => {
+            let reply = client
+                .maintenance(MaintenanceInput {
+                    json: stdin_bytes(trove_management::maintenance::MAX_REQUEST_BYTES)?,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            let result: trove_management::maintenance::Reply =
+                serde_json::from_slice(&reply.json).map_err(|_| Failure::Local("维护回执无效"))?;
+            output(&result)
         }
         Command::AccountInventory { stdin: _ } => {
             let private_json = stdin_bytes(512 * 1024)?;

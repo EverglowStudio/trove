@@ -6,6 +6,8 @@ mod config;
 mod host_support;
 #[path = "../src/bin/trove-nas/layout.rs"]
 mod layout;
+#[path = "nas_management_auth_support/maintenance.rs"]
+mod maintenance;
 #[path = "nas_management_auth_support/operations.rs"]
 mod operations;
 #[path = "../src/bin/trove-nas-mount/pair.rs"]

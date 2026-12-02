@@ -172,6 +172,20 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    local_admin_unary!(
+        maintenance,
+        MaintenanceInput,
+        MaintenanceOutput,
+        |management: Arc<Management>, request: MaintenanceInput| async move {
+            let command = crate::maintenance::decode(&request.json)?;
+            let result = Box::pin(management.maintenance(command)).await?;
+            Ok(MaintenanceOutput {
+                json: crate::maintenance::encode(&result)?,
+                ..Default::default()
+            })
+        }
+    );
+
     async fn account_inventory<'a>(
         &'a self,
         context: RequestContext,

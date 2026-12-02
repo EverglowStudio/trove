@@ -665,6 +665,7 @@ trove --socket SOCKET operation confirm         # ExternalConfirm JSON
 trove --socket SOCKET operation dispatch        # ExternalDispatch JSON
 trove --socket SOCKET operation inspect         # ExternalInspect JSON
 trove --socket SOCKET operation publish         # ExternalPublish JSON
+trove --socket SOCKET maintenance --stdin       # Node maintenance command JSON
 trove --socket SOCKET routes import             # RouteImport JSON
 trove --socket SOCKET logs filter trove=debug
 ```
@@ -673,6 +674,29 @@ Use `--node ID` or `--pool ID` for a selected proxy route. Local routing is
 restricted to anonymous `weft.local-import`; its per-call context contains the
 same root used to resolve the source. `job start` translates Ctrl-C into the typed cancel call and awaits cleanup. There is no embedded daemon
 or installer in the CLI; FileHost owns the host and its startup protocol.
+
+### Node maintenance
+
+`maintenance --stdin` accepts a [`Command`](src/maintenance.rs) on the local
+administrator socket. Save a `put_plan` command with a library workspace, local
+node ID, UTC window, interval, idle time, and ordered steps. Use
+`expected_revision: 0` for a new plan and its saved revision when editing or
+triggering it. Enabled plans are scheduled automatically. A manual `trigger`
+returns the same run for the plan revision and current time slot. Use
+`latest_run` with the plan ID to discover scheduled runs and `get_run` with the
+run ID to observe progress. `cancel` returns after the run's admitted I/O drains.
+
+`inspect_cas` reports missing, corrupt, and possible orphan objects.
+`adopt_history` reads a frozen UTF-8 TSV with `hash`, `size`, and `source path`
+columns, bound to the file's SHA-256 digest and the source directory's device
+and inode. Source paths are absolute under that directory or relative to it.
+The historical source and CAS must share a mount for hard links, and source
+inodes must remain immutable while referenced. An individual large object may
+exceed the batch budget and yields at the existing CAS cancellation boundaries.
+
+`report` pages findings in append order. Send the returned `next` value as
+`after` to continue a page, or poll from `through` to see later findings in the
+same run. Each finding carries its input version and an optional reason code.
 
 ## Validation
 

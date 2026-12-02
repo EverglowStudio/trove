@@ -722,7 +722,12 @@ message IntegrationTarget {
   bytes public_metadata = 7;
 }
 
+// Node-local operations use the strict Rust maintenance command and receipt types.
+message MaintenanceInput { bytes json = 1; }
+message MaintenanceOutput { bytes json = 1; }
+
 service ManagementService {
+  rpc Maintenance(MaintenanceInput) returns (MaintenanceOutput);
   rpc AccountInventory(PrivateAccountInput) returns (PrivateAccountOutput);
   rpc ResolveAccount(AccountResolve) returns (AccountQueryReceipt);
   rpc CancelAccountQuery(AccountQueryId) returns (AccountQueryReceipt);

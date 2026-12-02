@@ -192,6 +192,8 @@ pub struct Management {
     dispatcher: tokio::sync::mpsc::Sender<dispatch::Command>,
     dispatcher_task: std::sync::OnceLock<Completion<()>>,
     account_inventory_task: std::sync::OnceLock<Completion<()>>,
+    pub(crate) maintenance_task: std::sync::OnceLock<Completion<()>>,
+    pub(crate) maintenance_io: Mutex<Option<(uuid::Uuid, weft_core::CancellationToken)>>,
     pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
     admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<(String, Completion<()>)>>,
@@ -252,6 +254,8 @@ impl Management {
             dispatcher,
             dispatcher_task: Default::default(),
             account_inventory_task: Default::default(),
+            maintenance_task: Default::default(),
+            maintenance_io: Default::default(),
             placement_recovery: Default::default(),
             admitted: tokio::sync::watch::channel(()).0,
             scheduler: Mutex::new(None),
@@ -281,6 +285,7 @@ impl Management {
             this.first_failure.clone(),
         ));
         this.start_account_inventory_schedule();
+        this.start_maintenance();
         this
     }
     pub async fn register(
@@ -682,6 +687,9 @@ impl Management {
         }
         if let Some(inventory) = self.account_inventory_task.get() {
             let _ = inventory.clone().await;
+        }
+        if let Some(maintenance) = self.maintenance_task.get() {
+            let _ = maintenance.clone().await;
         }
         let scheduler = self
             .scheduler

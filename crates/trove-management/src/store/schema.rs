@@ -61,7 +61,8 @@ fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::P
         true,
     );
     let schema = crate::recently_deleted::schema::register(schema);
-    crate::account_inventory::schema::register(schema)
+    let schema = crate::account_inventory::schema::register(schema);
+    crate::maintenance::schema::register(schema)
 }
 
 fn schema_error(error: weft_storage::StoreError) -> Error {
@@ -105,6 +106,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .chain(crate::external::schema::TABLES.iter().copied())
         .chain(crate::recently_deleted::schema::TABLES)
         .chain(crate::account_inventory::schema::TABLES)
+        .chain(crate::maintenance::schema::TABLES)
         .collect::<Vec<_>>();
     let names = table_names(connection).await?;
     let existing: Vec<_> = names

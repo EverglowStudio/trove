@@ -61,6 +61,13 @@ pub struct ManagementStore {
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 impl ManagementStore {
+    pub(crate) fn maintenance_owner(&self) -> Result<std::sync::Arc<weft_core::service::Owner>> {
+        self.owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(Error::Closed)
+    }
+
     /// Check the current product schema, record/intent envelopes and SQL
     /// references on a caller-owned, already offline read-only connection.
     /// No pool, transaction, worker, repair or initialization is started here.
