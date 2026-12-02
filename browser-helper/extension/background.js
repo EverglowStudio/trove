@@ -1,6 +1,7 @@
 import { uuidv7 } from "./uuidv7.js";
 import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
 import { CredentialStatusView } from "./account-status.js";
+import { registerDevReload } from "./dev-reload.js";
 
 const RECONNECT = "trove-native-reconnect";
 let opening;
@@ -74,4 +75,5 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     credential_status: connection?.status.read() ?? { availability: "disconnected", frame: null } });
   return false;
 });
+registerDevReload(chrome);
 void open();

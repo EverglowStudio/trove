@@ -476,3 +476,10 @@ cookie scope, permission revocation, deadlines, duplicates, bounds, cancellation
 and disconnect drain, and reconnect without replay. These contracts do not prove
 Chrome permission UI or the installed native host. Run the separate real Chrome
 and native process contracts before claiming the installed flow works.
+
+## Local development reload hook
+
+`dev-reload.js` registers a minimal `chrome.runtime.onMessageExternal` listener
+only for unpacked local checkouts without `update_url`. It accepts `dev_probe`
+and `dev_reload` strictly from the workspace reloader extension ID, requires no
+additional manifest permissions, and stays inactive in packaged distributions.
