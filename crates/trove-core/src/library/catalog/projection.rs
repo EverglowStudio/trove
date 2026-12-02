@@ -142,7 +142,7 @@ impl<'a> PublishedFile<'a> {
 
 enum EdgePresentation<'a> {
     Plain,
-    Filename(&'a str),
+    InitialFilename(&'a str),
     CreatorRole(&'a str),
 }
 
@@ -436,23 +436,9 @@ impl Catalog<'_> {
         if publication.file.is_some() && file.summary.file.as_ref() != publication.file {
             return Err(ConnectError::aborted("published File version has changed"));
         }
-        let media_key = public.media.external_id.key()?;
-        check_binding(&file, EXTERNAL_ID_PROPERTY, &media_key)?;
-        check_binding(&file, facts::SOURCE_PROVIDER, provider)?;
+        // One canonical File may be shared by independent media members. The
+        // source identity and presentation belong to their Artifacts and edges.
         let mut mutations = Vec::new();
-        let mut file_properties = ItemProperties::from([
-            (EXTERNAL_ID_PROPERTY.into(), media_key.into()),
-            (facts::SOURCE_PROVIDER.into(), provider.into()),
-            (
-                facts::MEDIA_KIND.into(),
-                serde_json::to_value(public.media.kind)
-                    .map_err(|_| ConnectError::internal("invalid media kind"))?,
-            ),
-        ]);
-        if let Some(mime) = &public.media.mime {
-            file_properties.insert(facts::MEDIA_MIME.into(), mime.clone().into());
-        }
-        update_properties(&file, file_properties, &mut mutations);
         let author = if let Some(author) = &public.author {
             Some(
                 self.publication_record(
@@ -505,7 +491,7 @@ impl Catalog<'_> {
             &work,
             &ItemRef::Id(publication.item_id.into()),
             provider,
-            EdgePresentation::Filename(&public.media.name),
+            EdgePresentation::InitialFilename(&public.media.name),
             &mut mutations,
         )
         .await?;
@@ -651,7 +637,7 @@ impl Catalog<'_> {
     ) -> Result<(), ConnectError> {
         let (name, role) = match presentation {
             EdgePresentation::Plain => (None, None),
-            EdgePresentation::Filename(name) => (Some(name), None),
+            EdgePresentation::InitialFilename(name) => (Some(name), None),
             EdgePresentation::CreatorRole(role) => (None, Some(role)),
         };
         if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (parent, child) {
@@ -689,21 +675,9 @@ impl Catalog<'_> {
                 .await?;
             match page.entries.as_slice() {
                 [] => {}
-                [entry] => {
-                    let edge = entry
-                        .edge
-                        .as_ref()
-                        .ok_or_else(|| ConnectError::internal("missing catalog edge"))?;
-                    if let Some(name) = name
-                        && edge.name != name
-                    {
-                        mutations.push(ItemMutation::SetEdgeName {
-                            edge_id: edge.id.clone(),
-                            name: name.into(),
-                        });
-                    }
-                    return Ok(());
-                }
+                // Work to File is a content association. Exact file names can
+                // differ between this Work's members bound to the same File.
+                [_] => return Ok(()),
                 _ => {
                     return Err(ConnectError::failed_precondition(
                         "ambiguous publication assertion",

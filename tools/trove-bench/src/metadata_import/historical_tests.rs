@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation, ItemPredicate, ItemQuery, ItemQueryScope,
+    ItemPredicate, ItemQuery, ItemQueryScope,
     catalog::{
         ARTIFACT_FILE_RELATION,
         facts::PRESENTATION_FACTS,
@@ -394,28 +394,16 @@ async fn live_content_keeps_historical_flat_name(
     std::fs::write(&input, bytes).unwrap();
     let files = open.owner.files().unwrap();
     let manifest = files.import_file(input).await.unwrap();
-    let file = ItemFile {
-        hash: manifest.hash,
-        size: manifest.size,
-        media_type: "video/mp4".into(),
-    };
-    let live = open
+    let file = open
         .library
-        .apply(
-            "publish-colliding".into(),
-            None,
-            vec![ItemMutation::Create {
-                temp_id: "file".into(),
-                kind: ItemContentKind::File,
-                types: Vec::new(),
-                title: "flat.mp4".into(),
-                file: Some(file.clone()),
-                properties: Default::default(),
-            }],
-        )
+        .get(historical_file.into())
         .await
+        .unwrap()
+        .summary
+        .file
         .unwrap();
-    let id = &live.created_items["file"];
+    assert_eq!(file.hash, manifest.hash);
+    assert_eq!(file.size, manifest.size);
     let key = |value: &str| json!({"namespace":"fixture.stream", "value":value});
     let public = PublicationMetadata::parse(&serde_json::to_vec(&json!({
         "author": {"external_id": key("author")},
@@ -427,7 +415,7 @@ async fn live_content_keeps_historical_flat_name(
         .project_metadata(
             "fixture.stream",
             PublishedFile {
-                item_id: id,
+                item_id: historical_file,
                 file: Some(&file),
                 first_published_at_ms: Some(1_780_372_800_000),
                 view: Some(provider),
@@ -468,17 +456,20 @@ async fn live_content_keeps_historical_flat_name(
         .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 8)
         .await
         .unwrap();
-    for (expected_id, exact_name) in [
-        (historical_file, Some("st.group flat.mp4")),
-        (id.as_str(), None),
-    ] {
-        let entry = rows.iter().find(|entry| matches!(&entry.identity, EntryIdentity::Representation { file, .. } if file == expected_id)).unwrap();
-        if let Some(name) = exact_name {
-            assert_eq!(entry.name, name);
-        } else {
-            assert!(entry.name.starts_with("st.group flat__"));
-            assert!(entry.name.ends_with(".mp4"));
-        }
+    let mut members = BTreeSet::new();
+    for entry in rows
+        .iter()
+        .filter(|entry| entry.name.starts_with("st.group flat"))
+    {
+        let EntryIdentity::Representation { artifact, file, .. } = &entry.identity else {
+            panic!()
+        };
+        assert_eq!(file, historical_file);
+        assert!(members.insert(artifact.clone()));
+        assert!(
+            entry.name == "st.group flat.mp4"
+                || (entry.name.starts_with("st.group flat__") && entry.name.ends_with(".mp4"))
+        );
         let target = views
             .lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -498,4 +489,5 @@ async fn live_content_keeps_historical_flat_name(
         let mut reader = files.open_reader(&file.hash).await.unwrap();
         assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
     }
+    assert_eq!(members.len(), 2);
 }

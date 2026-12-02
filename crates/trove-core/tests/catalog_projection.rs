@@ -284,41 +284,14 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
     }
     let files = edges(&library, &work_id, WORK_FILE_RELATION).await;
     assert_eq!(files.len(), 2);
-    for (id, name, kind, mime, key) in [
-        (
-            &first_file,
-            "18.bin",
-            "document",
-            "application/octet-stream",
-            "media/42/18/0",
-        ),
-        (
-            &second_file,
-            "18-alt.jpg",
-            "image",
-            "image/jpeg",
-            "media/42/18/1",
-        ),
-    ] {
+    for (id, name) in [(&first_file, "18.bin"), (&second_file, "18-alt.jpg")] {
         let file = library.get(id.clone()).await.unwrap();
         assert_eq!(file.summary.file.unwrap().hash, manifest.hash);
+        assert!(file.properties.is_empty());
         assert!(
             files
                 .iter()
                 .any(|edge| edge.child == *id && edge.name == name)
-        );
-        assert_eq!(
-            file.properties,
-            [
-                (
-                    EXTERNAL_ID_PROPERTY.into(),
-                    json!([PROVIDER, key]).to_string().into()
-                ),
-                (MEDIA_KIND.into(), kind.into()),
-                (MEDIA_MIME.into(), mime.into()),
-                (SOURCE_PROVIDER.into(), PROVIDER.into()),
-            ]
-            .into()
         );
     }
     let directory_entries = edges(
@@ -336,12 +309,24 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
         let [binding] = bindings.as_slice() else {
             panic!("one canonical binding for each logical member");
         };
-        let expected = if binding.child == first_file {
-            before_midnight
+        let (expected, kind, mime, key) = if binding.child == first_file {
+            (
+                before_midnight,
+                "document",
+                "application/octet-stream",
+                "media/42/18/0",
+            )
         } else {
             assert_eq!(binding.child, second_file);
-            after_midnight
+            (after_midnight, "image", "image/jpeg", "media/42/18/1")
         };
+        assert_eq!(binding.properties[MEDIA_KIND], kind);
+        assert_eq!(binding.properties[MEDIA_MIME], mime);
+        assert_eq!(binding.properties[SOURCE_PROVIDER], PROVIDER);
+        assert_eq!(
+            binding.properties[PRESENTATION_FACTS]["provider_file_id"],
+            key
+        );
         let member = library.catalog().get(artifact.child).await.unwrap();
         assert_eq!(
             member.properties[TimeField::FirstImport.property()],
@@ -628,6 +613,55 @@ async fn rejects_unlisted_fields_invalid_input_and_conflicting_bindings_before_a
     assert_eq!(before, library.state().await.unwrap());
     assert!(library.get(file).await.unwrap().properties.is_empty());
     drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_file_keeps_distinct_members_and_rejects_a_member_rebound_to_other_bytes() {
+    let temp = tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("library.sqlite").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let manifest = import(&owner, temp.path()).await;
+    let library = Library::local(owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let file = publish(&library, &manifest, "shared.bin").await;
+    let first = envelope("media/1");
+    let mut second = envelope("media/2");
+    second["media"]["name"] = json!("second.bin");
+    for metadata in [&first, &second, &first] {
+        catalog
+            .project_publication(PROVIDER, &file, &serde_json::to_vec(metadata).unwrap())
+            .await
+            .unwrap();
+    }
+    let work = lookup(&library, WORK_TYPE, "entry/42/18").await;
+    let members = edges(&library, &work, WORK_ARTIFACT_RELATION).await;
+    assert_eq!(members.len(), 2);
+    let mut names = std::collections::BTreeSet::new();
+    for member in members {
+        let bindings = edges(&library, &member.child, ARTIFACT_FILE_RELATION).await;
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].child, file);
+        names.insert(bindings[0].name.clone());
+    }
+    assert_eq!(names, ["18.bin".to_owned(), "second.bin".to_owned()].into());
+    let association = edges(&library, &work, WORK_FILE_RELATION).await;
+    assert_eq!(association.len(), 1);
+    assert_eq!(association[0].name, "18.bin");
+    assert!(library.get(file).await.unwrap().properties.is_empty());
+
+    let input = temp.path().join("different");
+    fs::write(&input, b"different content").unwrap();
+    let manifest = owner.files().unwrap().import_file(input).await.unwrap();
+    let other = publish(&library, &manifest, "different.bin").await;
+    let before = library.state().await.unwrap();
+    let error = catalog
+        .project_publication(PROVIDER, &other, &serde_json::to_vec(&second).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::FailedPrecondition);
+    assert_eq!(before, library.state().await.unwrap());
     owner.close().await.unwrap();
 }
 
