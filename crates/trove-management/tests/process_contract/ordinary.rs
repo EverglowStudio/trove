@@ -174,6 +174,76 @@ async fn source_only_publish_replay_and_rejected_references() {
     ordinary_source(None).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopening_repairs_unacknowledged_ordinary_catalog_projection() {
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    let disk = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", disk.path().join("catalog-reopen").display());
+    let h = Harness::database(Some(url.clone())).await;
+    let input = source("file", h.platform.identity().await.unwrap());
+    h.management
+        .store
+        .mutate(mutation(input.clone()))
+        .await
+        .unwrap();
+    let submission = submit(&input);
+    h.management.submit(submission.clone()).await.unwrap();
+    let execution = h
+        .management
+        .start(start(&submission.command_id))
+        .await
+        .unwrap();
+    assert_eq!(execution.wait().await.unwrap().state, "completed");
+    let key = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: submission.command_id,
+    };
+    let before = Library::local(h.route_owner.clone(), &input.workspace_id)
+        .state()
+        .await
+        .unwrap();
+    // Reproduce a crash after committing Catalog but before acknowledging the
+    // File receipt. The durable File and Catalog records remain authentic.
+    assert_eq!(
+        h.platform
+            .connection()
+            .execute(
+                Query::update()
+                    .table(Alias::new("weft_ingest_target"))
+                    .value(Alias::new("projected"), false)
+                    .and_where(Expr::col(Alias::new("namespace")).eq(&key.namespace))
+                    .and_where(Expr::col(Alias::new("command_id")).eq(&key.command_id))
+                    .and_where(Expr::col(Alias::new("projected")).eq(true)),
+            )
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert!(h.finish().await.is_none());
+    let h = Harness::database(Some(url)).await;
+    assert!(
+        h.ingest
+            .jobs()
+            .pending_projections(&key, "", 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let reopened = Library::local(h.route_owner.clone(), &input.workspace_id)
+        .state()
+        .await
+        .unwrap();
+    assert_eq!(reopened.applied_version, before.applied_version);
+    assert_eq!(reopened.change_head, before.change_head);
+    assert_eq!(reopened.item_count, before.item_count);
+    assert_eq!(reopened.edge_count, before.edge_count);
+    assert!(h.finish().await.is_none());
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated PostgreSQL database"]

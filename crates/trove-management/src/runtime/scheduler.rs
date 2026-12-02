@@ -91,6 +91,14 @@ pub(super) enum ProjectionFailure {
     Retry(Error),
 }
 
+impl ProjectionFailure {
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::InvalidEnvelope(error) | Self::Retry(error) => error,
+        }
+    }
+}
+
 impl<E: Into<Error>> From<E> for ProjectionFailure {
     fn from(error: E) -> Self {
         Self::Retry(error.into())

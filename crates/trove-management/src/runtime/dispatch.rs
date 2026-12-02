@@ -1,4 +1,5 @@
 //! Own submitted start intents across caller cancellation and temporary admission pressure.
+use super::scheduler::ProjectionFailure;
 use super::*;
 use std::{
     collections::BTreeSet,
@@ -107,9 +108,9 @@ async fn dispatch(
     submitted: Option<&JobRecord>,
     pending: &mut BTreeSet<String>,
 ) -> Result<()> {
-    let Some(start) = &binding.recovery_start else {
+    if binding.request.incremental.is_some() {
         return Ok(());
-    };
+    }
     let id = &binding.request.key.command_id;
     if manager
         .admission
@@ -136,6 +137,23 @@ async fn dispatch(
         }
     };
     let JobRecord::Full(snapshot) = &previous.0 else {
+        return Ok(());
+    };
+    // A File may commit ahead of its Catalog acknowledgement. Recovery reads
+    // these exact receipts even when a capture has no restartable selectors.
+    if manager.store.has_catalog()
+        && snapshot.published_files > 0
+        && (snapshot.state.is_terminal() || snapshot.state == JobState::Paused)
+    {
+        let library = manager.store.library(&binding.request.space.workspace_id)?;
+        manager
+            .publication_consumer(binding)
+            .await
+            .drain(&library, manager.ingest.jobs(), &binding.request)
+            .await
+            .map_err(ProjectionFailure::into_error)?;
+    }
+    let Some(start) = &binding.recovery_start else {
         return Ok(());
     };
     if snapshot.paused_by_user {

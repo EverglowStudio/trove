@@ -19,6 +19,24 @@ struct Input {
 }
 
 impl Management {
+    pub(super) async fn publication_consumer(&self, binding: &Binding) -> Publications {
+        let plugins = self.plugins.lock().await;
+        let view = plugins
+            .get(&binding.request.plugin_id)
+            .filter(|plugin| plugin.handle.manifest().artifact == binding.request.artifact)
+            .and_then(|registered| registered.metadata.view.as_ref());
+        Publications::new(
+            binding
+                .view_source
+                .clone()
+                .or_else(|| view.map(|view| view.id.clone())),
+            binding
+                .view_creator_role
+                .clone()
+                .or_else(|| view.map(|view| view.effective_creator_role().to_owned())),
+        )
+    }
+
     /// Admission owns the complete future, including route acquisition/release.
     /// Credentials are read afresh inside each explicitly requested attempt.
     pub async fn start(&self, request: Start) -> Result<Execution> {
@@ -106,12 +124,8 @@ impl Management {
         } else {
             Some(self.plugin(&binding.request.plugin_id).await?)
         };
-        let view = if binding.request.incremental.is_none() {
-            self.plugins
-                .lock()
-                .await
-                .get(&binding.request.plugin_id)
-                .and_then(|registered| registered.metadata.view.clone())
+        let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
+            Some(self.publication_consumer(&binding).await)
         } else {
             None
         };
@@ -236,25 +250,17 @@ impl Management {
                             },
                             control,
                         );
-                        let job = if submission.incremental.is_none() {
+                        let job = if let Some(mut publications) = publications {
                             let library =
                                 processing_store.library(&submission.space.workspace_id)?;
                             let jobs = ingestion.jobs();
-                            let mut publications = Publications::new(
-                                view.as_ref().map(|view| view.id.clone()),
-                                view.as_ref()
-                                    .map(|view| view.effective_creator_role().to_owned()),
-                            );
                             let result = publications
                                 .observe(progress, running, &library, jobs, submission)
                                 .await;
                             let projection = publications
                                 .drain(&library, jobs, submission)
                                 .await
-                                .map_err(|failure| match failure {
-                                    ProjectionFailure::Retry(error)
-                                    | ProjectionFailure::InvalidEnvelope(error) => error,
-                                });
+                                .map_err(ProjectionFailure::into_error);
                             Error::combine(result, projection)?;
                             job_wire(&binding, &jobs.query(&submission.key).await?)?
                         } else {

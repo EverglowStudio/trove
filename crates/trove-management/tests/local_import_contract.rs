@@ -13,11 +13,19 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+use trove_core::library::{
+    ItemQuery, ItemQueryScope, Library,
+    catalog::{
+        ARTIFACT_FILE_RELATION,
+        facts::{SOURCE_PROVIDER, TimeField},
+    },
+};
 use trove_management::{Execution, Management, ManagementStore, api::*};
 use weft_core::{
     diagnostics::{Outcome, file_io},
     files::{FileError, FileRemote, FileResult, FileStore, Manifest, ManifestPage, TransferPhase},
     managed_files::{ManagedFileError, ManagedFiles},
+    service::Owner,
 };
 use weft_host_logging::Logging;
 use weft_ingest::jobs::JobStore;
@@ -46,6 +54,7 @@ fn space() -> ItemSpaceKey {
 
 struct Harness {
     platform: Arc<Store>,
+    owner: Arc<Owner>,
     files: Arc<ManagedFiles>,
     host: Arc<Host>,
     plugin: PluginHandle,
@@ -55,12 +64,11 @@ struct Harness {
 
 impl Harness {
     async fn open(root: &Path) -> Self {
-        let platform = Arc::new(
-            Store::open(&format!("sqlite:{}", root.join("store.db").display()))
-                .await
-                .unwrap(),
-        );
-        let store = ManagementStore::open(&platform).await.unwrap();
+        let url = format!("sqlite:{}", root.join("store.db").display());
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let owner = Owner::open(&url).await.unwrap();
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
         let cas = root.join("cas");
         let files = Arc::new(ManagedFiles::new(
             tokio::task::spawn_blocking(move || FileStore::open(cas))
@@ -109,6 +117,7 @@ impl Harness {
             .unwrap();
         Self {
             platform,
+            owner,
             files,
             host,
             plugin,
@@ -168,6 +177,7 @@ impl Harness {
         self.files.close().await.unwrap();
         self.logging.close().await.unwrap();
         drop(self.management);
+        self.owner.close().await.unwrap();
         Arc::try_unwrap(self.platform)
             .ok()
             .unwrap()
@@ -284,6 +294,35 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
         after = page.next;
     }
     assert_eq!(mappings.len(), 138);
+    let library = Library::local(h.owner.clone(), space().workspace_id);
+    for file in mappings.iter().filter(|entry| !entry.directory) {
+        let members = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: file.item_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap();
+        let [member] = members.entries.as_slice() else {
+            panic!("one Catalog member for each locally published File");
+        };
+        let item = library.catalog().get(member.item.id.clone()).await.unwrap();
+        assert_eq!(item.properties[SOURCE_PROVIDER], "local");
+        assert!(
+            item.properties[TimeField::LatestImport.property()]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+    }
     assert_eq!(
         mappings
             .iter()

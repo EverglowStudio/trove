@@ -88,6 +88,35 @@ async fn capture_stdin_adapter_enrolls_its_exact_single_file_publication() {
     assert_eq!(mappings.len(), 1);
     assert_eq!(mappings[0].provider, provider);
     assert_eq!(mappings[0].remote_id, source.remote_id);
+    let library = trove_core::library::Library::local(h.route_owner.clone(), &source.workspace_id);
+    let artifacts = library
+        .query(
+            trove_core::library::ItemQuery {
+                scope: trove_core::library::ItemQueryScope::Parents {
+                    child: mappings[0].item_id.clone(),
+                    relation: trove_core::library::catalog::ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(artifacts.entries.len(), 1);
+    let artifact = library
+        .catalog()
+        .get(artifacts.entries[0].item.id.clone())
+        .await
+        .unwrap();
+    use trove_core::library::catalog::facts::TimeField;
+    assert!(
+        artifact.properties[TimeField::LatestImport.property()]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
     let compact = h.ingest.compact_completed(&key(&command)).await.unwrap();
     let space = weft_storage::items::ItemSpaceKey {
         app_id: "trove".into(),

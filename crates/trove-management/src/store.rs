@@ -158,6 +158,10 @@ impl ManagementStore {
         self.owner = Some(std::sync::Arc::downgrade(owner));
     }
 
+    pub(crate) fn has_catalog(&self) -> bool {
+        self.owner.is_some()
+    }
+
     async fn finish_private<T>(
         &self,
         tx: DatabaseTransaction,
