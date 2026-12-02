@@ -13,6 +13,8 @@ mod browser_credentials;
 mod catalog;
 #[path = "cli/connection.rs"]
 mod connection;
+#[path = "cli/inventory_read.rs"]
+mod inventory_read;
 #[path = "cli/operations.rs"]
 mod operations;
 #[path = "cli/private_pull.rs"]
@@ -60,6 +62,13 @@ impl Cli {
                 "private sync reads its local management_socket from private input",
             ));
         }
+        let inventory_read = matches!(&cli.command, Command::AccountInventoryRead(_));
+        if inventory_read && cli.connection.specified() {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "account-inventory-read connects to the private --issuer endpoint",
+            ));
+        }
         if cli.connection.socket.is_none()
             && cli.connection.specified()
             && (matches!(&cli.command, Command::Catalog(args) if !args.remote_readable())
@@ -83,7 +92,7 @@ impl Cli {
                 "profile list/check reads its named configuration",
             ));
         }
-        if !sync && !profile_command && !cli.connection.specified() {
+        if !sync && !profile_command && !inventory_read && !cli.connection.specified() {
             return Err(Self::command().error(
                 ErrorKind::MissingRequiredArgument,
                 "one of --socket, --remote or --profile is required",
@@ -111,6 +120,8 @@ enum Command {
         #[arg(long, required = true, help = "读取包含 command_id 和 action 的 JSON")]
         stdin: bool,
     },
+    #[command(about = "在 NAS 的私有账号端点分页读取获授权的账号清单")]
+    AccountInventoryRead(inventory_read::Args),
     #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
     Catalog(catalog::CatalogArgs),
     #[command(subcommand, about = "管理库中的最近删除")]
@@ -653,6 +664,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             .await
             .map_err(Failure::Sync),
         Command::Catalog(args) => catalog::run(&cli.connection, args, workspace).await,
+        Command::AccountInventoryRead(args) => inventory_read::run(args).await,
         Command::Credential(CredentialCommand::Browser {
             account_id,
             extension_origin,
@@ -771,6 +783,7 @@ where
         }
         Command::Logs(LogCommand::Tail(filters)) => operations::tail(&client, filters).await,
         Command::Catalog(_)
+        | Command::AccountInventoryRead(_)
         | Command::Profile(_)
         | Command::Credential(
             CredentialCommand::Browser { .. } | CredentialCommand::BrowserManual { .. },

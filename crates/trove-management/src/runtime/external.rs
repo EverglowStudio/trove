@@ -127,12 +127,27 @@ impl Management {
         };
         // No pool wait, descriptor call, route acquisition or credential read
         // happens before admission. Observer cancellation cannot drop this work.
-        let done = owned(
-            worker.run(command, id, digest),
-            "external_operation",
-            &self.logging,
-            self.first_failure.clone(),
-        );
+        let done = match command {
+            // Keep the inventory poll frame independent of the external
+            // delivery state machine while sharing admission and drainage.
+            Command::AccountInventory(action) => owned(
+                async move {
+                    let value = Box::pin(worker.account_inventory(id, digest, *action))
+                        .await
+                        .map_err(|error| Failure::record(error, "account_inventory"));
+                    Ok(Reply::AccountInventory(Box::new(value)))
+                },
+                "external_operation",
+                &self.logging,
+                self.first_failure.clone(),
+            ),
+            command => owned(
+                worker.run(command, id, digest),
+                "external_operation",
+                &self.logging,
+                self.first_failure.clone(),
+            ),
+        };
         active.insert(
             id,
             Active {
@@ -374,12 +389,7 @@ fn control_digest(
 impl Worker {
     async fn run(self, command: Command, id: Uuid, input_digest: wire::Digest) -> Result<Reply> {
         let result = match command {
-            Command::AccountInventory(action) => {
-                let value = Box::pin(self.account_inventory(id, input_digest, *action))
-                    .await
-                    .map_err(|error| Failure::record(error, "account_inventory"));
-                return Ok(Reply::AccountInventory(Box::new(value)));
-            }
+            Command::AccountInventory(_) => return Err(Error::Schema),
             Command::ResolveAccount(input) => {
                 return self
                     .resolve_account(*input)

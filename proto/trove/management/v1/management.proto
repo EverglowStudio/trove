@@ -179,6 +179,17 @@ message AccountKey { string account_id = 1; }
 // Library bearer or a generic Management Authorizer. JSON is bounded to 64 KiB.
 message PrivateAccountInput { bytes private_json = 1; }
 message PrivateAccountOutput { bytes private_json = 1; }
+message InventoryReadPage {
+  string authority = 1;
+  string account_id = 2;
+  string collection = 3;
+  optional string after = 4;
+  uint32 limit = 5;
+}
+// Registered on the private account issuer's TLS endpoint.
+service AccountInventoryReader {
+  rpc List(InventoryReadPage) returns (PrivateAccountOutput);
+}
 message PrivateGrantKey { string grant_id = 1; }
 // Local non-secret watch configuration. Rule/collection are prepared afresh;
 // no credential payload, captured materials, or secret retry queue belongs here.

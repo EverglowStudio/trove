@@ -92,7 +92,12 @@ impl Transport {
         let issuer = match lan.account_pull_issuer {
             Some(issuer) => Some(
                 issuer
-                    .bind(owner.clone(), &lan.workspace_id, platform_stop.clone())
+                    .bind(
+                        owner.clone(),
+                        management.store.clone(),
+                        &lan.workspace_id,
+                        platform_stop.clone(),
+                    )
                     .await?,
             ),
             None => None,

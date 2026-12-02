@@ -21,6 +21,54 @@ pub(crate) fn collection_id(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn list_inventory_in(
+    tx: &DatabaseTransaction,
+    account_id: Uuid,
+    collection: &str,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Observations> {
+    collection_id(collection)?;
+    if !(1..=64).contains(&limit) {
+        return Err(Error::Invalid("inventory list page limit"));
+    }
+    let owner = account_id.to_string();
+    let scope_revision = revision(tx, &owner, collection).await?;
+    let mut query = observation::Entity::find()
+        .filter(observation::Column::AccountId.eq(&owner))
+        .filter(observation::Column::Collection.eq(collection))
+        .order_by_asc(observation::Column::Identity)
+        .limit(u64::from(limit) + 1);
+    if let Some(after) = after {
+        let (cursor_revision, identity) = after
+            .split_once(':')
+            .ok_or(Error::Invalid("inventory cursor"))?;
+        if cursor_revision.parse::<u64>() != Ok(scope_revision)
+            || p::Digest::from_hex(identity).is_err()
+        {
+            return Err(Error::Conflict);
+        }
+        query = query.filter(observation::Column::Identity.gt(identity));
+    }
+    let mut raw = query.all(tx).await?;
+    let next = if raw.len() > limit as usize {
+        raw.pop();
+        raw.last()
+            .map(|row| format!("{scope_revision}:{}", row.identity))
+    } else {
+        None
+    };
+    Ok(Observations {
+        revision: scope_revision,
+        next,
+        rows: super::attributes::observations(tx, raw)
+            .await?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect(),
+    })
+}
+
 impl ManagementStore {
     pub(crate) async fn begin_inventory(
         &self,
@@ -283,49 +331,11 @@ impl ManagementStore {
         after: Option<String>,
         limit: u32,
     ) -> Result<Observations> {
-        collection_id(collection)?;
-        if !(1..=64).contains(&limit) {
-            return Err(Error::Invalid("inventory list page limit"));
-        }
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
             super::store::account(&tx, account_id).await?;
-            let owner = account_id.to_string();
-            let scope_revision = revision(&tx, &owner, collection).await?;
-            let mut query = observation::Entity::find()
-                .filter(observation::Column::AccountId.eq(&owner))
-                .filter(observation::Column::Collection.eq(collection))
-                .order_by_asc(observation::Column::Identity)
-                .limit(u64::from(limit) + 1);
-            if let Some(after) = after {
-                let (cursor_revision, identity) = after
-                    .split_once(':')
-                    .ok_or(Error::Invalid("inventory cursor"))?;
-                if cursor_revision.parse::<u64>() != Ok(scope_revision)
-                    || p::Digest::from_hex(identity).is_err()
-                {
-                    return Err(Error::Conflict);
-                }
-                query = query.filter(observation::Column::Identity.gt(identity));
-            }
-            let mut raw = query.all(&tx).await?;
-            let next = if raw.len() > limit as usize {
-                raw.pop();
-                raw.last()
-                    .map(|row| format!("{scope_revision}:{}", row.identity))
-            } else {
-                None
-            };
-            Ok(Observations {
-                revision: scope_revision,
-                next,
-                rows: super::attributes::observations(&tx, raw)
-                    .await?
-                    .into_iter()
-                    .map(|(_, value)| value)
-                    .collect(),
-            })
+            list_inventory_in(&tx, account_id, collection, after.as_deref(), limit).await
         }
         .await;
         finish(tx, result).await

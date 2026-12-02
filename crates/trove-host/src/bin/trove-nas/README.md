@@ -114,8 +114,30 @@ Its issuer bearer authorizes `PeerService/Identify` for the source's
 it must also present the listed grant's normal account capability. Each page
 and acknowledgment uses the source database's current grant, scope, resource
 and binding checks. Acknowledgment updates the issuing Owner's progress for
-that receiver. These three RPCs are the entire issuer interface. An empty
-`grant_ids` array serves Identify alone.
+that receiver. An empty `grant_ids` array disables credential pulls.
+
+### Delegated inventory reads
+
+The same listener serves a read-only inventory page for one account and
+collection. Issue a capability through the NAS management socket and save its
+reply to an owner-only file.
+
+```sh
+umask 077
+set -C
+trove --socket "$nas_management_socket" account-inventory --stdin > "$credential_file" <<EOF
+{"command_id":"$command_id","action":{"kind":"grant_read","account_id":"$account_id","collection":"subscriptions"}}
+EOF
+trove account-inventory-read --issuer "$issuer_url" --issuer-token-file "$issuer_token_file" \
+  --issuer-cert-file "$issuer_cert_file" --credential-file "$credential_file" --limit 32
+```
+
+The caller supplies the issuer transport token and the account capability.
+The page's `next` cursor goes to the next call as `--after`. Each page checks
+the issuing NAS, account, collection and current authorization. Issuing
+another capability for the same account and collection rotates the token.
+Send `revoke_read` with a fresh command ID through the same local socket to
+end access.
 
 Use the existing `trove-nas --config <path> run` command. Restart to change the
 configured IDs or ingress token. A grant revocation takes effect on the next

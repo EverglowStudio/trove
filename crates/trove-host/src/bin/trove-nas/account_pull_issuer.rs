@@ -1,8 +1,9 @@
-//! Dedicated source endpoint for one-way account pulls.
+//! Dedicated endpoint for account pulls and delegated inventory reads.
 use crate::host_support::{Error, Result, private_file};
 use serde::Deserialize;
 use std::{collections::BTreeSet, io, net::SocketAddr, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
+use trove_management::{ManagementStore, account_inventory::reader::ReaderRpc};
 use uuid::Uuid;
 use weft_account_private::{CAPABILITY_HEADER, PrivateService};
 use weft_core::{
@@ -66,6 +67,7 @@ impl Endpoint {
     pub async fn bind(
         self,
         owner: Arc<Owner>,
+        management: ManagementStore,
         workspace: &str,
         stop: CancellationToken,
     ) -> Result<impl Future<Output = io::Result<()>> + use<>> {
@@ -102,6 +104,7 @@ impl Endpoint {
             Ok(())
         });
         let router = PrivateService::register(owner, authorize, router);
+        let router = ReaderRpc::register(management, router);
         let socket = tokio::net::TcpListener::bind(self.listen)
             .await
             .map_err(|e| Error::io("bind account pull issuer TLS listener", e))?;

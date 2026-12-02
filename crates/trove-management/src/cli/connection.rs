@@ -260,7 +260,7 @@ impl Connection {
     }
 }
 
-fn read_file(path: &Path, limit: u64, private: bool) -> Result<String, Failure> {
+pub(super) fn read_file(path: &Path, limit: u64, private: bool) -> Result<String, Failure> {
     read_checked(
         path,
         limit,

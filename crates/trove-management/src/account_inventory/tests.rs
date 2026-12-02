@@ -205,3 +205,104 @@ async fn postgres_inventory_reopens_and_preserves_private_package_attributes() {
     Store::migrate(&database).await.unwrap();
     Box::pin(inventory_contract(&database)).await;
 }
+
+#[tokio::test]
+async fn inventory_reader_pins_authority_account_and_collection_across_reopen() {
+    use crate::api::InventoryReadPage;
+    use weft_account_private::PrivateError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!("sqlite:{}", directory.path().join("readers.db").display());
+    let core = Store::open(&database).await.unwrap();
+    let store = ManagementStore::open(&core).await.unwrap();
+    let alice = account(&store, "alice").await;
+    let bob = account(&store, "bob").await;
+    for (access, collection, plan) in [
+        (&alice, COLLECTION, "alice-package"),
+        (&alice, "another", "alice-other-collection"),
+        (&bob, COLLECTION, "bob-package"),
+    ] {
+        let batch = Uuid::now_v7();
+        store
+            .begin_inventory(batch, p::digest(&batch).unwrap(), access, collection)
+            .await
+            .unwrap();
+        store
+            .stage_inventory_page(batch, access, vec![membership(plan, Some(true))])
+            .await
+            .unwrap();
+        store.seal_inventory(batch, true, None).await.unwrap();
+        store.apply_inventory(batch, 0).await.unwrap();
+        store
+            .grant_inventory_read(Uuid::now_v7(), access.account.id, collection)
+            .await
+            .unwrap();
+    }
+    let credential = store
+        .grant_inventory_read(Uuid::now_v7(), alice.account.id, COLLECTION)
+        .await
+        .unwrap();
+    drop(store);
+    core.close().await.unwrap();
+    let core = Store::open_existing(&database).await.unwrap();
+    let store = ManagementStore::open(&core).await.unwrap();
+    let request = InventoryReadPage {
+        authority: credential.authority,
+        account_id: alice.account.id.to_string(),
+        collection: COLLECTION.into(),
+        limit: 16,
+        ..Default::default()
+    };
+    let rows = store
+        .list_inventory_authenticated(request.clone(), &credential.token)
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, membership("alice-package", Some(true)));
+    for other in [
+        InventoryReadPage {
+            account_id: bob.account.id.to_string(),
+            ..request.clone()
+        },
+        InventoryReadPage {
+            collection: "another".into(),
+            ..request.clone()
+        },
+        InventoryReadPage {
+            authority: "different-nas".into(),
+            ..request.clone()
+        },
+    ] {
+        assert!(matches!(
+            store
+                .list_inventory_authenticated(other, &credential.token)
+                .await,
+            Err(Error::Private(PrivateError::PermissionDenied))
+        ));
+    }
+    store
+        .revoke_inventory_read(Uuid::now_v7(), alice.account.id, COLLECTION)
+        .await
+        .unwrap();
+    let replacement = store
+        .grant_inventory_read(Uuid::now_v7(), alice.account.id, COLLECTION)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .list_inventory_authenticated(request.clone(), &credential.token)
+            .await,
+        Err(Error::Private(PrivateError::PermissionDenied))
+    ));
+    assert_eq!(
+        store
+            .list_inventory_authenticated(request, &replacement.token)
+            .await
+            .unwrap()
+            .rows,
+        rows
+    );
+    drop(store);
+    core.close().await.unwrap();
+}

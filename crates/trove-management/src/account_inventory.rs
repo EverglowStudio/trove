@@ -1,6 +1,7 @@
 //! Private account observations, versioned reconciliation and billing receipts.
 mod attributes;
 mod publication;
+pub mod reader;
 mod reconcile;
 mod schedule;
 pub(crate) mod schema;
@@ -65,6 +66,14 @@ pub enum Action {
         collection: String,
         after: Option<String>,
         limit: u32,
+    },
+    GrantRead {
+        account_id: Uuid,
+        collection: String,
+    },
+    RevokeRead {
+        account_id: Uuid,
+        collection: String,
     },
     ReviewCancellation {
         account_id: Uuid,
@@ -236,6 +245,8 @@ pub enum Reply {
     Preview(InventoryPreview),
     Rule(Box<RuleReceipt>),
     Observations(Observations),
+    ReadCredential(reader::ReadCredential),
+    ReadRevoked,
     Cancellation(CancellationReceipt),
 }
 

@@ -194,6 +194,23 @@ impl Worker {
                 .list_inventory(account_id, &collection, after, limit)
                 .await
                 .map(R::Observations),
+            Action::GrantRead {
+                account_id,
+                collection,
+            } => Box::pin(self.store.grant_inventory_read(id, account_id, &collection))
+                .await
+                .map(R::ReadCredential),
+            Action::RevokeRead {
+                account_id,
+                collection,
+            } => {
+                Box::pin(
+                    self.store
+                        .revoke_inventory_read(id, account_id, &collection),
+                )
+                .await?;
+                Ok(R::ReadRevoked)
+            }
             Action::ReviewCancellation {
                 account_id,
                 key,
