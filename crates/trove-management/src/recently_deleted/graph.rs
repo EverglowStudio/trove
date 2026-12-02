@@ -43,6 +43,13 @@ impl ManagementStore {
             let space = scope.space();
             let graph = Graph::lock(&tx, &space).await?;
             let artifact = graph.require_member(&member, &version, true).await?;
+            let source_work_key = graph
+                .item(&member.work_id)
+                .await?
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
             let trash_id = uuid::Uuid::now_v7().to_string();
             let mutations = graph.hide_member(&member, &trash_id).await?;
             let change_head = graph
@@ -92,6 +99,7 @@ impl ManagementStore {
                 state: Set(RECOVERABLE),
                 file_hash: Set(version.hash),
                 source_member_key: Set(source_member_key),
+                source_work_key: Set(source_work_key),
                 entry: Set(encode(&entry)?),
                 origin: Set(Some(encode(&origin)?)),
                 display_name: Set(Some(display_name)),

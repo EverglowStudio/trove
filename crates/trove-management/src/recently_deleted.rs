@@ -1,6 +1,7 @@
 //! Authority, recovery deadlines and exact content obligations for Catalog members.
 mod directory;
 mod graph;
+mod publication;
 pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
@@ -297,6 +298,52 @@ async fn expire(tx: &DatabaseTransaction, workspace: Option<&str>, now: i64) -> 
     Ok(affected)
 }
 
+pub(crate) const SUBSCRIBED_MEMBER_EXCLUSION: weft_ingest::jobs::TargetExclusion =
+    weft_ingest::jobs::TargetExclusion {
+        identity: subscription_member_key,
+        excluded: subscription_member_excluded,
+    };
+
+fn subscription_member_key(
+    request: &weft_ingest::jobs::SubmitJob,
+    source: &weft_ingest::jobs::SourceTarget,
+) -> weft_ingest::jobs::JobResult<Option<String>> {
+    use trove_core::library::catalog::projection::PublicationMetadata;
+    let member = if source.public_metadata.is_empty() {
+        PublicationMetadata::file_member_external_id(&request.plugin_id, &source.id)
+    } else {
+        let Ok(metadata) = PublicationMetadata::parse(&source.public_metadata) else {
+            // Invalid envelopes retain their existing per-target projection error.
+            return Ok(None);
+        };
+        metadata.member_external_id(&request.plugin_id)
+    };
+    member
+        .and_then(|id| id.key())
+        .map(Some)
+        .map_err(|_| weft_ingest::jobs::JobError::Schema)
+}
+
+fn subscription_member_excluded<'a>(
+    tx: &'a DatabaseTransaction,
+    request: &'a weft_ingest::jobs::SubmitJob,
+    key: &'a str,
+) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<bool>> {
+    use weft_ingest::jobs::JobError;
+    Box::pin(async move {
+        ManagementStore::recently_deleted_excludes_publication_in_transaction(
+            tx,
+            &request.space.workspace_id,
+            key,
+        )
+        .await
+        .map_err(|error| match error {
+            Error::Database(cause) => JobError::Database(cause),
+            _ => JobError::Schema,
+        })
+    })
+}
+
 impl ManagementStore {
     /// The host may run this on admission and in idle maintenance. This ends
     /// restoration rights before per-node release can evaluate the retained version.
@@ -325,7 +372,7 @@ impl ManagementStore {
 
     /// Stable source member key, independent of the account, version or bytes.
     pub async fn recently_deleted_excludes_publication_in_transaction(
-        tx: &DatabaseTransaction,
+        tx: &impl ConnectionTrait,
         workspace: &str,
         source_member_key: &str,
     ) -> Result<bool> {

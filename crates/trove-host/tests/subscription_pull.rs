@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 #[path = "subscription_pull_support/credentials.rs"]
 mod credentials;
+#[path = "subscription_pull_support/deletion.rs"]
+mod deletion;
 #[path = "subscription_pull_support/handoff.rs"]
 mod handoff;
 #[path = "subscription_pull_support/mod.rs"]
@@ -452,8 +454,12 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     )
     .await;
     assert_eq!(
-        allowed.deliver(&current.proof, &delivery).await.unwrap(),
-        receipt
+        allowed
+            .deliver(&current.proof, &delivery)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&receipt)
     );
     let alternate = path.join("alternate.bin");
     std::fs::write(&alternate, vec![5u8; bytes.len()]).unwrap();
@@ -471,8 +477,12 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     allowed.complete(&current.proof).await.unwrap();
     compacted(&manager, ingest.jobs(), original).await;
     assert_eq!(
-        allowed.deliver(&first.proof, &delivery).await.unwrap(),
-        receipt
+        allowed
+            .deliver(&first.proof, &delivery)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&receipt)
     );
     let unassigned = second.file_delivery(
         &source(&entry("outside/absent.bin", bytes.len() as u64)),
@@ -512,8 +522,12 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         .unwrap();
     assert!(cas.open_reader(&verified.hash).await.is_err());
     assert_eq!(
-        allowed.deliver(&first.proof, &delivery).await.unwrap(),
-        receipt
+        allowed
+            .deliver(&first.proof, &delivery)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&receipt)
     );
     assert_eq!(
         tokio::fs::read(cas.ready_path(&verified.hash).await.unwrap())
@@ -521,6 +535,16 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
             .unwrap(),
         bytes
     );
+    deletion::check(
+        &manager,
+        &nas,
+        ingest.jobs(),
+        mac_owner.identity(),
+        &allowed,
+        (&first, &delivery, &receipt),
+        &conflict.file,
+    )
+    .await;
     mac_stop.cancel();
     mac_server.await.unwrap().unwrap();
 

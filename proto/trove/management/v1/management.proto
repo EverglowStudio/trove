@@ -997,5 +997,5 @@ message PublicationTarget {
   string key = 1; PublicationSourceTarget source = 2; optional string parent_item_id = 3; string name = 4;
   bytes cursor = 5; bool enumerated = 6; optional string item_id = 7; optional string edge_id = 8;
   optional string stage_name = 9; uint64 staged_bytes = 10; PublicationIntent intent = 11; bool sealed = 12; PublicationReceipt publication = 13;
-  bool projected = 14;
+  bool projected = 14; bool excluded = 15;
 }

@@ -9,6 +9,8 @@ use trove_core::library::{
 use weft_ingest::jobs::{JobRecord, JobSnapshot, JobState, JobStore, SubmitJob, TargetCheckpoint};
 
 pub(in crate::runtime) struct Publications {
+    management: crate::ManagementStore,
+    platform: std::sync::Arc<weft_storage::Store>,
     view: Option<ProviderViewSpec>,
     local_collection: Option<String>,
     initialized: bool,
@@ -17,8 +19,14 @@ pub(in crate::runtime) struct Publications {
 }
 
 impl Publications {
-    pub(in crate::runtime) fn new(view: Option<ProviderViewSpec>) -> Self {
+    pub(in crate::runtime) fn new(
+        store: &crate::ManagementStore,
+        platform: &std::sync::Arc<weft_storage::Store>,
+        view: Option<ProviderViewSpec>,
+    ) -> Self {
         Self {
+            management: store.clone(),
+            platform: platform.clone(),
             view,
             local_collection: None,
             initialized: false,
@@ -116,25 +124,35 @@ impl Publications {
                         }
                     }
                 };
-                if let Err(error) = catalog
-                    .project_metadata(
-                        &request.plugin_id,
-                        PublishedFile {
-                            item_id: &receipt.object.item_id,
-                            file: Some(file),
-                            first_published_at_ms: receipt.first_published_at_ms,
-                            reimported_at_ms: if request.incremental.is_none() {
-                                receipt.replaced_at_ms
-                            } else {
-                                None
-                            },
-                            view: self.view.as_ref(),
-                        },
-                        &public,
-                    )
-                    .await
-                {
-                    let superseded = error.code == connectrpc::ErrorCode::Aborted
+                let published = PublishedFile {
+                    item_id: &receipt.object.item_id,
+                    file: Some(file),
+                    first_published_at_ms: receipt.first_published_at_ms,
+                    reimported_at_ms: if request.incremental.is_none() {
+                        receipt.replaced_at_ms
+                    } else {
+                        None
+                    },
+                    view: self.view.as_ref(),
+                };
+                let result = if request.incremental.is_some() {
+                    self.management
+                        .project_subscribed_member(
+                            &self.platform,
+                            library,
+                            &request.plugin_id,
+                            published,
+                            &public,
+                        )
+                        .await
+                } else {
+                    catalog
+                        .project_metadata(&request.plugin_id, published, &public)
+                        .await
+                        .map_err(super::super::subscriptions::catalog_error)
+                };
+                if let Err(error) = result {
+                    let superseded = error.code() == connectrpc::ErrorCode::Aborted
                         && jobs
                             .publication_object(&receipt.object.reference)
                             .await?
@@ -143,9 +161,7 @@ impl Publications {
                                     && current.revision > receipt.object.revision
                             });
                     if !superseded {
-                        retry.get_or_insert_with(|| {
-                            super::super::subscriptions::catalog_error(error)
-                        });
+                        retry.get_or_insert(error);
                         continue;
                     }
                 }
@@ -211,7 +227,7 @@ pub(super) async fn settle(
                 continue;
             }
             covered &= target.parent_item_id == root_file_parent;
-            if target.projected && target.publication.is_some() {
+            if target.excluded || (target.projected && target.publication.is_some()) {
                 if retry.contains(&target.source.id) {
                     result.fulfilled.insert(target.source.id);
                 }

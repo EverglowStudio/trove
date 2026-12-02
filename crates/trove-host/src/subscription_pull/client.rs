@@ -176,23 +176,25 @@ impl PullClient {
         &self,
         proof: &JobLeaseProof,
         update: &PullUpdate,
-    ) -> Result<(), ConnectError> {
-        self.rpc
+    ) -> Result<bool, ConnectError> {
+        Ok(self
+            .rpc
             .record_with_options(
                 message(proof, update)?,
                 options(proof)?.with_timeout(RPC_TIMEOUT),
             )
-            .await?;
-        Ok(())
+            .await?
+            .into_owned()
+            .excluded)
     }
     pub async fn deliver(
         &self,
         proof: &JobLeaseProof,
         delivery: &FileDelivery,
-    ) -> Result<PublicationReceipt, ConnectError> {
+    ) -> Result<Option<PublicationReceipt>, ConnectError> {
         // The file data plane bounds individual requests. Large verified files
         // can take longer than one lease while heartbeats run independently.
-        let receipt: PublicationReceipt = decode(
+        let ack: DeliveryAck = decode(
             &self
                 .rpc
                 .deliver_with_options(
@@ -214,16 +216,22 @@ impl PullClient {
                 .into_owned()
                 .value_json,
         )?;
-        let object = &receipt.object;
-        if object.reference.namespace != proof.key.namespace
-            || object.reference.publication_scope != delivery.publication_scope
-            || object.reference.target_key != delivery.target_key
-            || object.source_version != delivery.source_version
-            || object.file.as_ref() != Some(&delivery.file)
-        {
+        if ack.command_id != delivery.command_id || ack.target_key != delivery.target_key {
+            return Err(ConnectError::data_loss(
+                "subscription delivery identity mismatch",
+            ));
+        }
+        if ack.receipt.as_ref().is_some_and(|r| {
+            let object = &r.object;
+            object.reference.namespace != proof.key.namespace
+                || object.reference.publication_scope != delivery.publication_scope
+                || object.reference.target_key != delivery.target_key
+                || object.source_version != delivery.source_version
+                || object.file.as_ref() != Some(&delivery.file)
+        }) {
             return Err(ConnectError::data_loss("subscription receipt mismatch"));
         }
-        Ok(receipt)
+        Ok(ack.receipt)
     }
     pub async fn complete(&self, proof: &JobLeaseProof) -> Result<(), ConnectError> {
         self.rpc

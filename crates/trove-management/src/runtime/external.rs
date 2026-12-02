@@ -42,6 +42,7 @@ pub(super) struct ExternalAdmission {
 
 #[derive(Clone)]
 struct Worker {
+    platform: Arc<Store>,
     download_admission: Option<DownloadAdmission>,
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
@@ -116,6 +117,7 @@ impl Management {
         }
         let cancel = self.stop.child_token();
         let worker = Worker {
+            platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
             store: self.store.clone(),
             ingest: self.ingest.clone(),

@@ -18,6 +18,7 @@ pub(super) mod entry {
         pub state: i32,
         pub file_hash: String,
         pub source_member_key: Option<String>,
+        pub source_work_key: Option<String>,
         pub entry: Vec<u8>,
         pub origin: Option<Vec<u8>>,
         pub display_name: Option<String>,
@@ -103,6 +104,12 @@ pub(crate) fn register(
             "trove_recently_deleted_source",
             TABLES[0],
             &["workspace", "source_member_key", "state"],
+            false,
+        )
+        .index(
+            "trove_recently_deleted_work",
+            TABLES[0],
+            &["workspace", "source_work_key", "state"],
             false,
         )
 }

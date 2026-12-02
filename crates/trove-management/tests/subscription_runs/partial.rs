@@ -142,6 +142,221 @@ async fn running_job(h: &Harness, key: &SubscriptionKey) -> DurableKey {
     }
 }
 
+async fn prior_member(h: &Harness, source: &str, media: &str) -> TrashMemberRequest {
+    use trove_core::library::{
+        ItemContentKind, ItemFile, ItemMutation,
+        catalog::projection::{PublicationMetadata, PublishedFile},
+        views::{DirectoryKey, presets::DATE_TYPE_VIEW},
+    };
+    let library = Library::local(h.route_owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let mut target = crate::support::partial::file(source).unwrap();
+    let mut public: serde_json::Value = serde_json::from_slice(&target.public_metadata).unwrap();
+    public["media"]["external_id"]["value"] = media.into();
+    target.public_metadata = serde_json::to_vec(&public).unwrap();
+    let path = h.root.path().join(media);
+    tokio::fs::write(&path, media.as_bytes()).await.unwrap();
+    let manifest = h.files.import_file(path).await.unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "application/octet-stream".into(),
+    };
+    let created = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: target.display_name.clone(),
+                properties: Default::default(),
+                file: Some(file.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let file_id = &created.created_items["file"];
+    let views = h.management.provider_views().await;
+    catalog
+        .project_metadata(
+            "management-fixture",
+            PublishedFile {
+                item_id: file_id,
+                file: Some(&file),
+                first_published_at_ms: Some(1_780_450_000_000),
+                view: Some(views.iter().find(|v| v.id == "synthetic").unwrap()),
+                ..Default::default()
+            },
+            &PublicationMetadata::parse(&target.public_metadata).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, work_id, artifact_id, binding, _) = graph(h, file_id).await;
+    TrashMemberRequest {
+        workspace_id: SPACE.into(),
+        command_id: id(),
+        member: Some(TrashMember {
+            work_id,
+            artifact_id,
+            binding_id: binding.id,
+            file_id: file_id.clone(),
+            file: Some(PublicationFile {
+                hash: file.hash,
+                size: file.size,
+                media_type: file.media_type,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .into(),
+        origin: Some(TrashOrigin {
+            view_version: 1,
+            name: target.display_name,
+            parent_json: serde_json::to_vec(&DirectoryKey {
+                library: library.space(),
+                view: DATE_TYPE_VIEW.into(),
+                node: "media".into(),
+                groups: vec![],
+            })
+            .unwrap(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn deleted_members_skip_reads_and_in_flight_publication_while_a_new_file_advances_the_checkpoint()
+ {
+    deleted_member_batch(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn pg_deleted_member_batch() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    weft_core::service::Owner::migrate(&url).await.unwrap();
+    deleted_member_batch(Some(url)).await;
+}
+
+async fn deleted_member_batch(database: Option<String>) {
+    use trove_management::recently_deleted::TrashScope;
+    // Hold completion until the per-target evidence is read. After compaction the
+    // durable public contract exposes only the whole-job receipt.
+    let release = tokio_util::sync::CancellationToken::new();
+    let completing = release.clone();
+    let observer: weft_ingest::CompletionObserver = std::sync::Arc::new(move || {
+        let completing = completing.clone();
+        Box::pin(async move {
+            completing.cancelled().await;
+            Ok(())
+        })
+    });
+    let h = Harness::database_with_completion(database, Some(observer)).await;
+    let scope = TrashScope::library_owner(SPACE).unwrap();
+    let before = prior_member(&h, MIDDLE, MIDDLE).await;
+    let in_flight = prior_member(&h, LAST, LAST).await;
+    // Remove the only page of the Work that will receive the first new target.
+    let old_page = prior_member(&h, FIRST, "older-page").await;
+    let original_work = old_page.member.work_id.clone();
+    h.management.delete_member(&scope, old_page).await.unwrap();
+    let deleted = h.management.delete_member(&scope, before).await.unwrap();
+    let (key, _) = start_subscription(&h).await;
+    let (marker, mut last) = read_gate(&h).await;
+    assert_eq!(
+        marker, b'l',
+        "the previously deleted target must not open a provider Read"
+    );
+    let job_key = running_job(&h, &key).await;
+    h.management.delete_member(&scope, in_flight).await.unwrap();
+    last.write_u8(b'+').await.unwrap();
+    let jobs = h.ingest.jobs();
+    let targets = until(async || {
+        let page = jobs.targets(&job_key, "", 8).await.unwrap();
+        page.iter()
+            .any(|t| t.source.id == LAST && t.excluded)
+            .then_some(page)
+    })
+    .await;
+    let target = |source: &str| targets.iter().find(|t| t.source.id == source).unwrap();
+    assert!(target(FIRST).publication.is_some());
+    for source in [MIDDLE, LAST] {
+        assert!(
+            target(source).excluded
+                && target(source).publication.is_none()
+                && target(source).intent.is_none()
+        );
+    }
+    assert_eq!(target(MIDDLE).high_water_bytes, 0);
+    assert_eq!(target(LAST).high_water_bytes, CONTENT.len() as u64);
+    release.cancel();
+    let run = until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|run| run.state == "completed")
+    })
+    .await;
+    assert_eq!(run.published, 1);
+    assert_eq!(run.skipped, 3); // Two library decisions and one provider-confirmed skip.
+    assert_eq!(run.committed_checkpoint, HEAD);
+    let receipt = until(async || match jobs.query(&job_key).await.unwrap() {
+        JobRecord::Compacted(receipt) => Some(receipt),
+        _ => None,
+    })
+    .await;
+    assert_eq!((receipt.published_files, receipt.confirmed_skips), (1, 3));
+    assert_eq!(receipt.candidate_checkpoint.as_deref(), Some(HEAD));
+    let fresh_file = &target(FIRST).publication.as_ref().unwrap().object.item_id;
+    let (_, fresh_work, fresh_artifact, _, _) = graph(&h, fresh_file).await;
+    assert_eq!(
+        fresh_work, original_work,
+        "a new page must reopen the original Work"
+    );
+    let library = Library::local(h.route_owner.clone(), SPACE);
+    let visible = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: fresh_work,
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: vec![],
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(visible.entries.len(), 1);
+    assert_eq!(visible.entries[0].item.id, fresh_artifact);
+    h.management
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                key: deleted.key,
+                command_id: id(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(h.finish().await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn two_members_project_while_a_third_target_is_still_reading() {
     let h = Harness::database(None).await;

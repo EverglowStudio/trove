@@ -143,7 +143,7 @@ impl Worker {
                 let root = snapshot.root_target.as_deref().ok_or(Error::Schema)?;
                 if self.store.has_catalog() {
                     let library = self.store.library(&snapshot.request.space.workspace_id)?;
-                    Publications::new(plan.view.clone())
+                    Publications::new(&self.store, &self.platform, plan.view.clone())
                         .drain(&library, self.ingest.jobs(), &snapshot.request)
                         .await
                         .map_err(ProjectionFailure::into_error)?;

@@ -7,7 +7,7 @@ pub const LAST: &str = "file-m";
 pub const PREFIX: &[u8] = &[0, 255, 17];
 pub const HEAD: &[u8] = &[230, 0];
 
-pub(super) fn file(id: &str) -> Option<Target> {
+pub(crate) fn file(id: &str) -> Option<Target> {
     if ![FIRST, MIDDLE, LAST].contains(&id) {
         return None;
     }

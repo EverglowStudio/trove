@@ -380,6 +380,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
     let row = JobTargetFileObligation {
         job: JobRecord::Full(Box::new(job.clone())),
         target: TargetSnapshot {
+            excluded: false,
             projected: false,
             failure: None,
             checkpoint_before: None,

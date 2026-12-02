@@ -67,6 +67,12 @@ pub enum PullWork {
     Complete,
 }
 
+pub enum PullAdmission {
+    Transfer,
+    VerifyRecorded(PublicationReceipt),
+    Acknowledge(Option<PublicationReceipt>),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum PullUpdate {
@@ -331,16 +337,21 @@ impl Management {
 
     pub async fn next_subscription_pull_work(&self, proof: &JobLeaseProof) -> Result<PullWork> {
         let jobs = self.ingest.jobs();
-        let claim = jobs.bind_lease(proof).await?;
+        let claim = jobs
+            .bind_lease(proof)
+            .await?
+            .with_target_exclusion(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION);
         let Some(root) = claim.snapshot().root_target.as_ref() else {
             return Ok(PullWork::Root);
         };
-        if let Some(file) = jobs.pending_files(&proof.key, "", 1).await?.pop() {
-            return Ok(PullWork::File {
-                target: file.source,
-                parent_item_id: file.parent_item_id,
-                name: file.name,
-            });
+        while let Some(file) = jobs.pending_files(&proof.key, "", 1).await?.pop() {
+            if !jobs.exclude_if_needed(&claim, &file).await? {
+                return Ok(PullWork::File {
+                    target: file.source,
+                    parent_item_id: file.parent_item_id,
+                    name: file.name,
+                });
+            }
         }
         if let Some(directory) = jobs.next_directory(&proof.key).await? {
             if directory.item_id.is_none() {
@@ -361,9 +372,12 @@ impl Management {
         &self,
         proof: &JobLeaseProof,
         update: PullUpdate,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let jobs: &JobStore = self.ingest.jobs();
-        let claim = jobs.bind_lease(proof).await?;
+        let claim = jobs
+            .bind_lease(proof)
+            .await?
+            .with_target_exclusion(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION);
         match update {
             PullUpdate::Root(source) => {
                 jobs.record_root(&claim, source).await?;
@@ -392,7 +406,8 @@ impl Management {
                 .await?;
             }
             PullUpdate::Resolved(source) => {
-                jobs.resolved(&claim, &source.key(), source).await?;
+                let target = jobs.resolved(&claim, &source.key(), source).await?;
+                return Ok(jobs.exclude_if_needed(&claim, &target).await?);
             }
             PullUpdate::TargetFailed { target_key, code } => {
                 let code = connectrpc::ErrorCode::from_grpc_code(code as u32)
@@ -440,30 +455,56 @@ impl Management {
                 self.wake_subscription_scheduler();
             }
         }
-        Ok(())
+        Ok(false)
     }
 
-    /// Only a compacting or compacted job can use its immutable delivery receipt
-    /// before cold I/O. These states cannot acquire another lease or publish a new file.
+    /// Validate the exact recorded command before cold I/O. A deleted member
+    /// may acknowledge an earlier success without repopulating the NAS cache.
     pub async fn admit_pull_download(
         &self,
+        request: &SubmitJob,
         proof: &JobLeaseProof,
         file: &FileDelivery,
         file_use: &weft_core::files::FileUse,
-    ) -> Result<Option<PublicationReceipt>> {
+    ) -> Result<PullAdmission> {
         let jobs = self.ingest.jobs();
-        let mut lease_lost = false;
+        let mut lost = false;
         loop {
+            if let Some(recorded) = jobs.recorded_delivery(&proof.key, file).await? {
+                let Some(receipt) = recorded.receipt else {
+                    return Ok(PullAdmission::Acknowledge(None));
+                };
+                if let Some(identity) = recorded.source_identity
+                    && ManagementStore::recently_deleted_excludes_publication_in_transaction(
+                        &self.store.connection,
+                        &request.space.workspace_id,
+                        &identity,
+                    )
+                    .await?
+                {
+                    return Ok(PullAdmission::Acknowledge(Some(receipt)));
+                }
+                return Ok(PullAdmission::VerifyRecorded(receipt));
+            }
+            if lost {
+                return Err(JobError::LeaseLost.into());
+            }
+            let claim = match jobs.bind_lease(proof).await {
+                Ok(claim) => claim
+                    .with_target_exclusion(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION),
+                Err(JobError::LeaseLost) => {
+                    lost = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let target = match jobs.target(&proof.key, &file.target_key).await {
                 Ok(target) => target,
-                Err(JobError::NotFound) => {
-                    return match jobs.query(&proof.key).await? {
-                        JobRecord::Full(_) => Err(Error::NotFound),
-                        JobRecord::Compacting(_) | JobRecord::Compacted(_) => self
-                            .publish_subscription_pull(proof, file, file_use)
-                            .await
-                            .map(Some),
-                    };
+                Err(JobError::NotFound)
+                    if !matches!(jobs.query(&proof.key).await?, JobRecord::Full(_)) =>
+                {
+                    lost = true;
+                    continue;
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -472,24 +513,21 @@ impl Management {
                 || target.parent_item_id != file.parent_item_id
                 || target.name != file.name
                 || target.source.size.is_some_and(|n| n != file.file.size)
+                || target
+                    .publication
+                    .as_ref()
+                    .is_some_and(|r| r.object.file.as_ref() != Some(&file.file))
             {
                 return Err(Error::Conflict);
             }
-            if let Some(receipt) = target.publication {
-                if receipt.object.file.as_ref() != Some(&file.file) {
-                    return Err(Error::Conflict);
-                }
-                return Ok(None);
+            if jobs.exclude_if_needed(&claim, &target).await? {
+                // This target is durably excluded for this command even if the member is restored.
+                let receipt = self
+                    .publish_subscription_pull(proof, file, file_use)
+                    .await?;
+                return Ok(PullAdmission::Acknowledge(receipt));
             }
-            if lease_lost {
-                return Err(JobError::LeaseLost.into());
-            }
-            match jobs.bind_lease(proof).await {
-                Ok(_) => return Ok(None),
-                // Publication or compaction can race the lease check. Read its outcome once.
-                Err(JobError::LeaseLost) => lease_lost = true,
-                Err(error) => return Err(error.into()),
-            }
+            return Ok(PullAdmission::Transfer);
         }
     }
 
@@ -498,8 +536,14 @@ impl Management {
         proof: &JobLeaseProof,
         delivery: &FileDelivery,
         _use: &weft_core::files::FileUse,
-    ) -> Result<PublicationReceipt> {
-        let receipt = jobs::publish_delivered_file(&self.platform, proof, delivery).await?;
+    ) -> Result<Option<PublicationReceipt>> {
+        let receipt = jobs::deliver_with_exclusion(
+            &self.platform,
+            proof,
+            delivery,
+            Some(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION),
+        )
+        .await?;
         self.wake_subscription_scheduler();
         Ok(receipt)
     }

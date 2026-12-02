@@ -24,6 +24,14 @@ const CLAIM: &str = "x-trove-subscription-lease";
 const CONTROL_LIMIT: usize = weft_core::items::MAX_ITEM_MESSAGE;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryAck {
+    command_id: String,
+    target_key: String,
+    receipt: Option<weft_ingest::jobs::PublicationReceipt>,
+}
+
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ConnectError> {
     let bytes = serde_json::to_vec(value).map_err(|_| ConnectError::internal("pull encoding"))?;
     if bytes.len() > CONTROL_LIMIT {

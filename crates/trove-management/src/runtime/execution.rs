@@ -25,7 +25,11 @@ impl Management {
             .get(&binding.request.plugin_id)
             .filter(|plugin| plugin.handle.manifest().artifact == binding.request.artifact)
             .and_then(|registered| registered.metadata.view.as_ref());
-        Publications::new(binding.view.clone().or_else(|| view.cloned()))
+        Publications::new(
+            &self.store,
+            &self.platform,
+            binding.view.clone().or_else(|| view.cloned()),
+        )
     }
 
     /// Admission owns the complete future, including route acquisition/release.
@@ -431,7 +435,12 @@ async fn execute(
     let mut delay = Duration::from_millis(250);
     loop {
         match ingest
-            .start_with_context(&binding.request.key, plugin.clone(), prepared.callback())
+            .start_with_target_exclusion(
+                &binding.request.key,
+                plugin.clone(),
+                prepared.callback(),
+                crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION,
+            )
             .await
         {
             Ok(handle) => {

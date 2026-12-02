@@ -448,7 +448,8 @@ impl Execution<'_> {
                                 code: code.grpc_code() as i32,
                             },
                         )
-                        .await;
+                        .await
+                        .map(|_| ());
                 }
             }
         }
@@ -481,13 +482,17 @@ impl Execution<'_> {
         if pinned.size.is_some_and(|size| size > limit) {
             return Err(FileError::Target(ErrorCode::OutOfRange));
         }
-        self.worker
+        if self
+            .worker
             .client
             .record(
                 &self.assignment.proof,
                 &PullUpdate::Resolved(pinned.clone()),
             )
-            .await?;
+            .await?
+        {
+            return Ok(());
+        }
         let scratch =
             tempfile::NamedTempFile::new_in(self.worker.scratch.path()).map_err(io_error)?;
         let mut file = tokio::fs::File::from_std(scratch.reopen().map_err(io_error)?);

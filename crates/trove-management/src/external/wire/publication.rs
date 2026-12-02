@@ -128,6 +128,7 @@ impl From<j::TargetSnapshot> for a::PublicationTarget {
             staged_bytes: v.staged_bytes,
             sealed: v.sealed,
             projected: v.projected,
+            excluded: v.excluded,
             source: Some(v.source.into()).into(),
             intent: v.intent.map(Into::into).into(),
             publication: v.publication.map(Into::into).into(),

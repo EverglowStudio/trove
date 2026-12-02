@@ -5,14 +5,14 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use trove_management::{
     Management,
-    subscription_pull::{CredentialReady, PullClaim, rpc_error},
+    subscription_pull::{CredentialReady, PullAdmission, PullClaim, rpc_error},
 };
 use weft_core::{
     files::{FileError, Manifest, fixed_file_remote},
     managed_files::{ManagedFileError, ManagedFiles},
     service::Owner,
 };
-use weft_ingest::jobs::{FileDelivery, JobLeaseProof, PublicationReceipt, SubmitJob};
+use weft_ingest::jobs::{FileDelivery, JobLeaseProof, SubmitJob};
 
 pub struct Receiver {
     management: Arc<Management>,
@@ -107,21 +107,24 @@ impl Receiver {
     async fn verify(
         &self,
         expected: &Manifest,
+        request: &SubmitJob,
         proof: &JobLeaseProof,
         delivery: &FileDelivery,
         guard: &weft_core::files::FileUse,
-    ) -> Result<Option<PublicationReceipt>, ConnectError> {
-        let mut replay = None;
+    ) -> Result<PullAdmission, ConnectError> {
+        let admission = self
+            .management
+            .admit_pull_download(request, proof, delivery, guard)
+            .await
+            .map_err(rpc_error)?;
+        if matches!(admission, PullAdmission::Acknowledge(_)) {
+            return Ok(admission);
+        }
         match self.files.ready_path(&expected.hash).await {
             Ok(_) => {}
             Err(ManagedFileError::File(FileError::Io(e)))
                 if e.kind() == std::io::ErrorKind::NotFound =>
             {
-                replay = self
-                    .management
-                    .admit_pull_download(proof, delivery, guard)
-                    .await
-                    .map_err(rpc_error)?;
                 identify(&self.mac, &self.workspace, &self.node).await?;
                 let remote =
                     fixed_file_remote(self.mac.clone(), expected.clone()).map_err(file_error)?;
@@ -147,7 +150,7 @@ impl Receiver {
         if reader.manifest() != expected {
             return Err(ConnectError::data_loss("delivered size or hash differs"));
         }
-        Ok(replay)
+        Ok(admission)
     }
 }
 
@@ -251,7 +254,7 @@ impl wire::SubscriptionPull for Receiver {
         &self,
         ctx: RequestContext,
         input: ServiceRequest<'_, wire::Update>,
-    ) -> ServiceResult<wire::Empty> {
+    ) -> ServiceResult<wire::UpdateReceipt> {
         self.authorize(&ctx)?;
         let op = input.to_owned_message();
         let (proof, _) = self
@@ -262,11 +265,15 @@ impl wire::SubscriptionPull for Receiver {
                     .ok_or_else(|| ConnectError::invalid_argument("missing lease"))?,
             )
             .await?;
-        self.management
+        let excluded = self
+            .management
             .record_subscription_pull(&proof, decode(&op.value_json)?)
             .await
             .map_err(rpc_error)?;
-        Ok(Response::new(wire::Empty::default()))
+        Ok(Response::new(wire::UpdateReceipt {
+            excluded,
+            ..Default::default()
+        }))
     }
     async fn deliver(
         &self,
@@ -301,16 +308,24 @@ impl wire::SubscriptionPull for Receiver {
             size: delivery.file.size,
         };
         let guard = self.files.acquire_use().await.map_err(cas_error)?;
-        let receipt = match self.verify(&expected, &proof, &delivery, &guard).await? {
-            Some(receipt) => receipt,
-            None => self
+        let receipt = match self
+            .verify(&expected, &request, &proof, &delivery, &guard)
+            .await?
+        {
+            PullAdmission::VerifyRecorded(receipt) => Some(receipt),
+            PullAdmission::Acknowledge(receipt) => receipt,
+            PullAdmission::Transfer => self
                 .management
                 .publish_subscription_pull(&proof, &delivery, &guard)
                 .await
                 .map_err(rpc_error)?,
         };
         Ok(Response::new(wire::Value {
-            value_json: encode(&receipt)?,
+            value_json: encode(&DeliveryAck {
+                command_id: delivery.command_id,
+                target_key: delivery.target_key,
+                receipt,
+            })?,
             ..Default::default()
         }))
     }

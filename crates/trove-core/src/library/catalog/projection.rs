@@ -150,9 +150,22 @@ enum EdgePresentation<'a> {
 }
 
 impl PublicationMetadata {
+    pub fn work_external_id(&self) -> &ExternalId {
+        &self.0.work.external_id
+    }
+
     /// Stable logical occurrence before the publisher resolves bytes or a version.
     pub fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
         self.0.member_external_id(provider)
+    }
+
+    /// A file-only target has the same identity before and after its bytes arrive.
+    pub fn file_member_external_id(
+        provider: &str,
+        target: &str,
+    ) -> Result<ExternalId, ConnectError> {
+        let source = file_external_id(provider, target);
+        member_external_id(provider, &source, &source)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
@@ -222,10 +235,7 @@ impl PublicationMetadata {
         file: &ItemFile,
         collection: Option<&str>,
     ) -> Self {
-        let external_id = ExternalId {
-            namespace: provider.into(),
-            value: blake3::hash(target.as_bytes()).to_hex().to_string(),
-        };
+        let external_id = file_external_id(provider, target);
         let mime = normalize_mime(&file.media_type);
         let kind = normalize_kind(None, mime.as_deref());
         Self(PublicMetadata {
@@ -263,14 +273,28 @@ impl PublicationMetadata {
 
 impl PublicMetadata {
     fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
-        let identity =
-            serde_json::to_vec(&(provider, &self.work.external_id, &self.media.external_id))
-                .map_err(|_| ConnectError::internal("invalid publication member identity"))?;
-        Ok(ExternalId {
-            namespace: PUBLICATION_MEMBER_NAMESPACE.into(),
-            value: blake3::hash(&identity).to_hex().to_string(),
-        })
+        member_external_id(provider, &self.work.external_id, &self.media.external_id)
     }
+}
+
+fn file_external_id(provider: &str, target: &str) -> ExternalId {
+    ExternalId {
+        namespace: provider.into(),
+        value: blake3::hash(target.as_bytes()).to_hex().to_string(),
+    }
+}
+
+fn member_external_id(
+    provider: &str,
+    work: &ExternalId,
+    media: &ExternalId,
+) -> Result<ExternalId, ConnectError> {
+    let identity = serde_json::to_vec(&(provider, work, media))
+        .map_err(|_| ConnectError::internal("invalid publication member identity"))?;
+    Ok(ExternalId {
+        namespace: PUBLICATION_MEMBER_NAMESPACE.into(),
+        value: blake3::hash(&identity).to_hex().to_string(),
+    })
 }
 
 fn kind_from_extension(name: &str) -> MediaKind {
@@ -416,31 +440,35 @@ impl Catalog<'_> {
         file: PublishedFile<'_>,
         public: &PublicationMetadata,
     ) -> Result<(), ConnectError> {
-        nonempty(provider, 1024, "publication provider")?;
-        let public = &public.0;
         let version = self.library.state().await?.applied_version;
         let result = self
-            .project_at(provider, file, public, version.clone())
+            .project_metadata_at(provider, file, public, version.clone())
             .await;
         if let Err(error) = &result
             && error.code == ErrorCode::Aborted
         {
             let current = self.library.state().await?.applied_version;
             if current != version {
-                return self.project_at(provider, file, public, current).await;
+                return self
+                    .project_metadata_at(provider, file, public, current)
+                    .await;
             }
         }
         result
     }
 
-    async fn project_at(
+    /// Apply only against the version the host observed before checking member visibility.
+    pub async fn project_metadata_at(
         &self,
         provider: &str,
         file: PublishedFile<'_>,
-        public: &PublicMetadata,
+        public: &PublicationMetadata,
         version: ItemVersion,
     ) -> Result<(), ConnectError> {
-        let mutations = self.publication_mutations(provider, file, public).await?;
+        nonempty(provider, 1024, "publication provider")?;
+        let mutations = self
+            .publication_mutations(provider, file, public, None)
+            .await?;
         if mutations.is_empty() {
             // Each query has its own snapshot. A no-op requires one consistent version.
             if self.library.state().await?.applied_version != version {
@@ -466,12 +494,16 @@ impl Catalog<'_> {
         Ok(())
     }
 
-    async fn publication_mutations(
+    /// Plan a publication against an observed version. The library authority
+    /// can identify a Work retained by one of its own member deletions.
+    pub async fn publication_mutations(
         &self,
         provider: &str,
         publication: PublishedFile<'_>,
-        public: &PublicMetadata,
+        metadata: &PublicationMetadata,
+        retained_work: Option<&Item>,
     ) -> Result<Vec<ItemMutation>, ConnectError> {
+        let public = &metadata.0;
         let file = self.library.get(publication.item_id.into()).await?;
         if !file.summary.alive || file.summary.kind != ItemContentKind::File {
             return Err(ConnectError::invalid_argument(
@@ -505,8 +537,28 @@ impl Catalog<'_> {
         if publication.view_source(provider).is_some() {
             work_properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
         }
-        let work = self
-            .publication_record(
+        let work = if let Some(item) = retained_work {
+            let key = public.work.external_id.key()?;
+            if !item.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                || item
+                    .properties
+                    .get(EXTERNAL_ID_PROPERTY)
+                    .and_then(Value::as_str)
+                    != Some(key.as_str())
+            {
+                return Err(ConnectError::failed_precondition(
+                    "retained Work identity differs",
+                ));
+            }
+            update_publication_record(
+                item,
+                WORK_TYPE,
+                Some(&public.work.title),
+                work_properties,
+                &mut mutations,
+            )?
+        } else {
+            self.publication_record(
                 "work".into(),
                 WORK_TYPE,
                 &public.work.external_id,
@@ -514,7 +566,8 @@ impl Catalog<'_> {
                 work_properties,
                 &mut mutations,
             )
-            .await?;
+            .await?
+        };
         if let Some(author) = author {
             self.publication_edge(
                 AUTHORED_RELATION,
@@ -576,7 +629,7 @@ impl Catalog<'_> {
         type_id: &str,
         external_id: &ExternalId,
         title: Option<&str>,
-        mut properties: ItemProperties,
+        properties: ItemProperties,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<ItemRef, ConnectError> {
         if type_id == PUBLIC_IDENTITY_TYPE {
@@ -616,54 +669,7 @@ impl Catalog<'_> {
             }
             [entry] => {
                 let item = self.library.get(entry.item.id.clone()).await?;
-                if item.summary.kind != ItemContentKind::Metadata
-                    || (type_id == PUBLIC_IDENTITY_TYPE
-                        && !item.summary.types.iter().any(|ty| ty == AUTHOR_TYPE))
-                {
-                    return Err(ConnectError::failed_precondition(
-                        "catalog identity is not metadata",
-                    ));
-                }
-                if let Some(source) = properties
-                    .get(facts::SOURCE_PROVIDER)
-                    .and_then(|v| v.as_str())
-                {
-                    let registered_provider =
-                        properties.get(PUBLICATION_PROVIDER).and_then(Value::as_str);
-                    let stored_provider = item
-                        .properties
-                        .get(PUBLICATION_PROVIDER)
-                        .and_then(Value::as_str);
-                    if let Some(provider) = registered_provider {
-                        check_binding(&item, PUBLICATION_PROVIDER, provider)?;
-                        if item
-                            .properties
-                            .get(facts::SOURCE_PROVIDER)
-                            .and_then(Value::as_str)
-                            != Some(provider)
-                        {
-                            check_binding(&item, facts::SOURCE_PROVIDER, source)?;
-                        }
-                    } else if stored_provider == Some(source) {
-                        // Replay without a registered View leaves the recorded
-                        // display source intact while validating its publisher.
-                        properties.remove(facts::SOURCE_PROVIDER);
-                    } else {
-                        check_binding(&item, facts::SOURCE_PROVIDER, source)?;
-                    }
-                }
-                update_properties(&item, properties, mutations);
-                let id = ItemRef::Id(entry.item.id.clone());
-                if let Some(title) = title
-                    && type_id == WORK_TYPE
-                    && item.summary.title != title
-                {
-                    mutations.push(ItemMutation::SetTitle {
-                        item: id.clone(),
-                        title: title.into(),
-                    });
-                }
-                Ok(id)
+                update_publication_record(&item, type_id, title, properties, mutations)
             }
             _ => Err(ConnectError::failed_precondition(
                 "ambiguous catalog external identity",
@@ -749,4 +755,60 @@ impl Catalog<'_> {
         mutations.push(mutation);
         Ok(())
     }
+}
+
+fn update_publication_record(
+    item: &Item,
+    type_id: &str,
+    title: Option<&str>,
+    mut properties: ItemProperties,
+    mutations: &mut Vec<ItemMutation>,
+) -> Result<ItemRef, ConnectError> {
+    if item.summary.kind != ItemContentKind::Metadata
+        || (type_id == PUBLIC_IDENTITY_TYPE
+            && !item.summary.types.iter().any(|ty| ty == AUTHOR_TYPE))
+    {
+        return Err(ConnectError::failed_precondition(
+            "catalog identity is not metadata",
+        ));
+    }
+    if let Some(source) = properties
+        .get(facts::SOURCE_PROVIDER)
+        .and_then(|v| v.as_str())
+    {
+        let registered_provider = properties.get(PUBLICATION_PROVIDER).and_then(Value::as_str);
+        let stored_provider = item
+            .properties
+            .get(PUBLICATION_PROVIDER)
+            .and_then(Value::as_str);
+        if let Some(provider) = registered_provider {
+            check_binding(item, PUBLICATION_PROVIDER, provider)?;
+            if item
+                .properties
+                .get(facts::SOURCE_PROVIDER)
+                .and_then(Value::as_str)
+                != Some(provider)
+            {
+                check_binding(item, facts::SOURCE_PROVIDER, source)?;
+            }
+        } else if stored_provider == Some(source) {
+            // Replay without a registered View leaves the recorded
+            // display source intact while validating its publisher.
+            properties.remove(facts::SOURCE_PROVIDER);
+        } else {
+            check_binding(item, facts::SOURCE_PROVIDER, source)?;
+        }
+    }
+    update_properties(item, properties, mutations);
+    let id = ItemRef::Id(item.summary.id.clone());
+    if let Some(title) = title
+        && type_id == WORK_TYPE
+        && item.summary.title != title
+    {
+        mutations.push(ItemMutation::SetTitle {
+            item: id.clone(),
+            title: title.into(),
+        });
+    }
+    Ok(id)
 }
