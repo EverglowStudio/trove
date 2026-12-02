@@ -106,6 +106,12 @@ async fn source_fixture(file: &ItemFile) -> Fixture {
             ("resource_id", 7i64.into()),
             ("kind", "document".into()),
             ("original_filename", "old.bin".into()),
+            (
+                "metadata_json",
+                json!({"local_import": {"imported_at": "2026-06-02T10:00:00Z"}})
+                    .to_string()
+                    .into(),
+            ),
         ],
     )
     .await;

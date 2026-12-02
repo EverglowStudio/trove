@@ -131,11 +131,15 @@ pub async fn wait_item(
 }
 
 pub fn pair_file(root: &Path, url: &str) -> PathBuf {
+    pair_file_for(root, url, &space().workspace_id)
+}
+
+pub fn pair_file_for(root: &Path, url: &str, workspace: &str) -> PathBuf {
     let path = root.join("pair.json");
     write(
         &path,
         &serde_json::to_vec(&serde_json::json!({
-            "workspace_id": space().workspace_id, "pairing_id": "nas",
+            "workspace_id": workspace, "pairing_id": "nas",
             "base_url": url, "trusted_cert_file": root.join("certificate.pem"),
             "token_file": root.join("token"),
         }))

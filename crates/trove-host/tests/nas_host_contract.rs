@@ -3,6 +3,9 @@
 //! Explicitly scheduled by the central runner; never silently skip missing inputs.
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
+#[cfg(target_os = "macos")]
+#[path = "host_support/date_history.rs"]
+mod date_history;
 #[path = "../src/bin/host_support/mod.rs"]
 mod host_support;
 #[path = "../src/bin/trove-nas/layout.rs"]
@@ -71,7 +74,6 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
     assert!(NasHost::open(input.config.clone()).await.is_err());
     let endpoints = nas.endpoints().unwrap();
     let url = format!("https://{}", endpoints.listen);
-    let rpc = rpc::connect(&endpoints.management_socket).await.unwrap();
     let platform = Client::unix(endpoints.platform_socket.to_str().unwrap()).unwrap();
     // Management may publish while the UDS request is in flight. Compare the
     // same incarnation and bracket its observed journal head with direct reads.
@@ -92,21 +94,6 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
         .map(|n| ((n * 13 + n / 251) % 256) as u8)
         .collect();
     support::write(&source.join("clip.bin"), &bytes);
-    let registration = support::registration();
-    let artifact = registration.artifact.clone();
-    rpc.register_plugin(registration).await.unwrap();
-    let source_id = id();
-    rpc.resolve_local_source(ResolveLocal {
-        root: source.to_str().unwrap().into(),
-        source_id: source_id.clone(),
-        command_id: id(),
-        workspace_id: space().workspace_id.clone(),
-        entry_name: "NAS import".into(),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-
     let mac_root = temporary.path().join("mac");
     let mac = trove_host::TroveHost::initialize(support::mac(&mac_root))
         .await
@@ -151,53 +138,7 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
     );
     wrong.close().await;
     // metadata synchronization is already connected when weft-ingest publishes genuinely new Items.
-    let command = id();
-    rpc.submit_job(Submit {
-        start: Some(false),
-        command_id: command.clone(),
-        source_id,
-        artifact,
-        max_file_bytes: 4 * 1024 * 1024,
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    rpc.start_job(Start {
-        command_id: command.clone(),
-        anonymous: true,
-        route: Some(RouteChoice {
-            selection: Some(route_choice::Selection::Local(true)),
-            ..Default::default()
-        })
-        .into(),
-        context_json: serde_json::to_vec(&serde_json::json!({"root":source})).unwrap(),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    let job = tokio::time::timeout(
-        WAIT,
-        rpc.wait_job(JobKey {
-            command_id: command.clone(),
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .into_owned();
-    assert_eq!(job.state, "completed");
-    assert_eq!(job.published_files, 1);
-    assert_eq!(job.published_bytes, bytes.len() as u64);
-    let mappings = rpc
-        .list_mappings(MappingPage {
-            command_id: command.clone(),
-            limit: 32,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_owned();
+    let (command, mappings) = import_local(&nas, &space().workspace_id, &source, bytes.len()).await;
     let file = mappings.mappings.iter().find(|m| !m.directory).unwrap();
     let root = mappings.mappings.iter().find(|m| m.directory).unwrap();
     let root_item = support::wait_item(&mac.files().owner(), &root.item_id).await;
@@ -357,6 +298,79 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
         std::fs::read(input.config.token_file).unwrap(),
         format!("{}\n", support::TOKEN).as_bytes()
     );
+}
+
+async fn import_local(
+    nas: &NasHost,
+    workspace: &str,
+    source: &std::path::Path,
+    byte_length: usize,
+) -> (String, Mappings) {
+    let rpc = rpc::connect(&nas.endpoints().unwrap().management_socket)
+        .await
+        .unwrap();
+    let registration = support::registration();
+    let artifact = registration.artifact.clone();
+    rpc.register_plugin(registration).await.unwrap();
+    let source_id = id();
+    rpc.resolve_local_source(ResolveLocal {
+        root: source.to_str().unwrap().into(),
+        source_id: source_id.clone(),
+        command_id: id(),
+        workspace_id: workspace.to_owned(),
+        entry_name: "NAS import".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let command = id();
+    rpc.submit_job(Submit {
+        start: Some(false),
+        command_id: command.clone(),
+        source_id,
+        artifact,
+        max_file_bytes: 4 * 1024 * 1024,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    rpc.start_job(Start {
+        command_id: command.clone(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Local(true)),
+            ..Default::default()
+        })
+        .into(),
+        context_json: serde_json::to_vec(&serde_json::json!({"root":source})).unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let job = tokio::time::timeout(
+        WAIT,
+        rpc.wait_job(JobKey {
+            command_id: command.clone(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .into_owned();
+    assert_eq!(job.state, "completed");
+    assert_eq!(job.published_files, 1);
+    assert_eq!(job.published_bytes, byte_length as u64);
+    let mappings = rpc
+        .list_mappings(MappingPage {
+            command_id: command.clone(),
+            limit: 32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    (command, mappings)
 }
 
 async fn reopen_rejects_missing_management(config: &config::Config) {
