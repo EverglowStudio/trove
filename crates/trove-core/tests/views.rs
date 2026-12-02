@@ -6,6 +6,8 @@ mod complete_page;
 mod composite;
 #[path = "views/date_layout.rs"]
 mod date_layout_tests;
+#[path = "views/date_names.rs"]
+mod date_names;
 #[path = "views/naming.rs"]
 mod naming;
 #[path = "views/readable.rs"]

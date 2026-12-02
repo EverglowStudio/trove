@@ -249,6 +249,10 @@ async fn published_members_fixture() {
     std::fs::write(&input, bytes).unwrap();
     let manifest = files.import_file(input).await.unwrap();
     let provider = "fixture.stream";
+    let spec = test_providers()
+        .into_iter()
+        .find(|spec| spec.id == "stream")
+        .unwrap();
     let external = |value: &str| json!({"namespace":provider,"value":value});
     let mut artifacts = BTreeSet::new();
     for (day, time, folder, name, media_kind) in [
@@ -314,7 +318,7 @@ async fn published_members_fixture() {
                             .unwrap()
                             .timestamp_millis(),
                     ),
-                    view_source: Some("stream"),
+                    view: Some(&spec),
                     ..PublishedFile::default()
                 },
                 &metadata,

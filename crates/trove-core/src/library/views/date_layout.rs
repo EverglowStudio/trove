@@ -1,10 +1,19 @@
 //! Indexed presentation coordinates for a dated media member.
-use super::{executor, plan, readable_names};
+use super::{
+    executor, file_names,
+    names::{NameFacts, NameTemplate, NameToken},
+    plan, readable_names,
+};
 use crate::library::{ItemPredicate, ItemProperties, ItemPropertyState};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use weft_core::ConnectError;
 use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet};
+
+pub(crate) const GROUP_TZ: &str = "Asia/Shanghai";
+pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
+pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
+pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";
 
 pub(super) const CREATOR: &str = "trove:date_creator";
 pub(super) const ASSET: &str = "trove:date_asset";
@@ -16,16 +25,37 @@ pub enum DateLeaf {
     CreatorFlat,
     CreatorPage,
     HistoricalVideo,
+    FlatFile,
+    WorkFile,
 }
 
 impl DateLeaf {
-    pub(super) const ALL: [Self; 3] = [Self::CreatorFlat, Self::CreatorPage, Self::HistoricalVideo];
+    const COORDINATES: [Self; 3] = [Self::CreatorFlat, Self::CreatorPage, Self::HistoricalVideo];
+    pub(super) const ALL: [Self; 5] = [
+        Self::CreatorFlat,
+        Self::CreatorPage,
+        Self::HistoricalVideo,
+        Self::FlatFile,
+        Self::WorkFile,
+    ];
+
+    pub(super) fn fallback(self) -> Option<NameTemplate> {
+        Some(NameTemplate {
+            tokens: match self {
+                Self::FlatFile => vec![NameToken::DateSourceLabel, NameToken::OriginalName],
+                Self::WorkFile => vec![NameToken::WorkLeaf],
+                _ => return None,
+            },
+            separator: " ".into(),
+        })
+    }
 
     pub(super) const fn property(self) -> &'static str {
         match self {
             Self::CreatorFlat => "trove:date_creator_flat",
             Self::CreatorPage => "trove:date_creator_page",
             Self::HistoricalVideo => "trove:date_video_leaf",
+            Self::FlatFile | Self::WorkFile => ASSIGNED_LEAF,
         }
     }
 }
@@ -34,7 +64,7 @@ pub(super) fn schema() -> SchemaSet {
     let mut set = SchemaSet::new("trove:date_layout:schema:v2");
     for name in [CREATOR, ASSET, HISTORICAL_VIDEO_CHANNEL]
         .into_iter()
-        .chain(DateLeaf::ALL.map(|kind| kind.property()))
+        .chain(DateLeaf::COORDINATES.map(|kind| kind.property()))
     {
         set.property(
             name,
@@ -44,6 +74,81 @@ pub(super) fn schema() -> SchemaSet {
         );
     }
     set
+}
+
+pub(crate) fn name_schema() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:date_names:schema:v1");
+    for name in [NAME_CLAIM, ASSIGNED_LEAF] {
+        set.property(
+            name,
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            true,
+        );
+    }
+    set
+}
+
+pub(crate) fn desired_name(
+    layout: DateLeaf,
+    facts: &NameFacts,
+    provider: Option<&super::ProviderViewSpec>,
+) -> Result<String, ConnectError> {
+    let template = layout
+        .fallback()
+        .ok_or_else(|| plan::invalid("missing date name template"))?;
+    let providers = provider.map(std::slice::from_ref).unwrap_or_default();
+    file_names::render_with(&template, facts, providers)
+}
+
+pub(crate) fn ordinary_candidate(
+    base: &str,
+    salt: &str,
+    attempt: u32,
+) -> Result<String, ConnectError> {
+    if attempt == 0 {
+        return Ok(base.into());
+    }
+    let hash = blake3::hash(salt.as_bytes()).to_hex();
+    let suffix = if attempt == 1 {
+        format!("__{}", &hash[..8])
+    } else {
+        format!("__{}-{}", &hash[..8], attempt - 1)
+    };
+    let (stem, ext) = readable_names::split_extension(base);
+    let budget = readable_names::BASE_BYTES
+        .checked_sub(suffix.len() + ext.len())
+        .ok_or_else(executor::name_capacity)?;
+    let mut end = stem.floor_char_boundary(budget);
+    // Truncate on a whole source scalar even when the component contains an
+    // escaped run of one or more percent-encoded UTF-8 scalars.
+    while readable_names::unescape(&stem[..end]).is_err() {
+        end = stem.floor_char_boundary(end - 1);
+    }
+    Ok(format!("{}{suffix}{ext}", &stem[..end]))
+}
+
+pub(crate) fn name_claim(parent: &str, leaf: &str) -> String {
+    blake3::hash(format!("{parent}\0{leaf}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+pub fn historical_flat_name(
+    day: &str,
+    kind: &str,
+    leaf: &str,
+) -> Result<(ItemProperties, ItemProperties), ConnectError> {
+    let leaf = file_names::component(leaf)?;
+    let claim = name_claim(&format!("{day}/{kind}"), &leaf);
+    Ok((
+        [(NAME_CLAIM.into(), claim.into())].into(),
+        assigned_leaf(leaf),
+    ))
+}
+
+pub(crate) fn assigned_leaf(leaf: String) -> ItemProperties {
+    [(ASSIGNED_LEAF.into(), leaf.into())].into()
 }
 
 pub(super) fn present(property: &str) -> ItemPredicate {

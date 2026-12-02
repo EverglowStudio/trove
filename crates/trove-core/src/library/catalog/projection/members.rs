@@ -46,7 +46,7 @@ impl Catalog<'_> {
         let source = SourceFacts {
             provider: Some(
                 publication
-                    .view_source
+                    .view_source(provider)
                     .or_else(|| observed_string(&existing, facts::SOURCE_PROVIDER))
                     .unwrap_or(provider)
                     .into(),
@@ -98,13 +98,21 @@ impl Catalog<'_> {
             presentation: Some(presentation.clone()),
             ..Facts::default()
         };
+        let (date_names, binding_names) = self
+            .publication_name(
+                publication,
+                public,
+                existing.as_ref(),
+                latest_import,
+                &external_id.value,
+                &artifact_facts,
+            )
+            .await?;
         let artifact = match existing {
             Some(existing) => {
-                update_properties(
-                    &existing,
-                    facts::fact_properties(&artifact_facts)?,
-                    mutations,
-                );
+                let mut properties = facts::fact_properties(&artifact_facts)?;
+                properties.extend(date_names);
+                update_properties(&existing, properties, mutations);
                 ItemRef::Id(existing.summary.id)
             }
             None => {
@@ -114,7 +122,7 @@ impl Catalog<'_> {
                         type_id: ARTIFACT_TYPE.into(),
                         title: public.media.name.clone(),
                         external_id: Some(external_id),
-                        properties: Default::default(),
+                        properties: date_names,
                     },
                     &artifact_facts,
                 )?);
@@ -150,6 +158,7 @@ impl Catalog<'_> {
             &public.media.name,
             provider,
             &binding,
+            binding_names,
             mutations,
         )
         .await
@@ -162,6 +171,7 @@ impl Catalog<'_> {
         name: &str,
         provider: &str,
         binding: &Facts,
+        properties: ItemProperties,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
         if let ItemRef::Id(parent) = &artifact {
@@ -204,7 +214,9 @@ impl Catalog<'_> {
                             name: name.into(),
                         });
                     }
-                    let changes: Vec<_> = facts::fact_properties(binding)?
+                    let mut properties = properties;
+                    properties.extend(facts::fact_properties(binding)?);
+                    let changes: Vec<_> = properties
                         .into_iter()
                         .filter(|(key, value)| edge.properties.get(key) != Some(value))
                         .map(|(key, value)| ItemPropertyMutation::MapSet {
@@ -237,7 +249,7 @@ impl Catalog<'_> {
                 source: provider.into(),
                 confirmed: false,
                 role: None,
-                properties: Default::default(),
+                properties,
             },
             binding,
         )?;

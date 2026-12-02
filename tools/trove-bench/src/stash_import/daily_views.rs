@@ -91,7 +91,7 @@ pub(super) async fn save(
     for (name, mut definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
         let key = if date_type { date_key.as_str() } else { key };
-        let version = if date_type { 3 } else { 2 };
+        let version = if date_type { 4 } else { 2 };
         definition.identity = ViewRef {
             id: format!("stash:daily:{name}:{key}"),
             version,

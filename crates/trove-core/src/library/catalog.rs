@@ -273,6 +273,10 @@ impl<'a> Catalog<'a> {
             .client
             .item_apply(schema::subscriptions().command(space.clone())?)
             .await?;
+        self.library
+            .client
+            .item_apply(super::views::date_layout::name_schema().command(space.clone())?)
+            .await?;
         let installed = self
             .library
             .client

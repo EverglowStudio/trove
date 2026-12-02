@@ -13,7 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 2;
+const DATE_TYPE_VIEW_VERSION: u32 = 3;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -343,7 +343,7 @@ pub fn default_dates() -> DatePolicy {
         reduce: DateSourceReduce::Earliest,
         // Captured configuration, never resolved from the host's current TZ.
         group_tz: DateTimeZone::Named {
-            name: "Asia/Shanghai".into(),
+            name: date_layout::GROUP_TZ.into(),
         },
     }
 }
@@ -584,7 +584,9 @@ fn loose_files(type_group: &str) -> Branch {
         date_sources: Vec::new(),
         next: date_type_files(
             &format!("date_type:{type_group}:files"),
-            vec![NameToken::DateSourceLabel, NameToken::OriginalName],
+            vec![NameToken::DateLeaf {
+                layout: date_layout::DateLeaf::FlatFile,
+            }],
         ),
     }
 }
@@ -724,7 +726,9 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                     direction: ItemSortDirection::Asc,
                     next: Box::new(date_type_files(
                         "date_type:work:files",
-                        vec![NameToken::WorkLeaf],
+                        vec![NameToken::DateLeaf {
+                            layout: date_layout::DateLeaf::WorkFile,
+                        }],
                     )),
                 },
             ),

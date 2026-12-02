@@ -34,6 +34,15 @@ pub(super) fn render_with(
     facts: &NameFacts,
     providers: &[ProviderViewSpec],
 ) -> Result<String, ConnectError> {
+    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
+        && let Some(fallback) = layout.fallback()
+    {
+        if let Some(name) = facts.date_leaf_names.get(layout) {
+            labels::parse(name)?;
+            return Ok(name.clone());
+        }
+        return render_with(&fallback, facts, providers);
+    }
     let raw = template.render_with(facts, providers)?;
     let base = component(&raw)?;
     if !base.contains(labels::ELLIPSIS) || template.tokens.len() == 1 {
@@ -155,6 +164,24 @@ pub(super) fn candidates_with(
     providers: &[ProviderViewSpec],
 ) -> Result<Vec<Candidate>, ConnectError> {
     labels::parse(base)?;
+    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
+        && let Some(fallback) = layout.fallback()
+    {
+        let mut candidates = candidates_with(base, &fallback, context, providers)?;
+        for candidate in &mut candidates {
+            candidate.owner = super::plan::predicate_and(
+                std::mem::take(&mut candidate.owner),
+                ItemPredicate::Not {
+                    predicate: Box::new(super::date_layout::present(layout.property())),
+                },
+            );
+        }
+        candidates.push(Candidate {
+            owner: string_predicate(vec![layout.property().into()], base.into(), false)?,
+            ..Candidate::default()
+        });
+        return Ok(candidates);
+    }
     let anchor = template
         .tokens
         .iter()

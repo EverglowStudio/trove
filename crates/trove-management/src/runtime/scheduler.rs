@@ -452,10 +452,7 @@ impl Management {
             let mut record = self.ingest.jobs().query(&key).await?;
             let mut failure = None;
             let binding = self.store.binding(&run.command_id).await?;
-            let mut publications = Publications::new(
-                binding.view_source.clone(),
-                binding.view_creator_role.clone(),
-            );
+            let mut publications = Publications::new(binding.view.clone());
             if let JobRecord::Full(job) = &record
                 && run.execution_node_id == self.store.node_id
                 && !job.paused_by_user

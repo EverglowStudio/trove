@@ -248,10 +248,23 @@ impl Placement {
             (&self.creator_group, &self.adaptive_layout)
         {
             date_layout::historical_creator_coordinates(&self.logical, group, layout, destination)
+        } else if let [day, kind @ ("video" | "other"), leaf] = components.as_slice() {
+            let managed = destination
+                .map(|dest| {
+                    let path: Vec<_> = dest.split('/').collect();
+                    match path.as_slice() {
+                        ["date-type", date, ty, final_name] if date == day && ty == kind => {
+                            Ok(*final_name)
+                        }
+                        _ => Err(Failure("source_date_path")),
+                    }
+                })
+                .transpose()?
+                .unwrap_or(leaf);
+            date_layout::historical_flat_name(day, kind, managed).map(Some)
         } else if self.type_group == "video"
-            && (components.len() == 3
-                || (components.get(2) == Some(&self.provider.as_str())
-                    && destination.is_some_and(|path| path.split('/').count() == 6)))
+            && components.get(2) == Some(&self.provider.as_str())
+            && destination.is_some_and(|path| path.split('/').count() == 6)
         {
             date_layout::historical_video_coordinates(HistoricalVideoPath {
                 view: "date-type",

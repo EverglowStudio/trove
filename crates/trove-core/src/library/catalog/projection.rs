@@ -1,4 +1,5 @@
 //! Project a provider's public metadata onto an already published File.
+mod date_names;
 mod members;
 
 use super::{
@@ -6,7 +7,7 @@ use super::{
     normalize::{normalize_kind, normalize_mime, normalize_time},
     *,
 };
-use crate::library::ItemFile;
+use crate::library::{ItemFile, views::ProviderViewSpec};
 use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::Value;
 use std::fmt;
@@ -128,8 +129,15 @@ pub struct PublishedFile<'a> {
     pub first_published_at_ms: Option<i64>,
     /// Time of a deliberate byte replacement through an import command.
     pub reimported_at_ms: Option<i64>,
-    pub view_source: Option<&'a str>,
-    pub creator_role: Option<&'a str>,
+    pub view: Option<&'a ProviderViewSpec>,
+}
+
+impl<'a> PublishedFile<'a> {
+    fn view_source(self, provider: &str) -> Option<&'a str> {
+        self.view
+            .map(|view| view.id.as_str())
+            .or_else(|| (provider == "weft.local-import").then_some("local"))
+    }
 }
 
 enum EdgePresentation<'a> {
@@ -462,8 +470,8 @@ impl Catalog<'_> {
         };
         let mut work_properties = public
             .work
-            .properties(publication.view_source.unwrap_or(provider))?;
-        if publication.view_source.is_some() {
+            .properties(publication.view_source(provider).unwrap_or(provider))?;
+        if publication.view_source(provider).is_some() {
             work_properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
         }
         let work = self
@@ -482,7 +490,12 @@ impl Catalog<'_> {
                 &author,
                 &work,
                 provider,
-                EdgePresentation::CreatorRole(publication.creator_role.unwrap_or("author")),
+                EdgePresentation::CreatorRole(
+                    publication
+                        .view
+                        .map(ProviderViewSpec::effective_creator_role)
+                        .unwrap_or("author"),
+                ),
                 &mut mutations,
             )
             .await?;

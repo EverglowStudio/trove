@@ -58,6 +58,10 @@ impl<'a> SavedViews<'a> {
             .await?;
         self.library
             .client
+            .item_apply(date_layout::name_schema().command(self.library.space())?)
+            .await?;
+        self.library
+            .client
             .item_apply(schema().command(self.library.space())?)
             .await
     }

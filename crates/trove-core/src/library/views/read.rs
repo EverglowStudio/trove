@@ -284,7 +284,7 @@ pub trait ViewRead {
     }
 }
 
-pub const HYDRATION_PATHS: [&str; 14] = [
+pub const HYDRATION_PATHS: [&str; 15] = [
     "trove:source_rel_path",
     "trove:source_provider",
     "trove:source_key",
@@ -299,6 +299,7 @@ pub const HYDRATION_PATHS: [&str; 14] = [
     date_layout::DateLeaf::CreatorFlat.property(),
     date_layout::DateLeaf::CreatorPage.property(),
     date_layout::DateLeaf::HistoricalVideo.property(),
+    date_layout::ASSIGNED_LEAF,
 ];
 
 impl Selection {

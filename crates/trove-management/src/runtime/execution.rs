@@ -25,16 +25,7 @@ impl Management {
             .get(&binding.request.plugin_id)
             .filter(|plugin| plugin.handle.manifest().artifact == binding.request.artifact)
             .and_then(|registered| registered.metadata.view.as_ref());
-        Publications::new(
-            binding
-                .view_source
-                .clone()
-                .or_else(|| view.map(|view| view.id.clone())),
-            binding
-                .view_creator_role
-                .clone()
-                .or_else(|| view.map(|view| view.effective_creator_role().to_owned())),
-        )
+        Publications::new(binding.view.clone().or_else(|| view.cloned()))
     }
 
     /// Admission owns the complete future, including route acquisition/release.

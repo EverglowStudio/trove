@@ -1,8 +1,12 @@
 use super::*;
 use serde_json::json;
 use trove_core::library::{
-    ItemPredicate, ItemQuery, ItemQueryScope,
-    catalog::{ARTIFACT_FILE_RELATION, facts::PRESENTATION_FACTS},
+    ItemContentKind, ItemFile, ItemMutation, ItemPredicate, ItemQuery, ItemQueryScope,
+    catalog::{
+        ARTIFACT_FILE_RELATION,
+        facts::PRESENTATION_FACTS,
+        projection::{PublicationMetadata, PublishedFile},
+    },
     views::{
         EntryIdentity, ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewTarget, presets,
         saved::CREATED_VIEW,
@@ -244,7 +248,7 @@ async fn historical_date_fixture() {
     let saved = open.library.saved_views();
     saved.initialize().await.unwrap();
     let providers: Vec<ProviderViewSpec> = serde_json::from_value(json!([
-        {"id": "stream", "layout": "flat_works", "date_fold_historical_video": true},
+        {"id": "stream", "layout": "flat_works", "short_code": "st", "date_fold_historical_video": true, "date_source_label": {"separator": ".", "max_chars": 18}},
         {"id": "illustrator", "layout": "flat_works", "group_as_work_in_date_type": true, "date_creator_split_at": 500}
     ])).unwrap();
     let definition = presets::date_type_with_providers(&providers);
@@ -369,5 +373,129 @@ async fn historical_date_fixture() {
     }
     assert_eq!(artifacts.len(), 4);
     assert_eq!(videos.len(), 1);
+    let historical_file = videos.first().unwrap();
+    live_content_keeps_historical_flat_name(&open, &view, &providers[0], historical_file, shared)
+        .await;
     open.close().await;
+}
+
+async fn live_content_keeps_historical_flat_name(
+    open: &Opened,
+    saved_id: &str,
+    provider: &ProviderViewSpec,
+    historical_file: &str,
+    bytes: &[u8],
+) {
+    let scratch = tempfile::tempdir().unwrap();
+    open.owner
+        .attach_files(weft_core::files::FileStore::open(scratch.path().join("cas")).unwrap())
+        .unwrap();
+    let input = scratch.path().join("fixture");
+    std::fs::write(&input, bytes).unwrap();
+    let files = open.owner.files().unwrap();
+    let manifest = files.import_file(input).await.unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "video/mp4".into(),
+    };
+    let live = open
+        .library
+        .apply(
+            "publish-colliding".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "flat.mp4".into(),
+                file: Some(file.clone()),
+                properties: Default::default(),
+            }],
+        )
+        .await
+        .unwrap();
+    let id = &live.created_items["file"];
+    let key = |value: &str| json!({"namespace":"fixture.stream", "value":value});
+    let public = PublicationMetadata::parse(&serde_json::to_vec(&json!({
+        "author": {"external_id": key("author")},
+        "work": {"external_id": key("work"), "title": "live work"},
+        "media": {"external_id": key("live-video"), "name": "flat.mp4", "kind": "video", "collection": "group"}
+    })).unwrap()).unwrap();
+    open.library
+        .catalog()
+        .project_metadata(
+            "fixture.stream",
+            PublishedFile {
+                item_id: id,
+                file: Some(&file),
+                first_published_at_ms: Some(1_780_372_800_000),
+                view: Some(provider),
+                ..Default::default()
+            },
+            &public,
+        )
+        .await
+        .unwrap();
+    let saved = open.library.saved_views();
+    let plan = saved.open(saved_id.into()).await.unwrap();
+    let state = open.library.state().await.unwrap();
+    let compiler = trove_core::library::views::ViewCompiler::new(
+        open.owner.clone(),
+        state.key.clone(),
+        (&state).into(),
+    );
+    let views = compiler.views(&plan).unwrap();
+    let mut directory = plan.root.clone();
+    for name in ["2026-06-02", "video"] {
+        let entry = views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: directory.clone(),
+                generation: plan.generation.clone(),
+                name: name.into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let ViewTarget::Directory { key } = entry.target else {
+            panic!()
+        };
+        directory = key;
+    }
+    let rows = views
+        .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 8)
+        .await
+        .unwrap();
+    for (expected_id, exact_name) in [
+        (historical_file, Some("st.group flat.mp4")),
+        (id.as_str(), None),
+    ] {
+        let entry = rows.iter().find(|entry| matches!(&entry.identity, EntryIdentity::Representation { file, .. } if file == expected_id)).unwrap();
+        if let Some(name) = exact_name {
+            assert_eq!(entry.name, name);
+        } else {
+            assert!(entry.name.starts_with("st.group flat__"));
+            assert!(entry.name.ends_with(".mp4"));
+        }
+        let target = views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: directory.clone(),
+                generation: plan.generation.clone(),
+                name: entry.name.clone(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(target.identity, entry.identity);
+        let ViewTarget::File { item } = target.target else {
+            panic!()
+        };
+        let file = item.file.unwrap();
+        let mut reader = files.open_reader(&file.hash).await.unwrap();
+        assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
+    }
 }

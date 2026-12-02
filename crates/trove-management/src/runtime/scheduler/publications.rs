@@ -4,25 +4,21 @@ use std::{collections::BTreeMap, collections::BTreeSet, time::Duration};
 use trove_core::library::{
     Library,
     catalog::projection::{PublicationMetadata, PublishedFile},
+    views::ProviderViewSpec,
 };
 use weft_ingest::jobs::{JobSnapshot, JobState, JobStore, SubmitJob, TargetCheckpoint};
 
 pub(in crate::runtime) struct Publications {
-    view_source: Option<String>,
-    creator_role: Option<String>,
+    view: Option<ProviderViewSpec>,
     initialized: bool,
     // An immutable invalid envelope cannot prevent later, valid siblings being projected.
     invalid: BTreeMap<String, Error>,
 }
 
 impl Publications {
-    pub(in crate::runtime) fn new(
-        view_source: Option<String>,
-        creator_role: Option<String>,
-    ) -> Self {
+    pub(in crate::runtime) fn new(view: Option<ProviderViewSpec>) -> Self {
         Self {
-            view_source,
-            creator_role,
+            view,
             initialized: false,
             invalid: BTreeMap::new(),
         }
@@ -108,10 +104,6 @@ impl Publications {
                         }
                     }
                 };
-                let view_source = self
-                    .view_source
-                    .as_deref()
-                    .or_else(|| (request.plugin_id == "weft.local-import").then_some("local"));
                 if let Err(error) = catalog
                     .project_metadata(
                         &request.plugin_id,
@@ -124,8 +116,7 @@ impl Publications {
                             } else {
                                 None
                             },
-                            view_source,
-                            creator_role: self.creator_role.as_deref(),
+                            view: self.view.as_ref(),
                         },
                         &public,
                     )
