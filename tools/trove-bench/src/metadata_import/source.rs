@@ -1,5 +1,5 @@
 //! Read-only, single-snapshot access to an explicit content-metadata allowlist.
-use super::{Failure, Result, digest, frozen::Frozen};
+use super::{Failure, Result, digest, frozen::Frozen, historical};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -246,6 +246,7 @@ pub struct Row {
     pub fingerprint: String,
     // Derived from edges in the same frozen transaction, outside the source row fingerprint.
     pub has_view_children: bool,
+    pub date_properties: trove_core::library::ItemProperties,
 }
 
 impl Row {
@@ -397,7 +398,7 @@ impl Source {
             }) {
                 return Err(Failure("source_schema"));
             }
-            if !table.metadata_pointers().is_empty()
+            if table.needs_metadata()
                 && !columns
                     .iter()
                     .any(|column| column.name == "metadata_json" && column.data_type == "TEXT")
@@ -420,6 +421,23 @@ impl Source {
                 u64::try_from(count).map_err(|_| Failure("source_count"))?,
             );
             schema.insert(table.name.to_owned(), columns);
+        }
+        for (table, expected) in historical::MANAGED_TABLES {
+            let columns = tx
+                .query_all_raw(weft_storage::sea_orm::Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA table_info(\"{table}\")"),
+                ))
+                .await
+                .map_err(|_| Failure("source_schema"))?;
+            for (name, data_type) in *expected {
+                if !columns.iter().any(|column| {
+                    column.try_get::<String>("", "name").ok().as_deref() == Some(name)
+                        && column.try_get::<String>("", "type").ok().as_deref() == Some(data_type)
+                }) {
+                    return Err(Failure("source_schema"));
+                }
+            }
         }
         let identity = Query::select()
             .columns([
@@ -511,13 +529,16 @@ impl Source {
             query
                 .and_where(Expr::tuple(columns).gt(Expr::tuple(cursor.into_iter().map(Expr::val))));
         }
-        self.tx()?
+        let tx = self.tx()?;
+        let mut rows = tx
             .query_all(&query)
             .await
             .map_err(|_| Failure("source_page"))?
             .iter()
             .map(|row| table.decode(row))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        historical::attach(tx, &mut rows).await?;
+        Ok(rows)
     }
 
     /// The selected prefix of an output-free phase needs only its durable end key.
@@ -676,7 +697,9 @@ impl Source {
             .await
             .map_err(|_| Failure("source_reference"))?
             .ok_or(Failure("source_reference"))?;
-        table.decode(&row)
+        let mut decoded = table.decode(&row)?;
+        historical::attach(self.tx()?, std::slice::from_mut(&mut decoded)).await?;
+        Ok(decoded)
     }
 
     /// Resolve a persisted source identity without walking the current page range.
@@ -700,7 +723,12 @@ impl Source {
         if rows.len() > 1 {
             return Err(Failure("source_key"));
         }
-        rows.first().map(|row| table.decode(row)).transpose()
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let mut row = table.decode(row)?;
+        historical::attach(self.tx()?, std::slice::from_mut(&mut row)).await?;
+        Ok(Some(row))
     }
 }
 
@@ -711,6 +739,10 @@ impl Table {
             Phases::Links => links,
             Phases::Both => true,
         }
+    }
+
+    pub(super) fn needs_metadata(self) -> bool {
+        self.name == "view_edges" || !self.metadata_pointers().is_empty()
     }
 
     pub(super) fn metadata_pointers(self) -> &'static [(&'static str, &'static str)] {
@@ -902,6 +934,7 @@ impl Table {
             table: self,
             key: self.field_key(&fields)?,
             fingerprint: digest(&fields)?,
+            date_properties: Default::default(),
             has_view_children: self.name == "view_nodes"
                 && result
                     .try_get("", "has_view_children")

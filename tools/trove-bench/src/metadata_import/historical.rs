@@ -1,0 +1,274 @@
+//! Exact date-type placements witnessed by the frozen source transaction.
+use super::{Failure, Result, source::Row};
+use std::collections::{BTreeMap, BTreeSet};
+use trove_core::library::{
+    ItemProperties,
+    catalog::facts::SOURCE_PROVIDER,
+    views::date_layout::{self, HistoricalVideoPath},
+};
+use weft_storage::sea_orm::{
+    ConnectionTrait, DatabaseTransaction, JoinType, QueryResult,
+    sea_query::{Alias, Condition, Expr, ExprTrait, Order, Query},
+};
+
+pub(super) const MANAGED_TABLES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "managed_output_owners",
+        &[
+            ("output_id", "INTEGER"),
+            ("view_name", "TEXT"),
+            ("view_rel_path", "TEXT"),
+        ],
+    ),
+    (
+        "managed_outputs",
+        &[
+            ("id", "INTEGER"),
+            ("destination_rel_path", "TEXT"),
+            ("blob_hash", "BLOB"),
+            ("kind", "TEXT"),
+            ("state", "TEXT"),
+        ],
+    ),
+];
+
+pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result<()> {
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let (key, artifact_column) = match first.table.name {
+        "artifacts" => ("artifact_id", "id"),
+        "artifact_blobs" => ("binding_id", "artifact_id"),
+        _ => return Ok(()),
+    };
+    let ids = rows
+        .iter()
+        .map(|row| row.required_integer(artifact_column))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let col = |table: &str, field: &str| Expr::col((Alias::new(table), Alias::new(field)));
+    let on = |left, right| col(left, "id").eq(col("p", right));
+    // File Store expands a node using one preferred binding. Match that same
+    // binding and its recorded role. Hash equality alone proves no ownership.
+    let preferred = Query::select()
+        .expr(col("preferred", "id"))
+        .from_as(Alias::new("artifact_blobs"), Alias::new("preferred"))
+        .and_where(col("preferred", "artifact_id").eq(col("p", "artifact_id")))
+        .order_by_expr(
+            Expr::case(col("preferred", "role").eq("content"), 0)
+                .case(col("preferred", "role").eq("original"), 1)
+                .case(col("preferred", "role").eq("selected"), 2)
+                .case(col("preferred", "role").eq("source_archive"), 3)
+                .case(col("preferred", "role").eq("thumbnail"), 4)
+                .finally(5)
+                .into(),
+            Order::Asc,
+        )
+        .order_by_expr(col("preferred", "id"), Order::Desc)
+        .limit(1)
+        .to_owned();
+    let json_text = |key: &str| Expr::cust_with_values("e.metadata_json ->> ?", [key]);
+    let limit = rows.len() as u64 * 32;
+    let query = Query::select()
+        .from_as(Alias::new("view_paths"), Alias::new("p"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("views"),
+            Alias::new("v"),
+            on("v", "view_id").and(col("v", "name").eq("date-type")),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("view_edges"),
+            Alias::new("e"),
+            on("e", "edge_id")
+                .and(col("e", "view_id").eq(col("p", "view_id")))
+                .and(col("e", "child_node_id").eq(col("p", "node_id")))
+                .and(col("e", "edge_kind").eq("date_type")),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("view_nodes"),
+            Alias::new("n"),
+            on("n", "node_id")
+                .and(col("n", "view_id").eq(col("p", "view_id")))
+                .and(col("n", "target_type").eq("artifact"))
+                .and(col("n", "target_id").eq(col("p", "artifact_id"))),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("artifacts"),
+            Alias::new("a"),
+            on("a", "artifact_id"),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("resources"),
+            Alias::new("r"),
+            col("r", "id").eq(col("a", "resource_id")),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("artifact_blobs"),
+            Alias::new("b"),
+            col("b", "artifact_id")
+                .eq(col("p", "artifact_id"))
+                .and(col("b", "blob_hash").eq(col("p", "blob_hash")))
+                .and(col("b", "role").eq(col("p", "materialize_role")))
+                .and(col("b", "id").in_subquery(preferred)),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            Alias::new("managed_output_owners"),
+            Alias::new("w"),
+            col("w", "view_name")
+                .eq(col("v", "name"))
+                .and(col("w", "view_rel_path").eq(col("p", "rel_path"))),
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            Alias::new("managed_outputs"),
+            Alias::new("o"),
+            col("o", "id")
+                .eq(col("w", "output_id"))
+                .and(col("o", "state").eq("active"))
+                .and(col("o", "kind").eq("file"))
+                .and(col("o", "blob_hash").eq(col("p", "blob_hash"))),
+        )
+        .cond_where(
+            Condition::all()
+                .add(col("p", "artifact_id").is_in(ids))
+                .add(json_text("$.rule").eq("date_type")),
+        )
+        .expr_as(col("p", "artifact_id"), Alias::new("artifact_id"))
+        .expr_as(col("p", "rel_path"), Alias::new("logical"))
+        .expr_as(col("e", "name"), Alias::new("edge_name"))
+        .expr_as(col("b", "id"), Alias::new("binding_id"))
+        .expr_as(col("r", "provider_id"), Alias::new("provider"))
+        .expr_as(col("o", "destination_rel_path"), Alias::new("destination"))
+        .expr_as(json_text("$.date"), Alias::new("day"))
+        .expr_as(json_text("$.type"), Alias::new("type_group"))
+        .expr_as(
+            json_text("$.adaptive_group_path"),
+            Alias::new("creator_group"),
+        )
+        .expr_as(
+            json_text("$.adaptive_layout"),
+            Alias::new("adaptive_layout"),
+        )
+        .distinct()
+        .limit(limit + 1)
+        .to_owned();
+    let records = tx
+        .query_all(&query)
+        .await
+        .map_err(|_| Failure("source_date_query"))?;
+    if records.len() as u64 > limit {
+        return Err(Failure("source_date_capacity"));
+    }
+    let mut by_member = BTreeMap::<i64, Vec<Placement>>::new();
+    for record in records {
+        let row_id = record
+            .try_get::<i64>("", key)
+            .map_err(|_| Failure("source_date_value"))?;
+        let event = Placement::read(&record)?;
+        by_member.entry(row_id).or_default().push(event);
+    }
+    for row in rows {
+        let Some(placements) = by_member.remove(&row.required_integer("id")?) else {
+            continue;
+        };
+        // Stale or absent managed rows must not displace an active registration
+        // of the same logical path. Equally supported distinct placements are
+        // ambiguous and cannot be treated as one member coordinate.
+        let registered: BTreeSet<_> = placements
+            .iter()
+            .filter(|p| p.destination.is_some())
+            .map(|p| p.logical.as_str())
+            .collect();
+        for placement in &placements {
+            if placement.destination.is_none() && registered.contains(placement.logical.as_str()) {
+                continue;
+            }
+            let Some((artifact, binding)) = placement.coordinates()? else {
+                continue;
+            };
+            let selected = if key == "artifact_id" {
+                artifact
+            } else {
+                binding
+            };
+            if !row.date_properties.is_empty() && row.date_properties != selected {
+                return Err(Failure("source_date_path_ambiguous"));
+            }
+            row.date_properties = selected;
+        }
+    }
+    Ok(())
+}
+
+struct Placement {
+    logical: String,
+    edge_name: String,
+    provider: String,
+    day: String,
+    type_group: String,
+    destination: Option<String>,
+    creator_group: Option<String>,
+    adaptive_layout: Option<String>,
+}
+
+impl Placement {
+    fn read(row: &QueryResult) -> Result<Self> {
+        let text = |name| {
+            row.try_get::<Option<String>>("", name)
+                .map_err(|_| Failure("source_date_value"))
+        };
+        let required = |name| text(name)?.ok_or(Failure("source_date_value"));
+        Ok(Self {
+            logical: required("logical")?,
+            edge_name: required("edge_name")?,
+            provider: required("provider")?,
+            day: required("day")?,
+            type_group: required("type_group")?,
+            destination: text("destination")?,
+            creator_group: text("creator_group")?,
+            adaptive_layout: text("adaptive_layout")?,
+        })
+    }
+
+    fn coordinates(&self) -> Result<Option<(ItemProperties, ItemProperties)>> {
+        let components: Vec<_> = self.logical.split('/').collect();
+        if !components.starts_with(&[&self.day, &self.type_group])
+            || components.last() != Some(&self.edge_name.as_str())
+        {
+            return Ok(None);
+        }
+        let destination = self.destination.as_deref();
+        let placement = if let (Some(group), Some(layout)) =
+            (&self.creator_group, &self.adaptive_layout)
+        {
+            date_layout::historical_creator_coordinates(&self.logical, group, layout, destination)
+        } else if self.type_group == "video"
+            && (components.len() == 3
+                || (components.get(2) == Some(&self.provider.as_str())
+                    && destination.is_some_and(|path| path.split('/').count() == 6)))
+        {
+            date_layout::historical_video_coordinates(HistoricalVideoPath {
+                view: "date-type",
+                rule: "date_type",
+                day: &self.day,
+                type_group: &self.type_group,
+                source: &self.provider,
+                logical: &self.logical,
+                registered: destination,
+            })
+        } else {
+            return Ok(None);
+        };
+        let placement = placement.map_err(|_| Failure("source_date_path"))?;
+        Ok(placement.map(|(mut artifact, binding)| {
+            artifact.insert(SOURCE_PROVIDER.into(), self.provider.clone().into());
+            (artifact, binding)
+        }))
+    }
+}

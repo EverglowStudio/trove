@@ -5,6 +5,8 @@ mod batch_tests;
 mod candidate_tests;
 #[path = "frozen_open_tests.rs"]
 pub(crate) mod frozen_open_tests;
+#[path = "historical_tests.rs"]
+mod historical_tests;
 #[path = "initialization_tests.rs"]
 pub(crate) mod initialization_tests;
 #[path = "source_record_tests.rs"]
@@ -62,6 +64,7 @@ fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage
         "trove-file-store-metadata-v7",
         "trove-file-store-metadata-v8",
         "trove-file-store-metadata-v9",
+        "trove-file-store-metadata-v10",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("old-destination");
@@ -145,8 +148,16 @@ impl Fixture {
                 };
                 create.col(&mut column);
             }
-            if !table.metadata_pointers().is_empty() {
+            if table.needs_metadata() {
                 create.col(ColumnDef::new(Alias::new("metadata_json")).text());
+            }
+            connection.execute(&create).await.unwrap();
+        }
+        for (table, columns) in crate::historical::MANAGED_TABLES {
+            let mut create = Table::create();
+            create.table(Alias::new(*table));
+            for (name, kind) in *columns {
+                create.col(ColumnDef::new(Alias::new(*name)).custom(Alias::new(*kind)));
             }
             connection.execute(&create).await.unwrap();
         }

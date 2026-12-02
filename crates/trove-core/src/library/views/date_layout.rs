@@ -62,8 +62,6 @@ pub fn creator_placement(
     ordinal: u32,
     extension: &str,
 ) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    let creator = group_component(creator)?;
-    let asset = group_component(asset)?;
     if ordinal == 0
         || extension.is_empty()
         || extension.len() > 16
@@ -72,11 +70,19 @@ pub fn creator_placement(
         return Err(plan::invalid("invalid date creator page"));
     }
     let page = format!("p{ordinal:04}.{}", extension.to_ascii_lowercase());
+    creator_coordinates(creator, asset, format!("{asset}{page}"), page)
+}
+
+fn creator_coordinates(
+    creator: &str,
+    asset: &str,
+    flat: String,
+    page: String,
+) -> Result<(ItemProperties, ItemProperties), ConnectError> {
+    let creator = group_component(creator)?;
+    let asset = group_component(asset)?;
     let binding = [
-        (
-            DateLeaf::CreatorFlat.property().into(),
-            format!("{asset}{page}").into(),
-        ),
+        (DateLeaf::CreatorFlat.property().into(), flat.into()),
         (DateLeaf::CreatorPage.property().into(), page.into()),
     ]
     .into();
@@ -106,12 +112,18 @@ pub fn historical_video_placement(
     path: HistoricalVideoPath<'_>,
     provider: &super::ProviderViewSpec,
 ) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
-    if !provider.date_fold_historical_video
-        || provider.id != path.source
-        || path.view != "date-type"
-        || path.rule != "date_type"
-        || path.type_group != "video"
-    {
+    if !provider.date_fold_historical_video || provider.id != path.source {
+        return Ok(None);
+    }
+    historical_video_coordinates(path)
+}
+
+/// Recover the path's coordinates independently of the consuming definition.
+/// The date view still checks its source declaration before selecting them.
+pub fn historical_video_coordinates(
+    path: HistoricalVideoPath<'_>,
+) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
+    if path.view != "date-type" || path.rule != "date_type" || path.type_group != "video" {
         return Ok(None);
     }
     let logical = path_components(path.logical)?;
@@ -153,6 +165,78 @@ pub fn historical_video_placement(
         artifact.insert(HISTORICAL_VIDEO_CHANNEL.into(), channel.into());
     }
     Ok(Some((artifact, binding)))
+}
+
+/// The legacy adaptive edge names both the author group and the layout that
+/// produced its leaf. Preserve the assigned name and derive the other layout
+/// from the recorded asset and page coordinates for the next threshold change.
+pub fn historical_creator_coordinates(
+    logical: &str,
+    group: &str,
+    layout: &str,
+    registered: Option<&str>,
+) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
+    let logical = path_components(logical)?;
+    let group = path_components(group)?;
+    let [_, _, creator] = group.as_slice() else {
+        return Ok(None);
+    };
+    let Some(tail) = logical.strip_prefix(group.as_slice()) else {
+        return Ok(None);
+    };
+    let leaf = if let Some(registered) = registered {
+        let destination = path_components(registered)?;
+        if destination.len() != logical.len() + 1
+            || destination[0] != "date-type"
+            || destination[1..logical.len()] != logical[..logical.len() - 1]
+        {
+            return Err(plan::invalid(
+                "historical creator output has a different parent",
+            ));
+        }
+        destination.last().cloned()
+    } else {
+        logical.last().cloned()
+    };
+    let Some(leaf) = leaf else { return Ok(None) };
+    let (asset, page, flat) = match (layout, tail) {
+        ("small", [logical_name]) => {
+            let Some((asset, page)) = split_creator_page(logical_name) else {
+                return Ok(None);
+            };
+            (asset, page.to_owned(), leaf)
+        }
+        ("large", [asset, file]) => {
+            let Some(("", page)) = split_creator_page(file) else {
+                return Ok(None);
+            };
+            (asset.as_str(), leaf, format!("{asset}{page}"))
+        }
+        _ => return Ok(None),
+    };
+    creator_coordinates(creator, asset, flat, page).map(Some)
+}
+
+fn split_creator_page(leaf: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = readable_names::split_extension(leaf);
+    let (base, _) = stem
+        .rsplit_once("__")
+        .filter(|(_, suffix)| {
+            let (hash, attempt) = suffix.split_once('-').unwrap_or((suffix, "1"));
+            hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && attempt.bytes().all(|b| b.is_ascii_digit())
+        })
+        .unwrap_or((stem, ""));
+    let (asset, ordinal) = base.rsplit_once('p')?;
+    if ext.is_empty()
+        || ordinal.len() < 4
+        || !ordinal.bytes().all(|b| b.is_ascii_digit())
+        || ordinal.parse::<u32>().ok()? == 0
+    {
+        return None;
+    }
+    Some((asset, &leaf[asset.len()..]))
 }
 
 fn path_components(path: &str) -> Result<Vec<String>, ConnectError> {

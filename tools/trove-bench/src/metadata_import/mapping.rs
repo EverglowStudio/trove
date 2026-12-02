@@ -309,6 +309,7 @@ fn entity_properties(source_id: &str, row: &Row) -> Result<ItemProperties> {
                 .map_err(|_| Failure("encoding"))?,
         );
     }
+    out.extend(row.date_properties.clone());
     Ok(out)
 }
 
@@ -1045,6 +1046,9 @@ impl Link {
             }
         }
         properties.extend(fact_properties(&facts).map_err(|_| Failure("source_facts"))?);
+        if row.table.name == "artifact_blobs" && self.slot == "blob" {
+            properties.extend(row.date_properties.clone());
+        }
         if row.table.name == "tag_edges" {
             properties.insert(
                 "file-store:relation".into(),
@@ -1101,6 +1105,7 @@ mod presentation_tests {
             key: "fixture".into(),
             fingerprint: "fixture".into(),
             has_view_children: false,
+            date_properties: Default::default(),
             fields: [
                 ("kind".into(), json!(kind)),
                 ("ordinal".into(), json!(0)),
@@ -1121,6 +1126,7 @@ mod presentation_tests {
             key: "fixture".into(),
             fingerprint: "fixture".into(),
             has_view_children: false,
+            date_properties: Default::default(),
             fields: fields
                 .as_object()
                 .unwrap()

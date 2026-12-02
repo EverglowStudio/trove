@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use trove_core::library::ItemSpaceKey;
 
 // V10 records the initial atomic source/fact registers in the durable command.
-pub const FORMAT: &str = "trove-file-store-metadata-v10";
+pub const FORMAT: &str = "trove-file-store-metadata-v11";
 pub const MAPPING_VERSION: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -15,6 +15,8 @@ mod candidate;
 mod engine;
 #[path = "metadata_import/frozen.rs"]
 mod frozen;
+#[path = "metadata_import/historical.rs"]
+mod historical;
 #[path = "metadata_import/journal.rs"]
 mod journal;
 #[path = "metadata_import/mapping.rs"]
