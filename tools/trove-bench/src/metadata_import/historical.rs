@@ -203,32 +203,66 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
             continue;
         };
         // Stale or absent managed rows must not displace an active registration
-        // of the same logical path. Equally supported distinct placements are
-        // ambiguous and cannot be treated as one member coordinate.
+        // of the same logical path.
         let registered: BTreeSet<_> = placements
             .iter()
             .filter(|p| p.destination.is_some())
             .map(|p| p.logical.as_str())
             .collect();
+        let mut coordinates = Vec::new();
         for placement in &placements {
             if placement.destination.is_none() && registered.contains(placement.logical.as_str()) {
                 continue;
             }
-            let Some((artifact, binding)) = placement.coordinates()? else {
-                continue;
-            };
-            let selected = if key == "artifact_id" {
-                artifact
-            } else {
-                binding
-            };
-            if !row.date_properties.is_empty() && row.date_properties != selected {
-                return Err(Failure("source_date_path_ambiguous"));
+            if let Some(properties) = placement.coordinates()?
+                && !coordinates
+                    .iter()
+                    .any(|(_, previous)| previous == &properties)
+            {
+                coordinates.push((placement, properties));
             }
-            row.date_properties = selected;
         }
+        let (artifact, binding) = match coordinates.as_slice() {
+            [] => continue,
+            [(_, properties)] => properties.clone(),
+            [(first, _), (second, _)] => registered_aliases(first, second)?,
+            _ => return Err(Failure("source_date_path_ambiguous")),
+        };
+        row.date_properties = if key == "artifact_id" {
+            artifact
+        } else {
+            binding
+        };
     }
     Ok(())
+}
+
+fn registered_aliases(
+    first: &Placement,
+    second: &Placement,
+) -> Result<(ItemProperties, ItemProperties)> {
+    let ambiguous = Failure("source_date_path_ambiguous");
+    if (
+        first.day.as_str(),
+        first.type_group.as_str(),
+        first.provider.as_str(),
+    ) != (
+        second.day.as_str(),
+        second.type_group.as_str(),
+        second.provider.as_str(),
+    ) {
+        return Err(ambiguous);
+    }
+    let mut names = [
+        first.registered_flat_leaf().ok_or(ambiguous)?,
+        second.registered_flat_leaf().ok_or(ambiguous)?,
+    ];
+    names.sort_unstable();
+    let (mut artifact, binding) =
+        date_layout::historical_flat_alias(&first.day, &first.type_group, names[0], names[1])
+            .map_err(|_| ambiguous)?;
+    artifact.insert(SOURCE_PROVIDER.into(), first.provider.clone().into());
+    Ok((artifact, binding))
 }
 
 struct Placement {
@@ -265,6 +299,25 @@ impl Placement {
             creator_group: text("creator_group")?,
             adaptive_layout: text("adaptive_layout")?,
         })
+    }
+
+    fn registered_flat_leaf(&self) -> Option<&str> {
+        let mut logical = self.logical.split('/');
+        logical.next()?;
+        logical.next()?;
+        logical.next()?;
+        if logical.next().is_some() {
+            return None;
+        }
+        let mut destination = self.destination.as_deref()?.split('/');
+        if destination.next()? != "date-type"
+            || destination.next()? != self.day
+            || destination.next()? != self.type_group
+        {
+            return None;
+        }
+        let leaf = destination.next()?;
+        destination.next().is_none().then_some(leaf)
     }
 
     fn coordinates(&self) -> Result<Option<(ItemProperties, ItemProperties)>> {

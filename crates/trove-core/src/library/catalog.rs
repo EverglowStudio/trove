@@ -278,6 +278,10 @@ impl<'a> Catalog<'a> {
             .client
             .item_apply(super::views::date_layout::name_schema().command(space.clone())?)
             .await?;
+        self.library
+            .saved_views()
+            .initialize_historical_flat_aliases()
+            .await?;
         let installed = self
             .library
             .client

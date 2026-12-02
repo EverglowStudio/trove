@@ -481,6 +481,7 @@ async fn paging_lifecycle() {
                 artifact,
                 binding,
                 file,
+                ..
             } => {
                 assert_eq!(work, &ids["latest"]);
                 assert_eq!(artifact, &ids["artifact"]);

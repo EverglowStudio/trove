@@ -203,6 +203,7 @@ pub(super) async fn exercise(
             assert_eq!(pages.selected.identity, EntryIdentity::Representation {
                 work:member.work_id.clone(), artifact:member.artifact_id.clone(),
                 binding:member.binding_id.clone(), file:member.file_id.clone(),
+                alias: None,
             });
             assert_eq!(&record.origin.as_option().unwrap().name, name);
             let display = record.display_name.as_deref().unwrap();

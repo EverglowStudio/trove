@@ -14,6 +14,8 @@ pub(crate) const GROUP_TZ: &str = "Asia/Shanghai";
 pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
 pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
 pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";
+pub(crate) const FLAT_ALIAS_CLAIM: &str = "trove:date_flat_alias_claim";
+pub(super) const FLAT_ALIAS_LEAF: &str = "trove:date_flat_alias_leaf";
 pub(crate) const FOLDER_CLAIM: &str = "trove:date_work_folder_claim";
 pub(crate) const WORK_OWNER: &str = "trove:date_work_owner";
 pub(crate) const WORK_FOLDER: &str = "trove:date_work_folder";
@@ -84,6 +86,19 @@ pub(super) fn schema() -> SchemaSet {
 pub(super) fn historical_other_schema() -> SchemaSet {
     let mut set = SchemaSet::new("trove:date_layout:historical_other:v1");
     for name in [HISTORICAL_OTHER_COLLECTION, HISTORICAL_OTHER_WORK] {
+        set.property(
+            name,
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            true,
+        );
+    }
+    set
+}
+
+pub(crate) fn flat_alias_schema() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:date_layout:flat_alias:v1");
+    for name in [FLAT_ALIAS_CLAIM, FLAT_ALIAS_LEAF] {
         set.property(
             name,
             ItemSchemaValueType::String,
@@ -267,6 +282,33 @@ pub(crate) fn name_claim(parent: &str, leaf: &str) -> String {
     blake3::hash(format!("{parent}\0{leaf}").as_bytes())
         .to_hex()
         .to_string()
+}
+
+/// Keep both registered names for one historical flat media binding.
+pub fn historical_flat_alias(
+    day: &str,
+    kind: &str,
+    first: &str,
+    second: &str,
+) -> Result<(ItemProperties, ItemProperties), ConnectError> {
+    // Use the filesystem's canonical Unicode spelling before applying the
+    // view's escapes. Escaping every decomposed scalar could truncate an
+    // otherwise short managed name and obscure its distinguishing suffix.
+    let primary = first.nfc().collect::<String>();
+    let alternate = second.nfc().collect::<String>();
+    let (mut artifact, mut binding) = historical_flat_name(day, kind, &primary)?;
+    let alias = file_names::component(&alternate)?;
+    if binding
+        .get(ASSIGNED_LEAF)
+        .and_then(serde_json::Value::as_str)
+        == Some(alias.as_str())
+    {
+        return Err(plan::invalid("historical aliases encode to the same name"));
+    }
+    let claim = name_claim(&format!("{day}/{kind}"), &alias);
+    artifact.insert(FLAT_ALIAS_CLAIM.into(), claim.into());
+    binding.insert(FLAT_ALIAS_LEAF.into(), alias.into());
+    Ok((artifact, binding))
 }
 
 pub fn historical_flat_name(

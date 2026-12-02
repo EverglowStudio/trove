@@ -532,6 +532,7 @@ async fn date_type_video_names_fixture() {
                 artifact: ids["artifact"].clone(),
                 binding,
                 file: ids["file"].clone(),
+                alias: None,
             }
         );
         assert!(matches!(entry.target, ViewTarget::File { .. }));

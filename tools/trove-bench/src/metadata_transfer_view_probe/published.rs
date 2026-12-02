@@ -388,6 +388,7 @@ fn check_files(page: &ViewPage, work: &Work, seen: &mut BTreeSet<String>) -> Res
             artifact,
             binding,
             file,
+            ..
         } = &entry.identity
         else {
             return Err(Failure("published_expand_identity"));

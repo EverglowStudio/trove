@@ -29,6 +29,15 @@ pub(super) fn render(template: &NameTemplate, facts: &NameFacts) -> Result<Strin
     render_with(template, facts, &[])
 }
 
+pub(super) fn is_flat_date(template: &NameTemplate) -> bool {
+    matches!(
+        template.tokens.as_slice(),
+        [NameToken::DateLeaf {
+            layout: DateLeaf::FlatFile
+        }]
+    )
+}
+
 pub(super) fn render_with(
     template: &NameTemplate,
     facts: &NameFacts,
@@ -187,6 +196,16 @@ pub(super) fn candidates_with(
             owner: string_predicate(vec![layout.property().into()], base.into(), false)?,
             ..Candidate::default()
         });
+        if *layout == DateLeaf::FlatFile && matches!(context, Context::Binding) {
+            candidates.push(Candidate {
+                owner: string_predicate(
+                    vec![super::date_layout::FLAT_ALIAS_LEAF.into()],
+                    base.into(),
+                    false,
+                )?,
+                ..Candidate::default()
+            });
+        }
         return Ok(candidates);
     }
     let anchor = template

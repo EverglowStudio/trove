@@ -615,6 +615,7 @@ async fn paged_rated_files_and_galleries_batch_two_distinct_names_per_branch() {
                     artifact: id(12),
                     binding: id(number),
                     file: id(8),
+                    alias: None,
                 }
             );
             assert!(matches!(&entry.target, ViewTarget::File { item } if item.id == id(8)));

@@ -432,6 +432,7 @@ fn trash_request(
         artifact,
         binding,
         file,
+        ..
     } = decode(&selection.member_key, MAX_DERIVED_KEY_BYTES)?
     else {
         return Err(CatalogError::PermissionDenied);

@@ -128,6 +128,64 @@ async fn selected_occurrence() {
         .created_items[saved::CREATED_VIEW]
         .clone();
     let plan = saved.open(view.clone()).await.unwrap();
+    let mut parent = plan.root.clone();
+    for name in ["2026-06-02", "other"] {
+        let entry = lookup_member(&library, &view, &parent, name).await.unwrap();
+        let ViewTarget::Directory { key } = entry.target else {
+            panic!("expected date directory");
+        };
+        parent = key;
+    }
+    let before = saved
+        .page(
+            view.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity,
+                directory: parent,
+                generation: Some(plan.generation),
+                after: String::new(),
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+    let primary = before
+        .entries
+        .iter()
+        .find(|entry| entry.name.ends_with("first.bin"))
+        .unwrap();
+    let EntryIdentity::Representation { binding, .. } = &primary.identity else {
+        panic!("expected managed member");
+    };
+    let alias_name = "legacy alias.bin";
+    let (_, properties) = trove_core::library::views::date_layout::historical_flat_alias(
+        "2026-06-02",
+        "other",
+        &primary.name,
+        alias_name,
+    )
+    .unwrap();
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::EditEdgeProperties {
+                edge_id: binding.clone(),
+                mutations: properties
+                    .into_iter()
+                    .map(
+                        |(key, value)| weft_core::items::ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key,
+                            value: weft_core::items::ItemPropertyValue::Atomic(value),
+                        },
+                    )
+                    .collect(),
+            }],
+        )
+        .await
+        .unwrap();
+    let plan = saved.open(view.clone()).await.unwrap();
     let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
     options.derived_namespace = Some(ns.clone());
@@ -161,14 +219,21 @@ async fn selected_occurrence() {
     let first = page
         .entries
         .iter()
-        .find(|e| e.name.ends_with("first.bin"))
-        .expect("first file in date view");
+        .find(|e| e.name == alias_name)
+        .expect("alias in date view");
+    let original = page
+        .entries
+        .iter()
+        .find(|e| e.name == primary.name)
+        .unwrap();
+    assert_ne!(first.occurrence_id, original.occurrence_id);
+    assert_ne!(first.file_id, original.file_id);
     let second = page
         .entries
         .iter()
         .find(|e| e.name.ends_with("second.bin"))
         .expect("second file in date view");
-    for entry in [first, second] {
+    for entry in [first, original, second] {
         assert_eq!(entry.kind, EntryKind::File);
         assert_eq!(&entry.canonical_item_id, file_id);
         assert_eq!(entry.file.as_ref(), Some(&bytes));
@@ -348,6 +413,11 @@ async fn selected_occurrence() {
             .is_none()
     );
     assert!(
+        lookup_member(&library, &view, &parent, &original.name)
+            .await
+            .is_none()
+    );
+    assert!(
         lookup_member(&library, &view, &parent, &second.name)
             .await
             .is_some()
@@ -369,6 +439,13 @@ async fn selected_occurrence() {
             .unwrap()
             .identity,
         expected.identity
+    );
+    assert_eq!(
+        lookup_member(&library, &view, &parent, &original.name)
+            .await
+            .unwrap()
+            .identity,
+        primary.identity
     );
     // The old directory and file are still natively retained after restoration.
     assert!(mount.page(listing).await.is_err());

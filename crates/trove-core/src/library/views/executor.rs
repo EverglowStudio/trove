@@ -22,6 +22,14 @@ struct OptionalCursor {
     after: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AliasCursor {
+    after: String,
+    window: u32,
+    consumed: usize,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BranchCursor {
@@ -883,7 +891,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             if more {
                 return Err(name_capacity());
             }
-            for entry in rows {
+            for entry in rows.into_iter().filter(|entry| entry.name == base) {
                 let identity = serde_json::to_string(&entry.identity)
                     .map_err(|_| plan::invalid("entry identity encoding"))?;
                 entries.insert(identity, entry);
@@ -1456,15 +1464,58 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     }
                     _ => None,
                 };
+                let cursor = if let Some(encoded) = after.strip_prefix("alias:") {
+                    if !file_names::is_flat_date(name) {
+                        return Err(plan::invalid("alias cursor requires a flat date directory"));
+                    }
+                    let cursor: AliasCursor = serde_json::from_str(encoded)
+                        .map_err(|_| plan::invalid("invalid alias cursor"))?;
+                    plan::page_limit(&cursor.after, cursor.window)?;
+                    if cursor.consumed == 0 || cursor.consumed >= 2 * cursor.window as usize {
+                        return Err(plan::invalid("alias cursor is outside its page"));
+                    }
+                    cursor
+                } else {
+                    AliasCursor {
+                        after,
+                        window: limit,
+                        consumed: 0,
+                    }
+                };
                 let page = self
                     .reader
-                    .bindings(selection, policy.clone(), filter, after, limit)
+                    .bindings(
+                        selection,
+                        policy.clone(),
+                        filter,
+                        cursor.after.clone(),
+                        cursor.window,
+                    )
                     .await?;
-                Ok((
-                    representation_entries(page.entries, name, &plan.definition.providers)?,
-                    page.through,
-                    page.has_more,
-                ))
+                let entries =
+                    representation_entries(page.entries, name, &plan.definition.providers)?;
+                if cursor.consumed > 0 && cursor.consumed >= entries.len() {
+                    return Err(plan::stale());
+                }
+                let consumed = cursor.consumed + limit as usize;
+                if consumed < entries.len() {
+                    // Replay only this bounded backend page when its aliases
+                    // overflow the consumer's requested page.
+                    let remaining = entries
+                        .into_iter()
+                        .skip(cursor.consumed)
+                        .take(limit as usize)
+                        .collect();
+                    let after = serde_json::to_string(&AliasCursor { consumed, ..cursor })
+                        .map_err(|_| plan::invalid("alias cursor encoding"))?;
+                    Ok((remaining, format!("alias:{after}"), true))
+                } else {
+                    Ok((
+                        entries.into_iter().skip(cursor.consumed).collect(),
+                        page.through,
+                        page.has_more,
+                    ))
+                }
             }
             Operation::Occurrences { name } => {
                 let page = self
@@ -1800,56 +1851,82 @@ fn representation_entries(
     name: &names::NameTemplate,
     providers: &[presets::ProviderViewSpec],
 ) -> Result<Vec<ViewEntry>, ConnectError> {
-    rows.into_iter()
-        .map(|row| {
-            for id in [
-                &row.anchor,
-                &row.work,
-                &row.artifact,
-                &row.binding,
-                &row.file.id,
-            ] {
-                names::canonical_uuid(id)?;
-            }
-            if row.file.file.is_none() {
-                return Err(plan::invalid("representation has no canonical File"));
-            }
-            let mut facts = name_facts(&row.properties)?;
-            facts.file_hash = row.file.file.as_ref().map(|file| file.hash.clone());
-            if row
-                .properties
-                .get(DISPLAY_UNIT_REF)
-                .and_then(|value| value.as_str())
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        for id in [
+            &row.anchor,
+            &row.work,
+            &row.artifact,
+            &row.binding,
+            &row.file.id,
+        ] {
+            names::canonical_uuid(id)?;
+        }
+        if row.file.file.is_none() {
+            return Err(plan::invalid("representation has no canonical File"));
+        }
+        let mut facts = name_facts(&row.properties)?;
+        facts.file_hash = row.file.file.as_ref().map(|file| file.hash.clone());
+        if row
+            .properties
+            .get(DISPLAY_UNIT_REF)
+            .and_then(|value| value.as_str())
+            .is_some_and(|id| id != row.work)
+            || facts
+                .presentation
+                .artifact_ref
+                .as_deref()
+                .is_some_and(|id| id != row.artifact)
+            || facts
+                .presentation
+                .work_ref
+                .as_deref()
                 .is_some_and(|id| id != row.work)
-                || facts
-                    .presentation
-                    .artifact_ref
-                    .as_deref()
-                    .is_some_and(|id| id != row.artifact)
-                || facts
-                    .presentation
-                    .work_ref
-                    .as_deref()
-                    .is_some_and(|id| id != row.work)
-            {
+        {
+            return Err(plan::invalid(
+                "binding presentation conflicts with its Work/Artifact path",
+            ));
+        }
+        let entry = ViewEntry {
+            name: file_names::render_with(name, &facts, providers)?,
+            identity: EntryIdentity::Representation {
+                work: row.work,
+                artifact: row.artifact,
+                binding: row.binding,
+                file: row.file.id.clone(),
+                alias: None,
+            },
+            target: ViewTarget::File { item: row.file },
+            field_used: row.field_used,
+            date_family: row.family,
+        };
+        if file_names::is_flat_date(name)
+            && let Some(alias) = row.properties.get(date_layout::FLAT_ALIAS_LEAF)
+        {
+            let alias = alias
+                .as_str()
+                .ok_or_else(|| plan::invalid("invalid historical date alias"))?;
+            readable_names::parse(alias)?;
+            if alias == entry.name {
                 return Err(plan::invalid(
-                    "binding presentation conflicts with its Work/Artifact path",
+                    "historical alias duplicates its primary name",
                 ));
             }
-            Ok(ViewEntry {
-                name: file_names::render_with(name, &facts, providers)?,
-                identity: EntryIdentity::Representation {
-                    work: row.work,
-                    artifact: row.artifact,
-                    binding: row.binding,
-                    file: row.file.id.clone(),
-                },
-                target: ViewTarget::File { item: row.file },
-                field_used: row.field_used,
-                date_family: row.family,
-            })
-        })
-        .collect()
+            let mut alternate = entry.clone();
+            alternate.name = alias.into();
+            if let EntryIdentity::Representation {
+                alias: identity, ..
+            } = &mut alternate.identity
+            {
+                *identity = Some(alias.into());
+            }
+            entries.push(entry);
+            entries.push(alternate);
+        } else {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
 }
 
 fn source_position(directory: &DirectoryKey, node: &Node) -> Option<SourceTreePosition> {

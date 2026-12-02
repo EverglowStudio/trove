@@ -200,6 +200,7 @@ impl Catalog<'_> {
                     predicate: ItemPredicate::Or {
                         predicates: vec![
                             date_property(NAME_CLAIM, name),
+                            date_property(date_layout::FLAT_ALIAS_CLAIM, name),
                             date_property(FOLDER_CLAIM, name),
                         ],
                     },

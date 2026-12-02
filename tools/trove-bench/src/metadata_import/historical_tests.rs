@@ -255,6 +255,64 @@ async fn historical_date_fixture() {
         )
         .await;
     }
+    // Two active names in the same flat directory select one content binding.
+    let alias = "2026-06-02/video/st.group retained.mp4";
+    insert(
+        &connection,
+        "view_edges",
+        &[
+            ("id", 83_i64.into()),
+            ("view_id", 1_i64.into()),
+            ("parent_node_id", 103_i64.into()),
+            ("child_node_id", 3_i64.into()),
+            ("name", "st.group retained.mp4".into()),
+            ("edge_kind", "date_type".into()),
+            (
+                "metadata_json",
+                json!({"rule":"date_type","date":"2026-06-02","type":"video"})
+                    .to_string()
+                    .into(),
+            ),
+        ],
+    )
+    .await;
+    insert(
+        &connection,
+        "view_paths",
+        &[
+            ("id", 83_i64.into()),
+            ("view_id", 1_i64.into()),
+            ("node_id", 3_i64.into()),
+            ("edge_id", 83_i64.into()),
+            ("rel_path", alias.into()),
+            ("artifact_id", 3_i64.into()),
+            ("blob_hash", video_hash.clone().into()),
+            ("materialize_role", "content".into()),
+        ],
+    )
+    .await;
+    insert(
+        &connection,
+        "managed_output_owners",
+        &[
+            ("output_id", 83_i64.into()),
+            ("view_name", "date-type".into()),
+            ("view_rel_path", alias.into()),
+        ],
+    )
+    .await;
+    insert(
+        &connection,
+        "managed_outputs",
+        &[
+            ("id", 83_i64.into()),
+            ("destination_rel_path", format!("date-type/{alias}").into()),
+            ("kind", "file".into()),
+            ("state", "active".into()),
+            ("blob_hash", video_hash.clone().into()),
+        ],
+    )
+    .await;
     // The recorded path selects the content binding even when an alternate
     // role of this Artifact resolves to the same body.
     insert(
@@ -444,12 +502,18 @@ async fn historical_date_fixture() {
     assert_eq!(artifacts.len(), members.len());
     assert_eq!(videos.len(), 1);
     let historical_file = videos.first().unwrap();
-    live_content_keeps_historical_flat_name(&open, &view, &providers[0], historical_file, shared)
-        .await;
+    live_content_keeps_both_historical_flat_names(
+        &open,
+        &view,
+        &providers[0],
+        historical_file,
+        shared,
+    )
+    .await;
     open.close().await;
 }
 
-async fn live_content_keeps_historical_flat_name(
+async fn live_content_keeps_both_historical_flat_names(
     open: &Opened,
     saved_id: &str,
     provider: &ProviderViewSpec,
@@ -478,7 +542,7 @@ async fn live_content_keeps_historical_flat_name(
     let public = PublicationMetadata::parse(&serde_json::to_vec(&json!({
         "author": {"external_id": key("author")},
         "work": {"external_id": key("work"), "title": "live work"},
-        "media": {"external_id": key("live-video"), "name": "flat.mp4", "kind": "video", "collection": "group"}
+        "media": {"external_id": key("live-video"), "name": "retained.mp4", "kind": "video", "collection": "group"}
     })).unwrap()).unwrap();
     open.library
         .catalog()
@@ -526,20 +590,76 @@ async fn live_content_keeps_historical_flat_name(
         .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 8)
         .await
         .unwrap();
-    let mut members = BTreeSet::new();
-    for entry in rows
+    let mut paged = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = views
+            .page(ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: directory.clone(),
+                generation: Some(plan.generation.clone()),
+                after,
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        paged.extend(page.entries);
+        if !page.has_more {
+            break;
+        }
+        after = page.through;
+    }
+    assert_eq!(paged, rows);
+
+    let primary = rows
         .iter()
-        .filter(|entry| entry.name.starts_with("st.group flat"))
-    {
-        let EntryIdentity::Representation { artifact, file, .. } = &entry.identity else {
-            panic!()
-        };
-        assert_eq!(file, historical_file);
-        assert!(members.insert(artifact.clone()));
-        assert!(
-            entry.name == "st.group flat.mp4"
-                || (entry.name.starts_with("st.group flat__") && entry.name.ends_with(".mp4"))
-        );
+        .find(|entry| entry.name == "st.group flat.mp4")
+        .unwrap();
+    let alias = rows
+        .iter()
+        .find(|entry| entry.name == "st.group retained.mp4")
+        .unwrap();
+    assert_ne!(primary.identity, alias.identity);
+    let (
+        EntryIdentity::Representation {
+            work,
+            artifact,
+            binding,
+            file,
+            alias: None,
+        },
+        EntryIdentity::Representation {
+            work: alternate_work,
+            artifact: alternate_artifact,
+            binding: alternate_binding,
+            file: alternate_file,
+            alias: Some(alternate),
+        },
+    ) = (&primary.identity, &alias.identity)
+    else {
+        panic!("expected a primary and an alias")
+    };
+    assert_eq!(
+        (work, artifact, binding, file),
+        (
+            alternate_work,
+            alternate_artifact,
+            alternate_binding,
+            alternate_file
+        )
+    );
+    assert_eq!(alternate, &alias.name);
+
+    let live = rows
+        .iter()
+        .find(|entry| entry.name.starts_with("st.group retained__") && entry.name.ends_with(".mp4"))
+        .unwrap();
+    assert!(matches!(
+        &live.identity,
+        EntryIdentity::Representation { artifact: incoming, alias: None, .. } if incoming != artifact
+    ));
+    for entry in [primary, alias, live] {
         let target = views
             .lookup(ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -555,9 +675,9 @@ async fn live_content_keeps_historical_flat_name(
         let ViewTarget::File { item } = target.target else {
             panic!()
         };
+        assert_eq!(item.id, historical_file);
         let file = item.file.unwrap();
         let mut reader = files.open_reader(&file.hash).await.unwrap();
         assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
     }
-    assert_eq!(members.len(), 2);
 }

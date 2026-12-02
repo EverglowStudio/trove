@@ -855,6 +855,7 @@ async fn mixed_file_directory_fixture() {
                     artifact,
                     binding,
                     file,
+                    ..
                 } => {
                     assert_eq!(work, &ids["ungrouped"]);
                     assert_eq!(artifact, &ids["artifact"]);

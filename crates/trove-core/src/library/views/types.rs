@@ -255,6 +255,9 @@ pub enum EntryIdentity {
         artifact: String,
         binding: String,
         file: String,
+        /// The extra occurrence shares the same logical media binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
     },
     Item {
         unit: ResultUnit,

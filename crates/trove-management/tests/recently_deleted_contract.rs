@@ -296,6 +296,7 @@ async fn date_members(library: &Library) -> Visible {
                         artifact,
                         binding,
                         file,
+                        ..
                     },
                     ViewTarget::File { item },
                 ) => {

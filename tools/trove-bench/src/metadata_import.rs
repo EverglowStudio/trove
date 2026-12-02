@@ -759,7 +759,7 @@ async fn execute_operation(
     } else {
         None
     };
-    let schema_items = if let Some(schema_items) = schema_complete {
+    let mut schema_items = if let Some(schema_items) = schema_complete {
         schema_items
     } else {
         let schema_items = initialize_schema(&library).await?;
@@ -778,6 +778,39 @@ async fn execute_operation(
     };
     engine.recover(&mut report.metrics.recovery).await?;
     source_check?;
+    if write && schema_complete.is_some() {
+        // A partial import may predate the two alias properties. Finish any
+        // original pending command before changing its workspace frontier.
+        let error = Failure("historical_alias_schema");
+        let receipt = library
+            .saved_views()
+            .initialize_historical_flat_aliases()
+            .await
+            .map_err(|_| error)?;
+        let mut aliases = BTreeSet::new();
+        confirm_schema_items(&mut aliases, &receipt, error)?;
+        let installed = schema_item_ids(&library).await?;
+        let added = (installed.len() as u64)
+            .checked_sub(schema_items)
+            .ok_or(error)?;
+        if !aliases.is_subset(&installed) || (added != 0 && added != aliases.len() as u64) {
+            return Err(error);
+        }
+        if added != 0 {
+            schema_items += added;
+            marker.schema_items = Some(schema_items);
+            if let (Some(pg), Some(target)) = (&candidate, &mut marker.candidate) {
+                let baseline = target
+                    .baseline
+                    .as_mut()
+                    .ok_or(Failure("candidate_journal_conflict"))?;
+                baseline.items += added;
+                let state = library.state().await.map_err(|_| Failure("state_audit"))?;
+                pg.frontier.replace(Some(state.applied_version));
+            }
+            write_marker(&root, &marker, false)?;
+        }
+    }
     engine
         .run_recovered(&mut report.tables, &mut report.metrics)
         .await?;
