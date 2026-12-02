@@ -1,6 +1,22 @@
 use super::*;
 use std::collections::BTreeMap;
 
+async fn save_date_view(library: &Library) -> String {
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let definition = presets::date_type_with_providers(&test_providers());
+    let query = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    saved
+        .create("date-type".into(), None, definition, query, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone()
+}
+
 #[tokio::test]
 async fn saved_date_type_exposes_each_binding_on_its_own_shanghai_import_day() {
     boxed_fixture(saved_members_fixture).await;
@@ -12,19 +28,8 @@ async fn saved_members_fixture() {
     let owner = Owner::open(&db).await.unwrap();
     let library = Library::new(Client::direct(owner.clone()), "saved-members");
     initialize(&library).await;
+    let view = save_date_view(&library).await;
     let saved = library.saved_views();
-    saved.initialize().await.unwrap();
-    let definition = presets::date_type_with_providers(&test_providers());
-    let query = presets::registry()
-        .unwrap()
-        .compile(&definition.query)
-        .unwrap();
-    let view = saved
-        .create("date-type".into(), None, definition.clone(), query, true)
-        .await
-        .unwrap()
-        .created_items[saved::CREATED_VIEW]
-        .clone();
 
     let initial = library
         .apply(
@@ -147,7 +152,7 @@ async fn saved_members_fixture() {
 
     let plan = saved.open(view.clone()).await.unwrap();
     let list = |directory| ViewPageRequest {
-        view: definition.identity.clone(),
+        view: plan.definition.identity.clone(),
         directory,
         generation: Some(plan.generation.clone()),
         after: String::new(),
@@ -184,7 +189,7 @@ async fn saved_members_fixture() {
             .lookup(
                 view.clone(),
                 ViewLookupRequest {
-                    view: definition.identity.clone(),
+                    view: plan.definition.identity.clone(),
                     directory: folder.clone(),
                     generation: plan.generation.clone(),
                     name: name.into(),
@@ -209,6 +214,149 @@ async fn saved_members_fixture() {
         assert_eq!(file, initial["file"]);
         assert!(members.insert(artifact));
         assert!(matches!(found.target, ViewTarget::File { item } if item.file.is_some()));
+    }
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_date_type_reads_published_media_from_the_selected_file_version() {
+    boxed_fixture(published_members_fixture).await;
+}
+
+async fn published_members_fixture() {
+    use catalog::projection::{PublicationMetadata, PublishedFile};
+    use serde_json::json;
+    use weft_core::files::FileStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("published-members.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    owner
+        .attach_files(FileStore::open(temp.path().join("cas")).unwrap())
+        .unwrap();
+    let files = owner.files().unwrap();
+    let library = Library::local(owner.clone(), "published-members");
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let view = save_date_view(&library).await;
+    let saved = library.saved_views();
+
+    let bytes = b"shared source bytes";
+    let input = temp.path().join("source");
+    std::fs::write(&input, bytes).unwrap();
+    let manifest = files.import_file(input).await.unwrap();
+    let provider = "fixture.stream";
+    let external = |value: &str| json!({"namespace":provider,"value":value});
+    let mut artifacts = BTreeSet::new();
+    for (day, time, folder, name, media_kind) in [
+        (
+            "2026-06-01",
+            "2026-06-01T15:59:59Z",
+            "video",
+            "clip.mp4",
+            MediaKind::Video,
+        ),
+        (
+            "2026-06-02",
+            "2026-06-01T16:00:01Z",
+            "other",
+            "note.pdf",
+            MediaKind::Document,
+        ),
+    ] {
+        let file_version = ItemFile {
+            hash: manifest.hash.clone(),
+            size: manifest.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let receipt = library
+            .apply(
+                format!("publish:{name}"),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: name.into(),
+                    properties: ItemProperties::new(),
+                    file: Some(file_version.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        let file_id = &receipt.created_items["file"];
+        let payload = json!({
+            "author": {"external_id": external("source-author")},
+            "work": {
+                "external_id": external("source-work"),
+                "title": "Source work",
+                "published_at_ms": 1_580_515_200_000_i64,
+            },
+            "media": {
+                "external_id": external(name),
+                "name": name,
+                "kind": media_kind,
+                "collection": "素材组",
+            }
+        });
+        let metadata = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        catalog
+            .project_metadata(
+                provider,
+                PublishedFile {
+                    item_id: file_id,
+                    file: Some(&file_version),
+                    first_published_at_ms: Some(
+                        chrono::DateTime::parse_from_rfc3339(time)
+                            .unwrap()
+                            .timestamp_millis(),
+                    ),
+                    view_source: Some("stream"),
+                    ..PublishedFile::default()
+                },
+                &metadata,
+            )
+            .await
+            .unwrap();
+
+        let plan = saved.open(view.clone()).await.unwrap();
+        let lookup = |directory, name: &str| {
+            saved.lookup(
+                view.clone(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory,
+                    generation: plan.generation.clone(),
+                    name: name.into(),
+                },
+            )
+        };
+        let date = lookup(plan.root.clone(), day).await.unwrap().entry.unwrap();
+        let kind = lookup(directory(&date), folder)
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let entry = lookup(directory(&kind), &format!("st.素材组 {name}"))
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let EntryIdentity::Representation { artifact, file, .. } = entry.identity else {
+            panic!("expected representation");
+        };
+        assert!(artifacts.insert(artifact));
+        assert_eq!(&file, file_id);
+        let ViewTarget::File { item } = entry.target else {
+            panic!("expected File target");
+        };
+        let file = item.file.unwrap();
+        assert_eq!(file, file_version);
+        let mut reader = files.open_reader(&file.hash).await.unwrap();
+        assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
     }
     owner.close().await.unwrap();
 }
