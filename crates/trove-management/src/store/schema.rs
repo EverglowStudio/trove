@@ -16,7 +16,7 @@ const COMMON_TABLES: [&str; 9] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 10;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 11;
 
 // Retention and external tables have their own product-specific constraints.
 // The shared schema also checks the exact identity table and its page indexes.
@@ -321,6 +321,17 @@ pub(super) async fn open(store: &ManagementStore) -> Result<()> {
             .any(|s| s.starts_with("trove_management_") || s.starts_with("trove_subscription_"))
         {
             validate_connection(&tx).await?;
+            for table in ["trove_management_binding", "trove_subscription_run_history"] {
+                let labels = sea_orm::sea_query::Query::select()
+                    .distinct()
+                    .column("diagnostic_label")
+                    .from(table)
+                    .and_where(Expr::col("diagnostic_label").is_not_null())
+                    .to_owned();
+                for row in tx.query_all(&labels).await? {
+                    crate::error::remember_stored_label(row.try_get_by_index(0)?)?;
+                }
+            }
             browser_watch::check(&tx).await?;
             crate::placement::retention::schema::check(&tx, Some(&store.node_id)).await?;
             return Ok(());

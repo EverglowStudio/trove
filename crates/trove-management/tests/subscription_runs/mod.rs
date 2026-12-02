@@ -605,6 +605,24 @@ async fn failed_credentials_pause_and_refresh_resumes_incremental_head() {
             .checkpoint
             .is_empty()
     );
+    for enabled in [false, true] {
+        let receipt = client
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                enabled,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        let draft: SubscriptionDraft = serde_json::from_slice(&receipt.draft_json).unwrap();
+        assert_eq!(draft.config.enabled, enabled);
+        assert_eq!(
+            receipt.runtime.paused_reason.as_deref(),
+            Some("credentials")
+        );
+    }
     h.management
         .store
         .put_credential(
@@ -768,6 +786,17 @@ async fn disabled_preview_resumes_after_credential_refresh() {
             .iter()
             .all(|r| r.state == "previewed" && r.error.is_none())
     );
+    let summary = h
+        .cli(&["subscription", "summary", "--workspace", SPACE], &[])
+        .await;
+    assert!(summary.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&summary.stdout).unwrap();
+    let entry = &summary["subscriptions"][0];
+    assert_eq!(entry["item_id"], key.item_id);
+    assert_eq!(entry["last_state"], "previewed");
+    assert_eq!(entry["last_run_at_ms"], runs.last().unwrap().started_at_ms);
+    assert!(entry["last_error"].is_null());
+    assert!(entry["last_diagnostic_label"].is_null());
     assert!(
         h.management
             .jobs(JobPage {

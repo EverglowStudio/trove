@@ -57,7 +57,7 @@ pub(super) async fn run(
                             if binding.start_on_submit {
                                 dispatch(&manager, &binding, Some(&record), &mut pending).await?;
                             }
-                            manager.job_receipt(&binding, &record)
+                            manager.job_receipt(&binding, &record).await
                         }.await;
                         let _ = reply.send(result);
                     }

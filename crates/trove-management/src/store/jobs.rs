@@ -272,6 +272,40 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn job_diagnostic(&self, id: &str) -> Result<Option<String>> {
+        Ok(binding::Entity::find_by_id(id.to_owned())
+            .select_only()
+            .column(binding::Column::DiagnosticLabel)
+            .into_tuple::<Option<String>>()
+            .one(&self.connection)
+            .await?
+            .flatten())
+    }
+
+    pub(crate) async fn set_job_diagnostic(&self, id: &str, label: Option<&str>) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            use super::entities::subscription_run;
+            binding::Entity::update_many()
+                .col_expr(binding::Column::DiagnosticLabel, Expr::val(label))
+                .filter(binding::Column::CommandId.eq(id))
+                .exec(&tx)
+                .await?;
+            subscription_run::Entity::update_many()
+                .col_expr(subscription_run::Column::DiagnosticLabel, Expr::val(label))
+                .filter(subscription_run::Column::CommandId.eq(id))
+                .exec(&tx)
+                .await?;
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await?;
+        if let Some(label) = label {
+            crate::error::remember_stored_label(label.to_owned())?;
+        }
+        Ok(())
+    }
+
     /// Page this product's file intents; external jobs share the weft-ingest
     /// namespace but have their own typed Management queries and receipts.
     pub(crate) async fn binding_ids(&self, after: &str, limit: u32) -> Result<Vec<String>> {

@@ -98,8 +98,8 @@ async fn assert_schema_version_boundary(url: &str) {
             .try_get::<i32>("", "schema_version")
             .unwrap()
     };
-    assert_eq!(version().await, 10);
-    for unsupported in [9, 11] {
+    assert_eq!(version().await, 11);
+    for unsupported in [10, 12] {
         let update = Query::update()
             .table(table.clone())
             .value(column.clone(), unsupported)
@@ -119,7 +119,7 @@ async fn assert_schema_version_boundary(url: &str) {
         ));
         assert_eq!(version().await, unsupported);
     }
-    let restore = Query::update().table(table).value(column, 10).to_owned();
+    let restore = Query::update().table(table).value(column, 11).to_owned();
     db.execute(&restore).await.unwrap();
     let retired = Table::alter()
         .table(Alias::new("trove_management_record"))

@@ -82,6 +82,7 @@ pub mod binding {
         pub output_hash: Option<String>,
         pub output_size: Option<i64>,
         pub release_phase: Option<String>,
+        pub diagnostic_label: Option<String>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -146,6 +147,7 @@ pub mod subscription_run {
         pub published: i64,
         pub failed: i64,
         pub error: Option<i32>,
+        pub diagnostic_label: Option<String>,
         pub previous_checkpoint: Vec<u8>,
         pub committed_checkpoint: Vec<u8>,
         pub compact_pending: bool,

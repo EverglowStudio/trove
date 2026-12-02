@@ -2,6 +2,93 @@ use super::*;
 use sea_orm::sea_query::{Alias, Asterisk, Func, Query, SelectStatement};
 
 impl ManagementStore {
+    /// ItemService queries already filter both endpoints. Supply their relation names
+    /// even when a workspace uses arbitrary graph relations without schema declarations.
+    pub(crate) async fn catalog_relations(
+        &self,
+        r: CatalogRelationsRequest,
+    ) -> Result<CatalogRelations> {
+        use sea_orm::sea_query::{Cond, JoinType, Order};
+        validate::text(&r.workspace, 256)?;
+        if !r.after.is_empty() {
+            validate::text(&r.after, 1024)?;
+        }
+        if r.source_item_ids.is_empty() || r.source_item_ids.len() > MAX_PAGE as usize {
+            return Err(Error::Invalid(
+                "a bounded page of source item IDs is required",
+            ));
+        }
+        let sources = r
+            .source_item_ids
+            .iter()
+            .map(|id| {
+                ::uuid::Uuid::parse_str(id)
+                    .map(|id| id.into_bytes().to_vec())
+                    .map_err(|_| Error::Invalid("source item UUID required"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let query = Query::select()
+            .distinct()
+            .column(("n", "name"))
+            .from_as("weft_item_space_key", "s")
+            .join_as(
+                JoinType::InnerJoin,
+                "weft_item",
+                "p",
+                Expr::col(("s", "space_id")).equals(("p", "space_id")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "weft_item_edge",
+                "e",
+                Cond::all()
+                    .add(Expr::col(("p", "space_id")).equals(("e", "space_id")))
+                    .add(Expr::col(("p", "local_id")).equals(("e", "parent_key"))),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "weft_item",
+                "c",
+                Expr::col(("e", "child_key")).equals(("c", "local_id")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "weft_item_name",
+                "n",
+                Cond::all()
+                    .add(Expr::col(("e", "space_id")).equals(("n", "space_id")))
+                    .add(Expr::col(("e", "relation_id")).equals(("n", "name_id"))),
+            )
+            .and_where(Expr::col(("s", "app_id")).eq("trove"))
+            .and_where(Expr::col(("s", "workspace_id")).eq(r.workspace))
+            .and_where(Expr::col(("p", "item_id")).is_in(sources))
+            .and_where(Expr::col(("p", "alive")).eq(true))
+            .and_where(Expr::col(("c", "alive")).eq(true))
+            .and_where(Expr::col(("e", "alive")).eq(true))
+            .and_where(Expr::col(("n", "name")).gt(r.after))
+            .order_by(("n", "name"), Order::Asc)
+            .limit(u64::from(MAX_PAGE) + 1)
+            .to_owned();
+        let mut names = self
+            .connection
+            .query_all(&query)
+            .await?
+            .into_iter()
+            .map(|row| row.try_get_by_index::<String>(0))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let next = if names.len() > MAX_PAGE as usize {
+            names.pop();
+            names.last().cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok(CatalogRelations {
+            names,
+            next,
+            ..Default::default()
+        })
+    }
+
     pub(crate) async fn credential_digests(
         &self,
         after: &str,

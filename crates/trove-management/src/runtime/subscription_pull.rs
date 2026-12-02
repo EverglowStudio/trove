@@ -421,6 +421,7 @@ impl Management {
                     }
                     Some(_) => return Err(Error::Invalid("invalid pull credential revision")),
                 };
+                let label = crate::error::publication_label(&kind);
                 jobs.fail(
                     &claim,
                     jobs::JobFailure {
@@ -430,6 +431,12 @@ impl Management {
                     },
                 )
                 .await?;
+                self.store
+                    .set_job_diagnostic(&proof.key.command_id, Some(label))
+                    .await?;
+                tracing::warn!(target: "trove::management", job_id = %proof.key.command_id,
+                    provider_id = %claim.snapshot().request.plugin_id, diagnostic_label = label,
+                    phase = crate::api::TaskPhase::Failed as i32, "subscription pull failed");
                 self.wake_subscription_scheduler();
             }
         }

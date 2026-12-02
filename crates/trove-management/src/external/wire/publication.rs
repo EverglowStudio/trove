@@ -184,6 +184,7 @@ impl From<j::PublicationReceipt> for a::PublicationReceipt {
 }
 impl From<j::JobFailure> for a::PublicationFailure {
     fn from(v: j::JobFailure) -> Self {
+        let diagnostic_label = Some(crate::error::publication_label(&v.kind).to_owned());
         let kind = match v.kind {
             j::FailureKind::Authentication => 1,
             j::FailureKind::Route => 2,
@@ -198,6 +199,7 @@ impl From<j::JobFailure> for a::PublicationFailure {
         };
         Self {
             kind: kind.into(),
+            diagnostic_label,
             operation: v.operation,
             detail: v.detail,
             ..Default::default()

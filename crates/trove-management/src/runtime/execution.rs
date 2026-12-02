@@ -174,6 +174,11 @@ impl Management {
             let log = super::operations::JobLog {
                 job_id: id.clone(),
                 provider_id: binding.request.plugin_id.clone(),
+                subscription_id: binding
+                    .request
+                    .incremental
+                    .as_ref()
+                    .map(|_| binding.source_id.clone()),
             };
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
@@ -196,6 +201,14 @@ impl Management {
                         let processing_cancel = control.cancel.clone();
                         let processing_shutdown = control.shutdown.clone();
                         let processing_store = store.clone();
+                        if previous
+                            .as_ref()
+                            .is_some_and(|(record, _)| record.state() == JobState::Failed)
+                        {
+                            store
+                                .set_job_diagnostic(&binding.request.key.command_id, None)
+                                .await?;
+                        }
                         let job = run(
                             store,
                             ingest,
@@ -242,7 +255,7 @@ impl Management {
                     "run_job",
                     &self.logging,
                     self.first_failure.clone(),
-                    Some(log),
+                    Some((log, self.store.clone())),
                 ),
                 cancel,
                 progress,

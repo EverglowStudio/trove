@@ -140,6 +140,7 @@ impl Worker {
         if manifest.plugin_id != provider_id || manifest.artifact != expected_artifact {
             return Err(Error::Conflict);
         }
+        crate::runtime::operations::bind_operation_provider(&manifest.plugin_id);
         if !manifest
             .capabilities
             .iter()

@@ -2,7 +2,7 @@
 use super::Error;
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, io,
     sync::{OnceLock, RwLock},
 };
@@ -33,6 +33,106 @@ pub(crate) fn unregister_provider_diagnostics(plugin_id: &str) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.remove(plugin_id);
+}
+
+fn label_syntax(label: &str) -> bool {
+    (1..=128).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._/-".contains(&b))
+}
+
+// These values originate only in typed writes to Management's private SQL tables.
+static STORED_LABELS: OnceLock<RwLock<BTreeSet<String>>> = OnceLock::new();
+
+pub(crate) fn remember_stored_label(label: String) -> super::Result<()> {
+    if !label_syntax(&label) {
+        return Err(Error::Schema);
+    }
+    STORED_LABELS
+        .get_or_init(Default::default)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(label);
+    Ok(())
+}
+
+pub(crate) fn publication_label(kind: &weft_ingest::jobs::FailureKind) -> &'static str {
+    use weft_ingest::jobs::FailureKind::*;
+    match kind {
+        Authentication => "publication/authentication",
+        Route => "publication/route",
+        Provider => "publication/provider",
+        Protocol => "publication/protocol",
+        SourceChanged => "publication/source_changed",
+        Disk => "publication/disk",
+        Database => "publication/database",
+        Item => "publication/item",
+        Capacity => "publication/capacity",
+        Worker => "publication/worker",
+    }
+}
+
+fn known_http_label(label: &str, prefix: &str) -> bool {
+    label
+        .strip_prefix(prefix)
+        .is_some_and(|s| matches!(s.as_bytes(), [b'_', b'5', b'0'..=b'9', b'0'..=b'9']))
+}
+
+pub(crate) fn validate_diagnostic_label(label: &str) -> Option<&str> {
+    if !label_syntax(label) {
+        return None;
+    }
+    if label
+        .strip_prefix("plugin.rpc/")
+        .or_else(|| label.strip_prefix("connect/"))
+        .is_some_and(|code| code.parse::<connectrpc::ErrorCode>().is_ok())
+        || matches!(
+            label,
+            "publication/authentication"
+                | "publication/route"
+                | "publication/provider"
+                | "publication/protocol"
+                | "publication/source_changed"
+                | "publication/disk"
+                | "publication/database"
+                | "publication/item"
+                | "publication/capacity"
+                | "publication/worker"
+                | "plugin.rpc/unavailable/browser.media_io"
+                | "plugin.rpc/unavailable/sdk.closing"
+                | "plugin.rpc/unavailable/host.progress_observation_ended"
+                | "plugin.rpc/unavailable/host.progress_terminal_missing"
+                | "plugin.rpc/aborted/sdk.instance_changed"
+                | "plugin.rpc/aborted/sdk.inactive_lease"
+                | "plugin.rpc/aborted/sdk.cancelled_invocation"
+                | "plugin.rpc/aborted/sdk.duplicate_attempt"
+                | "plugin.rpc/aborted/sdk.echo_mismatch"
+        )
+        || known_http_label(label, "plugin.rpc/unavailable/browser.media_http")
+    {
+        return Some(label);
+    }
+    if STORED_LABELS.get().is_some_and(|labels| {
+        labels
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(label)
+    }) {
+        return Some(label);
+    }
+    let registry = provider_diagnostics()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    registry
+        .values()
+        .flatten()
+        .any(|rule| {
+            rule.label == label
+                || rule.http_status.as_deref() == Some("5xx")
+                    && known_http_label(label, &rule.label)
+        })
+        .then_some(label)
 }
 
 struct Cause {
@@ -74,7 +174,14 @@ impl Cause {
         }
     }
 
-    fn plugin_rpc(error: &weft_plugin_sdk::ConnectError) -> Self {
+    fn plugin_rpc(error: &weft_plugin_sdk::ConnectError, plugin_id: Option<&str>) -> Self {
+        if let Some(id) = plugin_id {
+            return error
+                .message
+                .as_deref()
+                .and_then(|text| match_registered_rule(id, error.code, text))
+                .unwrap_or_else(|| Self::connect("plugin.rpc", error.code));
+        }
         if error.code == connectrpc::ErrorCode::Unavailable {
             match error.message.as_deref() {
                 Some("browser HTTP failed on the selected route") => {
@@ -124,11 +231,6 @@ impl Cause {
                 _ => {}
             }
         }
-        if let Some(message) = error.message.as_deref()
-            && let Some(matched) = match_registered_rule(error.code, message)
-        {
-            return matched;
-        }
         Self::connect("plugin.rpc", error.code)
     }
 
@@ -167,46 +269,48 @@ impl Cause {
     }
 }
 
-fn match_registered_rule(code: connectrpc::ErrorCode, message: &str) -> Option<Cause> {
+fn match_registered_rule(
+    plugin_id: &str,
+    code: connectrpc::ErrorCode,
+    message: &str,
+) -> Option<Cause> {
     let code_str = code.as_str();
     let map = provider_diagnostics()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for rules in map.values() {
-        for rule in rules {
-            if rule.code != code_str {
-                continue;
+    for rule in map.get(plugin_id)? {
+        if rule.code != code_str {
+            continue;
+        }
+        if let Some(exact) = &rule.message_exact {
+            if message == exact {
+                return Some(Cause::owned(rule.label.clone()));
             }
-            if let Some(exact) = &rule.message_exact {
-                if message == exact {
-                    return Some(Cause::owned(rule.label.clone()));
+            continue;
+        }
+        if let Some(prefix) = &rule.message_prefix
+            && let Some(rest) = message.strip_prefix(prefix)
+        {
+            match rule.http_status.as_deref() {
+                Some("5xx") => {
+                    if let [b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = rest.as_bytes() {
+                        return Some(Cause {
+                            http_status: Some(
+                                500 + u16::from(*tens - b'0') * 10 + u16::from(*ones - b'0'),
+                            ),
+                            ..Cause::owned(rule.label.clone())
+                        });
+                    }
                 }
-                continue;
-            }
-            if let Some(prefix) = &rule.message_prefix
-                && let Some(rest) = message.strip_prefix(prefix)
-            {
-                match rule.http_status.as_deref() {
-                    Some("5xx") => {
-                        if let [b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = rest.as_bytes() {
-                            return Some(Cause {
-                                http_status: Some(
-                                    500 + u16::from(*tens - b'0') * 10 + u16::from(*ones - b'0'),
-                                ),
-                                ..Cause::owned(rule.label.clone())
-                            });
-                        }
-                    }
-                    Some("any") => {
-                        if matches!(rest.as_bytes(), [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) {
-                            return Some(Cause::owned(rule.label.clone()));
-                        }
-                    }
-                    None => {
+                Some("any") => {
+                    if matches!(rest.as_bytes(), [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) {
                         return Some(Cause::owned(rule.label.clone()));
                     }
-                    Some(_) => {}
                 }
+                None => {
+                    return Some(Cause::owned(rule.label.clone()));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -261,7 +365,7 @@ enum Step<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn step(self) -> Step<'a> {
+    fn step(self, plugin_id: Option<&str>) -> Step<'a> {
         use Step::{Label, Leaf, Next, Pair};
         match self {
             Self::Leaf(cause) => Leaf(cause),
@@ -390,7 +494,7 @@ impl<'a> Node<'a> {
                     E::Identity => Leaf(Cause::plain("plugin.identity")),
                     E::Crashed(_) => Leaf(Cause::plain("plugin.crashed")),
                     E::Protocol(error) => Leaf(Cause::connect("plugin.protocol", error.code)),
-                    E::Rpc(error) => Leaf(Cause::plugin_rpc(error)),
+                    E::Rpc(error) => Leaf(Cause::plugin_rpc(error, plugin_id)),
                     E::Cleanup(error) => Pair(
                         Self::Leaf(Cause::plain("plugin.cleanup")),
                         "plugin.cleanup",
@@ -559,7 +663,11 @@ impl<'a> Node<'a> {
 }
 
 pub(super) fn project(error: &Error) -> Diagnostic {
-    Diagnostic::project(Node::Management(error), |node| match node.step() {
+    project_for(error, None)
+}
+
+pub(super) fn project_for(error: &Error, plugin_id: Option<&str>) -> Diagnostic {
+    Diagnostic::project(Node::Management(error), |node| match node.step(plugin_id) {
         Step::Leaf(cause) => SharedStep::Leaf(cause.to_string().into()),
         Step::Next(next) => SharedStep::Next(next),
         Step::Label(stage, state, next) => {
@@ -1368,6 +1476,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_the_bound_manifest_can_classify_a_provider_message() {
+        let a = "synthetic.provider-a";
+        let b = "synthetic.provider-b";
+        for (id, label) in [(a, "synthetic.first"), (b, "synthetic.second")] {
+            register_provider_diagnostics(
+                id,
+                vec![ProviderDiagnosticRule {
+                    code: "failed_precondition".into(),
+                    message_exact: Some("identical private detail".into()),
+                    message_prefix: None,
+                    label: label.into(),
+                    http_status: None,
+                }],
+            );
+        }
+        let error = Error::Plugin(weft_plugin_host::Error::Rpc(Arc::new(
+            weft_plugin_sdk::ConnectError::failed_precondition("identical private detail"),
+        )));
+        for (id, label) in [
+            (Some(a), "synthetic.first"),
+            (Some(b), "synthetic.second"),
+            (
+                Some("synthetic.unregistered"),
+                "plugin.rpc/failed_precondition",
+            ),
+            (None, "plugin.rpc/failed_precondition"),
+        ] {
+            assert_eq!(project_for(&error, id).primary, label);
+        }
+        for bad in [
+            "",
+            "unknown.slug",
+            "http://synthetic.invalid",
+            "secret?param",
+            "bad=token",
+            "UPPER",
+            &"a".repeat(129),
+        ] {
+            assert_eq!(validate_diagnostic_label(bad), None);
+        }
+        unregister_provider_diagnostics(a);
+        unregister_provider_diagnostics(b);
+    }
+
     #[tokio::test]
     async fn manifest_registered_diagnostic_rules_match_exact_and_prefix_and_clear_on_unregister() {
         let plugin_id = "trove.synthetic-diag-test";
@@ -1398,6 +1551,16 @@ mod tests {
             ],
         );
 
+        let emit = |error| {
+            crate::runtime::operations::JOB_LOG.scope(
+                crate::runtime::operations::JobLog {
+                    job_id: uuid::Uuid::now_v7().to_string(),
+                    subscription_id: None,
+                    provider_id: plugin_id.into(),
+                },
+                emit(error),
+            )
+        };
         let exact = Arc::new(weft_plugin_sdk::ConnectError::unauthenticated(
             "Synthetic session expired",
         ));

@@ -40,14 +40,15 @@ impl Rpc {
         operation: &'static str,
         future: impl Future<Output = Result<T>>,
     ) -> ServiceResult<T> {
-        async move {
-            future
-                .await
-                .map(Response::new)
-                .map_err(|e| Failure::record(e, operation).connect_error())
-        }
-        .with_subscriber(self.management.dispatch())
-        .await
+        crate::runtime::operations::OPERATION_PROVIDER
+            .scope(Default::default(), async move {
+                future
+                    .await
+                    .map(Response::new)
+                    .map_err(|e| Failure::record(e, operation).connect_error())
+            })
+            .with_subscriber(self.management.dispatch())
+            .await
     }
 }
 macro_rules! unary {
@@ -120,6 +121,12 @@ impl ManagementService for Rpc {
         |m: Arc<Management>, r| async move { m.ensure_subscription(r).await }
     );
     unary!(
+        set_subscription_enabled,
+        SetSubscriptionEnabledRequest,
+        SubscriptionEntry,
+        |m: Arc<Management>, r| async move { m.set_subscription_enabled(r).await }
+    );
+    unary!(
         update_subscription,
         UpdateSubscriptionRequest,
         SubscriptionEntry,
@@ -130,6 +137,12 @@ impl ManagementService for Rpc {
         SubscriptionKey,
         SubscriptionEntry,
         |m: Arc<Management>, r| async move { m.get_subscription(r).await }
+    );
+    unary!(
+        list_catalog_relations,
+        CatalogRelationsRequest,
+        CatalogRelations,
+        |m: Arc<Management>, r| async move { m.store.catalog_relations(r).await }
     );
     unary!(
         list_subscriptions,

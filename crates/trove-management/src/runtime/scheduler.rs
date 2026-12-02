@@ -45,13 +45,13 @@ fn release_replaced_commands(
 
 struct BlockedCommand {
     command_id: String,
-    pending_status: Option<i32>,
+    pending_status: Option<(i32, String)>,
 }
 
 impl BlockedCommand {
     async fn record_pending_status(&mut self, store: &ManagementStore) {
-        if let Some(code) = self.pending_status {
-            match record_projection_error(store, &self.command_id, code).await {
+        if let Some((code, label)) = self.pending_status.as_ref() {
+            match record_projection_error(store, &self.command_id, *code, label).await {
                 Ok(()) => self.pending_status = None,
                 Err(error) => {
                     Failure::record(error, "record_projection_error");
@@ -61,10 +61,23 @@ impl BlockedCommand {
     }
 }
 
-async fn record_projection_error(store: &ManagementStore, command: &str, code: i32) -> Result<()> {
+async fn record_projection_error(
+    store: &ManagementStore,
+    command: &str,
+    code: i32,
+    label: &str,
+) -> Result<()> {
     runs::Entity::update_many()
         .col_expr(runs::Column::State, Expr::val("projecting"))
         .col_expr(runs::Column::Error, Expr::val(code))
+        .col_expr(
+            runs::Column::DiagnosticLabel,
+            sea_orm::sea_query::Func::coalesce([
+                Expr::col(runs::Column::DiagnosticLabel),
+                Expr::val(label),
+            ])
+            .into(),
+        )
         .col_expr(runs::Column::Failed, Expr::val(1i64))
         .filter(runs::Column::CommandId.eq(command))
         .filter(runs::Column::FinishedAtMs.is_null())
@@ -400,11 +413,21 @@ impl Management {
                     skipped,
                     published: 0,
                     files: Default::default(),
+                    diagnostic_label: None,
                     error: None,
                     paused_credential_revision: None,
                 },
                 Err(e) if self.stop.is_cancelled() => return Err(e),
-                Err(e) => failure_outcome(subscription_error_code(&e), None),
+                Err(e) => {
+                    let code = subscription_error_code(&e);
+                    let job = operations::JobLog {
+                        job_id: run.command_id.clone(),
+                        subscription_id: Some(id.into()),
+                        provider_id: item.subscription.source_provider.clone(),
+                    };
+                    let (_, label) = Failure::record_for(e, "subscription_preview", Some(&job));
+                    failure_outcome(code, label)
+                }
             }
         } else {
             let mut record = self.ingest.jobs().query(&key).await?;
@@ -481,16 +504,23 @@ impl Management {
                 let status_changed = run.state != "projecting" || run.error != Some(code);
                 let mut blocked = invalid_envelope.then(|| BlockedCommand {
                     command_id: run.command_id.clone(),
-                    pending_status: status_changed.then_some(code),
+                    pending_status: None,
                 });
                 if status_changed {
+                    let log = operations::JobLog {
+                        job_id: run.command_id.clone(),
+                        subscription_id: Some(id.into()),
+                        provider_id: item.subscription.source_provider.clone(),
+                    };
+                    let (event, label) =
+                        Failure::record_for(error, "subscription_projection", Some(&log));
                     if let Some(blocked) = &mut blocked {
+                        blocked.pending_status = Some((code, label.clone()));
                         blocked.record_pending_status(&self.store).await;
                     } else {
-                        record_projection_error(&self.store, &run.command_id, code).await?;
+                        record_projection_error(&self.store, &run.command_id, code, &label).await?;
                     }
-                    let failure = Failure::record(error, "subscription_projection");
-                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%failure.id,error_code=projection_code.grpc_code(),phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
+                    tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%event.id,error_code=projection_code.grpc_code(),diagnostic_label=%label,phase=TaskPhase::Publish as i32,"subscription projection awaits retry");
                 }
                 return Ok(blocked);
             }
@@ -518,6 +548,10 @@ impl Management {
                 skipped,
                 published,
                 files,
+                diagnostic_label: job
+                    .failure
+                    .as_ref()
+                    .map(|f| crate::error::publication_label(&f.kind).to_owned()),
                 error: if state == "paused" { None } else { failure },
                 paused_credential_revision: job
                     .failure
@@ -588,7 +622,7 @@ pub(super) fn subscription_error_code(error: &Error) -> connectrpc::ErrorCode {
     }
 }
 
-fn failure_outcome(code: connectrpc::ErrorCode, credentials: Option<i64>) -> RunOutcome {
+fn failure_outcome(code: connectrpc::ErrorCode, label: String) -> RunOutcome {
     RunOutcome {
         state: if code == connectrpc::ErrorCode::Canceled {
             "cancelled"
@@ -600,7 +634,8 @@ fn failure_outcome(code: connectrpc::ErrorCode, credentials: Option<i64>) -> Run
         published: 0,
         files: Default::default(),
         error: Some(code),
-        paused_credential_revision: credentials,
+        diagnostic_label: Some(label),
+        paused_credential_revision: None,
     }
 }
 

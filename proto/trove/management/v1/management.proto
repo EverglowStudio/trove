@@ -25,6 +25,10 @@ message Source {
 message SubscriptionKey { string workspace_id = 1; string item_id = 2; }
 message EnsureSubscriptionRequest { string command_id = 1; string workspace_id = 2; bytes draft_json = 3; }
 message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key = 2; bytes config_json = 3; }
+message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey key = 2; bool enabled = 3; }
+// ItemService scopes edge reads by relation. Discover live outgoing names for a bounded page of sources.
+message CatalogRelationsRequest { string workspace = 1; string after = 2; repeated string source_item_ids = 3; }
+message CatalogRelations { repeated string names = 1; string next = 2; }
 message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
 message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; }
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
@@ -50,12 +54,13 @@ message PutSubscriptionBackfillRequest {
 message SeedSubscriptionRuntimeRequest {
   SubscriptionKey key = 1; bytes checkpoint = 2; repeated string retry_keys = 3; repeated string skip_keys = 4;
 }
-message SubscriptionHistoryRequest { SubscriptionKey key = 1; string after = 2; uint32 limit = 3; }
+message SubscriptionHistoryRequest { SubscriptionKey key = 1; string after = 2; uint32 limit = 3; bool newest_first = 4; }
 message SubscriptionRun {
   string command_id = 1; int64 started_at_ms = 2; optional int64 finished_at_ms = 3;
   optional string window_id = 4; string state = 5;
   uint64 discovered = 6; uint64 skipped = 7; uint64 published = 8; uint64 failed = 9;
   optional TaskErrorCode error = 10; bytes previous_checkpoint = 11; bytes committed_checkpoint = 12;
+  optional string diagnostic_label = 13;
 }
 message SubscriptionHistory { repeated SubscriptionRun runs = 1; string next = 2; }
 
@@ -566,6 +571,7 @@ message HostLogEntry {
   optional TaskErrorCode error_code = 9;
   optional TaskPhase phase = 10;
   optional uint64 received_bytes = 11;
+  optional string diagnostic_label = 12;
 }
 message LogPage { repeated HostLogEntry entries = 1; string next = 2; }
 
@@ -585,6 +591,7 @@ message SubscriptionRunDigest {
   bool paused_for_credentials = 6;
   uint64 backfill_pending = 7;
   uint64 backfill_completed = 8;
+  optional string last_diagnostic_label = 9;
 }
 message CredentialDigest {
   string account_id = 1;
@@ -678,8 +685,10 @@ service ManagementService {
   rpc PublishOperation(ExternalPublish) returns (ExternalReceipt);
 
   rpc EnsureSubscription(EnsureSubscriptionRequest) returns (SubscriptionEntry);
+  rpc SetSubscriptionEnabled(SetSubscriptionEnabledRequest) returns (SubscriptionEntry);
   rpc UpdateSubscription(UpdateSubscriptionRequest) returns (SubscriptionEntry);
   rpc GetSubscription(SubscriptionKey) returns (SubscriptionEntry);
+  rpc ListCatalogRelations(CatalogRelationsRequest) returns (CatalogRelations);
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (SubscriptionEntries);
   rpc PutSubscriptionBackfill(PutSubscriptionBackfillRequest) returns (SubscriptionEntry);
   rpc SeedSubscriptionRuntime(SeedSubscriptionRuntimeRequest) returns (SubscriptionEntry);
@@ -902,7 +911,7 @@ message PublicationSubmitJob {
 }
 enum PublicationJobState { PUBLICATION_JOB_STATE_UNSPECIFIED = 0; PUBLICATION_JOB_STATE_PENDING = 1; PUBLICATION_JOB_STATE_RUNNING = 2; PUBLICATION_JOB_STATE_PAUSED = 3; PUBLICATION_JOB_STATE_COMPLETED = 4; PUBLICATION_JOB_STATE_CANCELLED = 5; PUBLICATION_JOB_STATE_FAILED = 6; }
 enum PublicationFailureKind { PUBLICATION_FAILURE_KIND_UNSPECIFIED = 0; PUBLICATION_FAILURE_KIND_AUTHENTICATION = 1; PUBLICATION_FAILURE_KIND_ROUTE = 2; PUBLICATION_FAILURE_KIND_PROVIDER = 3; PUBLICATION_FAILURE_KIND_PROTOCOL = 4; PUBLICATION_FAILURE_KIND_SOURCE_CHANGED = 5; PUBLICATION_FAILURE_KIND_DISK = 6; PUBLICATION_FAILURE_KIND_DATABASE = 7; PUBLICATION_FAILURE_KIND_ITEM = 8; PUBLICATION_FAILURE_KIND_CAPACITY = 9; PUBLICATION_FAILURE_KIND_WORKER = 10; }
-message PublicationFailure { PublicationFailureKind kind = 1; string operation = 2; string detail = 3; }
+message PublicationFailure { PublicationFailureKind kind = 1; string operation = 2; string detail = 3; optional string diagnostic_label = 4; }
 message PublicationSnapshot {
   PublicationSubmitJob request = 1; string request_digest = 2; PublicationJobState state = 3; uint64 attempt = 4;
   optional string worker_id = 5; optional int64 lease_until_ms = 6; uint64 revision = 7; optional string root_target = 8;

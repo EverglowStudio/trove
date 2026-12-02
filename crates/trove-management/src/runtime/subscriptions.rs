@@ -137,6 +137,28 @@ impl Management {
         Ok(entry)
     }
 
+    pub async fn set_subscription_enabled(
+        &self,
+        r: SetSubscriptionEnabledRequest,
+    ) -> Result<SubscriptionEntry> {
+        store::uuid(&r.command_id)?;
+        let key = r
+            .key
+            .into_option()
+            .ok_or(Error::Invalid("subscription key required"))?;
+        validate_key(&key)?;
+        let library = self.store.library(&key.workspace_id)?;
+        let _gate = self.store.subscription_gate.lock().await;
+        let item = library
+            .catalog()
+            .set_subscription_enabled(r.command_id, key.item_id, r.enabled)
+            .await
+            .map_err(catalog_error)?;
+        let entry = self.subscription_receipt(&library, item).await?;
+        self.wake_subscription_scheduler();
+        Ok(entry)
+    }
+
     pub async fn get_subscription(&self, key: SubscriptionKey) -> Result<SubscriptionEntry> {
         validate_key(&key)?;
         let library = self.store.library(&key.workspace_id)?;
@@ -263,7 +285,7 @@ impl Management {
             .as_option()
             .ok_or(Error::Invalid("subscription key required"))?;
         self.store
-            .subscription_history(key, &r.after, r.limit)
+            .subscription_history(key, &r.after, r.limit, r.newest_first)
             .await
     }
 }

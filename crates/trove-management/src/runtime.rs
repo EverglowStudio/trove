@@ -73,31 +73,62 @@ fn owned_with_job<T: Clone + Send + Sync + 'static>(
     operation: &'static str,
     logging: &Logging,
     first_failure: Arc<Mutex<Option<Failure>>>,
-    job: Option<operations::JobLog>,
+    job: Option<(operations::JobLog, ManagementStore)>,
 ) -> Completion<T> {
     use tracing::instrument::WithSubscriber;
+    let scope = job.as_ref().map(|(job, _)| job.clone());
     let retain = move |error: Error| {
-        let failure = Failure::record(error, operation);
-        let mut first = first_failure.lock().expect("management failure");
-        if first.is_none() && !storage_exhausted(&failure.cause) {
-            *first = Some(failure.clone());
+        let job = job.clone();
+        let first_failure = first_failure.clone();
+        async move {
+            let (mut failure, label) =
+                Failure::record_for(error, operation, job.as_ref().map(|(job, _)| job));
+            if let Some((job, store)) = &job
+                && let Err(cleanup) = store.set_job_diagnostic(&job.job_id, Some(&label)).await
+            {
+                failure = Failure::record(
+                    Error::Cleanup {
+                        cause: Arc::new(failure.cause),
+                        cleanup: Arc::new(cleanup),
+                    },
+                    "persist_job_diagnostic",
+                );
+            }
+            let mut first = first_failure.lock().expect("management failure");
+            if first.is_none() && !storage_exhausted(&failure.cause) {
+                *first = Some(failure.clone());
+            }
+            failure
         }
-        failure
     };
     let task_retain = retain.clone();
     let task = tokio::spawn(
         async move {
-            let work = async move { work.await.map_err(task_retain) };
-            match job {
+            let work = async move {
+                match work.await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(task_retain(error).await),
+                }
+            };
+            match scope {
                 Some(job) => operations::JOB_LOG.scope(job, work).await,
-                None => work.await,
+                None => {
+                    operations::OPERATION_PROVIDER
+                        .scope(Default::default(), work)
+                        .await
+                }
             }
         }
         .with_subscriber(logging.dispatch()),
     );
     Owned::observe(
-        async move { task.await.map_err(|error| retain(error.into()))? }
-            .with_subscriber(logging.dispatch()),
+        async move {
+            match task.await {
+                Ok(result) => result,
+                Err(error) => Err(retain(error.into()).await),
+            }
+        }
+        .with_subscriber(logging.dispatch()),
         completion_lost,
     )
 }
@@ -428,11 +459,19 @@ impl Management {
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         let binding = self.store.binding(command_id).await?;
         let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
-        self.job_receipt(&binding, &snapshot)
+        self.job_receipt(&binding, &snapshot).await
     }
 
-    fn job_receipt(&self, binding: &Binding, snapshot: &JobRecord) -> Result<Job> {
+    async fn job_receipt(&self, binding: &Binding, snapshot: &JobRecord) -> Result<Job> {
         let mut value = job_wire(binding, snapshot)?;
+        if let Some(failure) = value.failure.as_option_mut()
+            && let Some(label) = self
+                .store
+                .job_diagnostic(&binding.request.key.command_id)
+                .await?
+        {
+            failure.diagnostic_label = Some(label);
+        }
         if let Some(execution) = self
             .admission
             .lock()
@@ -465,7 +504,7 @@ impl Management {
                 Err(weft_ingest::jobs::JobError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            jobs.push(job_wire(&binding, &record)?);
+            jobs.push(self.job_receipt(&binding, &record).await?);
         }
         Ok(Jobs {
             jobs,
@@ -528,6 +567,7 @@ impl Management {
             return Err(Error::Invalid("absolute local root required"));
         }
         let plugin = self.plugin("weft.local-import").await?;
+        operations::bind_operation_provider(&plugin.manifest().plugin_id);
         let attempt = weft_plugin_host::Attempt::new(request.command_id.clone(), 1)?;
         let context = serde_json::to_vec(&serde_json::json!({"root": request.root}))
             .map_err(|_| Error::Invalid("local root"))?;

@@ -331,6 +331,7 @@ fn current_job_diagnostics_remain_private_while_status_and_error_id_survive() {
         kind: 1.into(),
         operation: "private-operation".into(),
         detail: "private-provider-response".into(),
+        diagnostic_label: Some("plugin.rpc/unauthenticated/synthetic.private".into()),
         ..Default::default()
     })
     .into();

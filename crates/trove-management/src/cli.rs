@@ -58,10 +58,28 @@ impl Cli {
                 "private sync reads its local management_socket from private input",
             ));
         }
-        if !sync && !cli.connection.specified() {
+        if cli.connection.socket.is_none()
+            && cli.connection.specified()
+            && matches!(&cli.command, Command::Catalog(args) if !args.remote_readable())
+        {
+            return Err(
+                Self::command().error(ErrorKind::ArgumentConflict, connection::LOCAL_ONLY_MESSAGE)
+            );
+        }
+        cli.connection.validate().map_err(|message| {
+            Self::command().error(ErrorKind::MissingRequiredArgument, message)
+        })?;
+        let profile_command = matches!(cli.command, Command::Profile(_));
+        if profile_command && cli.connection.specified() {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "profile list/check reads its named configuration",
+            ));
+        }
+        if !sync && !profile_command && !cli.connection.specified() {
             return Err(Self::command().error(
                 ErrorKind::MissingRequiredArgument,
-                "one of --socket or --remote is required",
+                "one of --socket, --remote or --profile is required",
             ));
         }
         Ok(cli)
@@ -70,6 +88,8 @@ impl Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(subcommand, about = "列出或验证本机的远程连接配置")]
+    Profile(connection::ProfileCommand),
     #[command(about = "分页读取订阅、凭据、负载、线路与存储摘要")]
     StatusDigest(operations::DigestArgs),
     #[command(subcommand, about = "管理 Catalog 订阅、回填窗口与节点运行记录")]
@@ -592,7 +612,20 @@ fn report_failure(error: &Failure) {
         }
     }
 }
-async fn run(cli: Cli) -> Result<(), Failure> {
+fn workspace(value: Option<String>, default: Option<String>) -> Result<String, Failure> {
+    value
+        .or(default)
+        .filter(|v| !v.is_empty())
+        .ok_or(Failure::Local(
+            "缺少 --workspace 或 profile.default_workspace",
+        ))
+}
+
+async fn run(mut cli: Cli) -> Result<(), Failure> {
+    if let Command::Profile(command) = cli.command {
+        return cli.connection.profile_command(command).await;
+    }
+    let workspace = cli.connection.resolve()?;
     match cli.command {
         Command::Credential(CredentialCommand::Private(PrivateCredentialCommand::Sync {
             input,
@@ -600,9 +633,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         })) => private_pull::run(input.as_deref(), watch)
             .await
             .map_err(Failure::Sync),
-        Command::Catalog(args) => {
-            catalog::run(cli.connection.local_socket()?.to_owned(), args).await
-        }
+        Command::Catalog(args) => catalog::run(&cli.connection, args, workspace).await,
         Command::Credential(CredentialCommand::Browser {
             account_id,
             extension_origin,
@@ -641,7 +672,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         }
         command => {
             if let Some(socket) = cli.connection.socket.as_deref() {
-                return run_management(rpc::connect(socket).await?, command).await;
+                return run_management(rpc::connect(socket).await?, command, workspace).await;
             }
             if matches!(
                 command,
@@ -649,7 +680,10 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             ) {
                 return Err(connection::LOCAL_ONLY);
             }
-            run_management(cli.connection.remote_client()?, command).await
+            let (library, client) = cli.connection.remote_clients()?;
+            let result = run_management(client, command, workspace).await;
+            library.close().await;
+            result
         }
     }
 }
@@ -657,6 +691,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
 async fn run_management<T>(
     client: ManagementServiceClient<T>,
     command: Command,
+    workspace: Option<String>,
 ) -> Result<(), Failure>
 where
     T: ClientTransport<ResponseBody: Body<Error: std::fmt::Display> + Unpin>,
@@ -673,7 +708,7 @@ where
     }
     match command {
         Command::StatusDigest(args) => call!(get_status_digest, args.into()),
-        Command::Subscription(command) => subscriptions::run(&client, command).await,
+        Command::Subscription(command) => subscriptions::run(&client, command, workspace).await,
         Command::Logs(LogCommand::Query { filters, limit }) => {
             let (filter, after) = filters.into_filter_and_cursor();
             call!(
@@ -688,6 +723,7 @@ where
         }
         Command::Logs(LogCommand::Tail(filters)) => operations::tail(&client, filters).await,
         Command::Catalog(_)
+        | Command::Profile(_)
         | Command::Credential(
             CredentialCommand::Browser { .. } | CredentialCommand::BrowserManual { .. },
         ) => Err(connection::LOCAL_ONLY),

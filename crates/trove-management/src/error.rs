@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 mod diagnostic;
 
-pub(crate) use diagnostic::{register_provider_diagnostics, unregister_provider_diagnostics};
+pub(crate) use diagnostic::{
+    publication_label, register_provider_diagnostics, remember_stored_label,
+    unregister_provider_diagnostics, validate_diagnostic_label,
+};
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
@@ -284,15 +287,41 @@ pub struct Failure {
 }
 impl Failure {
     pub(crate) fn record(cause: Error, operation: &'static str) -> Self {
+        Self::record_for(
+            cause,
+            operation,
+            crate::runtime::operations::JobLog::current().as_ref(),
+        )
+        .0
+    }
+
+    pub(crate) fn record_for(
+        cause: Error,
+        operation: &'static str,
+        job: Option<&crate::runtime::operations::JobLog>,
+    ) -> (Self, String) {
         let id = weft_host_logging::ErrorId::new().to_string();
-        let diagnostic = diagnostic::project(&cause);
-        let job = crate::runtime::operations::JobLog::current();
+        let provider = crate::runtime::operations::OPERATION_PROVIDER
+            .try_with(|id| id.get().cloned())
+            .ok()
+            .flatten();
+        let provider = job.map(|j| j.provider_id.as_str()).or(provider.as_deref());
+        let diagnostic = diagnostic::project_for(&cause, provider);
+        let label = match diagnostic.primary.as_str() {
+            "plugin.timeout" | "plugin.remote_timeout/deadline_exceeded" => {
+                "plugin.rpc/deadline_exceeded".to_owned()
+            }
+            primary => validate_diagnostic_label(primary)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("connect/{}", cause.code().as_str())),
+        };
         tracing::error!(target: "trove::management", error_id = %id, error_code = cause.code().grpc_code(),
-            job_id = job.as_ref().map(|j| j.job_id.as_str()), provider_id = job.as_ref().map(|j| j.provider_id.as_str()),
-            phase = job.as_ref().map(|_| crate::api::TaskPhase::Failed as i32), operation,
-            error = diagnostic.primary.as_str(), cleanup_error = diagnostic.cleanup.as_str(),
+            job_id = job.map(|j| j.job_id.as_str()), provider_id = provider,
+            subscription_id = job.and_then(|j| j.subscription_id.as_deref()),
+            phase = job.map(|_| crate::api::TaskPhase::Failed as i32), operation,
+            diagnostic_label = label.as_str(), error = diagnostic.primary.as_str(), cleanup_error = diagnostic.cleanup.as_str(),
             diagnostic_truncated = diagnostic.truncated, "management operation failed");
-        Self { id, cause }
+        (Self { id, cause }, label)
     }
     pub fn connect_error(&self) -> connectrpc::ConnectError {
         connectrpc::ConnectError::new(self.cause.code(), self.to_string())

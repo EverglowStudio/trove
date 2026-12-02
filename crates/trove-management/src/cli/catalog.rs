@@ -1,18 +1,22 @@
-use super::{Failure, output, stdin_bytes, stdin_json};
+use super::{Failure, connection::Connection, output, stdin_bytes, stdin_json};
 use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use trove_core::library::{
     ItemMutation, ItemQuery, ItemRef, Library,
     catalog::{Assertion, ExternalId, Record},
     views::{ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewRef},
 };
-use trove_management::{api::Empty, provider_views_from_plugins, rpc};
+use trove_management::{
+    api::{CatalogRelationsRequest, Empty, ManagementServiceClient},
+    provider_views_from_plugins,
+};
 use weft_core::client::Client;
+use weft_core::transport::Transport;
 
 #[derive(Args)]
 pub(super) struct CatalogArgs {
-    #[arg(long, help = "库的 workspace ID")]
-    workspace: String,
+    #[arg(long, global = true, help = "库的 workspace ID")]
+    workspace: Option<String>,
     #[arg(long, help = "可选 management.sock 路径，用于发现已注册插件的视图定义")]
     management_socket: Option<PathBuf>,
     #[command(subcommand)]
@@ -31,6 +35,10 @@ struct Page {
 enum CatalogCommand {
     #[command(about = "列出版本化的内置派生视图定义")]
     Views,
+    Stats {
+        #[arg(long, visible_alias = "limit", default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(1..))]
+        max_items: u32,
+    },
     #[command(about = "打开视图并返回稳定根 key 和当前 generation")]
     ViewOpen {
         view_id: String,
@@ -131,101 +139,155 @@ fn stdin_query() -> Result<ItemQuery, Failure> {
         .map_err(|_| Failure::Local("stdin 必须为包含 scope/predicate/order 的严格 ItemQuery JSON"))
 }
 
-pub(super) async fn run(socket: PathBuf, args: CatalogArgs) -> Result<(), Failure> {
-    let socket_str = socket
-        .to_str()
-        .ok_or(Failure::Local("socket 路径必须是 UTF-8"))?;
-    let client = Client::unix(socket_str)?;
-    let library = Library::new(client.clone(), args.workspace);
-    let result = execute(
-        &socket,
-        args.management_socket.as_deref(),
-        &library,
-        args.command,
-    )
+impl CatalogArgs {
+    pub(super) fn remote_readable(&self) -> bool {
+        match self.command {
+            CatalogCommand::Views
+            | CatalogCommand::ViewOpen { .. }
+            | CatalogCommand::ViewPage
+            | CatalogCommand::ViewLookup
+            | CatalogCommand::Get { .. }
+            | CatalogCommand::Lookup { .. }
+            | CatalogCommand::AuthorWorks { .. }
+            | CatalogCommand::TagWorks { .. }
+            | CatalogCommand::Works { .. }
+            | CatalogCommand::Query { .. }
+            | CatalogCommand::Issues { .. }
+            | CatalogCommand::Stats { .. } => true,
+            CatalogCommand::Init
+            | CatalogCommand::Create { .. }
+            | CatalogCommand::Link { .. }
+            | CatalogCommand::Delete { .. }
+            | CatalogCommand::Restore { .. }
+            | CatalogCommand::Unlink { .. }
+            | CatalogCommand::RestoreEdge { .. } => false,
+        }
+    }
+}
+
+type ManagementClient = ManagementServiceClient<Transport>;
+
+fn local_client(socket: &std::path::Path) -> Result<Client, Failure> {
+    Ok(Client::unix(
+        socket
+            .to_str()
+            .ok_or(Failure::Local("socket 路径必须是 UTF-8"))?,
+    )?)
+}
+
+fn local_management(socket: &std::path::Path) -> Result<ManagementClient, Failure> {
+    let (transport, config) = local_client(socket)?
+        .connection()
+        .ok_or(Failure::Local("management socket 无效"))?;
+    Ok(ManagementServiceClient::new(
+        transport,
+        config
+            .with_default_max_message_size(trove_management::rpc::MAX_CONTROL_BYTES * 2)
+            .with_default_element_memory_limit(trove_management::rpc::MAX_CONTROL_BYTES * 4),
+    ))
+}
+
+async fn management_read<T>(
+    first: &ManagementClient,
+    implicit_socket: Option<&Path>,
+    read: impl AsyncFn(&ManagementClient) -> Result<T, connectrpc::ConnectError>,
+) -> Result<Option<T>, Failure> {
+    match (read(first).await, implicit_socket) {
+        (Ok(value), _) => Ok(Some(value)),
+        (Err(error), Some(socket)) if error.code == connectrpc::ErrorCode::Unimplemented => {
+            let sibling = socket.parent().map(|dir| dir.join("management.sock"));
+            match sibling.filter(|path| path != socket && path.exists()) {
+                Some(path) => Ok(Some(read(&local_management(&path)?).await?)),
+                None => Ok(None),
+            }
+        }
+        (Err(error), _) => Err(error.into()),
+    }
+}
+
+pub(super) async fn run(
+    connection: &Connection,
+    args: CatalogArgs,
+    default: Option<String>,
+) -> Result<(), Failure> {
+    let workspace = super::workspace(args.workspace, default)?;
+    let (client, management) = if let Some(socket) = &connection.socket {
+        (local_client(socket)?, None)
+    } else {
+        let (client, management) = connection.remote_clients()?;
+        (client, Some(management))
+    };
+    let library = Library::new(client.clone(), workspace);
+    let result = async {
+        let mut specs = Vec::new();
+        if matches!(
+            args.command,
+            CatalogCommand::Views
+                | CatalogCommand::ViewOpen { .. }
+                | CatalogCommand::ViewPage
+                | CatalogCommand::ViewLookup
+                | CatalogCommand::Stats { .. }
+        ) {
+            let control = match management {
+                Some(remote) => remote,
+                None => local_management(
+                    args.management_socket
+                        .as_deref()
+                        .unwrap_or(connection.local_socket()?),
+                )?,
+            };
+            let implicit_socket = connection
+                .socket
+                .as_deref()
+                .filter(|_| args.management_socket.is_none());
+            if let CatalogCommand::Stats { max_items } = args.command {
+                return stats(&client, &control, implicit_socket, &library, max_items).await;
+            }
+            let plugins = management_read(&control, implicit_socket, async |control| {
+                Ok(control.list_plugins(Empty::default()).await?.into_owned())
+            })
+            .await?;
+            if let Some(plugins) = plugins {
+                specs = provider_views_from_plugins(&plugins)
+                    .map_err(|_| Failure::Local("已注册插件的 manifest metadata 无效"))?;
+            }
+        }
+        execute(&library, args.command, &specs).await
+    }
     .await;
-    // This client owns local admission and calls, not the daemon's lifetime.
     client.close().await;
     result
 }
 
-async fn query_provider_views(socket: PathBuf) -> Result<Vec<ProviderViewSpec>, Failure> {
-    let client = rpc::connect(socket).await?;
-    match client.list_plugins(Empty::default()).await {
-        Ok(plugins) => provider_views_from_plugins(&plugins.into_owned())
-            .map_err(|_| Failure::Local("已注册插件的 manifest metadata 无效")),
-        Err(error) => Err(error.into()),
-    }
-}
-
-async fn provider_views(
-    socket: &PathBuf,
-    management_socket: Option<&std::path::Path>,
-) -> Result<Vec<ProviderViewSpec>, Failure> {
-    if let Some(explicit) = management_socket {
-        return query_provider_views(explicit.to_path_buf()).await;
-    }
-    let client = rpc::connect(socket.clone()).await?;
-    match client.list_plugins(Empty::default()).await {
-        Ok(plugins) => provider_views_from_plugins(&plugins.into_owned())
-            .map_err(|_| Failure::Local("已注册插件的 manifest metadata 无效")),
-        Err(error) if error.code == connectrpc::ErrorCode::Unimplemented => {
-            if let Some(sibling) = socket
-                .parent()
-                .map(|dir| dir.join("management.sock"))
-                .filter(|path| path != socket && path.exists())
-            {
-                query_provider_views(sibling).await
-            } else {
-                Ok(Vec::new())
-            }
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 async fn execute(
-    socket: &PathBuf,
-    management_socket: Option<&std::path::Path>,
     library: &Library,
     command: CatalogCommand,
+    specs: &[ProviderViewSpec],
 ) -> Result<(), Failure> {
     let catalog = library.catalog();
     match command {
-        CatalogCommand::Views => {
-            let specs = provider_views(socket, management_socket).await?;
-            output(&library.views_with_providers(&specs)?.definitions())
-        }
-        CatalogCommand::ViewOpen { view_id, version } => {
-            let specs = provider_views(socket, management_socket).await?;
-            output(
-                &library
-                    .views_with_providers(&specs)?
-                    .open(&ViewRef {
-                        id: view_id,
-                        version,
-                    })
-                    .await?,
-            )
-        }
+        CatalogCommand::Views => output(&library.views_with_providers(specs)?.definitions()),
+        CatalogCommand::ViewOpen { view_id, version } => output(
+            &library
+                .views_with_providers(specs)?
+                .open(&ViewRef {
+                    id: view_id,
+                    version,
+                })
+                .await?,
+        ),
         CatalogCommand::ViewPage => {
-            let specs = provider_views(socket, management_socket).await?;
             let request: ViewPageRequest =
                 serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
                     .map_err(|_| Failure::Local("stdin 必须为严格 ViewPageRequest JSON"))?;
-            output(&library.views_with_providers(&specs)?.page(request).await?)
+            output(&library.views_with_providers(specs)?.page(request).await?)
         }
         CatalogCommand::ViewLookup => {
-            let specs = provider_views(socket, management_socket).await?;
             let request: ViewLookupRequest = serde_json::from_slice(&stdin_bytes(4 * 1024 * 1024)?)
                 .map_err(|_| Failure::Local("stdin 必须为严格 ViewLookupRequest JSON"))?;
-            output(
-                &library
-                    .views_with_providers(&specs)?
-                    .lookup(request)
-                    .await?,
-            )
+            output(&library.views_with_providers(specs)?.lookup(request).await?)
         }
+        CatalogCommand::Stats { .. } => unreachable!(),
         CatalogCommand::Init => output(&catalog.initialize().await?),
         CatalogCommand::Create { command_id } => {
             output(&catalog.create(command_id, stdin_json::<Record>()?).await?)
@@ -334,4 +396,108 @@ async fn execute(
                 .await?,
         ),
     }
+}
+
+async fn stats(
+    client: &Client,
+    management: &ManagementClient,
+    implicit_socket: Option<&Path>,
+    library: &Library,
+    max_items: u32,
+) -> Result<(), Failure> {
+    use std::collections::BTreeMap;
+    use weft_core::items::*;
+    let state = library.state().await?;
+    let version = ItemReadVersion::from(&state);
+    let mut by_type_id = BTreeMap::<String, u64>::new();
+    let mut by_relation = BTreeMap::<String, u64>::new();
+    let mut scanned = 0;
+    let mut after = String::new();
+    let complete = loop {
+        let query = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: Default::default(),
+            order: Vec::new(),
+        };
+        let page = library
+            .query(query.clone(), after, (max_items - scanned).min(64))
+            .await?;
+        scanned += page.entries.len() as u32;
+        let mut ids = Vec::with_capacity(page.entries.len());
+        for entry in page.entries {
+            ids.push(entry.item.id);
+            for ty in entry.item.types {
+                *by_type_id.entry(ty).or_default() += 1;
+            }
+        }
+        if !ids.is_empty() && state.edge_count > 0 {
+            let scope = ItemSelectionScope {
+                selection: ItemSelection::Query {
+                    query: ItemQuery {
+                        predicate: ItemPredicate::Ids { ids: ids.clone() },
+                        ..query
+                    },
+                },
+                groups: Vec::new(),
+                unit_predicate: Default::default(),
+                generation: "catalog-stats".into(),
+            };
+            let mut after_relation = String::new();
+            loop {
+                let relations = management_read(management, implicit_socket, async |control| {
+                    Ok(control
+                        .list_catalog_relations(CatalogRelationsRequest {
+                            workspace: state.key.workspace_id.clone(),
+                            after: after_relation.clone(),
+                            source_item_ids: ids.clone(),
+                            ..Default::default()
+                        })
+                        .await?
+                        .into_owned())
+                })
+                .await?
+                .ok_or(Failure::Local("关系名称发现需要 --management-socket"))?;
+                for relation in relations.names {
+                    let count = client
+                        .item_selection_assertion_count(CountSelectionAssertions {
+                            space: state.key.clone(),
+                            request: ItemAssertionCountRequest {
+                                selection: ItemAssertionSelection {
+                                    scope: scope.clone(),
+                                    steps: vec![DateRelationStep {
+                                        relation: relation.clone(),
+                                        direction: ItemRelationDirection::Outgoing,
+                                        edge_predicate: Default::default(),
+                                        target_predicate: Default::default(),
+                                    }],
+                                    groups: Vec::new(),
+                                    dates: None,
+                                    expected: version.clone(),
+                                },
+                                mode: DateCountMode::Exact,
+                            },
+                        })
+                        .await?;
+                    if count.value > 0 {
+                        *by_relation.entry(relation).or_default() += count.value;
+                    }
+                }
+                after_relation = relations.next;
+                if after_relation.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !page.has_more || scanned == max_items {
+            break !page.has_more;
+        }
+        after = page.through;
+    };
+    if ItemReadVersion::from(&library.state().await?) != version {
+        return Err(Failure::Local("catalog 统计期间工作区已更改，请重新查询"));
+    }
+    output(
+        &serde_json::json!({"workspace": state.key.workspace_id, "complete": complete,
+        "scanned_items": scanned, "by_type_id": by_type_id, "by_relation": by_relation}),
+    )
 }

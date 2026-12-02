@@ -17,8 +17,16 @@ use weft_route::RouteStore;
 pub(crate) struct JobLog {
     pub(crate) job_id: String,
     pub(crate) provider_id: String,
+    pub(crate) subscription_id: Option<String>,
 }
 tokio::task_local! { pub(crate) static JOB_LOG: JobLog; }
+tokio::task_local! { pub(crate) static OPERATION_PROVIDER: std::cell::OnceCell<String>; }
+
+pub(super) fn bind_operation_provider(provider: &str) {
+    let _ = OPERATION_PROVIDER.try_with(|id| {
+        id.get_or_init(|| provider.to_owned());
+    });
+}
 
 impl JobLog {
     pub(crate) fn current() -> Option<Self> {
@@ -184,6 +192,7 @@ impl Management {
                 last_run_at_ms: row.last_run_at_ms,
                 next_run_at_ms: row.next_run_at_ms,
                 last_error: row.last_error.map(Into::into),
+                last_diagnostic_label: row.last_diagnostic_label,
                 paused_for_credentials: row.paused_for_credentials,
                 backfill_pending: row.backfill_pending,
                 backfill_completed: row.backfill_completed,

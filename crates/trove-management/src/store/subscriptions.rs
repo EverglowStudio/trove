@@ -16,6 +16,7 @@ pub struct SubscriptionDigestRow {
     pub last_run_at_ms: Option<i64>,
     pub next_run_at_ms: Option<i64>,
     pub last_error: Option<TaskErrorCode>,
+    pub last_diagnostic_label: Option<String>,
     pub paused_for_credentials: bool,
     pub backfill_pending: u64,
     pub backfill_completed: u64,
@@ -335,6 +336,7 @@ impl ManagementStore {
                 provider_id: row.provider_id,
                 last_run_at_ms: history.as_ref().map(|v| v.started_at_ms),
                 next_run_at_ms: row.next_check_at_ms,
+                last_diagnostic_label: history.as_ref().and_then(|r| r.diagnostic_label.clone()),
                 last_error: history.and_then(|r| r.error).map(task_code).transpose()?,
                 paused_for_credentials: row.paused_reason.as_deref() == Some("credentials"),
                 backfill_pending: windows.len() as u64 - completed,
@@ -349,14 +351,25 @@ impl ManagementStore {
         key: &SubscriptionKey,
         after: &str,
         limit: u32,
+        newest_first: bool,
     ) -> Result<SubscriptionHistory> {
         let limit = page_limit(limit)?;
         validate::page(after, limit)?;
         state_in(&self.connection, key).await?;
-        let mut rows = runs::Entity::find()
-            .filter(runs::Column::SubscriptionItemId.eq(&key.item_id))
-            .filter(runs::Column::CommandId.gt(after))
-            .order_by_asc(runs::Column::CommandId)
+        let query = runs::Entity::find().filter(runs::Column::SubscriptionItemId.eq(&key.item_id));
+        let query = if newest_first {
+            let query = if after.is_empty() {
+                query
+            } else {
+                query.filter(runs::Column::CommandId.lt(after))
+            };
+            query.order_by_desc(runs::Column::CommandId)
+        } else {
+            query
+                .filter(runs::Column::CommandId.gt(after))
+                .order_by_asc(runs::Column::CommandId)
+        };
+        let mut rows = query
             .limit(u64::from(limit) + 1)
             .all(&self.connection)
             .await?;
@@ -451,6 +464,7 @@ fn run_wire(row: runs::Model) -> Result<SubscriptionRun> {
         published: row.published.try_into().map_err(|_| Error::Schema)?,
         skipped: row.skipped.try_into().map_err(|_| Error::Schema)?,
         failed: row.failed.try_into().map_err(|_| Error::Schema)?,
+        diagnostic_label: row.diagnostic_label,
         error: row.error.map(|v| v.into()),
         previous_checkpoint: row.previous_checkpoint,
         committed_checkpoint: row.committed_checkpoint,
@@ -695,6 +709,7 @@ impl ManagementStore {
                 published: Set(0),
                 failed: Set(0),
                 error: Set(None),
+                diagnostic_label: Set(None),
                 previous_checkpoint: Set(state.checkpoint_bytes.clone()),
                 committed_checkpoint: Set(state.checkpoint_bytes.clone()),
                 compact_pending: Set(false),
@@ -873,6 +888,7 @@ impl ManagementStore {
             model.paused_reason = Set(auth_failed.then(|| "credentials".into()));
             model.paused_credential_revision = Set(auth_failed.then_some(failed_revision));
             model.update(&tx).await?;
+            let previous_label = current.diagnostic_label.clone();
             let mut history = current.into_active_model();
             history.state = Set(outcome.state.into());
             history.finished_at_ms = Set((!retry_job).then_some(now));
@@ -882,6 +898,11 @@ impl ManagementStore {
             history.skipped = Set(i64::try_from(outcome.skipped).map_err(|_| Error::Capacity)?);
             history.published = Set(i64::try_from(outcome.published).map_err(|_| Error::Capacity)?);
             history.failed = Set(i64::try_from(failed).map_err(|_| Error::Capacity)?);
+            history.diagnostic_label = Set(outcome.error.map(|code| {
+                previous_label
+                    .or(outcome.diagnostic_label)
+                    .unwrap_or_else(|| format!("connect/{}", code.as_str()))
+            }));
             history.error = Set(outcome.error.map(|e| e.grpc_code() as i32));
             history.committed_checkpoint = Set(checkpoint);
             history.update(&tx).await?;
@@ -902,6 +923,7 @@ pub(crate) struct RunOutcome {
     pub published: u64,
     pub files: FileSettlement,
     pub error: Option<connectrpc::ErrorCode>,
+    pub diagnostic_label: Option<String>,
     pub paused_credential_revision: Option<i64>,
 }
 

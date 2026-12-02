@@ -88,6 +88,11 @@ pub(super) fn project(line: &[u8]) -> Result<HostLogEntry> {
             store::uuid(value).ok()?;
             Some(value.to_owned())
         };
+        entry.diagnostic_label = fields
+            .get("diagnostic_label")
+            .and_then(Value::as_str)
+            .and_then(crate::error::validate_diagnostic_label)
+            .map(str::to_owned);
         entry.job_id = uuid("job_id");
         entry.subscription_id = uuid("subscription_id");
         entry.error_id = uuid("error_id");
@@ -110,4 +115,34 @@ pub(super) fn project(line: &[u8]) -> Result<HostLogEntry> {
         entry.received_bytes = fields.get("received_bytes").and_then(Value::as_u64);
     }
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_labels_require_a_management_event_and_a_known_static_value() {
+        let project_label = |target: &str, label: &str| {
+            project(&serde_json::to_vec(&serde_json::json!({
+                "timestamp_ms":1, "level":"ERROR", "target":target,
+                "fields":{"diagnostic_label":label, "detail":"plugin.rpc/unavailable", "error":"plugin.rpc/internal"}
+            })).unwrap()).unwrap().diagnostic_label
+        };
+        for target in ["synthetic.provider", "trove::host", "weft.file_io"] {
+            assert_eq!(project_label(target, "plugin.rpc/unavailable"), None);
+        }
+        for label in [
+            "synthetic.private-secret",
+            "https://private.invalid/",
+            "plugin.rpc/mystery",
+            "bad label",
+        ] {
+            assert_eq!(project_label("trove::management", label), None);
+        }
+        assert_eq!(
+            project_label("trove::management", "plugin.rpc/unavailable").as_deref(),
+            Some("plugin.rpc/unavailable")
+        );
+    }
 }

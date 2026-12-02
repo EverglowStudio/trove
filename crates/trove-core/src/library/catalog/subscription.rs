@@ -328,6 +328,40 @@ impl Catalog<'_> {
         .await
     }
 
+    /// Replay by the intended toggle alone, irrespective of intervening config edits.
+    pub async fn set_subscription_enabled(
+        &self,
+        command_id: String,
+        item_id: String,
+        enabled: bool,
+    ) -> Result<SubscriptionItem, ConnectError> {
+        let intent = self.subscription_intent(
+            &command_id,
+            "trove:subscription:set-enabled",
+            &(&item_id, enabled),
+        )?;
+        self.subscription_command(intent, || async {
+            let mut item = self.subscription(item_id.clone()).await?;
+            let mut mutations = Vec::new();
+            if item.subscription.config.enabled != enabled {
+                item.subscription.config.enabled = enabled;
+                item.subscription.validate()?;
+                mutations.push(ItemMutation::EditProperties {
+                    item: ItemRef::Id(item_id.clone()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: vec![ItemPropertyPathSegment::Key(
+                            SUBSCRIPTION_CONFIG_PROPERTY.into(),
+                        )],
+                        key: "enabled".into(),
+                        value: ItemPropertyValue::Atomic(enabled.into()),
+                    }],
+                });
+            }
+            Ok(SubscriptionWrite::existing(item, mutations))
+        })
+        .await
+    }
+
     async fn prepare_config(
         &self,
         item_id: &str,

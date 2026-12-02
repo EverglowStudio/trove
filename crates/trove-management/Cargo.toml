@@ -52,6 +52,7 @@ blake3 = "1"
 unicode-normalization = "0.1"
 nix = { version = "0.31", features = ["fs"] }
 tracing = "0.1"
+toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
 hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
@@ -62,6 +63,7 @@ connectrpc-build.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 async-stream = "0.3"
 sha2 = "=0.10.9"
 base64 = "0.22"

@@ -204,6 +204,7 @@ impl Plugin for Fixture {
             plugin_id: "management-fixture".into(),
             artifact: "v1".into(),
             capabilities: vec!["discover".into(), "read".into()],
+            metadata: br#"{"view":{"id":"synthetic","layout":"flat_works"},"diagnostics":[{"code":"failed_precondition","message_exact":"synthetic private detail","label":"plugin.rpc/failed_precondition/synthetic.folder_invalid"}]}"#.to_vec(),
             incremental_discovery: true,
             ..Default::default()
         }
@@ -305,6 +306,11 @@ impl Plugin for Fixture {
         }
         if request.target == "progress-gated" {
             progress_stages(&call).await?;
+        }
+        if request.target == "synthetic.expired" {
+            return Err(ConnectError::failed_precondition(
+                "synthetic private detail",
+            ));
         }
         if request.target == "auth-failure" {
             return Err(ConnectError::unauthenticated(
@@ -562,6 +568,15 @@ impl Harness {
         completion: Option<weft_ingest::CompletionObserver>,
         budget: weft_ingest::jobs::JobBudget,
     ) -> Self {
+        Self::database_with_logs(database, completion, budget, None).await
+    }
+
+    pub async fn database_with_logs(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+        budget: weft_ingest::jobs::JobBudget,
+        logs: Option<PathBuf>,
+    ) -> Self {
         // Keep UDS paths below macOS sockaddr_un's limit.
         let root = tempfile::Builder::new()
             .prefix("p17-")
@@ -575,7 +590,8 @@ impl Harness {
             .unwrap();
         let route_owner = Owner::open(&url).await.unwrap();
         store.attach_owner(&route_owner);
-        store.attach_host_operations(root.path().join("logs"), root.path().join("cas"));
+        let logs = logs.unwrap_or_else(|| root.path().join("logs"));
+        store.attach_host_operations(logs.clone(), root.path().join("cas"));
         let host = Arc::new(Host::new());
         let routes = weft_route::attach_routes(&route_owner, None, host.capacity())
             .await
@@ -609,7 +625,7 @@ impl Harness {
             .unwrap(),
         });
         ingest.jobs().set_job_budget(budget);
-        let logging = Arc::new(Logging::open(root.path().join("logs"), "info").unwrap());
+        let logging = Arc::new(Logging::open(logs, "info").unwrap());
         let events_path = root.path().join("events.sock");
         let events = tokio::net::UnixListener::bind(&events_path).unwrap();
         let mut executable = Executable::new(std::env::current_exe().unwrap());

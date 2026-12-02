@@ -1,62 +1,210 @@
-use super::Failure;
-use clap::Args;
+use super::{Failure, output};
+use clap::{Args, Subcommand};
 use rustix::fs::{Mode, OFlags, open};
+use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-use trove_management::{api::ManagementServiceClient, remote::RemoteAuthorization};
+use trove_management::{
+    api::{ManagementServiceClient, StatusDigestRequest},
+    remote::RemoteAuthorization,
+};
 use weft_core::{client::Client, transport::Transport};
 
-pub(super) const LOCAL_ONLY: Failure =
-    Failure::Local("此命令需要本地 --socket（PermissionDenied）");
+pub(super) const LOCAL_ONLY_MESSAGE: &str =
+    "LOCAL_ONLY 此命令需要本地 --socket（PermissionDenied）";
+pub(super) const LOCAL_ONLY: Failure = Failure::Local(LOCAL_ONLY_MESSAGE);
 
 #[derive(Args)]
 pub(super) struct Connection {
-    #[arg(
-        long,
-        conflicts_with = "remote",
-        help = "宿主私有 Unix socket；catalog 使用 platform.sock，管理命令使用 management.sock"
-    )]
+    #[arg(long, conflicts_with_all = ["remote", "profile", "library_token_file", "management_token_file", "trusted_cert_file"],
+        help = "宿主私有 Unix socket；catalog 使用 platform.sock，管理命令使用 management.sock")]
     pub socket: Option<PathBuf>,
-    #[arg(long, value_name = "HTTPS_URL", requires_all = ["library_token_file", "management_token_file"],
-        help = "NAS Management 的直接 HTTPS 地址")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        help = "读取指定的远程连接配置"
+    )]
+    profile: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "默认 ~/.config/trove/remotes.toml"
+    )]
+    profiles_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "HTTPS_URL",
+        help = "NAS Management 的直接 HTTPS 地址"
+    )]
     remote: Option<String>,
-    #[arg(
-        long,
-        requires = "remote",
-        value_name = "FILE",
-        help = "Library bearer 文件（0600）"
-    )]
+    #[arg(long, value_name = "FILE", help = "Library bearer 文件（0600）")]
     library_token_file: Option<PathBuf>,
-    #[arg(
-        long,
-        requires = "remote",
-        value_name = "FILE",
-        help = "Management token 文件（0600）"
-    )]
+    #[arg(long, value_name = "FILE", help = "Management token 文件（0600）")]
     management_token_file: Option<PathBuf>,
     #[arg(
         long,
-        requires = "remote",
         value_name = "PEM",
         help = "仅信任指定 PEM 证书；省略时使用公共 CA 根"
     )]
     trusted_cert_file: Option<PathBuf>,
 }
 
+#[derive(Subcommand)]
+pub(super) enum ProfileCommand {
+    List,
+    Check { name: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profiles {
+    profiles: BTreeMap<String, Profile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    remote: String,
+    library_token_file: PathBuf,
+    management_token_file: PathBuf,
+    trusted_cert_file: Option<PathBuf>,
+    default_workspace: Option<String>,
+}
+
+fn https_url(remote: &str) -> Result<reqwest::Url, Failure> {
+    const INVALID: Failure = Failure::Local("配置的远程地址必须为无凭据、查询或片段的 HTTPS URL");
+    let url = reqwest::Url::parse(remote).map_err(|_| INVALID)?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(INVALID);
+    }
+    Ok(url)
+}
+
 impl Connection {
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.profile.is_none() {
+            let files = self.library_token_file.is_some()
+                || self.management_token_file.is_some()
+                || self.trusted_cert_file.is_some();
+            if self.remote.is_some()
+                && (self.library_token_file.is_none() || self.management_token_file.is_none())
+            {
+                return Err("--remote requires --library-token-file and --management-token-file");
+            }
+            if files && self.remote.is_none() {
+                return Err("remote connection files require --remote");
+            }
+        }
+        Ok(())
+    }
+
     pub fn specified(&self) -> bool {
-        self.socket.is_some() || self.remote.is_some()
+        self.socket.is_some() || self.remote.is_some() || self.profile.is_some()
     }
 
     pub fn local_socket(&self) -> Result<&Path, Failure> {
         self.socket.as_deref().ok_or(LOCAL_ONLY)
     }
 
-    pub fn remote_client(&self) -> Result<ManagementServiceClient<Transport>, Failure> {
+    fn profiles(&self) -> Result<Profiles, Failure> {
+        let file = match &self.profiles_file {
+            Some(path) => path.clone(),
+            None => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or(Failure::Local("缺少 HOME 或 --profiles-file"))?
+                .join(".config/trove/remotes.toml"),
+        };
+        let profiles: Profiles = toml::from_str(&read_file(&file, 64 * 1024, true)?)
+            .map_err(|_| Failure::Local("远程配置 TOML 无效或包含未知字段"))?;
+        for profile in profiles.profiles.values() {
+            https_url(&profile.remote)?;
+        }
+        Ok(profiles)
+    }
+
+    pub(super) fn resolve(&mut self) -> Result<Option<String>, Failure> {
+        let Some(name) = self.profile.as_deref() else {
+            return Ok(None);
+        };
+        let profile = self
+            .profiles()?
+            .profiles
+            .remove(name)
+            .ok_or(Failure::Local("找不到指定的 profile"))?;
+        let base = https_url(&profile.remote)?;
+        let url = match self.remote.as_deref() {
+            Some(remote) => https_url(remote)?,
+            None => base.clone(),
+        };
+        if url.origin() == base.origin() {
+            self.library_token_file
+                .get_or_insert(profile.library_token_file);
+            self.management_token_file
+                .get_or_insert(profile.management_token_file);
+            if self.trusted_cert_file.is_none() {
+                self.trusted_cert_file = profile.trusted_cert_file;
+            }
+        } else if self.library_token_file.is_none() || self.management_token_file.is_none() {
+            return Err(Failure::Local(
+                "跨 origin 必须显式指定 --library-token-file 和 --management-token-file",
+            ));
+        }
+        // Use the same URL parser's serialization for comparison and for the transport.
+        self.remote = Some(url.into());
+        Ok(profile.default_workspace)
+    }
+
+    pub(super) async fn profile_command(mut self, cmd: ProfileCommand) -> Result<(), Failure> {
+        match cmd {
+            ProfileCommand::List => {
+                let mut rows = Vec::new();
+                for (name, profile) in self.profiles()?.profiles {
+                    rows.push(serde_json::json!({
+                        "name": name, "remote": profile.remote, "default_workspace": profile.default_workspace,
+                        "library_token_file_exists": profile.library_token_file.exists(),
+                        "management_token_file_exists": profile.management_token_file.exists(),
+                        "trusted_cert_file_exists": profile.trusted_cert_file.is_some_and(|p| p.exists()),
+                    }));
+                }
+                output(&rows)
+            }
+            ProfileCommand::Check { name } => {
+                self.profile = Some(name.clone());
+                let result = async {
+                    self.resolve()?;
+                    let (library, management) = self.remote_clients()?;
+                    let status = management
+                        .get_status_digest(StatusDigestRequest {
+                            limit: 1,
+                            ..Default::default()
+                        })
+                        .await;
+                    library.close().await;
+                    status.map(|_| ()).map_err(Failure::Remote)
+                }
+                .await;
+                output(
+                    &serde_json::json!({"name": name, "remote": self.remote, "ok": result.is_ok()}),
+                )?;
+                result
+            }
+        }
+    }
+
+    pub fn remote_clients(&self) -> Result<(Client, ManagementServiceClient<Transport>), Failure> {
         let url = self
             .remote
             .as_deref()
@@ -75,18 +223,54 @@ impl Connection {
         let certificate = self
             .trusted_cert_file
             .as_deref()
-            .map(|path| read_file(path, 64 * 1024, false))
+            .map(|path| {
+                if self.profile.is_some() {
+                    read_checked(path, 64 * 1024, FileKind::ProfileCertificate)
+                } else {
+                    read_file(path, 64 * 1024, false)
+                }
+            })
             .transpose()?
             .unwrap_or_default();
         let library = Client::peer(url, &certificate, &bearer)
             .map_err(|_| Failure::Local("HTTPS 地址、信任证书或 Library bearer 无效"))?;
-        management.connect(&library).map_err(Failure::Local)
+        let client = management.connect(&library).map_err(Failure::Local)?;
+        Ok((library, client))
     }
 }
 
 fn read_file(path: &Path, limit: u64, private: bool) -> Result<String, Failure> {
+    read_checked(
+        path,
+        limit,
+        if private {
+            FileKind::Private
+        } else {
+            FileKind::Public
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum FileKind {
+    Private,
+    ProfileCertificate,
+    Public,
+}
+
+fn permitted(kind: FileKind, meta: &std::fs::Metadata, user: u32) -> bool {
+    match kind {
+        FileKind::Private => meta.uid() == user && meta.mode() & 0o7777 == 0o600,
+        FileKind::ProfileCertificate => {
+            (meta.uid() == user || meta.uid() == 0) && meta.mode() & 0o022 == 0
+        }
+        FileKind::Public => true,
+    }
+}
+
+fn read_checked(path: &Path, limit: u64, kind: FileKind) -> Result<String, Failure> {
     let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    if private {
+    if !matches!(kind, FileKind::Public) {
         flags |= OFlags::NOFOLLOW;
     }
     let fd = open(path, flags, Mode::empty())
@@ -98,11 +282,13 @@ fn read_file(path: &Path, limit: u64, private: bool) -> Result<String, Failure> 
     if !metadata.is_file() || metadata.len() > limit {
         return Err(Failure::Local("远程连接文件必须是大小符合限制的普通文件"));
     }
-    if private
-        && (metadata.mode() & 0o7777 != 0o600
-            || metadata.uid() != rustix::process::geteuid().as_raw())
-    {
-        return Err(Failure::Local("token 文件必须归当前用户所有且权限为 0600"));
+    if !permitted(kind, &metadata, rustix::process::geteuid().as_raw()) {
+        return Err(Failure::Local(match kind {
+            FileKind::ProfileCertificate => {
+                "profile 信任证书必须归当前用户或 root 所有且组和其他用户不可写"
+            }
+            _ => "token 或配置文件必须归当前用户所有且权限为 0600",
+        }));
     }
     let mut text = String::new();
     file.take(limit + 1)
@@ -153,6 +339,106 @@ mod tests {
         assert!(read_file(&link, 514, true).is_err());
         assert!(read_file(root.path(), 514, true).is_err());
         assert!(read_file(&path, 1, true).is_err());
+    }
+
+    #[test]
+    fn profiles_bind_both_tokens_and_trust_to_the_canonical_https_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remotes.toml");
+        std::fs::write(
+            &path,
+            r#"[profiles.synthetic]
+remote = "https://EXAMPLE.invalid:443/base"
+library_token_file = "original.library"
+management_token_file = "original.management"
+trusted_cert_file = "original.pem"
+default_workspace = "synthetic.work"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let connection = |args: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    "trove",
+                    "--profiles-file",
+                    path.to_str().unwrap(),
+                    "--profile",
+                    "synthetic",
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["job", "list"]),
+            )
+            .unwrap()
+            .connection
+        };
+        let mut same = connection(&[
+            "--remote",
+            "https://example.invalid/alternate",
+            "--library-token-file",
+            "new.library",
+        ]);
+        assert_eq!(same.resolve().unwrap().as_deref(), Some("synthetic.work"));
+        assert_eq!(
+            same.management_token_file.as_deref(),
+            Some(Path::new("original.management"))
+        );
+        assert_eq!(
+            same.trusted_cert_file.as_deref(),
+            Some(Path::new("original.pem"))
+        );
+        assert_eq!(
+            same.library_token_file.as_deref(),
+            Some(Path::new("new.library"))
+        );
+        for other in ["https://else.invalid", "https://example.invalid:444"] {
+            for arg in [
+                &[][..],
+                &["--library-token-file", "new.library"],
+                &["--management-token-file", "new.management"],
+            ] {
+                let flags = [&["--remote", other][..], arg].concat();
+                assert!(connection(&flags).resolve().is_err());
+            }
+            let mut flags = vec![
+                "--remote",
+                other,
+                "--library-token-file",
+                "new.library",
+                "--management-token-file",
+                "new.management",
+            ];
+            let mut other = connection(&flags);
+            other.resolve().unwrap();
+            assert_eq!(other.trusted_cert_file, None);
+            flags.extend(["--trusted-cert-file", "new.pem"]);
+            let mut different_ca = connection(&flags);
+            different_ca.resolve().unwrap();
+            assert_eq!(
+                different_ca.trusted_cert_file.as_deref(),
+                Some(Path::new("new.pem"))
+            );
+        }
+        let metadata = path.metadata().unwrap();
+        assert!(!permitted(
+            FileKind::Private,
+            &metadata,
+            metadata.uid().wrapping_add(1)
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(connection(&[]).resolve().is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let valid = std::fs::read_to_string(&path).unwrap();
+        for field in ["token", "management_token", "unrecognized"] {
+            std::fs::write(&path, format!("{valid}{field} = \"synthetic-private\"\n")).unwrap();
+            assert!(connection(&[]).resolve().is_err());
+        }
+        let real = dir.path().join("actual");
+        std::fs::rename(&path, &real).unwrap();
+        std::fs::write(&real, valid).unwrap();
+        symlink(real, &path).unwrap();
+        assert!(connection(&[]).resolve().is_err());
     }
 
     #[tokio::test]
