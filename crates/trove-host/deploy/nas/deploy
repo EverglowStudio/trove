@@ -224,7 +224,250 @@ def compose(release, *args):
               values.get("TROVE_EPHEMERAL") == str(session["ephemeral"]).lower(), "wrong_release_session")
         check(hashlib.sha256((root / "compose.yaml").read_bytes()).hexdigest() == session["compose_sha256"],
               "compose_file_changed")
-    return docker("compose", "--project-name", project, "--env-file", path, "-f", root / "compose.yaml", *args)
+    files = ["-f", root / "compose.yaml"]
+    if session and (history := history_binding(root)):
+        directory = safe_root(history["ops"])
+        check(object_identity(directory) == history["ops_identity"], "history_ops_identity_changed")
+        override = root / "config" / "history.compose.json"
+        check(not override.is_symlink() and override.read_bytes() == history_override(directory),
+              "history_compose_changed")
+        files.extend(("-f", override))
+    return docker("compose", "--project-name", project, "--env-file", path, *files, *args)
+
+
+def install_deploy(args, registered):
+    previous, expected = args.from_deploy_sha256, args.to_deploy_sha256
+    for checksum in (previous, expected):
+        check(checksum and re.fullmatch(r"[0-9a-f]{64}", checksum), "invalid_deploy_checksum")
+    candidate = SCRIPT.read_bytes()
+    check(hashlib.sha256(candidate).hexdigest() == expected, "candidate_deploy_changed")
+    recorded = registered.get("deploy_sha256")
+    check(recorded in (previous, expected), "wrong_installed_deploy")
+    filename = root / "deploy"
+    info = filename.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+          "wrong_installed_deploy")
+    installed = hashlib.sha256(filename.read_bytes()).hexdigest()
+    check(installed == recorded or (recorded == previous and installed == expected), "wrong_installed_deploy")
+    if args.apply:
+        if installed != expected:
+            write(filename, candidate, replace=True, mode=0o700)
+            with history_dir(root) as fd:
+                os.fsync(fd)
+        if recorded != expected:
+            registered["deploy_sha256"] = expected
+            write(marker, json.dumps(registered), replace=True)
+            with history_dir(registry) as fd:
+                os.fsync(fd)
+    facts.update(dry_run=not args.apply, previous_deploy=installed,
+                 installed_deploy=expected if args.apply else installed, candidate_deploy=expected)
+
+
+def history_binding(project_root):
+    binding = project_root / "config" / "history-input.json"
+    if not binding.exists() and not binding.is_symlink():
+        return None
+    fd = os.open(binding, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, "rb") as config:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+              and info.st_size <= 4096, "invalid_history_binding")
+        material = json.load(config)
+    safe_root(material["ops"])
+    return material
+
+
+def history_override(directory):
+    directory = Path(directory)
+    volumes = [{"type": "bind", "source": str(directory), "target": "/history-ops",
+                "bind": {"create_host_path": False}}]
+    for name in ("adopt-next", "cas_adopt"):
+        path = directory / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
+              "unsafe_history_tool")
+        volumes.append({"type": "bind", "source": str(path), "target": "/history-ops/" + name,
+                        "read_only": True, "bind": {"create_host_path": False}})
+    return json.dumps({"services": {"nas": {"volumes": volumes}}}).encode()
+
+
+def history_control(directory_fd, name, limit):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    with open(fd, "rb") as item:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+              and info.st_size <= limit, "invalid_history_control")
+        content = item.read(limit + 1)
+        check(len(content) <= limit, "invalid_history_control")
+        return content
+
+
+def history_rows(inventory, checksum, directory_fd):
+    check(hashlib.sha256(inventory).hexdigest() == checksum
+          and history_control(directory_fd, "inventory.sha256", 256)
+          == f"{checksum}  remaining.tsv\n".encode(), "history_inventory_changed")
+    rows = {}
+    check(inventory.endswith(b"\n"), "invalid_history_inventory")
+    for line in inventory.splitlines():
+        check(re.fullmatch(rb"[0-9a-f]{64}\t(?:0|[1-9][0-9]{0,18})", line), "invalid_history_row")
+        digest, bytes_count = line.decode().split("\t")
+        size = int(bytes_count)
+        check(size <= 2**63 - 1, "invalid_history_row")
+        check(digest not in rows, "duplicate_history_row")
+        rows[digest] = size
+    raw_cursor = history_control(directory_fd, "cursor", 21)
+    check(re.fullmatch(rb"(?:0|[1-9][0-9]{0,18})\n", raw_cursor), "invalid_history_cursor")
+    completed = int(raw_cursor)
+    check(completed <= len(rows), "invalid_history_cursor")
+    return rows, completed
+
+
+@contextlib.contextmanager
+def history_dir(name, parent=None, create=False):
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def project_object(source_fd, dest_fd, digest, size, device, touched):
+    first, second = digest[:2], digest[2:4]
+    with history_dir(first, source_fd) as source_first, history_dir(second, source_first) as source_shard:
+        original = os.stat(digest, dir_fd=source_shard, follow_symlinks=False)
+        check(stat.S_ISREG(original.st_mode) and original.st_dev == device and original.st_size == size,
+              "invalid_history_source_object")
+        if dest_fd is None:
+            return False
+        with history_dir(first, dest_fd, create=True) as dest_first, history_dir(second, dest_first, create=True) as dest_shard:
+            created = False
+            try:
+                os.link(digest, digest, src_dir_fd=source_shard, dst_dir_fd=dest_shard, follow_symlinks=False)
+                created = True
+            except FileExistsError:
+                pass
+            alias = os.stat(digest, dir_fd=dest_shard, follow_symlinks=False)
+            if (alias.st_dev, alias.st_ino, alias.st_mode, alias.st_size) != (
+                original.st_dev, original.st_ino, original.st_mode, original.st_size,
+            ):
+                if created:
+                    os.unlink(digest, dir_fd=dest_shard)
+                raise Refused("history_source_object_changed")
+            touched.setdefault(first, set()).add(second)
+            return created
+
+
+def sync_history_projection(dest_fd, touched):
+    # Link entries and their shard directories must be durable before Compose
+    # makes the source available to the application.
+    for first in sorted(touched):
+        with history_dir(first, dest_fd) as first_fd:
+            for second in sorted(touched[first]):
+                with history_dir(second, first_fd) as shard_fd:
+                    os.fsync(shard_fd)
+            os.fsync(first_fd)
+    os.fsync(dest_fd)
+
+
+def history_input(args):
+    check(bool(args.history_ops and args.history_sha256 and args.history_source_inode),
+          "history_options_required")
+    checksum = args.history_sha256
+    check(re.fullmatch(r"[0-9a-f]{64}", checksum), "invalid_history_checksum")
+    check(volume_root != root / "volume", "history_requires_split_volume")
+    guard_tree(volume_root)
+    ops = safe_root(args.history_ops)
+    guard_tree(ops)
+    mounts = read_mounts()
+    for registered in registry.glob("trove-nas-project.*.json"):
+        check(not any(paths_overlap(ops, item, mounts) for item in registered_roots(registered)),
+              "history_ops_overlaps_deployment")
+        if registered != marker:
+            existing = history_binding(registered_root(registered))
+            check(not existing or not paths_overlap(ops, Path(existing["ops"]), mounts),
+                  "history_ops_overlaps_deployment")
+    info = ops.lstat()
+    check(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, "unsafe_history_ops")
+    ops_identity = object_identity(ops)
+    override_data = history_override(ops)
+    source = volume_root.parent / "objects"
+    source_identity = object_identity(source)
+    check(source_identity == [session["created_dirs"]["volume"][0], args.history_source_inode]
+          and source.resolve() == source, "history_source_identity_changed")
+    name = ".history-source-" + checksum
+    current = history_binding(root)
+    if current:
+        check(current["ops"] == str(ops) and current["ops_identity"] == ops_identity and current["sha256"] == checksum
+              and current["source_identity"] == source_identity, "history_binding_conflict")
+    device = volume_root.stat().st_dev
+    with contextlib.ExitStack() as handles:
+        ops_fd = handles.enter_context(history_dir(ops))
+        source_fd = handles.enter_context(history_dir(source))
+        src = os.fstat(source_fd)
+        check((src.st_dev, src.st_ino) == (device, args.history_source_inode)
+              and os.fstat(ops_fd).st_ino == ops_identity[1], "history_input_identity_changed")
+        fd = os.open(".adoption.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=ops_fd)
+        handles.callback(os.close, fd)
+        gate = os.fstat(fd)
+        check(stat.S_ISREG(gate.st_mode) and gate.st_uid == os.getuid() and not gate.st_mode & 0o022 and
+              gate.st_dev == os.fstat(ops_fd).st_dev,
+              "invalid_history_lock")
+        check(subprocess.run(["flock", "-n", str(fd)], pass_fds=(fd,), check=False).returncode == 0,
+              "history_adoption_busy")
+        held = os.stat(".adoption.lock", dir_fd=ops_fd, follow_symlinks=False)
+        check((held.st_dev, held.st_ino) == (gate.st_dev, gate.st_ino), "history_lock_changed")
+        inventory = history_control(ops_fd, "remaining.tsv", 64 * 1024**2)
+        rows, completed = history_rows(inventory, checksum, ops_fd)
+        dest_fd = None
+        if args.apply:
+            volume_fd = handles.enter_context(history_dir(volume_root))
+            check(os.fstat(volume_fd).st_ino == session["created_dirs"]["volume"][1], "directory_identity_mismatch")
+            dest_fd = handles.enter_context(history_dir(name, volume_fd, create=True))
+            target = os.fstat(dest_fd)
+            check(target.st_dev == device and target.st_uid == os.getuid()
+                  and stat.S_IMODE(target.st_mode) == 0o700, "invalid_history_projection")
+        touched = {}
+        linked = links = remaining_bytes = 0
+        for index, (digest, size) in enumerate(rows.items(), 1):
+            if index <= completed:
+                continue
+            linked += project_object(source_fd, dest_fd, digest, size, device, touched)
+            links += 1
+            remaining_bytes += size
+        operation = None
+        if dest_fd is not None:
+            held = os.stat(".adoption.lock", dir_fd=ops_fd, follow_symlinks=False)
+            check((held.st_dev, held.st_ino) == (gate.st_dev, gate.st_ino), "history_lock_changed")
+            sync_history_projection(dest_fd, touched)
+            os.fsync(volume_fd)
+            operation = dict(kind="adopt_history", manifest="/history-ops/remaining.tsv",
+                             sha256=checksum, source_root="/volume/" + name,
+                             source_device=device, source_inode=target.st_ino)
+            binding = dict(ops=str(ops), ops_identity=ops_identity, sha256=checksum, source_identity=source_identity,
+                           operation=operation)
+            if current:
+                check(current == binding, "history_binding_conflict")
+            else:
+                config = root / "config"
+                override = config / "history.compose.json"
+                if override.exists():
+                    check(not override.is_symlink() and override.read_bytes() == override_data,
+                          "history_compose_changed")
+                else:
+                    write(override, override_data)
+                write(config / "history-input.json", json.dumps(binding))
+                with history_dir(config) as config_fd:
+                    os.fsync(config_fd)
+        facts.update(dry_run=not args.apply, history_ops=str(ops), mount="/history-ops",
+                     history_source=str(source), source_identity=source_identity, completed=completed,
+                     candidates=len(rows), projected=links, linked=linked, remaining_bytes=remaining_bytes,
+                     operation=operation or (current and current["operation"]))
 
 
 def valid_images(release):
@@ -311,6 +554,8 @@ def release_refs(excluding=()):
     for marker in registry.glob("trove-nas-project.*.json"):
         other = registered_root(marker)
         check(other.is_dir(), "registered_root_missing")
+        if history := history_binding(other):
+            directories.add(Path(history["ops"]))
         for path in (other / "releases").glob("*.env"):
             if path in excluding or not path.is_file():
                 continue
@@ -838,6 +1083,12 @@ def locked(action, args):
         if current:
             config = json.loads((root / "config" / "nas.json").read_text())
             facts.update(workspace=config["workspace_id"], volume_uuid=config["volume"]["id"])
+    elif action == "history-input":
+        history_input(args)
+    elif action == "install-deploy":
+        check(hashlib.sha256((root / "compose.yaml").read_bytes()).hexdigest() == session["compose_sha256"],
+              "compose_file_changed")
+        install_deploy(args, reg)
     elif action == "import-image":
         import_image(args.release)
     elif action == "stage":
@@ -882,11 +1133,17 @@ def main():
     global root, registry, project, NULL
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["bootstrap", "state", "stage", "import-image", "init", "deploy",
-                                           "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material"])
+                                           "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material",
+                                           "history-input", "install-deploy"])
     parser.add_argument("release", nargs="?")
     parser.add_argument("--project")
     parser.add_argument("--root")
     parser.add_argument("--volume-root")
+    parser.add_argument("--history-ops")
+    parser.add_argument("--history-sha256")
+    parser.add_argument("--history-source-inode", type=int)
+    parser.add_argument("--from-deploy-sha256")
+    parser.add_argument("--to-deploy-sha256")
     parser.add_argument("--session")
     parser.add_argument("--ephemeral", action="store_true")
     parser.add_argument("--allow-formal-profile", action="store_true")

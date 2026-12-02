@@ -104,3 +104,59 @@ labels, bind identities, active and queued jobs and route leases, then removes
 the project's containers, network and exclusively owned data. If every
 container is already stopped, pass `--force-when-stopped`. External image or
 bind references keep the corresponding resources available for a later retry.
+
+### History adoption
+
+An existing registered project can install the updated deployment script
+while leaving its Compose template and current release in place. Run the
+candidate script from the deployment directory with the registered current
+digest and the candidate's Git artifact digest.
+
+```sh
+"$candidate_deploy" install-deploy --project "$project" \
+  --from-deploy-sha256 "$installed_digest" --to-deploy-sha256 "$candidate_digest" --dry-run
+```
+
+Run the same command with `--apply` to install the verified script. The
+installation is resumable with the same digest pair.
+
+Use a split data volume whose Trove directory and legacy `objects` directory
+are siblings. The operator directory must be private and contain the frozen
+`remaining.tsv`, its `inventory.sha256`, the row-number `cursor`, and the
+existing `.adoption.lock`. Use the checksum and source directory inode from
+the operator handoff.
+
+```sh
+./deploy history-input --project "$project" --history-ops "$operator_dir" \
+  --history-sha256 "$inventory_sha256" --history-source-inode "$legacy_inode" --dry-run
+```
+
+Review the candidate count and remaining bytes before running the same command
+with `--apply`. Preparation holds the legacy lock, checks each pending
+source name and size, and creates hard links for those exact objects inside
+`VOLUME_ROOT`. Preparation does not advance the cursor. Retrying the command
+reuses links to the same source inodes.
+
+The next activation mounts the same operator directory at `/history-ops`.
+The inventory, checksum, cursor, and lock share this directory so the
+application can observe file replacements. Existing `adopt-next` and
+`cas_adopt` executables are mounted read-only. The prepared links and CAS
+are visible through the same `/volume` mount. The legacy volume parent
+stays outside the service.
+
+Use the `operation` from the preparation report as the action of the
+`history` step in a node maintenance plan. Trove verifies object content
+before committing its progress. Confirm the operator cursor, run report, and
+an HTTPS Range read after the first batch. The prepared links remain under
+the dedicated Trove volume along with the CAS.
+
+For a running NAS container, compare the host and container lock identities
+and check the current cursor and run. The status request is read-only.
+
+```sh
+stat -c '%d:%i' "$operator_dir/.adoption.lock"
+docker exec "$nas" stat -c '%d:%i' /history-ops/.adoption.lock
+cat "$operator_dir/cursor"
+printf '{"kind":"get_run","run_id":"%s"}\n' "$run_id" |
+  docker exec -i "$nas" trove --socket /volume/library/management.sock maintenance --stdin
+```
