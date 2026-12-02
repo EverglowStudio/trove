@@ -152,6 +152,10 @@ fn stdin_query() -> Result<ItemQuery, Failure> {
 }
 
 impl CatalogArgs {
+    pub(super) fn is_search(&self) -> bool {
+        matches!(self.command, CatalogCommand::Search(_))
+    }
+
     pub(super) fn remote_readable(&self) -> bool {
         match self.command {
             CatalogCommand::Views
@@ -227,6 +231,8 @@ pub(super) async fn run(
     let workspace = super::workspace(args.workspace, default)?;
     let (client, management) = if let Some(socket) = &connection.socket {
         (local_client(socket)?, None)
+    } else if args.is_search() {
+        (connection.remote_library()?, None)
     } else {
         let (client, management) = connection.remote_clients()?;
         (client, Some(management))

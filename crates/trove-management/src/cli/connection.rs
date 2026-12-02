@@ -100,16 +100,23 @@ fn https_url(remote: &str) -> Result<reqwest::Url, Failure> {
 }
 
 impl Connection {
-    pub(super) fn validate(&self) -> Result<(), &'static str> {
+    pub(super) fn validate(&self, library_only: bool) -> Result<(), &'static str> {
         if self.profile.is_none() {
             let files = self.library_token_file.is_some()
                 || self.management_token_file.is_some()
                 || self.trusted_cert_file.is_some()
                 || self.use_system_roots;
-            if self.remote.is_some()
-                && (self.library_token_file.is_none() || self.management_token_file.is_none())
-            {
-                return Err("--remote requires --library-token-file and --management-token-file");
+            if self.remote.is_some() {
+                if library_only && self.library_token_file.is_none() {
+                    return Err("--remote catalog search requires --library-token-file");
+                }
+                if !library_only
+                    && (self.library_token_file.is_none() || self.management_token_file.is_none())
+                {
+                    return Err(
+                        "--remote requires --library-token-file and --management-token-file",
+                    );
+                }
             }
             if files && self.remote.is_none() {
                 return Err("remote connection files require --remote");
@@ -215,6 +222,18 @@ impl Connection {
     }
 
     pub fn remote_clients(&self) -> Result<(Client, ManagementServiceClient<Transport>), Failure> {
+        let management = self
+            .management_token_file
+            .as_deref()
+            .ok_or(Failure::Local("缺少 --management-token-file"))?;
+        let management =
+            RemoteAuthorization::new(&read_file(management, 514, true)?).map_err(Failure::Local)?;
+        let library = self.remote_library()?;
+        let client = management.connect(&library).map_err(Failure::Local)?;
+        Ok((library, client))
+    }
+
+    pub(super) fn remote_library(&self) -> Result<Client, Failure> {
         let url = self
             .remote
             .as_deref()
@@ -223,13 +242,7 @@ impl Connection {
             .library_token_file
             .as_deref()
             .ok_or(Failure::Local("缺少 --library-token-file"))?;
-        let management = self
-            .management_token_file
-            .as_deref()
-            .ok_or(Failure::Local("缺少 --management-token-file"))?;
         let bearer = read_file(bearer, 514, true)?;
-        let management =
-            RemoteAuthorization::new(&read_file(management, 514, true)?).map_err(Failure::Local)?;
         let certificate = self
             .trusted_cert_file
             .as_deref()
@@ -242,10 +255,8 @@ impl Connection {
             })
             .transpose()?
             .unwrap_or_default();
-        let library = Client::peer(url, &certificate, &bearer)
-            .map_err(|_| Failure::Local("HTTPS 地址、信任证书或 Library bearer 无效"))?;
-        let client = management.connect(&library).map_err(Failure::Local)?;
-        Ok((library, client))
+        Client::peer(url, &certificate, &bearer)
+            .map_err(|_| Failure::Local("HTTPS 地址、信任证书或 Library bearer 无效"))
     }
 }
 

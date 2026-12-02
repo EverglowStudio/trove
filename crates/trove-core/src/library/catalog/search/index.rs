@@ -21,6 +21,10 @@ const STATE: &str = "trove_search_watermark";
 const DOCUMENT: &str = "trove_search_document";
 const POSTING: &str = "trove_search_posting";
 const DEPENDENCY: &str = "trove_search_dependency";
+const BY_ITEM: [(&str, &str); 2] = [
+    (POSTING, "trove_search_posting_item"),
+    (DEPENDENCY, "trove_search_dependency_item"),
+];
 const SQL_WRITE_BATCH: usize = 200;
 const BUILD_PAGES_PER_TURN: usize = 8;
 const FINISHED_SCAN: &str = "-";
@@ -119,10 +123,7 @@ async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
     ] {
         db!(db.execute(&table)).map_err(database_error)?;
     }
-    for (table, name) in [
-        (POSTING, "trove_search_posting_item"),
-        (DEPENDENCY, "trove_search_dependency_item"),
-    ] {
+    for (table, name) in BY_ITEM {
         let index = Index::create()
             .name(name)
             .if_not_exists()
@@ -131,6 +132,56 @@ async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
             .col("item_id")
             .to_owned();
         db!(db.execute(&index)).map_err(database_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn validate_layout(store: &Store) -> Result<(), ConnectError> {
+    let missing =
+        || ConnectError::failed_precondition("catalog search layout must be provisioned offline");
+    let db = store.connection();
+    for (table, columns) in [
+        (
+            STATE,
+            &[
+                "workspace",
+                "format",
+                "incarnation",
+                "epoch",
+                "change_head",
+                "building_after",
+            ][..],
+        ),
+        (DOCUMENT, &["workspace", "item_id", "body"][..]),
+        (POSTING, &["workspace", "token", "item_id"][..]),
+        (DEPENDENCY, &["workspace", "source_id", "item_id"][..]),
+    ] {
+        let shape = Query::select()
+            .columns(columns.iter().copied())
+            .from(table)
+            .limit(0)
+            .to_owned();
+        db!(db.query_all(&shape)).map_err(|_| missing())?;
+    }
+    let names = BY_ITEM.map(|(_, name)| name);
+    let indexes = if db.get_database_backend() == DbBackend::Postgres {
+        Query::select()
+            .column("indexname")
+            .from("pg_indexes")
+            .and_where(Expr::col("schemaname").eq(Func::cust("current_schema")))
+            .and_where(Expr::col("indexname").is_in(names))
+            .to_owned()
+    } else {
+        Query::select()
+            .column("name")
+            .from("sqlite_schema")
+            .and_where(Expr::col("type").eq("index"))
+            .and_where(Expr::col("name").is_in(names))
+            .to_owned()
+    };
+    if db!(db.query_all(&indexes)).map_err(database_error)?.len() != BY_ITEM.len() {
+        return Err(missing());
     }
     Ok(())
 }

@@ -1,6 +1,8 @@
 #![cfg(all(unix, feature = "nas"))]
 //! Real PG/CAS, local-import provider process, Management UDS, TLS/metadata synchronization, SQLite and fixed-version read cache contract.
 //! Explicitly scheduled by the central runner; never silently skip missing inputs.
+#[path = "host_support/catalog_search.rs"]
+mod catalog_search;
 #[path = "../src/bin/trove-nas/config.rs"]
 mod config;
 #[cfg(target_os = "macos")]

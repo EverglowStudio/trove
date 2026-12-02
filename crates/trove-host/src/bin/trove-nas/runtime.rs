@@ -231,9 +231,12 @@ impl Services {
         self.platform = Some(Arc::new(Store::open_existing(&url).await?));
         let platform = self.platform.as_ref().expect("opened Store");
         let identity = platform.identity().await?;
-        if !initialize {
+        if initialize {
+            trove_core::library::catalog::search::provision_search_index(platform).await?;
+        } else {
             layout.verify_identity(&identity)?;
             schema::require_management(platform).await?;
+            trove_core::library::catalog::search::validate_search_index(platform).await?;
         }
         let cas = layout.root.join("cas");
         let file_store = tokio::task::spawn_blocking(move || FileStore::open(cas)).await??;

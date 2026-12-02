@@ -144,6 +144,12 @@ pub async fn provision_search_index(store: &Store) -> Result<(), ConnectError> {
     index::provision(store).await
 }
 
+/// Check the existing derived tables at strict host startup without writing DDL.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn validate_search_index(store: &Store) -> Result<(), ConnectError> {
+    index::validate_layout(store).await
+}
+
 pub(super) fn item_error(error: ItemError) -> ConnectError {
     match error {
         ItemError::InvalidKey | ItemError::InvalidPage | ItemError::InvalidVersion => {

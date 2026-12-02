@@ -174,10 +174,16 @@ pub fn platform_router(
     local: bool,
     authorize: weft_account_private::Authorizer,
 ) -> connectrpc::Router {
+    use trove_core::library::catalog::search::SearchService;
     let handler = weft_core::rpc::Handler::Owner {
         owner: owner.clone(),
         allow_proxy: local,
     };
     let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
-    weft_account_private::PrivateService::register(owner, authorize, router)
+    let router = weft_account_private::PrivateService::register(owner.clone(), authorize, router);
+    if local {
+        SearchService::local(owner).register(router)
+    } else {
+        router
+    }
 }

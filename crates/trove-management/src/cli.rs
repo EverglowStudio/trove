@@ -72,7 +72,8 @@ impl Cli {
                 Self::command().error(ErrorKind::ArgumentConflict, connection::LOCAL_ONLY_MESSAGE)
             );
         }
-        cli.connection.validate().map_err(|message| {
+        let library_only = matches!(&cli.command, Command::Catalog(args) if args.is_search());
+        cli.connection.validate(library_only).map_err(|message| {
             Self::command().error(ErrorKind::MissingRequiredArgument, message)
         })?;
         let profile_command = matches!(cli.command, Command::Profile(_));

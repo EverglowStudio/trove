@@ -100,6 +100,11 @@ impl Transport {
         let trash_scope =
             trove_management::recently_deleted::TrashScope::library_owner(&lan.workspace_id)?;
         let router = trove_host::platform_router(owner.clone(), false, lan.account_private);
+        let router = trove_core::library::catalog::search::SearchService::for_workspace(
+            owner.clone(),
+            lan.workspace_id.clone(),
+        )
+        .register(router);
         let router = match lan.receiver {
             Some(receiver) => receiver.register(router),
             None => weft_core::peer::PeerService::new(
