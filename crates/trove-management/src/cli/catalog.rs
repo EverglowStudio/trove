@@ -228,10 +228,11 @@ pub(super) async fn run(
     args: CatalogArgs,
     default: Option<String>,
 ) -> Result<(), Failure> {
+    let library_only = args.is_search();
     let workspace = super::workspace(args.workspace, default)?;
     let (client, management) = if let Some(socket) = &connection.socket {
         (local_client(socket)?, None)
-    } else if args.is_search() {
+    } else if library_only {
         (connection.remote_library()?, None)
     } else {
         let (client, management) = connection.remote_clients()?;
