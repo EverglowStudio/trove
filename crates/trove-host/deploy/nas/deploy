@@ -50,7 +50,7 @@ def overlaps(a, b):
 
 
 def read_mounts():
-    mountinfo = Path(os.environ.get("TROVE_DEPLOY_MOUNTINFO", "/proc/self/mountinfo"))
+    mountinfo = Path("/proc/self/mountinfo")
     if not mountinfo.exists():
         return []
     mounts = []
@@ -430,7 +430,11 @@ def _cleanup_created(path, recorded_id, recorded_stat):
     if not matched:
         return False
     try:
-        shutil.rmtree(path)
+        guard_tree(path)
+        if recorded_id is None:
+            path.rmdir()
+        else:
+            shutil.rmtree(path)
         return True
     except Exception:
         return False
@@ -790,10 +794,6 @@ def locked(action, args):
         volume_root = safe_root(session.get("volume_root", str(root / "volume")))
         check(volume_root == root / "volume" or not paths_overlap(root, volume_root), "volume_root_overlaps_root")
         project = project_name(session["project"])
-        if session.get("pending_image"):
-            check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
-            del session["pending_image"]
-            save_session()
         owned = session["created_dirs"]
         check(set(owned) == {".", *BINDS}, "unexpected_session_directories")
         for name, identity in owned.items():
@@ -813,6 +813,10 @@ def locked(action, args):
         check(reg.get("root_identity") == session["created_dirs"]["."]
               and reg.get("volume_identity") == session["created_dirs"]["volume"], "wrong_project_root")
         assert_ownership(*resources())
+        if session.get("pending_image"):
+            check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
+            del session["pending_image"]
+            save_session()
     if action in ("deploy", "rollback", "init"):
         values = read_env(env_path(release))
         check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
