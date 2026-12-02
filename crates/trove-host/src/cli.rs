@@ -266,7 +266,12 @@ async fn run(
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     let views = match args.command.mount() {
-        Some((options, _)) => views::parse(&options.views)?,
+        Some((options, _)) => {
+            let manages_files = remote
+                .as_ref()
+                .is_none_or(|peer| peer.volume.manages_files());
+            views::parse(&options.views, manages_files)?
+        }
         None => Vec::new(),
     };
     let plugins = match args.command.runtime() {
@@ -500,7 +505,7 @@ mod tests {
             );
             let (options, initialize) = args.command.mount().unwrap();
             assert_eq!(initialize, command == "mount-init");
-            assert_eq!(views::parse(&options.views).unwrap().len(), 2);
+            assert_eq!(views::parse(&options.views, true).unwrap().len(), 2);
         }
     }
 

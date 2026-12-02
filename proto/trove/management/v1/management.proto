@@ -82,6 +82,7 @@ message RecentlyDeletedEntries {
   string next = 2;
   uint64 revision = 3;
   optional int64 next_expiry_ms = 4;
+  int64 observed_at_ms = 5;
 }
 message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
 message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; }

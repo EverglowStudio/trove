@@ -5,7 +5,9 @@
 mod command;
 pub mod derived;
 mod filesystem;
+mod recent;
 mod trash;
+pub use derived::recent::NAME as RECENTLY_DELETED_NAME;
 pub use trash::RemoteVolume;
 #[cfg(test)]
 mod tests;
@@ -373,6 +375,11 @@ where
     let mut host: Option<Arc<MountHost>> = None;
     let mut listener: Option<transport::Listener> = None;
     let mut attempted = false;
+    let namespace = Arc::new(derived::Namespace::for_mount(
+        files.owner(),
+        management.clone(),
+        config.remote.as_ref(),
+    ));
     let result = async {
         cancelled(&stop)?;
         let directory = filesystem::Directory::prepare(config.path.clone(), files.root().into()).await?;
@@ -381,7 +388,7 @@ where
         // Register the product executor on the very same Owner for initial
         // publication and reopening saved derived generations.
         let mut options = config.options();
-        options.derived_namespace = Some(Arc::new(derived::Namespace::for_mount(files.owner(), management, config.remote.as_ref())));
+        options.derived_namespace = Some(namespace.clone());
         let mounted = if initialize {
             files.initialize_mount(options).await?
         } else {
@@ -438,6 +445,9 @@ where
             let mounted = host.as_ref().expect("attached host");
             let connection = listener.as_ref().expect("attached listener");
             let mut derived = mounted.derived_failure();
+            let private_directory =
+                recent::maintain(files, &management, mounted, &config, &namespace);
+            tokio::pin!(private_directory);
             loop {
                 if derived.borrow_and_update().is_some() {
                     // The typed failure remains available through view_failure.
@@ -447,6 +457,7 @@ where
                 tokio::select! { biased;
                     error = &mut service_failure => break Err(error),
                     _ = stop.cancelled() => break Ok(()),
+                    result = &mut private_directory => break result,
                     error = mounted.wait_failure() => break Err(error.into()),
                     result = connection.done.clone() => break match result {
                         Err(error) => Err(error),

@@ -19,6 +19,7 @@ use weft_mount_catalog::{
 };
 use weft_storage::items::ItemError;
 
+pub(super) mod recent;
 mod refresh;
 #[cfg(test)]
 mod tests;
@@ -137,6 +138,7 @@ impl PageCursor {
 pub struct Namespace {
     owner: Arc<Owner>,
     authority: Option<Authority>,
+    pub(super) recent_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
 }
 
@@ -162,8 +164,13 @@ impl Namespace {
         Self {
             owner,
             authority,
+            recent_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
         }
+    }
+
+    pub(super) fn manages_files(&self) -> bool {
+        self.authority.is_some()
     }
 
     fn compiler(&self, input: &DerivedInputVersion) -> ViewCompiler {
@@ -291,18 +298,48 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 }
 
 impl DerivedNamespace for Namespace {
+    fn root_access_key(&self, plan: &DerivedPlan) -> CatalogResult<Option<Vec<u8>>> {
+        if plan.format == recent::FORMAT {
+            self.recent_access_key(plan).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn authorize_directory<'a>(
+        &'a self,
+        space: &'a weft_storage::items::ItemSpaceKey,
+        key: &'a [u8],
+    ) -> DerivedFuture<'a, ()> {
+        Box::pin(self.check_recent_directory(space, key))
+    }
+
+    fn authorize_open<'a>(
+        &'a self,
+        space: &'a weft_storage::items::ItemSpaceKey,
+        key: &'a [u8],
+        file: &'a weft_storage::items::ItemFile,
+    ) -> DerivedFuture<'a, ()> {
+        Box::pin(self.check_recent_file(space, key, file))
+    }
+
     fn remove_file<'a>(
         &'a self,
         operation: &'a str,
         selection: &'a weft_mount_catalog::DerivedFileSelection,
     ) -> DerivedFuture<'a, ()> {
         Box::pin(async move {
+            if selection.binding.plan.format == recent::FORMAT {
+                return Err(CatalogError::PermissionDenied);
+            }
             let authority = self
                 .authority
                 .as_ref()
                 .ok_or(CatalogError::PermissionDenied)?;
             let request = trash_request(operation, selection)?;
-            authority.delete(request).await
+            authority.delete(request).await?;
+            self.recent_changes.notify_one();
+            Ok(())
         })
     }
 
@@ -311,7 +348,16 @@ impl DerivedNamespace for Namespace {
         current: &'a DerivedBinding,
         target: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, weft_mount_catalog::DerivedRefresh> {
-        Box::pin(self.refresh_plan(current, target))
+        Box::pin(async move {
+            if current.plan.format == recent::FORMAT {
+                // Its private directory revision is maintained by the library,
+                // independently of the public Item journal.
+                return Ok(weft_mount_catalog::DerivedRefresh::Unchanged(
+                    current.plan.clone(),
+                ));
+            }
+            self.refresh_plan(current, target).await
+        })
     }
 
     fn prepare<'a>(
@@ -320,6 +366,9 @@ impl DerivedNamespace for Namespace {
         input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan> {
         Box::pin(async move {
+            if encoded.format == recent::FORMAT {
+                return self.prepare_recent(encoded, input).await;
+            }
             let plan = decode_plan(encoded)?
                 .with_input_version(&input.space, &input.version)
                 .map_err(catalog_error)?;
@@ -346,6 +395,9 @@ impl DerivedNamespace for Namespace {
         limit: u32,
     ) -> DerivedFuture<'a, DerivedPage> {
         Box::pin(async move {
+            if binding.plan.format == recent::FORMAT {
+                return self.recent_page(binding, directory, after, limit).await;
+            }
             let result = self.directory_page(binding, directory, after, limit).await;
             if matches!(result, Err(CatalogError::StaleDirectory)) {
                 self.pending_pages

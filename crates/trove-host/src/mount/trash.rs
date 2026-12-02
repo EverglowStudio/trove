@@ -3,7 +3,10 @@ use crate::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use trove_management::{
     Management,
-    api::{ManagementServiceClient, TrashMemberRequest},
+    api::{
+        ManagementServiceClient, RecentlyDeletedEntries, RecentlyDeletedEntry, RecentlyDeletedKey,
+        RecentlyDeletedPage, TrashMemberRequest,
+    },
     recently_deleted::TrashScope,
     remote::RemoteAuthorization,
 };
@@ -18,6 +21,10 @@ pub struct RemoteVolume {
 }
 
 impl RemoteVolume {
+    pub fn manages_files(&self) -> bool {
+        self.authority.is_some()
+    }
+
     pub fn read_peer(&self) -> &ReadPeer {
         &self.bytes
     }
@@ -67,6 +74,19 @@ pub(super) struct RemoteAuthority {
 }
 
 impl RemoteAuthority {
+    async fn call<T>(
+        &self,
+        workspace: &str,
+        operation: impl Future<Output = std::result::Result<T, weft_core::ConnectError>>,
+    ) -> CatalogResult<T> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            self.verify(workspace).await?;
+            operation.await.map_err(|error| authority_error(error.code))
+        })
+        .await
+        .map_err(|_| CatalogError::AuthorityUnavailable)?
+    }
+
     async fn verify(&self, workspace: &str) -> CatalogResult<()> {
         if workspace != self.scope.workspace_id {
             return Err(CatalogError::PermissionDenied);
@@ -93,32 +113,75 @@ pub(super) enum Authority {
 }
 
 impl Authority {
+    pub(super) async fn list(
+        &self,
+        request: RecentlyDeletedPage,
+    ) -> CatalogResult<RecentlyDeletedEntries> {
+        let workspace = request.workspace_id.clone();
+        match self {
+            Self::Local(host) => host
+                .list_recently_deleted(&local_scope(&workspace)?, request)
+                .await
+                .map_err(|e| authority_error(e.code())),
+            Self::Remote(remote) => {
+                remote
+                    .call(&workspace, async {
+                        Ok(remote
+                            .management
+                            .list_recently_deleted(request)
+                            .await?
+                            .into_owned())
+                    })
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn get(&self, key: RecentlyDeletedKey) -> CatalogResult<RecentlyDeletedEntry> {
+        let workspace = key.workspace_id.clone();
+        match self {
+            Self::Local(host) => host
+                .get_recently_deleted(&local_scope(&workspace)?, key)
+                .await
+                .map_err(|e| authority_error(e.code())),
+            Self::Remote(remote) => {
+                remote
+                    .call(&workspace, async {
+                        Ok(remote
+                            .management
+                            .get_recently_deleted(key)
+                            .await?
+                            .into_owned())
+                    })
+                    .await
+            }
+        }
+    }
+
     pub(super) async fn delete(&self, request: TrashMemberRequest) -> CatalogResult<()> {
-        let workspace = &request.workspace_id;
+        let workspace = request.workspace_id.clone();
         match self {
             Self::Local(host) => {
-                let scope = TrashScope::library_owner(workspace)
-                    .map_err(|error| authority_error(error.code()))?;
+                let scope = local_scope(&workspace)?;
                 host.delete_member(&scope, request)
                     .await
                     .map_err(|error| authority_error(error.code()))?;
             }
             Self::Remote(remote) => {
-                tokio::time::timeout(Duration::from_secs(15), async {
-                    remote.verify(&request.workspace_id).await?;
-                    remote
-                        .management
-                        .delete_member(request)
-                        .await
-                        .map_err(|error| authority_error(error.code))?;
-                    Ok::<(), CatalogError>(())
-                })
-                .await
-                .map_err(|_| CatalogError::AuthorityUnavailable)??;
+                remote
+                    .call(&workspace, async {
+                        remote.management.delete_member(request).await?;
+                        Ok(())
+                    })
+                    .await?;
             }
         }
         Ok(())
     }
+}
+
+fn local_scope(workspace: &str) -> CatalogResult<TrashScope> {
+    TrashScope::library_owner(workspace).map_err(|e| authority_error(e.code()))
 }
 
 fn authority_error(code: ErrorCode) -> CatalogError {

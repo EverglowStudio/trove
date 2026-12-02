@@ -18,10 +18,12 @@ pub(super) struct Selection {
     path: Vec<String>,
 }
 
-pub(super) fn parse(values: &[String]) -> Result<Vec<Selection>> {
-    // The shared catalog admits at most 32 derived boundaries per mount.
-    if values.len() > 32 {
-        return Err(Error::Invalid("at most 32 --view selections are supported"));
+pub(super) fn parse(values: &[String], manages_files: bool) -> Result<Vec<Selection>> {
+    let available = weft_mount_catalog::MAX_DERIVED_BOUNDARIES - usize::from(manages_files);
+    if values.len() > available {
+        return Err(Error::Invalid(
+            "selected views exceed the mount's directory limit",
+        ));
     }
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
@@ -55,6 +57,11 @@ pub(super) fn parse(values: &[String]) -> Result<Vec<Selection>> {
             }
             let name = normalize_name(name)
                 .map_err(|_| Error::Invalid("--view requires a directory component"))?;
+            if manages_files && name == trove_host::mount::RECENTLY_DELETED_NAME {
+                return Err(Error::Invalid(
+                    "--view name is reserved for recently deleted files",
+                ));
+            }
             if !ids.insert(item_id.clone()) {
                 return Err(Error::Invalid("duplicate --view Item UUID"));
             }

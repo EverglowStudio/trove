@@ -420,7 +420,8 @@ impl Management {
         validate_page(&request.after, request.limit)?;
         let tx = self.store.begin().await?;
         let result = async {
-            expire(&tx, Some(&scope.workspace), now_ms()?).await?;
+            let now = now_ms()?;
+            expire(&tx, Some(&scope.workspace), now).await?;
             let revision = directory::revision(&tx, scope).await?;
             if request
                 .expected_revision
@@ -432,6 +433,7 @@ impl Management {
             let mut page = read_page(&tx, query, &request.after, request.limit).await?;
             page.revision = revision;
             page.next_expiry_ms = directory::next_deadline(&tx, scope).await?;
+            page.observed_at_ms = now;
             Ok(Some(page))
         }
         .await;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::mount::tests as mount_tests;
+use std::os::unix::fs::MetadataExt;
 use trove_core::library::catalog::projection::{PublicationMetadata, PublishedFile};
 use trove_management::{
     api::{RecentlyDeletedPage, RestoreMemberRequest},
@@ -10,6 +11,14 @@ use weft_mount_catalog::{CatalogStore, EntryKind};
 
 fn id() -> String {
     uuid::Uuid::now_v7().to_string()
+}
+
+fn target(session: &wire::MountSession, entry: &wire::Snapshot) -> wire::ItemRequest {
+    wire::ItemRequest {
+        session: session.clone(),
+        item: entry.entry.identity(),
+        native_incarnation: entry.native_incarnation,
+    }
 }
 
 async fn lookup_member(
@@ -52,7 +61,20 @@ async fn selected_occurrence() {
     catalog.initialize().await.unwrap();
     let input = tmp.path().join("body");
     std::fs::write(&input, b"shared body").unwrap();
-    let manifest = owner.files().unwrap().import_file(input).await.unwrap();
+    let manifest = owner.files().unwrap().import_file(&input).await.unwrap();
+    let cas_path = owner
+        .files()
+        .unwrap()
+        .ready_path(&manifest.hash)
+        .await
+        .unwrap();
+    let physical_files = || {
+        [&input, &cas_path].map(|p| {
+            let file = std::fs::metadata(p).unwrap();
+            (file.dev(), file.ino(), file.nlink())
+        })
+    };
+    let original_files = physical_files();
     let bytes = ItemFile {
         hash: manifest.hash,
         size: manifest.size,
@@ -151,6 +173,7 @@ async fn selected_occurrence() {
         (EntryKind::File, second.file_id)
     );
     assert_ne!(first.occurrence_id, second.occurrence_id);
+    assert_eq!(physical_files(), original_files);
     let selection = store
         .selected_derived_file(mount_id, first.stamp())
         .await
@@ -166,15 +189,15 @@ async fn selected_occurrence() {
     else {
         panic!("managed file")
     };
-    let session = mount
+    let info = mount
         .bootstrap(wire::BootstrapRequest {
             mount_id: mount_id.clone(),
             process: weft_file_host::mount::extension_process_identity(std::process::id(), id())
                 .unwrap(),
         })
         .await
-        .unwrap()
-        .session;
+        .unwrap();
+    let session = info.session.clone();
     let operation = id();
     let request = wire::RemoveRequest {
         session: session.clone(),
@@ -234,6 +257,83 @@ async fn selected_occurrence() {
     assert_eq!(record.origin.as_option().unwrap().name, first.name);
     let receipt = record.deletion.as_option().unwrap();
     assert_eq!(receipt.command_id, operation);
+    let recent = DerivedMount {
+        boundary_id: id(),
+        parent: OccurrenceId::ROOT,
+        name: recent::NAME.into(),
+        plan: recent::plan(&config.workspace_id).unwrap(),
+    };
+    generation::install_generation(&store, mount.prepare_derived(recent).await.unwrap(), None)
+        .await;
+    let directory = mount
+        .lookup(wire::LookupRequest {
+            target: target(&session, &info.root),
+            name: recent::NAME.into(),
+        })
+        .await
+        .unwrap();
+    let listing = wire::PageRequest {
+        target: target(&session, &directory),
+        through: String::new(),
+        limit: 16,
+        lease_id: None,
+        include_dots: false,
+    };
+    let page = mount.page(listing.clone()).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    let recovered = mount
+        .lookup(wire::LookupRequest {
+            target: target(&session, &directory),
+            name: first.name.clone(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(recovered.entry.file_id, first.file_id.0);
+    assert_eq!(physical_files(), original_files);
+    let rejected = mount
+        .remove(wire::RemoveRequest {
+            session: session.clone(),
+            operation_id: id(),
+            expected: wire::EntryStamp {
+                occurrence_id: recovered.entry.occurrence_id,
+                revision: recovered.entry.revision,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            rejected,
+            wire::MountError::Failure {
+                code: wire::FailureCode::PermissionDenied,
+                ..
+            }
+        ),
+        "{rejected:?}"
+    );
+    let open = wire::OpenRequest {
+        target: target(&session, &recovered),
+        mode: wire::OpenMode::Read,
+        handle_id: id(),
+    };
+    assert!(matches!(
+        mount
+            .open(wire::OpenRequest {
+                mode: wire::OpenMode::Write,
+                handle_id: id(),
+                ..open.clone()
+            })
+            .await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::PermissionDenied,
+            ..
+        })
+    ));
+    let opened = mount.open(open.clone()).await.unwrap();
+    let handle = wire::HandleRequest {
+        session: session.clone(),
+        handle_id: opened.handle_id,
+    };
     assert!(
         lookup_member(&library, &view, &parent, &first.name)
             .await
@@ -262,6 +362,40 @@ async fn selected_occurrence() {
             .identity,
         expected.identity
     );
+    // The old directory and file are still natively retained after restoration.
+    assert!(mount.page(listing).await.is_err());
+    assert!(matches!(
+        mount
+            .open(wire::OpenRequest {
+                handle_id: id(),
+                ..open
+            })
+            .await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::NotFound,
+            ..
+        })
+    ));
+    let bytes = mount
+        .read(wire::ReadRequest {
+            handle: handle.clone(),
+            offset: 0,
+            length: 64,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bytes.data.as_slice(), b"shared body");
+    assert_eq!(physical_files(), original_files);
+    MountService::close(mount.as_ref(), handle).await.unwrap();
+    for entry in [recovered, directory] {
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: target(&session, &entry),
+                retain_id: entry.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+    }
     mount.detach(session).await.unwrap();
     mount.close().await.unwrap();
     host.close().await.unwrap();

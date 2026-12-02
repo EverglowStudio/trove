@@ -10,19 +10,28 @@ fn selections_accept_multiple_unicode_components_and_normalize_before_deduplicat
         format!("{FIRST}=评分影片"),
         format!("{SECOND}=Cafe\u{301}=精选"),
     ];
-    let selected = parse(&values).unwrap();
+    let selected = parse(&values, true).unwrap();
     assert_eq!(selected[0].name, "评分影片");
     assert_eq!(selected[1].name, "Café=精选");
-    let selected = parse(&[format!("{FIRST}/source/data=stash")]).unwrap();
+    let selected = parse(&[format!("{FIRST}/source/data=stash")], true).unwrap();
     assert_eq!(selected[0].path, ["source", "data"]);
     assert_eq!(selected[0].name, "stash");
-    assert!(parse(&[]).unwrap().is_empty());
-    assert!(parse(&[format!("{FIRST}=Café"), format!("{SECOND}=Cafe\u{301}")]).is_err());
+    assert!(parse(&[], true).unwrap().is_empty());
     assert!(
-        parse(&[
-            format!("{FIRST}=first"),
-            format!("{}=second", FIRST.to_uppercase())
-        ])
+        parse(
+            &[format!("{FIRST}=Café"), format!("{SECOND}=Cafe\u{301}")],
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            &[
+                format!("{FIRST}=first"),
+                format!("{}=second", FIRST.to_uppercase())
+            ],
+            true
+        )
         .is_err()
     );
 }
@@ -48,19 +57,31 @@ fn selections_reject_invalid_pairs_and_components_without_echoing_input() {
         format!("{FIRST}/data/=stash"),
         format!("{FIRST}={}", "片".repeat(86)),
     ] {
-        let error = parse(std::slice::from_ref(&value)).unwrap_err();
+        let error = parse(std::slice::from_ref(&value), true).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)));
         let diagnostic = error.to_string();
         assert!(!diagnostic.contains("private"));
         assert!(!diagnostic.contains(FIRST));
         assert!(!diagnostic.contains(&"片".repeat(86)));
     }
-    assert!(parse(&[format!("{FIRST}=评分"), format!("{SECOND}=评分")]).is_err());
+    assert!(parse(&[format!("{FIRST}=评分"), format!("{SECOND}=评分")], true).is_err());
+}
+
+#[test]
+fn managed_volumes_reserve_one_directory_for_recovery() {
+    let recent = [format!(
+        "{FIRST}={}",
+        trove_host::mount::RECENTLY_DELETED_NAME
+    )];
+    assert!(parse(&recent, true).is_err());
+    assert!(parse(&recent, false).is_ok());
     let values: Vec<_> = (0..33)
         .map(|index| format!("{}=view-{index}", uuid::Uuid::now_v7()))
         .collect();
-    assert!(parse(&values[..32]).is_ok());
-    assert!(parse(&values).is_err());
+    assert!(parse(&values[..31], true).is_ok());
+    assert!(parse(&values[..32], true).is_err());
+    assert!(parse(&values[..32], false).is_ok());
+    assert!(parse(&values, false).is_err());
 }
 
 #[test]
