@@ -708,41 +708,53 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
     );
     let mut other_branches = date_creator_branches(providers, "other");
     if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
-        let stored =
-            plan::predicate_and(work.clone(), date_layout::present(date_layout::WORK_FOLDER));
-        other_branches.push(Branch {
-            id: "assigned-work".into(),
-            date_sources: Vec::new(),
-            label: "works".into(),
-            predicate: stored,
-            next: scalar_group(
-                "date_type:assigned_works",
-                date_layout::WORK_FOLDER,
-                date_type_files(
-                    "date_type:assigned_work:files",
-                    vec![NameToken::DateLeaf {
-                        layout: date_layout::DateLeaf::WorkFile,
-                    }],
-                ),
-            ),
-        });
         other_branches.push(Branch {
             id: "work".into(),
             date_sources: Vec::new(),
             label: "works".into(),
             predicate: work,
             next: node(
-                "date_type:works",
-                Operation::Group {
-                    key: Grouping::NamedRelation {
-                        steps: vec![date_type_work(ItemPredicate::default())],
-                        name: date_layout::work_template(),
-                    },
-                    direction: ItemSortDirection::Asc,
-                    next: Box::new(date_type_files(
-                        "date_type:work:files",
-                        vec![NameToken::WorkLeaf],
-                    )),
+                "date_type:work_layouts",
+                Operation::Branch {
+                    directories: false,
+                    branches: vec![
+                        Branch {
+                            id: "assigned".into(),
+                            date_sources: Vec::new(),
+                            label: "assigned".into(),
+                            predicate: date_layout::present(date_layout::WORK_FOLDER),
+                            next: scalar_group(
+                                "date_type:assigned_works",
+                                date_layout::WORK_FOLDER,
+                                date_type_files(
+                                    "date_type:assigned_work:files",
+                                    vec![NameToken::DateLeaf {
+                                        layout: date_layout::DateLeaf::WorkFile,
+                                    }],
+                                ),
+                            ),
+                        },
+                        Branch {
+                            id: "by-work".into(),
+                            date_sources: Vec::new(),
+                            label: "by-work".into(),
+                            predicate: ItemPredicate::default(),
+                            next: node(
+                                "date_type:works",
+                                Operation::Group {
+                                    key: Grouping::NamedRelation {
+                                        steps: vec![date_type_work(ItemPredicate::default())],
+                                        name: date_layout::work_template(),
+                                    },
+                                    direction: ItemSortDirection::Asc,
+                                    next: Box::new(date_type_files(
+                                        "date_type:work:files",
+                                        vec![NameToken::WorkLeaf],
+                                    )),
+                                },
+                            ),
+                        },
+                    ],
                 },
             ),
         });

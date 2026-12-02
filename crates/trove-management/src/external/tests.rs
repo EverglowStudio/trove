@@ -614,16 +614,22 @@ async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted
     };
     assert!(
         store
-            .external_publication_plan(&publish, wire::digest_bytes(b"bad publication"))
+            .external_publication_plan(&publish, wire::digest_bytes(b"bad publication"), None)
             .await
             .is_err()
     );
     publish.ready_digest = wire::digest(&ready).unwrap();
     let digest = wire::digest_bytes(b"exact publication");
+    let view = serde_json::from_value(serde_json::json!({
+        "id": "fixture", "layout": "flat_works", "short_code": "fx",
+        "group_as_work_in_date_type": true
+    }))
+    .unwrap();
     let plan = store
-        .external_publication_plan(&publish, digest)
+        .external_publication_plan(&publish, digest, Some(view))
         .await
         .unwrap();
+    assert!(plan.view.as_ref().unwrap().group_as_work_in_date_type);
     let pin = plan.request.expected_root.as_ref().unwrap();
     assert_eq!(
         (&pin.id, &pin.version, pin.directory, pin.size),
@@ -632,14 +638,18 @@ async fn publication_requires_the_original_ready_pin_before_any_job_is_submitted
     assert_eq!(plan.request.key.command_id, publish.command_id.to_string());
     assert_eq!(
         store
-            .external_publication_plan(&publish, digest)
+            .external_publication_plan(&publish, digest, None)
             .await
             .unwrap(),
         plan
     );
     assert!(
         store
-            .external_publication_plan(&publish, wire::digest_bytes(b"different command bytes"))
+            .external_publication_plan(
+                &publish,
+                wire::digest_bytes(b"different command bytes"),
+                None
+            )
             .await
             .is_err()
     );

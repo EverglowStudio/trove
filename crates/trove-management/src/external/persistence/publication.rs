@@ -6,6 +6,7 @@ impl ManagementStore {
         &self,
         input: &PublishOperation,
         input_digest: wire::Digest,
+        view: Option<trove_core::library::views::ProviderViewSpec>,
     ) -> Result<OperationPublication> {
         let tx = self.begin().await?;
         let result = async {
@@ -73,6 +74,7 @@ impl ManagementStore {
             let plan = OperationPublication {
                 request,
                 ready,
+                view,
                 job: None,
                 proof: None,
                 completed: None,

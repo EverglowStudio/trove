@@ -298,7 +298,7 @@ async fn grouped_date_names() {
         let external = |value: &str| json!({"namespace": PROVIDER, "value": value});
         let public = PublicationMetadata::parse(&serde_json::to_vec(&json!({
             "author": {"external_id":external("author"),"title":"Creator"},
-            "work": {"external_id":external(work),"title":"Shared title"},
+            "work": {"external_id":external(work),"title":"Shared title","published_at":"2020-01-02T00:04:00+09:00"},
             "media": {"external_id":external(media),"name":"note.json","kind":"file","role":"attachment"}
         })).unwrap()).unwrap();
         library
@@ -342,11 +342,11 @@ async fn grouped_date_names() {
     let mut members = BTreeSet::new();
     for (folder, expected_names) in [
         (
-            "gl unknown_datetime Creator Shared title",
+            "gl 20-01-02 00:04 Creator Shared title",
             &["note.json", "note__c.json"][..],
         ),
         (
-            "gl unknown_datetime Creator Shared title [2]",
+            "gl 20-01-02 00:04 Creator Shared title [2]",
             &["note.json"][..],
         ),
     ] {

@@ -1097,8 +1097,23 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
         panic!()
     };
     assert_eq!(branches[0].id, "work");
+    let Operation::Branch {
+        branches: layouts,
+        directories: false,
+    } = &branches[0].next.operation
+    else {
+        panic!("date work layouts must remain at the same directory level");
+    };
+    assert_eq!(layouts[0].id, "assigned");
     assert!(matches!(
-        branches[0].next.operation,
+        layouts[0].next.operation,
+        Operation::Group {
+            key: Grouping::Property { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        layouts[1].next.operation,
         Operation::Group {
             key: Grouping::NamedRelation { .. },
             ..

@@ -530,7 +530,10 @@ async fn rejects_unlisted_fields_invalid_input_and_conflicting_bindings_before_a
         assert!(!error.to_string().contains("private-fixture-value"));
     }
     let good = example.to_string();
+    let mut conflicting_dates = example.clone();
+    conflicting_dates["work"]["published_at"] = json!("2020-01-09");
     let mut bad_inputs = vec![
+        serde_json::to_vec(&conflicting_dates).unwrap(),
         Vec::new(),
         b"{".to_vec(),
         format!("{good}[]").into_bytes(),

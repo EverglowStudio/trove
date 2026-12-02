@@ -96,6 +96,8 @@ struct PublicWork {
     #[serde(default, deserialize_with = "present")]
     summary: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    published_at: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     published_at_ms: Option<i64>,
 }
 
@@ -168,6 +170,14 @@ impl PublicationMetadata {
             nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
         }
         nonempty(&metadata.work.title, MAX_ITEM_TITLE_BYTES, "work title")?;
+        if let Some(value) = &metadata.work.published_at {
+            nonempty(value, 64, "work publication time")?;
+            if metadata.work.published_at_ms.is_some() {
+                return Err(ConnectError::invalid_argument(
+                    "ambiguous work publication time",
+                ));
+            }
+        }
         if let Some(summary) = &metadata.work.summary
             && summary.contains('\0')
         {
@@ -199,7 +209,13 @@ impl PublicationMetadata {
 
     /// File-only sources contribute the canonical target and its visible name.
     /// Scope the digest by provider without publishing opaque target input.
-    pub fn from_file(provider: &str, target: &str, name: &str, file: &ItemFile) -> Self {
+    pub fn from_file(
+        provider: &str,
+        target: &str,
+        name: &str,
+        file: &ItemFile,
+        collection: Option<&str>,
+    ) -> Self {
         let external_id = ExternalId {
             namespace: provider.into(),
             value: blake3::hash(target.as_bytes()).to_hex().to_string(),
@@ -211,6 +227,7 @@ impl PublicationMetadata {
             work: PublicWork {
                 external_id: external_id.clone(),
                 title: name.into(),
+                published_at: None,
                 published_at_ms: None,
                 summary: None,
             },
@@ -231,7 +248,7 @@ impl PublicationMetadata {
                     None
                 },
                 page_ordinal: None,
-                collection: None,
+                collection: collection.map(str::to_owned),
             },
             tags: Vec::new(),
         })
@@ -259,17 +276,23 @@ fn kind_from_extension(name: &str) -> MediaKind {
 
 impl PublicWork {
     fn published_fact(&self, key: &str) -> Option<facts::TimeFact> {
-        self.published_at_ms.map(|ms| {
-            normalize_time(
-                TimeField::Published,
-                Some(TimeInput::EpochMilliseconds(ms)),
-                FactOrigin {
-                    source_key: key.into(),
-                    field: "/work/published_at_ms".into(),
-                },
-                None,
+        let (field, raw) = if let Some(text) = &self.published_at {
+            ("/work/published_at", TimeInput::Text(text.clone()))
+        } else {
+            (
+                "/work/published_at_ms",
+                TimeInput::EpochMilliseconds(self.published_at_ms?),
             )
-        })
+        };
+        Some(normalize_time(
+            TimeField::Published,
+            Some(raw),
+            FactOrigin {
+                source_key: key.into(),
+                field: field.into(),
+            },
+            None,
+        ))
     }
 
     fn properties(&self, provider: &str) -> Result<ItemProperties, ConnectError> {

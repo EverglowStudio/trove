@@ -86,11 +86,17 @@ impl Publications {
                 let receipt = target.publication.ok_or(Error::Schema)?;
                 let file = receipt.object.file.as_ref().ok_or(Error::Schema)?;
                 let public = if target.source.public_metadata.is_empty() {
+                    // A descendant has a durable selected root label. A single
+                    // observed file does not establish a source directory name.
+                    let collection = (request.plugin_id == "weft.local-import"
+                        && target.parent_item_id != request.parent_item_id)
+                        .then_some(request.name.as_str());
                     PublicationMetadata::from_file(
                         &request.plugin_id,
                         &target.source.id,
                         &target.name,
                         file,
+                        collection,
                     )
                 } else {
                     match PublicationMetadata::parse(&target.source.public_metadata) {

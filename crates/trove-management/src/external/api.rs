@@ -149,6 +149,8 @@ pub struct Operations {
 pub struct OperationPublication {
     pub request: weft_ingest::jobs::SubmitJob,
     pub ready: wire::ReadyVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<trove_core::library::views::ProviderViewSpec>,
     pub job: Option<weft_ingest::jobs::JobRecord>,
     pub proof: Option<weft_ingest::jobs::TargetSnapshot>,
     pub completed: Option<weft_ingest::jobs::CompletedJobReceipt>,

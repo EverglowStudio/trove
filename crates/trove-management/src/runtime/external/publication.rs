@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::scheduler::{ProjectionFailure, publications::Publications};
 use weft_ingest::jobs::{JobRecord, JobState};
 
 impl Worker {
@@ -7,9 +8,17 @@ impl Worker {
         input: PublishOperation,
         input_digest: wire::Digest,
     ) -> Result<OperationReceipt> {
+        let source = self.store.external_plan(input.operation_id).await?;
+        let view = self
+            .plugins
+            .lock()
+            .await
+            .get(&source.provider)
+            .filter(|plugin| plugin.handle.manifest().artifact == source.artifact)
+            .and_then(|plugin| plugin.metadata.view.clone());
         let mut plan = self
             .store
-            .external_publication_plan(&input, input_digest)
+            .external_publication_plan(&input, input_digest, view)
             .await?;
         if plan.completed.is_some() {
             return self.store.external_command(input.command_id).await;
@@ -132,6 +141,13 @@ impl Worker {
                     return Err(Error::Conflict);
                 }
                 let root = snapshot.root_target.as_deref().ok_or(Error::Schema)?;
+                if self.store.has_catalog() {
+                    let library = self.store.library(&snapshot.request.space.workspace_id)?;
+                    Publications::new(plan.view.clone())
+                        .drain(&library, self.ingest.jobs(), &snapshot.request)
+                        .await
+                        .map_err(ProjectionFailure::into_error)?;
+                }
                 let target = self.ingest.jobs().target(&key, root).await?;
                 plan.proof = Some(target);
                 // Save the original target's receipt/source/intent/edge before
