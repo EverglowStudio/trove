@@ -1,5 +1,6 @@
 //! Per-node settlement of the exact bytes of an expired Catalog member.
 mod authority;
+pub mod replica;
 #[cfg(test)]
 mod tests;
 mod worker;

@@ -1,26 +1,23 @@
-use super::{
-    authority::{Approval, Proof},
-    *,
-};
+use super::{authority::Proof, *};
 use std::sync::{Arc, Mutex};
 use weft_core::{
     CancellationToken,
-    files::{FileError, FileStore, HeldRecoveryGuard, RecoveryState},
+    files::{FileError, FileStore, HeldRecoveryGuard, RecoveredFile, RecoveryState},
 };
 use weft_storage::{
     Store,
     items::{LocalFileFact, LocalFileStatus},
 };
 
-struct Held {
+pub(super) struct Held {
     gate: Arc<Mutex<HeldRecoveryGuard>>,
     state: RecoveryState,
-    blob: Option<InodeObservation>,
-    manifest: Option<InodeObservation>,
+    pub(super) blob: Option<InodeObservation>,
+    pub(super) manifest: Option<InodeObservation>,
 }
 
 impl Held {
-    fn open(
+    pub(super) fn open(
         files: &FileStore,
         expected: &Manifest,
         stop: &CancellationToken,
@@ -37,7 +34,10 @@ impl Held {
         })
     }
 
-    fn valid_for(&self, receipt: &ReclamationReceipt) -> std::result::Result<(), RetainedBecause> {
+    pub(super) fn valid_for(
+        &self,
+        receipt: &ReclamationReceipt,
+    ) -> std::result::Result<(), RetainedBecause> {
         if receipt.state != ReclamationState::Prepared {
             return if self.state == RecoveryState::BlobMissing {
                 Err(RetainedBecause::IncompletePair)
@@ -56,6 +56,24 @@ impl Held {
         } else {
             Err(RetainedBecause::ObjectChanged)
         }
+    }
+
+    pub(super) async fn finish(
+        &self,
+        stop: CancellationToken,
+    ) -> Result<(std::result::Result<RecoveredFile, FileError>, bool)> {
+        let gate = self.gate.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut gate = gate.lock().expect("one owned reclamation worker");
+            let removed = gate.finish(&stop);
+            let missing = removed.is_ok()
+                || matches!(
+                    gate.observe(),
+                    Ok(RecoveryState::BlobMissing | RecoveryState::BothMissing)
+                );
+            (removed, missing)
+        })
+        .await?)
     }
 }
 
@@ -226,21 +244,9 @@ impl ManagementStore {
             return Ok(None);
         }
 
-        let gate = held.gate.clone();
-        let stop = stop.clone();
-        let (removed, missing) = tokio::task::spawn_blocking(move || {
-            let mut gate = gate.lock().expect("one owned reclamation worker");
-            let removed = gate.finish(&stop);
-            let missing = removed.is_ok()
-                || matches!(
-                    gate.observe(),
-                    Ok(RecoveryState::BlobMissing | RecoveryState::BothMissing)
-                );
-            (removed, missing)
-        })
-        .await?;
+        let (removed, missing) = held.finish(stop.clone()).await?;
         if missing {
-            clear_availability(platform, tx, &approval, candidate).await?;
+            clear_availability(platform, tx, &approval.local, &candidate.manifest()).await?;
         }
         if let Err(error) = removed {
             // A prepared receipt remains retryable after either unlink or fsync failed.
@@ -307,19 +313,19 @@ impl ManagementStore {
     }
 }
 
-async fn clear_availability(
+pub(super) async fn clear_availability(
     platform: &Store,
     tx: &DatabaseTransaction,
-    approval: &Approval,
-    candidate: &Candidate,
+    local: &[(ItemSpaceKey, String)],
+    manifest: &Manifest,
 ) -> Result<()> {
     let fact = LocalFileFact {
-        hash: candidate.file.hash.clone(),
-        size: candidate.file.size,
+        hash: manifest.hash.clone(),
+        size: manifest.size,
         status: LocalFileStatus::Missing,
         verified_bytes: 0,
     };
-    for (space, file_id) in &approval.local {
+    for (space, file_id) in local {
         let (local, _) = platform
             .item_record_file_fact_in_transaction(tx, space, file_id, &fact, false)
             .await
@@ -331,7 +337,7 @@ async fn clear_availability(
     Ok(())
 }
 
-fn file_refusal(error: &FileError) -> RetainedBecause {
+pub(super) fn file_refusal(error: &FileError) -> RetainedBecause {
     use weft_core::files::ExactFileState;
     match error {
         FileError::Busy => RetainedBecause::Busy,

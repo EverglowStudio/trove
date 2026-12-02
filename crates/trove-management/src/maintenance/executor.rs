@@ -82,6 +82,14 @@ impl Management {
                 .reclamation_receipt(&trash_id.to_string())
                 .await
                 .map(Reply::Reclamation),
+            Command::GetReplicaReclamation {
+                authority,
+                trash_id,
+            } => self
+                .store
+                .replica_reclamation_receipt(&authority, &trash_id.to_string())
+                .await
+                .map(Reply::ReplicaReclamation),
             Command::Report {
                 run_id,
                 after,

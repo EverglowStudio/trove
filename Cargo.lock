@@ -4710,6 +4710,7 @@ dependencies = [
  "uuid",
  "weft-account-private",
  "weft-core",
+ "weft-file-cache",
  "weft-host-logging",
  "weft-ingest",
  "weft-mount-catalog",

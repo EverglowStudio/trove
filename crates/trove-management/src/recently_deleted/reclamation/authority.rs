@@ -13,6 +13,7 @@ use weft_storage::{
 pub(super) struct Approval {
     pub members: Vec<Candidate>,
     pub local: Vec<(ItemSpaceKey, String)>,
+    pub files: Vec<(ItemSpaceKey, replica::AuthorizedFile)>,
 }
 
 pub(super) enum Proof {
@@ -21,8 +22,57 @@ pub(super) enum Proof {
 }
 
 impl ManagementStore {
-    /// The live CAS gate must be held before begin(). All tables below are read
-    /// on that same lifecycle-fenced database transaction.
+    /// Local exclusions apply to both authoritative and replica storage.
+    pub(super) async fn node_retains(
+        &self,
+        tx: &DatabaseTransaction,
+        manifest: &Manifest,
+    ) -> Result<Option<RetainedBecause>> {
+        use RetainedBecause as Keep;
+        if self
+            .recently_deleted_retains_file_in_transaction(tx, &manifest.hash)
+            .await?
+        {
+            return Ok(Some(Keep::RecoverableMember));
+        }
+        if weft_mount_catalog::CatalogStore::derived_file_in_use(tx, &manifest.hash).await?
+            || self
+                .capture_retains_file_in_transaction(tx, &manifest.hash)
+                .await?
+            || self
+                .first_retention_in_transaction(tx, &manifest.hash)
+                .await?
+                .is_some()
+        {
+            return Ok(Some(Keep::NodeRetention));
+        }
+        match weft_writeback::schema_state(tx).await {
+            Ok(weft_writeback::SchemaState::Absent) => {}
+            Ok(weft_writeback::SchemaState::Present) => {
+                match weft_writeback::file_obligation(tx, manifest).await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Ok(Some(Keep::UnfinishedWork)),
+                    Err(_) => return Ok(Some(Keep::CoverageUnknown)),
+                }
+            }
+            Err(_) => return Ok(Some(Keep::CoverageUnknown)),
+        }
+        for role in [PlacementFileRole::Original, PlacementFileRole::Output] {
+            match self
+                .placement_file_obligations_in_transaction(tx, &manifest.hash, role, BOUND)
+                .await
+            {
+                Ok(values) if values.is_empty() => {}
+                Ok(_) => return Ok(Some(Keep::NodeRetention)),
+                Err(Error::Capacity) => return Ok(Some(Keep::CoverageUnknown)),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// All obligations are read on the caller's lifecycle-fenced transaction.
+    /// Physical release additionally holds the exact CAS gate before begin().
     pub(super) async fn prove_reclamation(
         &self,
         tx: &DatabaseTransaction,
@@ -34,44 +84,8 @@ impl ManagementStore {
         if candidate.expires_at_ms > now {
             return Ok(Proof::Retain(Keep::RecoverableMember));
         }
-        if self
-            .recently_deleted_retains_file_in_transaction(tx, &manifest.hash)
-            .await?
-        {
-            return Ok(Proof::Retain(Keep::RecoverableMember));
-        }
-        if weft_mount_catalog::CatalogStore::derived_file_in_use(tx, &manifest.hash).await?
-            || self
-                .capture_retains_file_in_transaction(tx, &manifest.hash)
-                .await?
-            || self
-                .first_retention_in_transaction(tx, &manifest.hash)
-                .await?
-                .is_some()
-        {
-            return Ok(Proof::Retain(Keep::NodeRetention));
-        }
-        match weft_writeback::schema_state(tx).await {
-            Ok(weft_writeback::SchemaState::Absent) => {}
-            Ok(weft_writeback::SchemaState::Present) => {
-                match weft_writeback::file_obligation(tx, &manifest).await {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Ok(Proof::Retain(Keep::UnfinishedWork)),
-                    Err(_) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
-                }
-            }
-            Err(_) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
-        }
-        for role in [PlacementFileRole::Original, PlacementFileRole::Output] {
-            match self
-                .placement_file_obligations_in_transaction(tx, &manifest.hash, role, BOUND)
-                .await
-            {
-                Ok(values) if values.is_empty() => {}
-                Ok(_) => return Ok(Proof::Retain(Keep::NodeRetention)),
-                Err(Error::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
-                Err(error) => return Err(error),
-            }
+        if let Some(reason) = self.node_retains(tx, &manifest).await? {
+            return Ok(Proof::Retain(reason));
         }
 
         let rows = entry::Entity::find()
@@ -106,6 +120,7 @@ impl ManagementStore {
             };
         // Every known File must still denote the exact version covered by one
         // or more expired bindings. An unrelated tombstone is still a reference.
+        let mut authorized = Vec::new();
         for reference in &items.items {
             let recognized: Vec<_> = members
                 .iter()
@@ -175,6 +190,17 @@ impl ManagementStore {
             {
                 return Ok(Proof::Retain(Keep::CoverageUnknown));
             }
+            authorized.push((
+                reference.space.clone(),
+                replica::AuthorizedFile {
+                    id: reference.item.summary.id.clone(),
+                    file: recognized[0].file.clone(),
+                    edges: edges
+                        .into_iter()
+                        .map(replica::edge_digest)
+                        .collect::<Result<_>>()?,
+                },
+            ));
         }
         if !items.items.iter().any(|reference| {
             reference.space == candidate.space
@@ -292,6 +318,10 @@ impl ManagementStore {
                 return Ok(Proof::Retain(Keep::OtherReference));
             }
         }
-        Ok(Proof::Approve(Approval { members, local }))
+        Ok(Proof::Approve(Approval {
+            members,
+            local,
+            files: authorized,
+        }))
     }
 }

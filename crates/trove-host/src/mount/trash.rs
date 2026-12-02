@@ -74,6 +74,34 @@ pub(super) struct RemoteAuthority {
 }
 
 impl RemoteAuthority {
+    pub(super) fn node_id(&self) -> &str {
+        &self.node
+    }
+
+    pub(super) async fn reclamation_page(
+        &self,
+        workspace: &str,
+        after: String,
+    ) -> CatalogResult<trove_management::recently_deleted::reclamation::replica::Page> {
+        use trove_management::api::ReplicaReclamationRequest;
+        let reply = self
+            .call(
+                workspace,
+                self.management
+                    .replica_reclamation(ReplicaReclamationRequest {
+                        workspace_id: workspace.into(),
+                        after,
+                        ..Default::default()
+                    }),
+            )
+            .await?
+            .into_owned();
+        if reply.json.len() > trove_management::rpc::MAX_CONTROL_BYTES / 2 {
+            return Err(CatalogError::Capacity);
+        }
+        serde_json::from_slice(&reply.json).map_err(|_| CatalogError::Schema)
+    }
+
     async fn call<T>(
         &self,
         workspace: &str,

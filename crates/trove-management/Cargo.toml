@@ -33,6 +33,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 trove-integration-protocol.workspace = true
 trove-integration-sdk = { workspace = true, features = ["client"] }
 weft-core.workspace = true
+weft-file-cache.workspace = true
 weft-storage.workspace = true
 weft-mount-catalog.workspace = true
 weft-writeback.workspace = true

@@ -725,9 +725,15 @@ message IntegrationTarget {
 // Node-local operations use the strict Rust maintenance command and receipt types.
 message MaintenanceInput { bytes json = 1; }
 message MaintenanceOutput { bytes json = 1; }
+message ReplicaReclamationRequest {
+  string workspace_id = 1;
+  string after = 2;
+}
+message ReplicaReclamationPage { bytes json = 1; }
 
 service ManagementService {
   rpc Maintenance(MaintenanceInput) returns (MaintenanceOutput);
+  rpc ReplicaReclamation(ReplicaReclamationRequest) returns (ReplicaReclamationPage);
   rpc AccountInventory(PrivateAccountInput) returns (PrivateAccountOutput);
   rpc ResolveAccount(AccountResolve) returns (AccountQueryReceipt);
   rpc CancelAccountQuery(AccountQueryId) returns (AccountQueryReceipt);

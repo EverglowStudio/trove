@@ -6,6 +6,7 @@ mod command;
 pub mod derived;
 mod filesystem;
 mod recent;
+mod reclamation;
 mod trash;
 pub use derived::recent::NAME as RECENTLY_DELETED_NAME;
 pub use trash::RemoteVolume;
@@ -439,6 +440,12 @@ where
     if result.is_ok() {
         attached.send_replace(host.clone());
     }
+    let reclamation = host
+        .as_ref()
+        .filter(|_| result.is_ok())
+        .and_then(|mounted| {
+            reclamation::Worker::start(files, management.clone(), mounted, &config)
+        });
     let _ = ready.send(result.clone());
     let mut result = match result {
         Ok(_) => {
@@ -475,6 +482,9 @@ where
     };
     attached.send_replace(None);
     retain_failure(&failure, &result);
+    if let Some(reclamation) = reclamation {
+        result = Error::combine(result, reclamation.close().await);
+    }
     if let Some(mounted) = host.as_ref() {
         // Drain publisher syscalls and release its mounted root descriptor
         // before OS unmount. Ordinary sync and native reply RPCs remain served.

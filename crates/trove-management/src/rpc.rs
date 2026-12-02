@@ -172,6 +172,31 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    async fn replica_reclamation<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ReplicaReclamationRequest>,
+    ) -> ServiceResult<impl Encodable<ReplicaReclamationPage> + Send + use<'a>> {
+        let request = request.to_owned_message();
+        let scope = self.trash_scope(&context, &request.workspace_id)?;
+        self.finish("replica_reclamation", async {
+            crate::store::known_fields(&request)?;
+            let page = self
+                .management
+                .replica_reclamation_page(&scope, &request.workspace_id, &request.after)
+                .await?;
+            let json = serde_json::to_vec(&page).map_err(|_| Error::Schema)?;
+            if json.len() > MAX_CONTROL_BYTES / 2 {
+                return Err(Error::Capacity);
+            }
+            Ok(ReplicaReclamationPage {
+                json,
+                ..Default::default()
+            })
+        })
+        .await
+    }
+
     local_admin_unary!(
         maintenance,
         MaintenanceInput,

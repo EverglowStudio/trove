@@ -707,6 +707,14 @@ The journal resumes a prepared removal after a restart and updates local Ready
 facts once the blob is absent. Inode allocation and external links remain
 separate observations from the logical bytes unlinked.
 
+An incremental subscription can retire its source directory alias when the
+original publication ledger and the current edge prove the same ownership.
+A managed paired mount waits for a scoped NAS reclamation grant and the
+corresponding Catalog version. It checks local references, then removes the
+exact unpinned read cache records and settles its own CAS copy. Use
+`get_replica_reclamation` with the authority node ID and original `trash_id`
+on the replica's local socket to read its durable outcome and cache totals.
+
 ## Validation
 
 The process contract exercises weft-ingest over SQLite and UDS through Full,

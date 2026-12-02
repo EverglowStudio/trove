@@ -31,7 +31,9 @@ use weft_storage::{
 };
 
 mod crash;
+mod process;
 mod publication;
+mod replica;
 
 const WORKSPACE: &str = "expired-member-reclamation";
 const WAIT: Duration = Duration::from_secs(45);
@@ -68,11 +70,20 @@ struct Node {
 
 impl Node {
     async fn open(root: &Path, url: &str, initialize: bool) -> Self {
+        Self::open_with_route(root, url, initialize, None).await
+    }
+
+    async fn open_with_route(
+        root: &Path,
+        url: &str,
+        initialize: bool,
+        route: Option<&weft_core::peer::RouteConfig>,
+    ) -> Self {
         if initialize {
             Store::migrate(url).await.unwrap();
         }
         let platform = Arc::new(Store::open_existing(url).await.unwrap());
-        let owner = Owner::open_existing(url).await.unwrap();
+        let owner = Owner::open_existing_with_route(url, route).await.unwrap();
         let cas = FileStore::open(fixture_cas(root)).unwrap();
         owner.attach_files(cas.clone()).unwrap();
         let mut store = ManagementStore::open(&platform).await.unwrap();
@@ -517,7 +528,8 @@ fn fixture_cas(root: &Path) -> PathBuf {
         fs::metadata(&volume).unwrap().dev(),
         fs::metadata(root).unwrap().dev()
     );
-    volume.join(root.file_name().unwrap()).join("cas")
+    let fixture = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    volume.join(fixture.as_str()).join("cas")
 }
 
 fn named(root: &Path, group: &str, hash: &str) -> PathBuf {

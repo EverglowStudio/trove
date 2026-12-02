@@ -16,7 +16,7 @@ const COMMON_TABLES: [&str; 9] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-pub(super) const MANAGEMENT_SCHEMA_VERSION: i32 = 16;
+pub(super) const MANAGEMENT_SCHEMA_VERSION: i32 = 17;
 
 // Retention and external tables have their own product-specific constraints.
 // The shared schema also checks the exact identity table and its page indexes.
@@ -63,7 +63,8 @@ fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::P
     let schema = crate::recently_deleted::schema::register(schema);
     let schema = crate::account_inventory::schema::register(schema);
     let schema = crate::maintenance::schema::register(schema);
-    crate::recently_deleted::reclamation::register(schema)
+    let schema = crate::recently_deleted::reclamation::register(schema);
+    crate::recently_deleted::reclamation::replica::register(schema)
 }
 
 fn schema_error(error: weft_storage::StoreError) -> Error {
@@ -108,7 +109,10 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .chain(crate::recently_deleted::schema::TABLES)
         .chain(crate::account_inventory::schema::TABLES)
         .chain(crate::maintenance::schema::TABLES)
-        .chain([crate::recently_deleted::reclamation::TABLE])
+        .chain([
+            crate::recently_deleted::reclamation::TABLE,
+            crate::recently_deleted::reclamation::replica::TABLE,
+        ])
         .collect::<Vec<_>>();
     let names = table_names(connection).await?;
     let existing: Vec<_> = names

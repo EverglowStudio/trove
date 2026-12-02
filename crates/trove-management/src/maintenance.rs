@@ -86,6 +86,10 @@ pub enum Command {
     GetReclamation {
         trash_id: Uuid,
     },
+    GetReplicaReclamation {
+        authority: String,
+        trash_id: Uuid,
+    },
     Cancel {
         run_id: Uuid,
     },
@@ -103,6 +107,7 @@ pub enum Reply {
     Run(Run),
     Report(Report),
     Reclamation(crate::recently_deleted::reclamation::ReclamationReceipt),
+    ReplicaReclamation(crate::recently_deleted::reclamation::replica::Receipt),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
