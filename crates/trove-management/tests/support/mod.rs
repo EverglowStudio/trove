@@ -204,7 +204,7 @@ impl Plugin for Fixture {
             plugin_id: "management-fixture".into(),
             artifact: "v1".into(),
             capabilities: vec!["discover".into(), "read".into()],
-            metadata: br#"{"view":{"id":"synthetic","layout":"flat_works"},"diagnostics":[{"code":"failed_precondition","message_exact":"synthetic private detail","label":"plugin.rpc/failed_precondition/synthetic.folder_invalid"}]}"#.to_vec(),
+            metadata: br#"{"view":{"id":"synthetic","layout":"flat_works","date_source_label":{"code":"fx","separator":".","max_chars":18}},"diagnostics":[{"code":"failed_precondition","message_exact":"synthetic private detail","label":"plugin.rpc/failed_precondition/synthetic.folder_invalid"}]}"#.to_vec(),
             incremental_discovery: true,
             ..Default::default()
         }

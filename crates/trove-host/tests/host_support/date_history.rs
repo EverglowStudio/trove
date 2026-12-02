@@ -1,4 +1,6 @@
 //! Frozen SQLite source -> existing NAS workspace -> same saved date View on Mac.
+#[path = "date_subscription.rs"]
+mod subscription;
 use super::{
     NasHost, import_local, remote_read,
     support::{self, WAIT, id},
@@ -95,7 +97,7 @@ async fn catch_up(owner: &Owner, library: &Library, target: ItemVersion) {
     .expect("Mac did not receive the NAS commits");
 }
 
-async fn file_at_date(library: &Library, view_id: &str, day: &str, file_id: &str) -> ViewEntry {
+async fn dated_files(library: &Library, view_id: &str, day: &str) -> Vec<ViewEntry> {
     let saved = library.saved_views();
     let plan = saved.open(view_id.into()).await.unwrap();
     let mut directory = plan.root;
@@ -133,27 +135,32 @@ async fn file_at_date(library: &Library, view_id: &str, day: &str, file_id: &str
         .await
         .unwrap();
     assert!(!page.has_more);
-    let mut matches = page
-        .entries
+    for entry in &page.entries {
+        let exact = saved
+            .lookup(
+                view_id.into(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    generation: plan.generation.clone(),
+                    directory: directory.clone(),
+                    name: entry.name.clone(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry;
+        assert_eq!(exact.as_ref(), Some(entry));
+    }
+    page.entries
+}
+
+async fn file_at_date(library: &Library, view_id: &str, day: &str, file_id: &str) -> ViewEntry {
+    let mut matches = dated_files(library, view_id, day)
+        .await
         .into_iter()
         .filter(|entry| matches!(&entry.target, ViewTarget::File { item } if item.id == file_id));
     let entry = matches.next().expect("missing file in its dated directory");
     assert!(matches.next().is_none());
-    let exact = saved
-        .lookup(
-            view_id.into(),
-            ViewLookupRequest {
-                view: plan.definition.identity,
-                generation: plan.generation,
-                directory,
-                name: entry.name.clone(),
-            },
-        )
-        .await
-        .unwrap()
-        .entry
-        .unwrap();
-    assert_eq!(exact, entry);
     entry
 }
 
@@ -226,7 +233,7 @@ async fn imported_day(owner: &Owner, library: &Library, file_id: &str) -> String
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a disposable PG, the metadata_import product/candidate fixture and real local-import provider"]
+#[ignore = "requires a disposable PG, the metadata_import product/candidate fixture, management SDK fixture and local-import provider"]
 async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() {
     const OLD: &[u8] = b"frozen historical bytes";
     const NEW: &[u8] = b"new local-import bytes";
@@ -261,7 +268,8 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
         .await
         .unwrap();
     library.saved_views().initialize().await.unwrap();
-    let definition = presets::date_type();
+    let events = subscription::register(&nas, root).await;
+    let definition = presets::date_type_with_providers(&nas.management().provider_views().await);
     let matching = presets::registry()
         .unwrap()
         .compile(&definition.query)
@@ -356,6 +364,16 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
         file_at_date(&replica, &view, "2026-06-02", historical_file).await,
         old
     );
+    subscription::observe(
+        &nas,
+        &replica,
+        &local_owner,
+        &view,
+        &peer.bytes,
+        root,
+        events,
+    )
+    .await;
     cache.close().await.unwrap();
     session.close().await.unwrap();
     mac.close().await.unwrap();

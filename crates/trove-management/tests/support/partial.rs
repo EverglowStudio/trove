@@ -16,7 +16,7 @@ pub(super) fn file(id: &str) -> Option<Target> {
     let envelope = serde_json::json!({
         "author":{"external_id":{"namespace":"fixture","value":ROOT}},
         "work":{"external_id":external,"title":id},
-        "media":{"external_id":external,"name":name,"kind":"file"}
+        "media":{"external_id":external,"name":name,"kind":"file","collection":"Sample room"}
     });
     Some(Target {
         id: id.into(),

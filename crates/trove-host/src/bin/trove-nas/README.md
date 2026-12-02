@@ -355,7 +355,7 @@ not a replacement service. Run only against a new empty local PostgreSQL fixture
 
 ```sh
 cargo test -p trove-host --features nas --test nas_host_contract \
-  -- --ignored --test-threads=1
+  -- --ignored --exact pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_recovers
 ```
 
 The coordinator must provide `TROVE_TEST_DATABASE_URL_FILE` (temporary mode `0600`
@@ -364,6 +364,19 @@ the actual local-import provider build receipt. No default DSN/artifact, silent 
 existing CAS or live NAS is used. The test leaves PG fixture teardown to its
 creator. It intentionally creates and renames a Management table in that isolated DB to
 check strict reopen, then restores only that table name.
+
+On macOS the same target has a separate
+`date_history::a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac`
+case. Give each case its own disposable PostgreSQL database. For the date case,
+build the `metadata_import` binary and its test executable in `tools/trove-bench`,
+and the `process_contract` test executable in `trove-management`. Set
+`TROVE_TEST_IMPORT_BINARY`, `TROVE_TEST_IMPORT_FIXTURE` and
+`TROVE_TEST_MANAGEMENT_PLUGIN` to their respective absolute paths. Cargo reports
+the test executables with `cargo test --no-run --message-format=json`.
+Run the case by exact name with `--ignored --nocapture`. It imports a frozen
+source, runs a local import and an ordinary gated subscription on the NAS, and
+reads two subscription files through the same replicated date view while the
+third target remains open. The Finder observation uses the signed mount separately.
 
 The contract prepares real private TLS material, starts the product executable
 for init and SIGTERM, exercises Management UDS and a real local-import provider child publishing bytes to
