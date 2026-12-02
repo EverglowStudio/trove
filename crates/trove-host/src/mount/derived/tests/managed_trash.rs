@@ -168,10 +168,18 @@ async fn selected_occurrence() {
         .iter()
         .find(|e| e.name.ends_with("second.bin"))
         .expect("second file in date view");
-    assert_eq!(
-        (first.kind, first.file_id),
-        (EntryKind::File, second.file_id)
-    );
+    for entry in [first, second] {
+        assert_eq!(entry.kind, EntryKind::File);
+        assert_eq!(&entry.canonical_item_id, file_id);
+        assert_eq!(entry.file.as_ref(), Some(&bytes));
+        let native = store
+            .attributes_native(mount_id, entry.occurrence_id, entry.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(native.attributes.link_count, 1);
+    }
+    assert_ne!(first.file_id, second.file_id);
+    assert_ne!(first.native_incarnation, second.native_incarnation);
     assert_ne!(first.occurrence_id, second.occurrence_id);
     assert_eq!(physical_files(), original_files);
     let selection = store

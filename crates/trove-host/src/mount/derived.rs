@@ -9,6 +9,7 @@ use std::{
 };
 use trove_core::library::views::{
     DirectoryKey, EntryIdentity, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewTarget,
+    presets::DATE_TYPE_VIEW,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -228,7 +229,7 @@ impl Namespace {
                     .await
                     .map_err(catalog_error)?
                     .into_iter()
-                    .map(entry)
+                    .map(|value| entry(value, &key))
                     .collect::<CatalogResult<Vec<_>>>()?,
             ),
         };
@@ -414,7 +415,6 @@ fn trash_request(
     operation: &str,
     selection: &weft_mount_catalog::DerivedFileSelection,
 ) -> CatalogResult<trove_management::api::TrashMemberRequest> {
-    use trove_core::library::views::presets::DATE_TYPE_VIEW;
     use trove_management::api::{PublicationFile, TrashMember, TrashMemberRequest, TrashOrigin};
     canonical_uuid(operation)?;
     let binding = &selection.binding;
@@ -538,16 +538,33 @@ fn directory_key(
     Ok(key)
 }
 
-fn entry(value: ViewEntry) -> CatalogResult<DerivedEntry> {
+fn entry(value: ViewEntry, parent: &DirectoryKey) -> CatalogResult<DerivedEntry> {
     let target = match value.target {
         ViewTarget::Directory { key } => DerivedTarget::Directory(DerivedDirectory {
             key: encode(&key, MAX_DERIVED_KEY_BYTES)?,
         }),
         ViewTarget::File { item } => {
             canonical_uuid(&item.id)?;
-            DerivedTarget::File {
-                canonical_item_id: item.id,
-                file: item.file.ok_or(CatalogError::NotFile)?,
+            let file = item.file.ok_or(CatalogError::NotFile)?;
+            match &value.identity {
+                EntryIdentity::Representation {
+                    binding,
+                    file: target,
+                    ..
+                } if parent.view == DATE_TYPE_VIEW => {
+                    if target != &item.id {
+                        return Err(CatalogError::Conflict);
+                    }
+                    DerivedTarget::MemberFile {
+                        member_id: binding.clone(),
+                        canonical_item_id: item.id,
+                        file,
+                    }
+                }
+                _ => DerivedTarget::File {
+                    canonical_item_id: item.id,
+                    file,
+                },
             }
         }
     };

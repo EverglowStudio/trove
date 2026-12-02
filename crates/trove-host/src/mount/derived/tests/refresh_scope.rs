@@ -532,9 +532,9 @@ async fn fresh_query_files(
                 };
                 match entry.target {
                     DerivedTarget::Directory(child) => stack.push((child, full)),
-                    DerivedTarget::File { .. } | DerivedTarget::GuardedFile { .. } => {
-                        files.push(full)
-                    }
+                    DerivedTarget::File { .. }
+                    | DerivedTarget::MemberFile { .. }
+                    | DerivedTarget::GuardedFile { .. } => files.push(full),
                 }
             }
             if !page.has_more {
