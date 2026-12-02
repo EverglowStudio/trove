@@ -551,13 +551,29 @@ fn entry(value: ViewEntry, parent: &DirectoryKey) -> CatalogResult<DerivedEntry>
                 EntryIdentity::Representation {
                     binding,
                     file: target,
+                    alias,
                     ..
                 } if parent.view == DATE_TYPE_VIEW => {
                     if target != &item.id {
                         return Err(CatalogError::Conflict);
                     }
+                    let member_id = if let Some(name) = alias {
+                        // Native callbacks must distinguish the two names, while
+                        // the entry identity still carries the shared binding.
+                        let mut hash = blake3::Hasher::new_derive_key("trove.mount.date.alias.v1");
+                        hash.update(binding.as_bytes());
+                        hash.update(name.as_bytes());
+                        let digest = hash.finalize();
+                        uuid::Builder::from_custom_bytes(
+                            digest.as_bytes()[..16].try_into().expect("16 bytes"),
+                        )
+                        .into_uuid()
+                        .to_string()
+                    } else {
+                        binding.clone()
+                    };
                     DerivedTarget::MemberFile {
-                        member_id: binding.clone(),
+                        member_id,
                         canonical_item_id: item.id,
                         file,
                     }

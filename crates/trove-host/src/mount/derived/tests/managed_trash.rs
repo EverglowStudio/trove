@@ -228,6 +228,7 @@ async fn selected_occurrence() {
         .unwrap();
     assert_ne!(first.occurrence_id, original.occurrence_id);
     assert_ne!(first.file_id, original.file_id);
+    assert_ne!(first.native_incarnation, original.native_incarnation);
     let second = page
         .entries
         .iter()
