@@ -66,6 +66,15 @@ enum Command {
     Inspect,
     #[command(about = "导入全部视频及非视频非空评分；重复执行复用稳定命令")]
     Import,
+    #[command(about = "在现有本机副本的指定 workspace 中导入快照")]
+    ImportInto {
+        #[arg(long, help = "已同步的 Trove ItemSpace workspace_id")]
+        workspace_id: String,
+        #[arg(long, help = "接收导入的副本 Owner 节点标识")]
+        owner_id: String,
+        #[arg(long, help = "当前宿主使用的独立 CAS 目录")]
+        cas_root: Option<PathBuf>,
+    },
     #[command(about = "显式接管已闭态 SQL13 裸库，初始化产品表并严格重开")]
     Adopt {
         #[arg(long, help = "原库已有的 Trove ItemSpace workspace_id")]
@@ -120,6 +129,7 @@ impl Command {
         match self {
             Self::Inspect => "inspect",
             Self::Import => "import",
+            Self::ImportInto { .. } => "import_into",
             Self::Adopt { .. } => "adopt",
             Self::Audit => "audit",
             Self::RepairTitles => "repair-titles",
@@ -209,11 +219,19 @@ async fn execute(args: &Args, resources: &mut Resources) -> Result<Value> {
             "adopted":true, "strictly_reopened":true, "items":state.item_count,
             "edges":state.edge_count, "workspace_binding_sha256":digest(&marker.workspace)?}));
     }
-    let (host, marker) =
-        metadata::open_target(root, source, matches!(args.command, Command::Import)).await?;
+    let (host, marker) = match &args.command {
+        Command::ImportInto {
+            workspace_id,
+            owner_id,
+            cas_root,
+        } => {
+            target::bind_replica(root, source, workspace_id, owner_id, cas_root.as_deref()).await?
+        }
+        _ => metadata::open_target(root, source, matches!(args.command, Command::Import)).await?,
+    };
     resources.host = Some(host.clone());
     let library = Library::local(host.files().owner(), &marker.workspace);
-    let imported = if matches!(args.command, Command::Import) {
+    let imported = if matches!(args.command, Command::Import | Command::ImportInto { .. }) {
         Some(metadata::import(source, &library).await?)
     } else {
         None

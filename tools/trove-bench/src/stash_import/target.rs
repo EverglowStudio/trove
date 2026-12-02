@@ -153,8 +153,7 @@ async fn existing_space_in(tx: &DatabaseTransaction, workspace: &str) -> Result<
     Ok(state)
 }
 
-async fn existing_space(files: &FileHost, workspace: &str) -> Result<ItemSpaceState> {
-    let platform = files.platform();
+async fn existing_space(platform: &Store, workspace: &str) -> Result<ItemSpaceState> {
     let tx = platform
         .connection()
         .begin()
@@ -179,7 +178,10 @@ async fn verify(files: &FileHost, marker: &Marker) -> Result<()> {
         .await
         .map_err(|_| Failure("target_identity"))?
         != marker.node_id
-        || existing_space(files, &marker.workspace).await?.epoch != marker.space_epoch
+        || existing_space(&files.platform(), &marker.workspace)
+            .await?
+            .epoch
+            != marker.space_epoch
         || canonical_cas(files.cas_root())? != marker.cas_root
     {
         return Err(Failure("target_binding_mismatch"));
@@ -257,6 +259,97 @@ pub async fn open_target(
             },
         }
     }
+}
+
+/// Bind an inspected snapshot to an already current replica without
+/// initializing another workspace or rewriting the replica's peer state.
+pub async fn bind_replica(
+    root: &Path,
+    source: &Source,
+    workspace: &str,
+    expected_owner: &str,
+    external_cas: Option<&Path>,
+) -> Result<(Arc<TroveHost>, Marker)> {
+    source.check()?;
+    if !directory(root)? {
+        return Err(Failure("target_missing"));
+    }
+    let local_cas = root.join("cas");
+    let cas_root = canonical_cas(external_cas.unwrap_or(&local_cas))?;
+    match fs::symlink_metadata(root.join(MARKER)) {
+        Ok(_) => {
+            let marker = read_marker(root, source)?;
+            if marker.workspace != workspace
+                || marker.node_id != expected_owner
+                || marker.cas_root != cas_root
+                || marker.external_cas != external_cas.is_some()
+            {
+                return Err(Failure("replica_binding_mismatch"));
+            }
+            return open_target(root, source, false).await;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Failure("target_marker")),
+    }
+
+    let database = root.join("library.sqlite");
+    super::source::regular(&database).map_err(|_| Failure("replica_missing_database"))?;
+    let url = url::Url::from_file_path(&database).map_err(|_| Failure("replica_database_path"))?;
+    let store = Store::open_existing(&format!("sqlite:{}?mode=ro", &url.as_str()[5..]))
+        .await
+        .map_err(|_| Failure("replica_database_open"))?;
+    let checked = async {
+        verify_replica_identity(&store, expected_owner).await?;
+        existing_space(&store, workspace).await
+    }
+    .await;
+    let closed = store
+        .close()
+        .await
+        .map_err(|_| Failure("replica_database_close"));
+    let initial = checked?;
+    closed?;
+
+    let host = TroveHost::open_with_job_budget(
+        config(root),
+        external_cas.map(|_| cas_root.clone()),
+        JobBudget::new(JOB_BUDGET).map_err(|_| Failure("target_job_budget"))?,
+    )
+    .await
+    .map_err(|_| Failure("host_open"))?;
+    let marker = Marker {
+        format: FORMAT.into(),
+        snapshot_sha256: source.snapshot().into(),
+        workspace: workspace.into(),
+        cas_root,
+        external_cas: external_cas.is_some(),
+        node_id: expected_owner.into(),
+        space_epoch: initial.epoch,
+    };
+    let prepared = async {
+        verify(&host.files(), &marker).await?;
+        source.check()?;
+        write_marker(root, &marker)
+    }
+    .await;
+    if let Err(error) = prepared {
+        return match host.close().await {
+            Ok(()) => Err(error),
+            Err(_) => Err(Failure("replica_binding_and_host_close")),
+        };
+    }
+    Ok((host, marker))
+}
+
+async fn verify_replica_identity(platform: &Store, expected_owner: &str) -> Result<()> {
+    let identity = platform
+        .identity()
+        .await
+        .map_err(|_| Failure("target_identity"))?;
+    if identity != expected_owner {
+        return Err(Failure("replica_binding_mismatch"));
+    }
+    Ok(())
 }
 
 fn first_table_matching(name: Expr) -> SelectStatement {
@@ -383,7 +476,7 @@ pub async fn adopt(
         .await
         .map_err(|_| Failure("adopt_file_host_open"))?;
     let initialized = async {
-        let state = existing_space(&files, workspace).await?;
+        let state = existing_space(&files.platform(), workspace).await?;
         if let Some(marker) = previous {
             verify(&files, &marker).await?;
         } else {

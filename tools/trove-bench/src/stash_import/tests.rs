@@ -482,6 +482,79 @@ fn adopt_requires_explicit_workspace_and_cas_binding() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_into_binds_only_the_existing_replica_space() {
+    let fixture = Fixture::new(2).await;
+    let source = fixture.source().await;
+    let host = TroveHost::initialize(target::config(&fixture.root))
+        .await
+        .unwrap();
+    let owner = host.files().owner();
+    let identity = owner.identity().to_owned();
+    let library = Library::local(owner, "paired-workspace");
+    library.catalog().initialize().await.unwrap();
+    let previous = library
+        .catalog()
+        .create(
+            "retained".into(),
+            trove_core::library::catalog::Record {
+                type_id: WORK_TYPE.into(),
+                title: "Retained item".into(),
+                external_id: None,
+                properties: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .created_items["record"]
+        .clone();
+    let existing = library.state().await.unwrap();
+    host.close().await.unwrap();
+    drop(host);
+
+    assert_eq!(
+        target::bind_replica(
+            &fixture.root,
+            &source,
+            "paired-workspace",
+            "wrong-owner",
+            None
+        )
+        .await
+        .err(),
+        Some(Failure("replica_binding_mismatch"))
+    );
+    assert!(
+        target::bind_replica(&fixture.root, &source, "missing", &identity, None)
+            .await
+            .is_err()
+    );
+    assert!(!fixture.root.join("stash-import.json").exists());
+
+    let (bound, marker) =
+        target::bind_replica(&fixture.root, &source, "paired-workspace", &identity, None)
+            .await
+            .unwrap();
+    assert_eq!(marker.workspace, "paired-workspace");
+    let library = Library::local(bound.files().owner(), &marker.workspace);
+    assert_eq!(library.state().await.unwrap(), existing);
+    let first = metadata::import(&source, &library).await.unwrap();
+    assert!(first.created > 0);
+    assert!(library.get(previous.clone()).await.unwrap().summary.alive);
+    bound.close().await.unwrap();
+    drop(bound);
+
+    let (reopened, _) = target::open_target(&fixture.root, &source, false)
+        .await
+        .unwrap();
+    let library = Library::local(reopened.files().owner(), "paired-workspace");
+    let repeated = metadata::import(&source, &library).await.unwrap();
+    assert_eq!(repeated.created, 0);
+    assert_eq!(repeated.reused, first.created);
+    assert!(library.get(previous).await.unwrap().summary.alive);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adopt_merges_only_the_bound_snapshot_and_preserves_existing_work_and_issues() {
     use trove_core::library::catalog;
     let fixture = Fixture::new(2).await;
