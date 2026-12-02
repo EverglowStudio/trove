@@ -165,15 +165,16 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let mut entries = Vec::new();
         let mut after = String::new();
         loop {
-            let (page, through, has_more) = Box::pin(self.execute(
-                &plan,
-                directory,
-                node,
-                selection.clone(),
-                after.clone(),
-                128,
-            ))
-            .await?;
+            let (page, through, has_more) = self
+                .execute(
+                    &plan,
+                    directory,
+                    node,
+                    selection.clone(),
+                    after.clone(),
+                    128,
+                )
+                .await?;
             if page.len() > 128 || page.len() > max_entries as usize - entries.len() {
                 return Err(ConnectError::resource_exhausted(
                     "materialized directory entry limit",
@@ -216,15 +217,16 @@ impl<'a, R: ViewRead> Views<'a, R> {
         // These operations contain the generic reader's complete query futures.
         // Keep them out of the public page/lookup state machines, including
         // construction while a saved-view or native callback is being polled.
-        let (mut entries, through, has_more) = Box::pin(self.execute(
-            &plan,
-            &request.directory,
-            node,
-            selection.clone(),
-            backend,
-            request.limit,
-        ))
-        .await?;
+        let (mut entries, through, has_more) = self
+            .execute(
+                &plan,
+                &request.directory,
+                node,
+                selection.clone(),
+                backend,
+                request.limit,
+            )
+            .await?;
         if entries.len() > request.limit as usize {
             return Err(name_capacity());
         }
@@ -1128,7 +1130,105 @@ impl<'a, R: ViewRead> Views<'a, R> {
         number_entries(entries, base)
     }
 
-    async fn execute(
+    // A transparent branch recursively polls its children. Construct each selected
+    // page future on the heap before polling so parent levels only hold their cursor.
+    fn execute<'p>(
+        &'p self,
+        plan: &'p ViewPlan,
+        directory: &'p DirectoryKey,
+        node: &'p Node,
+        selection: Selection,
+        after: String,
+        limit: u32,
+    ) -> impl Future<Output = Result<(Vec<ViewEntry>, String, bool), ConnectError>> + 'p {
+        if let Operation::Branch {
+            branches,
+            directories: false,
+        } = &node.operation
+        {
+            futures::future::Either::Left(Box::pin(self.transparent_page(
+                DirectoryRead {
+                    plan,
+                    directory,
+                    node,
+                },
+                branches,
+                after,
+                limit,
+            )))
+        } else {
+            futures::future::Either::Right(Box::pin(
+                self.node_page(plan, directory, node, selection, after, limit),
+            ))
+        }
+    }
+
+    async fn transparent_page(
+        &self,
+        read: DirectoryRead<'_>,
+        branches: &[Branch],
+        after: String,
+        limit: u32,
+    ) -> Result<(Vec<ViewEntry>, String, bool), ConnectError> {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = read;
+        let mut cursor: BranchCursor = if after.is_empty() {
+            BranchCursor::default()
+        } else {
+            serde_json::from_str(&after).map_err(|_| plan::invalid("invalid branch cursor"))?
+        };
+        if cursor.branch >= branches.len() {
+            return Err(plan::invalid("invalid branch cursor"));
+        }
+        // Transparent branches are disjoint SQL selections in explicit
+        // priority order. Each stream applies its own final SQL order;
+        // names/rows are never regrouped or sorted after fetching.
+        let mut entries = Vec::new();
+        while cursor.branch < branches.len() && entries.len() < limit as usize {
+            let branch = &branches[cursor.branch];
+            let child = plan::child_key(
+                directory,
+                node,
+                GroupValue::Branch {
+                    id: branch.id.clone(),
+                },
+                &branch.next,
+            );
+            let (_, branch_selection) = self.resolve(plan, &child).await?;
+            let (page, through, more) = self
+                .execute(
+                    plan,
+                    &child,
+                    &branch.next,
+                    branch_selection,
+                    cursor.after,
+                    limit - entries.len() as u32,
+                )
+                .await?;
+            entries.extend(page);
+            if more {
+                cursor.after = through;
+                return Ok((
+                    entries,
+                    serde_json::to_string(&cursor).map_err(|_| plan::invalid("cursor encoding"))?,
+                    true,
+                ));
+            }
+            cursor.branch += 1;
+            cursor.after = String::new();
+        }
+        let more = cursor.branch < branches.len();
+        Ok((
+            entries,
+            serde_json::to_string(&cursor).map_err(|_| plan::invalid("cursor encoding"))?,
+            more,
+        ))
+    }
+
+    async fn node_page(
         &self,
         plan: &ViewPlan,
         directory: &DirectoryKey,
@@ -1138,67 +1238,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         limit: u32,
     ) -> Result<(Vec<ViewEntry>, String, bool), ConnectError> {
         match &node.operation {
-            Operation::Branch {
-                branches,
-                directories: false,
-            } => {
-                let mut cursor: BranchCursor = if after.is_empty() {
-                    BranchCursor::default()
-                } else {
-                    serde_json::from_str(&after)
-                        .map_err(|_| plan::invalid("invalid branch cursor"))?
-                };
-                if cursor.branch >= branches.len() {
-                    return Err(plan::invalid("invalid branch cursor"));
-                }
-                // Transparent branches are disjoint SQL selections in explicit
-                // priority order. Each stream applies its own final SQL order;
-                // names/rows are never regrouped or sorted after fetching.
-                let mut entries = Vec::new();
-                while cursor.branch < branches.len() && entries.len() < limit as usize {
-                    let branch = &branches[cursor.branch];
-                    let child = plan::child_key(
-                        directory,
-                        node,
-                        GroupValue::Branch {
-                            id: branch.id.clone(),
-                        },
-                        &branch.next,
-                    );
-                    let (_, branch_selection) = self.resolve(plan, &child).await?;
-                    let (page, through, more) = Box::pin(self.execute(
-                        plan,
-                        &child,
-                        &branch.next,
-                        branch_selection,
-                        cursor.after,
-                        limit - entries.len() as u32,
-                    ))
-                    .await?;
-                    entries.extend(page);
-                    if more {
-                        cursor.after = through;
-                        return Ok((
-                            entries,
-                            serde_json::to_string(&cursor)
-                                .map_err(|_| plan::invalid("cursor encoding"))?,
-                            true,
-                        ));
-                    }
-                    cursor.branch += 1;
-                    cursor.after = String::new();
-                }
-                let more = cursor.branch < branches.len();
-                Ok((
-                    entries,
-                    serde_json::to_string(&cursor).map_err(|_| plan::invalid("cursor encoding"))?,
-                    more,
-                ))
-            }
-            Operation::Branch {
-                branches,
-                directories: true,
-            } => {
+            Operation::Branch { branches, .. } => {
                 let start = if after.is_empty() {
                     0
                 } else {
@@ -1344,15 +1384,16 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 let mut missing = selection;
                 narrow(&mut missing, key, &GroupValue::Missing)?;
                 let virtual_parent = plan::child_key(directory, node, GroupValue::Missing, next);
-                let (members, through, has_more) = Box::pin(self.execute(
-                    plan,
-                    &virtual_parent,
-                    next,
-                    missing,
-                    cursor.after,
-                    limit - entries.len() as u32,
-                ))
-                .await?;
+                let (members, through, has_more) = self
+                    .execute(
+                        plan,
+                        &virtual_parent,
+                        next,
+                        missing,
+                        cursor.after,
+                        limit - entries.len() as u32,
+                    )
+                    .await?;
                 entries.extend(members);
                 Ok((
                     entries,
@@ -1478,7 +1519,8 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 } else {
                     flat
                 };
-                Box::pin(self.execute(plan, directory, selected, selection, after, limit)).await
+                self.execute(plan, directory, selected, selection, after, limit)
+                    .await
             }
         }
     }
