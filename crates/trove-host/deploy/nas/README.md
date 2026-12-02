@@ -84,6 +84,11 @@ default to `ephemeral=false` and an empty session ID. The workspace
 directories, credentials and immutable releases. Its `plugin-update` copies
 the active manifest and hard-links existing binaries and browser declarations
 into a new release before replacing the requested plugin.
+Pass `--volume-root` during `--init` to place `VOLUME_ROOT` on a disjoint data
+volume while keeping PostgreSQL and release state on SSD. Use
+`just trove-nas export-profile` to atomically merge a formal profile into
+`~/.config/trove/remotes.toml` and optionally write a read-peer directory with
+`ca.pem`, `library.token` and `peer.json`.
 
 `prune` previews changes by default. It protects the current and previous
 releases plus the newest `--keep` release files, ordered by modification time.
