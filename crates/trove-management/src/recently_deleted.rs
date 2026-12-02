@@ -2,6 +2,7 @@
 mod directory;
 mod graph;
 mod publication;
+pub mod reclamation;
 pub(crate) mod schema;
 #[cfg(test)]
 mod tests;

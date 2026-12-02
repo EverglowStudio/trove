@@ -35,6 +35,7 @@ trove-integration-sdk = { workspace = true, features = ["client"] }
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-mount-catalog.workspace = true
+weft-writeback.workspace = true
 weft-ingest.workspace = true
 weft-account-private.workspace = true
 weft-route.workspace = true

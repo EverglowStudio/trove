@@ -698,6 +698,15 @@ exceed the batch budget and yields at the existing CAS cancellation boundaries.
 `after` to continue a page, or poll from `through` to see later findings in the
 same run. Each finding carries its input version and an optional reason code.
 
+`reclaim_expired` scans the selected library's expired members using the
+server's UTC deadline. It rechecks active references across the local database
+and holds the attached CAS's exclusive use gate through storage and SQL
+settlement. Held or unproved objects are recorded for a later run. Query
+`get_reclamation` with the original `trash_id` for the local node receipt.
+The journal resumes a prepared removal after a restart and updates local Ready
+facts once the blob is absent. Inode allocation and external links remain
+separate observations from the logical bytes unlinked.
+
 ## Validation
 
 The process contract exercises weft-ingest over SQLite and UDS through Full,

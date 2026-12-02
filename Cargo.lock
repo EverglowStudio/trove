@@ -4702,6 +4702,7 @@ dependencies = [
  "weft-plugin-sdk",
  "weft-route",
  "weft-storage",
+ "weft-writeback",
 ]
 
 [[package]]

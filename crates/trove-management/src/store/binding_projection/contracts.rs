@@ -674,9 +674,9 @@ async fn sqlite_management_creates_indexes_and_rejects_previous_schema() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(state.schema_version, 15);
+    assert_eq!(state.schema_version, 16);
     let mut state = state.into_active_model();
-    state.schema_version = Set(14);
+    state.schema_version = Set(15);
     state.update(&tx).await.unwrap();
     tx.commit().await.unwrap();
     assert!(matches!(

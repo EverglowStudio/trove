@@ -1,7 +1,8 @@
 use super::{history::Frozen, inspect, state::ActiveRun, *};
-use crate::{Failure, Management, runtime::owned};
+use crate::{Failure, Management, recently_deleted::reclamation::ReclamationState, runtime::owned};
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -76,6 +77,11 @@ impl Management {
             Command::LatestRun { id } => {
                 Ok(self.observe_run(self.store.latest_maintenance_run(id).await?))
             }
+            Command::GetReclamation { trash_id } => self
+                .store
+                .reclamation_receipt(&trash_id.to_string())
+                .await
+                .map(Reply::Reclamation),
             Command::Report {
                 run_id,
                 after,
@@ -314,6 +320,75 @@ impl Management {
     ) -> std::result::Result<(Progress, Vec<ReportEntry>), StepError> {
         let mut progress = run.steps[index].clone();
         match &plan.steps[index].action {
+            Operation::ReclaimExpired => {
+                let cutoff = match progress.input.as_deref() {
+                    Some(value) => value.parse::<i64>().map_err(|_| Error::Schema)?,
+                    None => {
+                        let now = now()?;
+                        self.store
+                            .expire_reclamation_scope(&plan.workspace_id, now)
+                            .await?;
+                        progress.input = Some(now.to_string());
+                        now
+                    }
+                };
+                let Some(candidate) = self
+                    .store
+                    .next_reclamation(&plan.workspace_id, &progress.cursor, cutoff, run.id)
+                    .await?
+                else {
+                    progress.completed = true;
+                    return Ok((progress, Vec::new()));
+                };
+                let store = files.clone();
+                let id = candidate.id().to_string();
+                let receipt = Box::pin(self.run_work(
+                    run.id,
+                    &files,
+                    plan,
+                    stop,
+                    timing,
+                    |cancel| async move {
+                        Box::pin(self.store.reclaim_expired(
+                            &self.platform,
+                            store,
+                            candidate,
+                            cancel,
+                            run.id,
+                        ))
+                        .await?
+                        .ok_or(StepError::Wait(Wait::CasBusy))
+                    },
+                ))
+                .await?;
+                progress.cursor = id.clone();
+                progress.processed += 1;
+                let finding = match receipt.state {
+                    ReclamationState::Released => {
+                        progress.reclaimed += 1;
+                        progress.bytes = progress.bytes.saturating_add(receipt.logical_bytes());
+                        Finding::Reclaimed
+                    }
+                    ReclamationState::AlreadyAbsent => {
+                        progress.already_absent += 1;
+                        Finding::AlreadyAbsent
+                    }
+                    ReclamationState::Prepared | ReclamationState::Retained => {
+                        progress.retained += 1;
+                        Finding::ReclamationRetained
+                    }
+                };
+                let entry = ReportEntry {
+                    key: format!("{}/expired/{id}", progress.id),
+                    step: progress.id.clone(),
+                    hash: receipt.hash,
+                    size: Some(receipt.size),
+                    finding,
+                    input: receipt.deletion_revision.to_string(),
+                    reason: receipt.reason.map(|reason| reason.code().into()),
+                };
+                Ok((progress, vec![entry]))
+            }
             Operation::InspectCas => {
                 let library = self.store.library(&plan.workspace_id)?;
                 let input = version(&library).await?;
@@ -426,6 +501,32 @@ impl Management {
         timing: &mut RunMetrics,
         call: impl FnOnce(&CancellationToken) -> std::result::Result<T, StepError> + Send + 'static,
     ) -> std::result::Result<T, StepError> {
+        let store = files.clone();
+        self.run_work(id, files, plan, stop, timing, move |token| async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .verify_root()
+                    .map_err(|_| StepError::Wait(Wait::ObservationUnavailable))?;
+                call(&token)
+            })
+            .await
+            .map_err(Error::from)?
+        })
+        .await
+    }
+
+    async fn run_work<T, F>(
+        &self,
+        id: Uuid,
+        files: &FileStore,
+        plan: &Plan,
+        stop: &HostStop,
+        timing: &mut RunMetrics,
+        call: impl FnOnce(CancellationToken) -> F,
+    ) -> std::result::Result<T, StepError>
+    where
+        F: Future<Output = std::result::Result<T, StepError>>,
+    {
         let snapshot = files.activity();
         let managed = self
             .store
@@ -455,27 +556,19 @@ impl Management {
         if stop.is_cancelled() || self.store.maintenance_cancel_requested(id).await? {
             return Err(StepError::Wait(Wait::ObservationUnavailable));
         }
-        let clone = token.clone();
         let started = Instant::now();
-        let store = files.clone();
-        let mut worker = tokio::task::spawn_blocking(move || {
-            store
-                .verify_root()
-                .map_err(|_| StepError::Wait(Wait::ObservationUnavailable))?;
-            call(&clone)
-        });
+        let mut worker = Box::pin(call(token.clone()));
         let mut tick = tokio::time::interval(PRESSURE_SAMPLE);
         let mut preempt = None;
         let mut stopping = false;
         loop {
             tokio::select! { biased;
-                joined = &mut worker => {
+                result = &mut worker => {
                     timing.io_micros = timing.io_micros.saturating_add(micros(started));
                     if let Some((_, detected)) = preempt {
                         timing.yielded_batches += 1;
                         timing.max_yield_micros = timing.max_yield_micros.max(micros(detected));
                     }
-                    let result = joined.map_err(Error::from)?;
                     return match (result, preempt) {
                         (Err(StepError::Wait(_)), Some((wait, _))) => Err(StepError::Wait(wait)),
                         (value, _) => value,

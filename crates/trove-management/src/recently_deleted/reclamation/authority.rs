@@ -1,0 +1,274 @@
+use super::*;
+use crate::placement::PlacementFileRole;
+use trove_core::library::catalog::{
+    ARTIFACT_FILE_RELATION, WORK_FILE_RELATION, projection::PublicationMetadata,
+};
+use weft_ingest::jobs::{JobError, JobStore, JobTargetFileRole, PublicationObject};
+use weft_storage::{
+    Store,
+    items::{ItemContentKind, LocalFileStatus, publication::publication_edges_touching},
+};
+
+pub(super) struct Approval {
+    pub members: Vec<Candidate>,
+    pub local: Vec<(ItemSpaceKey, String)>,
+}
+
+pub(super) enum Proof {
+    Approve(Approval),
+    Retain(RetainedBecause),
+}
+
+impl ManagementStore {
+    /// The live CAS gate must be held before begin(). All tables below are read
+    /// on that same lifecycle-fenced database transaction.
+    pub(super) async fn prove_reclamation(
+        &self,
+        tx: &DatabaseTransaction,
+        candidate: &Candidate,
+        now: i64,
+    ) -> Result<Proof> {
+        use RetainedBecause as Keep;
+        let manifest = candidate.manifest();
+        if candidate.expires_at_ms > now {
+            return Ok(Proof::Retain(Keep::RecoverableMember));
+        }
+        if self
+            .recently_deleted_retains_file_in_transaction(tx, &manifest.hash)
+            .await?
+        {
+            return Ok(Proof::Retain(Keep::RecoverableMember));
+        }
+        if weft_mount_catalog::CatalogStore::derived_file_in_use(tx, &manifest.hash).await?
+            || self
+                .capture_retains_file_in_transaction(tx, &manifest.hash)
+                .await?
+            || self
+                .first_retention_in_transaction(tx, &manifest.hash)
+                .await?
+                .is_some()
+        {
+            return Ok(Proof::Retain(Keep::NodeRetention));
+        }
+        match weft_writeback::schema_state(tx).await {
+            Ok(weft_writeback::SchemaState::Absent) => {}
+            Ok(weft_writeback::SchemaState::Present) => {
+                match weft_writeback::file_obligation(tx, &manifest).await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Ok(Proof::Retain(Keep::UnfinishedWork)),
+                    Err(_) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+                }
+            }
+            Err(_) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+        }
+        for role in [PlacementFileRole::Original, PlacementFileRole::Output] {
+            match self
+                .placement_file_obligations_in_transaction(tx, &manifest.hash, role, BOUND)
+                .await
+            {
+                Ok(values) if values.is_empty() => {}
+                Ok(_) => return Ok(Proof::Retain(Keep::NodeRetention)),
+                Err(Error::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+                Err(error) => return Err(error),
+            }
+        }
+
+        let rows = entry::Entity::find()
+            .filter(entry::Column::FileHash.eq(&manifest.hash))
+            .filter(entry::Column::State.eq(EXPIRED))
+            .filter(entry::Column::ExpiresAtMs.lte(now))
+            .order_by_asc(entry::Column::TrashId)
+            .limit(u64::from(BOUND) + 1)
+            .all(tx)
+            .await?;
+        if rows.len() > BOUND as usize {
+            return Ok(Proof::Retain(Keep::CoverageUnknown));
+        }
+        let members: Vec<_> = rows
+            .iter()
+            .map(Candidate::from_row)
+            .collect::<Result<_>>()?;
+        if !members.iter().any(|row| {
+            row.trash_id == candidate.trash_id
+                && row.deletion_revision == candidate.deletion_revision
+        }) || members
+            .iter()
+            .any(|member| member.file.size != manifest.size)
+        {
+            return Ok(Proof::Retain(Keep::CoverageUnknown));
+        }
+        let items =
+            match Store::item_file_obligations_in_transaction(tx, &manifest.hash, BOUND).await {
+                Ok(items) => items,
+                Err(ItemError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+                Err(error) => return Err(item_error(error)),
+            };
+        // Every known File must still denote the exact version covered by one
+        // or more expired bindings. An unrelated tombstone is still a reference.
+        for reference in &items.items {
+            let recognized: Vec<_> = members
+                .iter()
+                .filter(|member| {
+                    member.space == reference.space
+                        && member.member.file_id == reference.item.summary.id
+                        && reference.item.summary.file.as_ref() == Some(&member.file)
+                })
+                .collect();
+            if recognized.is_empty()
+                || !reference.item.summary.alive
+                || reference.item.summary.kind != ItemContentKind::File
+            {
+                return Ok(Proof::Retain(Keep::OtherReference));
+            }
+            let edges = match publication_edges_touching(
+                tx,
+                &reference.space,
+                &reference.item.summary.id,
+                BOUND,
+            )
+            .await
+            {
+                Ok(edges) => edges,
+                Err(ItemError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+                Err(error) => return Err(item_error(error)),
+            };
+            for edge in &edges {
+                let known_hidden = !edge.alive
+                    && recognized.iter().any(|member| {
+                        edge.child == member.member.file_id
+                            && ((edge.relation == ARTIFACT_FILE_RELATION
+                                && edge.parent == member.member.artifact_id
+                                && edge.id == member.member.binding_id)
+                                || (edge.relation == WORK_FILE_RELATION
+                                    && edge.parent == member.member.work_id))
+                    });
+                if !known_hidden {
+                    return Ok(Proof::Retain(Keep::OtherReference));
+                }
+            }
+            if recognized
+                .iter()
+                .any(|member| !edges.iter().any(|edge| edge.id == member.member.binding_id))
+            {
+                return Ok(Proof::Retain(Keep::CoverageUnknown));
+            }
+        }
+        if !items.items.iter().any(|reference| {
+            reference.space == candidate.space
+                && reference.item.summary.id == candidate.member.file_id
+                && reference.item.summary.file.as_ref() == Some(&candidate.file)
+        }) {
+            return Ok(Proof::Retain(Keep::CoverageUnknown));
+        }
+
+        let mut local = Vec::new();
+        for reference in items.local {
+            if reference.local.selected {
+                return Ok(Proof::Retain(Keep::Selected));
+            }
+            if matches!(
+                reference.local.status,
+                LocalFileStatus::Downloading | LocalFileStatus::Failed
+            ) {
+                return Ok(Proof::Retain(Keep::UnfinishedWork));
+            }
+            if !items.items.iter().any(|item| {
+                item.space == reference.space && item.item.summary.id == reference.local.item_id
+            }) {
+                return Ok(Proof::Retain(Keep::OtherReference));
+            }
+            if reference.local.status != LocalFileStatus::Missing {
+                local.push((reference.space, reference.local.item_id));
+            }
+        }
+
+        let jobs = match JobStore::file_obligations_in_transaction(tx, &manifest.hash, BOUND).await
+        {
+            Ok(jobs) => jobs,
+            Err(JobError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+            Err(error) => return Err(error.into()),
+        };
+        if !jobs.unresolved_jobs.is_empty() {
+            return Ok(Proof::Retain(Keep::UnfinishedWork));
+        }
+        let mut history: Vec<(&ItemSpaceKey, &PublicationObject)> = Vec::new();
+        for target in &jobs.targets {
+            if target.role != JobTargetFileRole::CompletedSource {
+                return Ok(Proof::Retain(Keep::UnfinishedWork));
+            }
+            let Some(publication) = target.target.publication.as_ref() else {
+                return Ok(Proof::Retain(Keep::CoverageUnknown));
+            };
+            let object = &publication.object;
+            let source = &target.target.source;
+            let Some(file) = object.file.as_ref() else {
+                return Ok(Proof::Retain(Keep::CoverageUnknown));
+            };
+            let public = if source.public_metadata.is_empty() {
+                Ok(PublicationMetadata::from_file(
+                    &target.plugin_id,
+                    &source.id,
+                    &source.name,
+                    file,
+                    None,
+                ))
+            } else {
+                PublicationMetadata::parse(&source.public_metadata)
+            };
+            let key = public
+                .and_then(|value| value.member_external_id(&target.plugin_id))
+                .and_then(|value| value.key());
+            if target.target_node != self.node_id
+                || !target.target.sealed
+                || !target.target.projected
+                || target.target.item_id.as_deref() != Some(object.item_id.as_str())
+                || !members.iter().any(|member| {
+                    member.space == target.space
+                        && member.member.file_id == object.item_id
+                        && object.file.as_ref() == Some(&member.file)
+                        && key
+                            .as_ref()
+                            .is_ok_and(|key| member.source_member_key.as_ref() == Some(key))
+                })
+            {
+                return Ok(Proof::Retain(Keep::OtherReference));
+            }
+            history.push((&target.space, object));
+        }
+        for row in &jobs.publications {
+            if row.target_node != self.node_id {
+                return Ok(Proof::Retain(Keep::OtherReference));
+            }
+            if history
+                .iter()
+                .any(|(space, old)| **space == row.space && **old == row.object)
+            {
+                continue;
+            }
+            // Job compaction can leave the unique exact File in the publication
+            // ledger. The already verified Catalog binding then anchors ownership.
+            let sole_ledger = jobs
+                .publications
+                .iter()
+                .filter(|other| {
+                    other.space == row.space && other.object.item_id == row.object.item_id
+                })
+                .count()
+                == 1;
+            let older_target_absent = !history
+                .iter()
+                .any(|(space, old)| **space == row.space && old.item_id == row.object.item_id);
+            let owned = row.object.reference.namespace == "trove"
+                && members.iter().any(|member| {
+                    member.space == row.space
+                        && member.member.file_id == row.object.item_id
+                        && member.source_member_key.is_some()
+                        && row.object.file.as_ref() == Some(&member.file)
+                });
+            if !(sole_ledger && older_target_absent && owned) {
+                return Ok(Proof::Retain(Keep::OtherReference));
+            }
+        }
+        Ok(Proof::Approve(Approval { members, local }))
+    }
+}

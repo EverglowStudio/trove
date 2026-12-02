@@ -51,6 +51,7 @@ pub struct Step {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     InspectCas,
+    ReclaimExpired,
     AdoptHistory {
         manifest: PathBuf,
         sha256: String,
@@ -82,6 +83,9 @@ pub enum Command {
     LatestRun {
         id: Uuid,
     },
+    GetReclamation {
+        trash_id: Uuid,
+    },
     Cancel {
         run_id: Uuid,
     },
@@ -98,6 +102,7 @@ pub enum Reply {
     Plan(SavedPlan),
     Run(Run),
     Report(Report),
+    Reclamation(crate::recently_deleted::reclamation::ReclamationReceipt),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +186,9 @@ pub struct Progress {
     pub orphan_candidates: u64,
     pub adopted: u64,
     pub reused: u64,
+    pub reclaimed: u64,
+    pub retained: u64,
+    pub already_absent: u64,
     pub candidates: u64,
     pub candidate_bytes: u64,
     pub remaining_bytes: u64,
@@ -197,6 +205,9 @@ pub enum Finding {
     Adopted,
     Reused,
     AdoptionFailed,
+    Reclaimed,
+    ReclamationRetained,
+    AlreadyAbsent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
