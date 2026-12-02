@@ -53,7 +53,16 @@ impl ManagementStore {
         stop: CancellationToken,
     ) -> Result<Receipt> {
         let previous = self.current_replica(&self.connection, &grant).await?;
-        if previous.cas.state.settled() || stop.is_cancelled() {
+        if previous.cas.state.settled() {
+            acknowledge_eviction(
+                cache,
+                self.eviction_id(&grant),
+                previous.removed_cache_blocks,
+            )
+            .await;
+            return Ok(previous);
+        }
+        if stop.is_cancelled() {
             return Ok(previous);
         }
         let expected = grant.manifest();
@@ -91,10 +100,21 @@ impl ManagementStore {
             return Ok(prepared);
         }
         let tx = self.begin().await?;
-        let result = Box::pin(self.finish_replica(&tx, platform, &grant, &held, cache, stop)).await;
+        let result =
+            Box::pin(self.finish_replica(&tx, platform, &grant, &held, cache.clone(), stop)).await;
         let result = store::finish(tx, result).await;
         drop(held);
         let receipt = result?;
+        if receipt.removed_cache_blocks > previous.removed_cache_blocks {
+            #[cfg(test)]
+            interrupt_at("after_commit");
+            acknowledge_eviction(
+                cache,
+                self.eviction_id(&grant),
+                receipt.removed_cache_blocks,
+            )
+            .await;
+        }
         if receipt.cas.state.settled() {
             self.notify_storage_changed().await?;
         }
@@ -127,11 +147,23 @@ impl ManagementStore {
             return Ok(receipt);
         }
         receipt.cas.reason = None;
-        let evicted = tokio::task::spawn_blocking(move || cache.evict_exact(&expected, 32)).await?;
+        let operation = self.eviction_id(grant);
+        let committed_blocks = receipt.removed_cache_blocks;
+        let evicted = tokio::task::spawn_blocking(move || {
+            cache.evict_exact(&expected, operation, committed_blocks, 32)
+        })
+        .await?;
         match evicted {
             Ok(value) => {
+                #[cfg(test)]
+                if value.blocks != 0 {
+                    interrupt_at("before_commit");
+                }
                 receipt.removed_cache_blocks += u64::from(value.blocks);
                 receipt.removed_cache_bytes += value.bytes;
+                receipt.cache_allocated_bytes += value.allocated_bytes;
+                receipt.externally_linked_cache_blocks += u64::from(value.externally_linked_blocks);
+                receipt.externally_linked_cache_bytes += value.externally_linked_bytes;
                 if !value.more {
                     let (removed, missing) = held.finish(stop).await?;
                     if missing {
@@ -155,6 +187,15 @@ impl ManagementStore {
         }
         record(tx, &receipt).await?;
         Ok(receipt)
+    }
+
+    fn eviction_id(&self, grant: &Grant) -> [u8; 32] {
+        let mut key = blake3::Hasher::new_derive_key("Trove replica cache eviction");
+        for field in [&self.node_id, &grant.authority, &grant.trash_id] {
+            key.update(&(field.len() as u64).to_le_bytes());
+            key.update(field.as_bytes());
+        }
+        *key.finalize().as_bytes()
     }
 
     async fn current_replica(&self, db: &impl ConnectionTrait, grant: &Grant) -> Result<Receipt> {
@@ -259,5 +300,24 @@ impl ManagementStore {
             Err(JobError::Capacity) => Ok(Err(Keep::CoverageUnknown)),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+async fn acknowledge_eviction(cache: Arc<FileCache>, operation: [u8; 32], blocks: u64) {
+    if blocks != 0 {
+        let result =
+            tokio::task::spawn_blocking(move || cache.acknowledge_exact(operation, blocks)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!(target: "trove::maintenance", "cache eviction receipt cleanup will retry");
+        }
+    }
+}
+
+#[cfg(test)]
+fn interrupt_at(phase: &str) {
+    use rustix::process::{Signal, getpid, kill_process};
+    if std::env::var("TROVE_TEST_REPLICA_CACHE_INTERRUPT").as_deref() == Ok(phase) {
+        kill_process(getpid(), Signal::KILL).unwrap();
+        unreachable!("SIGKILL must terminate the isolated worker");
     }
 }

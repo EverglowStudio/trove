@@ -1,3 +1,5 @@
+mod cache_crash;
+
 use super::*;
 use crate::recently_deleted::reclamation::replica::{Page, Receipt};
 use crate::remote::RemoteAuthorization;
@@ -212,6 +214,19 @@ async fn reconnect(root: &Path, database: &str) {
     reader.close().await.unwrap();
     assert_eq!(cache.coverage(&manifest).unwrap().cached_blocks, 3);
     let cached_bytes = cache.snapshot().disk_bytes;
+    let linked_record = root.join("cache-linked");
+    let first_block = cache_path
+        .join("blocks")
+        .join(format!("{}-0000000000000000.block", manifest.hash));
+    fs::hard_link(first_block, &linked_record).unwrap();
+    let linked_data = fs::read(&linked_record).unwrap();
+    let linked_allocation = fs::metadata(&linked_record).unwrap().blocks() * 512;
+    let record_allocation: u64 = cache_path
+        .join("blocks")
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().blocks() * 512)
+        .sum();
     assert_eq!(
         replica
             .owner
@@ -347,6 +362,14 @@ async fn reconnect(root: &Path, database: &str) {
     assert_eq!(settled.cas.logical_bytes(), manifest.size);
     assert_eq!(settled.removed_cache_blocks, 3);
     assert_eq!(settled.removed_cache_bytes, cached_bytes);
+    assert_eq!(
+        settled.cache_allocated_bytes,
+        record_allocation - linked_allocation
+    );
+    assert_eq!(settled.externally_linked_cache_blocks, 1);
+    assert_eq!(settled.externally_linked_cache_bytes, linked_allocation);
+    assert_eq!(fs::read(&linked_record).unwrap(), linked_data);
+    assert_eq!(fs::metadata(&linked_record).unwrap().nlink(), 1);
     assert_eq!(cache.snapshot().disk_bytes, 0);
     assert_eq!(cache_path.join("blocks").read_dir().unwrap().count(), 0);
     assert!(!named(replica.cas.root(), "objects", &manifest.hash).exists());

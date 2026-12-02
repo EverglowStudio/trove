@@ -64,6 +64,10 @@ pub struct Receipt {
     pub cas: ReclamationReceipt,
     pub removed_cache_blocks: u64,
     pub removed_cache_bytes: u64,
+    /// Allocation observed on cache records with only the cache's own link.
+    pub cache_allocated_bytes: u64,
+    pub externally_linked_cache_blocks: u64,
+    pub externally_linked_cache_bytes: u64,
 }
 
 pub(super) fn edge_digest(edge: ItemEdge) -> Result<String> {
@@ -143,6 +147,9 @@ impl Grant {
             },
             removed_cache_blocks: 0,
             removed_cache_bytes: 0,
+            cache_allocated_bytes: 0,
+            externally_linked_cache_blocks: 0,
+            externally_linked_cache_bytes: 0,
         }
     }
 
