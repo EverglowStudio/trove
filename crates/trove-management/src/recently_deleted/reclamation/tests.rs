@@ -72,7 +72,7 @@ impl Node {
         }
         let platform = Arc::new(Store::open_existing(url).await.unwrap());
         let owner = Owner::open_existing(url).await.unwrap();
-        let cas = FileStore::open(root.join("cas")).unwrap();
+        let cas = FileStore::open(fixture_cas(root)).unwrap();
         owner.attach_files(cas.clone()).unwrap();
         let mut store = ManagementStore::open(&platform).await.unwrap();
         store.attach_owner(&owner);
@@ -394,25 +394,26 @@ async fn exercise(root: &Path, url: &str, backend: &str) {
 
     let blob = named(node.cas.root(), "objects", &file.hash);
     let manifest = named(node.cas.root(), "manifests", &file.hash);
-    let link = root.join("outside-library");
+    let volume = node.cas.root().parent().unwrap().to_owned();
+    let link = volume.join("outside-library");
     fs::hard_link(&blob, &link).unwrap();
     let inode = fs::metadata(&link).unwrap();
     assert_eq!(inode.nlink(), 2);
-    let detached = root.join("detached");
+    let detached = volume.join("detached");
     fs::rename(node.cas.root(), &detached).unwrap();
     let run_id = node.trigger().await;
     node.wait_for(run_id, |run| {
         run.waiting == Some(Wait::ObservationUnavailable)
     })
     .await;
-    let available_before = available(root);
+    let available_before = available(&volume);
     fs::rename(&detached, node.cas.root()).unwrap();
     let flushed = node
         .wait_for(run_id, |run| run.state == RunState::Succeeded)
         .await;
     assert_eq!(flushed.steps[0].bytes, file.size);
     assert!(!blob.exists() && !manifest.exists());
-    let available_after = available(root);
+    let available_after = available(&volume);
     let retained = fs::metadata(&link).unwrap();
     assert_eq!(
         (retained.dev(), retained.ino(), retained.nlink()),
@@ -502,6 +503,19 @@ async fn assert_body(node: &Node, file: &Manifest) {
 fn available(root: &Path) -> u64 {
     let disk = rustix::fs::statvfs(root).unwrap();
     disk.f_bavail.saturating_mul(disk.f_frsize)
+}
+
+fn fixture_cas(root: &Path) -> PathBuf {
+    let Some(volume) = std::env::var_os("TROVE_TEST_RECLAMATION_VOLUME") else {
+        return root.join("cas");
+    };
+    let volume = PathBuf::from(volume);
+    assert!(volume.is_absolute());
+    assert_ne!(
+        fs::metadata(&volume).unwrap().dev(),
+        fs::metadata(root).unwrap().dev()
+    );
+    volume.join(root.file_name().unwrap()).join("cas")
 }
 
 fn named(root: &Path, group: &str, hash: &str) -> PathBuf {
