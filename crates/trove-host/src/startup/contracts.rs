@@ -6,6 +6,7 @@ use std::{fs::OpenOptions, path::Path, time::Duration};
 use weft_storage::sea_orm::sea_query::Order;
 
 const WAIT: Duration = Duration::from_secs(30);
+const CURRENT_SCHEMA: i32 = 14;
 
 fn config(root: &Path) -> Config {
     Config {
@@ -57,7 +58,10 @@ async fn all_four_product_entrypoints_require_the_same_current_management_layout
                 TroveHost::initialize(config(&root)).await
             }
             .unwrap();
-            assert_eq!(schema_version(&host.files().platform()).await, 11);
+            assert_eq!(
+                schema_version(&host.files().platform()).await,
+                CURRENT_SCHEMA
+            );
             let identity = host.files().owner().identity().to_owned();
             host.close().await.unwrap();
             let reopened = if external {
@@ -67,7 +71,10 @@ async fn all_four_product_entrypoints_require_the_same_current_management_layout
             }
             .unwrap();
             assert_eq!(reopened.files().owner().identity(), identity);
-            assert_eq!(schema_version(&reopened.files().platform()).await, 11);
+            assert_eq!(
+                schema_version(&reopened.files().platform()).await,
+                CURRENT_SCHEMA
+            );
             if external {
                 assert_eq!(reopened.files().cas_root(), cas);
                 assert!(!root.join("cas").exists());
@@ -115,11 +122,14 @@ async fn existing_without_management_is_not_initialized_by_product_open() {
 #[tokio::test]
 async fn unsupported_management_versions_are_rejected_and_never_repaired() {
     tokio::time::timeout(WAIT, async {
-        for unsupported_version in [4, 5, 6, 7, 8, 9, 10, 12] {
+        for unsupported_version in (4..CURRENT_SCHEMA).chain([CURRENT_SCHEMA + 1]) {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path().join("library");
             let host = TroveHost::initialize(config(&root)).await.unwrap();
-            assert_eq!(schema_version(&host.files().platform()).await, 11);
+            assert_eq!(
+                schema_version(&host.files().platform()).await,
+                CURRENT_SCHEMA
+            );
             let update = Query::update()
                 .table(Alias::new("trove_management_metadata"))
                 .value(Alias::new("schema_version"), unsupported_version)

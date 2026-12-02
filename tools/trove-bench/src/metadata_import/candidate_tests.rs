@@ -359,7 +359,7 @@ async fn exercise(
         "source_id":inspect["result"]["source_id"],"source_evidence":inspect["result"]["source_evidence"],
         "bindings":[{"table":"actor_accounts","key":[1],"external_id":draft.external_id,"source_provider":PROVIDER,"item_id":author},
             {"table":"resources","key":[7],"external_id":external("work/7"),"source_provider":PROVIDER,"item_id":work},
-            {"table":"blobs","key":[&file_proof.hash],"external_id":external("media/18"),"source_provider":PROVIDER,"item_id":file,"publication":receipt.object.reference}]});
+            {"table":"blobs","key":[&file_proof.hash],"item_id":file,"publication":receipt.object.reference}]});
     let descriptor = dir.join("candidate.json");
     let root = dir.join("journal");
     if retain.is_some() {
