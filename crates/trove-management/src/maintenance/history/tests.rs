@@ -51,7 +51,7 @@ impl Fixture {
             source_inode: meta.ino(),
         };
         let inventory = Arc::new(Frozen::verify(&action, &CancellationToken::new()).unwrap());
-        let store = FileStore::open(root.path().join("cas")).unwrap();
+        let store = FileStore::open(root.path().join("library/cas")).unwrap();
         Self {
             _root: root,
             inventory,
@@ -152,4 +152,61 @@ fn a_claimed_or_failed_row_never_becomes_verified_progress() {
         );
     }
     assert!(record(format!("{}\t96\tpath\n", "a".repeat(64)).as_bytes()).is_err());
+}
+
+#[test]
+fn verified_rows_retire_only_the_managed_links_across_a_lost_checkpoint() {
+    let mut fixture = Fixture::new(3);
+    let staged = fixture
+        .inventory
+        .source
+        .parent()
+        .unwrap()
+        .join(format!(".history-source-{}", fixture.inventory.hash));
+    let mut staged_names = Vec::new();
+    for (object, original) in &fixture.objects {
+        let shard = staged.join(&object.hash[..2]).join(&object.hash[2..4]);
+        fs::create_dir_all(&shard).unwrap();
+        let link = shard.join(&object.hash);
+        fs::hard_link(original, &link).unwrap();
+        staged_names.push(link);
+    }
+    // The native operator adopted row one. An interrupted or corrupt second
+    // row must retain its input and keep the later row out of the checkpoint.
+    fixture.adopt(1);
+    fixture.set_external_cursor(1);
+    fs::write(&fixture.objects[1].1, b"invalid length").unwrap();
+    let input = Arc::get_mut(&mut fixture.inventory).unwrap();
+    input.source = staged;
+    input.source_id = identity(&fs::metadata(&input.source).unwrap());
+    let partial = fixture.batch(Progress::default()).unwrap();
+    assert_eq!(
+        (partial.progress.processed, partial.progress.failed),
+        (1, 1)
+    );
+    assert!(!staged_names[0].exists());
+    assert!(staged_names[1].is_file() && staged_names[2].is_file());
+    assert_eq!(fs::metadata(&fixture.objects[0].1).unwrap().nlink(), 2);
+
+    fs::write(&fixture.objects[1].1, vec![2; 96 * 1024]).unwrap();
+    let accepted = fixture.batch(Progress::default()).unwrap();
+    assert_eq!(
+        (accepted.progress.reused, accepted.progress.adopted),
+        (1, 2)
+    );
+    let progress = accepted.progress;
+    drop(accepted.checkpoint.unwrap());
+    assert_eq!(fixture.inventory.read_cursor().unwrap(), 1);
+    let retry = fixture.batch(progress.clone()).unwrap();
+    assert!(retry.entries.is_empty());
+    assert_eq!(fixture.inventory.read_cursor().unwrap(), 3);
+    assert!(fixture.batch(progress).unwrap().progress.completed);
+    for (i, (object, original)) in fixture.objects.iter().enumerate() {
+        assert!(!staged_names[i].exists());
+        assert_eq!(fs::metadata(original).unwrap().nlink(), 2);
+        assert_eq!(
+            fs::read(original).unwrap(),
+            fixture.store.chunk(&object.hash, 0).unwrap()
+        );
+    }
 }

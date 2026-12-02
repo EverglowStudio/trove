@@ -693,9 +693,9 @@ returns the same run for the plan revision and current time slot. Use
 run ID to observe progress. `cancel` returns after the run's admitted I/O drains.
 
 `inspect_cas` reports missing, corrupt, and possible orphan objects.
-`adopt_history` reads a frozen UTF-8 TSV with `hash`, `size`, and `source path`
-columns, bound to the file's SHA-256 digest and the source directory's device
-and inode. Source paths are absolute under that directory or relative to it.
+`adopt_history` reads the content hash and decimal byte length from each row
+of a frozen UTF-8 TSV. It verifies the inventory SHA-256 and source directory
+device and inode, then resolves each hash through two shard directories.
 The historical source and CAS must share a mount for hard links, and source
 inodes must remain immutable while referenced. An individual large object may
 exceed the batch budget and yields at the existing CAS cancellation boundaries.

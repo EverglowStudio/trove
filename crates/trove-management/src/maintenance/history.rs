@@ -80,6 +80,58 @@ impl Checkpoint {
 }
 
 impl Frozen {
+    /// The NAS deployment owns the reserved sibling of its library on its data volume.
+    /// All other source directories belong to the operator.
+    fn release_staged_link(&self, store: &FileStore, object: &Manifest) -> Result<(), FileError> {
+        use nix::{
+            errno::Errno,
+            fcntl::{AtFlags, OFlag, openat},
+            sys::stat::{Mode, SFlag, fstatat},
+            unistd::{UnlinkatFlags, unlinkat},
+        };
+
+        let name = format!(".history-source-{}", self.hash);
+        let Some(volume) = self.source.parent() else {
+            return Ok(());
+        };
+        if self.source.file_name() != Some(name.as_ref())
+            || store.root() != volume.join("library/cas")
+        {
+            return Ok(());
+        }
+        let dir_flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mut dir = File::from(
+            openat(File::open(volume)?, name.as_str(), dir_flags, Mode::empty())
+                .map_err(io::Error::from)?,
+        );
+        if identity(&dir.metadata()?) != self.source_id {
+            return Err(FileError::Integrity("history staging directory changed"));
+        }
+        for part in [&object.hash[..2], &object.hash[2..4]] {
+            match openat(&dir, part, dir_flags, Mode::empty()) {
+                Ok(fd) => dir = fd.into(),
+                Err(Errno::ENOENT) => return Ok(()),
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+        }
+        let leaf = object.hash.as_str();
+        match fstatat(&dir, leaf, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+                    || stat.st_nlink < 2
+                    || u64::try_from(stat.st_size).ok() != Some(object.size)
+                {
+                    return Err(FileError::Integrity("history staging link changed"));
+                }
+                unlinkat(&dir, leaf, UnlinkatFlags::NoRemoveDir).map_err(io::Error::from)?;
+            }
+            Err(Errno::ENOENT) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        dir.sync_all()?;
+        Ok(())
+    }
+
     pub fn verify(input: &Operation, stop: &CancellationToken) -> Result<Self, FileError> {
         let Operation::AdoptHistory {
             manifest,
@@ -300,6 +352,7 @@ impl Frozen {
                     break;
                 }
                 verify_committed(store, &object, stop)?;
+                self.release_staged_link(store, &object)?;
                 verified += 1;
                 attempted += object.size;
             }
@@ -342,6 +395,10 @@ impl Frozen {
                 }
                 Err(error) => Err(error),
             };
+            let result = result.and_then(|adoption| {
+                self.release_staged_link(store, &manifest)?;
+                Ok(adoption)
+            });
             let (finding, reason) = match result {
                 Ok(Adoption::Linked) => {
                     progress.adopted += 1;

@@ -134,7 +134,7 @@ the operator handoff.
 Review the candidate count and remaining bytes before running the same command
 with `--apply`. Preparation holds the legacy lock, checks each pending
 source name and size, and creates hard links for those exact objects inside
-`VOLUME_ROOT`. Preparation does not advance the cursor. Retrying the command
+the private inventory directory on the Trove data volume. Preparation keeps the current cursor. Retrying the command
 reuses links to the same source inodes.
 
 The next activation mounts the same operator directory at `/history-ops`.
@@ -147,8 +147,9 @@ stays outside the service.
 Use the `operation` from the preparation report as the action of the
 `history` step in a node maintenance plan. Trove verifies object content
 before committing its progress. Confirm the operator cursor, run report, and
-an HTTPS Range read after the first batch. The prepared links remain under
-the dedicated Trove volume along with the CAS.
+an HTTPS Range read after the first batch. Once a row's CAS content has been
+verified, the maintenance worker releases its staging link before acknowledging
+the row. The original legacy file remains readable and retains its own blocks.
 
 For a running NAS container, compare the host and container lock identities
 and check the current cursor and run. The status request is read-only.
