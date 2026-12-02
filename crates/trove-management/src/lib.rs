@@ -36,6 +36,8 @@ pub mod placement;
 #[cfg(unix)]
 pub mod query;
 #[cfg(unix)]
+pub mod recently_deleted;
+#[cfg(unix)]
 pub mod remote;
 #[cfg(unix)]
 pub mod rpc;

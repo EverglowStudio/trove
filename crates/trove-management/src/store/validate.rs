@@ -49,7 +49,7 @@ pub(super) fn page(after: &str, limit: u32) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn known_fields(message: &impl buffa::ExtensionSet) -> Result<()> {
+pub(crate) fn known_fields(message: &impl buffa::ExtensionSet) -> Result<()> {
     if !message.unknown_fields().is_empty() {
         return Err(Error::Invalid(
             "unknown management record or request fields",

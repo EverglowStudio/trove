@@ -195,7 +195,7 @@ pub struct Management {
     admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<(String, Completion<()>)>>,
     download_admission: Option<DownloadAdmission>,
-    platform: Arc<Store>,
+    pub(crate) platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
     host: Arc<Host>,
     pub(crate) routes: Option<Arc<RouteRuntime>>,

@@ -434,6 +434,7 @@ impl<'a> Node<'a> {
                 })),
                 Error::Conflict => Leaf(Cause::plain("management.conflict")),
                 Error::NotFound => Leaf(Cause::plain("management.not_found")),
+                Error::TrashExpired => Leaf(Cause::plain("management.failed_precondition")),
                 Error::Disabled => Leaf(Cause::plain("management.disabled")),
                 Error::Schema => Leaf(Cause::plain("management.schema")),
                 Error::Capacity => Leaf(Cause::plain("management.capacity")),

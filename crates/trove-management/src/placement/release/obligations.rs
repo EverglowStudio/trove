@@ -34,6 +34,9 @@ pub(super) async fn check(
         || store
             .capture_retains_file_in_transaction(tx, &file.file.hash)
             .await?
+        || store
+            .recently_deleted_retains_file_in_transaction(tx, &file.file.hash)
+            .await?
     {
         return Err(Refusal::LocalRetention.error());
     }

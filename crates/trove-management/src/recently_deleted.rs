@@ -1,0 +1,414 @@
+//! Authority, recovery deadlines and exact content obligations for Catalog members.
+mod graph;
+pub(crate) mod schema;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    Error, Management, ManagementStore, Result,
+    api::*,
+    store::{self, decode, encode},
+};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, sea_query::Expr,
+};
+use trove_core::library::{ItemFile, ItemSpaceKey, views::DirectoryKey};
+use weft_storage::items::{ItemError, publication::validate_publication_file};
+
+use schema::{command, entry};
+
+pub const RETENTION_MS: i64 = 15 * 24 * 60 * 60 * 1000;
+const RECOVERABLE: i32 = 1;
+const RESTORED: i32 = 2;
+const EXPIRED: i32 = 3;
+
+/// Established by the library host after authenticating an operator.
+/// The operator ID is independent of credentials, provider accounts and OS UIDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashScope {
+    workspace: String,
+    operator: String,
+}
+
+impl TrashScope {
+    pub fn new(workspace: &str, operator: &str) -> Result<Self> {
+        store::text(workspace, 256)?;
+        store::text(operator, 256)?;
+        Ok(Self {
+            workspace: workspace.into(),
+            operator: operator.into(),
+        })
+    }
+
+    /// The current private native Management endpoints represent a library owner.
+    pub fn library_owner(workspace: &str) -> Result<Self> {
+        Self::new(workspace, "library-owner")
+    }
+
+    pub(crate) fn require(&self, workspace: &str) -> Result<()> {
+        if self.workspace != workspace {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    fn space(&self) -> ItemSpaceKey {
+        ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: self.workspace.clone(),
+        }
+    }
+}
+
+fn now_ms() -> Result<i64> {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Schema)?;
+    i64::try_from(time.as_millis()).map_err(|_| Error::Capacity)
+}
+
+fn validate_key(scope: &TrashScope, key: &RecentlyDeletedKey) -> Result<()> {
+    store::known_fields(key)?;
+    scope.require(&key.workspace_id)?;
+    store::uuid(&key.trash_id)?;
+    if key.deletion_revision == 0 || key.deletion_revision > i64::MAX as u64 {
+        return Err(Error::Invalid("invalid deletion revision"));
+    }
+    Ok(())
+}
+
+fn file(member: &TrashMember) -> Result<ItemFile> {
+    store::known_fields(member)?;
+    for id in [
+        &member.work_id,
+        &member.artifact_id,
+        &member.binding_id,
+        &member.file_id,
+    ] {
+        store::uuid(id)?;
+    }
+    let file = member
+        .file
+        .as_option()
+        .ok_or(Error::Invalid("exact File version required"))?;
+    store::known_fields(file)?;
+    let file = ItemFile {
+        hash: file.hash.clone(),
+        size: file.size,
+        media_type: file.media_type.clone(),
+    };
+    validate_publication_file(&file).map_err(item_error)?;
+    Ok(file)
+}
+
+fn validate_origin(scope: &TrashScope, origin: &TrashOrigin) -> Result<()> {
+    store::known_fields(origin)?;
+    store::text(&origin.name, 255)?;
+    if matches!(origin.name.as_str(), "." | "..") || origin.name.contains('/') {
+        return Err(Error::Invalid("invalid original name"));
+    }
+    if origin.view_version == 0 || origin.parent_json.len() > 4096 {
+        return Err(Error::Invalid("invalid original directory"));
+    }
+    let parent: DirectoryKey = serde_json::from_slice(&origin.parent_json)
+        .map_err(|_| Error::Invalid("original directory must be a Catalog DirectoryKey"))?;
+    if parent.library != scope.space()
+        || parent.view != trove_core::library::views::presets::DATE_TYPE_VIEW
+    {
+        return Err(Error::Invalid(
+            "original directory must belong to this date-type view",
+        ));
+    }
+    Ok(())
+}
+
+fn item_error(error: ItemError) -> Error {
+    match error {
+        ItemError::NotFound => Error::NotFound,
+        ItemError::Conflict | ItemError::StaleVersion => Error::Conflict,
+        ItemError::InvalidKey | ItemError::InvalidMutation => Error::Invalid("catalog member"),
+        ItemError::Capacity => Error::Capacity,
+        ItemError::Database(error) => Error::Database(error),
+        _ => Error::Schema,
+    }
+}
+
+fn digest(kind: &'static str, request: &impl serde::Serialize) -> Result<String> {
+    Ok(blake3::hash(&encode(&(kind, request))?)
+        .to_hex()
+        .to_string())
+}
+
+fn scope_entries(scope: &TrashScope) -> sea_orm::Select<entry::Entity> {
+    entry::Entity::find()
+        .filter(entry::Column::Workspace.eq(&scope.workspace))
+        .filter(entry::Column::Operator.eq(&scope.operator))
+}
+
+async fn find(
+    tx: &DatabaseTransaction,
+    scope: &TrashScope,
+    key: &RecentlyDeletedKey,
+) -> Result<entry::Model> {
+    let row = scope_entries(scope)
+        .filter(entry::Column::TrashId.eq(&key.trash_id))
+        .one(tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if row.deletion_revision as u64 != key.deletion_revision {
+        return Err(Error::Conflict);
+    }
+    Ok(row)
+}
+
+async fn replay(
+    tx: &DatabaseTransaction,
+    scope: &TrashScope,
+    command_id: &str,
+    digest: &str,
+) -> Result<Option<MemberTrashReceipt>> {
+    let old = command::Entity::find_by_id((
+        scope.workspace.clone(),
+        scope.operator.clone(),
+        command_id.to_owned(),
+    ))
+    .one(tx)
+    .await?;
+    old.map(|old| {
+        if old.digest != digest {
+            return Err(Error::Conflict);
+        }
+        let receipt: MemberTrashReceipt = decode(&old.receipt)?;
+        if receipt.command_id != command_id {
+            return Err(Error::Schema);
+        }
+        let key = receipt.key.as_option().ok_or(Error::Schema)?;
+        validate_key(scope, key).map_err(|_| Error::Schema)?;
+        Ok(receipt)
+    })
+    .transpose()
+}
+
+async fn record_command(
+    tx: &DatabaseTransaction,
+    scope: &TrashScope,
+    receipt: &MemberTrashReceipt,
+    digest: String,
+) -> Result<()> {
+    command::Entity::insert(command::ActiveModel {
+        workspace: Set(scope.workspace.clone()),
+        operator: Set(scope.operator.clone()),
+        command_id: Set(receipt.command_id.clone()),
+        digest: Set(digest),
+        receipt: Set(encode(receipt)?),
+    })
+    .exec_without_returning(tx)
+    .await?;
+    Ok(())
+}
+
+async fn set_state(tx: &DatabaseTransaction, row: &entry::Model, state: i32) -> Result<()> {
+    let update = entry::Entity::update_many()
+        .col_expr(entry::Column::State, Expr::val(state))
+        .col_expr(entry::Column::Origin, Expr::val(Option::<Vec<u8>>::None))
+        .filter(entry::Column::TrashId.eq(&row.trash_id))
+        .filter(entry::Column::State.eq(RECOVERABLE))
+        .exec(tx)
+        .await?;
+    if update.rows_affected != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+fn decode_entry(row: &entry::Model) -> Result<RecentlyDeletedEntry> {
+    let mut entry: RecentlyDeletedEntry = decode(&row.entry)?;
+    let deletion = entry.deletion.as_option().ok_or(Error::Schema)?;
+    let key = deletion.key.as_option().ok_or(Error::Schema)?;
+    let scope = TrashScope::new(&row.workspace, &row.operator).map_err(|_| Error::Schema)?;
+    validate_key(&scope, key).map_err(|_| Error::Schema)?;
+    let file = file(entry.member.as_option().ok_or(Error::Schema)?).map_err(|_| Error::Schema)?;
+    if key.trash_id != row.trash_id
+        || key.deletion_revision != row.deletion_revision as u64
+        || deletion.change_head != key.deletion_revision
+        || file.hash != row.file_hash
+        || deletion.expires_at_ms != row.expires_at_ms
+        || deletion.trashed_at_ms.checked_add(RETENTION_MS) != Some(row.expires_at_ms)
+        || !matches!(row.state, RECOVERABLE | RESTORED | EXPIRED)
+        || entry.origin.is_set()
+        || row.origin.is_some() != (row.state == RECOVERABLE)
+    {
+        return Err(Error::Schema);
+    }
+    if let Some(bytes) = &row.origin {
+        let origin = decode(bytes)?;
+        validate_origin(&scope, &origin).map_err(|_| Error::Schema)?;
+        entry.origin = Some(origin).into();
+    }
+    Ok(entry)
+}
+
+async fn expire(tx: &DatabaseTransaction, workspace: Option<&str>, now: i64) -> Result<u64> {
+    let mut update = entry::Entity::update_many()
+        .col_expr(entry::Column::State, Expr::val(EXPIRED))
+        .col_expr(entry::Column::Origin, Expr::val(Option::<Vec<u8>>::None))
+        .filter(entry::Column::State.eq(RECOVERABLE))
+        .filter(entry::Column::ExpiresAtMs.lte(now));
+    if let Some(workspace) = workspace {
+        update = update.filter(entry::Column::Workspace.eq(workspace));
+    }
+    Ok(update.exec(tx).await?.rows_affected)
+}
+
+impl ManagementStore {
+    /// The host may run this on admission and in idle maintenance. This ends
+    /// restoration rights before per-node release can evaluate the retained version.
+    pub async fn expire_recently_deleted(&self) -> Result<u64> {
+        let tx = self.begin().await?;
+        let result = async { expire(&tx, None, now_ms()?).await }.await;
+        store::finish(tx, result).await
+    }
+
+    /// Proof read on the same lifecycle-fenced transaction as the release decision.
+    pub async fn recently_deleted_retains_file_in_transaction(
+        &self,
+        tx: &DatabaseTransaction,
+        hash: &str,
+    ) -> Result<bool> {
+        Ok(entry::Entity::find()
+            .select_only()
+            .column(entry::Column::TrashId)
+            .filter(entry::Column::State.eq(RECOVERABLE))
+            .filter(entry::Column::FileHash.eq(hash))
+            .into_tuple::<String>()
+            .one(tx)
+            .await?
+            .is_some())
+    }
+
+    /// Stable source member key, independent of the account, version or bytes.
+    pub async fn recently_deleted_excludes_publication_in_transaction(
+        tx: &DatabaseTransaction,
+        workspace: &str,
+        source_member_key: &str,
+    ) -> Result<bool> {
+        Ok(entry::Entity::find()
+            .select_only()
+            .column(entry::Column::TrashId)
+            .filter(entry::Column::Workspace.eq(workspace))
+            .filter(entry::Column::SourceMemberKey.eq(source_member_key))
+            .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+            .into_tuple::<String>()
+            .one(tx)
+            .await?
+            .is_some())
+    }
+
+    /// Terminal records are ordered by trash ID and carry the exact candidate
+    /// version for shared-content checks.
+    pub async fn expired_member_page(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<RecentlyDeletedEntries> {
+        validate_page(after, limit)?;
+        let query = entry::Entity::find().filter(entry::Column::State.eq(EXPIRED));
+        read_page(&self.connection, query, after, limit).await
+    }
+}
+
+fn validate_page(after: &str, limit: u32) -> Result<()> {
+    if limit == 0 || limit > store::MAX_PAGE {
+        return Err(Error::Invalid("page limit must be 1 through 128"));
+    }
+    if !after.is_empty() {
+        store::uuid(after)?;
+    }
+    Ok(())
+}
+
+async fn read_page(
+    db: &impl ConnectionTrait,
+    query: sea_orm::Select<entry::Entity>,
+    after: &str,
+    limit: u32,
+) -> Result<RecentlyDeletedEntries> {
+    let mut rows = query
+        .filter(entry::Column::TrashId.gt(after))
+        .order_by_asc(entry::Column::TrashId)
+        .limit(u64::from(limit) + 1)
+        .all(db)
+        .await?;
+    let next = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last().ok_or(Error::Schema)?.trash_id.clone()
+    } else {
+        String::new()
+    };
+    Ok(RecentlyDeletedEntries {
+        entries: rows.iter().map(decode_entry).collect::<Result<_>>()?,
+        next,
+        ..Default::default()
+    })
+}
+
+impl Management {
+    pub async fn delete_member(
+        &self,
+        scope: &TrashScope,
+        request: TrashMemberRequest,
+    ) -> Result<MemberTrashReceipt> {
+        self.store
+            .delete_member(&self.platform, scope, request, now_ms)
+            .await
+    }
+
+    pub async fn restore_member(
+        &self,
+        scope: &TrashScope,
+        request: RestoreMemberRequest,
+    ) -> Result<MemberTrashReceipt> {
+        self.store
+            .restore_member(&self.platform, scope, request, now_ms)
+            .await
+    }
+
+    pub async fn list_recently_deleted(
+        &self,
+        scope: &TrashScope,
+        request: RecentlyDeletedPage,
+    ) -> Result<RecentlyDeletedEntries> {
+        store::known_fields(&request)?;
+        scope.require(&request.workspace_id)?;
+        validate_page(&request.after, request.limit)?;
+        let tx = self.store.begin().await?;
+        let result = async {
+            expire(&tx, Some(&scope.workspace), now_ms()?).await?;
+            let query = scope_entries(scope).filter(entry::Column::State.eq(RECOVERABLE));
+            read_page(&tx, query, &request.after, request.limit).await
+        }
+        .await;
+        store::finish(tx, result).await
+    }
+
+    pub async fn get_recently_deleted(
+        &self,
+        scope: &TrashScope,
+        key: RecentlyDeletedKey,
+    ) -> Result<RecentlyDeletedEntry> {
+        validate_key(scope, &key)?;
+        let tx = self.store.begin().await?;
+        let result = async {
+            expire(&tx, Some(&scope.workspace), now_ms()?).await?;
+            let row = find(&tx, scope, &key).await?;
+            Ok(if row.state == RECOVERABLE {
+                Some(decode_entry(&row)?)
+            } else {
+                None
+            })
+        }
+        .await;
+        store::finish(tx, result).await?.ok_or(Error::NotFound)
+    }
+}

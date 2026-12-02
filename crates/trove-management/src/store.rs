@@ -25,7 +25,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
-pub(crate) use validate::{decode, encode, json_context, node_id, text, uuid};
+pub(crate) use validate::{decode, encode, json_context, known_fields, node_id, text, uuid};
 use weft_account_private::*;
 use weft_ingest::jobs::JobBudget;
 use weft_storage::ledger;
@@ -142,6 +142,7 @@ impl ManagementStore {
             node_id: store.identity().await?,
         };
         schema::open(&this).await?;
+        this.expire_recently_deleted().await?;
         Ok(this)
     }
     /// Bind the same native directories the logging owner and FileStore opened.

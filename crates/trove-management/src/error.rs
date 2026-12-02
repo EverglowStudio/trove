@@ -32,6 +32,8 @@ pub enum Error {
     LogCorrupt,
     #[error("management record not found")]
     NotFound,
+    #[error("the recently deleted member is past its restore deadline")]
+    TrashExpired,
     #[error("management record is disabled")]
     Disabled,
     #[error("management schema is unavailable or unsupported")]
@@ -243,7 +245,7 @@ impl Error {
             },
             Self::Conflict | Self::Evidence(_) => C::Aborted,
             Self::NotFound => C::NotFound,
-            Self::Disabled | Self::Schema => C::FailedPrecondition,
+            Self::Disabled | Self::Schema | Self::TrashExpired => C::FailedPrecondition,
             Self::Capacity => C::ResourceExhausted,
             Self::Closed => C::Unavailable,
             Self::Ingest(weft_ingest::Error::Cancelled)

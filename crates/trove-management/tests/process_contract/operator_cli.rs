@@ -185,6 +185,9 @@ async fn profiles_connect_with_two_capabilities_and_the_remote_catalog_counts_on
                 Err(connectrpc::ConnectError::permission_denied("synthetic"))
             }
         }),
+    )
+    .with_trash_scope(
+        trove_management::recently_deleted::TrashScope::library_owner(space).unwrap(),
     );
     let router = Arc::new(handler).register(platform_rpc::router(platform_rpc::Handler::Owner {
         owner: h.route_owner.clone(),
@@ -207,7 +210,14 @@ async fn profiles_connect_with_two_capabilities_and_the_remote_catalog_counts_on
         json_output(profile_cli(&profile, &["profile", "check", "test"], &[]).await)["ok"],
         true
     );
+    let trash = ["--profile", "test", "recently-deleted", "list"];
+    let empty: RecentlyDeletedEntries =
+        serde_json::from_value(json_output(profile_cli(&profile, &trash, &[]).await)).unwrap();
+    assert!(empty.entries.is_empty());
+    let other = [&trash[..], &["--workspace", "synthetic.other"]].concat();
+    assert!(!profile_cli(&profile, &other, &[]).await.status.success());
     private_file(&management_path, &id().replace('-', ""));
+    assert!(!profile_cli(&profile, &trash, &[]).await.status.success());
     let rejected = profile_cli(&profile, &["profile", "check", "test"], &[]).await;
     assert!(!rejected.status.success());
     let rejected_json: Value = serde_json::from_slice(&rejected.stdout).unwrap();

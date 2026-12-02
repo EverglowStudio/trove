@@ -1,0 +1,363 @@
+use super::*;
+use trove_core::library::{
+    Item, ItemContentKind, ItemEdge, ItemMutation, ItemRef,
+    catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, WORK_ARTIFACT_RELATION,
+        WORK_FILE_RELATION, WORK_TYPE, facts::MEDIA_ROLE, projection::PUBLICATION_MEMBER_NAMESPACE,
+    },
+};
+use weft_storage::{
+    Store,
+    items::publication::{
+        publication_edge, publication_edges_from, publication_item, publication_state,
+    },
+};
+
+impl ManagementStore {
+    pub(super) async fn delete_member(
+        &self,
+        platform: &Store,
+        scope: &TrashScope,
+        request: TrashMemberRequest,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<MemberTrashReceipt> {
+        store::known_fields(&request)?;
+        scope.require(&request.workspace_id)?;
+        store::uuid(&request.command_id)?;
+        let digest = digest("delete-member", &request)?;
+        let member = request
+            .member
+            .into_option()
+            .ok_or(Error::Invalid("member required"))?;
+        let origin = request
+            .origin
+            .into_option()
+            .ok_or(Error::Invalid("original location required"))?;
+        let version = file(&member)?;
+        validate_origin(scope, &origin)?;
+        let tx = self.begin().await?;
+        let result = async {
+            if let Some(old) = replay(&tx, scope, &request.command_id, &digest).await? {
+                return Ok(old);
+            }
+            let space = scope.space();
+            let graph = Graph::lock(&tx, &space).await?;
+            let artifact = graph.require_member(&member, &version, true).await?;
+            let trash_id = uuid::Uuid::now_v7().to_string();
+            let mutations = graph.hide_member(&member, &trash_id).await?;
+            let change_head = graph
+                .apply(platform, &trash_id, "delete", &mutations)
+                .await?;
+            let trashed_at_ms = clock()?;
+            let expires_at_ms = trashed_at_ms
+                .checked_add(RETENTION_MS)
+                .ok_or(Error::Capacity)?;
+            let receipt = MemberTrashReceipt {
+                key: Some(RecentlyDeletedKey {
+                    workspace_id: scope.workspace.clone(),
+                    trash_id: trash_id.clone(),
+                    deletion_revision: change_head,
+                    ..Default::default()
+                })
+                .into(),
+                command_id: request.command_id.clone(),
+                trashed_at_ms,
+                expires_at_ms,
+                change_head,
+                ..Default::default()
+            };
+            let source_member_key = artifact
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .and_then(|value| value.as_str())
+                .filter(|key| {
+                    serde_json::from_str::<(&str, &str)>(key)
+                        .is_ok_and(|(namespace, _)| namespace == PUBLICATION_MEMBER_NAMESPACE)
+                })
+                .map(str::to_owned);
+            let entry = RecentlyDeletedEntry {
+                deletion: Some(receipt.clone()).into(),
+                member: Some(member).into(),
+                ..Default::default()
+            };
+            let durable = entry::ActiveModel {
+                trash_id: Set(trash_id),
+                workspace: Set(scope.workspace.clone()),
+                operator: Set(scope.operator.clone()),
+                deletion_revision: Set(i64::try_from(change_head).map_err(|_| Error::Capacity)?),
+                expires_at_ms: Set(expires_at_ms),
+                state: Set(RECOVERABLE),
+                file_hash: Set(version.hash),
+                source_member_key: Set(source_member_key),
+                entry: Set(encode(&entry)?),
+                origin: Set(Some(encode(&origin)?)),
+            };
+            entry::Entity::insert(durable)
+                .exec_without_returning(&tx)
+                .await?;
+            record_command(&tx, scope, &receipt, digest).await?;
+            Ok(receipt)
+        }
+        .await;
+        let receipt = store::finish(tx, result).await?;
+        // A lost notification or response is repaired by the original command.
+        self.notify_storage_changed().await?;
+        Ok(receipt)
+    }
+
+    pub(super) async fn restore_member(
+        &self,
+        platform: &Store,
+        scope: &TrashScope,
+        request: RestoreMemberRequest,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<MemberTrashReceipt> {
+        store::known_fields(&request)?;
+        store::uuid(&request.command_id)?;
+        let key = request
+            .key
+            .as_option()
+            .ok_or(Error::Invalid("deletion key required"))?;
+        validate_key(scope, key)?;
+        let digest = digest("restore-member", &request)?;
+        let tx = self.begin().await?;
+        let result = async {
+            if let Some(old) = replay(&tx, scope, &request.command_id, &digest).await? {
+                return Ok(Some(old));
+            }
+            let row = find(&tx, scope, key).await?;
+            if row.state == EXPIRED {
+                return Ok(None);
+            }
+            if row.state != RECOVERABLE {
+                return Err(Error::Conflict);
+            }
+            let now = clock()?;
+            if now >= row.expires_at_ms {
+                set_state(&tx, &row, EXPIRED).await?;
+                return Ok(None);
+            }
+            let entry = decode_entry(&row)?;
+            let member = entry.member.into_option().ok_or(Error::Schema)?;
+            let version = file(&member)?;
+            let space = scope.space();
+            let graph = Graph::lock(&tx, &space).await?;
+            graph.require_member(&member, &version, false).await?;
+            let mutations = graph.show_member(&member, &row.trash_id).await?;
+            let change_head = graph
+                .apply(platform, &row.trash_id, "restore", &mutations)
+                .await?;
+            set_state(&tx, &row, RESTORED).await?;
+            let mut receipt = entry.deletion.into_option().ok_or(Error::Schema)?;
+            receipt.command_id = request.command_id;
+            receipt.change_head = change_head;
+            record_command(&tx, scope, &receipt, digest).await?;
+            Ok(Some(receipt))
+        }
+        .await;
+        let receipt = store::finish(tx, result)
+            .await?
+            .ok_or(Error::TrashExpired)?;
+        self.notify_storage_changed().await?;
+        Ok(receipt)
+    }
+}
+
+struct Graph<'a> {
+    tx: &'a DatabaseTransaction,
+    space: &'a ItemSpaceKey,
+    state: weft_storage::items::ItemSpaceState,
+}
+
+impl<'a> Graph<'a> {
+    async fn lock(tx: &'a DatabaseTransaction, space: &'a ItemSpaceKey) -> Result<Self> {
+        let state = publication_state(tx, space).await.map_err(item_error)?;
+        Ok(Self { tx, space, state })
+    }
+
+    async fn item(&self, id: &str) -> Result<Item> {
+        publication_item(self.tx, self.space, id)
+            .await
+            .map_err(item_error)?
+            .ok_or(Error::NotFound)
+    }
+
+    async fn edges(&self, parent: &str, relation: &str) -> Result<Vec<ItemEdge>> {
+        let mut edges: Vec<ItemEdge> = Vec::new();
+        loop {
+            let after = edges.last().map(|edge| edge.id.as_str());
+            let mut page = publication_edges_from(
+                self.tx,
+                self.space,
+                parent,
+                relation,
+                after,
+                store::MAX_PAGE,
+            )
+            .await
+            .map_err(item_error)?;
+            let full = page.len() == store::MAX_PAGE as usize;
+            edges.append(&mut page);
+            if !full {
+                return Ok(edges);
+            }
+        }
+    }
+
+    async fn require_member(
+        &self,
+        member: &TrashMember,
+        version: &ItemFile,
+        visible: bool,
+    ) -> Result<Item> {
+        let work = self.item(&member.work_id).await?;
+        let artifact = self.item(&member.artifact_id).await?;
+        let file = self.item(&member.file_id).await?;
+        let binding = publication_edge(self.tx, self.space, &member.binding_id)
+            .await
+            .map_err(item_error)?
+            .ok_or(Error::NotFound)?;
+        if !work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+            || !artifact.summary.types.iter().any(|ty| ty == ARTIFACT_TYPE)
+            || !file.summary.alive
+            || file.summary.kind != ItemContentKind::File
+            || file.summary.file.as_ref() != Some(version)
+            || binding.relation != ARTIFACT_FILE_RELATION
+            || binding.parent != member.artifact_id
+            || binding.child != member.file_id
+            || (visible && !binding.visible)
+            || (!visible && binding.alive)
+            || !counts_as_member(&artifact, &binding)
+        {
+            return Err(Error::Conflict);
+        }
+        let owns = self
+            .edges(&member.work_id, WORK_ARTIFACT_RELATION)
+            .await?
+            .iter()
+            .any(|edge| {
+                edge.alive && edge.child == member.artifact_id && (!visible || edge.visible)
+            });
+        if !owns {
+            return Err(Error::Conflict);
+        }
+        Ok(artifact)
+    }
+
+    async fn hide_member(&self, member: &TrashMember, trash_id: &str) -> Result<Vec<ItemMutation>> {
+        let mut mutations = vec![hide_edge(&member.binding_id, trash_id, true)];
+        let mut siblings = Siblings::default();
+        for edge in self.edges(&member.work_id, WORK_ARTIFACT_RELATION).await? {
+            if !edge.visible {
+                continue;
+            }
+            let artifact = self.item(&edge.child).await?;
+            for binding in self.edges(&edge.child, ARTIFACT_FILE_RELATION).await? {
+                if !binding.visible || binding.id == member.binding_id {
+                    continue;
+                }
+                siblings.file |= binding.child == member.file_id;
+                if counts_as_member(&artifact, &binding) {
+                    siblings.work = true;
+                    siblings.artifact |= edge.child == member.artifact_id;
+                }
+            }
+        }
+        if !siblings.artifact {
+            mutations.push(hide_empty_item(&member.artifact_id, true));
+        }
+        if !siblings.work {
+            mutations.push(hide_empty_item(&member.work_id, true));
+        }
+        if !siblings.file {
+            mutations.extend(self.alias_mutations(member, true).await?);
+        }
+        Ok(mutations)
+    }
+
+    async fn show_member(&self, member: &TrashMember, trash_id: &str) -> Result<Vec<ItemMutation>> {
+        let mut mutations = vec![
+            hide_empty_item(&member.work_id, false),
+            hide_empty_item(&member.artifact_id, false),
+            hide_edge(&member.binding_id, trash_id, false),
+        ];
+        mutations.extend(self.alias_mutations(member, false).await?);
+        Ok(mutations)
+    }
+
+    // A direct Work/File assertion can represent multiple managed bindings.
+    // Its tag follows their aggregate visibility.
+    async fn alias_mutations(
+        &self,
+        member: &TrashMember,
+        hidden: bool,
+    ) -> Result<Vec<ItemMutation>> {
+        Ok(self
+            .edges(&member.work_id, WORK_FILE_RELATION)
+            .await?
+            .into_iter()
+            .filter(|edge| edge.child == member.file_id)
+            .map(|edge| hide_edge(&edge.id, &edge.id, hidden))
+            .collect())
+    }
+
+    async fn apply(
+        &self,
+        platform: &Store,
+        trash_id: &str,
+        action: &str,
+        mutations: &[ItemMutation],
+    ) -> Result<u64> {
+        let applied = platform
+            .item_mutate_in_transaction(
+                self.tx,
+                self.space,
+                &format!("trove:trash:{trash_id}:{action}"),
+                Some(&self.state.applied_version),
+                mutations,
+            )
+            .await
+            .map_err(item_error)?;
+        if !applied.receipt.applied
+            || !applied.receipt.durable
+            || applied.state.change_head <= self.state.change_head
+        {
+            return Err(Error::Schema);
+        }
+        Ok(applied.state.change_head)
+    }
+}
+
+#[derive(Default)]
+struct Siblings {
+    artifact: bool,
+    work: bool,
+    file: bool,
+}
+
+fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
+    matches!(
+        binding
+            .properties
+            .get(MEDIA_ROLE)
+            .or_else(|| artifact.properties.get(MEDIA_ROLE))
+            .and_then(serde_json::Value::as_str),
+        Some("primary" | "attachment" | "ugoira")
+    )
+}
+
+fn hide_empty_item(id: &str, hidden: bool) -> ItemMutation {
+    ItemMutation::SetManagedItemHidden {
+        item: ItemRef::Id(id.into()),
+        tag: id.into(),
+        hidden,
+    }
+}
+
+fn hide_edge(edge_id: &str, tag: &str, hidden: bool) -> ItemMutation {
+    ItemMutation::SetManagedEdgeHidden {
+        edge_id: edge_id.into(),
+        tag: tag.into(),
+        hidden,
+    }
+}

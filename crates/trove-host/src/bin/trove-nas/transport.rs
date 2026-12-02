@@ -97,6 +97,8 @@ impl Transport {
             ),
             None => None,
         };
+        let trash_scope =
+            trove_management::recently_deleted::TrashScope::library_owner(&lan.workspace_id)?;
         let router = trove_host::platform_router(owner.clone(), false, lan.account_private);
         let router = match lan.receiver {
             Some(receiver) => receiver.register(router),
@@ -127,10 +129,10 @@ impl Transport {
             None => router,
         };
         let router = match lan.management_authorizer {
-            Some(authorize) => Arc::new(trove_management::rpc::Rpc::new(
-                management.clone(),
-                authorize,
-            ))
+            Some(authorize) => Arc::new(
+                trove_management::rpc::Rpc::new(management.clone(), authorize)
+                    .with_trash_scope(trash_scope),
+            )
             .register(router),
             None => router,
         };

@@ -1,6 +1,6 @@
 //! The typed service plugs into the host's existing authenticated Connect router.
 //! The private Unix helper admits local callers only and owns no product workers.
-use crate::{Error, Failure, Management, Result, api::*};
+use crate::{Error, Failure, Management, Result, api::*, recently_deleted::TrashScope};
 use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
@@ -17,6 +17,7 @@ pub struct Rpc {
     management: Arc<Management>,
     authorize: Authorizer,
     local_admin: bool,
+    trash_scope: Option<TrashScope>,
 }
 impl Rpc {
     pub fn new(management: Arc<Management>, authorize: Authorizer) -> Self {
@@ -24,7 +25,12 @@ impl Rpc {
             management,
             authorize,
             local_admin: false,
+            trash_scope: None,
         }
+    }
+    pub fn with_trash_scope(mut self, scope: TrashScope) -> Self {
+        self.trash_scope = Some(scope);
+        self
     }
     // Only serve_local installs this authority. Headers and Authorizer success
     // cannot turn a Library-authenticated router into a local administrator.
@@ -33,7 +39,25 @@ impl Rpc {
             management,
             authorize,
             local_admin: true,
+            trash_scope: None,
         }
+    }
+
+    fn trash_scope(
+        &self,
+        context: &RequestContext,
+        workspace: &str,
+    ) -> std::result::Result<TrashScope, ConnectError> {
+        (self.authorize)(context)?;
+        if self.local_admin {
+            return TrashScope::library_owner(workspace)
+                .map_err(|_| ConnectError::invalid_argument("invalid library workspace"));
+        }
+        self.trash_scope
+            .as_ref()
+            .filter(|scope| scope.require(workspace).is_ok())
+            .cloned()
+            .ok_or_else(|| ConnectError::permission_denied("library authority required"))
     }
     async fn finish<T>(
         &self,
@@ -93,6 +117,35 @@ macro_rules! local_admin_unary {
         }
     };
 }
+macro_rules! trash_unary {
+    ($method:ident, $request:ty, $response:ty, $workspace:expr) => {
+        async fn $method<'a>(
+            &'a self,
+            context: RequestContext,
+            request: ServiceRequest<'_, $request>,
+        ) -> ServiceResult<impl Encodable<$response> + Send + use<'a>> {
+            let request = request.to_owned_message();
+            let scope = self.trash_scope(&context, ($workspace)(&request))?;
+            self.finish(
+                stringify!($method),
+                self.management.$method(&scope, request),
+            )
+            .await
+        }
+    };
+}
+fn delete_workspace(request: &TrashMemberRequest) -> &str {
+    &request.workspace_id
+}
+fn page_workspace(request: &RecentlyDeletedPage) -> &str {
+    &request.workspace_id
+}
+fn key_workspace(request: &RecentlyDeletedKey) -> &str {
+    &request.workspace_id
+}
+fn restore_workspace(request: &RestoreMemberRequest) -> &str {
+    request.key.as_option().map_or("", key_workspace)
+}
 // External commands enter the same authenticated service and original owner.
 macro_rules! external_unary {
     ($method:ident, $request:ty, $response:ty, $convert:expr) => {
@@ -148,6 +201,30 @@ impl ManagementService for Rpc {
         CatalogRelationsRequest,
         CatalogRelations,
         |m: Arc<Management>, r| async move { m.store.catalog_relations(r).await }
+    );
+    trash_unary!(
+        delete_member,
+        TrashMemberRequest,
+        MemberTrashReceipt,
+        delete_workspace
+    );
+    trash_unary!(
+        list_recently_deleted,
+        RecentlyDeletedPage,
+        RecentlyDeletedEntries,
+        page_workspace
+    );
+    trash_unary!(
+        get_recently_deleted,
+        RecentlyDeletedKey,
+        RecentlyDeletedEntry,
+        key_workspace
+    );
+    trash_unary!(
+        restore_member,
+        RestoreMemberRequest,
+        MemberTrashReceipt,
+        restore_workspace
     );
     unary!(
         list_subscriptions,

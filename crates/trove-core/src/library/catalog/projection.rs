@@ -121,6 +121,7 @@ struct PublicMedia {
 
 /// An envelope whose immutable provider bytes passed strict structural validation.
 pub struct PublicationMetadata(PublicMetadata);
+pub const PUBLICATION_MEMBER_NAMESPACE: &str = "trove:publication-member";
 
 /// Exact File evidence supplied by the publisher. The view source comes from
 /// the registered plugin's view declaration. Import time belongs to the receipt.
@@ -149,6 +150,11 @@ enum EdgePresentation<'a> {
 }
 
 impl PublicationMetadata {
+    /// Stable logical occurrence before the publisher resolves bytes or a version.
+    pub fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
+        self.0.member_external_id(provider)
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
         if bytes.len() > MAX_PUBLIC_METADATA_BYTES {
             return Err(ConnectError::invalid_argument(
@@ -251,6 +257,18 @@ impl PublicationMetadata {
                 collection: collection.map(str::to_owned),
             },
             tags: Vec::new(),
+        })
+    }
+}
+
+impl PublicMetadata {
+    fn member_external_id(&self, provider: &str) -> Result<ExternalId, ConnectError> {
+        let identity =
+            serde_json::to_vec(&(provider, &self.work.external_id, &self.media.external_id))
+                .map_err(|_| ConnectError::internal("invalid publication member identity"))?;
+        Ok(ExternalId {
+            namespace: PUBLICATION_MEMBER_NAMESPACE.into(),
+            value: blake3::hash(&identity).to_hex().to_string(),
         })
     }
 }

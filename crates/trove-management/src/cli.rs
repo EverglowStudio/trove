@@ -19,6 +19,8 @@ mod operations;
 mod private_pull;
 #[path = "cli/progress.rs"]
 mod progress;
+#[path = "cli/recently_deleted.rs"]
+mod recently_deleted;
 #[path = "cli/replies.rs"]
 mod replies;
 #[path = "cli/subscriptions.rs"]
@@ -96,6 +98,8 @@ enum Command {
     Subscription(subscriptions::SubscriptionCommand),
     #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
     Catalog(catalog::CatalogArgs),
+    #[command(subcommand, about = "管理库中的最近删除")]
+    RecentlyDeleted(recently_deleted::Command),
     #[command(subcommand)]
     Query(QueryCommand),
     #[command(subcommand)]
@@ -709,6 +713,9 @@ where
     match command {
         Command::StatusDigest(args) => call!(get_status_digest, args.into()),
         Command::Subscription(command) => subscriptions::run(&client, command, workspace).await,
+        Command::RecentlyDeleted(command) => {
+            recently_deleted::run(&client, command, workspace).await
+        }
         Command::Logs(LogCommand::Query { filters, limit }) => {
             let (filter, after) = filters.into_filter_and_cursor();
             call!(

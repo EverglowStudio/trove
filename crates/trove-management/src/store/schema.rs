@@ -16,12 +16,12 @@ const COMMON_TABLES: [&str; 9] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 11;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 12;
 
 // Retention and external tables have their own product-specific constraints.
 // The shared schema also checks the exact identity table and its page indexes.
 fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::ProductSchema {
-    weft_storage::schema::ProductSchema::new(
+    let schema = weft_storage::schema::ProductSchema::new(
         connection.get_database_backend(),
         "trove_management_metadata",
         MANAGEMENT_SCHEMA_VERSION,
@@ -59,7 +59,8 @@ fn metadata_schema(connection: &impl ConnectionTrait) -> weft_storage::schema::P
         "trove_management_named_uuid",
         &["id"],
         true,
-    )
+    );
+    crate::recently_deleted::schema::register(schema)
 }
 
 fn schema_error(error: weft_storage::StoreError) -> Error {
@@ -101,6 +102,7 @@ pub(super) async fn validate_connection(connection: &impl ConnectionTrait) -> Re
         .iter()
         .copied()
         .chain(crate::external::schema::TABLES.iter().copied())
+        .chain(crate::recently_deleted::schema::TABLES)
         .collect::<Vec<_>>();
     let names = table_names(connection).await?;
     let existing: Vec<_> = names

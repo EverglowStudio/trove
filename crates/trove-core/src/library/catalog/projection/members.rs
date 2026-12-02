@@ -13,16 +13,7 @@ impl Catalog<'_> {
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
         // Import scopes and the CAS hash are independent of the logical member.
-        let identity = serde_json::to_vec(&(
-            provider,
-            &public.work.external_id,
-            &public.media.external_id,
-        ))
-        .map_err(|_| ConnectError::internal("invalid publication member identity"))?;
-        let external_id = ExternalId {
-            namespace: "trove:publication-member".into(),
-            value: blake3::hash(&identity).to_hex().to_string(),
-        };
+        let external_id = public.member_external_id(provider)?;
         let key = external_id.key()?;
         let existing = self
             .lookup(

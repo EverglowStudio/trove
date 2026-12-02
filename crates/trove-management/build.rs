@@ -1,6 +1,16 @@
 fn main() {
     let mut types = connectrpc_build::CodeGenConfig::default();
-    for message in ["AccountResolve", "Submit", "Page"] {
+    for message in [
+        "AccountResolve",
+        "Submit",
+        "Page",
+        "TrashMember",
+        "TrashOrigin",
+        "TrashMemberRequest",
+        "RecentlyDeletedKey",
+        "RecentlyDeletedPage",
+        "RestoreMemberRequest",
+    ] {
         types.message_attributes.push((
             format!(".trove.management.v1.{message}"),
             "#[serde(deny_unknown_fields)]".into(),

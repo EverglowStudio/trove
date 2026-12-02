@@ -447,7 +447,7 @@ async fn current_schema_requires_watch_table_without_repair() {
             .unwrap()
             .unwrap()
             .schema_version,
-        11
+        12
     );
     store
         .connection

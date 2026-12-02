@@ -29,6 +29,49 @@ message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey k
 // ItemService scopes edge reads by relation. Discover live outgoing names for a bounded page of sources.
 message CatalogRelationsRequest { string workspace = 1; string after = 2; repeated string source_item_ids = 3; }
 message CatalogRelations { repeated string names = 1; string next = 2; }
+// The host checks the managed graph binding and exact File version.
+message TrashMember {
+  string work_id = 1;
+  string artifact_id = 2;
+  string binding_id = 3;
+  string file_id = 4;
+  PublicationFile file = 5;
+}
+message TrashOrigin {
+  uint32 view_version = 1;
+  bytes parent_json = 2; // Strict Catalog DirectoryKey.
+  string name = 3;
+}
+message TrashMemberRequest {
+  string workspace_id = 1;
+  string command_id = 2;
+  TrashMember member = 3;
+  TrashOrigin origin = 4;
+}
+message RecentlyDeletedKey {
+  string workspace_id = 1;
+  string trash_id = 2;
+  uint64 deletion_revision = 3;
+}
+message RestoreMemberRequest {
+  RecentlyDeletedKey key = 1;
+  string command_id = 2;
+}
+// A receipt describes the original command, even after restore or expiry.
+message MemberTrashReceipt {
+  RecentlyDeletedKey key = 1;
+  string command_id = 2;
+  int64 trashed_at_ms = 3;
+  int64 expires_at_ms = 4;
+  uint64 change_head = 5;
+}
+message RecentlyDeletedEntry {
+  MemberTrashReceipt deletion = 1;
+  TrashMember member = 2;
+  TrashOrigin origin = 3;
+}
+message RecentlyDeletedPage { string workspace_id = 1; string after = 2; uint32 limit = 3; }
+message RecentlyDeletedEntries { repeated RecentlyDeletedEntry entries = 1; string next = 2; }
 message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
 message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; }
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
@@ -689,6 +732,10 @@ service ManagementService {
   rpc UpdateSubscription(UpdateSubscriptionRequest) returns (SubscriptionEntry);
   rpc GetSubscription(SubscriptionKey) returns (SubscriptionEntry);
   rpc ListCatalogRelations(CatalogRelationsRequest) returns (CatalogRelations);
+  rpc DeleteMember(TrashMemberRequest) returns (MemberTrashReceipt);
+  rpc ListRecentlyDeleted(RecentlyDeletedPage) returns (RecentlyDeletedEntries);
+  rpc GetRecentlyDeleted(RecentlyDeletedKey) returns (RecentlyDeletedEntry);
+  rpc RestoreMember(RestoreMemberRequest) returns (MemberTrashReceipt);
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (SubscriptionEntries);
   rpc PutSubscriptionBackfill(PutSubscriptionBackfillRequest) returns (SubscriptionEntry);
   rpc SeedSubscriptionRuntime(SeedSubscriptionRuntimeRequest) returns (SubscriptionEntry);
