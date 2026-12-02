@@ -152,6 +152,13 @@ async fn appears(path: &Path, exists: bool) -> Result<()> {
             let present = match tokio::fs::metadata(path).await {
                 Ok(meta) => meta.is_file(),
                 Err(e) if e.kind() == ErrorKind::NotFound => false,
+                // FSKit may invalidate the directory cookie during a generation switch.
+                Err(e)
+                    if e.kind() == ErrorKind::StaleNetworkFileHandle
+                        || e.raw_os_error() == Some(4506) =>
+                {
+                    continue;
+                }
                 Err(e) => {
                     eprintln!(
                         "stat {} while waiting for exists={exists}: {e}",

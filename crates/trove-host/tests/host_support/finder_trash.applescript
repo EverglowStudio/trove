@@ -3,7 +3,24 @@
 use framework "Foundation"
 use scripting additions
 
+on resolvedPath(locator)
+    if locator is missing value then return missing value
+    set locationURL to current application's NSURL's URLWithString:locator
+    if locationURL is missing value then return missing value
+    set pathURL to locationURL's filePathURL()
+    if pathURL is missing value then return missing value
+    set pathValue to pathURL's URLByResolvingSymlinksInPath()'s |path|()
+    if pathValue is missing value then return missing value
+    return pathValue as text
+end resolvedPath
+
+on canonicalPath(pathText)
+    set locationURL to current application's NSURL's fileURLWithPath:pathText
+    return (locationURL's URLByResolvingSymlinksInPath()'s |path|()) as text
+end canonicalPath
+
 on checkFolder(wid, folderPath)
+    set wantedPath to my canonicalPath(folderPath)
     repeat 80 times
         tell application "Finder"
             if not (exists Finder window id wid) then error "owned Finder window closed"
@@ -14,10 +31,9 @@ on checkFolder(wid, folderPath)
                 set locator to missing value
             end try
         end tell
-        if locator is not missing value then
-            set targetLocator to current application's NSURL's URLWithString:locator
-            set actual to (targetLocator's filePathURL()'s |path|()) as text
-            if actual is folderPath then return
+        set actual to my resolvedPath(locator)
+        if actual is not missing value then
+            if actual is wantedPath then return
             if actual does not contain "/.weft-publish-generation-" then
                 set detail to "outside fixture mount"
                 if actual contains "/td." or actual starts with "/Volumes/mount" then set detail to actual
@@ -52,9 +68,11 @@ on pickFile(wid, folderPath, leaf)
                 set selection to {file leaf of w}
                 set picked to selection
                 if (count of picked) is 1 then
-                    set pickedPath to ((current application's NSURL's URLWithString:(URL of item 1 of picked))'s filePathURL()'s |path|()) as text
-                    if pickedPath is not (folderPath & "/" & leaf) or (name of item 1 of picked) is not leaf then error "unexpected selected file"
-                    return
+                    set pickedPath to my resolvedPath(URL of item 1 of picked)
+                    if pickedPath is not missing value then
+                        if pickedPath is not (my canonicalPath(folderPath & "/" & leaf)) or (name of item 1 of picked) is not leaf then error "unexpected selected file"
+                        return
+                    end if
                 end if
                 if (count of picked) > 1 then error "ambiguous Finder selection"
             on error textMessage number n
