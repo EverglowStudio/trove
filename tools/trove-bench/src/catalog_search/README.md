@@ -19,7 +19,7 @@ probe=tools/trove-bench/target/release/catalog_search_probe
 
 Measure the NAS through its authenticated listener with `measure --https "$endpoint" --cert-file "$cert" --token-file "$library_token"` and the native daemon through `measure --socket "$platform_socket"`. Both use the same query code and top-20 limit. The cold mode opens a fresh Owner or client for each query. For a cold NAS process, strictly reopen the provisioned test service before each `--cold --rounds 1 --case NAME` sample. Collect the samples in the same cold report and identify server and OS cache conditions in the environment JSON.
 
-The browser probe runs in a dedicated worker and opens the actual OPFS index from a new worker for each cold sample. Generate bindings with the `wasm-bindgen` version in the root lock.
+The browser probe runs in a dedicated worker and opens the actual OPFS index from a new worker for each cold sample. It uses a disposable persistent-profile directory to obtain the regular Chrome storage quota. Generate bindings with the `wasm-bindgen` version in the root lock.
 
 ```sh
 cargo build --locked --release -p trove-core --target wasm32-unknown-unknown --example catalog_search_browser

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [bindings, playwright, mode = 'contract'] = process.argv.slice(2);
@@ -65,9 +66,18 @@ server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 
 let browser;
+let context;
+let profile;
 try {
-  browser = await chromium.launch({ channel: 'chrome', headless: true });
-  const page = await browser.newPage();
+  const options = { channel: 'chrome', headless: true };
+  if (mode === 'probe') {
+    profile = await mkdtemp(join(tmpdir(), 'trove-search-opfs-'));
+    context = await chromium.launchPersistentContext(profile, options);
+  } else {
+    browser = await chromium.launch(options);
+    context = await browser.newContext();
+  }
+  const page = context.pages()[0] ?? await context.newPage();
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   const result = await page.evaluate(async ({ mode, coldRounds }) => {
     const run = (url) => new Promise((resolve, reject) => {
@@ -82,6 +92,7 @@ try {
         reject(new Error(message));
       };
     });
+    const storage = await navigator.storage.estimate();
     let result;
     if (mode === 'probe') {
       const prepared = await run('/worker.js?operation=prepare');
@@ -115,12 +126,19 @@ try {
       }
       return { files, bytes };
     };
-    return { ...result, opfs: await count(vfs) };
+    return { ...result, opfs: { ...await count(vfs), reported_quota_bytes: storage.quota } };
   }, { mode, coldRounds });
   if (mode === 'contract') assert.equal(result.reopened, true);
   assert(result.opfs.files > 0 && result.opfs.bytes > 0, 'expected physical OPFS files');
-  console.log(JSON.stringify({ ...result, chrome: browser.version() }));
+  const chrome = context.browser()?.version()
+    ?? await page.evaluate(() => navigator.userAgent.match(/Chrome\/([0-9.]+)/)?.[1]);
+  console.log(JSON.stringify({ ...result, chrome }));
 } finally {
-  await browser?.close();
-  await new Promise((done) => server.close(done));
+  try {
+    await context?.close();
+    await browser?.close();
+  } finally {
+    await new Promise((done) => server.close(done));
+    if (profile) await rm(profile, { recursive: true, force: true });
+  }
 }
