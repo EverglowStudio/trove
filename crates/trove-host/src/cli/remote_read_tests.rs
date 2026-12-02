@@ -84,10 +84,11 @@ async fn both_mount_commands_open_the_local_library_without_contacting_the_read_
         args.data_root = root.join("absent-library");
         let (options, _) = args.command.mount().unwrap();
         let peer = options.remote_read().await.unwrap().unwrap();
-        let config = options.config(Some(&peer));
+        assert!(peer.metadata_route().is_none());
+        let config = options.config(Some(&peer.bytes));
         assert_eq!(config.workspace_id, local);
         assert!(config.remote.is_some());
-        peer.close().await;
+        peer.bytes.close().await;
 
         // The first startup error must come from the local library, not the offline peer.
         assert!(
@@ -141,9 +142,15 @@ async fn mappings_fail_before_referenced_files_network_or_library_are_opened() {
     }
     // Ordinary Pair still requires its exact workspace before touching the absent certificate/token.
     let path = mapping(root, &local, PEER_WORKSPACE);
+    assert!(matches!(
+        remote_read::read(&path, &local, true),
+        Err(InputError::Invalid(
+            "metadata synchronization requires the mount and NAS to use the same Item workspace"
+        ))
+    ));
     pair(root, "wrong-peer-workspace", "https://localhost");
     assert!(matches!(
-        remote_read::read(&path, &local),
+        remote_read::read(&path, &local, false),
         Err(InputError::Invalid(
             "pair and mount must use the same explicit workspace"
         ))
@@ -158,17 +165,17 @@ fn insecure_or_incomplete_credentials_cannot_open_a_client() {
     let path = mapping(root, &local, PEER_WORKSPACE);
     credentials(root);
     pair(root, PEER_WORKSPACE, "http://localhost");
-    assert!(remote_read::read(&path, &local).is_err());
+    assert!(remote_read::read(&path, &local, false).is_err());
     pair(root, PEER_WORKSPACE, "https://localhost");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(remote_read::read(&path, &local).is_err());
+    assert!(remote_read::read(&path, &local, false).is_err());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(root.join("token"), fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(remote_read::read(&path, &local).is_err());
+    assert!(remote_read::read(&path, &local, false).is_err());
     fs::set_permissions(root.join("token"), fs::Permissions::from_mode(0o400)).unwrap();
     fs::write(root.join("cert.pem"), []).unwrap();
     assert!(matches!(
-        remote_read::read(&path, &local),
+        remote_read::read(&path, &local, false),
         Err(InputError::Invalid(
             "an explicit trusted certificate is required"
         ))

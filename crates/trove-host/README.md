@@ -624,9 +624,22 @@ reading locally available data need no connection to the NAS. On a remote block
 cache miss, Weft checks the peer's identity over the authenticated connection
 before requesting bytes. An unreachable peer, denial or identity mismatch
 fails that read; local metadata remains available. The mount and daemon share
-one read peer, which the daemon closes after the host drains. The mapping does
-not rewrite local Item keys, persist a Pair, start metadata sync or select files
-for download. Omitting the flag keeps the ordinary local read path.
+one read peer, which the daemon closes after the host drains.
+
+For a Mac replica of the NAS Item workspace, add `--sync-metadata` to the
+mount command and use the same workspace ID on both sides of the mapping.
+The host reserves the configured Pair ID before opening local services and
+verifies the NAS node on every connection. It keeps the credentials in the
+supplied private files. On a cold replica it waits up to 120 seconds for the
+specified root and saved View Items. A warm replica can publish its existing
+Views while offline. Committed Item updates reach the existing local View
+publisher, and file bytes are read through the block cache on demand.
+
+An independently imported `file-store:…` workspace can use the read mapping
+with its own local identity. To replicate subscription metadata and browse
+historical members in one View, the history and subscriptions must belong to
+the same logical Item workspace. The metadata mode checks this before opening
+the library.
 
 After a clean unmount and full host close, keep the same local data root,
 SQLite library, mount storage and original mount arguments, including the

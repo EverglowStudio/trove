@@ -89,8 +89,12 @@ impl TroveHost {
     /// Open an existing library for mount preparation. The daemon starts its
     /// subscription scheduler in `listen` after the catalog and views are ready.
     #[cfg(target_os = "macos")]
-    pub async fn open_for_mount(config: Config, cas_root: Option<PathBuf>) -> Result<Arc<Self>> {
-        Self::prepare(config, false, cas_root, JobBudget::default()).await
+    pub async fn open_for_mount(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        route: Option<weft_core::peer::RouteConfig>,
+    ) -> Result<Arc<Self>> {
+        Self::prepare(config, false, cas_root, JobBudget::default(), route).await
     }
 
     async fn launch(
@@ -99,7 +103,7 @@ impl TroveHost {
         cas_root: Option<PathBuf>,
         job_budget: JobBudget,
     ) -> Result<Arc<Self>> {
-        let host = Self::prepare(config, initialize, cas_root, job_budget).await?;
+        let host = Self::prepare(config, initialize, cas_root, job_budget, None).await?;
         Ok(host)
     }
 
@@ -108,6 +112,7 @@ impl TroveHost {
         initialize: bool,
         cas_root: Option<PathBuf>,
         job_budget: JobBudget,
+        route: Option<weft_core::peer::RouteConfig>,
     ) -> Result<Arc<Self>> {
         tokio::spawn(async move {
             // Preserve the selected startup branch, never infer it from paths.
@@ -122,7 +127,7 @@ impl TroveHost {
             let files = if initialize {
                 FileHost::initialize_checked(config.files, cas_root, check).await?
             } else {
-                FileHost::open_checked(config.files, cas_root, check).await?
+                FileHost::open_checked(config.files, cas_root, check, route).await?
             };
             // FileHost opens without submitting jobs. Configure admission before
             // exposing Management or listeners, using the same policy at both gates.

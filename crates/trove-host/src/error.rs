@@ -8,6 +8,9 @@ pub enum Error {
     #[error("native mount startup was cancelled")]
     MountCancelled,
     #[cfg(target_os = "macos")]
+    #[error("mount metadata route failed: {0}")]
+    MountMetadataRoute(#[from] weft_core::peer::RouteError),
+    #[cfg(target_os = "macos")]
     #[error("native {operation} command failed (exit code {code:?})")]
     MountCommand {
         operation: &'static str,

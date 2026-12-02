@@ -102,6 +102,9 @@ struct MountArgs {
     /// Private JSON mapping the local Item workspace to an authenticated NAS read peer.
     #[arg(long, value_name = "FILE")]
     remote_read_config: Option<PathBuf>,
+    /// Synchronize the mounted Item workspace with the verified NAS node.
+    #[arg(long, requires = "remote_read_config")]
+    sync_metadata: bool,
     /// Existing Item workspace; app_id is always trove.
     #[arg(long)]
     workspace_id: String,
@@ -142,13 +145,16 @@ struct MountArgs {
 
 #[cfg(target_os = "macos")]
 impl MountArgs {
-    async fn remote_read(&self) -> crate::host_support::Result<Option<ReadPeer>> {
+    async fn remote_read(&self) -> crate::host_support::Result<Option<remote_read::MountPeer>> {
         let Some(path) = self.remote_read_config.clone() else {
             return Ok(None);
         };
         let workspace_id = self.workspace_id.clone();
-        tokio::task::spawn_blocking(move || remote_read::read(&path, &workspace_id).map(Some))
-            .await?
+        let sync_metadata = self.sync_metadata;
+        tokio::task::spawn_blocking(move || {
+            remote_read::read(&path, &workspace_id, sync_metadata).map(Some)
+        })
+        .await?
     }
 
     fn config(&self, remote: Option<&ReadPeer>) -> trove_host::mount::Config {
@@ -232,7 +238,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     // during bounded startup stays queued for the normal close path.
     let signals = weft_host::Signals::install().map_err(Error::from)?;
     #[cfg(target_os = "macos")]
-    let remote = match args.command.mount() {
+    let mut remote = match args.command.mount() {
         Some((options, _)) => options.remote_read().await?,
         None => None,
     };
@@ -240,7 +246,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
         args,
         signals,
         #[cfg(target_os = "macos")]
-        remote.as_ref(),
+        remote.as_mut(),
     )
     .await
     .map_err(DaemonError::Host);
@@ -248,7 +254,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     if let Some(peer) = remote {
         // Host close has joined unmount and file-cache reads, even on a startup
         // or signal exit. HTTPS does not support a server cleanup ACK.
-        peer.close().await;
+        peer.bytes.close().await;
     }
     result
 }
@@ -256,7 +262,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
 async fn run(
     args: Args,
     mut signals: weft_host::Signals,
-    #[cfg(target_os = "macos")] remote: Option<&ReadPeer>,
+    #[cfg(target_os = "macos")] mut remote: Option<&mut remote_read::MountPeer>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     let views = match args.command.mount() {
@@ -304,13 +310,16 @@ async fn run(
     let host = match (&args.command, args.cas_root) {
         #[cfg(target_os = "macos")]
         (Command::MountInit(_) | Command::Mount(_), cas_root) => {
-            TroveHost::open_for_mount(config, cas_root).await?
+            let route = remote.as_ref().and_then(|peer| peer.metadata_route());
+            TroveHost::open_for_mount(config, cas_root, route).await?
         }
         (Command::Init, Some(cas_root)) => TroveHost::initialize_with_cas(config, cas_root).await?,
         (Command::Init, None) => TroveHost::initialize(config).await?,
         (_, Some(cas_root)) => TroveHost::open_with_cas(config, cas_root).await?,
         (_, None) => TroveHost::open(config).await?,
     };
+    #[cfg(target_os = "macos")]
+    let mut metadata_session = None;
     let result = async {
         host.files().logging().install_global().map_err(|error| weft_file_host::Error::LoggingInit(Arc::new(error)))?;
         match args.command {
@@ -330,10 +339,18 @@ async fn run(
                 }
                 #[cfg(target_os = "macos")]
                 let mounted = if let Some((options, initialize)) = command.mount() {
+                    if let Some(peer) = remote.as_deref_mut() {
+                        metadata_session = peer.start_metadata(&host.files().owner()).await?;
+                    }
+                    let bytes = remote.as_ref().map(|peer| &peer.bytes);
                     let mounted = tokio::select! {
                         result = async {
-                            if initialize { host.initialize_mount(options.config(remote)).await }
-                            else { host.open_mount(options.config(remote)).await }
+                            if metadata_session.is_some() {
+                                let ids: Vec<_> = views.iter().map(|selection| selection.item_id.as_str()).collect();
+                                trove_host::mount::wait_for_inputs(&host, &options.workspace_id, &options.root_item_id, &ids, Duration::from_secs(120)).await?;
+                            }
+                            if initialize { host.initialize_mount(options.config(bytes)).await }
+                            else { host.open_mount(options.config(bytes)).await }
                         } => result?,
                         error = host.wait_file_services_failure() => return Err(error),
                         _ = signals.wait() => return Ok(()),
@@ -372,6 +389,11 @@ async fn run(
             tracing::error!(target: "trove::host", operation = "run", error = %error, "host stopped with an error");
         });
     }
+    #[cfg(target_os = "macos")]
+    let result = match metadata_session {
+        Some(session) => Error::combine(result, session.close().await.map_err(Error::from)),
+        None => result,
+    };
     Error::combine(result, host.close().await)
 }
 

@@ -20,6 +20,60 @@ pub use weft_file_cache::CacheLimits;
 use weft_file_host::{FileHost, mount::MountHost};
 pub use weft_writeback::Limits as WritebackLimits;
 
+/// Wait for the exact mount root and selected saved View Items on the local replica.
+/// A warm reopen reads them immediately even when its metadata peer is offline.
+pub async fn wait_for_inputs(
+    host: &TroveHost,
+    workspace: &str,
+    root: &str,
+    saved_views: &[&str],
+    deadline: std::time::Duration,
+) -> Result<()> {
+    use trove_core::library::views::saved::SAVED_VIEW_TYPE;
+    use weft_core::items::{DIRECTORY_TYPE, GetItem, ItemContentKind, ItemSpaceKey};
+    let owner = host.files().owner();
+    let space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: workspace.into(),
+    };
+    let mut changes = owner.changes();
+    tokio::time::timeout(deadline, async {
+        let inputs = std::iter::once((root, DIRECTORY_TYPE))
+            .chain(saved_views.iter().map(|id| (*id, SAVED_VIEW_TYPE)));
+        for (id, required_type) in inputs {
+            loop {
+                changes.borrow_and_update().clone()?;
+                match owner
+                    .item_get(GetItem {
+                        space: space.clone(),
+                        item_id: id.to_owned(),
+                    })
+                    .await
+                {
+                    Ok(item)
+                        if item.summary.kind == ItemContentKind::Metadata
+                            && item.summary.types.iter().any(|ty| ty == required_type) =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {
+                        return Err(Error::Invalid("unexpected mount root or saved View type"));
+                    }
+                    Err(error) if error.code == weft_core::ErrorCode::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| Error::Invalid("local organization stream stopped"))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::Invalid("mount metadata did not arrive before the deadline"))?
+}
+
 /// The root Item and mount directory must already exist. No namespace override
 /// or automatic library/schema creation is accepted by the product mount API.
 #[derive(Clone)]

@@ -7,8 +7,14 @@ mod config;
 mod host_support;
 #[path = "../src/bin/trove-nas/layout.rs"]
 mod layout;
+#[cfg(target_os = "macos")]
+#[path = "host_support/mount_sync.rs"]
+mod mount_sync;
 #[path = "../src/bin/trove-nas-mount/pair.rs"]
 mod pair;
+#[cfg(target_os = "macos")]
+#[path = "../src/cli/remote_read.rs"]
+mod remote_read;
 #[path = "../src/bin/trove-nas/retention.rs"]
 mod retention;
 #[path = "../src/bin/trove-nas/runtime.rs"]
@@ -67,10 +73,18 @@ async fn pg_nas_publishes_over_authenticated_tls_into_a_cold_sqlite_client_and_r
     let url = format!("https://{}", endpoints.listen);
     let rpc = rpc::connect(&endpoints.management_socket).await.unwrap();
     let platform = Client::unix(endpoints.platform_socket.to_str().unwrap()).unwrap();
-    assert_eq!(
-        platform.item_state(space()).await.unwrap(),
-        nas.owner().item_state(space()).await.unwrap()
-    );
+    // Management may publish while the UDS request is in flight. Compare the
+    // same incarnation and bracket its observed journal head with direct reads.
+    let before = nas.owner().item_state(space()).await.unwrap();
+    let observed = platform.item_state(space()).await.unwrap();
+    let after = nas.owner().item_state(space()).await.unwrap();
+    assert_eq!(observed.key, before.key);
+    assert_eq!(observed.epoch, before.epoch);
+    assert_eq!(observed.peer_id, before.peer_id);
+    assert!((before.head..=after.head).contains(&observed.head));
+    if before == after {
+        assert_eq!(observed, before);
+    }
 
     let source = temporary.path().join("source");
     std::fs::create_dir(&source).unwrap();

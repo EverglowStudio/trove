@@ -13,7 +13,7 @@ use weft_mount_catalog::{CatalogStore, DerivedPhase, OccurrenceId, normalize_nam
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Selection {
-    item_id: String,
+    pub(super) item_id: String,
     name: String,
     path: Vec<String>,
 }

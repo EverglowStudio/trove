@@ -63,7 +63,9 @@ async fn execute(args: Args) -> Result<()> {
     let opened = match args.command {
         Command::Init => TroveHost::initialize(config.host()).await,
         Command::Pair => TroveHost::open(config.host()).await,
-        Command::MountInit | Command::Mount => TroveHost::open_for_mount(config.host(), None).await,
+        Command::MountInit | Command::Mount => {
+            TroveHost::open_for_mount(config.host(), None, None).await
+        }
     };
     let host = match opened {
         Ok(host) => host,
@@ -173,46 +175,15 @@ async fn execute(args: Args) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 async fn wait_root(host: &TroveHost, config: &config::Config) -> Result<()> {
-    let owner = host.files().owner();
-    let mut changes = owner.changes();
-    tokio::time::timeout(
+    trove_host::mount::wait_for_inputs(
+        host,
+        &config.workspace_id,
+        &config.root_item_id,
+        &[],
         std::time::Duration::from_secs(config.root_wait_seconds),
-        async {
-            loop {
-                changes.borrow_and_update().clone()?;
-                match owner
-                    .item_get(weft_core::items::GetItem {
-                        space: weft_core::items::ItemSpaceKey {
-                            app_id: "trove".into(),
-                            workspace_id: config.workspace_id.clone(),
-                        },
-                        item_id: config.root_item_id.clone(),
-                    })
-                    .await
-                {
-                    Ok(item)
-                        if item.summary.kind == weft_core::items::ItemContentKind::Metadata
-                            && item
-                                .summary
-                                .types
-                                .iter()
-                                .any(|t| t == weft_core::items::DIRECTORY_TYPE) =>
-                    {
-                        return Ok(());
-                    }
-                    Ok(_) => return Err(Error::Invalid("mount root must be an existing folder")),
-                    Err(error) if error.code == weft_core::ErrorCode::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| Error::Invalid("local organization stream stopped"))?;
-            }
-        },
     )
-    .await
-    .map_err(|_| Error::Invalid("root metadata did not arrive before the configured deadline"))?
+    .await?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -25,7 +25,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<TroveHost>) {
     };
     let host = TroveHost::initialize(config.clone()).await.unwrap();
     host.close().await.unwrap();
-    let host = TroveHost::open_for_mount(config, None).await.unwrap();
+    let host = TroveHost::open_for_mount(config, None, None).await.unwrap();
     (temp, host)
 }
 
