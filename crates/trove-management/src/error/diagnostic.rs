@@ -175,12 +175,13 @@ impl Cause {
     }
 
     fn plugin_rpc(error: &weft_plugin_sdk::ConnectError, plugin_id: Option<&str>) -> Self {
-        if let Some(id) = plugin_id {
-            return error
+        if let Some(id) = plugin_id
+            && let Some(matched) = error
                 .message
                 .as_deref()
                 .and_then(|text| match_registered_rule(id, error.code, text))
-                .unwrap_or_else(|| Self::connect("plugin.rpc", error.code));
+        {
+            return matched;
         }
         if error.code == connectrpc::ErrorCode::Unavailable {
             match error.message.as_deref() {
@@ -1605,6 +1606,24 @@ mod tests {
         ));
         let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(wrong_code))).await;
         assert_eq!(record["fields"]["error"], "plugin.rpc/internal");
+
+        let sdk_aborted = Arc::new(weft_plugin_sdk::ConnectError::aborted(
+            "plugin process instance changed",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(sdk_aborted))).await;
+        assert_eq!(
+            record["fields"]["error"],
+            "plugin.rpc/aborted/sdk.instance_changed"
+        );
+
+        let sdk_closing = Arc::new(weft_plugin_sdk::ConnectError::unavailable(
+            "plugin is closing",
+        ));
+        let (_, record) = emit(Error::Plugin(weft_plugin_host::Error::Rpc(sdk_closing))).await;
+        assert_eq!(
+            record["fields"]["error"],
+            "plugin.rpc/unavailable/sdk.closing"
+        );
 
         unregister_provider_diagnostics(plugin_id);
         let after_remove = Arc::new(weft_plugin_sdk::ConnectError::unauthenticated(

@@ -82,7 +82,7 @@ def project_name(name):
 
 
 def release_id(value):
-    check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", value), "invalid_release")
+    check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", value) and not value.endswith(".env"), "invalid_release")
     return value
 
 
@@ -211,6 +211,9 @@ def list_cli(release, *args):
 
 
 def start(release):
+    if session and "drained_stop" in session:
+        del session["drained_stop"]
+        save_session()
     valid_images(release)
     compose(release, "up", "--wait", "--wait-timeout", "90")
     config = json.loads(compose(release, "config", "--format", "json"))
@@ -271,7 +274,7 @@ def release_refs(excluding=()):
         other = registered_root(marker)
         check(other.is_dir(), "registered_root_missing")
         for path in (other / "releases").glob("*.env"):
-            if path in excluding:
+            if path in excluding or not path.is_file():
                 continue
             data = read_env(path)
             refs.update(image_id(data[key]) for key in ("NAS_IMAGE", "PG_IMAGE"))
@@ -321,7 +324,8 @@ def remove_images(images):
 
 def prune(keep, apply):
     check(keep >= 0, "invalid_keep")
-    entries = sorted((root / "releases").glob("*.env"), key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    entries = sorted((p for p in (root / "releases").glob("*.env") if p.is_file()),
+                     key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
     protected = {pointer("current"), pointer("previous")} - {None}
     for item in protected:
         read_env(env_path(item))
@@ -561,6 +565,30 @@ def drain(release):
             check(type(value) in (str, int) and str(value) == "0", "jobs_or_routes_active")
 
 
+def stop_signature(containers):
+    return sorted([c["Id"], (c.get("State") or {}).get("StartedAt", ""), (c.get("State") or {}).get("FinishedAt", "")]
+                  for c in containers)
+
+
+def drain_stop():
+    current = pointer("current")
+    check(current is not None, "missing_session_release")
+    containers, networks = resources()
+    assert_ownership(containers, networks)
+    selected = [c for c in containers if scoped(c)]
+    check(any(c["State"]["Running"] for c in selected), "already_stopped")
+    drain(current)
+    compose(current, "stop")
+    containers, networks = resources()
+    assert_ownership(containers, networks)
+    stopped = [c for c in containers if scoped(c)]
+    check(stopped and not any(c["State"]["Running"] for c in stopped), "containers_still_running")
+    if session:
+        session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
+        save_session()
+    facts.update(stopped=len(stopped), drained=True)
+
+
 def teardown(abort, args):
     safe_root(str(root))
     check(session["ephemeral"] or abort, "persistent_project")
@@ -578,7 +606,12 @@ def teardown(abort, args):
             drain(current)
         else:
             check(args.force_when_stopped, "stopped_confirmation_required")
-    active_envs = list((root / "releases").glob("*.env"))
+            receipt = session.get("drained_stop")
+            actual = stop_signature(selected)
+            check(isinstance(receipt, dict) and receipt.get("session") == session["session"]
+                  and receipt.get("release") == current and bool(actual) and receipt.get("containers") == actual,
+                  "unverified_stopped_drain")
+    active_envs = [p for p in (root / "releases").glob("*.env") if p.is_file()]
     refs, binds = release_refs(active_envs)
     check(not any(overlaps(root, other) for other in binds), "external_release_bind")
     if selected or any(scoped(n) for n in networks):
@@ -676,6 +709,8 @@ def locked(action, args):
         with open(4, "wb", closefd=False) as transfer:
             transfer.write(json.dumps(material).encode() + b"\n")
         facts["profile_exported"] = True
+    elif action == "stop":
+        drain_stop()
     elif action in ("ephemeral-down", "abort"):
         teardown(action == "abort", args)
 
@@ -684,7 +719,7 @@ def main():
     global root, registry, project, NULL
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["bootstrap", "state", "stage", "import-image", "init", "deploy",
-                                           "rollback", "prune", "ephemeral-down", "abort", "profile-material"])
+                                           "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material"])
     parser.add_argument("release", nargs="?")
     parser.add_argument("--project")
     parser.add_argument("--root")

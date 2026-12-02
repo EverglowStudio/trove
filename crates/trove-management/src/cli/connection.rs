@@ -21,7 +21,7 @@ pub(super) const LOCAL_ONLY: Failure = Failure::Local(LOCAL_ONLY_MESSAGE);
 
 #[derive(Args)]
 pub(super) struct Connection {
-    #[arg(long, conflicts_with_all = ["remote", "profile", "library_token_file", "management_token_file", "trusted_cert_file"],
+    #[arg(long, conflicts_with_all = ["remote", "profile", "library_token_file", "management_token_file", "trusted_cert_file", "use_system_roots"],
         help = "宿主私有 Unix socket；catalog 使用 platform.sock，管理命令使用 management.sock")]
     pub socket: Option<PathBuf>,
     #[arg(
@@ -54,6 +54,12 @@ pub(super) struct Connection {
         help = "仅信任指定 PEM 证书；省略时使用公共 CA 根"
     )]
     trusted_cert_file: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "trusted_cert_file",
+        help = "显式使用系统公共 CA 根验证远程 HTTPS 证书"
+    )]
+    use_system_roots: bool,
 }
 
 #[derive(Subcommand)]
@@ -98,7 +104,8 @@ impl Connection {
         if self.profile.is_none() {
             let files = self.library_token_file.is_some()
                 || self.management_token_file.is_some()
-                || self.trusted_cert_file.is_some();
+                || self.trusted_cert_file.is_some()
+                || self.use_system_roots;
             if self.remote.is_some()
                 && (self.library_token_file.is_none() || self.management_token_file.is_none())
             {
@@ -154,12 +161,15 @@ impl Connection {
                 .get_or_insert(profile.library_token_file);
             self.management_token_file
                 .get_or_insert(profile.management_token_file);
-            if self.trusted_cert_file.is_none() {
+            if self.trusted_cert_file.is_none() && !self.use_system_roots {
                 self.trusted_cert_file = profile.trusted_cert_file;
             }
-        } else if self.library_token_file.is_none() || self.management_token_file.is_none() {
+        } else if self.library_token_file.is_none()
+            || self.management_token_file.is_none()
+            || (self.trusted_cert_file.is_none() && !self.use_system_roots)
+        {
             return Err(Failure::Local(
-                "跨 origin 必须显式指定 --library-token-file 和 --management-token-file",
+                "跨 origin 必须显式指定 --library-token-file、--management-token-file 以及 --trusted-cert-file 或 --use-system-roots",
             ));
         }
         // Use the same URL parser's serialization for comparison and for the transport.
@@ -409,9 +419,12 @@ default_workspace = "synthetic.work"
                 "--management-token-file",
                 "new.management",
             ];
-            let mut other = connection(&flags);
-            other.resolve().unwrap();
-            assert_eq!(other.trusted_cert_file, None);
+            assert!(connection(&flags).resolve().is_err());
+            let mut system_roots_flags = flags.clone();
+            system_roots_flags.push("--use-system-roots");
+            let mut system_roots = connection(&system_roots_flags);
+            system_roots.resolve().unwrap();
+            assert_eq!(system_roots.trusted_cert_file, None);
             flags.extend(["--trusted-cert-file", "new.pem"]);
             let mut different_ca = connection(&flags);
             different_ca.resolve().unwrap();
