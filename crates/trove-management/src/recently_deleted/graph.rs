@@ -49,6 +49,9 @@ impl ManagementStore {
                 .apply(platform, &trash_id, "delete", &mutations)
                 .await?;
             let trashed_at_ms = clock()?;
+            // Reclaim names whose restoration period ended while the host was idle.
+            expire(&tx, Some(&scope.workspace), trashed_at_ms).await?;
+            let display_name = directory::claim_name(&tx, scope, &origin.name).await?;
             let expires_at_ms = trashed_at_ms
                 .checked_add(RETENTION_MS)
                 .ok_or(Error::Capacity)?;
@@ -91,11 +94,13 @@ impl ManagementStore {
                 source_member_key: Set(source_member_key),
                 entry: Set(encode(&entry)?),
                 origin: Set(Some(encode(&origin)?)),
+                display_name: Set(Some(display_name)),
             };
             entry::Entity::insert(durable)
                 .exec_without_returning(&tx)
                 .await?;
             record_command(&tx, scope, &receipt, digest).await?;
+            directory::changed(&tx, &scope.workspace, &scope.operator).await?;
             Ok(receipt)
         }
         .await;

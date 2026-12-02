@@ -1,4 +1,5 @@
 //! Authority, recovery deadlines and exact content obligations for Catalog members.
+mod directory;
 mod graph;
 pub(crate) mod schema;
 #[cfg(test)]
@@ -105,7 +106,7 @@ fn file(member: &TrashMember) -> Result<ItemFile> {
 fn validate_origin(scope: &TrashScope, origin: &TrashOrigin) -> Result<()> {
     store::known_fields(origin)?;
     store::text(&origin.name, 255)?;
-    if matches!(origin.name.as_str(), "." | "..") || origin.name.contains('/') {
+    if !directory::valid_name(&origin.name) {
         return Err(Error::Invalid("invalid original name"));
     }
     if origin.view_version == 0 || origin.parent_json.len() > 4096 {
@@ -212,6 +213,10 @@ async fn set_state(tx: &DatabaseTransaction, row: &entry::Model, state: i32) -> 
     let update = entry::Entity::update_many()
         .col_expr(entry::Column::State, Expr::val(state))
         .col_expr(entry::Column::Origin, Expr::val(Option::<Vec<u8>>::None))
+        .col_expr(
+            entry::Column::DisplayName,
+            Expr::val(Option::<String>::None),
+        )
         .filter(entry::Column::TrashId.eq(&row.trash_id))
         .filter(entry::Column::State.eq(RECOVERABLE))
         .exec(tx)
@@ -219,7 +224,7 @@ async fn set_state(tx: &DatabaseTransaction, row: &entry::Model, state: i32) -> 
     if update.rows_affected != 1 {
         return Err(Error::Conflict);
     }
-    Ok(())
+    directory::changed(tx, &row.workspace, &row.operator).await
 }
 
 fn decode_entry(row: &entry::Model) -> Result<RecentlyDeletedEntry> {
@@ -237,7 +242,9 @@ fn decode_entry(row: &entry::Model) -> Result<RecentlyDeletedEntry> {
         || deletion.trashed_at_ms.checked_add(RETENTION_MS) != Some(row.expires_at_ms)
         || !matches!(row.state, RECOVERABLE | RESTORED | EXPIRED)
         || entry.origin.is_set()
+        || entry.display_name.is_some()
         || row.origin.is_some() != (row.state == RECOVERABLE)
+        || row.display_name.is_some() != (row.state == RECOVERABLE)
     {
         return Err(Error::Schema);
     }
@@ -246,19 +253,48 @@ fn decode_entry(row: &entry::Model) -> Result<RecentlyDeletedEntry> {
         validate_origin(&scope, &origin).map_err(|_| Error::Schema)?;
         entry.origin = Some(origin).into();
     }
+    if row
+        .display_name
+        .as_deref()
+        .is_some_and(|name| !directory::valid_name(name))
+    {
+        return Err(Error::Schema);
+    }
+    entry.display_name.clone_from(&row.display_name);
     Ok(entry)
 }
 
 async fn expire(tx: &DatabaseTransaction, workspace: Option<&str>, now: i64) -> Result<u64> {
+    let mut due = entry::Entity::find()
+        .select_only()
+        .columns([entry::Column::Workspace, entry::Column::Operator])
+        .distinct()
+        .filter(entry::Column::State.eq(RECOVERABLE))
+        .filter(entry::Column::ExpiresAtMs.lte(now));
+    if let Some(workspace) = workspace {
+        due = due.filter(entry::Column::Workspace.eq(workspace));
+    }
+    let scopes = due.into_tuple::<(String, String)>().all(tx).await?;
+    if scopes.is_empty() {
+        return Ok(0);
+    }
     let mut update = entry::Entity::update_many()
         .col_expr(entry::Column::State, Expr::val(EXPIRED))
         .col_expr(entry::Column::Origin, Expr::val(Option::<Vec<u8>>::None))
+        .col_expr(
+            entry::Column::DisplayName,
+            Expr::val(Option::<String>::None),
+        )
         .filter(entry::Column::State.eq(RECOVERABLE))
         .filter(entry::Column::ExpiresAtMs.lte(now));
     if let Some(workspace) = workspace {
         update = update.filter(entry::Column::Workspace.eq(workspace));
     }
-    Ok(update.exec(tx).await?.rows_affected)
+    let affected = update.exec(tx).await?.rows_affected;
+    for (workspace, operator) in scopes {
+        directory::changed(tx, &workspace, &operator).await?;
+    }
+    Ok(affected)
 }
 
 impl ManagementStore {
@@ -385,11 +421,21 @@ impl Management {
         let tx = self.store.begin().await?;
         let result = async {
             expire(&tx, Some(&scope.workspace), now_ms()?).await?;
+            let revision = directory::revision(&tx, scope).await?;
+            if request
+                .expected_revision
+                .is_some_and(|expected| expected != revision)
+            {
+                return Ok(None);
+            }
             let query = scope_entries(scope).filter(entry::Column::State.eq(RECOVERABLE));
-            read_page(&tx, query, &request.after, request.limit).await
+            let mut page = read_page(&tx, query, &request.after, request.limit).await?;
+            page.revision = revision;
+            page.next_expiry_ms = directory::next_deadline(&tx, scope).await?;
+            Ok(Some(page))
         }
         .await;
-        store::finish(tx, result).await
+        store::finish(tx, result).await?.ok_or(Error::Conflict)
     }
 
     pub async fn get_recently_deleted(

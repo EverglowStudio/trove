@@ -168,7 +168,7 @@ async fn publish_page(library: &Library, file: &ItemFile, page: &str, date: i64)
         "author": { "external_id": { "namespace": "synthetic", "value": "creator" }, "title": "Creator" },
         "work": { "external_id": { "namespace": "synthetic", "value": "two-pages" }, "title": "跨日作品" },
         "media": { "external_id": { "namespace": "synthetic", "value": page },
-            "name": format!("{page}.jpg"), "kind": "image", "mime": "image/jpeg" }
+            "name": "跨日图.jpg", "kind": "image", "mime": "image/jpeg" }
     })).unwrap()).unwrap();
     library
         .catalog()
@@ -423,6 +423,40 @@ async fn contract(root: &Path, url: &str) {
     ));
 
     let second_receipt = delete(&host, &delete_request(after)).await;
+    assert_eq!(before.2, after.2);
+    let first_page: RecentlyDeletedEntries = host.cli(&["list", "--limit", "1"], Vec::new()).await;
+    assert_eq!(
+        first_page.next_expiry_ms,
+        Some(
+            first_receipt
+                .expires_at_ms
+                .min(second_receipt.expires_at_ms)
+        )
+    );
+    assert!(!first_page.next.is_empty());
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let next_page = RecentlyDeletedPage {
+        workspace_id: WORKSPACE.into(),
+        after: first_page.next.clone(),
+        limit: 1,
+        expected_revision: Some(first_page.revision),
+        ..Default::default()
+    };
+    let second_page = host
+        .management
+        .list_recently_deleted(&scope, next_page.clone())
+        .await
+        .unwrap();
+    assert_eq!(second_page.revision, first_page.revision);
+    assert!(second_page.next.is_empty());
+    let mut names = std::collections::BTreeMap::new();
+    for row in first_page.entries.iter().chain(&second_page.entries) {
+        let key = row.deletion.as_option().unwrap().key.as_option().unwrap();
+        names.insert(key.trash_id.clone(), row.display_name.clone().unwrap());
+    }
+    assert_eq!(names[&first_key.trash_id], before.2);
+    let other_name = &names[&second_receipt.key.as_option().unwrap().trash_id];
+    assert!(other_name.ends_with(" (2).jpg"));
     assert!(
         !library
             .get(before.0.work_id.clone())
@@ -454,6 +488,12 @@ async fn contract(root: &Path, url: &str) {
 
     let restore_id = id();
     let restored = restore(&host, first_key, &restore_id).await;
+    assert!(matches!(
+        host.management
+            .list_recently_deleted(&scope, next_page)
+            .await,
+        Err(Error::Conflict)
+    ));
     assert_eq!(date_members(&library).await[&before.0.binding_id], *before);
     assert!(
         !date_members(&library)
@@ -467,6 +507,8 @@ async fn contract(root: &Path, url: &str) {
     let list: RecentlyDeletedEntries = host.cli(&["list"], Vec::new()).await;
     assert_eq!(list.entries.len(), 1);
     assert_eq!(list.entries[0].deletion.as_option(), Some(&second_receipt));
+    assert_eq!(list.entries[0].display_name.as_ref(), Some(other_name));
+    assert!(list.revision > first_page.revision);
     let second_key = second_receipt.key.as_option().unwrap();
     let got: RecentlyDeletedEntry = host
         .cli(

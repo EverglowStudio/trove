@@ -16,7 +16,7 @@ const COMMON_TABLES: [&str; 9] = [
     crate::placement::retention::schema::TABLE,
 ];
 
-const MANAGEMENT_SCHEMA_VERSION: i32 = 12;
+const MANAGEMENT_SCHEMA_VERSION: i32 = 13;
 
 // Retention and external tables have their own product-specific constraints.
 // The shared schema also checks the exact identity table and its page indexes.

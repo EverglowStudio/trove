@@ -69,9 +69,20 @@ message RecentlyDeletedEntry {
   MemberTrashReceipt deletion = 1;
   TrashMember member = 2;
   TrashOrigin origin = 3;
+  optional string display_name = 4;
 }
-message RecentlyDeletedPage { string workspace_id = 1; string after = 2; uint32 limit = 3; }
-message RecentlyDeletedEntries { repeated RecentlyDeletedEntry entries = 1; string next = 2; }
+message RecentlyDeletedPage {
+  string workspace_id = 1;
+  string after = 2;
+  uint32 limit = 3;
+  optional uint64 expected_revision = 4;
+}
+message RecentlyDeletedEntries {
+  repeated RecentlyDeletedEntry entries = 1;
+  string next = 2;
+  uint64 revision = 3;
+  optional int64 next_expiry_ms = 4;
+}
 message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
 message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; }
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
