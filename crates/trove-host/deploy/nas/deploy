@@ -28,7 +28,7 @@ import uuid
 
 LABEL = "io.frain.trove.nas."
 PROTECTED = tuple(map(Path, ("/volume1/file-store", "/volume1/store/objects", "/volume1/store/trove-cas",
-    "/volume2/ssd/trove-daily", "/volume2/ssd/weft-workspace-cold-archive")))
+    "/volume2/ssd/trove-daily", "/volume2/ssd/weft-workspace-cold-archive", "/volume3/store2/synology_backup")))
 BINDS = ("pg", "volume", "config", "plugins", "input", "releases")
 SCRIPT = Path(sys.argv[1]).resolve()
 SOURCE = os.fdopen(3, "rb")
@@ -49,6 +49,39 @@ def overlaps(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
+def read_mounts():
+    mountinfo = Path(os.environ.get("TROVE_DEPLOY_MOUNTINFO", "/proc/self/mountinfo"))
+    if not mountinfo.exists():
+        return []
+    mounts = []
+    for line in mountinfo.read_text().splitlines():
+        if not line.strip():
+            continue
+        _, _, device, fsroot, target = line.split()[:5]
+        unescape = lambda field: Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field))
+        mounts.append((unescape(target), device, unescape(fsroot)))
+    mounts.sort(key=lambda row: len(row[0].parts), reverse=True)
+    return mounts
+
+
+def mount_location(path, mounts):
+    for target, device, fsroot in mounts:
+        if path == target or target in path.parents:
+            return device, fsroot / path.relative_to(target)
+    raise Refused("unknown_mount")
+
+
+def paths_overlap(a, b, mounts=None):
+    if overlaps(a, b):
+        return True
+    mounts = read_mounts() if mounts is None else mounts
+    if not mounts:
+        return False
+    dev_a, loc_a = mount_location(a, mounts)
+    dev_b, loc_b = mount_location(b, mounts)
+    return dev_a == dev_b and overlaps(loc_a, loc_b)
+
+
 def safe_root(value):
     path = Path(value)
     check(path.anchor == "/" and str(path) == str(value) and path.resolve() == path
@@ -56,23 +89,10 @@ def safe_root(value):
           and not any(overlaps(path, protected) for protected in PROTECTED)
           and not {"file-store", "iperf3", "trove-daily-read"}.intersection(path.parts),
           "protected_or_invalid_root")
-    mountinfo = Path("/proc/self/mountinfo")
-    if mountinfo.exists():
-        # A bind mount can otherwise give protected storage an unrelated, symlink-free path.
-        mounts = []
-        for line in mountinfo.read_text().splitlines():
-            _, _, device, fsroot, target = line.split()[:5]
-            unescape = lambda field: Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field))
-            mounts.append((unescape(target), device, unescape(fsroot)))
-        mounts.sort(key=lambda row: len(row[0].parts), reverse=True)
-        def location(p):
-            for target, device, fsroot in mounts:
-                if p == target or target in p.parents:
-                    return device, fsroot / p.relative_to(target)
-            raise Refused("unknown_mount")
-        device, actual = location(path)
-        for other_device, protected in map(location, PROTECTED):
-            check(other_device != device or not overlaps(actual, protected), "protected_or_invalid_root")
+    mounts = read_mounts()
+    if mounts:
+        for protected in PROTECTED:
+            check(not paths_overlap(path, protected, mounts), "protected_or_invalid_root")
     return path
 
 
@@ -157,12 +177,13 @@ def assert_ownership(containers, networks):
         if scoped(net):
             check(set(net.get("Containers") or {}) <= owned, "foreign_network_endpoint")
     roots = owned_roots()
+    mounts = read_mounts()
     for obj in containers:
         if not scoped(obj):
             for mount in obj.get("Mounts", []):
                 if mount.get("Type") == "bind":
                     src = Path(mount["Source"]).resolve()
-                    check(not any(overlaps(item, src) for item in roots), "external_bind_reference")
+                    check(not any(paths_overlap(item, src, mounts) for item in roots), "external_bind_reference")
 
 
 def owned_roots():
@@ -349,10 +370,11 @@ def prune(keep, apply):
     expired = [p for p in entries[keep:] if p.stem not in protected]
     containers, _ = resources()
     mounted = {Path(m["Source"]).resolve() for c in containers for m in c.get("Mounts", []) if m.get("Type") == "bind"}
+    mounts = read_mounts()
     while True:
         refs, binds = release_refs(expired)
         eligible = [p for p in expired if not (p.with_suffix("").exists()
-                    and any(overlaps(p.with_suffix(""), bind) for bind in binds | mounted))]
+                    and any(paths_overlap(p.with_suffix(""), bind, mounts) for bind in binds | mounted))]
         if eligible == expired:
             break
         expired = eligible
@@ -392,50 +414,85 @@ def object_identity(path):
     return [str(uuid.UUID(raw.decode().strip())), info.st_ino]
 
 
+def _cleanup_created(path, recorded_id, recorded_stat):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    try:
+        matched = (object_identity(path) == recorded_id) if recorded_id is not None else ((info.st_dev, info.st_ino) == recorded_stat)
+    except Exception:
+        return False
+    if not matched:
+        return False
+    try:
+        shutil.rmtree(path)
+        return True
+    except Exception:
+        return False
+
+
 def bootstrap(args):
     global session, volume_root
     check(not marker.exists() and not root.exists(), "project_or_root_exists")
     split = bool(args.volume_root)
     volume_root = safe_root(args.volume_root) if split else root / "volume"
+    mounts = read_mounts()
     if split:
-        check(not overlaps(root, volume_root), "volume_root_overlaps_root")
+        check(not paths_overlap(root, volume_root, mounts), "volume_root_overlaps_root")
         check(not volume_root.exists(), "volume_root_exists")
         guard_tree(volume_root)
     containers, networks = resources()
     check(not any(scoped(obj) for obj in containers + networks), "foreign_project_resource")
     for other in registry.glob("trove-nas-project.*.json"):
         for existing in registered_roots(other):
-            check(not any(overlaps(existing, target) for target in owned_roots()), "project_root_conflict")
+            check(not any(paths_overlap(existing, target, mounts) for target in owned_roots()), "project_root_conflict")
     _, binds = release_refs()
-    check(not any(overlaps(target, bind) for target in owned_roots() for bind in binds), "external_release_bind")
+    check(not any(paths_overlap(target, bind, mounts) for target in owned_roots() for bind in binds), "external_release_bind")
     compose_data = SCRIPT.with_name("compose.yaml").read_bytes()
     session = dict(project=project, root=str(root), volume_root=str(volume_root),
                    session=str(uuid.UUID(args.session)), ephemeral=args.ephemeral,
                    created_dirs={}, imported_images={}, compose_sha256=hashlib.sha256(compose_data).hexdigest())
     assert_ownership(containers, networks)
     created_root = created_vroot = False
-    vroot_id = None
+    root_id = vroot_id = root_stat = vroot_stat = None
     mkdir_private(root)
     created_root = True
+    rst = root.lstat()
+    root_stat = (rst.st_dev, rst.st_ino)
     try:
-        session["created_dirs"]["."] = object_identity(root)
+        root_id = object_identity(root)
+        session["created_dirs"]["."] = root_id
         for name in BINDS:
             target = volume_root if name == "volume" else root / name
             mkdir_private(target)
             if name == "volume" and split:
                 created_vroot = True
+                vst = volume_root.lstat()
+                vroot_stat = (vst.st_dev, vst.st_ino)
                 vroot_id = object_identity(volume_root)
-            session["created_dirs"][name] = object_identity(target)
+                session["created_dirs"][name] = vroot_id
+            else:
+                session["created_dirs"][name] = object_identity(target)
         write(root / "compose.yaml", compose_data)
         write(root / "deploy", SCRIPT.read_bytes(), mode=0o700)
         save_session()
         write(marker, json.dumps(dict(root=str(root), volume_root=str(volume_root),
+                                      root_identity=session["created_dirs"]["."],
+                                      volume_identity=session["created_dirs"]["volume"],
                                       deploy_sha256=hashlib.sha256(SCRIPT.read_bytes()).hexdigest())))
     except Exception:
-        if created_vroot and volume_root.exists() and object_identity(volume_root) == vroot_id:
-            shutil.rmtree(volume_root)
-        if created_root and root.exists():
-            shutil.rmtree(root)
+        cleanup = {}
+        if created_vroot:
+            cleanup["volume_root"] = _cleanup_created(volume_root, vroot_id, vroot_stat)
+        if created_root:
+            cleanup["root"] = _cleanup_created(root, root_id, root_stat)
+        if cleanup:
+            facts["bootstrap_cleanup"] = cleanup
         raise
 
 
@@ -657,7 +714,8 @@ def teardown(abort, args):
                   "unverified_stopped_drain")
     active_envs = [p for p in (root / "releases").glob("*.env") if p.is_file()]
     refs, binds = release_refs(active_envs)
-    check(not any(overlaps(item, other) for item in owned_roots() for other in binds), "external_release_bind")
+    mounts = read_mounts()
+    check(not any(paths_overlap(item, other, mounts) for item in owned_roots() for other in binds), "external_release_bind")
     if selected or any(scoped(n) for n in networks):
         release = current or next((p.stem for p in active_envs), None)
         check(release is not None, "missing_session_release")
@@ -665,6 +723,9 @@ def teardown(abort, args):
     containers, networks = resources()
     assert_ownership(containers, networks)
     check(not any(scoped(obj) for obj in containers + networks), "project_resources_remain")
+    _, post_binds = release_refs(active_envs)
+    post_mounts = read_mounts()
+    check(not any(paths_overlap(item, other, post_mounts) for item in owned_roots() for other in post_binds), "external_release_bind")
     owned_images = {k for k, v in session["imported_images"].items() if not v.get("removed")}
     images = removable(owned_images, refs, managed=False)
     remove_images(images)
@@ -683,6 +744,35 @@ def teardown(abort, args):
                  remaining_networks=0, baseline_restored=True)
 
 
+def open_owned_dir(parent_fd, name, expected_dev=None):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError:
+        raise Refused("invalid_profile_material")
+    try:
+        st = os.fstat(fd)
+        check(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not (st.st_mode & 0o077)
+              and (expected_dev is None or st.st_dev == expected_dev), "invalid_profile_material")
+        return fd, st
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_owned_file(dir_fd, name, expected_dev=None):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        raise Refused("invalid_profile_material")
+    with open(fd, "rb") as item:
+        st = os.fstat(fd)
+        check(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not (st.st_mode & 0o077)
+              and (expected_dev is None or st.st_dev == expected_dev), "invalid_profile_material")
+        data = item.read(65537)
+        check(0 < len(data) <= 65536, "invalid_profile_material")
+        return data.decode()
+
+
 def locked(action, args):
     global session, project, marker, volume_root
     if action == "bootstrap":
@@ -698,7 +788,7 @@ def locked(action, args):
         check(session["root"] == str(root) and (not args.project or args.project == session["project"])
               and (not args.session or args.session == session["session"]), "wrong_project")
         volume_root = safe_root(session.get("volume_root", str(root / "volume")))
-        check(volume_root == root / "volume" or not overlaps(root, volume_root), "volume_root_overlaps_root")
+        check(volume_root == root / "volume" or not paths_overlap(root, volume_root), "volume_root_overlaps_root")
         project = project_name(session["project"])
         if session.get("pending_image"):
             check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
@@ -719,11 +809,13 @@ def locked(action, args):
     reg = json.loads(marker.read_text())
     check(safe_root(reg["root"]) == root
           and safe_root(reg.get("volume_root", str(root / "volume"))) == volume_root, "wrong_project_root")
+    if session:
+        check(reg.get("root_identity") == session["created_dirs"]["."]
+              and reg.get("volume_identity") == session["created_dirs"]["volume"], "wrong_project_root")
+        assert_ownership(*resources())
     if action in ("deploy", "rollback", "init"):
         values = read_env(env_path(release))
         check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
-        if session:
-            assert_ownership(*resources())
         if action == "init":
             check(pointer("current") is None, "already_initialized")
             valid_images(release)
@@ -749,28 +841,30 @@ def locked(action, args):
     elif action == "profile-material":
         check((session["ephemeral"] or args.allow_formal_profile) and release == pointer("current"),
               "ephemeral_profile_required")
-        assert_ownership(*resources())
         values = read_env(env_path(release))
         check(safe_root(values["VOLUME_ROOT"]) == volume_root, "foreign_release_bind")
-        config = root / "config"
-        material = dict(ip=values["LAN_IP"], port=values["LAN_PORT"],
-                        workspace=json.loads((config / "nas.json").read_text())["workspace_id"])
-        node_path = volume_root / "library" / "nas.json"
-        fd = os.open(str(node_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with open(fd, "rb") as item:
-            check(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_profile_material")
-            data = item.read(65537)
-            check(0 < len(data) <= 65536, "invalid_profile_material")
-            identity = json.loads(data.decode()).get("identity")
+        guard_tree(root)
+        guard_tree(volume_root)
+        with contextlib.ExitStack() as fds:
+            rfd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fds.callback(os.close, rfd)
+            rst = os.fstat(rfd)
+            check(rst.st_uid == os.geteuid() and rst.st_ino == session["created_dirs"]["."][1], "directory_identity_mismatch")
+            cfd, _ = open_owned_dir(rfd, "config", expected_dev=rst.st_dev)
+            fds.callback(os.close, cfd)
+            vfd = os.open(str(volume_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fds.callback(os.close, vfd)
+            vst = os.fstat(vfd)
+            check(vst.st_uid == os.geteuid() and vst.st_ino == session["created_dirs"]["volume"][1], "directory_identity_mismatch")
+            lfd, _ = open_owned_dir(vfd, "library", expected_dev=vst.st_dev)
+            fds.callback(os.close, lfd)
+            material = dict(ip=values["LAN_IP"], port=values["LAN_PORT"],
+                            workspace=json.loads(read_owned_file(cfd, "nas.json", expected_dev=rst.st_dev))["workspace_id"])
+            identity = json.loads(read_owned_file(lfd, "nas.json", expected_dev=vst.st_dev)).get("identity")
             check(isinstance(identity, str) and 0 < len(identity) <= 128, "invalid_profile_material")
             material["node_id"] = identity
-        for name in ("library.token", "management.token", "tls.crt"):
-            fd = os.open(str(config / name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with open(fd, "rb") as item:
-                check(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_profile_material")
-                data = item.read(65537)
-                check(0 < len(data) <= 65536, "invalid_profile_material")
-                material[name] = data.decode()
+            for name in ("library.token", "management.token", "tls.crt"):
+                material[name] = read_owned_file(cfd, name, expected_dev=rst.st_dev)
         with open(4, "wb", closefd=False) as transfer:
             transfer.write(json.dumps(material).encode() + b"\n")
         facts["profile_exported"] = True
