@@ -1,52 +1,713 @@
 #!/bin/sh
-# Run from the deployment directory. Release files and prior images are retained.
+# Run in the deployment directory. FD 3 carries streamed images or release assets.
 set -eu
-exec 9>.deploy.lock
-flock -n 9
-action=${1:?init, deploy or rollback required}
-case "$action" in
-    init|deploy) release=${2:?release name required} ;;
-    rollback) release=$(cat previous) ;;
-    *) exit 2 ;;
-esac
-case "$release" in ''|.|..|*[!a-zA-Z0-9._-]*) exit 2 ;; esac
-envfile="releases/$release.env"
-# Compose gives the calling environment precedence over an explicit env file.
-# Release-controlled values must come from the selected file, including rollback.
-unset COMPOSE_PROJECT_NAME NAS_IMAGE PG_IMAGE PG_ROOT CONFIG_ROOT PLUGIN_ROOT INPUT_ROOT VOLUME_ROOT LAN_IP LAN_PORT
-compose() { docker compose --env-file "$envfile" -f compose.yaml "$@"; }
-verified_up() {
-    compose up --wait --wait-timeout 90 || return 1
-    for service in pg nas; do
-        expected=$(compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service") || return 1
-        container=$(compose ps -q "$service") || return 1
-        actual=$(docker inspect --type container --format '{{.State.Running}} {{.Image}}' "$container") || return 1
-        test "$actual" = "true $expected" || return 1
-    done
-}
-images=$(compose config --images)
-test -n "$images"
-for image in $images; do
-    case "$image" in sha256:*) id=${image#sha256:} ;; *) exit 2 ;; esac
-    case "$id" in *[!0-9a-f]*) exit 2 ;; esac
-    test "${#id}" = 64
-    test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
-done
-if test "$action" = init; then
-    compose up --wait --wait-timeout 90 pg
-    compose run --rm --no-deps nas --config /config/nas.json init
-    exit
-fi
-old=
-if test -f current; then old=$(cat current); fi
-if ! verified_up; then
-    if test -n "$old" && test "$old" != "$release"; then
-        envfile="releases/$old.env"
-        verified_up
-    fi
+umask 077
+if [ "${1:-}" = profile-material ] && ! (true >&4) 2>/dev/null; then
+    printf '%s\n' '{"ok":false,"error":"private_transfer_fd_required"}'
     exit 1
 fi
-if test -n "$old" && test "$old" != "$release"; then
-    printf '%s\n' "$old" > previous.new && mv previous.new previous
-fi
-printf '%s\n' "$release" > current.new && mv current.new current
+exec 3<&0
+exec python3 -I - "$0" "$@" <<'PY'
+import argparse
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+LABEL = "io.frain.trove.nas."
+PROTECTED = tuple(map(Path, ("/volume1/file-store", "/volume1/store/trove-cas",
+    "/volume2/ssd/trove-daily", "/volume2/ssd/weft-workspace-cold-archive")))
+BINDS = ("pg", "volume", "config", "plugins", "input", "releases")
+SCRIPT = Path(sys.argv[1]).resolve()
+SOURCE = os.fdopen(3, "rb")
+facts = {}
+
+
+class Refused(Exception):
+    pass
+
+
+def check(ok, code):
+    if not ok:
+        raise Refused(code)
+
+
+def overlaps(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
+def safe_root(value):
+    path = Path(value)
+    check(path.anchor == "/" and str(path) == str(value) and path.resolve() == path
+          and re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path))
+          and not any(overlaps(path, protected) for protected in PROTECTED)
+          and not {"file-store", "iperf3", "trove-daily-read"}.intersection(path.parts),
+          "protected_or_invalid_root")
+    mountinfo = Path("/proc/self/mountinfo")
+    if mountinfo.exists():
+        # A bind mount can otherwise give protected storage an unrelated, symlink-free path.
+        mounts = []
+        for line in mountinfo.read_text().splitlines():
+            _, _, device, fsroot, target = line.split()[:5]
+            unescape = lambda field: Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field))
+            mounts.append((unescape(target), device, unescape(fsroot)))
+        mounts.sort(key=lambda row: len(row[0].parts), reverse=True)
+        def location(p):
+            for target, device, fsroot in mounts:
+                if p == target or target in p.parents:
+                    return device, fsroot / p.relative_to(target)
+            raise Refused("unknown_mount")
+        device, actual = location(path)
+        for other_device, protected in map(location, PROTECTED):
+            check(other_device != device or not overlaps(actual, protected), "protected_or_invalid_root")
+    return path
+
+
+def project_name(name):
+    check(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name)
+          and name not in ("trove-daily-read", "file-store", "iperf3"), "invalid_project")
+    return name
+
+
+def release_id(value):
+    check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", value), "invalid_release")
+    return value
+
+
+def image_id(value):
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", value), "immutable_image_required")
+    return value
+
+
+def write(path, data, replace=False, mode=0o600):
+    if not isinstance(data, bytes):
+        data = data.encode()
+    with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False) as temp:
+        scratch = Path(temp.name)
+        try:
+            temp.write(data)
+            temp.flush()
+            os.fchmod(temp.fileno(), mode)
+            os.fsync(temp.fileno())
+            if replace:
+                os.replace(scratch, path)
+            else:
+                os.link(scratch, path)
+        finally:
+            if scratch.exists():
+                scratch.unlink()
+
+
+def save_session():
+    write(root / "session-manifest.json", json.dumps(session), replace=True)
+
+
+def docker(*args, stdin=None):
+    return subprocess.run(["docker", *map(str, args)], stdin=stdin or subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+
+
+def inventory(kind):
+    args = ("ps", "-aq") if kind == "container" else ("network", "ls", "-q")
+    ids = docker(*args).decode().split()
+    return json.loads(docker(kind, "inspect", *ids)) if ids else []
+
+
+def labels(obj):
+    return (obj.get("Config") or obj).get("Labels") or {}
+
+
+def scoped(obj):
+    tags = labels(obj)
+    return (tags.get("com.docker.compose.project") == project or tags.get(LABEL + "project") == project
+            or obj.get("Name", "").lstrip("/") in (project + "_default", project + "-nas-1", project + "-pg-1"))
+
+
+def resources():
+    return inventory("container"), inventory("network")
+
+
+def assert_ownership(containers, networks):
+    owned = {obj["Id"] for obj in containers if scoped(obj)}
+    for obj in containers + networks:
+        if scoped(obj):
+            tags = labels(obj)
+            expected = {"managed": "true", "project": project, "session": session["session"],
+                        "ephemeral": str(session["ephemeral"]).lower()}
+            check(all(tags.get(LABEL + key) == val for key, val in expected.items()), "foreign_project_resource")
+    for net in networks:
+        if scoped(net):
+            check(set(net.get("Containers") or {}) <= owned, "foreign_network_endpoint")
+    for obj in containers:
+        if not scoped(obj):
+            for mount in obj.get("Mounts", []):
+                if mount.get("Type") == "bind":
+                    check(not overlaps(root, Path(mount["Source"]).resolve()), "external_bind_reference")
+
+
+def env_path(release):
+    return root / "releases" / (release_id(release) + ".env")
+
+
+def read_env(path):
+    check(path.is_file() and not path.is_symlink(), "missing_release_env")
+    return dict(line.strip().split("=", 1) for line in path.read_text().splitlines()
+                if line.strip() and not line.lstrip().startswith("#"))
+
+
+def pointer(name):
+    path = root / name
+    return release_id(path.read_text().strip()) if path.exists() else None
+
+
+def compose(release, *args):
+    path = env_path(release)
+    values = read_env(path)
+    check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+    for key in ("PG_ROOT", "CONFIG_ROOT", "INPUT_ROOT", "PLUGIN_ROOT", "VOLUME_ROOT"):
+        bind = safe_root(values[key])
+        if session:
+            if key == "PLUGIN_ROOT":
+                check(bind == root / "plugins" or (bind.parent.parent == root / "releases" and bind.name == "plugins"),
+                      "foreign_plugin_root")
+            else:
+                check(bind == root / key.split("_")[0].lower(), "foreign_release_bind")
+    if session:
+        check(values.get("TROVE_SESSION_ID") == session["session"] and
+              values.get("TROVE_EPHEMERAL") == str(session["ephemeral"]).lower(), "wrong_release_session")
+        check(hashlib.sha256((root / "compose.yaml").read_bytes()).hexdigest() == session["compose_sha256"],
+              "compose_file_changed")
+    return docker("compose", "--project-name", project, "--env-file", path, "-f", root / "compose.yaml", *args)
+
+
+def valid_images(release):
+    images = compose(release, "config", "--images").decode().split()
+    check(bool(images), "missing_images")
+    for image in images:
+        check(docker("image", "inspect", "--format", "{{.Id}}", image_id(image)).decode().strip() == image,
+              "image_identity_mismatch")
+
+
+def list_cli(release, *args):
+    return json.loads(compose(release, "exec", "-T", "nas", "trove", "--socket",
+                              "/volume/library/management.sock", *args))
+
+
+def start(release):
+    valid_images(release)
+    compose(release, "up", "--wait", "--wait-timeout", "90")
+    config = json.loads(compose(release, "config", "--format", "json"))
+    for service in ("pg", "nas"):
+        container = compose(release, "ps", "-q", service).decode().strip()
+        actual = docker("inspect", "--type", "container", "--format", "{{.State.Running}} {{.Image}}",
+                        container).decode().strip()
+        check(actual == "true " + config["services"][service]["image"], "service_image_mismatch")
+    values = read_env(env_path(release))
+    verify = values.get("VERIFY_PLUGINS_MANIFEST", os.environ.get("VERIFY_PLUGINS_MANIFEST", ""))
+    if verify and verify not in ("false", "0"):
+        path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
+        expect = [(p["plugin_id"], p["artifact"]) for p in json.loads(path.read_text())["plugins"]]
+        found = [(p.get("pluginId", p.get("plugin_id")), p["artifact"])
+                 for p in list_cli(release, "plugin", "list").get("plugins", [])]
+        check(sorted(expect) == sorted(found), "plugin_handshake_mismatch")
+
+
+def activate(release, rollback=False):
+    old = pointer("current")
+    previous = pointer("previous")
+    base = read_env(env_path(release)).get("BASE_RELEASE")
+    if not rollback and old != release and base is not None:
+        check((old or "") == base, "current_release_changed")
+    started = time.monotonic()
+    try:
+        start(release)
+        if old and old != release:
+            write(root / "previous", old + "\n", replace=True)
+        write(root / "current", release + "\n", replace=True)
+    except Exception:
+        facts["handshake_elapsed_s"] = round(time.monotonic() - started, 3)
+        facts["rolled_back"] = False
+        if old and old != release:
+            start(old)
+            if pointer("previous") != previous:
+                if previous:
+                    write(root / "previous", previous + "\n", replace=True)
+                else:
+                    (root / "previous").unlink()
+            facts["rolled_back"] = True
+        raise
+    facts.update(release=release, handshake_elapsed_s=round(time.monotonic() - started, 3), rolled_back=False)
+
+
+def image_ids():
+    return set(docker("image", "ls", "-aq", "--no-trunc").decode().split())
+
+
+def registered_root(marker):
+    return safe_root(json.loads(marker.read_text())["root"])
+
+
+def release_refs(excluding=()):
+    refs = set()
+    directories = set()
+    for marker in registry.glob("trove-nas-project.*.json"):
+        other = registered_root(marker)
+        check(other.is_dir(), "registered_root_missing")
+        for path in (other / "releases").glob("*.env"):
+            if path in excluding:
+                continue
+            data = read_env(path)
+            refs.update(image_id(data[key]) for key in ("NAS_IMAGE", "PG_IMAGE"))
+            directories.update(Path(data[k]).resolve() for k in
+                               ("PG_ROOT", "CONFIG_ROOT", "PLUGIN_ROOT", "INPUT_ROOT", "VOLUME_ROOT"))
+    return refs, directories
+
+
+def removable(candidates, refs, managed):
+    containers, networks = resources()
+    refs = refs | {c["Image"] for c in containers}
+    ids = {c["Id"] for c in containers}
+    for net in networks:
+        # An endpoint that Docker cannot resolve to a container cannot prove zero references.
+        if set(net.get("Containers") or {}) - ids:
+            return []
+        refs.update(labels(net).values())
+    result = []
+    for image in sorted((set(candidates) - refs) & image_ids()):
+        item = json.loads(docker("image", "inspect", image_id(image)))[0]
+        if managed and labels(item).get(LABEL + "managed") != "true":
+            continue
+        if session:
+            saved = session["imported_images"].get(image)
+            if (saved is None or saved.get("removed")
+                    or sorted(item.get("RepoTags") or []) != saved["tags"]
+                    or sorted(item.get("RepoDigests") or []) != saved["digests"]):
+                continue
+        result.append(image)
+    return result
+
+
+def guard_tree(path):
+    safe_root(str(path))
+    data = subprocess.check_output(["findmnt", "-rn", "-o", "TARGET"], stderr=subprocess.DEVNULL)
+    mounts = (Path(p) for p in data.decode().splitlines())
+    check(all(path != mount and path not in mount.parents for mount in mounts), "nested_mount")
+
+
+def remove_images(images):
+    for image in images:
+        docker("image", "rm", image)
+        if session:
+            session["imported_images"][image]["removed"] = True
+            save_session()
+
+
+def prune(keep, apply):
+    check(keep >= 0, "invalid_keep")
+    entries = sorted((root / "releases").glob("*.env"), key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    protected = {pointer("current"), pointer("previous")} - {None}
+    for item in protected:
+        read_env(env_path(item))
+    expired = [p for p in entries[keep:] if p.stem not in protected]
+    containers, _ = resources()
+    mounted = {Path(m["Source"]).resolve() for c in containers for m in c.get("Mounts", []) if m.get("Type") == "bind"}
+    while True:
+        refs, binds = release_refs(expired)
+        eligible = [p for p in expired if not (p.with_suffix("").exists()
+                    and any(overlaps(p.with_suffix(""), bind) for bind in binds | mounted))]
+        if eligible == expired:
+            break
+        expired = eligible
+    record = json.loads(marker.read_text())
+    candidates = set(record.get("retired_images", []))
+    directories = []
+    for path in expired:
+        check(path == env_path(path.stem), "invalid_release")
+        values = read_env(path)
+        candidates.update(image_id(values[k]) for k in ("NAS_IMAGE", "PG_IMAGE"))
+        directory = path.with_suffix("")
+        check(not directory.is_symlink(), "invalid_release_directory")
+        if directory.exists():
+            guard_tree(directory)
+            directories.append(directory)
+    if session:
+        candidates &= {k for k, v in session["imported_images"].items() if not v.get("removed")}
+    images = removable(candidates, refs, managed=True)
+    if apply:
+        # Keep an image candidate discoverable if a stopped container or another release still needs it.
+        record["retired_images"] = sorted(candidates)
+        write(marker, json.dumps(record), replace=True)
+        for path in directories:
+            shutil.rmtree(path)
+        remove_images(images)
+        for path in expired:
+            path.unlink()
+        record["retired_images"] = sorted(candidates & image_ids() - set(images))
+        write(marker, json.dumps(record), replace=True)
+    facts.update(dry_run=not apply, releases=[p.stem for p in expired], directories=[p.name for p in directories], images=images)
+
+
+def object_identity(path):
+    info = path.lstat()
+    check(stat.S_ISDIR(info.st_mode), "directory_identity_mismatch")
+    raw = subprocess.check_output(["findmnt", "-no", "UUID", "-T", str(path)], stderr=subprocess.DEVNULL)
+    return [str(uuid.UUID(raw.decode().strip())), info.st_ino]
+
+
+def bootstrap(args):
+    global session
+    check(not marker.exists() and not root.exists(), "project_or_root_exists")
+    containers, networks = resources()
+    check(not any(scoped(obj) for obj in containers + networks), "foreign_project_resource")
+    for other in registry.glob("trove-nas-project.*.json"):
+        check(not overlaps(registered_root(other), root), "project_root_conflict")
+    compose_data = SCRIPT.with_name("compose.yaml").read_bytes()
+    session = dict(project=project, root=str(root), session=str(uuid.UUID(args.session)), ephemeral=args.ephemeral,
+                   created_dirs={}, imported_images={}, compose_sha256=hashlib.sha256(compose_data).hexdigest())
+    assert_ownership(containers, networks)
+    root.mkdir(mode=0o700)
+    try:
+        session["created_dirs"]["."] = object_identity(root)
+        for name in BINDS:
+            (root / name).mkdir(mode=0o700)
+            session["created_dirs"][name] = object_identity(root / name)
+        write(root / "compose.yaml", compose_data)
+        write(root / "deploy", SCRIPT.read_bytes(), mode=0o700)
+        save_session()
+        write(marker, json.dumps(dict(root=str(root), deploy_sha256=hashlib.sha256(SCRIPT.read_bytes()).hexdigest())))
+    except Exception:
+        shutil.rmtree(root)
+        raise
+
+
+def import_image(image):
+    image_id(image)
+    if image in image_ids():
+        shutil.copyfileobj(SOURCE, NULL)
+        facts.update(image=image, imported=False)
+        return
+    session["pending_image"] = image
+    save_session()
+    try:
+        docker("image", "load", stdin=SOURCE)
+        item = json.loads(docker("image", "inspect", image))[0]
+        check(item["Id"] == image, "image_identity_mismatch")
+        session["imported_images"][image] = {"tags": sorted(item.get("RepoTags") or []),
+                                             "digests": sorted(item.get("RepoDigests") or [])}
+    except Exception:
+        if image not in image_ids():
+            del session["pending_image"]
+            save_session()
+        raise
+    del session["pending_image"]
+    save_session()
+    facts.update(image=image, imported=True)
+
+
+def init_config(request):
+    config = root / "config"
+    raw = subprocess.check_output(["findmnt", "-no", "UUID", "-T", str(root / "volume")], stderr=subprocess.DEVNULL)
+    vol = uuid.UUID(raw.decode().strip())
+    check(vol.int and (not request.get("volume_uuid") or vol == uuid.UUID(request["volume_uuid"])), "volume_uuid_mismatch")
+    write(root / "volume" / ".trove-volume-id", str(vol) + "\n")
+    pw = secrets.token_hex(32)
+    write(config / "pg-password", pw + "\n")
+    write(config / "database-url", "postgresql://trove:" + pw + "@pg/trove\n")
+    # PG 18 drops privileges before reading its password file.
+    uid = int(docker("run", "--rm", "--network", "none", "--entrypoint", "id", request["pg_image"], "-u", "postgres"))
+    os.chown(config / "pg-password", uid, -1)
+    os.chown(root / "pg", uid, -1)
+    for name in ("library.token", "management.token"):
+        write(config / name, secrets.token_hex(32) + "\n")
+    ip = str(ipaddress.IPv4Address(request["lan_ip"]))
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
+                    "-subj", "/CN=" + ip, "-addext", "subjectAltName=IP:" + ip,
+                    "-addext", "basicConstraints=critical,CA:FALSE",
+                    "-keyout", str(config / "tls.key"), "-out", str(config / "tls.crt")],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    write(config / "nas.json", json.dumps(dict(workspace_id=request["workspace"], data_root="/volume/library",
+          database_url_file="/config/database-url", listen="0.0.0.0:8787", health_listen="127.0.0.1:8788",
+          volume={"id": str(vol)}, plugins_file="/plugins/plugins.json", tls_cert_file="/config/tls.crt",
+          tls_key_file="/config/tls.key", token_file="/config/library.token",
+          management_token_file="/config/management.token", staging_bytes=16 * 1024**3, log_filter="info")))
+    write(root / "plugins" / "plugins.json", '{"plugins":[]}')
+
+
+def copy_plugins(src, dst):
+    check(src.resolve() == src and (src == root / "plugins" or src.parent.parent == root / "releases"),
+          "foreign_plugin_root")
+    for path in src.rglob("*"):
+        check(not path.is_symlink() and (path.is_dir() or path.is_file()), "invalid_plugin_tree")
+    shutil.copytree(src, dst, copy_function=os.link)
+
+
+def stage(release, bundle):
+    current = pointer("current")
+    request = json.loads((bundle / "request.json").read_text())
+    check(request["base"] == current, "current_release_changed")
+    target = root / "releases" / release_id(release)
+    check(not target.exists() and not env_path(release).exists(), "release_exists")
+    if "revision" in request:
+        for key in ("nas_image", "pg_image"):
+            expected = image_id(request[key])
+            item = json.loads(docker("image", "inspect", expected))[0]
+            check(item["Id"] == expected and item["Os"] == "linux" and item["Architecture"] == "amd64",
+                  "image_platform_or_identity_mismatch")
+            if key == "nas_image":
+                tags = labels(item)
+                check(tags.get(LABEL + "managed") == "true" and tags.get(LABEL + "revision") == request["revision"],
+                      "build_image_identity_mismatch")
+    if current:
+        env = read_env(env_path(current))
+    else:
+        check(request["init"], "initialization_required")
+        init_config(request)
+        env = dict(COMPOSE_PROJECT_NAME=project, PG_ROOT=str(root / "pg"), VOLUME_ROOT=str(root / "volume"),
+                   CONFIG_ROOT=str(root / "config"), PLUGIN_ROOT=str(root / "plugins"), INPUT_ROOT=str(root / "input"),
+                   TROVE_EPHEMERAL=str(session["ephemeral"]).lower(), TROVE_SESSION_ID=session["session"])
+    for key in ("nas_image", "pg_image", "lan_ip", "lan_port"):
+        if request.get(key) is not None:
+            env[key.upper()] = str(request[key])
+    for key in ("NAS_IMAGE", "PG_IMAGE"):
+        image_id(env[key])
+    ipaddress.IPv4Address(env["LAN_IP"])
+    check(0 < int(env["LAN_PORT"]) < 65536, "invalid_lan_port")
+    target.mkdir()
+    try:
+        plugins = target / "plugins"
+        copy_plugins(Path(env["PLUGIN_ROOT"]), plugins)
+        existing = {e["plugin_id"]: e for e in json.loads((plugins / "plugins.json").read_text())["plugins"]}
+        entries = dict(existing)
+        changes = request.get("plugins", [])
+        preserved = sorted(set(entries) - {e["plugin_id"] for e in changes})
+        if request["replace_manifest"]:
+            entries.clear()
+            preserved = []
+        for change in changes:
+            name = change["plugin_id"]
+            digest = hashlib.sha256(name.encode()).hexdigest()
+            entry = dict(existing.get(name, {"plugin_id": name, "env": {}}), artifact=change["artifact"])
+            if "env" in change:
+                entry["env"] = change["env"] if request["replace_manifest"] else dict(entry["env"], **change["env"])
+            for field, mode in (("executable", 0o700), ("browser_credentials", 0o600)):
+                if "existing_" + field in change:
+                    original = Path(change["existing_" + field])
+                    check(Path("/plugins") in original.parents and ".." not in original.parts and
+                          (plugins / original.relative_to("/plugins")).is_file(), "missing_plugin_asset")
+                    entry[field] = str(original)
+                if field not in change:
+                    continue
+                data = bundle / change[field]
+                check(data.parent == bundle and data.is_file(), "missing_plugin_asset")
+                destination = plugins / (field + "-" + digest)
+                os.chmod(data, mode)
+                os.replace(data, destination)  # Replacing a hard link leaves the previous release immutable.
+                entry[field] = "/plugins/" + destination.name
+            check("executable" in entry, "missing_plugin_binary")
+            entries[name] = entry
+        write(plugins / "plugins.json", json.dumps({"plugins": list(entries.values())}), replace=True)
+        env.update(PLUGIN_ROOT=str(plugins), BASE_RELEASE=current or "", VERIFY_PLUGINS_MANIFEST="true")
+        write(env_path(release), "".join(k + "=" + v + "\n" for k, v in env.items()), mode=0o400)
+    except Exception:
+        shutil.rmtree(target)
+        raise
+    facts.update(release=release, preserved_plugins=preserved, nas_image=env["NAS_IMAGE"])
+
+
+def read_bundle(release):
+    with tempfile.TemporaryDirectory(dir=str(root)) as tmp:
+        bundle = Path(tmp)
+        with tarfile.open(fileobj=SOURCE, mode="r|") as archive:
+            for member in archive:
+                check(member.isfile() and re.fullmatch(r"request\.json|asset[0-9]+", member.name), "invalid_upload")
+                with (bundle / member.name).open("xb") as out:
+                    shutil.copyfileobj(archive.extractfile(member), out)
+        stage(release, bundle)
+
+
+def drain(release):
+    digest = list_cli(release, "status-digest", "--limit", "1")
+    for group, keys in (("workload", ("activeJobs", "queuedJobs")), ("routes", ("activeLeases", "queuedLeases"))):
+        check(isinstance(digest.get(group), dict), "missing_drain_digest")
+        for key in keys:
+            snake = re.sub(r"[A-Z]", lambda m: "_" + m[0].lower(), key)
+            # Proto JSON omits default scalar fields, including zero uint64 counters.
+            value = digest[group].get(key, digest[group].get(snake, "0"))
+            check(type(value) in (str, int) and str(value) == "0", "jobs_or_routes_active")
+
+
+def teardown(abort, args):
+    safe_root(str(root))
+    check(session["ephemeral"] or abort, "persistent_project")
+    current = pointer("current")
+    if abort:
+        check(not current and args.session == session["session"], "cold_cleanup_refused")
+    guard_tree(root)
+    allowed = {*BINDS, "deploy", "compose.yaml", "session-manifest.json", ".deploy.lock", "current", "previous"}
+    check(all(path.name in allowed for path in root.iterdir()), "unknown_session_files")
+    containers, networks = resources()
+    assert_ownership(containers, networks)
+    selected = [c for c in containers if scoped(c)]
+    if not abort:
+        if any(c["State"]["Running"] for c in selected):
+            drain(current)
+        else:
+            check(args.force_when_stopped, "stopped_confirmation_required")
+    active_envs = list((root / "releases").glob("*.env"))
+    refs, binds = release_refs(active_envs)
+    check(not any(overlaps(root, other) for other in binds), "external_release_bind")
+    if selected or any(scoped(n) for n in networks):
+        release = current or next((p.stem for p in active_envs), None)
+        check(release is not None, "missing_session_release")
+        compose(release, "down")
+    containers, networks = resources()
+    assert_ownership(containers, networks)
+    check(not any(scoped(obj) for obj in containers + networks), "project_resources_remain")
+    owned_images = {k for k, v in session["imported_images"].items() if not v.get("removed")}
+    images = removable(owned_images, refs, managed=False)
+    remove_images(images)
+    remaining = sorted(owned_images & image_ids())
+    facts.update(removed_images=images, retained_images=remaining, baseline_restored=False)
+    check(not remaining, "session_images_still_referenced")
+    for name in BINDS:
+        shutil.rmtree(root / name)
+    for path in root.iterdir():
+        path.unlink()
+    root.rmdir()
+    marker.unlink()
+    facts.update(removed_root=not root.exists(), remaining_containers=0, remaining_networks=0, baseline_restored=True)
+
+
+def locked(action, args):
+    global session, project, marker
+    if action == "bootstrap":
+        marker = registry / ("trove-nas-project." + project_name(args.project) + ".json")
+        bootstrap(args)
+        return
+    receipt = root / "session-manifest.json"
+    session = json.loads(receipt.read_text()) if receipt.exists() else None
+    release = args.release
+    if action == "rollback":
+        release = pointer("previous")
+    if session:
+        check(session["root"] == str(root) and (not args.project or args.project == session["project"])
+              and (not args.session or args.session == session["session"]), "wrong_project")
+        project = project_name(session["project"])
+        if session.get("pending_image"):
+            check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
+            del session["pending_image"]
+            save_session()
+        owned = session["created_dirs"]
+        check(set(owned) == {".", *BINDS}, "unexpected_session_directories")
+        for name, identity in owned.items():
+            check(object_identity(root / name) == identity, "directory_identity_mismatch")
+    else:
+        check(not args.project and action in ("init", "deploy", "rollback", "prune"), "unowned_project")
+        project = project_name(read_env(env_path(release or pointer("current")))["COMPOSE_PROJECT_NAME"])
+    marker = registry / ("trove-nas-project." + project + ".json")
+    if not marker.exists() and not session:
+        write(marker, json.dumps(dict(root=str(root))))
+    check(registered_root(marker) == root, "wrong_project_root")
+    if action in ("deploy", "rollback", "init"):
+        values = read_env(env_path(release))
+        check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+        if session:
+            assert_ownership(*resources())
+        if action == "init":
+            check(pointer("current") is None, "already_initialized")
+            valid_images(release)
+            compose(release, "up", "--wait", "--wait-timeout", "90", "pg")
+            compose(release, "run", "--rm", "--no-deps", "nas", "--config", "/config/nas.json", "init")
+        else:
+            activate(release, rollback=action == "rollback")
+    elif action == "prune":
+        prune(args.keep, args.apply)
+    elif action == "state":
+        current = pointer("current")
+        values = read_env(env_path(current)) if current else {}
+        facts.update(current=current, nas_image=values.get("NAS_IMAGE"), pg_image=values.get("PG_IMAGE"),
+                     lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
+                     session=session["session"], images=sorted(image_ids()))
+        if current:
+            config = json.loads((root / "config" / "nas.json").read_text())
+            facts.update(workspace=config["workspace_id"], volume_uuid=config["volume"]["id"])
+    elif action == "import-image":
+        import_image(args.release)
+    elif action == "stage":
+        read_bundle(release)
+    elif action == "profile-material":
+        check(session["ephemeral"] and release == pointer("current"), "ephemeral_profile_required")
+        values = read_env(env_path(release))
+        config = root / "config"
+        material = dict(ip=values["LAN_IP"], port=values["LAN_PORT"],
+                        workspace=json.loads((config / "nas.json").read_text())["workspace_id"])
+        for name in ("library.token", "management.token", "tls.crt"):
+            fd = os.open(str(config / name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with open(fd, "rb") as item:
+                check(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_profile_material")
+                data = item.read(65537)
+                check(0 < len(data) <= 65536, "invalid_profile_material")
+                material[name] = data.decode()
+        with open(4, "wb", closefd=False) as transfer:
+            transfer.write(json.dumps(material).encode() + b"\n")
+        facts["profile_exported"] = True
+    elif action in ("ephemeral-down", "abort"):
+        teardown(action == "abort", args)
+
+
+def main():
+    global root, registry, project, NULL
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["bootstrap", "state", "stage", "import-image", "init", "deploy",
+                                           "rollback", "prune", "ephemeral-down", "abort", "profile-material"])
+    parser.add_argument("release", nargs="?")
+    parser.add_argument("--project")
+    parser.add_argument("--root")
+    parser.add_argument("--session")
+    parser.add_argument("--ephemeral", action="store_true")
+    parser.add_argument("--force-when-stopped", action="store_true")
+    parser.add_argument("--keep", type=int, default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    args = parser.parse_args(sys.argv[2:])
+    root = safe_root(args.root if args.action == "bootstrap" else str(Path.cwd()))
+    project = project_name(args.project) if args.project else None
+    registry = Path(os.environ.get("TROVE_DEPLOY_REGISTRY", "/var/lib"))
+    check(registry.resolve() == registry and registry.stat().st_uid == os.getuid()
+          and not registry.stat().st_mode & 0o022, "unsafe_registry")
+    with contextlib.ExitStack() as handles:
+        NULL = handles.enter_context(open(os.devnull, "wb"))
+        locks = [registry / "trove-nas-deploy.lock"]
+        if args.action != "bootstrap":
+            locks.append(root / ".deploy.lock")
+        for path in locks:
+            fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            handles.callback(os.close, fd)
+            check(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_lock")
+            subprocess.run(["flock", "-n", str(fd)], pass_fds=(fd,), check=True)
+        for key in ("COMPOSE_PROJECT_NAME", "NAS_IMAGE", "PG_IMAGE", "PG_ROOT", "CONFIG_ROOT", "PLUGIN_ROOT",
+                    "INPUT_ROOT", "VOLUME_ROOT", "LAN_IP", "LAN_PORT", "TROVE_EPHEMERAL", "TROVE_SESSION_ID"):
+            os.environ.pop(key, None)
+        locked(args.action, args)
+
+
+try:
+    main()
+except Exception as error:
+    print(json.dumps(dict(facts, ok=False, error=str(error) if isinstance(error, Refused) else "deployment_failed")))
+    sys.exit(1)
+print(json.dumps(dict(facts, ok=True)))
+PY

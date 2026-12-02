@@ -1,5 +1,16 @@
+x-managed-labels: &managed-labels
+  io.frain.trove.nas.managed: "true"
+  io.frain.trove.nas.project: "${COMPOSE_PROJECT_NAME}"
+  io.frain.trove.nas.ephemeral: "${TROVE_EPHEMERAL:-false}"
+  io.frain.trove.nas.session: "${TROVE_SESSION_ID:-}"
+
+networks:
+  default:
+    labels: *managed-labels
+
 services:
   pg:
+    labels: *managed-labels
     image: ${PG_IMAGE:?immutable PostgreSQL image required}
     pull_policy: never
     restart: unless-stopped
@@ -25,6 +36,7 @@ services:
       timeout: 3s
       retries: 12
   nas:
+    labels: *managed-labels
     image: ${NAS_IMAGE:?immutable Trove image required}
     pull_policy: never
     restart: unless-stopped
