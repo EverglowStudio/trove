@@ -8,7 +8,11 @@ use std::{fs, path::Path};
 use tempfile::tempdir;
 use trove_core::library::{
     Library,
-    catalog::{facts::*, projection::SUMMARY_PROPERTY, *},
+    catalog::{
+        facts::*,
+        projection::{PublicationMetadata, PublishedFile, SUMMARY_PROPERTY},
+        *,
+    },
 };
 use weft_core::{
     ErrorCode,
@@ -175,9 +179,29 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
     let first = serde_json::to_vec(&first).unwrap();
     let second = serde_json::to_vec(&second).unwrap();
     let peer_catalog = sibling.catalog();
+    let first_metadata = PublicationMetadata::parse(&first).unwrap();
+    let second_metadata = PublicationMetadata::parse(&second).unwrap();
+    let before_midnight = 1_796_227_140_000;
+    let after_midnight = 1_796_227_260_000;
     let (a, b) = tokio::join!(
-        catalog.project_publication(PROVIDER, &first_file, &first),
-        peer_catalog.project_publication(PROVIDER, &second_file, &second),
+        catalog.project_metadata(
+            PROVIDER,
+            PublishedFile {
+                item_id: &first_file,
+                first_published_at_ms: Some(before_midnight),
+                ..PublishedFile::default()
+            },
+            &first_metadata,
+        ),
+        peer_catalog.project_metadata(
+            PROVIDER,
+            PublishedFile {
+                item_id: &second_file,
+                first_published_at_ms: Some(after_midnight),
+                ..PublishedFile::default()
+            },
+            &second_metadata,
+        ),
     );
     a.unwrap();
     b.unwrap();
@@ -305,6 +329,33 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
     .await;
     assert_eq!(directory_entries[0].id, directory.created_edges["entry"]);
     assert_eq!(directory_entries[0].name, "source.bin");
+    let artifacts = edges(&library, &work_id, WORK_ARTIFACT_RELATION).await;
+    assert_eq!(artifacts.len(), 2);
+    for artifact in artifacts {
+        let bindings = edges(&library, &artifact.child, ARTIFACT_FILE_RELATION).await;
+        let [binding] = bindings.as_slice() else {
+            panic!("one canonical binding for each logical member");
+        };
+        let expected = if binding.child == first_file {
+            before_midnight
+        } else {
+            assert_eq!(binding.child, second_file);
+            after_midnight
+        };
+        let member = library.catalog().get(artifact.child).await.unwrap();
+        assert_eq!(
+            member.properties[TimeField::FirstImport.property()],
+            expected
+        );
+        assert_eq!(
+            member.properties[TimeField::LatestImport.property()],
+            expected
+        );
+        assert_eq!(
+            binding.properties[TimeField::BindingImported.property()],
+            expected
+        );
+    }
     let ready = library.state().await.unwrap();
     assert_eq!(ready.item_count, baseline.item_count + 5);
     assert_eq!(ready.edge_count, baseline.edge_count + 9);
@@ -375,7 +426,7 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
         .project_publication(PROVIDER, &first_file, &first)
         .await
         .unwrap();
-    let updated = library.get(work_id).await.unwrap();
+    let updated = library.get(work_id.clone()).await.unwrap();
     assert!(
         !updated
             .properties
@@ -390,6 +441,66 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
         updated.properties[DATE_FACTS]["content_created"],
         json!(other_date)
     );
+    let path = temp.path().join("replacement");
+    fs::write(&path, b"verified replacement").unwrap();
+    let replacement = owner.files().unwrap().import_file(path).await.unwrap();
+    let file = ItemFile {
+        hash: replacement.hash,
+        size: replacement.size,
+        media_type: "application/octet-stream".into(),
+    };
+    library
+        .apply(
+            "reimport-content".into(),
+            None,
+            vec![ItemMutation::SetFile {
+                item: ItemRef::Id(first_file.clone()),
+                file: file.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+    let reopened_artifacts = edges(&library, &work_id, WORK_ARTIFACT_RELATION).await;
+    let reimported = after_midnight + 86_400_000;
+    let catalog = library.catalog();
+    catalog
+        .project_metadata(
+            PROVIDER,
+            PublishedFile {
+                item_id: &first_file,
+                file: Some(&file),
+                first_published_at_ms: Some(before_midnight),
+                reimported_at_ms: Some(reimported),
+                ..PublishedFile::default()
+            },
+            &first_metadata,
+        )
+        .await
+        .unwrap();
+    let after = library.state().await.unwrap();
+    catalog
+        .project_publication(PROVIDER, &first_file, &first)
+        .await
+        .unwrap();
+    assert_eq!(library.state().await.unwrap(), after);
+    assert_eq!(
+        edges(&library, &work_id, WORK_ARTIFACT_RELATION).await,
+        reopened_artifacts
+    );
+    for artifact in reopened_artifacts {
+        let binding = edges(&library, &artifact.child, ARTIFACT_FILE_RELATION).await;
+        if binding[0].child == first_file {
+            let artifact = catalog.get(artifact.child).await.unwrap();
+            assert_eq!(
+                artifact.properties[TimeField::FirstImport.property()],
+                before_midnight
+            );
+            assert_eq!(
+                artifact.properties[TimeField::LatestImport.property()],
+                reimported
+            );
+        }
+    }
     let mut reader = owner
         .files()
         .unwrap()
@@ -582,7 +693,7 @@ async fn independent_sqlite_owners_bind_the_same_author_during_projection() {
     );
     assert_eq!(
         library.state().await.unwrap().item_count,
-        before.item_count + 2
+        before.item_count + 3
     );
     let before_replay = subscriber.state().await.unwrap();
     subscriptions

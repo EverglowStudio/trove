@@ -16,6 +16,8 @@ pub(crate) struct Binding {
     pub capture_writeback: Option<CaptureWriteback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_creator_role: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -176,6 +178,7 @@ impl ManagementStore {
                 placement: None,
                 capture_writeback: None,
                 view_source: None,
+                view_creator_role: None,
                 request: SubmitJob {
                     key,
                     incremental: None,

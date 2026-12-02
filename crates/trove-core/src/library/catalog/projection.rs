@@ -3,7 +3,7 @@ mod members;
 
 use super::{
     facts::{self, FactOrigin, Facts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput},
-    normalize::{normalize_mime, normalize_time},
+    normalize::{normalize_kind, normalize_mime, normalize_time},
     *,
 };
 use crate::library::ItemFile;
@@ -16,6 +16,7 @@ use weft_core::{
 };
 
 pub const SUMMARY_PROPERTY: &str = "trove:summary";
+const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
 
 // Require a JSON object at each record boundary. Serde's derived struct
@@ -47,6 +48,12 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
+fn present_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    object(deserializer).map(Some)
+}
+
 fn media_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<MediaKind, D::Error> {
     MediaKind::deserialize(String::deserialize(deserializer)?.into_deserializer())
 }
@@ -60,8 +67,8 @@ fn media_role<'de, D: serde::Deserializer<'de>>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicMetadata {
-    #[serde(deserialize_with = "object")]
-    author: PublicAuthor,
+    #[serde(default, deserialize_with = "present_object")]
+    author: Option<PublicAuthor>,
     #[serde(deserialize_with = "object")]
     work: PublicWork,
     #[serde(deserialize_with = "object")]
@@ -119,7 +126,16 @@ pub struct PublishedFile<'a> {
     pub item_id: &'a str,
     pub file: Option<&'a ItemFile>,
     pub first_published_at_ms: Option<i64>,
+    /// Time of a deliberate byte replacement through an import command.
+    pub reimported_at_ms: Option<i64>,
     pub view_source: Option<&'a str>,
+    pub creator_role: Option<&'a str>,
+}
+
+enum EdgePresentation<'a> {
+    Plain,
+    Filename(&'a str),
+    CreatorRole(&'a str),
 }
 
 impl PublicationMetadata {
@@ -133,10 +149,14 @@ impl PublicationMetadata {
         let mut metadata: PublicMetadata = object(&mut json)
             .and_then(|value| json.end().map(|()| value))
             .map_err(|_| ConnectError::invalid_argument("invalid public publication metadata"))?;
-        metadata.author.external_id.key()?;
+        let author = metadata
+            .author
+            .as_ref()
+            .ok_or_else(|| ConnectError::invalid_argument("public author identity required"))?;
+        author.external_id.key()?;
         metadata.work.external_id.key()?;
         metadata.media.external_id.key()?;
-        if let Some(title) = &metadata.author.title {
+        if let Some(title) = &author.title {
             nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
         }
         nonempty(&metadata.work.title, MAX_ITEM_TITLE_BYTES, "work title")?;
@@ -167,6 +187,65 @@ impl PublicationMetadata {
             nonempty(tag, MAX_ITEM_TITLE_BYTES, "public tag")?;
         }
         Ok(Self(metadata))
+    }
+
+    /// File-only sources contribute the canonical target and its visible name.
+    /// Scope the digest by provider without publishing opaque target input.
+    pub fn from_file(provider: &str, target: &str, name: &str, file: &ItemFile) -> Self {
+        let external_id = ExternalId {
+            namespace: provider.into(),
+            value: blake3::hash(target.as_bytes()).to_hex().to_string(),
+        };
+        let mime = normalize_mime(&file.media_type);
+        let kind = normalize_kind(None, mime.as_deref());
+        Self(PublicMetadata {
+            author: None,
+            work: PublicWork {
+                external_id: external_id.clone(),
+                title: name.into(),
+                published_at_ms: None,
+                summary: None,
+            },
+            media: PublicMedia {
+                external_id,
+                name: name.into(),
+                kind: if kind == MediaKind::Unknown {
+                    kind_from_extension(name)
+                } else {
+                    kind
+                },
+                mime,
+                role: if name.starts_with("._") {
+                    Some(MediaRole::Appledouble)
+                } else if name == ".DS_Store" {
+                    Some(MediaRole::Metadata)
+                } else {
+                    None
+                },
+                page_ordinal: None,
+                collection: None,
+            },
+            tags: Vec::new(),
+        })
+    }
+}
+
+fn kind_from_extension(name: &str) -> MediaKind {
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some(
+            "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mpeg" | "mpg" | "ts" | "wmv" | "flv",
+        ) => MediaKind::Video,
+        Some(
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "tif" | "tiff" | "heic" | "avif" | "bmp",
+        ) => MediaKind::Image,
+        Some("mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac") => MediaKind::Audio,
+        Some("zip" | "7z" | "rar" | "tar" | "gz") => MediaKind::Archive,
+        Some("pdf" | "txt" | "rtf" | "doc" | "docx") => MediaKind::Document,
+        _ => MediaKind::Unknown,
     }
 }
 
@@ -366,41 +445,54 @@ impl Catalog<'_> {
             file_properties.insert(facts::MEDIA_MIME.into(), mime.clone().into());
         }
         update_properties(&file, file_properties, &mut mutations);
-        let author = self
-            .publication_record(
-                "author".into(),
-                PUBLIC_IDENTITY_TYPE,
-                &public.author.external_id,
-                public.author.title.as_deref(),
-                [(facts::SOURCE_PROVIDER.into(), provider.into())].into(),
-                &mut mutations,
+        let author = if let Some(author) = &public.author {
+            Some(
+                self.publication_record(
+                    "author".into(),
+                    PUBLIC_IDENTITY_TYPE,
+                    &author.external_id,
+                    author.title.as_deref(),
+                    [(facts::SOURCE_PROVIDER.into(), provider.into())].into(),
+                    &mut mutations,
+                )
+                .await?,
             )
-            .await?;
+        } else {
+            None
+        };
+        let mut work_properties = public
+            .work
+            .properties(publication.view_source.unwrap_or(provider))?;
+        if publication.view_source.is_some() {
+            work_properties.insert(PUBLICATION_PROVIDER.into(), provider.into());
+        }
         let work = self
             .publication_record(
                 "work".into(),
                 WORK_TYPE,
                 &public.work.external_id,
                 Some(&public.work.title),
-                public.work.properties(provider)?,
+                work_properties,
                 &mut mutations,
             )
             .await?;
-        self.publication_edge(
-            AUTHORED_RELATION,
-            &author,
-            &work,
-            provider,
-            None,
-            &mut mutations,
-        )
-        .await?;
+        if let Some(author) = author {
+            self.publication_edge(
+                AUTHORED_RELATION,
+                &author,
+                &work,
+                provider,
+                EdgePresentation::CreatorRole(publication.creator_role.unwrap_or("author")),
+                &mut mutations,
+            )
+            .await?;
+        }
         self.publication_edge(
             WORK_FILE_RELATION,
             &work,
             &ItemRef::Id(publication.item_id.into()),
             provider,
-            Some(&public.media.name),
+            EdgePresentation::Filename(&public.media.name),
             &mut mutations,
         )
         .await?;
@@ -426,7 +518,7 @@ impl Catalog<'_> {
                 &work,
                 &target,
                 provider,
-                None,
+                EdgePresentation::Plain,
                 &mut mutations,
             )
             .await?;
@@ -440,7 +532,7 @@ impl Catalog<'_> {
         type_id: &str,
         external_id: &ExternalId,
         title: Option<&str>,
-        properties: ItemProperties,
+        mut properties: ItemProperties,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<ItemRef, ConnectError> {
         if type_id == PUBLIC_IDENTITY_TYPE {
@@ -492,7 +584,29 @@ impl Catalog<'_> {
                     .get(facts::SOURCE_PROVIDER)
                     .and_then(|v| v.as_str())
                 {
-                    check_binding(&item, facts::SOURCE_PROVIDER, source)?;
+                    let registered_provider =
+                        properties.get(PUBLICATION_PROVIDER).and_then(Value::as_str);
+                    let stored_provider = item
+                        .properties
+                        .get(PUBLICATION_PROVIDER)
+                        .and_then(Value::as_str);
+                    if let Some(provider) = registered_provider {
+                        check_binding(&item, PUBLICATION_PROVIDER, provider)?;
+                        if item
+                            .properties
+                            .get(facts::SOURCE_PROVIDER)
+                            .and_then(Value::as_str)
+                            != Some(provider)
+                        {
+                            check_binding(&item, facts::SOURCE_PROVIDER, source)?;
+                        }
+                    } else if stored_provider == Some(source) {
+                        // Replay without a registered View leaves the recorded
+                        // display source intact while validating its publisher.
+                        properties.remove(facts::SOURCE_PROVIDER);
+                    } else {
+                        check_binding(&item, facts::SOURCE_PROVIDER, source)?;
+                    }
                 }
                 update_properties(&item, properties, mutations);
                 let id = ItemRef::Id(entry.item.id.clone());
@@ -519,10 +633,14 @@ impl Catalog<'_> {
         parent: &ItemRef,
         child: &ItemRef,
         provider: &str,
-        name: Option<&str>,
+        presentation: EdgePresentation<'_>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
-        let role = (relation == AUTHORED_RELATION).then_some("author");
+        let (name, role) = match presentation {
+            EdgePresentation::Plain => (None, None),
+            EdgePresentation::Filename(name) => (Some(name), None),
+            EdgePresentation::CreatorRole(role) => (None, Some(role)),
+        };
         if let (ItemRef::Id(parent_id), ItemRef::Id(child_id)) = (parent, child) {
             let mut properties = vec![equal(SOURCE_PROPERTY, ItemScalar::String(provider.into()))];
             if let Some(role) = role {

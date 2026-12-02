@@ -1,5 +1,5 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
-mod publications;
+pub(super) mod publications;
 use super::*;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
@@ -86,7 +86,7 @@ async fn record_projection_error(
     Ok(())
 }
 
-enum ProjectionFailure {
+pub(super) enum ProjectionFailure {
     InvalidEnvelope(Error),
     Retry(Error),
 }
@@ -401,7 +401,7 @@ impl Management {
                         workspace,
                         &item,
                         &plugin.handle.manifest().artifact,
-                        plugin.metadata.view.as_ref().map(|view| view.id.as_str()),
+                        plugin.metadata.view.as_ref(),
                         now,
                     )
                     .await?
@@ -444,7 +444,10 @@ impl Management {
             let mut record = self.ingest.jobs().query(&key).await?;
             let mut failure = None;
             let binding = self.store.binding(&run.command_id).await?;
-            let mut publications = Publications::new(binding.view_source.clone());
+            let mut publications = Publications::new(
+                binding.view_source.clone(),
+                binding.view_creator_role.clone(),
+            );
             if let JobRecord::Full(job) = &record
                 && run.execution_node_id == self.store.node_id
                 && !job.paused_by_user
@@ -458,7 +461,9 @@ impl Management {
                 }
                 // A recovered publication does not depend on the provider being available again.
                 if job.published_files > 0 {
-                    let _ = publications.drain(&library, self.ingest.jobs(), job).await;
+                    let _ = publications
+                        .drain(&library, self.ingest.jobs(), &job.request)
+                        .await;
                 }
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
                 let execution = match self
@@ -470,7 +475,13 @@ impl Management {
                     Err(e) => return Err(e),
                 };
                 let result = publications
-                    .observe(&execution, &library, self.ingest.jobs(), job)
+                    .observe(
+                        execution.progress(),
+                        execution.wait(),
+                        &library,
+                        self.ingest.jobs(),
+                        &job.request,
+                    )
                     .await;
                 if let Err(e) = result {
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%item.subscription.source_provider,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
@@ -499,8 +510,9 @@ impl Management {
             let settling = !retry_pending
                 && (job.state.is_terminal() || job.paused_by_user || failure.is_some());
             if published > 0
-                && let Err(projection) =
-                    publications.drain(&library, self.ingest.jobs(), &job).await
+                && let Err(projection) = publications
+                    .drain(&library, self.ingest.jobs(), &job.request)
+                    .await
             {
                 // A remote worker may still publish other files. Its next delivery wakes us.
                 if !settling {

@@ -1,3 +1,4 @@
+use super::scheduler::{ProjectionFailure, publications::Publications};
 use super::*;
 mod context;
 use context::{Preparation, SubscriptionExecution};
@@ -105,6 +106,15 @@ impl Management {
         } else {
             Some(self.plugin(&binding.request.plugin_id).await?)
         };
+        let view = if binding.request.incremental.is_none() {
+            self.plugins
+                .lock()
+                .await
+                .get(&binding.request.plugin_id)
+                .and_then(|registered| registered.metadata.view.clone())
+        } else {
+            None
+        };
         if captured.is_some()
             && plugin.as_ref().is_none_or(|plugin| {
                 plugin.manifest().plugin_id != binding.request.plugin_id
@@ -210,20 +220,46 @@ impl Management {
                                 .set_job_diagnostic(&binding.request.key.command_id, None)
                                 .await?;
                         }
-                        let job = run(
+                        let submission = &binding.request;
+                        let progress = control.progress.consumer();
+                        let ingestion = ingest.clone();
+                        let running = run(
                             store,
                             ingest,
                             routes,
                             plugin,
-                            binding,
+                            &binding,
                             Input {
                                 snapshot: previous.map(|(record, _)| record),
                                 start: request,
                                 captured,
                             },
                             control,
-                        )
-                        .await?;
+                        );
+                        let job = if submission.incremental.is_none() {
+                            let library =
+                                processing_store.library(&submission.space.workspace_id)?;
+                            let jobs = ingestion.jobs();
+                            let mut publications = Publications::new(
+                                view.as_ref().map(|view| view.id.clone()),
+                                view.as_ref()
+                                    .map(|view| view.effective_creator_role().to_owned()),
+                            );
+                            let result = publications
+                                .observe(progress, running, &library, jobs, submission)
+                                .await;
+                            let projection = publications
+                                .drain(&library, jobs, submission)
+                                .await
+                                .map_err(|failure| match failure {
+                                    ProjectionFailure::Retry(error)
+                                    | ProjectionFailure::InvalidEnvelope(error) => error,
+                                });
+                            Error::combine(result, projection)?;
+                            job_wire(&binding, &jobs.query(&submission.key).await?)?
+                        } else {
+                            running.await?
+                        };
                         if (job.state == "completed"
                             || recover_cancelled_original
                                 && job.state == "cancelled"
@@ -326,7 +362,7 @@ async fn run(
     ingest: Arc<IngestRuntime>,
     routes: Option<Arc<RouteRuntime>>,
     plugin: Option<PluginHandle>,
-    binding: Binding,
+    binding: &Binding,
     input: Input,
     control: Control,
 ) -> Result<Job> {
@@ -340,15 +376,15 @@ async fn run(
     };
     control.progress.durable(&snapshot);
     if snapshot.state() == JobState::Completed {
-        return job_wire(&binding, &snapshot);
+        return job_wire(binding, &snapshot);
     }
     if snapshot.state() == JobState::Cancelled || control.cancel.is_cancelled() {
-        return withdraw(&ingest, &binding).await;
+        return withdraw(&ingest, binding).await;
     }
     if control.shutdown.is_cancelled() {
-        return job_wire(&binding, &snapshot);
+        return job_wire(binding, &snapshot);
     }
-    store.check_placement_source(&binding).await?;
+    store.check_placement_source(binding).await?;
     let plugin = plugin.ok_or(Error::Conflict)?;
     if let Some(captured) = input.captured {
         if !matches!(&snapshot, JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0)
@@ -356,7 +392,7 @@ async fn run(
             return Err(Error::Conflict);
         }
         return super::capture::execute(
-            store, &ingest, routes, plugin, &binding, captured, &control,
+            store, &ingest, routes, plugin, binding, captured, &control,
         )
         .await;
     }
@@ -371,7 +407,7 @@ async fn run(
             .is_some()
             .then_some(SubscriptionExecution::Local),
     ));
-    let result = execute(&ingest, &binding, plugin, &prepared, &control).await;
+    let result = execute(&ingest, binding, plugin, &prepared, &control).await;
     // Preparation and provider work have joined before the explicit Release ACK.
     let release = prepared.release().await;
     Error::combine(result, release)

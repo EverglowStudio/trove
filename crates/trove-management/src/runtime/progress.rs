@@ -14,6 +14,15 @@ struct Projection {
 pub(super) struct ProgressState(watch::Sender<Projection>);
 
 impl ProgressState {
+    pub(super) fn consumer(&self) -> JobProgressStream {
+        JobProgressStream {
+            latest: self.0.subscribe(),
+            done: None,
+            initial: true,
+            terminal: false,
+        }
+    }
+
     pub(super) fn restore(&self, record: &JobRecord, transfer: &JobTransfer) {
         self.0.send_modify(|projection| {
             projection.value.durable_state = Some(durable(record.state()).into());

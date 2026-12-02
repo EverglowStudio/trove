@@ -2,6 +2,13 @@ use super::*;
 use buffa::{ExtensionSet, UnknownField, UnknownFieldData};
 use connectrpc::ErrorCode;
 use serde_json::json;
+use trove_core::library::{
+    ItemQuery, ItemQueryScope, Library,
+    catalog::{
+        ARTIFACT_FILE_RELATION,
+        facts::{SOURCE_PROVIDER, TimeField},
+    },
+};
 
 fn retired(message: &mut impl ExtensionSet, number: u32, bytes: Vec<u8>) {
     message.unknown_fields_mut().push(UnknownField {
@@ -127,6 +134,38 @@ async fn ordinary_source(database: Option<String>) {
         .into_owned();
     assert_eq!(mappings.mappings.len(), 1);
     assert_eq!(mappings.mappings[0].source_id, input.id);
+    let library = Library::local(h.route_owner.clone(), &input.workspace_id);
+    let artifact = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: mappings.mappings[0].item_id.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [artifact] = artifact.entries.as_slice() else {
+        panic!("one member after ordinary file publication");
+    };
+    let properties = library
+        .catalog()
+        .get(artifact.item.id.clone())
+        .await
+        .unwrap()
+        .properties;
+    assert_eq!(properties[SOURCE_PROVIDER], "synthetic");
+    assert!(
+        properties[TimeField::LatestImport.property()]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
     assert!(h.finish().await.is_none());
 }
 

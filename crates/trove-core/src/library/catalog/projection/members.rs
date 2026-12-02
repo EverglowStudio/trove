@@ -55,7 +55,9 @@ impl Catalog<'_> {
         };
         let first_import =
             observed_time(&existing, TimeField::FirstImport).or(publication.first_published_at_ms);
-        let latest_import = observed_time(&existing, TimeField::LatestImport).or(first_import);
+        let latest_import = observed_time(&existing, TimeField::LatestImport)
+            .or(first_import)
+            .max(publication.reimported_at_ms);
         let media = MediaFacts {
             kind: public.media.kind,
             mime: public.media.mime.clone(),
@@ -75,8 +77,20 @@ impl Catalog<'_> {
             times: import_times(
                 &source,
                 [
-                    (TimeField::FirstImport, first_import),
-                    (TimeField::LatestImport, latest_import),
+                    (
+                        TimeField::FirstImport,
+                        first_import,
+                        "/publication/first_published_at_ms",
+                    ),
+                    (
+                        TimeField::LatestImport,
+                        latest_import,
+                        if latest_import == first_import {
+                            "/publication/first_published_at_ms"
+                        } else {
+                            "/publication/replaced_at_ms"
+                        },
+                    ),
                 ],
             ),
             source: Some(source.clone()),
@@ -112,12 +126,19 @@ impl Catalog<'_> {
             work,
             &artifact,
             provider,
-            None,
+            EdgePresentation::Plain,
             mutations,
         )
         .await?;
         let binding = Facts {
-            times: import_times(&source, [(TimeField::BindingImported, first_import)]),
+            times: import_times(
+                &source,
+                [(
+                    TimeField::BindingImported,
+                    first_import,
+                    "/publication/first_published_at_ms",
+                )],
+            ),
             source: Some(source),
             media: Some(media),
             presentation: Some(presentation),
@@ -238,18 +259,18 @@ fn observed_time(item: &Option<Item>, field: TimeField) -> Option<i64> {
 
 fn import_times(
     source: &SourceFacts,
-    times: impl IntoIterator<Item = (TimeField, Option<i64>)>,
+    times: impl IntoIterator<Item = (TimeField, Option<i64>, &'static str)>,
 ) -> Vec<facts::TimeFact> {
     times
         .into_iter()
-        .filter_map(|(field, ms)| {
+        .filter_map(|(field, ms, fact)| {
             ms.map(|ms| {
                 normalize_time(
                     field,
                     Some(TimeInput::EpochMilliseconds(ms)),
                     FactOrigin {
                         source_key: source.key.clone(),
-                        field: "/publication/first_published_at_ms".into(),
+                        field: fact.into(),
                     },
                     None,
                 )

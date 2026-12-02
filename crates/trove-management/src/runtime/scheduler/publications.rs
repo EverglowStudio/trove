@@ -1,79 +1,103 @@
-use super::{Execution, Failure, ProjectionFailure, Result, storage, store};
-use crate::{Error, api::Job};
+use super::{ProjectionFailure, Result, storage, store};
+use crate::{Error, JobProgressStream};
 use std::{collections::BTreeMap, collections::BTreeSet, time::Duration};
 use trove_core::library::{
     Library,
     catalog::projection::{PublicationMetadata, PublishedFile},
 };
-use weft_ingest::jobs::{JobSnapshot, JobState, JobStore, TargetCheckpoint};
+use weft_ingest::jobs::{JobSnapshot, JobState, JobStore, SubmitJob, TargetCheckpoint};
 
-pub(super) struct Publications {
+pub(in crate::runtime) struct Publications {
     view_source: Option<String>,
+    creator_role: Option<String>,
+    initialized: bool,
     // An immutable invalid envelope cannot prevent later, valid siblings being projected.
     invalid: BTreeMap<String, Error>,
 }
 
 impl Publications {
-    pub(super) fn new(view_source: Option<String>) -> Self {
+    pub(in crate::runtime) fn new(
+        view_source: Option<String>,
+        creator_role: Option<String>,
+    ) -> Self {
         Self {
             view_source,
+            creator_role,
+            initialized: false,
             invalid: BTreeMap::new(),
         }
     }
 
-    pub(super) async fn observe(
+    pub(in crate::runtime) async fn observe<T>(
         &mut self,
-        execution: &Execution,
+        mut progress: JobProgressStream,
+        complete: impl Future<Output = T>,
         library: &Library,
         jobs: &JobStore,
-        job: &JobSnapshot,
-    ) -> std::result::Result<Job, Failure> {
-        let mut progress = execution.progress();
+        request: &SubmitJob,
+    ) -> T {
+        tokio::pin!(complete);
         let mut published = 0;
         let mut retry = false;
         let mut timer = tokio::time::interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! { biased;
-                result = execution.wait() => return result,
+                result = &mut complete => return result,
                 _ = timer.tick(), if retry => {},
                 value = progress.message() => {
-                    let Some(value) = value else { return execution.wait().await };
+                    let Some(value) = value else { return complete.await };
                     if value.targets_done == published { continue }
                     published = value.targets_done;
                 }
             }
             retry = matches!(
-                self.drain(library, jobs, job).await,
+                self.drain(library, jobs, request).await,
                 Err(ProjectionFailure::Retry(_))
             );
             timer.reset();
         }
     }
 
-    pub(super) async fn drain(
+    pub(in crate::runtime) async fn drain(
         &mut self,
         library: &Library,
         jobs: &JobStore,
-        job: &JobSnapshot,
+        request: &SubmitJob,
     ) -> std::result::Result<(), ProjectionFailure> {
-        let key = &job.request.key;
+        let key = &request.key;
+        let catalog = library.catalog();
         let mut after = String::new();
         let mut retry = None;
         loop {
             let page = jobs
                 .pending_projections(key, &after, store::MAX_PAGE)
                 .await?;
+            if !page.is_empty() && !self.initialized {
+                catalog
+                    .initialize()
+                    .await
+                    .map_err(super::super::subscriptions::catalog_error)?;
+                self.initialized = true;
+            }
             let full = page.len() == store::MAX_PAGE as usize;
             for target in page {
                 after = target.key;
                 if self.invalid.contains_key(&after) {
                     continue;
                 }
+                tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
                 let receipt = target.publication.ok_or(Error::Schema)?;
-                if !target.source.public_metadata.is_empty() {
-                    tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
-                    let public = match PublicationMetadata::parse(&target.source.public_metadata) {
+                let file = receipt.object.file.as_ref().ok_or(Error::Schema)?;
+                let public = if target.source.public_metadata.is_empty() {
+                    PublicationMetadata::from_file(
+                        &request.plugin_id,
+                        &target.source.id,
+                        &target.name,
+                        file,
+                    )
+                } else {
+                    match PublicationMetadata::parse(&target.source.public_metadata) {
                         Ok(public) => public,
                         Err(error) => {
                             self.invalid.insert(
@@ -82,21 +106,40 @@ impl Publications {
                             );
                             continue;
                         }
-                    };
-                    if let Err(error) = library
-                        .catalog()
-                        .project_metadata(
-                            &job.request.plugin_id,
-                            PublishedFile {
-                                item_id: &receipt.object.item_id,
-                                file: receipt.object.file.as_ref(),
-                                first_published_at_ms: receipt.first_published_at_ms,
-                                view_source: self.view_source.as_deref(),
+                    }
+                };
+                let view_source = self
+                    .view_source
+                    .as_deref()
+                    .or_else(|| (request.plugin_id == "weft.local-import").then_some("local"));
+                if let Err(error) = catalog
+                    .project_metadata(
+                        &request.plugin_id,
+                        PublishedFile {
+                            item_id: &receipt.object.item_id,
+                            file: Some(file),
+                            first_published_at_ms: receipt.first_published_at_ms,
+                            reimported_at_ms: if request.incremental.is_none() {
+                                receipt.replaced_at_ms
+                            } else {
+                                None
                             },
-                            &public,
-                        )
-                        .await
-                    {
+                            view_source,
+                            creator_role: self.creator_role.as_deref(),
+                        },
+                        &public,
+                    )
+                    .await
+                {
+                    let superseded = error.code == connectrpc::ErrorCode::Aborted
+                        && jobs
+                            .publication_object(&receipt.object.reference)
+                            .await?
+                            .is_some_and(|current| {
+                                current.item_id == receipt.object.item_id
+                                    && current.revision > receipt.object.revision
+                            });
+                    if !superseded {
                         retry.get_or_insert_with(|| {
                             super::super::subscriptions::catalog_error(error)
                         });

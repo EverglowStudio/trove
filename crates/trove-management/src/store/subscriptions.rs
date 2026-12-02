@@ -578,7 +578,7 @@ impl ManagementStore {
         workspace: &str,
         item: &SubscriptionItem,
         artifact: &str,
-        view_source: Option<&str>,
+        view: Option<&trove_core::library::views::ProviderViewSpec>,
         now: i64,
     ) -> Result<Option<runs::Model>> {
         let key = SubscriptionKey {
@@ -679,7 +679,8 @@ impl ManagementStore {
                     request: request.clone(),
                     placement: None,
                     capture_writeback: None,
-                    view_source: view_source.map(str::to_owned),
+                    view_source: view.map(|view| view.id.clone()),
+                    view_creator_role: view.map(|view| view.effective_creator_role().to_owned()),
                 };
                 let mut row = binding::ActiveModel {
                     command_id: Set(command.clone()),
