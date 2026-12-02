@@ -4,11 +4,13 @@
 mod codec;
 mod common;
 mod external;
+mod inventory;
 mod validate;
 
 pub use codec::*;
 pub use common::*;
 pub use external::*;
+pub use inventory::*;
 pub use validate::*;
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,7 @@ pub enum Request {
     Quote(QuoteRequest),
     Dispatch(DispatchRequest),
     InspectExternal(InspectExternalRequest),
+    AccountInventory(InventoryRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +52,7 @@ pub enum Response {
     Quote(QuoteResponse),
     Dispatch(DispatchResponse),
     InspectExternal(InspectExternalResponse),
+    AccountInventory(InventoryResponse),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

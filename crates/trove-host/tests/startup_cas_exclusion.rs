@@ -81,7 +81,7 @@ async fn actual_cas_exclusion_rejects_before_fresh_product_schema_and_keeps_type
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.try_get::<i32>("", "schema_version").unwrap(), 12);
+        assert_eq!(row.try_get::<i32>("", "schema_version").unwrap(), 14);
         platform.connection().close_by_ref().await.unwrap();
     })
     .await

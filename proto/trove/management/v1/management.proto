@@ -701,6 +701,7 @@ enum IntegrationCapability {
   reserved 2;
   reserved "INTEGRATION_CAPABILITY_SCAN";
   INTEGRATION_CAPABILITY_EXTERNAL_OPERATION = 3;
+  INTEGRATION_CAPABILITY_ACCOUNT_INVENTORY = 4;
 }
 message IntegrationBinding {
   string workspace_id = 1; string node_id = 2; IntegrationProvider provider = 3;
@@ -722,6 +723,7 @@ message IntegrationTarget {
 }
 
 service ManagementService {
+  rpc AccountInventory(PrivateAccountInput) returns (PrivateAccountOutput);
   rpc ResolveAccount(AccountResolve) returns (AccountQueryReceipt);
   rpc CancelAccountQuery(AccountQueryId) returns (AccountQueryReceipt);
   rpc QueryPageMetadata(PageMetadataQuery) returns (PageMetadataReceipt);

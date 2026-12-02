@@ -1,3 +1,4 @@
+use crate::InventoryCollection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -52,6 +53,7 @@ pub struct RemoteAccount {
 pub enum Capability {
     Session,
     ExternalOperation,
+    AccountInventory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +68,12 @@ pub enum CapabilitySpec {
         version: u32,
         formats: Vec<Format>,
         reference_formats: Vec<Format>,
+    },
+    AccountInventory {
+        version: u32,
+        formats: Vec<Format>,
+        collections: Vec<InventoryCollection>,
+        cancellation: bool,
     },
 }
 

@@ -50,16 +50,21 @@ impl CapabilitySpec {
         match self {
             Self::Session { .. } => Capability::Session,
             Self::ExternalOperation { .. } => Capability::ExternalOperation,
+            Self::AccountInventory { .. } => Capability::AccountInventory,
         }
     }
     pub fn version(&self) -> u32 {
         match self {
-            Self::Session { version, .. } | Self::ExternalOperation { version, .. } => *version,
+            Self::Session { version, .. }
+            | Self::ExternalOperation { version, .. }
+            | Self::AccountInventory { version, .. } => *version,
         }
     }
     pub fn formats(&self) -> &[Format] {
         match self {
-            Self::Session { formats, .. } | Self::ExternalOperation { formats, .. } => formats,
+            Self::Session { formats, .. }
+            | Self::ExternalOperation { formats, .. }
+            | Self::AccountInventory { formats, .. } => formats,
         }
     }
 }
@@ -75,7 +80,7 @@ impl Descriptor {
         provider(&self.provider)?;
         validate_format(&self.identity_format)?;
         validate_format(&self.account_format)?;
-        if self.capabilities.is_empty() || self.capabilities.len() > 2 {
+        if self.capabilities.is_empty() || self.capabilities.len() > 3 {
             return Err(Error::Invalid("capability count"));
         }
         for (index, spec) in self.capabilities.iter().enumerate() {
@@ -92,6 +97,24 @@ impl Descriptor {
             } = spec
             {
                 formats(reference_formats)?;
+            }
+            if let CapabilitySpec::AccountInventory { collections, .. } = spec {
+                if collections.is_empty() || collections.len() > 16 {
+                    return Err(Error::Invalid("inventory collections"));
+                }
+                for (index, collection) in collections.iter().enumerate() {
+                    text(&collection.id, 64, "inventory collection")?;
+                    if !collection
+                        .id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                        || collections[..index]
+                            .iter()
+                            .any(|row| row.id == collection.id)
+                    {
+                        return Err(Error::Invalid("inventory collection identity"));
+                    }
+                }
             }
         }
         encode_bounded(self, MAX_PAYLOAD_BYTES)?;
@@ -208,6 +231,7 @@ pub fn validate_request(request: &Request, descriptor: &Descriptor) -> Result<()
         Request::Quote(request) => external::quote_request(request, descriptor)?,
         Request::Dispatch(request) => external::dispatch_request(request, descriptor)?,
         Request::InspectExternal(request) => external::inspect_request(request, descriptor)?,
+        Request::AccountInventory(request) => inventory::request(request, descriptor)?,
     }
     Ok(())
 }
@@ -271,6 +295,9 @@ pub fn validate_response(
         }
         (Request::InspectExternal(request), Response::InspectExternal(value)) => {
             external::inspect_response(request, value, descriptor)?
+        }
+        (Request::AccountInventory(request), Response::AccountInventory(value)) => {
+            inventory::response(request, value, descriptor)?
         }
         _ => return Err(Error::Mismatch("response method")),
     }

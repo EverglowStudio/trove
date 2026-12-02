@@ -8,6 +8,15 @@ use weft_plugin_sdk::{Call, ConnectError};
 pub trait Integration: Send + Sync + 'static {
     fn descriptor(&self) -> Descriptor;
 
+    fn account_inventory(
+        &self,
+        _call: Call,
+        _request: InventoryRequest,
+        _context: Vec<u8>,
+    ) -> impl Future<Output = Result<InventoryResponse, ConnectError>> + Send {
+        async { Err(ConnectError::unimplemented("account inventory unavailable")) }
+    }
+
     fn session(
         &self,
         _call: Call,

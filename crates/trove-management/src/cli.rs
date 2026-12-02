@@ -62,7 +62,8 @@ impl Cli {
         }
         if cli.connection.socket.is_none()
             && cli.connection.specified()
-            && matches!(&cli.command, Command::Catalog(args) if !args.remote_readable())
+            && (matches!(&cli.command, Command::Catalog(args) if !args.remote_readable())
+                || matches!(&cli.command, Command::AccountInventory { .. }))
         {
             return Err(
                 Self::command().error(ErrorKind::ArgumentConflict, connection::LOCAL_ONLY_MESSAGE)
@@ -96,6 +97,11 @@ enum Command {
     StatusDigest(operations::DigestArgs),
     #[command(subcommand, about = "管理 Catalog 订阅、回填窗口与节点运行记录")]
     Subscription(subscriptions::SubscriptionCommand),
+    #[command(about = "从 stdin 读取账号清单、对账或套餐级命令；使用本机管理 socket")]
+    AccountInventory {
+        #[arg(long, required = true, help = "读取包含 command_id 和 action 的 JSON")]
+        stdin: bool,
+    },
     #[command(about = "公开人物、站点身份、作品和标签；复用 Library 的平台 Connect")]
     Catalog(catalog::CatalogArgs),
     #[command(subcommand, about = "管理库中的最近删除")]
@@ -715,6 +721,20 @@ where
         Command::Subscription(command) => subscriptions::run(&client, command, workspace).await,
         Command::RecentlyDeleted(command) => {
             recently_deleted::run(&client, command, workspace).await
+        }
+        Command::AccountInventory { stdin: _ } => {
+            let private_json = stdin_bytes(512 * 1024)?;
+            let reply = client
+                .account_inventory(PrivateAccountInput {
+                    private_json,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            let result: trove_management::account_inventory::Reply =
+                serde_json::from_slice(&reply.private_json)
+                    .map_err(|_| Failure::Local("账号清单回执无效"))?;
+            output(&result)
         }
         Command::Logs(LogCommand::Query { filters, limit }) => {
             let (filter, after) = filters.into_filter_and_cursor();

@@ -89,6 +89,27 @@ impl Client {
         };
         Ok(value)
     }
+    pub async fn account_inventory(
+        &self,
+        attempt: &Attempt,
+        request: InventoryRequest,
+        context: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<InventoryResponse, CallError> {
+        let response = invoke(
+            &self.handle,
+            Some(&self.descriptor),
+            attempt,
+            Request::AccountInventory(request),
+            context,
+            timeout,
+        )
+        .await?;
+        let Response::AccountInventory(value) = response else {
+            unreachable!("invoke checks response method")
+        };
+        Ok(value)
+    }
     pub async fn quote(
         &self,
         attempt: &Attempt,

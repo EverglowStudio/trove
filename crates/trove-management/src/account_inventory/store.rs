@@ -1,0 +1,278 @@
+use super::{schema::cancellation, *};
+use crate::{
+    ManagementStore, api,
+    store::{CredentialSnapshot, finish, read},
+};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, Set,
+};
+
+pub(in crate::account_inventory) async fn account(
+    tx: &DatabaseTransaction,
+    account_id: Uuid,
+) -> Result<(api::Account, u64)> {
+    if account_id.is_nil() {
+        return Err(Error::Invalid("account identity"));
+    }
+    let record = read(tx, "account", &account_id.to_string()).await?;
+    let Some(api::record::Value::Account(value)) = record.value else {
+        return Err(Error::Schema);
+    };
+    if !value.enabled {
+        return Err(Error::Disabled);
+    }
+    Ok((*value, record.revision))
+}
+
+impl ManagementStore {
+    pub(crate) async fn inventory_account(
+        &self,
+        account_id: Uuid,
+    ) -> Result<(api::Account, CredentialSnapshot)> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let (account, _) = account(&tx, account_id).await?;
+            let snapshot = self
+                .credential_snapshot_in(&tx, &account.id, &account.provider)
+                .await?;
+            Ok((account, snapshot))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn billing_review(&self, id: Uuid) -> Result<BillingReview> {
+        let row = cancellation::Entity::find_by_id(id.to_string())
+            .one(&self.connection)
+            .await?
+            .ok_or(Error::NotFound)?;
+        billing_model(&row)
+    }
+
+    pub(crate) async fn save_billing_review(
+        &self,
+        review: BillingReview,
+    ) -> Result<CancellationReceipt> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let id = review.receipt.preview_id.to_string();
+            if let Some(row) = cancellation::Entity::find_by_id(&id).one(&tx).await? {
+                let old = billing_model(&row)?;
+                if old.access.account.id != review.access.account.id
+                    || old.receipt.terms.membership.key != review.receipt.terms.membership.key
+                    || old.route != review.route
+                {
+                    return Err(Error::Conflict);
+                }
+                return Ok(old.receipt);
+            }
+            let member = membership_id(&review)?;
+            if active_fence(&tx, &member).await? {
+                return Err(Error::Conflict);
+            }
+            if cancellation::Entity::find().count(&tx).await? >= MAX_BATCHES {
+                return Err(Error::Capacity);
+            }
+            verify_access(self, &tx, &review.access).await?;
+            cancellation::Entity::insert(cancellation::ActiveModel {
+                id: Set(id),
+                member: Set(member),
+                fenced: Set(false),
+                preview_digest: Set(review.receipt.digest.clone()),
+                confirm_command: Set(None),
+                payload: Set(encode(&review)?),
+            })
+            .exec_without_returning(&tx)
+            .await?;
+            Ok(review.receipt)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Only the fresh SQL result grants one call. A lost response after commit
+    /// retains the original membership fence and can only be verified.
+    pub(crate) async fn fence_billing(
+        &self,
+        preview_id: Uuid,
+        command_id: Uuid,
+        fingerprint: p::Digest,
+        terms_digest: &str,
+        reason: Option<&str>,
+    ) -> Result<(BillingReview, bool)> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let row = cancellation::Entity::find_by_id(preview_id.to_string())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut review = billing_model(&row)?;
+            if review.receipt.digest != terms_digest || !review.receipt.terms.accepts_reason(reason)
+            {
+                return Err(Error::Conflict);
+            }
+            if let Some((original, saved)) = review.confirm {
+                if original == command_id && saved != fingerprint {
+                    return Err(Error::Conflict);
+                }
+                return Ok((review, false));
+            }
+            if cancellation::Entity::find()
+                .filter(cancellation::Column::ConfirmCommand.eq(command_id.to_string()))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                return Err(Error::Conflict);
+            }
+            if active_fence(&tx, &row.member).await? {
+                return Err(Error::Conflict);
+            }
+            verify_access(self, &tx, &review.access).await?;
+            review.confirm = Some((command_id, fingerprint));
+            review.receipt.state = CancellationState::PendingVerification;
+            review.receipt.confirmed_at_ms = Some(crate::external::facts::now_ms()?);
+            save_review(&tx, row, &review, true).await?;
+            Ok((review, true))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn update_billing(
+        &self,
+        preview_id: Uuid,
+        access: &p::AccountAccess,
+        update: BillingUpdate,
+    ) -> Result<CancellationReceipt> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let row = cancellation::Entity::find_by_id(preview_id.to_string())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut review = billing_model(&row)?;
+            if review.receipt.state != CancellationState::PendingVerification {
+                return Ok(review.receipt);
+            }
+            let fenced = match update {
+                BillingUpdate::ChangedBeforeSend => {
+                    review.receipt.state = CancellationState::TermsChanged;
+                    false
+                }
+                BillingUpdate::Verified(outcome) => {
+                    verify_access(self, &tx, access).await?;
+                    if access.account.id != review.access.account.id
+                        || access.remote_account != review.access.remote_account
+                        || access.provider != review.access.provider
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    match outcome {
+                        p::CancellationVerification::RenewalOff { membership } => {
+                            review.receipt.state = CancellationState::RenewalOff;
+                            review.receipt.verified = Some(membership);
+                        }
+                        p::CancellationVerification::Ended { membership } => {
+                            review.receipt.state = CancellationState::Ended;
+                            review.receipt.verified = Some(membership);
+                        }
+                        p::CancellationVerification::Pending => return Ok(review.receipt),
+                    }
+                    Box::pin(super::reconcile::update_verified_membership(&tx, &review)).await?;
+                    true
+                }
+            };
+            save_review(&tx, row, &review, fenced).await?;
+            Ok(review.receipt)
+        }
+        .await;
+        finish(tx, result).await
+    }
+}
+
+pub(crate) enum BillingUpdate {
+    ChangedBeforeSend,
+    Verified(p::CancellationVerification),
+}
+
+pub(super) async fn verify_access(
+    store: &ManagementStore,
+    tx: &DatabaseTransaction,
+    access: &p::AccountAccess,
+) -> Result<()> {
+    let (account, revision) = account(tx, access.account.id).await?;
+    let credential = store
+        .credential_snapshot_in(tx, &account.id, &account.provider)
+        .await?;
+    if revision != access.account.revision
+        || credential.credential_revision != access.credential_revision
+        || account.remote_id != access.remote_account.key
+        || account.provider != access.provider.provider_id
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+fn membership_id(review: &BillingReview) -> Result<String> {
+    Ok(p::digest(&(
+        "trove.account-membership.v1",
+        review.access.account.id,
+        &review.access.provider.provider_id,
+        &review.access.remote_account,
+        &review.receipt.terms.membership.key,
+    ))?
+    .to_hex())
+}
+
+fn billing_model(row: &cancellation::Model) -> Result<BillingReview> {
+    let review: BillingReview = decode(&row.payload)?;
+    let fenced = matches!(
+        review.receipt.state,
+        CancellationState::PendingVerification
+            | CancellationState::RenewalOff
+            | CancellationState::Ended
+    );
+    if row.id != review.receipt.preview_id.to_string()
+        || row.member != membership_id(&review)?
+        || row.preview_digest != review.receipt.digest
+        || review.terms_digest()? != review.receipt.digest
+        || row.confirm_command != review.confirm.map(|(id, _)| id.to_string())
+        || row.fenced != fenced
+        || review.receipt.account_id != review.access.account.id
+        || (review.receipt.state == CancellationState::Reviewed) != review.confirm.is_none()
+        || review.confirm.is_some() != review.receipt.confirmed_at_ms.is_some()
+    {
+        return Err(Error::Schema);
+    }
+    Ok(review)
+}
+
+async fn save_review(
+    tx: &DatabaseTransaction,
+    row: cancellation::Model,
+    review: &BillingReview,
+    fenced: bool,
+) -> Result<()> {
+    let mut update = row.into_active_model();
+    update.fenced = Set(fenced);
+    update.confirm_command = Set(review.confirm.map(|(id, _)| id.to_string()));
+    update.payload = Set(encode(review)?);
+    update.update(tx).await?;
+    Ok(())
+}
+
+async fn active_fence(tx: &DatabaseTransaction, member: &str) -> Result<bool> {
+    Ok(cancellation::Entity::find()
+        .filter(cancellation::Column::Member.eq(member))
+        .filter(cancellation::Column::Fenced.eq(true))
+        .one(tx)
+        .await?
+        .is_some())
+}

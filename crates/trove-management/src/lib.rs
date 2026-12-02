@@ -20,6 +20,8 @@ pub mod proto {
 pub use proto::trove::management::v1 as api;
 
 #[cfg(unix)]
+pub mod account_inventory;
+#[cfg(unix)]
 pub mod account_private;
 #[cfg(unix)]
 pub mod browser_credentials;

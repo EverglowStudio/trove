@@ -62,6 +62,11 @@ pub async fn dispatch<P: Integration>(
                 .inspect_external(call, value, request.context)
                 .await?,
         ),
+        Request::AccountInventory(value) => Response::AccountInventory(
+            provider
+                .account_inventory(call, value, request.context)
+                .await?,
+        ),
     };
     validate_response(&envelope.request, &response, &descriptor)
         .map_err(|_| ConnectError::data_loss("invalid integration response"))?;

@@ -1,4 +1,5 @@
 //! Capability-neutral work inside the original Management admission and owner.
+mod inventory;
 mod publication;
 mod query;
 mod session;
@@ -15,6 +16,7 @@ use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 
 #[derive(Clone)]
 enum Reply {
+    AccountInventory(Box<std::result::Result<crate::account_inventory::Reply, Failure>>),
     AccountQuery(Box<crate::query::AccountQueryReceipt>),
     PageMetadata(Box<crate::query::PageMetadataReceipt>),
     Session(Box<crate::session::SessionReceipt>),
@@ -49,6 +51,7 @@ struct Worker {
 }
 
 enum Command {
+    AccountInventory(Box<crate::account_inventory::Action>),
     ResolveAccount(Box<crate::query::ResolveAccount>),
     PageMetadata(Box<crate::query::PageMetadataQuery>),
     Session(Box<crate::session::InspectSession>),
@@ -369,6 +372,12 @@ fn control_digest(
 impl Worker {
     async fn run(self, command: Command, id: Uuid, input_digest: wire::Digest) -> Result<Reply> {
         let result = match command {
+            Command::AccountInventory(action) => {
+                let value = Box::pin(self.account_inventory(id, input_digest, *action))
+                    .await
+                    .map_err(|error| Failure::record(error, "account_inventory"));
+                return Ok(Reply::AccountInventory(Box::new(value)));
+            }
             Command::ResolveAccount(input) => {
                 return self
                     .resolve_account(*input)

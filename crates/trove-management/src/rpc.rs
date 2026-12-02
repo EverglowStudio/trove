@@ -172,6 +172,36 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    async fn account_inventory<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, PrivateAccountInput>,
+    ) -> ServiceResult<impl Encodable<PrivateAccountOutput> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        if !self.local_admin {
+            return Err(ConnectError::permission_denied(
+                "trusted local administration required",
+            ));
+        }
+        let request =
+            crate::account_inventory::decode_command(&request.to_owned_message().private_json)
+                .map_err(|error| {
+                    Failure::record(error, "account_inventory_input").connect_error()
+                })?;
+        let reply = self
+            .management
+            .account_inventory(request)
+            .with_subscriber(self.management.dispatch())
+            .await
+            .map_err(|failure| failure.connect_error())?;
+        let private_json = crate::account_inventory::encode(&reply)
+            .map_err(|error| Failure::record(error, "account_inventory_reply").connect_error())?;
+        Ok(Response::new(PrivateAccountOutput {
+            private_json,
+            ..Default::default()
+        }))
+    }
+
     unary!(
         ensure_subscription,
         EnsureSubscriptionRequest,
