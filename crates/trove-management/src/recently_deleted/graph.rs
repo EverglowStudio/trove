@@ -6,10 +6,12 @@ use trove_core::library::{
         WORK_FILE_RELATION, WORK_TYPE, facts::MEDIA_ROLE, projection::PUBLICATION_MEMBER_NAMESPACE,
     },
 };
+use weft_ingest::jobs::{JobError, JobStore};
 use weft_storage::{
     Store,
     items::publication::{
-        publication_edge, publication_edges_from, publication_item, publication_state,
+        publication_edge, publication_edges_from, publication_edges_touching, publication_item,
+        publication_state,
     },
 };
 
@@ -43,6 +45,7 @@ impl ManagementStore {
             let space = scope.space();
             let graph = Graph::lock(&tx, &space).await?;
             let artifact = graph.require_member(&member, &version, true).await?;
+            let source_member_key = publication_member_key(&artifact);
             let source_work_key = graph
                 .item(&member.work_id)
                 .await?
@@ -51,7 +54,10 @@ impl ManagementStore {
                 .and_then(|value| value.as_str())
                 .map(str::to_owned);
             let trash_id = uuid::Uuid::now_v7().to_string();
-            let mutations = graph.hide_member(&member, &trash_id).await?;
+            let mut mutations = graph.hide_member(&member, &trash_id).await?;
+            if let Some(key) = source_member_key {
+                mutations.extend(graph.source_mutations(&member, &version, key, true).await?);
+            }
             let change_head = graph
                 .apply(platform, &trash_id, "delete", &mutations)
                 .await?;
@@ -76,15 +82,6 @@ impl ManagementStore {
                 change_head,
                 ..Default::default()
             };
-            let source_member_key = artifact
-                .properties
-                .get(EXTERNAL_ID_PROPERTY)
-                .and_then(|value| value.as_str())
-                .filter(|key| {
-                    serde_json::from_str::<(&str, &str)>(key)
-                        .is_ok_and(|(namespace, _)| namespace == PUBLICATION_MEMBER_NAMESPACE)
-                })
-                .map(str::to_owned);
             let entry = RecentlyDeletedEntry {
                 deletion: Some(receipt.clone()).into(),
                 member: Some(member).into(),
@@ -98,7 +95,7 @@ impl ManagementStore {
                 expires_at_ms: Set(expires_at_ms),
                 state: Set(RECOVERABLE),
                 file_hash: Set(version.hash),
-                source_member_key: Set(source_member_key),
+                source_member_key: Set(source_member_key.map(str::to_owned)),
                 source_work_key: Set(source_work_key),
                 entry: Set(encode(&entry)?),
                 origin: Set(Some(encode(&origin)?)),
@@ -156,7 +153,14 @@ impl ManagementStore {
             let space = scope.space();
             let graph = Graph::lock(&tx, &space).await?;
             graph.require_member(&member, &version, false).await?;
-            let mutations = graph.show_member(&member, &row.trash_id).await?;
+            let mut mutations = graph.show_member(&member, &row.trash_id).await?;
+            if let Some(key) = row.source_member_key.as_deref() {
+                mutations.extend(
+                    graph
+                        .source_mutations(&member, &version, key, false)
+                        .await?,
+                );
+            }
             let change_head = graph
                 .apply(platform, &row.trash_id, "restore", &mutations)
                 .await?;
@@ -314,6 +318,57 @@ impl<'a> Graph<'a> {
             .collect())
     }
 
+    async fn source_mutations(
+        &self,
+        member: &TrashMember,
+        file: &ItemFile,
+        key: &str,
+        hidden: bool,
+    ) -> Result<Vec<ItemMutation>> {
+        let aliases = match JobStore::managed_source_edges_in_transaction(
+            self.tx,
+            self.space,
+            &member.file_id,
+            file,
+            key,
+            store::MAX_PAGE,
+        )
+        .await
+        {
+            Ok(aliases) => aliases,
+            Err(JobError::Capacity) if hidden => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        if hidden && !aliases.is_empty() {
+            let edges = match publication_edges_touching(
+                self.tx,
+                self.space,
+                &member.file_id,
+                store::MAX_PAGE,
+            )
+            .await
+            {
+                Ok(edges) => edges,
+                Err(ItemError::Capacity) => return Ok(Vec::new()),
+                Err(error) => return Err(item_error(error)),
+            };
+            for edge in edges.iter().filter(|edge| {
+                edge.visible
+                    && edge.child == member.file_id
+                    && edge.id != member.binding_id
+                    && edge.relation == ARTIFACT_FILE_RELATION
+            }) {
+                if publication_member_key(&self.item(&edge.parent).await?) == Some(key) {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        Ok(aliases
+            .into_iter()
+            .map(|edge| hide_edge(&edge.id, &edge.id, hidden))
+            .collect())
+    }
+
     async fn apply(
         &self,
         platform: &Store,
@@ -357,6 +412,17 @@ fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
             .and_then(serde_json::Value::as_str),
         Some("primary" | "attachment" | "ugoira")
     )
+}
+
+fn publication_member_key(artifact: &Item) -> Option<&str> {
+    artifact
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(|value| value.as_str())
+        .filter(|key| {
+            serde_json::from_str::<(&str, &str)>(key)
+                .is_ok_and(|(namespace, _)| namespace == PUBLICATION_MEMBER_NAMESPACE)
+        })
 }
 
 fn hide_empty_item(id: &str, hidden: bool) -> ItemMutation {

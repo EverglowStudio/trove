@@ -1,5 +1,6 @@
 use super::*;
 use crate::placement::PlacementFileRole;
+use std::collections::BTreeSet;
 use trove_core::library::catalog::{
     ARTIFACT_FILE_RELATION, WORK_FILE_RELATION, projection::PublicationMetadata,
 };
@@ -132,16 +133,38 @@ impl ManagementStore {
                 Err(ItemError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
                 Err(error) => return Err(item_error(error)),
             };
+            let mut source_edges = BTreeSet::new();
+            let source_keys: BTreeSet<_> = recognized
+                .iter()
+                .filter_map(|member| member.source_member_key.as_deref())
+                .collect();
+            for key in source_keys {
+                match JobStore::managed_source_edges_in_transaction(
+                    tx,
+                    &reference.space,
+                    &reference.item.summary.id,
+                    &recognized[0].file,
+                    key,
+                    BOUND,
+                )
+                .await
+                {
+                    Ok(owned) => source_edges.extend(owned.into_iter().map(|edge| edge.id)),
+                    Err(JobError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
+                    Err(error) => return Err(error.into()),
+                }
+            }
             for edge in &edges {
                 let known_hidden = !edge.alive
-                    && recognized.iter().any(|member| {
-                        edge.child == member.member.file_id
-                            && ((edge.relation == ARTIFACT_FILE_RELATION
-                                && edge.parent == member.member.artifact_id
-                                && edge.id == member.member.binding_id)
-                                || (edge.relation == WORK_FILE_RELATION
-                                    && edge.parent == member.member.work_id))
-                    });
+                    && (source_edges.contains(&edge.id)
+                        || recognized.iter().any(|member| {
+                            edge.child == member.member.file_id
+                                && ((edge.relation == ARTIFACT_FILE_RELATION
+                                    && edge.parent == member.member.artifact_id
+                                    && edge.id == member.member.binding_id)
+                                    || (edge.relation == WORK_FILE_RELATION
+                                        && edge.parent == member.member.work_id))
+                        }));
                 if !known_hidden {
                     return Ok(Proof::Retain(Keep::OtherReference));
                 }
