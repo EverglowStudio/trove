@@ -19,6 +19,9 @@ use trove_core::library::{
         ARTIFACT_FILE_RELATION,
         facts::{SOURCE_PROVIDER, TimeField},
     },
+    views::{
+        EntryIdentity, ViewLookupRequest, ViewPageRequest, ViewTarget, presets, saved::CREATED_VIEW,
+    },
 };
 use trove_management::{Execution, Management, ManagementStore, api::*};
 use weft_core::{
@@ -323,6 +326,7 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
                 > 0
         );
     }
+    assert_local_date_names(&library, &mappings).await;
     assert_eq!(
         mappings
             .iter()
@@ -490,6 +494,76 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
     assert!(source.join("other-empty").is_dir());
     assert_eq!(fs::read_dir(source.join("many")).unwrap().count(), 130);
     temporary.close().unwrap();
+}
+
+async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let mut definition = presets::date_type();
+    definition.minimum_date = None;
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let saved_id = saved
+        .create(id(), None, definition, matching, true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let plan = saved.open(saved_id.clone()).await.unwrap();
+    let lookup = |directory, name: &str| {
+        saved.lookup(
+            saved_id.clone(),
+            ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory,
+                generation: plan.generation.clone(),
+                name: name.into(),
+            },
+        )
+    };
+    let dates = saved
+        .page(
+            saved_id.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 16,
+            },
+        )
+        .await
+        .unwrap();
+    let mut seen = BTreeSet::new();
+    for day in dates.entries {
+        let ViewTarget::Directory { key } = day.target else {
+            panic!("date directory required")
+        };
+        let other = lookup(key, "other").await.unwrap().entry.unwrap();
+        let ViewTarget::Directory { key } = other.target else {
+            panic!("type directory required")
+        };
+        for name in ["a.bin", "b.bin", "large.bin"] {
+            let entry = lookup(key.clone(), &format!("lc.photos {name}"))
+                .await
+                .unwrap()
+                .entry;
+            if let Some(entry) = entry {
+                let EntryIdentity::Representation { file, .. } = entry.identity else {
+                    panic!("dated member required")
+                };
+                assert!(
+                    mappings
+                        .iter()
+                        .any(|mapping| !mapping.directory && mapping.item_id == file)
+                );
+                assert!(seen.insert(name));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

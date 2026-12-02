@@ -6,10 +6,11 @@ use trove_core::library::{
     catalog::projection::{PublicationMetadata, PublishedFile},
     views::ProviderViewSpec,
 };
-use weft_ingest::jobs::{JobSnapshot, JobState, JobStore, SubmitJob, TargetCheckpoint};
+use weft_ingest::jobs::{JobRecord, JobSnapshot, JobState, JobStore, SubmitJob, TargetCheckpoint};
 
 pub(in crate::runtime) struct Publications {
     view: Option<ProviderViewSpec>,
+    local_collection: Option<String>,
     initialized: bool,
     // An immutable invalid envelope cannot prevent later, valid siblings being projected.
     invalid: BTreeMap<String, Error>,
@@ -19,6 +20,7 @@ impl Publications {
     pub(in crate::runtime) fn new(view: Option<ProviderViewSpec>) -> Self {
         Self {
             view,
+            local_collection: None,
             initialized: false,
             invalid: BTreeMap::new(),
         }
@@ -70,6 +72,15 @@ impl Publications {
                 .pending_projections(key, &after, store::MAX_PAGE)
                 .await?;
             if !page.is_empty() && !self.initialized {
+                if request.plugin_id == "weft.local-import" {
+                    let JobRecord::Full(job) = jobs.query(key).await? else {
+                        return Err(Error::Schema.into());
+                    };
+                    let root = jobs
+                        .target(key, job.root_target.as_deref().ok_or(Error::Schema)?)
+                        .await?;
+                    self.local_collection = root.source.directory.then_some(root.source.name);
+                }
                 catalog
                     .initialize()
                     .await
@@ -86,17 +97,12 @@ impl Publications {
                 let receipt = target.publication.ok_or(Error::Schema)?;
                 let file = receipt.object.file.as_ref().ok_or(Error::Schema)?;
                 let public = if target.source.public_metadata.is_empty() {
-                    // A descendant has a durable selected root label. A single
-                    // observed file does not establish a source directory name.
-                    let collection = (request.plugin_id == "weft.local-import"
-                        && target.parent_item_id != request.parent_item_id)
-                        .then_some(request.name.as_str());
                     PublicationMetadata::from_file(
                         &request.plugin_id,
                         &target.source.id,
-                        &target.name,
+                        &target.source.name,
                         file,
-                        collection,
+                        self.local_collection.as_deref(),
                     )
                 } else {
                     match PublicationMetadata::parse(&target.source.public_metadata) {
