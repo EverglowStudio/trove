@@ -12,6 +12,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 jiff = { version = "=0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
 blake3 = "1"
 unicode-normalization = "0.1"
+pinyin = { package = "pinyin-converter", version = "=0.1.0" }
 buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
 connectrpc.workspace = true
 serde = { version = "1", features = ["derive"] }

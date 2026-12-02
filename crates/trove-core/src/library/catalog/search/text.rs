@@ -1,0 +1,432 @@
+use super::SearchMatch;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use weft_core::ConnectError;
+
+const MAX_QUERY_CHARS: usize = 128;
+const MAX_QUERY_BYTES: usize = 1024;
+const GRAM_WIDTH: usize = 3;
+
+fn normalized(value: &str) -> String {
+    let folded: String = value
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect();
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0x20000..=0x323af)
+}
+
+fn code(value: &str) -> Option<String> {
+    let compact: String = value
+        .nfkc()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    (compact.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && compact.bytes().any(|byte| byte.is_ascii_digit()))
+    .then_some(compact)
+}
+
+fn codes(value: &str) -> BTreeSet<String> {
+    let folded: String = value.nfkc().collect();
+    let mut keys = BTreeSet::new();
+    for part in folded.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_') {
+        keys.extend(code(part));
+        keys.extend(part.split(['-', '_']).filter_map(code));
+    }
+    keys
+}
+
+/// Keys are a necessary condition for a match. Exact matching and ranking still
+/// inspect the validated field, so short keys never imply partial number matches.
+pub(super) struct QueryText {
+    folded: String,
+    compact: String,
+    identifier: Option<String>,
+    has_digit: bool,
+    fuzzy: Option<Vec<char>>,
+}
+
+impl QueryText {
+    pub(super) fn new(value: &str) -> Result<Self, ConnectError> {
+        if value.len() > MAX_QUERY_BYTES || value.contains('\0') {
+            return Err(ConnectError::invalid_argument("invalid search text"));
+        }
+        let folded = normalized(value);
+        let compact: String = folded.chars().filter(|ch| *ch != ' ').collect();
+        let chars: Vec<_> = compact.chars().collect();
+        if !(1..=MAX_QUERY_CHARS).contains(&chars.len()) {
+            return Err(ConnectError::invalid_argument("invalid search text length"));
+        }
+        let has_digit = chars.iter().any(|ch| ch.is_numeric());
+        let min_fuzzy_chars = if chars.iter().any(|ch| is_han(*ch)) {
+            4
+        } else {
+            5
+        };
+        Ok(Self {
+            folded,
+            compact,
+            identifier: code(value),
+            has_digit,
+            fuzzy: (!has_digit && chars.len() >= min_fuzzy_chars).then_some(chars),
+        })
+    }
+
+    pub(super) fn keys(&self) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        if let Some(identifier) = &self.identifier {
+            keys.insert(format!("n{identifier}"));
+        }
+        let chars: Vec<_> = self.compact.chars().collect();
+        // A literal match can retain spaces. Its first contiguous word also exists
+        // in the index independently of the other words.
+        let first = self.folded.split_whitespace().next().unwrap_or_default();
+        keys.insert(gram_key(first.chars().take(GRAM_WIDTH)));
+        if self.fuzzy.is_some() {
+            // Three disjoint chunks survive any one edit: an adjacent swap can
+            // affect two chunks, while a substitution, insertion or deletion affects one.
+            let width = (chars.len() / 3).min(GRAM_WIDTH);
+            keys.extend(
+                chars
+                    .chunks_exact(width)
+                    .take(3)
+                    .map(|chars| gram_key(chars.iter().copied())),
+            );
+        }
+        if !self.has_digit {
+            // In mixed input the Han run is invariant, even when Latin syllables
+            // and initials are interleaved around it.
+            if let Some(start) = chars.iter().position(|ch| is_han(*ch)) {
+                keys.insert(gram_key(
+                    chars[start..]
+                        .iter()
+                        .copied()
+                        .take_while(|ch| is_han(*ch))
+                        .take(GRAM_WIDTH),
+                ));
+            } else {
+                keys.insert(gram_key(chars.iter().copied().take(GRAM_WIDTH)));
+            }
+        }
+        keys
+    }
+}
+
+fn gram_key(chars: impl Iterator<Item = char>) -> String {
+    std::iter::once('g').chain(chars).collect()
+}
+
+fn grams(value: &str, keys: &mut BTreeSet<String>) {
+    let chars: Vec<_> = value.chars().collect();
+    for width in 1..=GRAM_WIDTH {
+        for window in chars.windows(width) {
+            keys.insert(gram_key(window.iter().copied()));
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Unit {
+    literal: char,
+    reading: String,
+}
+
+impl Unit {
+    fn choices(&self) -> [(String, SearchMatch); 3] {
+        [
+            (self.literal.to_string(), SearchMatch::Original),
+            (self.reading.clone(), SearchMatch::Pinyin),
+            (
+                self.reading.chars().take(1).collect(),
+                SearchMatch::Initials,
+            ),
+        ]
+    }
+}
+
+fn units(word: &str) -> Vec<Unit> {
+    let literal = || {
+        word.chars()
+            .map(|literal| Unit {
+                literal,
+                reading: String::new(),
+            })
+            .collect()
+    };
+    if !word.chars().any(is_han) {
+        return literal();
+    }
+    let pinyin = pinyin::Converter::new(word)
+        .without_tone()
+        .yu_to_u()
+        .convert();
+    let mut units = Vec::new();
+    for (token, reading) in pinyin.words().iter().zip(pinyin.iter()) {
+        let mut chars = token.text.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        if chars.next().is_none()
+            && is_han(first)
+            && reading.bytes().all(|byte| byte.is_ascii_lowercase())
+        {
+            units.push(Unit {
+                literal: first,
+                reading,
+            });
+        } else {
+            units.extend(token.text.chars().map(|literal| Unit {
+                literal,
+                reading: String::new(),
+            }));
+        }
+    }
+    if !units.iter().map(|unit| unit.literal).eq(word.chars()) {
+        return literal();
+    }
+    units
+}
+
+/// Probe every short Latin sequence that starts on a letter or a syllable
+/// boundary. A width-three key visits at most three adjacent units, regardless
+/// of how many full syllables and initials the entire field can combine.
+fn romanized_keys(units: &[Unit], mut value: String, keys: &mut BTreeSet<String>) {
+    let left = GRAM_WIDTH - value.len();
+    if left == 0 {
+        return;
+    }
+    let Some((unit, rest)) = units.split_first() else {
+        return;
+    };
+    if unit.reading.is_empty() {
+        if unit.literal.is_ascii_alphanumeric() {
+            value.push(unit.literal);
+            keys.insert(gram_key(value.chars()));
+            romanized_keys(rest, value, keys);
+        }
+        return;
+    }
+    value.push_str(&unit.reading[..1]);
+    keys.insert(gram_key(value.chars()));
+    romanized_keys(rest, value.clone(), keys);
+    for letter in unit.reading.bytes().skip(1).take(left - 1) {
+        value.push(char::from(letter));
+        keys.insert(gram_key(value.chars()));
+    }
+    if unit.reading.len() <= left && unit.reading.len() > 1 {
+        romanized_keys(rest, value, keys);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SearchText {
+    folded: String,
+    codes: BTreeSet<String>,
+    /// One contextual reading per character, with no combinatorial expansion.
+    units: Vec<Unit>,
+    han: bool,
+}
+
+impl SearchText {
+    pub(super) fn new(value: &str) -> Self {
+        let folded = normalized(value);
+        let han = folded.chars().any(is_han);
+        let units = if han {
+            folded.split_whitespace().flat_map(units).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            folded,
+            codes: codes(value),
+            units,
+            han,
+        }
+    }
+
+    pub(super) fn keys(&self, keys: &mut BTreeSet<String>) {
+        let literal: String = self.folded.chars().filter(|ch| *ch != ' ').collect();
+        grams(&literal, keys);
+        keys.extend(self.codes.iter().map(|code| format!("n{code}")));
+        if self.han {
+            grams(&self.pinyin(), keys);
+            for start in 0..self.units.len() {
+                romanized_keys(&self.units[start..], String::new(), keys);
+            }
+        }
+    }
+
+    fn pinyin(&self) -> String {
+        let mut value = String::new();
+        for unit in &self.units {
+            if unit.reading.is_empty() {
+                value.push(unit.literal);
+            } else {
+                value.push_str(&unit.reading);
+            }
+        }
+        value
+    }
+
+    pub(super) fn matches(&self, query: &QueryText) -> Option<SearchMatch> {
+        if query
+            .identifier
+            .as_ref()
+            .is_some_and(|number| self.codes.contains(number))
+        {
+            return Some(SearchMatch::Identifier);
+        }
+        if self.folded == query.folded {
+            return Some(SearchMatch::Exact);
+        }
+        if self
+            .folded
+            .match_indices(&query.folded)
+            .any(|(start, value)| {
+                !query.has_digit || {
+                    let end = start + value.len();
+                    !self.folded[..start].ends_with(char::is_alphanumeric)
+                        && !self.folded[end..].starts_with(char::is_alphanumeric)
+                }
+            })
+        {
+            return Some(SearchMatch::Original);
+        }
+        if query.has_digit {
+            return None;
+        }
+        if let Some(rank) = self.romanized(&query.compact) {
+            return Some(rank);
+        }
+        let needle = query.fuzzy.as_ref()?;
+        let literal: Vec<_> = self.folded.chars().filter(|ch| *ch != ' ').collect();
+        (near_one(&literal, needle)
+            || (self.han && near_one(&self.pinyin().chars().collect::<Vec<_>>(), needle)))
+        .then_some(SearchMatch::Typo)
+    }
+
+    fn romanized(&self, needle: &str) -> Option<SearchMatch> {
+        let mut best = None;
+        for start in 0..self.units.len() {
+            let mut offsets = BTreeMap::from([(0, SearchMatch::Original)]);
+            for unit in &self.units[start..] {
+                let mut next = BTreeMap::new();
+                for (offset, rank) in offsets {
+                    let remainder = &needle[offset..];
+                    for (choice, kind) in unit.choices() {
+                        if choice.is_empty() || (kind == SearchMatch::Initials && needle.len() == 1)
+                        {
+                            continue;
+                        }
+                        let rank = rank.max(kind);
+                        if choice.starts_with(remainder) {
+                            best =
+                                Some(best.map_or(rank, |previous: SearchMatch| previous.min(rank)));
+                        } else if remainder.starts_with(&choice) {
+                            next.entry(offset + choice.len())
+                                .and_modify(|other: &mut SearchMatch| *other = (*other).min(rank))
+                                .or_insert(rank);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                offsets = next;
+            }
+            if best == Some(SearchMatch::Original) {
+                break;
+            }
+        }
+        best
+    }
+}
+
+fn near_one(text: &[char], needle: &[char]) -> bool {
+    let width = needle.len();
+    for size in width - 1..=width + 1 {
+        for candidate in text.windows(size) {
+            if !candidate.iter().any(|ch| ch.is_numeric()) && at_most_one_edit(candidate, needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn at_most_one_edit(left: &[char], right: &[char]) -> bool {
+    let common = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let left = &left[common..];
+    let right = &right[common..];
+    match left.len().cmp(&right.len()) {
+        std::cmp::Ordering::Less => left == &right[1..],
+        std::cmp::Ordering::Greater => &left[1..] == right,
+        std::cmp::Ordering::Equal => {
+            left.is_empty()
+                || left[1..] == right[1..]
+                || (left.len() > 1
+                    && left[0] == right[1]
+                    && left[1] == right[0]
+                    && left[2..] == right[2..])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_matches_are_recalled_by_the_same_keys() {
+        use SearchMatch::*;
+        let field = SearchText::new("旅行/重庆夜景-AB-012.mp4");
+        let mut keys = BTreeSet::new();
+        field.keys(&mut keys);
+        for (needle, expected) in [
+            ("夜", Original),
+            ("重庆", Original),
+            ("chongqing", Pinyin),
+            ("cqyj", Initials),
+            ("重庆yj", Initials),
+            ("chongqyj", Initials),
+            ("chóng qìng", Pinyin),
+            ("chongqign", Typo),
+            ("chongqng", Typo),
+            ("重亲夜景", Typo),
+            ("AB012", Identifier),
+            ("ａｂ－０１２", Identifier),
+        ] {
+            let query = QueryText::new(needle).unwrap();
+            assert_eq!(field.matches(&query), Some(expected), "{needle}");
+            assert!(!keys.is_disjoint(&query.keys()), "{needle}");
+        }
+        for needle in ["AB021", "AB0123", "AB12", "AB-01", "019"] {
+            assert_eq!(
+                field.matches(&QueryText::new(needle).unwrap()),
+                None,
+                "{needle}"
+            );
+        }
+        let mass = SearchText::new("重量校准");
+        assert_eq!(
+            mass.matches(&QueryText::new("zhongliang").unwrap()),
+            Some(Pinyin)
+        );
+        assert_eq!(
+            field.matches(&QueryText::new("zhongqing").unwrap()),
+            Some(Typo)
+        );
+        assert_eq!(
+            mass.matches(&QueryText::new("chongliang").unwrap()),
+            Some(Typo)
+        );
+    }
+}

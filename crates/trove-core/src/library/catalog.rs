@@ -7,6 +7,7 @@ pub mod facts;
 pub mod normalize;
 pub mod projection;
 mod schema;
+pub mod search;
 mod subscription;
 
 pub use schema::schema;
