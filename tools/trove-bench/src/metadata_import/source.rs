@@ -52,10 +52,10 @@ const LOCAL_DATE_POINTERS: &[(&str, &str)] = &[
     ),
 ];
 
-// The source writer stores media/index as a zero-based index. These five
-// scalars are sufficient for evidenced provider leaf naming; no creator bundle,
-// locators, arbitrary provider package, or guessed source identity is selected.
+// The source writer stores media/index as a zero-based index. Import timestamps
+// and names are selected directly from the Artifact's recorded public facts.
 const ARTIFACT_POINTERS: &[(&str, &str)] = &[
+    ("/local_import/imported_at", "$.local_import.imported_at"),
     (
         "/local_import/first_imported_at",
         "$.local_import.first_imported_at",
@@ -73,6 +73,11 @@ const ARTIFACT_POINTERS: &[(&str, &str)] = &[
         "$.local_import.filesystem.source_modified_time_ns",
     ),
     ("/external_media/provider", "$.external_media.provider"),
+    (
+        "/external_media/download/imported_at",
+        "$.external_media.download.imported_at",
+    ),
+    ("/download/imported_at", "$.download.imported_at"),
     (
         "/external_media/identity/provider_item_id",
         "$.external_media.identity.provider_item_id",

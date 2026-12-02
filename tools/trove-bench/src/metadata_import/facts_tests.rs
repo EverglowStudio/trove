@@ -80,6 +80,7 @@ async fn presentation_pointer_projection_is_narrow_identical_across_reads_and_fi
     assert_eq!(
         artifact.fields[source::METADATA_POINTERS_KEY],
         json!({
+            "/external_media/download/imported_at":"2000-01-01",
             "/external_media/provider":"site-a",
             "/external_media/identity/provider_item_id":"work-code",
             "/external_media/identity/provider_file_id":"file-code",
@@ -128,9 +129,10 @@ async fn saved_local_dates_keep_exact_source_owner_and_only_selected_json_scalar
             }),
             "other-artifact" => json!({
                 "local_import": {
-                    "first_imported_at": "1970-01-02T00:00:00Z",
-                    "last_imported_at": "1970-01-03T00:00:00Z"
-                }
+                    "first_imported_at": "1970-01-02T00:00:00Z"
+                },
+                "external_media": {"download": {"imported_at": "2026-12-03 00:01:00"}},
+                "download": {"imported_at": "2026-12-02T15:59:00Z"}
             }),
             "node" => json!({
                 "local_import": {
@@ -151,6 +153,7 @@ async fn saved_local_dates_keep_exact_source_owner_and_only_selected_json_scalar
     assert_eq!(
         artifact_row.fields[source::METADATA_POINTERS_KEY],
         json!({
+            "/external_media/download/imported_at": "1900-01-01T00:00:00Z",
             "/local_import/first_imported_at": "1969-12-31T23:59:59Z",
             "/local_import/last_imported_at": "1970-01-01T00:00:00.123456789Z",
             "/local_import/filesystem/source_created_time_ns": -1,
@@ -208,6 +211,25 @@ async fn saved_local_dates_keep_exact_source_owner_and_only_selected_json_scalar
     assert_eq!(
         dates[&TimeField::LatestImport].precision,
         TimePrecision::Fraction { digits: 9 }
+    );
+    let remote = &items["other-artifact"].properties;
+    let remote_dates: BTreeMap<TimeField, TimeFact> =
+        serde_json::from_value(remote[DATE_FACTS].clone()).unwrap();
+    assert_eq!(
+        remote_dates[&TimeField::LatestImport].value,
+        TimeValue::CivilDate {
+            year: 2026,
+            month: 12,
+            day: 3
+        }
+    );
+    assert_eq!(
+        remote_dates[&TimeField::LatestImport].source_record.field,
+        "metadata_json#/external_media/download/imported_at"
+    );
+    assert_eq!(
+        remote_dates[&TimeField::LatestImport].raw,
+        Some(TimeInput::Text("2026-12-03 00:01:00".into()))
     );
     for (field, pointer) in [
         (TimeField::FirstImport, "/local_import/first_imported_at"),
