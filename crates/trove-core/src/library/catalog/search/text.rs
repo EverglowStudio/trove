@@ -93,15 +93,17 @@ impl QueryText {
         let first = self.folded.split_whitespace().next().unwrap_or_default();
         keys.insert(gram_key(first.chars().take(GRAM_WIDTH)));
         if self.fuzzy.is_some() {
-            // Three disjoint chunks survive any one edit: an adjacent swap can
-            // affect two chunks, while a substitution, insertion or deletion affects one.
-            let width = (chars.len() / 3).min(GRAM_WIDTH);
-            keys.extend(
-                chars
-                    .chunks_exact(width)
-                    .take(3)
-                    .map(|chars| gram_key(chars.iter().copied())),
-            );
+            // One edit leaves one of these disjoint anchors. If a transposition
+            // straddles adjacent anchors, admit the swapped prefix explicitly.
+            let prefix = (chars.len() / 2).min(GRAM_WIDTH);
+            let suffix = chars.len() - (chars.len() - prefix).min(GRAM_WIDTH);
+            keys.insert(gram_key(chars[..prefix].iter().copied()));
+            keys.insert(gram_key(chars[suffix..].iter().copied()));
+            if suffix == prefix {
+                keys.insert(gram_key(
+                    chars[..prefix - 1].iter().copied().chain([chars[suffix]]),
+                ));
+            }
         }
         if !self.has_digit {
             // In mixed input the Han run is invariant, even when Latin syllables

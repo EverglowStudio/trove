@@ -7,6 +7,13 @@ use trove_core::library::{
 };
 use web_time::Instant;
 use weft_core::{ErrorCode, items::*, service::Owner};
+use weft_storage::{
+    db,
+    sea_orm::{
+        ConnectionTrait,
+        sea_query::{Expr, Func, Query},
+    },
+};
 
 const SPACE: &str = "catalog-search-contract";
 const HASH: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
@@ -84,7 +91,7 @@ fn request(text: &str) -> SearchRequest {
         text: text.into(),
         scope: ItemQueryScope::All,
         predicate: ItemPredicate::default(),
-        limit: 10,
+        limit: 20,
         after: String::new(),
     }
 }
@@ -364,6 +371,7 @@ struct Quality {
 
 #[derive(Serialize)]
 pub struct Report {
+    synthetic_works: u32,
     quality: BTreeMap<&'static str, Quality>,
     cold_ms: f64,
     hot_p50_ms: f64,
@@ -372,16 +380,104 @@ pub struct Report {
     rebuild_ms: f64,
     reopened_ms: f64,
     unauthorized_hits: usize,
+    indexed_documents: i64,
+    index_payload_bytes: i64,
 }
 
 fn elapsed(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1_000.0
 }
 
-pub async fn run(database: &str) -> Report {
+async fn seed_scale(library: &Library, total: u32) {
+    const GROUPS: [&str; 5] = [
+        "城市纪录",
+        "Music Archive",
+        "海上 Night Scenes",
+        "森林留影",
+        "Field Notes",
+    ];
+    const BATCH: u32 = 512;
+    for start in (0..total).step_by(BATCH as usize) {
+        let mutations = (start..(start + BATCH).min(total))
+            .map(|row| {
+                let prefix = GROUPS[row as usize % GROUPS.len()];
+                let code = row.wrapping_mul(0x9e3779b1);
+                record(
+                    &format!("generated-{row}"),
+                    WORK_TYPE,
+                    &format!("{prefix} {code:08x}"),
+                    None,
+                    Default::default(),
+                )
+            })
+            .collect();
+        library
+            .apply(format!("search-generated-{start}"), None, mutations)
+            .await
+            .unwrap();
+    }
+}
+
+/// Logical indexed payload. All identifiers are ASCII; encoding tokens as
+/// UTF-8 on each backend makes the values comparable.
+async fn index_metrics(owner: &Owner) -> (i64, i64) {
+    owner
+        .storage(|store| {
+            Box::pin(async move {
+                use weft_storage::sea_orm::{DbBackend, sea_query::ExprTrait};
+                let conn = store.connection();
+                let mut documents = 0;
+                let mut bytes = 0;
+                for (table, columns) in [
+                    (
+                        "trove_search_document",
+                        &["workspace", "item_id", "body"][..],
+                    ),
+                    (
+                        "trove_search_posting",
+                        &["workspace", "token", "item_id"][..],
+                    ),
+                    (
+                        "trove_search_dependency",
+                        &["workspace", "source_id", "item_id"][..],
+                    ),
+                ] {
+                    let length = |column: &'static str| {
+                        if conn.get_database_backend() == DbBackend::Postgres {
+                            Expr::from(Func::cust("octet_length").arg(Expr::col(column)))
+                        } else {
+                            Expr::from(Func::cust("length").arg(Expr::col(column).cast_as("blob")))
+                        }
+                    };
+                    let len = columns
+                        .iter()
+                        .fold(Expr::val(0), |size, &col| size.add(length(col)));
+                    let stmt = Query::select()
+                        .expr_as(Func::count(Expr::val(1)), "count")
+                        .expr_as(Func::sum(len), "bytes")
+                        .from(table)
+                        .to_owned();
+                    let row = db!(conn.query_one(&stmt)).unwrap().unwrap();
+                    if table == "trove_search_document" {
+                        documents = row.try_get("", "count").unwrap();
+                    }
+                    bytes += row
+                        .try_get::<Option<i64>>("", "bytes")
+                        .unwrap()
+                        .unwrap_or_default();
+                }
+                Ok((documents, bytes))
+            })
+        })
+        .await
+        .unwrap()
+}
+
+pub async fn run(database: &str, synthetic_works: u32) -> Report {
     let owner = Owner::open(database).await.unwrap();
     let library = Library::local(owner.clone(), SPACE);
     let fixture = Fixture::create(&library).await;
+    seed_scale(&library, synthetic_works).await;
     let catalog = library.catalog();
     let mut annotations: BTreeMap<&'static str, Quality> = BTreeMap::new();
     let mut query_times = Vec::new();
@@ -418,7 +514,7 @@ pub async fn run(database: &str) -> Report {
             .unwrap();
         query_times.push(elapsed(started));
         let relevant: BTreeSet<_> = labels.iter().map(|key| &fixture.items[*key]).collect();
-        let retrieved: BTreeSet<_> = page.hits.iter().map(|hit| &hit.item_id).collect();
+        let retrieved: BTreeSet<_> = page.hits.iter().take(10).map(|hit| &hit.item_id).collect();
         let overlap = relevant.intersection(&retrieved).count();
         assert_eq!(overlap, relevant.len(), "{text} => {:?}", page.hits);
         let metrics = annotations.entry(group).or_default();
@@ -587,9 +683,11 @@ pub async fn run(database: &str) -> Report {
         fixture.items["mountain"]
     );
     let reopened_ms = elapsed(started);
+    let (indexed_documents, index_payload_bytes) = index_metrics(&reopened).await;
     reopened.close().await.unwrap();
     query_times.sort_by(f64::total_cmp);
     Report {
+        synthetic_works,
         quality: annotations,
         cold_ms,
         hot_p50_ms: query_times[(query_times.len() - 1) / 2],
@@ -598,5 +696,7 @@ pub async fn run(database: &str) -> Report {
         rebuild_ms,
         reopened_ms,
         unauthorized_hits: 0,
+        indexed_documents,
+        index_payload_bytes,
     }
 }

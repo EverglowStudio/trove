@@ -138,6 +138,12 @@ fn validate(request: &SearchRequest) -> Result<QueryText, ConnectError> {
     QueryText::new(&request.text)
 }
 
+/// Provision the derived layout on the existing PostgreSQL database during
+/// offline migration. Native and browser SQLite provision on first use.
+pub async fn provision_search_index(store: &Store) -> Result<(), ConnectError> {
+    index::provision(store).await
+}
+
 pub(super) fn item_error(error: ItemError) -> ConnectError {
     match error {
         ItemError::InvalidKey | ItemError::InvalidPage | ItemError::InvalidVersion => {
@@ -173,12 +179,7 @@ impl Catalog<'_> {
         let owner = self.library.search_owner.as_ref().ok_or_else(|| {
             ConnectError::failed_precondition("catalog search rebuild requires the local owner")
         })?;
-        let space = self.library.space();
-        owner
-            .storage(move |store| {
-                Box::pin(async move { Ok(index::synchronize(store, &space, true).await?.version) })
-            })
-            .await
+        Ok(prepare(owner, &self.library.space(), true).await?.version)
     }
 }
 
@@ -191,14 +192,15 @@ async fn search(
     for _ in 0..3 {
         let (space, request, query) = (space.clone(), request.clone(), query.clone());
         let first_page = request.after.is_empty();
-        let result = owner
-            .storage(move |store| {
-                Box::pin(async move {
-                    let state = index::synchronize(store, &space, false).await?;
-                    page(store, &space, state, request, &query).await
+        let result = async {
+            let state = prepare(owner, &space, false).await?;
+            owner
+                .storage(move |store| {
+                    Box::pin(async move { page(store, &space, state, request, &query).await })
                 })
-            })
-            .await;
+                .await
+        }
+        .await;
         if !first_page
             || result
                 .as_ref()
@@ -209,6 +211,34 @@ async fn search(
         }
     }
     Err(ConnectError::aborted("catalog changed; restart search"))
+}
+
+async fn prepare(
+    owner: &Owner,
+    space: &ItemSpaceKey,
+    mut force: bool,
+) -> Result<index::State, ConnectError> {
+    let mut restarts = 0;
+    let mut previous = None;
+    loop {
+        let space = space.clone();
+        let state = owner
+            .storage(move |store| {
+                Box::pin(async move { index::synchronize(store, &space, force).await })
+            })
+            .await?;
+        if state.ready() {
+            return Ok(state);
+        }
+        if previous.as_ref().is_some_and(|id| id != state.rebuild_id()) {
+            restarts += 1;
+            if restarts == 3 {
+                return Err(item_error(ItemError::StaleVersion));
+            }
+        }
+        previous = Some(state.rebuild_id().to_owned());
+        force = false;
+    }
 }
 
 async fn allowed(
@@ -251,8 +281,14 @@ async fn page(
 ) -> Result<SearchPage, ConnectError> {
     let version = state.version.clone();
     let binding = blake3::hash(
-        &serde_json::to_vec(&(space, &request.scope, &request.predicate, &request.text))
-            .map_err(|_| cursor_error())?,
+        &serde_json::to_vec(&(
+            index::FORMAT,
+            space,
+            &request.scope,
+            &request.predicate,
+            &request.text,
+        ))
+        .map_err(|_| cursor_error())?,
     )
     .to_hex()
     .to_string();

@@ -7,19 +7,23 @@ use weft_core::{ConnectError, items::*};
 use weft_storage::{
     Store, db,
     sea_orm::{
-        ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, TransactionTrait,
+        ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, QueryResult, SqliteTransactionMode,
+        TransactionOptions, TransactionTrait,
         sea_query::{
-            ColumnDef, Cond, Expr, ExprTrait, Index, OnConflict, Order, Query, Table, Value,
+            ColumnDef, Cond, Expr, ExprTrait, Func, Index, OnConflict, Order, Query, Table,
+            UnionType, Value,
         },
     },
 };
 
-const FORMAT: i32 = 1;
+pub(super) const FORMAT: i32 = 1;
 const STATE: &str = "trove_search_watermark";
 const DOCUMENT: &str = "trove_search_document";
 const POSTING: &str = "trove_search_posting";
 const DEPENDENCY: &str = "trove_search_dependency";
 const SQL_WRITE_BATCH: usize = 200;
+const BUILD_PAGES_PER_TURN: usize = 8;
+const FINISHED_SCAN: &str = "-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct State {
@@ -30,6 +34,16 @@ pub(super) struct State {
     building_after: Option<String>,
 }
 
+impl State {
+    pub fn ready(&self) -> bool {
+        self.building_after.is_none()
+    }
+
+    pub fn rebuild_id(&self) -> &str {
+        &self.incarnation
+    }
+}
+
 fn database_error(error: DbErr) -> ConnectError {
     item_error(ItemError::from(error))
 }
@@ -38,8 +52,25 @@ fn schema_error() -> ConnectError {
     ConnectError::internal("invalid catalog search index")
 }
 
-async fn bootstrap(store: &Store) -> Result<(), ConnectError> {
-    let db = store.connection();
+pub(super) async fn provision(store: &Store) -> Result<(), ConnectError> {
+    let conn = store.connection();
+    let tx = db!(conn.begin_with_options(TransactionOptions {
+        sqlite_transaction_mode: (conn.get_database_backend() == DbBackend::Sqlite)
+            .then_some(SqliteTransactionMode::Immediate),
+        ..Default::default()
+    }))
+    .map_err(database_error)?;
+    let result = create_layout(&tx).await;
+    finish(tx, result).await
+}
+
+async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
+    if db.get_database_backend() == DbBackend::Postgres {
+        let lock = Query::select()
+            .expr(Func::cust("pg_advisory_xact_lock").arg(Func::cust("hashtext").arg(STATE)))
+            .to_owned();
+        db!(db.query_one(&lock)).map_err(database_error)?;
+    }
     for table in [
         Table::create()
             .table(STATE)
@@ -100,6 +131,25 @@ async fn bootstrap(store: &Store) -> Result<(), ConnectError> {
             .col("item_id")
             .to_owned();
         db!(db.execute(&index)).map_err(database_error)?;
+    }
+    Ok(())
+}
+
+async fn ensure_local_layout(store: &Store) -> Result<(), ConnectError> {
+    let conn = store.connection();
+    if conn.get_database_backend() == DbBackend::Sqlite {
+        let stmt = Query::select()
+            .expr(1)
+            .from("sqlite_schema")
+            .and_where(Expr::col("type").eq("table"))
+            .and_where(Expr::col("name").eq(STATE))
+            .to_owned();
+        if db!(conn.query_one(&stmt))
+            .map_err(database_error)?
+            .is_none()
+        {
+            provision(store).await?;
+        }
     }
     Ok(())
 }
@@ -293,6 +343,13 @@ async fn write(
         insert(&tx, space, documents).await
     }
     .await;
+    finish(tx, result).await
+}
+
+async fn finish(
+    tx: DatabaseTransaction,
+    result: Result<(), ConnectError>,
+) -> Result<(), ConnectError> {
     match result {
         Ok(()) => db!(tx.commit()).map_err(database_error),
         Err(error) => {
@@ -324,31 +381,40 @@ async fn dependents(
     Ok(affected)
 }
 
-async fn rebuild(
+async fn begin_rebuild(
     store: &Store,
     space: &ItemSpaceKey,
     latest: ItemReadVersion,
-    prior: Option<State>,
-    resume: bool,
+    prior: Option<&State>,
 ) -> Result<State, ConnectError> {
-    let mut current = match (resume, prior) {
-        (true, Some(prior)) => prior,
-        (_, prior) => {
-            let state = State {
-                format: FORMAT,
-                incarnation: uuid::Uuid::now_v7().to_string(),
-                version: latest,
-                building_after: Some(String::new()),
-            };
-            write(store, space, prior.as_ref(), &state, None, Vec::new()).await?;
-            state
-        }
+    let state = State {
+        format: FORMAT,
+        incarnation: uuid::Uuid::now_v7().to_string(),
+        version: latest,
+        building_after: Some(String::new()),
     };
-    while let Some(after) = current.building_after.as_deref() {
+    write(store, space, prior, &state, None, Vec::new()).await?;
+    Ok(state)
+}
+
+async fn continue_rebuild(
+    store: &Store,
+    space: &ItemSpaceKey,
+    latest: &ItemReadVersion,
+    mut current: State,
+) -> Result<State, ConnectError> {
+    for _ in 0..BUILD_PAGES_PER_TURN {
+        let Some(after) = current
+            .building_after
+            .as_deref()
+            .filter(|after| *after != FINISHED_SCAN)
+        else {
+            break;
+        };
         let page = store
             .item_query_checked(
                 space,
-                &current.version,
+                latest,
                 &ItemQuery {
                     scope: ItemQueryScope::All,
                     predicate: ItemPredicate::default(),
@@ -362,12 +428,16 @@ async fn rebuild(
         let documents = projection::documents(
             store,
             space,
-            &current.version,
+            latest,
             page.entries.into_iter().map(|row| row.item).collect(),
         )
         .await?;
         let next = State {
-            building_after: page.has_more.then_some(page.through),
+            building_after: Some(if page.has_more {
+                page.through
+            } else {
+                FINISHED_SCAN.into()
+            }),
             ..current.clone()
         };
         write(store, space, Some(&current), &next, Some(&[]), documents).await?;
@@ -390,30 +460,41 @@ pub(super) async fn synchronize(
             building_after: None,
         });
     }
-    bootstrap(store).await?;
+    ensure_local_layout(store).await?;
     let prior = state(store, space).await?;
-    let Some(prior) = prior else {
-        return rebuild(store, space, latest, None, false).await;
+    let prior = match prior {
+        Some(prior) if !force && prior.format == FORMAT && prior.version.epoch == latest.epoch => {
+            prior
+        }
+        prior => begin_rebuild(store, space, latest.clone(), prior.as_ref()).await?,
     };
-    if force || prior.format != FORMAT {
-        return rebuild(store, space, latest, Some(prior), false).await;
-    }
-    if prior.building_after.is_some() {
-        let resume = prior.version == latest;
-        return rebuild(store, space, latest, Some(prior), resume).await;
+    if prior
+        .building_after
+        .as_deref()
+        .is_some_and(|after| after != FINISHED_SCAN)
+    {
+        return continue_rebuild(store, space, &latest, prior).await;
     }
     if prior.version == latest {
-        return Ok(prior);
+        if prior.ready() {
+            return Ok(prior);
+        }
+        let next = State {
+            building_after: None,
+            ..prior.clone()
+        };
+        write(store, space, Some(&prior), &next, Some(&[]), Vec::new()).await?;
+        return Ok(next);
     }
     let delta = store
         .item_change_summary(space, &prior.version, &latest)
         .await
         .map_err(item_error)?;
     let ItemChangeDelta::Summary(delta) = delta else {
-        return rebuild(store, space, latest, Some(prior), false).await;
+        return begin_rebuild(store, space, latest, Some(&prior)).await;
     };
     if delta.definitions_changed {
-        return rebuild(store, space, latest, Some(prior), false).await;
+        return begin_rebuild(store, space, latest, Some(&prior)).await;
     }
     let mut touched = delta.touched_item_ids;
     touched.extend(delta.edge_endpoint_ids);
@@ -443,6 +524,7 @@ pub(super) async fn synchronize(
     }
     let next = State {
         version: latest,
+        building_after: None,
         ..prior.clone()
     };
     write(
@@ -465,13 +547,33 @@ pub(super) async fn candidates(
     after: &str,
     limit: usize,
 ) -> Result<Vec<Document>, ConnectError> {
+    // The smallest N IDs in the union must be in the smallest N of at
+    // least one posting run. Bound each index seek before deduplication.
+    let mut runs = keys.iter().map(|key| {
+        let seek = Query::select()
+            .column("item_id")
+            .from(POSTING)
+            .and_where(Expr::col("workspace").eq(&space.workspace_id))
+            .and_where(Expr::col("token").eq(key))
+            .and_where(Expr::col("item_id").gt(after))
+            .order_by("item_id", Order::Asc)
+            .limit(limit as u64)
+            .to_owned();
+        Query::select()
+            .column("item_id")
+            .from_subquery(seek, "posting")
+            .to_owned()
+    });
+    let Some(mut postings) = runs.next() else {
+        return Ok(Vec::new());
+    };
+    for run in runs {
+        postings.union(UnionType::All, run);
+    }
     let hits = Query::select()
         .column("item_id")
         .distinct()
-        .from(POSTING)
-        .and_where(Expr::col("workspace").eq(&space.workspace_id))
-        .and_where(Expr::col("token").is_in(keys))
-        .and_where(Expr::col("item_id").gt(after))
+        .from_subquery(postings, "posting_runs")
         .order_by("item_id", Order::Asc)
         .limit(limit as u64)
         .to_owned();
@@ -495,4 +597,98 @@ pub(super) async fn candidates(
             serde_json::from_slice(&body).map_err(|_| schema_error())
         })
         .collect()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::library::{
+        Library,
+        catalog::{
+            Record, WORK_TYPE,
+            search::{SearchPage, SearchRequest},
+        },
+    };
+    use std::sync::Arc;
+    use weft_core::service::Owner;
+
+    #[tokio::test]
+    async fn an_interrupted_build_repairs_rows_behind_the_cursor_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = format!("sqlite:{}", temp.path().join("search.sqlite").display());
+        let owner = Owner::open(&database).await.unwrap();
+        let library = Library::local(owner.clone(), "search-rebuild-checkpoint");
+        library.catalog().initialize().await.unwrap();
+        let mutations = (0..(INPUT_BATCH * BUILD_PAGES_PER_TURN + 32))
+            .map(|i| {
+                crate::library::catalog::record_mutation(
+                    format!("work-{i}"),
+                    Record {
+                        title: if i == 0 {
+                            "候选旧名".into()
+                        } else {
+                            format!("索引样本作业 {i}")
+                        },
+                        type_id: WORK_TYPE.into(),
+                        external_id: None,
+                        properties: Default::default(),
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let result = library
+            .apply("search-build-input".into(), None, mutations)
+            .await
+            .unwrap();
+        let touched = result.created_items.values().min().unwrap().clone();
+        let space = library.space();
+        let first = owner
+            .storage(move |store| Box::pin(async move { synchronize(store, &space, false).await }))
+            .await
+            .unwrap();
+        assert!(!first.ready());
+        assert!(
+            first
+                .building_after
+                .as_ref()
+                .is_some_and(|after| !after.is_empty() && after != FINISHED_SCAN)
+        );
+        library
+            .apply(
+                "search-mid-build-edit".into(),
+                None,
+                vec![ItemMutation::SetTitle {
+                    item: ItemRef::Id(touched.clone()),
+                    title: "断点后的唯一名称".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        owner.close().await.unwrap();
+        let owner = Owner::open(&database).await.unwrap();
+        let library = Library::local(Arc::clone(&owner), "search-rebuild-checkpoint");
+        let query = SearchRequest {
+            text: "断点后的唯一名称".into(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::default(),
+            after: String::new(),
+            limit: 20,
+        };
+        let result: SearchPage = library.catalog().search(query.clone()).await.unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].item_id, touched);
+        let space = library.space();
+        let final_state = owner
+            .storage(move |store| Box::pin(async move { state(store, &space).await }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(final_state.ready());
+        assert_eq!(first.rebuild_id(), final_state.rebuild_id());
+        assert!(final_state.version.change_head > first.version.change_head);
+        library.catalog().rebuild_search().await.unwrap();
+        assert_eq!(library.catalog().search(query).await.unwrap(), result);
+        owner.close().await.unwrap();
+    }
 }

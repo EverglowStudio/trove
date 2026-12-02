@@ -9,6 +9,7 @@ use crate::library::catalog::{
     facts::{PRESENTATION_FACTS, SOURCE_REL_PATH},
     projection::SUMMARY_PROPERTY,
 };
+use crate::library::views::date_layout::ASSIGNED_LEAF;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -554,6 +555,14 @@ impl Occurrences {
                     .or_default()
                     .insert(&work.item.id);
                 doc.push(SearchField::FileName, &binding.edge.name, &evidence);
+                if let Some(name) = binding
+                    .edge
+                    .properties
+                    .get(ASSIGNED_LEAF)
+                    .and_then(Value::as_str)
+                {
+                    doc.push(SearchField::FileName, name, &evidence);
+                }
                 push_presentation(doc, &binding.edge.properties, &evidence, true);
             }
         }
@@ -703,9 +712,20 @@ pub(super) async fn affected_by_edges(
     let mut authors = touched.clone();
     let mut artifacts = touched.clone();
     let mut paths = touched.clone();
+    for direction in [Incoming, Outgoing] {
+        tags.extend(targets(
+            &reader
+                .related(touched, TAG_ALIAS_RELATION, direction, &[TAG_TYPE])
+                .await?,
+        ));
+    }
     for (relation, direction, types, into) in [
-        (TAG_ALIAS_RELATION, Incoming, &[TAG_TYPE][..], &mut tags),
-        (TAG_ALIAS_RELATION, Outgoing, &[TAG_TYPE][..], &mut authors),
+        (
+            PERSON_IDENTITY_RELATION,
+            Outgoing,
+            &[PUBLIC_IDENTITY_TYPE][..],
+            &mut authors,
+        ),
         (
             WORK_ARTIFACT_RELATION,
             Outgoing,
@@ -718,19 +738,6 @@ pub(super) async fn affected_by_edges(
             &reader.related(touched, relation, direction, types).await?,
         ));
     }
-    // An alias node can occur on either side of the explicit assertion.
-    tags.append(&mut authors);
-    authors.clone_from(touched);
-    authors.extend(targets(
-        &reader
-            .related(
-                touched,
-                PERSON_IDENTITY_RELATION,
-                Outgoing,
-                &[PUBLIC_IDENTITY_TYPE],
-            )
-            .await?,
-    ));
     for (ids, relation, direction, types) in [
         (&tags, WORK_TAG_RELATION, Incoming, &[WORK_TYPE][..]),
         (&authors, AUTHORED_RELATION, Outgoing, &[WORK_TYPE][..]),
