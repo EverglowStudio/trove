@@ -294,8 +294,6 @@ impl Placement {
                 .transpose()?
                 .unwrap_or((folder, logical_name));
             date_layout::historical_work_name(day, &self.provider, key, folder, leaf).map(Some)
-        } else if let (Some(group), Some(layout)) = (&self.creator_group, &self.adaptive_layout) {
-            date_layout::historical_creator_coordinates(&self.logical, group, layout, destination)
         } else if let [day, kind @ ("video" | "other"), leaf] = components.as_slice() {
             let managed = destination
                 .map(|dest| {
@@ -310,6 +308,25 @@ impl Placement {
                 .transpose()?
                 .unwrap_or(leaf);
             date_layout::historical_flat_name(day, kind, managed).map(Some)
+        } else if let (Some(group), Some(layout)) = (&self.creator_group, &self.adaptive_layout)
+            && let Some(placement) = date_layout::historical_creator_coordinates(
+                &self.logical,
+                group,
+                layout,
+                destination,
+            )
+            .map_err(|_| Failure("source_date_path"))?
+        {
+            Ok(Some(placement))
+        } else if self.type_group == "other"
+            && let Some(registered) = destination
+        {
+            date_layout::historical_other_coordinates(
+                &self.day,
+                &self.provider,
+                &self.logical,
+                registered,
+            )
         } else if self.type_group == "video"
             && components.get(2) == Some(&self.provider.as_str())
             && destination.is_some_and(|path| path.split('/').count() == 6)

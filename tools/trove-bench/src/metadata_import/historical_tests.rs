@@ -73,7 +73,7 @@ async fn historical_date_fixture() {
             "2026-06-02/video/st.group flat.mp4",
             "2026-06-02/video/st.group flat.mp4",
             "flat.mp4",
-            None,
+            Some("2026-06-02/video"),
         ),
         (
             4,
@@ -92,6 +92,24 @@ async fn historical_date_fixture() {
             "2026-06-02/other/actual work/cover.png",
             "original-cover.png",
             None,
+        ),
+        (
+            6,
+            "stream",
+            "other",
+            "2026-06-02/other/stream/Collection/old-name.jpg",
+            "2026-06-02/other/stream/Collection/exact-name.jpg",
+            "source-original-six.jpg",
+            Some("2026-06-02/other"),
+        ),
+        (
+            7,
+            "stream",
+            "other",
+            "2026-06-02/other/stream/Collection/Work/file.jpg",
+            "2026-06-02/other/stream/Collection/Work/file__12345678.jpg",
+            "source-original-seven.jpg",
+            Some("2026-06-02/other"),
         ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {

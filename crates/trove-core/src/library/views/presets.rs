@@ -13,7 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 4;
+const DATE_TYPE_VIEW_VERSION: u32 = 5;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -643,6 +643,38 @@ fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
     ]
 }
 
+fn historical_other_branch() -> Branch {
+    Branch {
+        id: "historical-other".into(),
+        label: "historical-other".into(),
+        predicate: date_layout::present(date_layout::HISTORICAL_OTHER_COLLECTION),
+        date_sources: Vec::new(),
+        next: scalar_group(
+            "date_type:other:historical:source",
+            SOURCE_PROVIDER,
+            scalar_group(
+                "date_type:other:historical:collection",
+                date_layout::HISTORICAL_OTHER_COLLECTION,
+                node(
+                    "date_type:other:historical:work",
+                    Operation::OptionalLevel {
+                        key: Grouping::Property {
+                            source: DateSourceSelector::Unit,
+                            path: vec![date_layout::HISTORICAL_OTHER_WORK.into()],
+                        },
+                        next: Box::new(date_type_files(
+                            "date_type:other:historical:files",
+                            vec![NameToken::DateLeaf {
+                                layout: date_layout::DateLeaf::FlatFile,
+                            }],
+                        )),
+                    },
+                ),
+            ),
+        ),
+    }
+}
+
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
     let work_providers = |keep_videos_flat| {
         providers
@@ -706,7 +738,8 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             })
             .collect(),
     );
-    let mut other_branches = date_creator_branches(providers, "other");
+    let mut other_branches = vec![historical_other_branch()];
+    other_branches.extend(date_creator_branches(providers, "other"));
     if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
         other_branches.push(Branch {
             id: "work".into(),

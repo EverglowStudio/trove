@@ -21,6 +21,8 @@ pub(crate) const WORK_FOLDER: &str = "trove:date_work_folder";
 pub(super) const CREATOR: &str = "trove:date_creator";
 pub(super) const ASSET: &str = "trove:date_asset";
 pub(super) const HISTORICAL_VIDEO_CHANNEL: &str = "trove:date_video_channel";
+pub(super) const HISTORICAL_OTHER_COLLECTION: &str = "trove:date_other_collection";
+pub(super) const HISTORICAL_OTHER_WORK: &str = "trove:date_other_work";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +71,19 @@ pub(super) fn schema() -> SchemaSet {
         .into_iter()
         .chain(DateLeaf::COORDINATES.map(|kind| kind.property()))
     {
+        set.property(
+            name,
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            true,
+        );
+    }
+    set
+}
+
+pub(super) fn historical_other_schema() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:date_layout:historical_other:v1");
+    for name in [HISTORICAL_OTHER_COLLECTION, HISTORICAL_OTHER_WORK] {
         set.property(
             name,
             ItemSchemaValueType::String,
@@ -265,6 +280,60 @@ pub fn historical_flat_name(
         [(NAME_CLAIM.into(), claim.into())].into(),
         assigned_leaf(leaf),
     ))
+}
+
+/// Preserve a source-owned, registered attachment path under its original
+/// collection and optional work. The importer verifies the exact file binding
+/// before supplying the logical edge and the managed destination.
+pub fn historical_other_coordinates(
+    day: &str,
+    source: &str,
+    logical: &str,
+    registered: &str,
+) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
+    let logical = path_components(logical)?;
+    if !matches!(logical.len(), 5 | 6)
+        || logical[0] != day
+        || logical[1] != "other"
+        || logical[2] != source
+    {
+        return Ok(None);
+    }
+    let destination = path_components(registered)?;
+    if destination.len() != logical.len() + 1
+        || destination[0] != "date-type"
+        || destination[1..4] != logical[..3]
+    {
+        return Err(plan::invalid(
+            "historical attachment output has a different source",
+        ));
+    }
+    let collection = group_component(&destination[4])?;
+    let mut parent = format!(
+        "{day}/other/{}/{}",
+        readable_names::component(source)?,
+        readable_names::component(&collection)?,
+    );
+    let mut artifact =
+        ItemProperties::from([(HISTORICAL_OTHER_COLLECTION.into(), collection.into())]);
+    let leaf = match &destination[5..] {
+        [leaf] => leaf,
+        [work, leaf] => {
+            let work = group_component(work)?;
+            parent.push('/');
+            parent.push_str(&readable_names::component(&work)?);
+            artifact.insert(HISTORICAL_OTHER_WORK.into(), work.into());
+            leaf
+        }
+        _ => {
+            return Err(plan::invalid(
+                "invalid registered historical attachment depth",
+            ));
+        }
+    };
+    let leaf = file_names::component(leaf)?;
+    artifact.insert(NAME_CLAIM.into(), name_claim(&parent, &leaf).into());
+    Ok(Some((artifact, assigned_leaf(leaf))))
 }
 
 pub(crate) fn assigned_leaf(leaf: String) -> ItemProperties {
