@@ -138,7 +138,7 @@ async fn real_nas_maintenance_yields_to_ingest_and_drains_cancel() {
     drop(parked);
 
     plan.id = Uuid::now_v7();
-    fs::remove_file(source.join("1.bin")).unwrap();
+    fs::remove_file(history_object(&source, &first.hash)).unwrap();
     let failed = trigger_plan(&control, plan).await;
     let failed = eventually(|| async {
         let run = get(&control, failed.id).await;

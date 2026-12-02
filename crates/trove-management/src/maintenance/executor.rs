@@ -1,4 +1,9 @@
-use super::{history::Frozen, inspect, state::ActiveRun, *};
+use super::{
+    history::{Checkpoint, Frozen},
+    inspect,
+    state::ActiveRun,
+    *,
+};
 use crate::{Failure, Management, recently_deleted::reclamation::ReclamationState, runtime::owned};
 use std::{
     collections::BTreeMap,
@@ -13,6 +18,7 @@ use weft_core::{
 };
 
 type Inputs = BTreeMap<(Uuid, String), Arc<Frozen>>;
+type StepOutput = (Progress, Vec<ReportEntry>, Option<Checkpoint>);
 const TICK: Duration = Duration::from_millis(200);
 const PRESSURE_SAMPLE: Duration = Duration::from_millis(25);
 
@@ -112,7 +118,7 @@ impl Management {
                 }
                 let mut tick = tokio::time::interval(PRESSURE_SAMPLE);
                 loop {
-                    if run.state.terminal() {
+                    if run.state.terminal() && !self.maintenance_io_active(run_id) {
                         return Ok(Reply::Run(run));
                     }
                     tokio::select! { biased;
@@ -126,13 +132,16 @@ impl Management {
     }
 
     fn observe_run(&self, mut run: Run) -> Reply {
-        run.active_io = self
-            .maintenance_io
+        run.active_io = self.maintenance_io_active(run.id);
+        Reply::Run(run)
+    }
+
+    fn maintenance_io_active(&self, run_id: Uuid) -> bool {
+        self.maintenance_io
             .lock()
             .expect("maintenance I/O")
             .as_ref()
-            .is_some_and(|(id, _)| *id == run.id);
-        Reply::Run(run)
+            .is_some_and(|(id, _)| *id == run_id)
     }
 
     async fn maintenance_tick(&self, stop: &HostStop, inputs: &mut Inputs) -> Result<()> {
@@ -265,6 +274,7 @@ impl Management {
             return Ok(true);
         }
         let mut entries = Vec::new();
+        let mut checkpoint = None;
         let original = next.steps[index].clone();
         let mut timing = RunMetrics::default();
         let outcome = Box::pin(self.maintenance_step(
@@ -284,9 +294,10 @@ impl Management {
             .saturating_add(timing.yielded_batches);
         next.metrics.max_yield_micros = next.metrics.max_yield_micros.max(timing.max_yield_micros);
         match outcome {
-            Ok((progress, findings)) => {
+            Ok((progress, findings, history_checkpoint)) => {
                 next.steps[index] = progress;
                 entries = findings;
+                checkpoint = history_checkpoint;
             }
             Err(StepError::Wait(wait)) => {
                 next.steps[index] = original;
@@ -310,9 +321,21 @@ impl Management {
         if next.state.terminal() || next.steps[index].completed {
             inputs.remove(&(next.id, step.id.clone()));
         }
+        let _checkpoint_io = checkpoint
+            .as_ref()
+            .map(|_| self.occupy_maintenance_io(next.id, CancellationToken::new()))
+            .transpose()?;
         self.store
             .advance_maintenance(run, next, entries, now()?)
             .await?;
+        if let Some(checkpoint) = checkpoint {
+            tokio::task::spawn_blocking(move || checkpoint.publish())
+                .await?
+                .map_err(|error| match error {
+                    FileError::Io(error) => error.into(),
+                    _ => Error::Evidence("history shared cursor publication refused"),
+                })?;
+        }
         Ok(true)
     }
 
@@ -325,7 +348,7 @@ impl Management {
         stop: &HostStop,
         inputs: &mut Inputs,
         timing: &mut RunMetrics,
-    ) -> std::result::Result<(Progress, Vec<ReportEntry>), StepError> {
+    ) -> std::result::Result<StepOutput, StepError> {
         let mut progress = run.steps[index].clone();
         match &plan.steps[index].action {
             Operation::ReclaimExpired => {
@@ -346,7 +369,7 @@ impl Management {
                     .await?
                 else {
                     progress.completed = true;
-                    return Ok((progress, Vec::new()));
+                    return Ok((progress, Vec::new(), None));
                 };
                 let store = files.clone();
                 let id = candidate.id().to_string();
@@ -395,7 +418,7 @@ impl Management {
                     input: receipt.deletion_revision.to_string(),
                     reason: receipt.reason.map(|reason| reason.code().into()),
                 };
-                Ok((progress, vec![entry]))
+                Ok((progress, vec![entry], None))
             }
             Operation::InspectCas => {
                 let library = self.store.library(&plan.workspace_id)?;
@@ -468,7 +491,7 @@ impl Management {
                         progress.completed = true;
                     }
                 }
-                Ok((progress, verified.entries))
+                Ok((progress, verified.entries, None))
             }
             operation @ Operation::AdoptHistory { sha256, .. } => {
                 let key = (run.id, progress.id.clone());
@@ -495,7 +518,7 @@ impl Management {
                             .map_err(StepError::from_file)
                     })
                     .await?;
-                Ok((result.progress, result.entries))
+                Ok((result.progress, result.entries, result.checkpoint))
             }
         }
     }
@@ -553,14 +576,7 @@ impl Management {
             return Err(StepError::Wait(Wait::OutsideWindow));
         }
         let token = CancellationToken::new();
-        {
-            let mut slot = self.maintenance_io.lock().expect("maintenance I/O");
-            if slot.is_some() {
-                return Err(Error::Conflict.into());
-            }
-            *slot = Some((id, token.clone()));
-        }
-        let _clear = ClearIo(&self.maintenance_io);
+        let _clear = self.occupy_maintenance_io(id, token.clone())?;
         if stop.is_cancelled() || self.store.maintenance_cancel_requested(id).await? {
             return Err(StepError::Wait(Wait::ObservationUnavailable));
         }
@@ -600,6 +616,15 @@ impl Management {
                 }
             }
         }
+    }
+
+    fn occupy_maintenance_io(&self, id: Uuid, token: CancellationToken) -> Result<ClearIo<'_>> {
+        let mut slot = self.maintenance_io.lock().expect("maintenance I/O");
+        if slot.is_some() {
+            return Err(Error::Conflict);
+        }
+        *slot = Some((id, token));
+        Ok(ClearIo(&self.maintenance_io))
     }
 }
 
