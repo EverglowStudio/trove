@@ -17,7 +17,8 @@ use weft_core::{items::LocalFileStatus, service::Owner};
 use weft_file_cache::{FileCache, ReadPeer};
 
 const PLUGIN: &str = "management-fixture";
-const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
+pub(super) const CONTENT: &[u8] =
+    b"real provider fixture bytes through Connect, disk, CAS and Item";
 
 pub(super) async fn register(nas: &NasHost, root: &Path) -> UnixListener {
     let rpc = rpc::connect(&nas.endpoints().unwrap().management_socket)
@@ -55,7 +56,11 @@ pub(super) async fn register(nas: &NasHost, root: &Path) -> UnixListener {
     listener
 }
 
-async fn subscribe(rpc: &rpc::UnixClient, node: &str, workspace: &str) -> SubscriptionKey {
+async fn prepare(
+    rpc: &rpc::UnixClient,
+    node: &str,
+    workspace: &str,
+) -> (SubscriptionKey, SubscriptionConfig) {
     let account = id();
     rpc.mutate(Mutation {
         command_id: id(),
@@ -125,15 +130,7 @@ async fn subscribe(rpc: &rpc::UnixClient, node: &str, workspace: &str) -> Subscr
     .await
     .unwrap();
     draft.config.enabled = true;
-    rpc.update_subscription(UpdateSubscriptionRequest {
-        key: Some(key.clone()).into(),
-        command_id: id(),
-        config_json: serde_json::to_vec(&draft.config).unwrap(),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    key
+    (key, draft.config)
 }
 
 pub(super) async fn observe(
@@ -144,14 +141,31 @@ pub(super) async fn observe(
     peer: &ReadPeer,
     root: &Path,
     events: UnixListener,
+    finder_folder: Option<&Path>,
 ) {
     let workspace = replica.space().workspace_id;
     let library = Library::local(nas.owner(), &workspace);
     let rpc = rpc::connect(&nas.endpoints().unwrap().management_socket)
         .await
         .unwrap();
+    let (key, config) = prepare(&rpc, nas.owner().identity(), &workspace).await;
+    let mut finder = match finder_folder {
+        Some(folder) => Some(
+            super::finder::Observer::open(root, folder, nas, &key)
+                .await
+                .unwrap(),
+        ),
+        None => None,
+    };
     let started = std::time::Instant::now();
-    let key = subscribe(&rpc, nas.owner().identity(), &workspace).await;
+    rpc.update_subscription(UpdateSubscriptionRequest {
+        key: Some(key.clone()).into(),
+        command_id: id(),
+        config_json: serde_json::to_vec(&config).unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let mut held = BTreeMap::new();
     for _ in 0..2 {
         let (mut stream, _) = tokio::time::timeout(WAIT, events.accept())
@@ -248,6 +262,9 @@ pub(super) async fn observe(
             job.published_files,
             started.elapsed().as_millis()
         );
+        if let Some(finder) = finder.as_mut() {
+            finder.sample(index, &command).await.unwrap();
+        }
         held.remove(&gate).unwrap().write_u8(b'+').await.unwrap();
     }
     let run = tokio::time::timeout(WAIT, async {

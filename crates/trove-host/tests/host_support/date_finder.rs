@@ -1,0 +1,232 @@
+//! Signed daily daemon startup and same-window evidence on a disposable replica.
+#[path = "../daemon_views/support.rs"]
+mod process;
+
+use super::{NasHost, id, subscription::CONTENT};
+use process::{Daemon, check, guarded, successful_exit, unmounted};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::{Child, Command};
+use trove_host::{Error, Result};
+use trove_management::api::SubscriptionKey;
+
+pub(super) struct Volume {
+    run: PathBuf,
+    mapping: PathBuf,
+    workspace: String,
+    root_item: String,
+    view: String,
+    mount_id: String,
+}
+
+impl Volume {
+    pub(super) async fn new(
+        mapping: &Path,
+        workspace: &str,
+        root_item: &str,
+        view: &str,
+    ) -> Result<Self> {
+        let base = std::env::var_os("TROVE_DAEMON_VIEW_RUN_ROOT")
+            .ok_or(Error::Invalid("signed volume needs its private run root"))?;
+        let run = tempfile::Builder::new()
+            .prefix("date-")
+            .tempdir_in(fs::canonicalize(base)?)?
+            .keep();
+        fs::create_dir(run.join("mount"))?;
+        fs::create_dir(run.join("native"))?;
+        let init = Command::new(env!("CARGO_BIN_EXE_trove-daemon"))
+            .arg("--data-root")
+            .arg(run.join("library"))
+            .arg("init")
+            .output()
+            .await?;
+        check(
+            init.status.success(),
+            "could not initialize isolated mount replica",
+        )?;
+        Ok(Self {
+            run,
+            mapping: mapping.into(),
+            workspace: workspace.into(),
+            root_item: root_item.into(),
+            view: view.into(),
+            mount_id: id(),
+        })
+    }
+
+    pub(super) async fn mounted(
+        &self,
+        initialize: bool,
+        probe: impl AsyncFnOnce(&Path) -> Result<()>,
+    ) -> Result<String> {
+        let mount = self.run.join("mount");
+        let phase = if initialize { "mount-init" } else { "mount" };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_trove-daemon"));
+        command
+            .arg("--data-root")
+            .arg(self.run.join("library"))
+            .args(["--log-filter", "off", phase])
+            .arg("--mount-id")
+            .arg(&self.mount_id)
+            .arg("--mount-path")
+            .arg(&mount)
+            .arg("--workspace-id")
+            .arg(&self.workspace)
+            .arg("--root-item-id")
+            .arg(&self.root_item)
+            .arg("--remote-read-config")
+            .arg(&self.mapping)
+            .arg("--sync-metadata")
+            .arg("--view")
+            .arg(format!("{}=date-type", self.view))
+            .args(["--volume-name", "Trove date test", "--uid"])
+            .arg(nix::unistd::geteuid().to_string())
+            .arg("--gid")
+            .arg(nix::unistd::getegid().to_string())
+            .env("TROVE_BROWSER_NATIVE_DIR", self.run.join("native"));
+        let mut daemon = Daemon::spawn(command, &self.run, phase).await?;
+        let observed = guarded(async {
+            let startup = daemon.ready().await?;
+            check(
+                startup["mount_id"] == self.mount_id && startup["mount_path"] == json!(mount),
+                "unexpected startup identity",
+            )?;
+            let session = startup["mount_session"]
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .ok_or(Error::Invalid("missing signed mount session"))?
+                .to_string();
+            check(
+                nix::sys::statfs::statfs(&mount)
+                    .is_ok_and(|s| s.filesystem_type_name() == "weftfs"),
+                "expected a signed weftfs mount",
+            )?;
+            probe(&mount).await?;
+            Ok((startup, session))
+        })
+        .await;
+        let stopped = daemon.stop("-TERM").await.and_then(|output| {
+            successful_exit(&output, observed.as_ref().ok().map(|(startup, _)| startup))
+        });
+        let detached = unmounted(&self.run, &mount, phase).await;
+        Error::combine(observed, Error::combine(stopped, detached)).map(|(_, session)| session)
+    }
+}
+
+pub(super) struct Observer {
+    child: Child,
+    events: PathBuf,
+    window: u64,
+}
+
+impl Observer {
+    pub(super) async fn open(
+        root: &Path,
+        folder: &Path,
+        nas: &NasHost,
+        key: &SubscriptionKey,
+    ) -> Result<Self> {
+        let tool = std::env::var_os("TROVE_TEST_FINDER_PROBE")
+            .ok_or(Error::Invalid("Finder probe required"))?;
+        let cli = std::env::var_os("TROVE_TEST_MANAGEMENT_CLI")
+            .ok_or(Error::Invalid("management CLI required"))?;
+        let targets = ["file-z", "file-a"].map(|source| {
+            json!({
+                "name":format!("fx.Sample room {source}.bin"), "offset":0, "size":CONTENT.len(),
+                "length":CONTENT.len(), "sha256":format!("{:x}", Sha256::digest(CONTENT)),
+            })
+        });
+        let spec = root.join("finder.json");
+        let events = root.join("finder-events.jsonl");
+        let endpoints = nas
+            .endpoints()
+            .ok_or(Error::Invalid("NAS endpoints missing"))?;
+        super::support::write(
+            &spec,
+            &serde_json::to_vec(&json!({
+                "trove":PathBuf::from(cli), "socket":endpoints.management_socket,
+                "workspace":key.workspace_id, "subscription":key.item_id, "targets":targets,
+            }))
+            .map_err(|_| Error::Invalid("invalid Finder sample"))?,
+        );
+        let child = Command::new("python3")
+            .arg(tool)
+            .arg(folder)
+            .arg(spec)
+            .arg(&events)
+            .args(["--timeout", "90"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut observer = Self {
+            child,
+            events,
+            window: 0,
+        };
+        let ready = observer.event("ready", None).await?;
+        observer.window = ready["window_id"]
+            .as_u64()
+            .ok_or(Error::Invalid("missing Finder window ID"))?;
+        Ok(observer)
+    }
+
+    async fn event(&mut self, name: &str, index: Option<usize>) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(100), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                poll.tick().await;
+                let exited = self.child.try_wait()?.is_some();
+                let text = match fs::read_to_string(&self.events) {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                for line in text.lines() {
+                    if let Ok(event) = serde_json::from_str::<Value>(line)
+                        && event["event"] == name
+                        && index.is_none_or(|i| event["index"] == i)
+                    {
+                        return Ok(event);
+                    }
+                }
+                check(!exited, "Finder observer exited before the required event")?;
+            }
+        })
+        .await
+        .map_err(|_| Error::Invalid("timed out waiting for the Finder window"))?
+    }
+
+    pub(super) async fn sample(&mut self, index: usize, command: &str) -> Result<()> {
+        let sample = self.event("sample", Some(index)).await?;
+        let read = &sample["read"];
+        check(
+            sample["window_id"] == self.window
+                && read["status"] == "read"
+                && read["command_id"] == command
+                && read["published_files"] == index + 1,
+            "Finder did not read the committed target during the same job",
+        )?;
+        eprintln!(
+            "signed Finder window {} observed member {} at {} s, verified {} bytes with {}/3 published",
+            self.window,
+            index + 1,
+            sample["visible_at_s"],
+            read["length"],
+            index + 1
+        );
+        if index == 1 {
+            let finished = self.event("finished", None).await?;
+            check(
+                finished["status"] == "observed" && self.child.wait().await?.success(),
+                "Finder observation failed",
+            )?;
+        }
+        Ok(())
+    }
+}

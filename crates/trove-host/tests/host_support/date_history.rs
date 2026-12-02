@@ -1,4 +1,6 @@
 //! Frozen SQLite source -> existing NAS workspace -> same saved date View on Mac.
+#[path = "date_finder.rs"]
+mod finder;
 #[path = "date_subscription.rs"]
 mod subscription;
 use super::{
@@ -240,6 +242,16 @@ pub(super) async fn imported_day(owner: &Owner, library: &Library, file_id: &str
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable PG, the metadata_import product/candidate fixture, management SDK fixture and local-import provider"]
 async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() {
+    Box::pin(round_trip(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the signed weftfs test window, an unlocked Finder, a disposable PG and the Finder observation tool"]
+async fn signed_date_volume_displays_and_reads_two_subscribed_files_before_completion() {
+    Box::pin(round_trip(true)).await;
+}
+
+async fn round_trip(signed: bool) {
     const OLD: &[u8] = b"frozen historical bytes";
     const NEW: &[u8] = b"new local-import bytes";
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -369,16 +381,49 @@ async fn a_frozen_file_and_new_ingest_share_one_saved_date_view_on_a_cold_mac() 
         file_at_date(&replica, &view, "2026-06-02", historical_file).await,
         old
     );
-    subscription::observe(
-        &nas,
-        &replica,
-        &local_owner,
-        &view,
-        peer.volume.read_peer(),
-        root,
-        events,
-    )
-    .await;
+    let observe = async |folder: Option<&Path>| {
+        subscription::observe(
+            &nas,
+            &replica,
+            &local_owner,
+            &view,
+            peer.volume.read_peer(),
+            root,
+            events,
+            folder,
+        )
+        .await;
+    };
+    if signed {
+        let volume = finder::Volume::new(&mapping, workspace, &mount_root, &view)
+            .await
+            .unwrap();
+        let names = ["fx.Sample room file-z.bin", "fx.Sample room file-a.bin"];
+        let session = volume
+            .mounted(true, async |mounted| {
+                let folder = mounted.join("date-type").join(&day).join("other");
+                observe(Some(&folder)).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reopened = volume
+            .mounted(false, async |mounted| {
+                let folder = mounted.join("date-type").join(&day).join("other");
+                for name in names {
+                    assert_eq!(
+                        tokio::fs::read(folder.join(name)).await?,
+                        subscription::CONTENT
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_ne!(session, reopened);
+    } else {
+        observe(None).await;
+    }
     cache.close().await.unwrap();
     session.close().await.unwrap();
     mac.close().await.unwrap();
