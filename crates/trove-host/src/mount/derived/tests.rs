@@ -162,6 +162,7 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
     reopened.close().await.unwrap();
 }
 
+mod generation;
 mod managed_trash;
 mod paging;
 mod refresh_scope;
@@ -384,7 +385,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
         .complete_derived(&mount, binding, &binding.plan)
         .await
         .unwrap();
-    let published = refresh_scope::install_generation(&catalog, ready, None).await;
+    let published = generation::install_generation(&catalog, ready, None).await;
     let entries = published_names(&catalog, &mount, published.occurrence_id, &expected).await;
     let first = ns.page(binding, root, "", 128).await.unwrap();
     library

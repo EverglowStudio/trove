@@ -13,6 +13,9 @@ mod layout;
 #[cfg(target_os = "macos")]
 #[path = "host_support/mount_sync.rs"]
 mod mount_sync;
+#[cfg(target_os = "macos")]
+#[path = "host_support/mount_trash.rs"]
+mod mount_trash;
 #[path = "../src/bin/trove-nas-mount/pair.rs"]
 mod pair;
 #[cfg(target_os = "macos")]

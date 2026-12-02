@@ -462,114 +462,6 @@ fn source_tree_view(
     (registry, def)
 }
 
-pub(super) async fn install_generation(
-    catalog: &weft_mount_catalog::CatalogStore,
-    next: weft_mount_catalog::GenerationRootRef,
-    expected: Option<EntryStamp>,
-) -> weft_mount_catalog::Entry {
-    use weft_mount_catalog::{
-        EntryKind, GenerationExecution, GenerationStep, GenerationSwitch, PublicationCallback,
-    };
-    let mount = &next.mount_id;
-    let operation = uuid::Uuid::now_v7().to_string();
-    let publication = catalog
-        .prepare_generation_switch(&GenerationSwitch {
-            operation_id: operation.clone(),
-            next: next.clone(),
-            expected,
-        })
-        .await
-        .unwrap();
-    let stage = catalog.staging(mount, &operation).await.unwrap().unwrap();
-    let temp = &stage.temporary;
-    let (source, destination_parent, destination_name) =
-        if let Some(previous) = &publication.previous {
-            (previous, temp.parent, temp.name.clone())
-        } else {
-            catalog
-                .publication_callback(
-                    mount,
-                    &operation,
-                    &PublicationCallback::Create {
-                        parent: temp.parent,
-                        name: temp.name.clone(),
-                        kind: EntryKind::Directory,
-                        link_target: None,
-                    },
-                )
-                .await
-                .unwrap();
-            (temp, next.parent, next.name.clone())
-        };
-    let rename = PublicationCallback::Rename {
-        file_id: source.file_id,
-        native_incarnation: source.native_incarnation,
-        source_parent: source.parent,
-        source_name: source.name.clone(),
-        destination_parent,
-        destination_name,
-        over_file_id: None,
-        over_native_incarnation: None,
-    };
-    let session = uuid::Uuid::now_v7().to_string();
-    catalog
-        .generation_issued(
-            mount,
-            &operation,
-            &GenerationStep {
-                session_id: session.clone(),
-                step: 2,
-                callback: rename.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .publication_callback(mount, &operation, &rename)
-        .await
-        .unwrap();
-    catalog
-        .generation_executed(
-            mount,
-            &operation,
-            &GenerationExecution {
-                session_id: session.clone(),
-                step: 2,
-                syscall_started_ns: 1,
-                syscall_returned_ns: 3,
-                callbacks_drained_ns: 4,
-            },
-        )
-        .await
-        .unwrap();
-    let step = if let Some(previous) = publication.previous {
-        catalog
-            .publication_callback(
-                mount,
-                &operation,
-                &PublicationCallback::Remove {
-                    file_id: previous.file_id,
-                    native_incarnation: previous.native_incarnation,
-                    parent: temp.parent,
-                    name: temp.name.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        3
-    } else {
-        2
-    };
-    catalog
-        .settle_generation(mount, &operation, &session, step)
-        .await
-        .unwrap();
-    catalog
-        .lookup(mount, next.parent, &next.name)
-        .await
-        .unwrap()
-}
-
 async fn materialized_files(
     catalog: &weft_mount_catalog::CatalogStore,
     mount_id: &str,
@@ -756,7 +648,7 @@ async fn source_tree_non_local_step_predicate_forces_full_refresh_and_drops_stal
         plan: saved_plan(&plan, &plan.root).unwrap(),
     };
     let initial_root = mount.prepare_derived(request.clone()).await.unwrap();
-    let published = install_generation(&catalog, initial_root, None).await;
+    let published = generation::install_generation(&catalog, initial_root, None).await;
     assert_eq!(
         materialized_files(&catalog, &mount_id, published.occurrence_id).await,
         vec!["N/old.bin", "N/stay.bin"]
@@ -829,7 +721,8 @@ async fn source_tree_non_local_step_predicate_forces_full_refresh_and_drops_stal
                 .unwrap()
         }
     };
-    let refreshed = install_generation(&catalog, refreshed_root, Some(published.stamp())).await;
+    let refreshed =
+        generation::install_generation(&catalog, refreshed_root, Some(published.stamp())).await;
     let actual = materialized_files(&catalog, &mount_id, refreshed.occurrence_id).await;
     let expected = fresh_query_files(&lib, &ns, registry, def).await;
     assert_eq!(expected, vec!["M/new.bin", "N/stay.bin"]);
@@ -951,7 +844,7 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
         plan: saved_plan(&local_plan, &local_plan.root).unwrap(),
     };
     let initial_root = mount.prepare_derived(request.clone()).await.unwrap();
-    let published = install_generation(&catalog, initial_root, None).await;
+    let published = generation::install_generation(&catalog, initial_root, None).await;
     let current = catalog
         .derived_generations(&mount_id)
         .await
@@ -1011,7 +904,8 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
         )
         .await
         .unwrap();
-    let refreshed = install_generation(&catalog, refreshed_root, Some(published.stamp())).await;
+    let refreshed =
+        generation::install_generation(&catalog, refreshed_root, Some(published.stamp())).await;
     let actual = materialized_files(&catalog, &mount_id, refreshed.occurrence_id).await;
     let expected = fresh_query_files(&lib, &ns, local_registry, local_def).await;
     assert_eq!(expected, vec!["M/new.bin", "N/old.bin", "N/stay.bin"]);

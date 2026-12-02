@@ -78,7 +78,7 @@ async fn merge_frozen_source(root: &Path, pg_file: &Path, historical_bytes: &Pat
     seed
 }
 
-async fn catch_up(owner: &Owner, library: &Library, target: ItemVersion) {
+pub(super) async fn catch_up(owner: &Owner, library: &Library, target: ItemVersion) {
     let mut changes = owner.changes();
     tokio::time::timeout(WAIT, async {
         loop {
@@ -154,7 +154,12 @@ async fn dated_files(library: &Library, view_id: &str, day: &str) -> Vec<ViewEnt
     page.entries
 }
 
-async fn file_at_date(library: &Library, view_id: &str, day: &str, file_id: &str) -> ViewEntry {
+pub(super) async fn file_at_date(
+    library: &Library,
+    view_id: &str,
+    day: &str,
+    file_id: &str,
+) -> ViewEntry {
     let mut matches = dated_files(library, view_id, day)
         .await
         .into_iter()
@@ -190,7 +195,7 @@ async fn read_entry(cache: &FileCache, peer: &ReadPeer, entry: &ViewEntry, expec
     reader.close().await.unwrap();
 }
 
-async fn imported_day(owner: &Owner, library: &Library, file_id: &str) -> String {
+pub(super) async fn imported_day(owner: &Owner, library: &Library, file_id: &str) -> String {
     let mut changes = owner.changes();
     let millis = tokio::time::timeout(WAIT, async {
         loop {

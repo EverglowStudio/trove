@@ -1,5 +1,5 @@
 use super::*;
-use crate::mount::{tests as mount_tests, trash::Authority};
+use crate::mount::tests as mount_tests;
 use trove_core::library::catalog::projection::{PublicationMetadata, PublishedFile};
 use trove_management::{
     api::{RecentlyDeletedPage, RestoreMemberRequest},
@@ -106,10 +106,7 @@ async fn selected_occurrence() {
         .created_items[saved::CREATED_VIEW]
         .clone();
     let plan = saved.open(view.clone()).await.unwrap();
-    let ns = Arc::new(Namespace::with_authority(
-        owner.clone(),
-        Some(Authority::Local(host.management())),
-    ));
+    let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
     options.derived_namespace = Some(ns.clone());
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -123,12 +120,9 @@ async fn selected_occurrence() {
         name: "date-type".into(),
         plan: saved_plan(&plan, &plan.root).unwrap(),
     };
-    let root = refresh_scope::install_generation(
-        &store,
-        mount.prepare_derived(request).await.unwrap(),
-        None,
-    )
-    .await;
+    let root =
+        generation::install_generation(&store, mount.prepare_derived(request).await.unwrap(), None)
+            .await;
     let mount_id = &config.mount_id;
     let day = store
         .lookup(mount_id, root.occurrence_id, "2026-06-02")

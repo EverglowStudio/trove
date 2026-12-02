@@ -145,6 +145,19 @@ impl Namespace {
         Self::with_authority(owner, None)
     }
 
+    /// Bind managed operations to the authority of the selected volume.
+    pub fn for_mount(
+        owner: Arc<Owner>,
+        management: Arc<trove_management::Management>,
+        remote: Option<&super::RemoteVolume>,
+    ) -> Self {
+        let authority = match remote {
+            Some(volume) => volume.authority(),
+            None => Some(Authority::Local(management)),
+        };
+        Self::with_authority(owner, authority)
+    }
+
     pub(super) fn with_authority(owner: Arc<Owner>, authority: Option<Authority>) -> Self {
         Self {
             owner,

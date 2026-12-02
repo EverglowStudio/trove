@@ -381,11 +381,7 @@ where
         // Register the product executor on the very same Owner for initial
         // publication and reopening saved derived generations.
         let mut options = config.options();
-        let authority = match &config.remote {
-            Some(remote) => remote.authority(),
-            None => Some(trash::Authority::Local(management)),
-        };
-        options.derived_namespace = Some(Arc::new(derived::Namespace::with_authority(files.owner(), authority)));
+        options.derived_namespace = Some(Arc::new(derived::Namespace::for_mount(files.owner(), management, config.remote.as_ref())));
         let mounted = if initialize {
             files.initialize_mount(options).await?
         } else {
