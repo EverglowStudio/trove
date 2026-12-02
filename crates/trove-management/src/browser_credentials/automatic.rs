@@ -254,21 +254,76 @@ fn pool_timeout(error: &crate::Error) -> bool {
     matches!(error, crate::Error::Database(db) if db.category() == weft_storage::DatabaseCategory::PoolTimeout)
 }
 
-// Only repeat reads of current state. The pool deadline still applies to each
-// acquisition. A busy catalog cannot terminate the observer or replay a write.
+fn sqlite_busy(error: &crate::Error) -> bool {
+    const SQLITE_BUSY: u32 = 5;
+    matches!(error, crate::Error::Database(db) if db.code().is_some_and(|code| {
+        code.backend() == weft_storage::DatabaseBackend::Sqlite
+            && code.value().parse::<u32>().is_ok_and(|extended| extended & 0xff == SQLITE_BUSY)
+    }))
+}
+
+// These snapshots read current state under the Management fence. A competing
+// SQLite catalog transaction can temporarily exhaust either wait budget.
 async fn read_when_available<T, F: Future<Output = crate::Result<T>>>(
     stop: &CancellationToken,
     read: impl Fn() -> F,
 ) -> crate::Result<Option<T>> {
     let mut result = read().await;
-    while result.as_ref().is_err_and(pool_timeout) {
+    while result
+        .as_ref()
+        .is_err_and(|error| pool_timeout(error) || sqlite_busy(error))
+    {
         result = tokio::select! {
             biased;
-            result = read() => result,
             _ = stop.cancelled() => return Ok(None),
+            result = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                read().await
+            } => result,
         };
     }
     result.map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, Database};
+    use weft_storage::Store;
+
+    #[tokio::test]
+    async fn busy_sqlite_snapshot_recovers_after_the_writer_releases_its_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", temp.path().join("library.sqlite").display());
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let management = crate::ManagementStore::open(&platform).await.unwrap();
+        platform
+            .connection()
+            .execute_unprepared("PRAGMA busy_timeout = 0")
+            .await
+            .unwrap();
+        let writer = Database::connect(&url).await.unwrap();
+        let lock = weft_storage::ledger::begin(&writer).await.unwrap();
+        let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let read = read_when_available(&stop, || async {
+            management
+                .browser_enrollment_snapshot()
+                .await
+                .inspect_err(|error| {
+                    attempted.send(error.database_code()).unwrap();
+                })
+        });
+        tokio::pin!(read);
+        tokio::select! {
+            code = attempts.recv() => assert_eq!(code.flatten().as_deref(), Some("5")),
+            _ = &mut read => panic!("a busy read terminated the observer"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the real lock did not block the snapshot"),
+        }
+        lock.rollback().await.unwrap();
+        assert!(read.await.unwrap().is_some());
+        writer.close().await.unwrap();
+    }
 }
 
 impl Worker {
