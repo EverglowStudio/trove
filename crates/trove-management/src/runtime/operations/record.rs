@@ -54,7 +54,10 @@ struct Record {
     fields: Map<String, Value>,
 }
 
-pub(super) fn project(line: &[u8]) -> Result<HostLogEntry> {
+pub(super) fn project(
+    line: &[u8],
+    diagnostics: Option<&crate::error::ProviderDiagnostics>,
+) -> Result<HostLogEntry> {
     let record: Record = serde_json::from_slice(line).map_err(|_| Error::LogCorrupt)?;
     let level = match record.level.as_str() {
         "TRACE" => LogLevel::Trace,
@@ -91,7 +94,7 @@ pub(super) fn project(line: &[u8]) -> Result<HostLogEntry> {
         entry.diagnostic_label = fields
             .get("diagnostic_label")
             .and_then(Value::as_str)
-            .and_then(crate::error::validate_diagnostic_label)
+            .and_then(|label| crate::error::validate_diagnostic_label(label, diagnostics))
             .map(str::to_owned);
         entry.job_id = uuid("job_id");
         entry.subscription_id = uuid("subscription_id");
@@ -124,10 +127,16 @@ mod tests {
     #[test]
     fn diagnostic_labels_require_a_management_event_and_a_known_static_value() {
         let project_label = |target: &str, label: &str| {
-            project(&serde_json::to_vec(&serde_json::json!({
+            project(
+                &serde_json::to_vec(&serde_json::json!({
                 "timestamp_ms":1, "level":"ERROR", "target":target,
                 "fields":{"diagnostic_label":label, "detail":"plugin.rpc/unavailable", "error":"plugin.rpc/internal"}
-            })).unwrap()).unwrap().diagnostic_label
+            }))
+                .unwrap(),
+                None,
+            )
+            .unwrap()
+            .diagnostic_label
         };
         for target in ["synthetic.provider", "trove::host", "weft.file_io"] {
             assert_eq!(project_label(target, "plugin.rpc/unavailable"), None);

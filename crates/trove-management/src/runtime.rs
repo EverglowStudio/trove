@@ -77,6 +77,10 @@ fn owned_with_job<T: Clone + Send + Sync + 'static>(
 ) -> Completion<T> {
     use tracing::instrument::WithSubscriber;
     let scope = job.as_ref().map(|(job, _)| job.clone());
+    let inherited_diagnostics = scope
+        .as_ref()
+        .and_then(|job| job.diagnostics.clone())
+        .or_else(operations::current_diagnostics);
     let retain = move |error: Error| {
         let job = job.clone();
         let first_failure = first_failure.clone();
@@ -113,8 +117,8 @@ fn owned_with_job<T: Clone + Send + Sync + 'static>(
             match scope {
                 Some(job) => operations::JOB_LOG.scope(job, work).await,
                 None => {
-                    operations::OPERATION_PROVIDER
-                        .scope(Default::default(), work)
+                    operations::OPERATION_SCOPE
+                        .scope(operations::OperationScope::new(inherited_diagnostics), work)
                         .await
                 }
             }
@@ -197,6 +201,7 @@ pub struct Management {
     pub(crate) routes: Option<Arc<RouteRuntime>>,
     pub(crate) logging: Arc<Logging>,
     plugins: RegisteredPlugins,
+    pub(crate) diagnostics: crate::error::ProviderDiagnostics,
     pub(crate) admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
     pub(crate) first_failure: Arc<Mutex<Option<Failure>>>,
@@ -256,6 +261,7 @@ impl Management {
             routes,
             logging,
             plugins: Default::default(),
+            diagnostics: Default::default(),
             admission: Mutex::new(Admission {
                 closed: false,
                 retentions: Default::default(),
@@ -312,10 +318,8 @@ impl Management {
             return Err(Error::Conflict);
         }
         let result = plugin_wire(&plugin);
-        crate::error::register_provider_diagnostics(
-            &result.plugin_id,
-            metadata.diagnostics.clone(),
-        );
+        self.diagnostics
+            .register(&result.plugin_id, metadata.diagnostics.clone());
         plugins.insert(
             result.plugin_id.clone(),
             RegisteredPlugin {
@@ -365,7 +369,7 @@ impl Management {
         {
             return Err(Error::Conflict);
         }
-        crate::error::register_provider_diagnostics(&id, metadata.diagnostics.clone());
+        self.diagnostics.register(&id, metadata.diagnostics.clone());
         plugins.insert(
             id.clone(),
             RegisteredPlugin {
@@ -377,7 +381,7 @@ impl Management {
         drop(plugins);
         if let Err(error) = self.activate_plugin(&id).await {
             self.plugins.lock().await.remove(&id);
-            crate::error::unregister_provider_diagnostics(&id);
+            self.diagnostics.unregister(&id);
             return Err(error);
         }
         Ok(())
@@ -395,7 +399,7 @@ impl Management {
         }
         let result = self.host.remove(id).await;
         plugins.remove(id);
-        crate::error::unregister_provider_diagnostics(id);
+        self.diagnostics.unregister(id);
         drop(plugins);
         // Removal changed the registry even when the original host close failed.
         // Wake its consumers after releasing registration, retaining both failures.

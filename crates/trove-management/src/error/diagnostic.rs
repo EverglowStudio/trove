@@ -4,35 +4,94 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt, io,
-    sync::{OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 use trove_core::library::views::ProviderDiagnosticRule;
 use weft_host_logging::diagnostic::{Diagnostic, Step as SharedStep};
 use weft_storage::{DatabaseCategory, DatabaseCode, DatabaseError};
 
-static PROVIDER_DIAGNOSTICS: OnceLock<RwLock<BTreeMap<String, Vec<ProviderDiagnosticRule>>>> =
-    OnceLock::new();
+#[derive(Clone, Default)]
+pub(crate) struct ProviderDiagnostics(Arc<RwLock<BTreeMap<String, Vec<ProviderDiagnosticRule>>>>);
 
-fn provider_diagnostics() -> &'static RwLock<BTreeMap<String, Vec<ProviderDiagnosticRule>>> {
-    PROVIDER_DIAGNOSTICS.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-pub(crate) fn register_provider_diagnostics(plugin_id: &str, rules: Vec<ProviderDiagnosticRule>) {
-    let mut map = provider_diagnostics()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if rules.is_empty() {
-        map.remove(plugin_id);
-    } else {
-        map.insert(plugin_id.to_owned(), rules);
+impl ProviderDiagnostics {
+    pub(crate) fn register(&self, plugin_id: &str, rules: Vec<ProviderDiagnosticRule>) {
+        let mut map = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if rules.is_empty() {
+            map.remove(plugin_id);
+        } else {
+            map.insert(plugin_id.to_owned(), rules);
+        }
     }
-}
 
-pub(crate) fn unregister_provider_diagnostics(plugin_id: &str) {
-    let mut map = provider_diagnostics()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.remove(plugin_id);
+    pub(crate) fn unregister(&self, plugin_id: &str) {
+        let mut map = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(plugin_id);
+    }
+
+    fn match_rule(
+        &self,
+        plugin_id: &str,
+        code: connectrpc::ErrorCode,
+        message: &str,
+    ) -> Option<Cause> {
+        let code_str = code.as_str();
+        let map = self
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for rule in map.get(plugin_id)? {
+            if rule.code != code_str {
+                continue;
+            }
+            if let Some(exact) = &rule.message_exact {
+                if message == exact {
+                    return Some(Cause::owned(rule.label.clone()));
+                }
+                continue;
+            }
+            if let Some(prefix) = &rule.message_prefix
+                && let Some(rest) = message.strip_prefix(prefix)
+            {
+                match rule.http_status.as_deref() {
+                    Some("5xx") => {
+                        if let [b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = rest.as_bytes() {
+                            return Some(Cause {
+                                http_status: Some(
+                                    500 + u16::from(*tens - b'0') * 10 + u16::from(*ones - b'0'),
+                                ),
+                                ..Cause::owned(rule.label.clone())
+                            });
+                        }
+                    }
+                    Some("any") => {
+                        if matches!(rest.as_bytes(), [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) {
+                            return Some(Cause::owned(rule.label.clone()));
+                        }
+                    }
+                    None => {
+                        return Some(Cause::owned(rule.label.clone()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn validates_label(&self, label: &str) -> bool {
+        let registry = self.0.read().unwrap_or_else(|e| e.into_inner());
+        registry.values().flatten().any(|rule| {
+            rule.label == label
+                || rule.http_status.as_deref() == Some("5xx")
+                    && known_http_label(label, &rule.label)
+        })
+    }
 }
 
 fn label_syntax(label: &str) -> bool {
@@ -79,7 +138,10 @@ fn known_http_label(label: &str, prefix: &str) -> bool {
         .is_some_and(|s| matches!(s.as_bytes(), [b'_', b'5', b'0'..=b'9', b'0'..=b'9']))
 }
 
-pub(crate) fn validate_diagnostic_label(label: &str) -> Option<&str> {
+pub(crate) fn validate_diagnostic_label<'a>(
+    label: &'a str,
+    diagnostics: Option<&ProviderDiagnostics>,
+) -> Option<&'a str> {
     if !label_syntax(label) {
         return None;
     }
@@ -121,17 +183,8 @@ pub(crate) fn validate_diagnostic_label(label: &str) -> Option<&str> {
     }) {
         return Some(label);
     }
-    let registry = provider_diagnostics()
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    registry
-        .values()
-        .flatten()
-        .any(|rule| {
-            rule.label == label
-                || rule.http_status.as_deref() == Some("5xx")
-                    && known_http_label(label, &rule.label)
-        })
+    diagnostics
+        .is_some_and(|registry| registry.validates_label(label))
         .then_some(label)
 }
 
@@ -174,12 +227,17 @@ impl Cause {
         }
     }
 
-    fn plugin_rpc(error: &weft_plugin_sdk::ConnectError, plugin_id: Option<&str>) -> Self {
+    fn plugin_rpc(
+        error: &weft_plugin_sdk::ConnectError,
+        plugin_id: Option<&str>,
+        diagnostics: Option<&ProviderDiagnostics>,
+    ) -> Self {
         if let Some(id) = plugin_id
+            && let Some(registry) = diagnostics
             && let Some(matched) = error
                 .message
                 .as_deref()
-                .and_then(|text| match_registered_rule(id, error.code, text))
+                .and_then(|text| registry.match_rule(id, error.code, text))
         {
             return matched;
         }
@@ -270,54 +328,6 @@ impl Cause {
     }
 }
 
-fn match_registered_rule(
-    plugin_id: &str,
-    code: connectrpc::ErrorCode,
-    message: &str,
-) -> Option<Cause> {
-    let code_str = code.as_str();
-    let map = provider_diagnostics()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for rule in map.get(plugin_id)? {
-        if rule.code != code_str {
-            continue;
-        }
-        if let Some(exact) = &rule.message_exact {
-            if message == exact {
-                return Some(Cause::owned(rule.label.clone()));
-            }
-            continue;
-        }
-        if let Some(prefix) = &rule.message_prefix
-            && let Some(rest) = message.strip_prefix(prefix)
-        {
-            match rule.http_status.as_deref() {
-                Some("5xx") => {
-                    if let [b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = rest.as_bytes() {
-                        return Some(Cause {
-                            http_status: Some(
-                                500 + u16::from(*tens - b'0') * 10 + u16::from(*ones - b'0'),
-                            ),
-                            ..Cause::owned(rule.label.clone())
-                        });
-                    }
-                }
-                Some("any") => {
-                    if matches!(rest.as_bytes(), [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) {
-                        return Some(Cause::owned(rule.label.clone()));
-                    }
-                }
-                None => {
-                    return Some(Cause::owned(rule.label.clone()));
-                }
-                Some(_) => {}
-            }
-        }
-    }
-    None
-}
-
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.kind)?;
@@ -366,7 +376,7 @@ enum Step<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn step(self, plugin_id: Option<&str>) -> Step<'a> {
+    fn step(self, plugin_id: Option<&str>, diagnostics: Option<&ProviderDiagnostics>) -> Step<'a> {
         use Step::{Label, Leaf, Next, Pair};
         match self {
             Self::Leaf(cause) => Leaf(cause),
@@ -495,7 +505,7 @@ impl<'a> Node<'a> {
                     E::Identity => Leaf(Cause::plain("plugin.identity")),
                     E::Crashed(_) => Leaf(Cause::plain("plugin.crashed")),
                     E::Protocol(error) => Leaf(Cause::connect("plugin.protocol", error.code)),
-                    E::Rpc(error) => Leaf(Cause::plugin_rpc(error, plugin_id)),
+                    E::Rpc(error) => Leaf(Cause::plugin_rpc(error, plugin_id, diagnostics)),
                     E::Cleanup(error) => Pair(
                         Self::Leaf(Cause::plain("plugin.cleanup")),
                         "plugin.cleanup",
@@ -664,17 +674,23 @@ impl<'a> Node<'a> {
 }
 
 pub(super) fn project(error: &Error) -> Diagnostic {
-    project_for(error, None)
+    project_for(error, None, None)
 }
 
-pub(super) fn project_for(error: &Error, plugin_id: Option<&str>) -> Diagnostic {
-    Diagnostic::project(Node::Management(error), |node| match node.step(plugin_id) {
-        Step::Leaf(cause) => SharedStep::Leaf(cause.to_string().into()),
-        Step::Next(next) => SharedStep::Next(next),
-        Step::Label(stage, state, next) => {
-            SharedStep::Label(format!("file.release/{stage}/{state}:"), next)
+pub(super) fn project_for(
+    error: &Error,
+    plugin_id: Option<&str>,
+    diagnostics: Option<&ProviderDiagnostics>,
+) -> Diagnostic {
+    Diagnostic::project(Node::Management(error), |node| {
+        match node.step(plugin_id, diagnostics) {
+            Step::Leaf(cause) => SharedStep::Leaf(cause.to_string().into()),
+            Step::Next(next) => SharedStep::Next(next),
+            Step::Label(stage, state, next) => {
+                SharedStep::Label(format!("file.release/{stage}/{state}:"), next)
+            }
+            Step::Pair(cause, layer, cleanup) => SharedStep::Pair(cause, layer, cleanup),
         }
-        Step::Pair(cause, layer, cleanup) => SharedStep::Pair(cause, layer, cleanup),
     })
 }
 
@@ -1481,8 +1497,10 @@ mod tests {
     fn only_the_bound_manifest_can_classify_a_provider_message() {
         let a = "synthetic.provider-a";
         let b = "synthetic.provider-b";
+        let diagnostics = ProviderDiagnostics::default();
+        let sibling = ProviderDiagnostics::default();
         for (id, label) in [(a, "synthetic.first"), (b, "synthetic.second")] {
-            register_provider_diagnostics(
+            diagnostics.register(
                 id,
                 vec![ProviderDiagnosticRule {
                     code: "failed_precondition".into(),
@@ -1493,6 +1511,8 @@ mod tests {
                 }],
             );
         }
+        sibling.register(a, Vec::new());
+        sibling.unregister(a);
         let error = Error::Plugin(weft_plugin_host::Error::Rpc(Arc::new(
             weft_plugin_sdk::ConnectError::failed_precondition("identical private detail"),
         )));
@@ -1505,8 +1525,12 @@ mod tests {
             ),
             (None, "plugin.rpc/failed_precondition"),
         ] {
-            assert_eq!(project_for(&error, id).primary, label);
+            assert_eq!(project_for(&error, id, Some(&diagnostics)).primary, label);
         }
+        assert_eq!(
+            project_for(&error, Some(a), Some(&sibling)).primary,
+            "plugin.rpc/failed_precondition"
+        );
         for bad in [
             "",
             "unknown.slug",
@@ -1516,16 +1540,17 @@ mod tests {
             "UPPER",
             &"a".repeat(129),
         ] {
-            assert_eq!(validate_diagnostic_label(bad), None);
+            assert_eq!(validate_diagnostic_label(bad, Some(&diagnostics)), None);
         }
-        unregister_provider_diagnostics(a);
-        unregister_provider_diagnostics(b);
+        diagnostics.unregister(a);
+        diagnostics.unregister(b);
     }
 
     #[tokio::test]
     async fn manifest_registered_diagnostic_rules_match_exact_and_prefix_and_clear_on_unregister() {
         let plugin_id = "trove.synthetic-diag-test";
-        register_provider_diagnostics(
+        let diagnostics = ProviderDiagnostics::default();
+        diagnostics.register(
             plugin_id,
             vec![
                 ProviderDiagnosticRule {
@@ -1558,6 +1583,7 @@ mod tests {
                     job_id: uuid::Uuid::now_v7().to_string(),
                     subscription_id: None,
                     provider_id: plugin_id.into(),
+                    diagnostics: Some(diagnostics.clone()),
                 },
                 emit(error),
             )
@@ -1625,7 +1651,7 @@ mod tests {
             "plugin.rpc/unavailable/sdk.closing"
         );
 
-        unregister_provider_diagnostics(plugin_id);
+        diagnostics.unregister(plugin_id);
         let after_remove = Arc::new(weft_plugin_sdk::ConnectError::unauthenticated(
             "Synthetic session expired",
         ));

@@ -179,6 +179,7 @@ impl Management {
                     .incremental
                     .as_ref()
                     .map(|_| binding.source_id.clone()),
+                diagnostics: Some(self.diagnostics.clone()),
             };
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)

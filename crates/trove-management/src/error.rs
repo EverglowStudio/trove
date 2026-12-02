@@ -3,8 +3,7 @@ use std::sync::Arc;
 mod diagnostic;
 
 pub(crate) use diagnostic::{
-    publication_label, register_provider_diagnostics, remember_stored_label,
-    unregister_provider_diagnostics, validate_diagnostic_label,
+    ProviderDiagnostics, publication_label, remember_stored_label, validate_diagnostic_label,
 };
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -301,17 +300,17 @@ impl Failure {
         job: Option<&crate::runtime::operations::JobLog>,
     ) -> (Self, String) {
         let id = weft_host_logging::ErrorId::new().to_string();
-        let provider = crate::runtime::operations::OPERATION_PROVIDER
-            .try_with(|id| id.get().cloned())
-            .ok()
-            .flatten();
+        let provider = crate::runtime::operations::current_provider();
         let provider = job.map(|j| j.provider_id.as_str()).or(provider.as_deref());
-        let diagnostic = diagnostic::project_for(&cause, provider);
+        let diagnostics = job
+            .and_then(|j| j.diagnostics.clone())
+            .or_else(crate::runtime::operations::current_diagnostics);
+        let diagnostic = diagnostic::project_for(&cause, provider, diagnostics.as_ref());
         let label = match diagnostic.primary.as_str() {
             "plugin.timeout" | "plugin.remote_timeout/deadline_exceeded" => {
                 "plugin.rpc/deadline_exceeded".to_owned()
             }
-            primary => validate_diagnostic_label(primary)
+            primary => validate_diagnostic_label(primary, diagnostics.as_ref())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("connect/{}", cause.code().as_str())),
         };

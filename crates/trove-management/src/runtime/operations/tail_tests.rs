@@ -27,6 +27,7 @@ async fn bounded_tail_drains_the_deadline_append_and_finishes_despite_new_noise(
         next_read: NextRead::Now,
         store: ManagementStore::open(&platform).await.unwrap(),
         plugins: Default::default(),
+        diagnostics: Default::default(),
         _request: stop.clone().drop_guard(),
         stop,
     };

@@ -18,13 +18,44 @@ pub(crate) struct JobLog {
     pub(crate) job_id: String,
     pub(crate) provider_id: String,
     pub(crate) subscription_id: Option<String>,
+    pub(crate) diagnostics: Option<crate::error::ProviderDiagnostics>,
 }
+
+#[derive(Default)]
+pub(crate) struct OperationScope {
+    provider: std::cell::OnceCell<String>,
+    diagnostics: Option<crate::error::ProviderDiagnostics>,
+}
+
+impl OperationScope {
+    pub(crate) fn new(diagnostics: Option<crate::error::ProviderDiagnostics>) -> Self {
+        Self {
+            provider: std::cell::OnceCell::new(),
+            diagnostics,
+        }
+    }
+}
+
 tokio::task_local! { pub(crate) static JOB_LOG: JobLog; }
-tokio::task_local! { pub(crate) static OPERATION_PROVIDER: std::cell::OnceCell<String>; }
+tokio::task_local! { pub(crate) static OPERATION_SCOPE: OperationScope; }
+
+pub(crate) fn current_diagnostics() -> Option<crate::error::ProviderDiagnostics> {
+    OPERATION_SCOPE
+        .try_with(|scope| scope.diagnostics.clone())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn current_provider() -> Option<String> {
+    OPERATION_SCOPE
+        .try_with(|scope| scope.provider.get().cloned())
+        .ok()
+        .flatten()
+}
 
 pub(super) fn bind_operation_provider(provider: &str) {
-    let _ = OPERATION_PROVIDER.try_with(|id| {
-        id.get_or_init(|| provider.to_owned());
+    let _ = OPERATION_SCOPE.try_with(|scope| {
+        scope.provider.get_or_init(|| provider.to_owned());
     });
 }
 
@@ -67,8 +98,16 @@ impl Management {
         let filter_provider = filter.provider_id.is_some();
         let stop = self.stop.child_token();
         let _request = stop.clone().drop_guard();
+        let diagnostics = self.diagnostics.clone();
         let mut batch = tokio::task::spawn_blocking(move || {
-            logs::read(&dir, &filter, after.as_ref(), limit + 1, &stop)
+            logs::read(
+                &dir,
+                &filter,
+                after.as_ref(),
+                limit + 1,
+                &stop,
+                &diagnostics,
+            )
         })
         .await??;
         verify_providers(
@@ -117,6 +156,7 @@ impl Management {
             next_read: NextRead::Now,
             store: self.store.clone(),
             plugins: self.plugins.clone(),
+            diagnostics: self.diagnostics.clone(),
             _request: stop.clone().drop_guard(),
             stop,
         };
@@ -270,6 +310,7 @@ struct Tail {
     next_read: NextRead,
     store: ManagementStore,
     plugins: RegisteredPlugins,
+    diagnostics: crate::error::ProviderDiagnostics,
     _request: tokio_util::sync::DropGuard,
     stop: CancellationToken,
 }
@@ -303,10 +344,11 @@ impl Tail {
             let filter = self.filter.clone();
             let cursor = self.position.clone();
             let stop = self.stop.clone();
+            let diagnostics = self.diagnostics.clone();
             // Only an EOF from a snapshot begun after the inclusive cutoff is final.
             let past_cutoff = filter.until_ms.is_some_and(|end| now_ms() > end);
             let mut batch = tokio::task::spawn_blocking(move || {
-                logs::read(&dir, &filter, Some(&cursor), 32, &stop)
+                logs::read(&dir, &filter, Some(&cursor), 32, &stop, &diagnostics)
             })
             .await??;
             verify_providers(

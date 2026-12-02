@@ -424,6 +424,7 @@ impl Management {
                         job_id: run.command_id.clone(),
                         subscription_id: Some(id.into()),
                         provider_id: item.subscription.source_provider.clone(),
+                        diagnostics: Some(self.diagnostics.clone()),
                     };
                     let (_, label) = Failure::record_for(e, "subscription_preview", Some(&job));
                     failure_outcome(code, label)
@@ -511,6 +512,7 @@ impl Management {
                         job_id: run.command_id.clone(),
                         subscription_id: Some(id.into()),
                         provider_id: item.subscription.source_provider.clone(),
+                        diagnostics: Some(self.diagnostics.clone()),
                     };
                     let (event, label) =
                         Failure::record_for(error, "subscription_projection", Some(&log));

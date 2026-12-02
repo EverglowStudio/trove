@@ -173,6 +173,7 @@ pub(super) fn read(
     after: Option<&Cursor>,
     limit: usize,
     stop: &tokio_util::sync::CancellationToken,
+    diagnostics: &crate::error::ProviderDiagnostics,
 ) -> Result<Batch> {
     let mut segments = retained(dir)?;
     let start = match after {
@@ -217,7 +218,7 @@ pub(super) fn read(
                 break; // A concurrent writer has not completed its append.
             }
             position.offset += bytes as u64;
-            let mut entry = record::project(&line)?;
+            let mut entry = record::project(&line, Some(diagnostics))?;
             if record::matches(filter, &entry) {
                 entry.cursor = position.encode();
                 entries.push(entry);

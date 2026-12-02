@@ -40,13 +40,18 @@ impl Rpc {
         operation: &'static str,
         future: impl Future<Output = Result<T>>,
     ) -> ServiceResult<T> {
-        crate::runtime::operations::OPERATION_PROVIDER
-            .scope(Default::default(), async move {
-                future
-                    .await
-                    .map(Response::new)
-                    .map_err(|e| Failure::record(e, operation).connect_error())
-            })
+        crate::runtime::operations::OPERATION_SCOPE
+            .scope(
+                crate::runtime::operations::OperationScope::new(Some(
+                    self.management.diagnostics.clone(),
+                )),
+                async move {
+                    future
+                        .await
+                        .map(Response::new)
+                        .map_err(|e| Failure::record(e, operation).connect_error())
+                },
+            )
             .with_subscriber(self.management.dispatch())
             .await
     }
