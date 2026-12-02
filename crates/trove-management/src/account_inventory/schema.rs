@@ -1,10 +1,73 @@
-pub(crate) const TABLES: [&str; 5] = [
+pub(crate) const TABLES: [&str; 9] = [
     "trove_management_inventory_scope",
     "trove_management_inventory_observation",
     "trove_management_inventory_batch",
     "trove_management_inventory_staged",
     "trove_management_inventory_cancel",
+    "trove_management_inventory_attribute",
+    "trove_management_inventory_rule",
+    "trove_management_inventory_association",
+    "trove_management_inventory_publication",
 ];
+
+pub(super) mod rule {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_management_inventory_rule")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub account_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub collection: String,
+        pub revision: i64,
+        pub next_pull_at_ms: Option<i64>,
+        pub pull_command: Option<String>,
+        pub last_pull: Option<String>,
+        pub payload: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod association {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_management_inventory_association")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub account_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub collection: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub target: String,
+        pub workspace_id: String,
+        pub item_id: String,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod publication {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_management_inventory_publication")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub batch_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub target: String,
+        pub account_id: String,
+        pub collection: String,
+        pub workspace_id: String,
+        pub draft: Vec<u8>,
+        pub finished: bool,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
 
 pub(super) mod scope {
     use sea_orm::entity::prelude::*;
@@ -36,9 +99,29 @@ pub(super) mod observation {
         pub target: String,
         pub present: bool,
         pub observed_at_ms: i64,
-        pub renews_at_ms: Option<i64>,
-        pub expires_at_ms: Option<i64>,
-        pub payload: Vec<u8>,
+        pub subject: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod attribute {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "trove_management_inventory_attribute")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub account_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub collection: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub identity: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub name: String,
+        pub text_value: Option<String>,
+        pub bool_value: Option<bool>,
+        pub integer_value: Option<i64>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -57,6 +140,7 @@ pub(super) mod batch {
         pub account_revision: i64,
         pub credential_revision: i64,
         pub observed_at_ms: i64,
+        pub applied: bool,
         pub receipt: Vec<u8>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -107,6 +191,22 @@ pub(crate) fn register(
         .table(batch::Entity)
         .table(staged::Entity)
         .table(cancellation::Entity)
+        .table(attribute::Entity)
+        .table(rule::Entity)
+        .table(association::Entity)
+        .table(publication::Entity)
+        .index(
+            "trove_inventory_rule_due",
+            TABLES[6],
+            &["next_pull_at_ms"],
+            false,
+        )
+        .index(
+            "trove_inventory_batch_applied",
+            TABLES[2],
+            &["applied"],
+            false,
+        )
         .index(
             "trove_inventory_target",
             TABLES[1],
@@ -114,15 +214,9 @@ pub(crate) fn register(
             false,
         )
         .index(
-            "trove_inventory_renewal",
-            TABLES[1],
-            &["account_id", "renews_at_ms"],
-            false,
-        )
-        .index(
-            "trove_inventory_expiry",
-            TABLES[1],
-            &["account_id", "expires_at_ms"],
+            "trove_inventory_attribute_date",
+            TABLES[5],
+            &["account_id", "name", "integer_value"],
             false,
         )
         .index(

@@ -191,6 +191,7 @@ pub struct Management {
     processing: Arc<processing::ProcessingQueue>,
     dispatcher: tokio::sync::mpsc::Sender<dispatch::Command>,
     dispatcher_task: std::sync::OnceLock<Completion<()>>,
+    account_inventory_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
     admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<(String, Completion<()>)>>,
@@ -250,6 +251,7 @@ impl Management {
             store,
             dispatcher,
             dispatcher_task: Default::default(),
+            account_inventory_task: Default::default(),
             placement_recovery: Default::default(),
             admitted: tokio::sync::watch::channel(()).0,
             scheduler: Mutex::new(None),
@@ -278,6 +280,7 @@ impl Management {
             &this.logging,
             this.first_failure.clone(),
         ));
+        this.start_account_inventory_schedule();
         this
     }
     pub async fn register(
@@ -676,6 +679,9 @@ impl Management {
         // work and routes. Product ownership closes shared services afterwards.
         if let Some(dispatcher) = self.dispatcher_task.get() {
             let _ = dispatcher.clone().await;
+        }
+        if let Some(inventory) = self.account_inventory_task.get() {
+            let _ = inventory.clone().await;
         }
         let scheduler = self
             .scheduler

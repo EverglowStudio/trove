@@ -279,12 +279,18 @@ pub(crate) fn request(value: &InventoryRequest, descriptor: &Descriptor) -> Resu
         }
         InventoryAction::Review { key } | InventoryAction::Verify { key } if *cancellation => {
             membership_key(key, spec)?;
+            if key.target.format != descriptor.identity_format {
+                return Err(Error::Mismatch("membership target format"));
+            }
         }
         InventoryAction::Cancel {
             terms: reviewed,
             reason,
         } if *cancellation => {
             terms(reviewed, spec)?;
+            if reviewed.membership.key.target.format != descriptor.identity_format {
+                return Err(Error::Mismatch("membership target format"));
+            }
             if !reviewed.accepts_reason(reason.as_deref()) {
                 return Err(Error::Invalid("cancellation reason"));
             }
@@ -309,7 +315,7 @@ pub(crate) fn response(
                 || page
                     .next
                     .as_ref()
-                    .is_some_and(|next| Some(next) == after.as_ref() || page.rows.is_empty())
+                    .is_some_and(|next| Some(next) == after.as_ref())
                 || page.snapshot == Some(Digest::default())
             {
                 return Err(Error::Invalid("inventory page boundary"));
@@ -319,6 +325,9 @@ pub(crate) fn response(
             }
             for row in &page.rows {
                 validate_inventory_observation(row, spec)?;
+                if row.target().format != descriptor.identity_format {
+                    return Err(Error::Mismatch("inventory target format"));
+                }
             }
         }
         (InventoryAction::Review { key }, InventoryResult::Review(reviewed)) => {

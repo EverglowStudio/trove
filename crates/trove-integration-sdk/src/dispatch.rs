@@ -62,11 +62,18 @@ pub async fn dispatch<P: Integration>(
                 .inspect_external(call, value, request.context)
                 .await?,
         ),
-        Request::AccountInventory(value) => Response::AccountInventory(
-            provider
-                .account_inventory(call, value, request.context)
-                .await?,
-        ),
+        Request::AccountInventory(value) => {
+            if call.account_ref() != Some(value.access.account.id.to_string().as_str()) {
+                return Err(ConnectError::unauthenticated(
+                    "inventory requires a lease for the requested account",
+                ));
+            }
+            Response::AccountInventory(
+                provider
+                    .account_inventory(call, value, request.context)
+                    .await?,
+            )
+        }
     };
     validate_response(&envelope.request, &response, &descriptor)
         .map_err(|_| ConnectError::data_loss("invalid integration response"))?;

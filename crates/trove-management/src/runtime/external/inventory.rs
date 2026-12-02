@@ -4,6 +4,86 @@ use inventory::{Action, BillingReview, BillingUpdate, CancellationReceipt, Cance
 use wire::{AccountAccess, InventoryAction, InventoryRequest, InventoryResult};
 
 impl Management {
+    pub(in crate::runtime) fn start_account_inventory_schedule(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        let stop = self.stop.clone();
+        let task = owned(
+            async move {
+                let mut timer = tokio::time::interval(Duration::from_secs(2));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => break,
+                        _ = timer.tick() => {},
+                    }
+                    let Some(manager) = manager.upgrade() else {
+                        break;
+                    };
+                    if let Err(error) = Box::pin(manager.run_due_inventory_pull()).await
+                        && !stop.is_cancelled()
+                    {
+                        Failure::record(error, "account_inventory_schedule");
+                    }
+                }
+                Ok(())
+            },
+            "account_inventory_schedule",
+            &self.logging,
+            self.first_failure.clone(),
+        );
+        let _ = self.account_inventory_task.set(task);
+    }
+
+    async fn run_due_inventory_pull(&self) -> Result<()> {
+        let now = crate::external::facts::now_ms()?;
+        let Some(claim) = self.store.claim_inventory_pull(now).await? else {
+            return Ok(());
+        };
+        let result = Box::pin(self.run_inventory_pull(&claim)).await;
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        let code = match result {
+            Ok(code) => code,
+            Err(error) => error.code().as_str().to_owned(),
+        };
+        self.store
+            .complete_inventory_pull(claim, crate::external::facts::now_ms()?, code)
+            .await
+    }
+
+    async fn run_inventory_pull(&self, claim: &inventory::PullClaim) -> Result<String> {
+        let reply = self
+            .account_inventory(inventory::Command {
+                command_id: claim.command_id,
+                action: Action::Refresh {
+                    account_id: claim.account_id,
+                    collection: claim.collection.clone(),
+                    route: claim.pull.route.clone(),
+                    page_size: claim.pull.page_size,
+                },
+            })
+            .await
+            .map_err(|error| error.cause)?;
+        let inventory::Reply::Batch(batch) = reply else {
+            return Err(Error::Schema);
+        };
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        self.account_inventory(inventory::Command {
+            command_id: Uuid::now_v7(),
+            action: Action::Apply {
+                batch_id: batch.batch_id,
+                base_revision: batch.base_revision,
+            },
+        })
+        .await
+        .map_err(|error| error.cause)?;
+        Ok(batch.failure.unwrap_or_else(|| "ok".to_owned()))
+    }
+
     pub async fn account_inventory(
         &self,
         input: inventory::Command,
@@ -67,12 +147,41 @@ impl Worker {
             Action::GetBatch { batch_id } => {
                 self.store.inventory_batch(batch_id).await.map(R::Batch)
             }
+            Action::Preview {
+                batch_id,
+                base_revision,
+                after,
+                limit,
+            } => Box::pin(
+                self.store
+                    .preview_inventory(batch_id, base_revision, after, limit),
+            )
+            .await
+            .map(R::Preview),
+            Action::SetRule {
+                account_id,
+                collection,
+                expected_revision,
+                rule,
+            } => {
+                Box::pin(self.set_inventory_rule(account_id, &collection, expected_revision, *rule))
+                    .await
+                    .map(Box::new)
+                    .map(R::Rule)
+            }
+            Action::GetRule {
+                account_id,
+                collection,
+            } => self
+                .store
+                .inventory_rule(account_id, &collection)
+                .await
+                .map(Box::new)
+                .map(R::Rule),
             Action::Apply {
                 batch_id,
                 base_revision,
-            } => self
-                .store
-                .apply_inventory(batch_id, base_revision)
+            } => Box::pin(self.apply_inventory(batch_id, base_revision))
                 .await
                 .map(R::Batch),
             Action::List {
@@ -112,6 +221,44 @@ impl Worker {
                 .await
                 .map(|value| R::Cancellation(value.receipt)),
         }
+    }
+
+    async fn set_inventory_rule(
+        &self,
+        account_id: Uuid,
+        collection: &str,
+        expected_revision: u64,
+        rule: inventory::PublicationRule,
+    ) -> Result<inventory::RuleReceipt> {
+        let session = self.inventory_session(account_id).await?;
+        let wire::CapabilitySpec::AccountInventory { collections, .. } = session
+            .client
+            .descriptor()
+            .capability(wire::Capability::AccountInventory)?
+        else {
+            return Err(Error::Schema);
+        };
+        if !collections.iter().any(|entry| {
+            entry.id == collection
+                && (rule.pull.is_none() || entry.mode == wire::InventoryMode::Remote)
+        }) {
+            return Err(Error::Invalid("unknown inventory rule collection"));
+        }
+        let _gate = self.store.subscription_gate.lock().await;
+        self.store
+            .set_inventory_rule(&session.access, collection, expected_revision, rule)
+            .await
+    }
+
+    async fn apply_inventory(
+        &self,
+        batch_id: Uuid,
+        base_revision: u64,
+    ) -> Result<inventory::BatchReceipt> {
+        let _gate = self.store.subscription_gate.lock().await;
+        let receipt = Box::pin(self.store.apply_inventory(batch_id, base_revision)).await?;
+        Box::pin(self.store.publish_inventory(batch_id, &self.cancel)).await?;
+        Ok(receipt)
     }
 
     async fn inventory_session(&self, id: Uuid) -> Result<Session> {
@@ -325,6 +472,9 @@ impl Worker {
                 ));
             }
             wire::validate_inventory_observation(row, spec)?;
+            if row.target().format != session.client.descriptor().identity_format {
+                return Err(Error::Invalid("candidate target format differs"));
+            }
         }
         let (existing, start) = self
             .store

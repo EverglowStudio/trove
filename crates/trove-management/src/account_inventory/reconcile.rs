@@ -38,10 +38,37 @@ impl ManagementStore {
                 if row.digest != digest.to_hex() {
                     return Err(Error::Conflict);
                 }
-                return Ok((batch_receipt(&row)?, false));
+                let mut receipt = batch_receipt(&row)?;
+                if receipt.finished {
+                    return Ok((receipt, false));
+                }
+                verify_access(self, &tx, access).await?;
+                if sql_revision(access.account.revision)? != row.account_revision
+                    || sql_revision(access.credential_revision)? != row.credential_revision
+                {
+                    return Err(Error::Conflict);
+                }
+                // An interrupted pull has no proven snapshot. Read it again
+                // under the original revision with the same command identity.
+                staged::Entity::delete_many()
+                    .filter(staged::Column::BatchId.eq(&id_string))
+                    .exec(&tx)
+                    .await?;
+                receipt.pages = 0;
+                receipt.observed = 0;
+                let mut row = row.into_active_model();
+                row.observed_at_ms = Set(crate::external::facts::now_ms()?);
+                row.receipt = Set(encode(&receipt)?);
+                row.update(&tx).await?;
+                return Ok((receipt, true));
             }
             verify_access(self, &tx, access).await?;
-            if batch::Entity::find().count(&tx).await? >= MAX_BATCHES {
+            if batch::Entity::find()
+                .filter(batch::Column::Applied.eq(false))
+                .count(&tx)
+                .await?
+                >= MAX_BATCHES
+            {
                 return Err(Error::Capacity);
             }
             let receipt = BatchReceipt {
@@ -49,6 +76,9 @@ impl ManagementStore {
                 account_id: access.account.id,
                 collection: collection.into(),
                 base_revision: revision(&tx, &access.account.id.to_string(), collection).await?,
+                rule_revision: super::publication::read_rule(&tx, access.account.id, collection)
+                    .await?
+                    .map_or(0, |rule| rule.revision),
                 pages: 0,
                 observed: 0,
                 complete: false,
@@ -64,6 +94,7 @@ impl ManagementStore {
                 account_revision: Set(sql_revision(access.account.revision)?),
                 credential_revision: Set(sql_revision(access.credential_revision)?),
                 observed_at_ms: Set(crate::external::facts::now_ms()?),
+                applied: Set(false),
                 receipt: Set(encode(&receipt)?),
             })
             .exec_without_returning(&tx)
@@ -201,6 +232,13 @@ impl ManagementStore {
             if total > MAX_INVENTORY_ROWS {
                 return Err(Error::Capacity);
             }
+            Box::pin(super::publication::prepare_publication(
+                &tx,
+                &receipt,
+                &row.provider_id,
+                staged.values(),
+            ))
+            .await?;
             for (key, observed) in staged {
                 upsert_observation(
                     &tx,
@@ -227,6 +265,10 @@ impl ManagementStore {
                 }
             }
             receipt.applied_revision = Some(bump(&tx, &owner, &receipt.collection, base).await?);
+            staged::Entity::delete_many()
+                .filter(staged::Column::BatchId.eq(&row.id))
+                .exec(&tx)
+                .await?;
             save_batch(&tx, row, &receipt).await?;
             Ok(receipt)
         }
@@ -278,10 +320,78 @@ impl ManagementStore {
             Ok(Observations {
                 revision: scope_revision,
                 next,
-                rows: raw
+                rows: super::attributes::observations(&tx, raw)
+                    .await?
                     .into_iter()
-                    .map(observation_value)
-                    .collect::<Result<_>>()?,
+                    .map(|(_, value)| value)
+                    .collect(),
+            })
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn preview_inventory(
+        &self,
+        id: Uuid,
+        base: u64,
+        after: Option<String>,
+        limit: u32,
+    ) -> Result<InventoryPreview> {
+        if !(1..=64).contains(&limit)
+            || after
+                .as_ref()
+                .is_some_and(|key| p::Digest::from_hex(key).is_err())
+        {
+            return Err(Error::Invalid("inventory preview page"));
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let row = batch::Entity::find_by_id(id.to_string())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let receipt = batch_receipt(&row)?;
+            let owner = receipt.account_id.to_string();
+            if !receipt.finished
+                || receipt.base_revision != base
+                || receipt.diff.is_none()
+                || revision(&tx, &owner, &receipt.collection).await? != base
+            {
+                return Err(Error::Conflict);
+            }
+            let old = read_current(&tx, &owner, &receipt.collection).await?;
+            let (_, staged) = read_staged(&tx, &receipt).await?;
+            let identities: std::collections::BTreeSet<_> =
+                old.keys().chain(staged.keys()).collect();
+            let mut changes: Vec<_> = identities
+                .into_iter()
+                .filter(|key| after.as_ref().is_none_or(|after| *key > after))
+                .filter_map(|key| {
+                    let previous = old.get(key).filter(|row| row.present).map(|row| &row.value);
+                    let observed = staged.get(key);
+                    let kind = change_kind(previous, observed, receipt.complete)?;
+                    Some(InventoryChange {
+                        identity: key.clone(),
+                        kind,
+                        previous: previous.cloned(),
+                        observed: observed.cloned(),
+                    })
+                })
+                .take(limit as usize + 1)
+                .collect();
+            let next = if changes.len() > limit as usize {
+                changes.pop();
+                changes.last().map(|last| last.identity.clone())
+            } else {
+                None
+            };
+            Ok(InventoryPreview {
+                batch_id: id,
+                base_revision: base,
+                changes,
+                next,
             })
         }
         .await;
@@ -356,6 +466,7 @@ fn batch_receipt(row: &batch::Model) -> Result<BatchReceipt> {
         || row.credential_revision <= 0
         || receipt.observed > MAX_INVENTORY_ROWS as u64
         || (receipt.complete && (!receipt.finished || receipt.failure.is_some()))
+        || row.applied != receipt.applied_revision.is_some()
     {
         return Err(Error::Schema);
     }
@@ -368,6 +479,7 @@ async fn save_batch(
     receipt: &BatchReceipt,
 ) -> Result<()> {
     let mut update = row.into_active_model();
+    update.applied = Set(receipt.applied_revision.is_some());
     update.receipt = Set(encode(receipt)?);
     update.update(tx).await?;
     Ok(())
@@ -414,23 +526,20 @@ async fn read_current(
     if rows.len() > MAX_INVENTORY_ROWS {
         return Err(Error::Capacity);
     }
-    rows.into_iter()
-        .map(|row| Ok((row.identity.clone(), observation_value(row)?)))
-        .collect()
+    super::attributes::observations(tx, rows).await
 }
 
-fn observation_value(row: observation::Model) -> Result<Observation> {
-    let value: p::InventoryObservation = decode(&row.payload)?;
-    if row.identity != value.identity()?.to_hex()
-        || row.target != p::digest(value.target())?.to_hex()
-    {
-        return Err(Error::Schema);
+fn change_kind(
+    previous: Option<&p::InventoryObservation>,
+    observed: Option<&p::InventoryObservation>,
+    complete: bool,
+) -> Option<ChangeKind> {
+    match (previous, observed) {
+        (None, Some(_)) => Some(ChangeKind::Added),
+        (Some(previous), Some(observed)) if previous != observed => Some(ChangeKind::Updated),
+        (Some(_), None) if complete => Some(ChangeKind::Missing),
+        _ => None,
     }
-    Ok(Observation {
-        value,
-        present: row.present,
-        observed_at_ms: row.observed_at_ms,
-    })
 }
 
 fn difference(
@@ -444,10 +553,14 @@ fn difference(
         missing: 0,
     };
     for (id, value) in observed {
-        match old.get(id).filter(|old| old.present) {
-            None => diff.added += 1,
-            Some(old) if &old.value != value => diff.updated += 1,
-            Some(_) => {}
+        match change_kind(
+            old.get(id).filter(|old| old.present).map(|row| &row.value),
+            Some(value),
+            complete,
+        ) {
+            Some(ChangeKind::Added) => diff.added += 1,
+            Some(ChangeKind::Updated) => diff.updated += 1,
+            _ => {}
         }
     }
     if complete {
@@ -459,7 +572,7 @@ fn difference(
     diff
 }
 
-async fn upsert_observation(
+pub(super) async fn upsert_observation(
     tx: &DatabaseTransaction,
     owner: &str,
     collection: &str,
@@ -468,36 +581,22 @@ async fn upsert_observation(
     now: i64,
 ) -> Result<()> {
     use observation::Column::*;
-    let (renewal, expiry) = match value {
-        p::InventoryObservation::Membership { membership } => {
-            (membership.renews_at_ms, membership.expires_at_ms)
-        }
-        _ => (None, None),
-    };
+    let (subject, attributes) = super::attributes::write(value);
     observation::Entity::insert(observation::ActiveModel {
         account_id: Set(owner.to_owned()),
         collection: Set(collection.to_owned()),
-        identity: Set(identity),
+        identity: Set(identity.clone()),
         target: Set(p::digest(value.target())?.to_hex()),
         present: Set(true),
         observed_at_ms: Set(now),
-        renews_at_ms: Set(renewal),
-        expires_at_ms: Set(expiry),
-        payload: Set(encode(value)?),
+        subject: Set(encode(&subject)?),
     })
     .on_conflict(
         OnConflict::columns([AccountId, Collection, Identity])
-            .update_columns([
-                Target,
-                Present,
-                ObservedAtMs,
-                RenewsAtMs,
-                ExpiresAtMs,
-                Payload,
-            ])
+            .update_columns([Target, Present, ObservedAtMs, Subject])
             .to_owned(),
     )
     .exec_without_returning(tx)
     .await?;
-    Ok(())
+    super::attributes::replace(tx, owner, collection, &identity, attributes).await
 }

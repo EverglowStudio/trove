@@ -1,0 +1,197 @@
+//! Account observations have a fixed set of singleton typed attributes.
+use super::{
+    schema::{attribute, observation},
+    *,
+};
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
+use std::collections::BTreeMap;
+use weft_storage::items::ItemScalar;
+
+const LABEL: &str = "label";
+const PAID: &str = "paid";
+const RENEWS: &str = "renews";
+const RENEWAL: &str = "renews_at_ms";
+const EXPIRY: &str = "expires_at_ms";
+const STATE: &str = "state";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Subject {
+    target: p::TypedRef,
+    plan: Option<p::TypedRef>,
+}
+
+type Attributes = BTreeMap<&'static str, ItemScalar>;
+
+pub(super) fn write(value: &p::InventoryObservation) -> (Subject, Attributes) {
+    let mut fields = Attributes::new();
+    let (plan, label) = match value {
+        p::InventoryObservation::Follow { label, .. } => (None, label),
+        p::InventoryObservation::Membership { membership: value } => {
+            let state = match value.state {
+                p::MembershipState::Unknown => "unknown",
+                p::MembershipState::Active => "active",
+                p::MembershipState::Ended => "ended",
+            };
+            fields.insert(STATE, ItemScalar::String(state.into()));
+            fields.extend(
+                [
+                    (PAID, value.paid.map(ItemScalar::Bool)),
+                    (RENEWS, value.renews.map(ItemScalar::Bool)),
+                    (RENEWAL, value.renews_at_ms.map(ItemScalar::Integer)),
+                    (EXPIRY, value.expires_at_ms.map(ItemScalar::Integer)),
+                ]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name, value?))),
+            );
+            (Some(value.key.plan.clone()), &value.label)
+        }
+    };
+    fields.insert(LABEL, ItemScalar::String(label.clone()));
+    (
+        Subject {
+            target: value.target().clone(),
+            plan,
+        },
+        fields,
+    )
+}
+
+pub(super) async fn replace(
+    tx: &DatabaseTransaction,
+    owner: &str,
+    collection: &str,
+    id: &str,
+    fields: Attributes,
+) -> Result<()> {
+    use attribute::Column::*;
+    attribute::Entity::delete_many()
+        .filter(AccountId.eq(owner))
+        .filter(Collection.eq(collection))
+        .filter(Identity.eq(id))
+        .exec(tx)
+        .await?;
+    let values = fields
+        .into_iter()
+        .map(|(name, value)| {
+            let (text, flag, number) = match value {
+                ItemScalar::String(text) => (Some(text), None, None),
+                ItemScalar::Bool(flag) => (None, Some(flag), None),
+                ItemScalar::Integer(number) => (None, None, Some(number)),
+                _ => return Err(Error::Schema),
+            };
+            Ok(attribute::ActiveModel {
+                account_id: Set(owner.to_owned()),
+                collection: Set(collection.to_owned()),
+                identity: Set(id.to_owned()),
+                name: Set(name.to_owned()),
+                text_value: Set(text),
+                bool_value: Set(flag),
+                integer_value: Set(number),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    attribute::Entity::insert_many(values)
+        .exec_without_returning(tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn observations(
+    tx: &DatabaseTransaction,
+    rows: Vec<observation::Model>,
+) -> Result<BTreeMap<String, Observation>> {
+    use attribute::Column::*;
+    let mut result = BTreeMap::new();
+    for page in rows.chunks(500) {
+        let first = &page[0];
+        let raw = attribute::Entity::find()
+            .filter(AccountId.eq(&first.account_id))
+            .filter(Collection.eq(&first.collection))
+            .filter(Identity.is_in(page.iter().map(|row| &row.identity)))
+            .all(tx)
+            .await?;
+        let mut fields: BTreeMap<String, Attributes> = BTreeMap::new();
+        for row in raw {
+            let (name, value) = match (
+                row.name.as_str(),
+                row.text_value,
+                row.bool_value,
+                row.integer_value,
+            ) {
+                (LABEL, Some(text), None, None) => (LABEL, ItemScalar::String(text)),
+                (STATE, Some(text), None, None) => (STATE, ItemScalar::String(text)),
+                (PAID, None, Some(flag), None) => (PAID, ItemScalar::Bool(flag)),
+                (RENEWS, None, Some(flag), None) => (RENEWS, ItemScalar::Bool(flag)),
+                (RENEWAL, None, None, Some(time)) if time > 0 => {
+                    (RENEWAL, ItemScalar::Integer(time))
+                }
+                (EXPIRY, None, None, Some(time)) if time > 0 => (EXPIRY, ItemScalar::Integer(time)),
+                _ => return Err(Error::Schema),
+            };
+            fields.entry(row.identity).or_default().insert(name, value);
+        }
+        for row in page {
+            if row.account_id != first.account_id || row.collection != first.collection {
+                return Err(Error::Schema);
+            }
+            let values = fields.remove(&row.identity).ok_or(Error::Schema)?;
+            result.insert(row.identity.clone(), decode_observation(row, values)?);
+        }
+    }
+    Ok(result)
+}
+
+fn decode_observation(row: &observation::Model, mut fields: Attributes) -> Result<Observation> {
+    let Subject { target, plan } = decode(&row.subject)?;
+    let Some(ItemScalar::String(label)) = fields.remove(LABEL) else {
+        return Err(Error::Schema);
+    };
+    let value = match plan {
+        Some(plan) => {
+            let state = match fields.remove(STATE) {
+                Some(ItemScalar::String(state)) if state == "unknown" => {
+                    p::MembershipState::Unknown
+                }
+                Some(ItemScalar::String(state)) if state == "active" => p::MembershipState::Active,
+                Some(ItemScalar::String(state)) if state == "ended" => p::MembershipState::Ended,
+                _ => return Err(Error::Schema),
+            };
+            let mut flag = |name| match fields.remove(name) {
+                Some(ItemScalar::Bool(value)) => Ok(Some(value)),
+                None => Ok(None),
+                _ => Err(Error::Schema),
+            };
+            let paid = flag(PAID)?;
+            let renews = flag(RENEWS)?;
+            let mut time = |name| match fields.remove(name) {
+                Some(ItemScalar::Integer(value)) => Ok(Some(value)),
+                None => Ok(None),
+                _ => Err(Error::Schema),
+            };
+            p::InventoryObservation::Membership {
+                membership: p::Membership {
+                    key: p::MembershipKey { target, plan },
+                    label,
+                    paid,
+                    renews,
+                    renews_at_ms: time(RENEWAL)?,
+                    expires_at_ms: time(EXPIRY)?,
+                    state,
+                },
+            }
+        }
+        None => p::InventoryObservation::Follow { target, label },
+    };
+    if !fields.is_empty()
+        || row.identity != value.identity()?.to_hex()
+        || row.target != p::digest(value.target())?.to_hex()
+    {
+        return Err(Error::Schema);
+    }
+    Ok(Observation {
+        value,
+        present: row.present,
+        observed_at_ms: row.observed_at_ms,
+    })
+}

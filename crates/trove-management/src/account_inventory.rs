@@ -1,8 +1,14 @@
 //! Private account observations, versioned reconciliation and billing receipts.
+mod attributes;
+mod publication;
 mod reconcile;
+mod schedule;
 pub(crate) mod schema;
 mod store;
+#[cfg(test)]
+mod tests;
 pub(crate) use reconcile::collection_id;
+pub(crate) use schedule::PullClaim;
 pub(crate) use store::BillingUpdate;
 
 use crate::{Error, Result, api::RouteChoice};
@@ -37,6 +43,22 @@ pub enum Action {
     },
     GetBatch {
         batch_id: Uuid,
+    },
+    Preview {
+        batch_id: Uuid,
+        base_revision: u64,
+        after: Option<String>,
+        limit: u32,
+    },
+    SetRule {
+        account_id: Uuid,
+        collection: String,
+        expected_revision: u64,
+        rule: Box<PublicationRule>,
+    },
+    GetRule {
+        account_id: Uuid,
+        collection: String,
     },
     List {
         account_id: Uuid,
@@ -78,6 +100,32 @@ pub struct InventoryDiff {
     pub missing: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Updated,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryChange {
+    pub identity: String,
+    pub kind: ChangeKind,
+    pub previous: Option<p::InventoryObservation>,
+    pub observed: Option<p::InventoryObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryPreview {
+    pub batch_id: Uuid,
+    pub base_revision: u64,
+    pub changes: Vec<InventoryChange>,
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchReceipt {
@@ -85,6 +133,7 @@ pub struct BatchReceipt {
     pub account_id: Uuid,
     pub collection: String,
     pub base_revision: u64,
+    pub rule_revision: u64,
     pub pages: u32,
     pub observed: u64,
     pub complete: bool,
@@ -92,6 +141,53 @@ pub struct BatchReceipt {
     pub failure: Option<String>,
     pub diff: Option<InventoryDiff>,
     pub applied_revision: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationMode {
+    #[default]
+    Conservative,
+    Mirror,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationRule {
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: ReconciliationMode,
+    pub workspace_id: String,
+    pub identity_namespace: String,
+    pub kind: trove_core::library::catalog::SubscriptionKind,
+    pub subscription: trove_core::library::catalog::SubscriptionConfig,
+    #[serde(default)]
+    pub paid_only: bool,
+    #[serde(default)]
+    pub include_targets: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub exclude_targets: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub pull: Option<ScheduledPull>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledPull {
+    pub interval_secs: u32,
+    pub page_size: u32,
+    pub route: RouteChoice,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleReceipt {
+    pub account_id: Uuid,
+    pub collection: String,
+    pub revision: u64,
+    pub rule: PublicationRule,
+    pub next_pull_at_ms: Option<i64>,
+    pub last_pull: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +233,8 @@ pub struct CancellationReceipt {
 pub enum Reply {
     Capabilities(p::Descriptor),
     Batch(BatchReceipt),
+    Preview(InventoryPreview),
+    Rule(Box<RuleReceipt>),
     Observations(Observations),
     Cancellation(CancellationReceipt),
 }
