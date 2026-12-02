@@ -700,3 +700,13 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
         index_payload_bytes,
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+pub async fn reopen_in_worker(database: &str) -> bool {
+    let owner = Owner::open(database).await.unwrap();
+    let library = Library::local(owner.clone(), SPACE);
+    let page = library.catalog().search(request("断点高地")).await.unwrap();
+    let found = page.total == 1 && page.hits[0].title == "断点高地";
+    owner.close().await.unwrap();
+    found
+}
