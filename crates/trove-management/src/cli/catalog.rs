@@ -13,6 +13,9 @@ use trove_management::{
 use weft_core::client::Client;
 use weft_core::transport::Transport;
 
+#[path = "catalog/search.rs"]
+mod search;
+
 #[derive(Args)]
 pub(super) struct CatalogArgs {
     #[arg(long, global = true, help = "库的 workspace ID")]
@@ -72,6 +75,7 @@ enum CatalogCommand {
     Get {
         item_id: String,
     },
+    Search(search::SearchArgs),
     Lookup {
         namespace: String,
         value: String,
@@ -155,6 +159,7 @@ impl CatalogArgs {
             | CatalogCommand::ViewPage
             | CatalogCommand::ViewLookup
             | CatalogCommand::Get { .. }
+            | CatalogCommand::Search(_)
             | CatalogCommand::Lookup { .. }
             | CatalogCommand::AuthorWorks { .. }
             | CatalogCommand::TagWorks { .. }
@@ -329,6 +334,7 @@ async fn execute(
             )
         }
         CatalogCommand::Get { item_id } => output(&catalog.get(item_id).await?),
+        CatalogCommand::Search(args) => search::run(&catalog, args).await,
         CatalogCommand::Lookup {
             namespace,
             value,

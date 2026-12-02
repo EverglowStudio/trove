@@ -1,0 +1,602 @@
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use trove_core::library::{
+    Library,
+    catalog::{projection::SUMMARY_PROPERTY, search::*, *},
+};
+use web_time::Instant;
+use weft_core::{ErrorCode, items::*, service::Owner};
+
+const SPACE: &str = "catalog-search-contract";
+const HASH: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
+fn record(
+    id: &str,
+    ty: &str,
+    title: &str,
+    code: Option<&str>,
+    properties: ItemProperties,
+) -> ItemMutation {
+    record_mutation(
+        id.into(),
+        Record {
+            type_id: ty.into(),
+            title: title.into(),
+            external_id: code.map(|value| ExternalId {
+                namespace: "fixture.public".into(),
+                value: value.into(),
+            }),
+            properties,
+        },
+    )
+    .unwrap()
+}
+
+fn directory(id: &str, title: &str) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: id.into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![DIRECTORY_TYPE.into()],
+        title: title.into(),
+        properties: Default::default(),
+        file: None,
+    }
+}
+
+fn file(id: &str, title: &str) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: id.into(),
+        kind: ItemContentKind::File,
+        types: Vec::new(),
+        title: title.into(),
+        properties: Default::default(),
+        file: Some(ItemFile {
+            hash: HASH.into(),
+            size: 128,
+            media_type: "application/octet-stream".into(),
+        }),
+    }
+}
+
+fn edge(
+    id: &str,
+    relation: &str,
+    parent: &str,
+    child: &str,
+    name: &str,
+    properties: ItemProperties,
+) -> ItemMutation {
+    ItemMutation::Link {
+        temp_id: id.into(),
+        relation: relation.into(),
+        types: Vec::new(),
+        parent: ItemRef::Temp(parent.into()),
+        child: ItemRef::Temp(child.into()),
+        name: name.into(),
+        properties,
+        order: ItemOrderTarget::End,
+    }
+}
+
+fn request(text: &str) -> SearchRequest {
+    SearchRequest {
+        text: text.into(),
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::default(),
+        limit: 10,
+        after: String::new(),
+    }
+}
+
+struct Fixture {
+    items: BTreeMap<String, String>,
+    edges: BTreeMap<String, String>,
+}
+
+impl Fixture {
+    async fn create(library: &Library) -> Self {
+        library.catalog().initialize().await.unwrap();
+        let title = "重庆夜景-AB-012.mp4";
+        let result = library
+            .apply(
+                "seed-search".into(),
+                None,
+                vec![
+                    directory("root", "媒体库"),
+                    directory("travel", "旅行"),
+                    directory("music", "音乐"),
+                    directory("mountain", "山城"),
+                    file("video", title),
+                    file("audio", "雨天.flac"),
+                    file("managed", "隐去目击.mp4"),
+                    record(
+                        "featured",
+                        WORK_TYPE,
+                        "重庆夜景",
+                        Some("AB-012"),
+                        [
+                            (ALIASES_PROPERTY.into(), json!(["渝中夜游"])),
+                            (SUMMARY_PROPERTY.into(), json!("城市摄影记录")),
+                            ("private:credential".into(), json!("onlyprivate-secret")),
+                        ]
+                        .into(),
+                    ),
+                    record(
+                        "mass",
+                        WORK_TYPE,
+                        "重量测量",
+                        Some("AB-120"),
+                        Default::default(),
+                    ),
+                    record("decoy", WORK_TYPE, "春泉游记", None, Default::default()),
+                    record(
+                        "private",
+                        WORK_TYPE,
+                        "重庆夜景私有",
+                        Some("AB-012"),
+                        [(SUMMARY_PROPERTY.into(), json!("私有记录撤权样本"))].into(),
+                    ),
+                    record(
+                        "artist",
+                        PUBLIC_IDENTITY_TYPE,
+                        "望川",
+                        None,
+                        [(ALIASES_PROPERTY.into(), json!(["高原来客"]))].into(),
+                    ),
+                    record("curator", PERSON_TYPE, "山野客", None, Default::default()),
+                    record("tag", TAG_TYPE, "城市摄影", None, Default::default()),
+                    record("alias", TAG_TYPE, "公路胶卷", None, Default::default()),
+                    record(
+                        "hidden-author",
+                        PERSON_TYPE,
+                        "未授权作者",
+                        None,
+                        Default::default(),
+                    ),
+                    record(
+                        "managed-work",
+                        WORK_TYPE,
+                        "更新稿",
+                        None,
+                        Default::default(),
+                    ),
+                    record("member-a", ARTIFACT_TYPE, "初稿", None, Default::default()),
+                    record("member-b", ARTIFACT_TYPE, "更新", None, Default::default()),
+                    edge(
+                        "travel",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "travel",
+                        "旅行",
+                        Default::default(),
+                    ),
+                    edge(
+                        "music",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "music",
+                        "音乐",
+                        Default::default(),
+                    ),
+                    edge(
+                        "mountain",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "mountain",
+                        "山城",
+                        Default::default(),
+                    ),
+                    edge(
+                        "video",
+                        DIRECTORY_RELATION,
+                        "travel",
+                        "video",
+                        title,
+                        Default::default(),
+                    ),
+                    edge(
+                        "audio",
+                        DIRECTORY_RELATION,
+                        "music",
+                        "audio",
+                        "雨天.flac",
+                        Default::default(),
+                    ),
+                    edge(
+                        "featured",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "featured",
+                        "featured",
+                        Default::default(),
+                    ),
+                    edge(
+                        "mass",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "mass",
+                        "mass",
+                        Default::default(),
+                    ),
+                    edge(
+                        "decoy",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "decoy",
+                        "decoy",
+                        Default::default(),
+                    ),
+                    edge(
+                        "artist",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "artist",
+                        "artist",
+                        Default::default(),
+                    ),
+                    edge(
+                        "curator",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "curator",
+                        "curator",
+                        Default::default(),
+                    ),
+                    edge(
+                        "tag",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "tag",
+                        "tag",
+                        Default::default(),
+                    ),
+                    edge(
+                        "alias",
+                        DIRECTORY_RELATION,
+                        "root",
+                        "alias",
+                        "alias",
+                        Default::default(),
+                    ),
+                    edge(
+                        "creator",
+                        AUTHORED_RELATION,
+                        "artist",
+                        "featured",
+                        "",
+                        [(ROLE_PROPERTY.into(), json!("creator"))].into(),
+                    ),
+                    edge(
+                        "private-creator",
+                        AUTHORED_RELATION,
+                        "hidden-author",
+                        "featured",
+                        "",
+                        [(ROLE_PROPERTY.into(), json!("reviewer"))].into(),
+                    ),
+                    edge(
+                        "person",
+                        PERSON_IDENTITY_RELATION,
+                        "curator",
+                        "artist",
+                        "",
+                        Default::default(),
+                    ),
+                    edge(
+                        "tagged",
+                        WORK_TAG_RELATION,
+                        "featured",
+                        "tag",
+                        "",
+                        Default::default(),
+                    ),
+                    edge(
+                        "synonym",
+                        TAG_ALIAS_RELATION,
+                        "alias",
+                        "tag",
+                        "",
+                        Default::default(),
+                    ),
+                    edge(
+                        "managed-a",
+                        WORK_ARTIFACT_RELATION,
+                        "managed-work",
+                        "member-a",
+                        "",
+                        Default::default(),
+                    ),
+                    edge(
+                        "managed-b",
+                        WORK_ARTIFACT_RELATION,
+                        "managed-work",
+                        "member-b",
+                        "",
+                        Default::default(),
+                    ),
+                    edge(
+                        "binding-a",
+                        ARTIFACT_FILE_RELATION,
+                        "member-a",
+                        "managed",
+                        "隐去目击.mp4",
+                        Default::default(),
+                    ),
+                    edge(
+                        "binding-b",
+                        ARTIFACT_FILE_RELATION,
+                        "member-b",
+                        "managed",
+                        "可见版本.mp4",
+                        Default::default(),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        Self {
+            items: result.created_items,
+            edges: result.created_edges,
+        }
+    }
+
+    fn scope(&self) -> ItemQueryScope {
+        ItemQueryScope::Reachable {
+            root: self.items["root"].clone(),
+            relation: DIRECTORY_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            depth: ItemQueryDepth::All,
+            include_self: false,
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Quality {
+    queries: usize,
+    hits_at_ten: usize,
+    relevant: usize,
+    retrieved: usize,
+    retrieved_relevant: usize,
+    zero_results: usize,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    quality: BTreeMap<&'static str, Quality>,
+    cold_ms: f64,
+    hot_p50_ms: f64,
+    hot_p95_ms: f64,
+    incremental_ms: f64,
+    rebuild_ms: f64,
+    reopened_ms: f64,
+    unauthorized_hits: usize,
+}
+
+fn elapsed(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1_000.0
+}
+
+pub async fn run(database: &str) -> Report {
+    let owner = Owner::open(database).await.unwrap();
+    let library = Library::local(owner.clone(), SPACE);
+    let fixture = Fixture::create(&library).await;
+    let catalog = library.catalog();
+    let mut annotations: BTreeMap<&'static str, Quality> = BTreeMap::new();
+    let mut query_times = Vec::new();
+    let started = Instant::now();
+    catalog.search(request("重庆")).await.unwrap();
+    let cold_ms = elapsed(started);
+    for (group, text, labels) in [
+        ("literal", "夜", &["featured", "video"][..]),
+        ("literal", "重庆", &["featured", "video"][..]),
+        ("literal", "山城", &["mountain"][..]),
+        ("literal", "音乐", &["music", "audio"][..]),
+        ("literal", "渝中夜游", &["featured"][..]),
+        ("literal", "公路胶卷", &["alias", "tag", "featured"][..]),
+        ("literal", "山野客", &["curator", "artist", "featured"][..]),
+        ("pinyin", "chongqing", &["featured", "video"][..]),
+        ("pinyin", "cqyj", &["featured", "video"][..]),
+        ("pinyin", "zhongliang", &["mass"][..]),
+        ("pinyin", "yinyue", &["music", "audio"][..]),
+        ("mixed", "重庆yj", &["featured", "video"][..]),
+        ("mixed", "chongq夜景", &["featured", "video"][..]),
+        ("mixed", "山yeke", &["curator", "artist", "featured"][..]),
+        ("mixed", "音乐yutian", &["audio"][..]),
+        ("typo", "chongqign", &["featured", "video"][..]),
+        ("typo", "chongqng", &["featured", "video"][..]),
+        ("typo", "重亲夜景", &["featured", "video"][..]),
+    ] {
+        let started = Instant::now();
+        let page = catalog
+            .search(SearchRequest {
+                scope: fixture.scope(),
+                ..request(text)
+            })
+            .await
+            .unwrap();
+        query_times.push(elapsed(started));
+        let relevant: BTreeSet<_> = labels.iter().map(|key| &fixture.items[*key]).collect();
+        let retrieved: BTreeSet<_> = page.hits.iter().map(|hit| &hit.item_id).collect();
+        let overlap = relevant.intersection(&retrieved).count();
+        assert_eq!(overlap, relevant.len(), "{text} => {:?}", page.hits);
+        let metrics = annotations.entry(group).or_default();
+        metrics.queries += 1;
+        metrics.hits_at_ten += usize::from(overlap != 0);
+        metrics.relevant += relevant.len();
+        metrics.retrieved += retrieved.len();
+        metrics.retrieved_relevant += overlap;
+        metrics.zero_results += usize::from(retrieved.is_empty());
+    }
+
+    let exact = catalog
+        .search(SearchRequest {
+            scope: fixture.scope(),
+            limit: 1,
+            ..request("AB012")
+        })
+        .await
+        .unwrap();
+    assert_eq!(exact.total, 2);
+    assert_eq!(exact.hits[0].item_id, fixture.items["featured"]);
+    let cursor = exact.next.as_ref().unwrap();
+    let second = catalog
+        .search(SearchRequest {
+            scope: fixture.scope(),
+            after: cursor.clone(),
+            ..request("AB012")
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.total, exact.total);
+    assert_eq!(second.hits[0].item_id, fixture.items["video"]);
+    for (text, scope) in [
+        ("AB021", ItemQueryScope::All),
+        ("onlyprivate", ItemQueryScope::All),
+        ("私有记录撤权样本", fixture.scope()),
+        ("未授权作者", fixture.scope()),
+        ("重庆夜景私有", fixture.scope()),
+    ] {
+        let rows = catalog
+            .search(SearchRequest {
+                scope,
+                ..request(text)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.total, 0, "{text} => {:?}", rows.hits);
+        assert!(rows.hits.is_empty());
+    }
+
+    let started = Instant::now();
+    library
+        .apply(
+            "change-search".into(),
+            None,
+            vec![
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(fixture.items["alias"].clone()),
+                    title: "博物馆幻灯".into(),
+                },
+                ItemMutation::Unlink {
+                    edge_id: fixture.edges["featured"].clone(),
+                },
+                ItemMutation::Unlink {
+                    edge_id: fixture.edges["binding-a"].clone(),
+                },
+                ItemMutation::MoveEdge {
+                    edge_id: fixture.edges["video"].clone(),
+                    parent: ItemRef::Id(fixture.items["music"].clone()),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::SetEdgeName {
+                    edge_id: fixture.edges["video"].clone(),
+                    name: "海上落日.mp4".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .search(SearchRequest {
+                scope: fixture.scope(),
+                ..request("AB012")
+            })
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    let incremental_ms = elapsed(started);
+    let stale = catalog
+        .search(SearchRequest {
+            scope: fixture.scope(),
+            after: cursor.clone(),
+            ..request("AB012")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Aborted);
+    assert_eq!(catalog.search(request("隐去目击")).await.unwrap().total, 0);
+    assert_eq!(
+        catalog.search(request("可见版本")).await.unwrap().hits[0].title,
+        "可见版本.mp4"
+    );
+    let moved = catalog.search(request("音乐海上落日")).await.unwrap();
+    assert_eq!(moved.hits[0].item_id, fixture.items["video"]);
+    assert_eq!(moved.hits[0].snippet, "音乐/海上落日.mp4");
+    assert_eq!(
+        catalog.search(request("博物馆幻灯")).await.unwrap().total,
+        3
+    );
+    assert_eq!(catalog.search(request("公路胶卷")).await.unwrap().total, 0);
+    library
+        .apply(
+            "restore-search".into(),
+            None,
+            vec![
+                ItemMutation::RestoreEdge {
+                    edge_id: fixture.edges["binding-a"].clone(),
+                },
+                ItemMutation::Unlink {
+                    edge_id: fixture.edges["synonym"].clone(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let before = catalog.search(request("隐去目击")).await.unwrap();
+    assert_eq!(before.total, 1);
+    assert_eq!(
+        catalog.search(request("博物馆幻灯")).await.unwrap().total,
+        1
+    );
+    let started = Instant::now();
+    catalog.rebuild_search().await.unwrap();
+    let rebuild_ms = elapsed(started);
+    assert_eq!(catalog.search(request("隐去目击")).await.unwrap(), before);
+
+    library
+        .apply(
+            "search-before-restart".into(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(fixture.items["mountain"].clone()),
+                title: "断点高地".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    owner.close().await.unwrap();
+    let started = Instant::now();
+    let reopened = Owner::open(database).await.unwrap();
+    let library = Library::local(reopened.clone(), SPACE);
+    let after = library.catalog().search(request("隐去目击")).await.unwrap();
+    assert_eq!(after.hits, before.hits);
+    assert!(after.version.change_head > before.version.change_head);
+    assert_eq!(
+        library
+            .catalog()
+            .search(request("断点高地"))
+            .await
+            .unwrap()
+            .hits[0]
+            .item_id,
+        fixture.items["mountain"]
+    );
+    let reopened_ms = elapsed(started);
+    reopened.close().await.unwrap();
+    query_times.sort_by(f64::total_cmp);
+    Report {
+        quality: annotations,
+        cold_ms,
+        hot_p50_ms: query_times[(query_times.len() - 1) / 2],
+        hot_p95_ms: query_times[(query_times.len() * 95).div_ceil(100) - 1],
+        incremental_ms,
+        rebuild_ms,
+        reopened_ms,
+        unauthorized_hits: 0,
+    }
+}

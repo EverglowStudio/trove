@@ -1,0 +1,16 @@
+syntax = "proto3";
+package trove.library.search.v1;
+
+message Request {
+  string workspace_id = 1;
+  // Uses the same strict graph scope and predicate as the direct Catalog call.
+  bytes query_json = 2;
+}
+
+message Page {
+  bytes page_json = 1;
+}
+
+service CatalogSearch {
+  rpc Search(Request) returns (Page);
+}

@@ -29,7 +29,8 @@ fn code(value: &str) -> Option<String> {
         .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
-    (compact.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    (compact.len() <= MAX_QUERY_CHARS
+        && compact.bytes().all(|byte| byte.is_ascii_alphanumeric())
         && compact.bytes().any(|byte| byte.is_ascii_digit()))
     .then_some(compact)
 }
@@ -46,6 +47,7 @@ fn codes(value: &str) -> BTreeSet<String> {
 
 /// Keys are a necessary condition for a match. Exact matching and ranking still
 /// inspect the validated field, so short keys never imply partial number matches.
+#[derive(Clone)]
 pub(super) struct QueryText {
     folded: String,
     compact: String,

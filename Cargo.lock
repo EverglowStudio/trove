@@ -4538,8 +4538,11 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-time",
  "weft-core",
+ "weft-storage",
  "weft-ui",
 ]
 

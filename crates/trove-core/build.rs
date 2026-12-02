@@ -1,5 +1,12 @@
 fn main() {
     connectrpc_build::Config::new()
+        .files(&["proto/catalog_search.proto"])
+        .includes(&["proto"])
+        .generate_json(true)
+        .include_file("_catalog_search.rs")
+        .compile()
+        .expect("generate Trove catalog search protocol");
+    connectrpc_build::Config::new()
         .files(&["proto/image_preview.proto"])
         .includes(&["proto"])
         .generate_json(true)

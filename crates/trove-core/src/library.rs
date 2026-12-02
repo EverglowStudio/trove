@@ -31,6 +31,7 @@ pub use weft_core::items::{
 pub struct Library {
     client: Client,
     space: ItemSpaceKey,
+    search_owner: Option<std::sync::Arc<weft_core::service::Owner>>,
 }
 
 impl Library {
@@ -41,16 +42,18 @@ impl Library {
                 app_id: "trove".into(),
                 workspace_id: workspace_id.into(),
             },
+            search_owner: None,
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     /// Use an existing local Owner for direct metadata calls without owning its shutdown.
     pub fn local(
         owner: std::sync::Arc<weft_core::service::Owner>,
         workspace_id: impl Into<String>,
     ) -> Self {
-        Self::new(Client::direct(owner), workspace_id)
+        let mut library = Self::new(Client::direct(owner.clone()), workspace_id);
+        library.search_owner = Some(owner);
+        library
     }
 
     pub fn space(&self) -> ItemSpaceKey {
