@@ -1,6 +1,6 @@
 //! Frozen SQLite source -> existing NAS workspace -> same saved date View on Mac.
 #[path = "date_finder.rs"]
-mod finder;
+pub(super) mod finder;
 #[path = "date_subscription.rs"]
 mod subscription;
 use super::{
@@ -99,7 +99,7 @@ pub(super) async fn catch_up(owner: &Owner, library: &Library, target: ItemVersi
     .expect("Mac did not receive the NAS commits");
 }
 
-async fn dated_files(library: &Library, view_id: &str, day: &str) -> Vec<ViewEntry> {
+pub(super) async fn dated_files(library: &Library, view_id: &str, day: &str) -> Vec<ViewEntry> {
     let saved = library.saved_views();
     let plan = saved.open(view_id.into()).await.unwrap();
     let mut directory = plan.root;
@@ -382,7 +382,7 @@ async fn round_trip(signed: bool) {
         old
     );
     let observe = async |folder: Option<&Path>| {
-        subscription::observe(
+        Box::pin(subscription::observe(
             &nas,
             &replica,
             &local_owner,
@@ -391,14 +391,13 @@ async fn round_trip(signed: bool) {
             root,
             events,
             folder,
-        )
+        ))
         .await;
     };
     if signed {
         let volume = finder::Volume::new(&mapping, workspace, &mount_root, &view)
             .await
             .unwrap();
-        let names = ["fx.Sample room file-z.bin", "fx.Sample room file-a.bin"];
         let session = volume
             .mounted(true, async |mounted| {
                 let folder = mounted.join("date-type").join(&day).join("other");
@@ -407,13 +406,15 @@ async fn round_trip(signed: bool) {
             })
             .await
             .unwrap();
+        volume.verify_finder_cache().await.unwrap();
         let reopened = volume
             .mounted(false, async |mounted| {
                 let folder = mounted.join("date-type").join(&day).join("other");
-                for name in names {
+                for (source, body) in subscription::samples() {
                     assert_eq!(
-                        tokio::fs::read(folder.join(name)).await?,
-                        subscription::CONTENT
+                        tokio::fs::read(folder.join(format!("fx.Sample room {source}.bin")))
+                            .await?,
+                        body
                     );
                 }
                 Ok(())

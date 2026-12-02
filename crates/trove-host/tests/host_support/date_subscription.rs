@@ -17,8 +17,18 @@ use weft_core::{items::LocalFileStatus, service::Owner};
 use weft_file_cache::{FileCache, ReadPeer};
 
 const PLUGIN: &str = "management-fixture";
-pub(super) const CONTENT: &[u8] =
-    b"real provider fixture bytes through Connect, disk, CAS and Item";
+pub(super) fn samples() -> [(&'static str, &'static [u8]); 2] {
+    [
+        (
+            "file-z",
+            b"real provider fixture bytes through Connect, disk, CAS and Item",
+        ),
+        (
+            "file-a",
+            b"next provider fixture bytes through Connect, disk, CAS and Item",
+        ),
+    ]
+}
 
 pub(super) async fn register(nas: &NasHost, root: &Path) -> UnixListener {
     let rpc = rpc::connect(&nas.endpoints().unwrap().management_socket)
@@ -186,7 +196,7 @@ pub(super) async fn observe(
     let command = state.active_command_id.unwrap();
     let mut names = Vec::new();
     let mut first_day = None;
-    for (index, (source, gate)) in [("file-z", b'm'), ("file-a", b'l')].into_iter().enumerate() {
+    for (index, ((source, body), gate)) in samples().into_iter().zip([b'm', b'l']).enumerate() {
         let file_id = tokio::time::timeout(WAIT, async {
             let mut changes = nas.owner().changes();
             loop {
@@ -239,7 +249,7 @@ pub(super) async fn observe(
             Default::default(),
         )
         .unwrap();
-        read_entry(&cache, peer, entry, CONTENT).await;
+        read_entry(&cache, peer, entry, body).await;
         cache.close().await.unwrap();
         let job = rpc
             .get_job(JobKey {
@@ -257,7 +267,7 @@ pub(super) async fn observe(
         assert!(job.targets >= 3);
         eprintln!(
             "replica date-type/{day}/other/{name}: cold-read {} bytes at the verified BLAKE3 version, job {} published {}/3 at {} ms",
-            CONTENT.len(),
+            body.len(),
             job.state,
             job.published_files,
             started.elapsed().as_millis()

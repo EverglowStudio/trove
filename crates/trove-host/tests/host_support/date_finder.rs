@@ -2,8 +2,9 @@
 #[path = "../daemon_views/support.rs"]
 mod process;
 
-use super::{NasHost, id, subscription::CONTENT};
-use process::{Daemon, check, guarded, successful_exit, unmounted};
+use super::{NasHost, id, subscription::samples};
+pub(crate) use process::guarded;
+use process::{Daemon, check, successful_exit, unmounted};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,7 +17,7 @@ use tokio::process::{Child, Command};
 use trove_host::{Error, Result};
 use trove_management::api::SubscriptionKey;
 
-pub(super) struct Volume {
+pub(crate) struct Volume {
     run: PathBuf,
     mapping: PathBuf,
     workspace: String,
@@ -26,7 +27,7 @@ pub(super) struct Volume {
 }
 
 impl Volume {
-    pub(super) async fn new(
+    pub(crate) async fn new(
         mapping: &Path,
         workspace: &str,
         root_item: &str,
@@ -60,7 +61,7 @@ impl Volume {
         })
     }
 
-    pub(super) async fn mounted(
+    pub(crate) async fn mounted(
         &self,
         initialize: bool,
         probe: impl AsyncFnOnce(&Path) -> Result<()>,
@@ -107,7 +108,7 @@ impl Volume {
                     .is_ok_and(|s| s.filesystem_type_name() == "weftfs"),
                 "expected a signed weftfs mount",
             )?;
-            probe(&mount).await?;
+            Box::pin(probe(&mount)).await?;
             Ok((startup, session))
         })
         .await;
@@ -116,6 +117,33 @@ impl Volume {
         });
         let detached = unmounted(&self.run, &mount, phase).await;
         Error::combine(observed, Error::combine(stopped, detached)).map(|(_, session)| session)
+    }
+
+    pub(super) async fn verify_finder_cache(&self) -> Result<()> {
+        let cache = weft_file_cache::FileCache::open(
+            self.run.join("library/mount-cache"),
+            Default::default(),
+        )
+        .map_err(|_| Error::Invalid("could not reopen the signed volume's read cache"))?;
+        let result = samples().into_iter().try_for_each(|(_, bytes)| {
+            let version = weft_core::files::Manifest {
+                hash: blake3::hash(bytes).to_hex().to_string(),
+                size: bytes.len() as u64,
+            };
+            check(
+                cache
+                    .coverage(&version)
+                    .is_ok_and(|c| c.cached_bytes == version.size),
+                "missing verified content in the signed volume's private cache",
+            )
+        });
+        Error::combine(
+            result,
+            cache
+                .close()
+                .await
+                .map_err(|_| Error::Invalid("could not close the signed volume's read cache")),
+        )
     }
 }
 
@@ -136,10 +164,10 @@ impl Observer {
             .ok_or(Error::Invalid("Finder probe required"))?;
         let cli = std::env::var_os("TROVE_TEST_MANAGEMENT_CLI")
             .ok_or(Error::Invalid("management CLI required"))?;
-        let targets = ["file-z", "file-a"].map(|source| {
+        let targets = samples().map(|(source, body)| {
             json!({
-                "name":format!("fx.Sample room {source}.bin"), "offset":0, "size":CONTENT.len(),
-                "length":CONTENT.len(), "sha256":format!("{:x}", Sha256::digest(CONTENT)),
+                "name":format!("fx.Sample room {source}.bin"), "offset":0, "size":body.len(),
+                "length":body.len(), "sha256":format!("{:x}", Sha256::digest(body)),
             })
         });
         let spec = root.join("finder.json");
