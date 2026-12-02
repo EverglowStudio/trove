@@ -170,7 +170,11 @@ impl ManagementStore {
             .collect()
     }
 
-    pub(super) async fn request_maintenance_cancel(&self, id: Uuid) -> Result<Run> {
+    pub(super) async fn set_maintenance_cancel(
+        &self,
+        id: Uuid,
+        finished_at: Option<i64>,
+    ) -> Result<Run> {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -178,12 +182,26 @@ impl ManagementStore {
                 .one(&tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-            let progress = active(row.clone())?.progress;
-            if !row.terminal && !row.cancel_requested {
-                let mut row = row.into_active_model();
-                row.cancel_requested = Set(true);
-                row.update(&tx).await?;
+            let mut progress = active(row.clone())?.progress;
+            if row.terminal || (finished_at.is_none() && row.cancel_requested) {
+                return Ok(progress);
             }
+            let cancel_requested = row.cancel_requested;
+            let generation = row.generation;
+            let mut row = row.into_active_model();
+            if let Some(now) = finished_at {
+                if !cancel_requested {
+                    return Err(Error::Conflict);
+                }
+                cancel_run(&mut progress);
+                progress.finished_at_ms = Some(now);
+                row.generation = Set(generation.checked_add(1).ok_or(Error::Capacity)?);
+                row.terminal = Set(true);
+                row.payload = Set(encode(&progress)?);
+            } else {
+                row.cancel_requested = Set(true);
+            }
+            row.update(&tx).await?;
             Ok(progress)
         }
         .await;
@@ -196,7 +214,7 @@ impl ManagementStore {
         mut next: Run,
         entries: Vec<ReportEntry>,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<RunState> {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -208,9 +226,7 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             if row.cancel_requested {
-                next.state = RunState::Cancelled;
-                next.waiting = None;
-                next.error = None;
+                cancel_run(&mut next);
             }
             if next.state.terminal() {
                 next.finished_at_ms = Some(now);
@@ -257,7 +273,7 @@ impl ManagementStore {
             row.terminal = Set(next.state.terminal());
             row.payload = Set(encode(&next)?);
             row.update(&tx).await?;
-            Ok(())
+            Ok(next.state)
         }
         .await;
         finish(tx, result).await
@@ -305,6 +321,12 @@ impl ManagementStore {
             through,
         })
     }
+}
+
+fn cancel_run(progress: &mut Run) {
+    progress.state = RunState::Cancelled;
+    progress.waiting = None;
+    progress.error = None;
 }
 
 async fn admit(

@@ -5,6 +5,8 @@ mod inspect;
 pub(crate) mod schema;
 mod state;
 
+pub(crate) use executor::Execution;
+
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};

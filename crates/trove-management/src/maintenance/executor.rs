@@ -17,10 +17,17 @@ use weft_core::{
     files::{FileError, FileStore},
 };
 
-type Inputs = BTreeMap<(Uuid, String), Arc<Frozen>>;
 type StepOutput = (Progress, Vec<ReportEntry>, Option<Checkpoint>);
 const TICK: Duration = Duration::from_millis(200);
 const PRESSURE_SAMPLE: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+pub(crate) struct Execution {
+    /// A run owns its turn through both its worker and its durable settlement.
+    current: Option<Uuid>,
+    io: Option<(Uuid, CancellationToken)>,
+    inputs: BTreeMap<(Uuid, String), Arc<Frozen>>,
+}
 
 impl Management {
     pub(crate) fn start_maintenance(self: &Arc<Self>) {
@@ -28,7 +35,6 @@ impl Management {
         let stop = self.stop.clone();
         let task = owned(
             async move {
-                let mut inputs = Inputs::new();
                 let mut tick = tokio::time::interval(TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -39,7 +45,7 @@ impl Management {
                     let Some(owner) = owner.upgrade() else {
                         break;
                     };
-                    if let Err(error) = Box::pin(owner.maintenance_tick(&stop, &mut inputs)).await
+                    if let Err(error) = Box::pin(owner.maintenance_tick(&stop)).await
                         && !stop.is_cancelled()
                     {
                         Failure::record(error, "maintenance_tick");
@@ -58,14 +64,14 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let now = now()?;
+        let now_ms = now()?;
         match command {
             Command::PutPlan {
                 plan,
                 expected_revision,
             } => self
                 .store
-                .save_maintenance(plan, expected_revision, now)
+                .save_maintenance(plan, expected_revision, now_ms)
                 .await
                 .map(Reply::Plan),
             Command::GetPlan { id } => self.store.get_maintenance_plan(id).await.map(Reply::Plan),
@@ -74,7 +80,7 @@ impl Management {
                 expected_revision,
             } => self
                 .store
-                .trigger_maintenance(id, expected_revision, now)
+                .trigger_maintenance(id, expected_revision, now_ms)
                 .await
                 .map(Reply::Run),
             Command::GetRun { run_id } => {
@@ -106,26 +112,21 @@ impl Management {
                 .await
                 .map(Reply::Report),
             Command::Cancel { run_id } => {
-                let mut run = self.store.request_maintenance_cancel(run_id).await?;
-                if let Some((_, cancel)) = self
-                    .maintenance_io
-                    .lock()
-                    .expect("maintenance I/O")
-                    .as_ref()
-                    .filter(|(id, _)| *id == run_id)
-                {
-                    cancel.cancel();
-                }
+                // Persist the request before observing ownership. A later turn
+                // for this run will see the request before taking any action.
+                self.store.set_maintenance_cancel(run_id, None).await?;
                 let mut tick = tokio::time::interval(PRESSURE_SAMPLE);
                 loop {
-                    if run.state.terminal() && !self.maintenance_io_active(run_id) {
-                        return Ok(Reply::Run(run));
+                    if !self.cancel_maintenance_turn(run_id) {
+                        return self
+                            .finish_maintenance_cancel(run_id, now()?)
+                            .await
+                            .map(Reply::Run);
                     }
                     tokio::select! { biased;
                         _ = self.stop.cancelled() => return Err(Error::Closed),
                         _ = tick.tick() => {},
                     }
-                    run = self.store.maintenance_run(run_id).await?;
                 }
             }
         }
@@ -137,14 +138,40 @@ impl Management {
     }
 
     fn maintenance_io_active(&self, run_id: Uuid) -> bool {
-        self.maintenance_io
+        self.maintenance_execution
             .lock()
-            .expect("maintenance I/O")
+            .expect("maintenance execution")
+            .io
             .as_ref()
             .is_some_and(|(id, _)| *id == run_id)
     }
 
-    async fn maintenance_tick(&self, stop: &HostStop, inputs: &mut Inputs) -> Result<()> {
+    fn cancel_maintenance_turn(&self, run_id: Uuid) -> bool {
+        let execution = self
+            .maintenance_execution
+            .lock()
+            .expect("maintenance execution");
+        if let Some((_, cancel)) = execution.io.as_ref().filter(|(id, _)| *id == run_id) {
+            cancel.cancel();
+        }
+        execution.current == Some(run_id)
+    }
+
+    async fn finish_maintenance_cancel(&self, run_id: Uuid, now: i64) -> Result<Run> {
+        let run = self.store.set_maintenance_cancel(run_id, Some(now)).await?;
+        self.forget_maintenance_inputs(run_id);
+        Ok(run)
+    }
+
+    fn forget_maintenance_inputs(&self, run_id: Uuid) {
+        self.maintenance_execution
+            .lock()
+            .expect("maintenance execution")
+            .inputs
+            .retain(|(id, _), _| *id != run_id);
+    }
+
+    async fn maintenance_tick(&self, stop: &HostStop) -> Result<()> {
         self.store.admit_due_maintenance(now()?).await?;
         let mut after = String::new();
         loop {
@@ -154,7 +181,7 @@ impl Management {
             }
             for run in candidates {
                 after = run.row.id.clone();
-                if Box::pin(self.maintenance_one(run, stop, inputs)).await? {
+                if Box::pin(self.maintenance_one(run, stop)).await? {
                     return Ok(());
                 }
             }
@@ -162,35 +189,26 @@ impl Management {
         Ok(())
     }
 
-    async fn maintenance_one(
-        &self,
-        run: ActiveRun,
-        stop: &HostStop,
-        inputs: &mut Inputs,
-    ) -> Result<bool> {
+    async fn maintenance_one(&self, run: ActiveRun, stop: &HostStop) -> Result<bool> {
         let mut next = run.progress.clone();
         let now_ms = now()?;
-        if run.row.cancel_requested {
-            next.state = RunState::Cancelled;
-            next.waiting = None;
-            inputs.retain(|(id, _), _| *id != next.id);
-            return self
-                .store
-                .advance_maintenance(run, next, Vec::new(), now_ms)
-                .await
-                .map(|()| false);
+        let _turn = self.begin_maintenance_turn(next.id)?;
+        // A cancellation may settle a queued run between selection and this turn.
+        if run.row.cancel_requested || self.store.maintenance_cancel_requested(next.id).await? {
+            self.finish_maintenance_cancel(next.id, now_ms).await?;
+            return Ok(false);
         }
         let plan = self.store.get_maintenance_plan(next.plan_id).await?;
         if plan.revision != next.revision {
             next.state = RunState::InputChanged;
             next.waiting = None;
             next.error = Some("plan_revision_changed".into());
-            inputs.retain(|(id, _), _| *id != next.id);
+            self.forget_maintenance_inputs(next.id);
             return self
                 .store
                 .advance_maintenance(run, next, Vec::new(), now_ms)
                 .await
-                .map(|()| false);
+                .map(|_| false);
         }
         let Some(index) = next.steps.iter().position(|step| !step.completed) else {
             next.state = RunState::Succeeded;
@@ -200,7 +218,7 @@ impl Management {
                 .store
                 .advance_maintenance(run, next, Vec::new(), now_ms)
                 .await
-                .map(|()| false);
+                .map(|_| false);
         };
         let managed = self
             .store
@@ -277,16 +295,9 @@ impl Management {
         let mut checkpoint = None;
         let original = next.steps[index].clone();
         let mut timing = RunMetrics::default();
-        let outcome = Box::pin(self.maintenance_step(
-            &run.plan,
-            &next,
-            index,
-            files,
-            stop,
-            inputs,
-            &mut timing,
-        ))
-        .await;
+        let outcome =
+            Box::pin(self.maintenance_step(&run.plan, &next, index, files, stop, &mut timing))
+                .await;
         next.metrics.io_micros = next.metrics.io_micros.saturating_add(timing.io_micros);
         next.metrics.yielded_batches = next
             .metrics
@@ -318,16 +329,19 @@ impl Management {
             next.state = RunState::Failed;
             next.error = Some("history_object_failed".into());
         }
-        if next.state.terminal() || next.steps[index].completed {
-            inputs.remove(&(next.id, step.id.clone()));
-        }
+        let run_id = next.id;
+        let finished_step = next.steps[index].completed;
         let _checkpoint_io = checkpoint
             .as_ref()
             .map(|_| self.occupy_maintenance_io(next.id, CancellationToken::new()))
             .transpose()?;
-        self.store
+        let state = self
+            .store
             .advance_maintenance(run, next, entries, now()?)
             .await?;
+        if state.terminal() || finished_step {
+            self.forget_maintenance_inputs(run_id);
+        }
         if let Some(checkpoint) = checkpoint {
             tokio::task::spawn_blocking(move || checkpoint.publish())
                 .await?
@@ -346,7 +360,6 @@ impl Management {
         index: usize,
         files: FileStore,
         stop: &HostStop,
-        inputs: &mut Inputs,
         timing: &mut RunMetrics,
     ) -> std::result::Result<StepOutput, StepError> {
         let mut progress = run.steps[index].clone();
@@ -495,8 +508,15 @@ impl Management {
             }
             operation @ Operation::AdoptHistory { sha256, .. } => {
                 let key = (run.id, progress.id.clone());
-                let handle = if let Some(handle) = inputs.get(&key) {
-                    handle.clone()
+                let existing = self
+                    .maintenance_execution
+                    .lock()
+                    .expect("maintenance execution")
+                    .inputs
+                    .get(&key)
+                    .cloned();
+                let handle = if let Some(handle) = existing {
+                    handle
                 } else {
                     let operation = operation.clone();
                     let frozen = self
@@ -505,7 +525,11 @@ impl Management {
                         })
                         .await?;
                     let handle = Arc::new(frozen);
-                    inputs.insert(key, handle.clone());
+                    self.maintenance_execution
+                        .lock()
+                        .expect("maintenance execution")
+                        .inputs
+                        .insert(key, handle.clone());
                     handle
                 };
                 progress.input = Some(sha256.clone());
@@ -619,20 +643,43 @@ impl Management {
     }
 
     fn occupy_maintenance_io(&self, id: Uuid, token: CancellationToken) -> Result<ClearIo<'_>> {
-        let mut slot = self.maintenance_io.lock().expect("maintenance I/O");
-        if slot.is_some() {
+        let mut execution = self
+            .maintenance_execution
+            .lock()
+            .expect("maintenance execution");
+        if execution.current != Some(id) || execution.io.is_some() {
             return Err(Error::Conflict);
         }
-        *slot = Some((id, token));
-        Ok(ClearIo(&self.maintenance_io))
+        execution.io = Some((id, token));
+        Ok(ClearIo(&self.maintenance_execution))
+    }
+
+    fn begin_maintenance_turn(&self, id: Uuid) -> Result<ClearTurn<'_>> {
+        let mut execution = self
+            .maintenance_execution
+            .lock()
+            .expect("maintenance execution");
+        if execution.current.is_some() {
+            return Err(Error::Conflict);
+        }
+        execution.current = Some(id);
+        Ok(ClearTurn(&self.maintenance_execution))
     }
 }
 
-struct ClearIo<'a>(&'a Mutex<Option<(Uuid, CancellationToken)>>);
+struct ClearIo<'a>(&'a Mutex<Execution>);
 
 impl Drop for ClearIo<'_> {
     fn drop(&mut self) {
-        self.0.lock().expect("maintenance I/O").take();
+        self.0.lock().expect("maintenance execution").io.take();
+    }
+}
+
+struct ClearTurn<'a>(&'a Mutex<Execution>);
+
+impl Drop for ClearTurn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("maintenance execution").current.take();
     }
 }
 

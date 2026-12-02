@@ -68,6 +68,22 @@ async fn real_nas_maintenance_yields_to_ingest_and_drains_cancel() {
     };
     eventually(waiting_on_writer).await;
 
+    let mut queued_plan = plan.clone();
+    queued_plan.id = Uuid::now_v7();
+    let queued = trigger_plan(&control, queued_plan).await;
+    assert!(run.id < queued.id);
+    let queued = reply_run(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rpc_call(&control, Command::Cancel { run_id: queued.id }),
+        )
+        .await
+        .expect("cancel must finish while the first run still owns I/O"),
+    );
+    assert_eq!(queued.state, RunState::Cancelled);
+    assert!(!queued.active_io);
+    assert!(get(&control, run.id).await.active_io && use_held(store.root()));
+
     let key = begin_ingest(&control, source_id).await;
     let (mut frames, _) = tokio::time::timeout(WAIT, gate.accept())
         .await

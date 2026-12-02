@@ -180,6 +180,33 @@ async fn real_nas_maintenance_waits_for_https_reads_and_reopens_the_same_run() {
     })
     .await;
     assert_eq!(fs::read_to_string(&cursor).unwrap(), "0\n");
+    let mut queued_plan = config.clone();
+    queued_plan.id = Uuid::now_v7();
+    queued_plan.enabled = false;
+    let queued = trigger_plan(&control, queued_plan).await;
+    assert!(run.id < queued.id);
+    let cancel_queued = Command::Cancel { run_id: queued.id };
+    let queued_at = Instant::now();
+    let queued_cancelled = reply_run(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cli_call(&cli, &socket, cancel_queued.clone()),
+        )
+        .await
+        .expect("cancel must finish while the first run remains blocked by .adoption.lock"),
+    );
+    let queued_cancel_micros = queued_at.elapsed().as_micros();
+    assert_eq!(queued_cancelled.state, RunState::Cancelled);
+    assert!(!queued_cancelled.active_io);
+    assert_eq!(queued_cancelled.steps[0].processed, 0);
+    assert_eq!(
+        reply_run(rpc_call(&control, cancel_queued).await),
+        queued_cancelled
+    );
+    assert_eq!(get(&control, run.id).await.steps[0].processed, 0);
+    assert_eq!(fs::read_to_string(&cursor).unwrap(), "0\n");
+    assert!(read_report(&control, queued.id).await.is_empty());
+
     let external = tokio::process::Command::new(std::env::var_os("TROVE_TEST_CAS_ADOPT").unwrap())
         .arg(store.root())
         .arg(&external_source)
@@ -259,6 +286,7 @@ async fn real_nas_maintenance_waits_for_https_reads_and_reopens_the_same_run() {
     let nas = NasHost::open(input.config.clone()).await.unwrap();
     let socket = nas.endpoints().unwrap().management_socket;
     let control = management_rpc::connect(&socket).await.unwrap();
+    assert_eq!(get(&control, queued.id).await, queued_cancelled);
     let replay = reply_run(cli_call(&cli, &socket, trigger()).await);
     assert_eq!(replay.id, checkpoint.id);
     assert_eq!(replay.steps[0].cursor, checkpoint.steps[0].cursor);
@@ -363,7 +391,7 @@ async fn real_nas_maintenance_waits_for_https_reads_and_reopens_the_same_run() {
     assert_eq!(first.state, RunState::Cancelled);
     assert_eq!(reply_run(rpc_call(&control, cancel()).await), first);
     println!(
-        "MAINTENANCE baseline_us={baseline} overlap_max_us={} max_yield_us={} yielded_batches={} candidate_bytes={} history_io_us={} io_us={} run_bytes={} runs=1",
+        "MAINTENANCE baseline_us={baseline} overlap_max_us={} max_yield_us={} yielded_batches={} candidate_bytes={} history_io_us={} io_us={} run_bytes={} queued_cancel_us={queued_cancel_micros}",
         overlap.iter().max().unwrap(),
         result.metrics.max_yield_micros,
         result.metrics.yielded_batches,
