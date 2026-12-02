@@ -23,6 +23,15 @@ const assets = new Map([
 const html = '<!doctype html><title>Catalog search OPFS fixture</title>';
 const worker = `import init, { catalog_search_contract, catalog_search_reopen,
   catalog_search_probe_prepare, catalog_search_probe_measure } from '/bindings.js';
+const reportError = (error) => self.postMessage({ error: error?.stack ?? String(error) });
+self.addEventListener('error', (event) => {
+  event.preventDefault();
+  reportError(event.error ?? event.message);
+});
+self.addEventListener('unhandledrejection', (event) => {
+  event.preventDefault();
+  reportError(event.reason);
+});
 try {
   await init();
   const params = new URLSearchParams(self.location.search);
@@ -35,7 +44,7 @@ try {
     default: result = { report: JSON.parse(await catalog_search_contract(${rows})) };
   }
   self.postMessage({ result });
-} catch (error) { self.postMessage({ error: String(error) }); }`;
+} catch (error) { reportError(error); }`;
 
 const server = createServer(async (request, response) => {
   const path = request.url.split('?')[0];
@@ -84,12 +93,12 @@ try {
       const worker = new Worker(url, { type: 'module' });
       worker.onmessage = ({ data }) => {
         worker.terminate();
-        if (data.error) reject(new Error(data.error));
+        if (data.error) reject(new Error(`${url}: ${data.error}`));
         else resolve(data.result);
       };
       worker.onerror = ({ message }) => {
         worker.terminate();
-        reject(new Error(message));
+        reject(new Error(`${url}: ${message}`));
       };
     });
     const storage = await navigator.storage.estimate();

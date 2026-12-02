@@ -28,49 +28,93 @@ pub async fn catalog_search_reopen() -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub async fn catalog_search_probe_prepare(rows: u32) -> String {
-    use serde_json::json;
-    use trove_core::library::Library;
-    use web_time::Instant;
-    use weft_core::service::Owner;
-
-    let owner = Owner::open(PROBE_DATABASE).await.unwrap();
-    let library = Library::local(owner.clone(), "catalog-search-probe");
-    let start = Instant::now();
-    corpus::seed(&library, rows).await.unwrap();
-    let seed_ms = sample::milliseconds(start);
-    let start = Instant::now();
-    let version = library.catalog().rebuild_search().await.unwrap();
-    let rebuild_ms = sample::milliseconds(start);
-    let state = library.state().await.unwrap();
-    let index_size = sample::index_size(&owner, &library.space().workspace_id)
-        .await
-        .unwrap();
-    owner.close().await.unwrap();
-    assert_eq!(index_size.documents, i64::from(rows + corpus::FIXED_ITEMS));
-    json!({"corpus_version": corpus::CORPUS_VERSION, "generated_items": rows, "graph_items": state.item_count,
-        "index_size": index_size, "seed_ms": seed_ms, "rebuild_ms": rebuild_ms, "version": version,
-        "queries": sample::QUERIES.len()}).to_string()
+fn browser_error(phase: &str, error: impl std::fmt::Display) -> wasm_bindgen::JsValue {
+    wasm_bindgen::JsValue::from_str(&format!("{phase}: {error}"))
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub async fn catalog_search_probe_measure(cold_case: Option<usize>, rounds: u32) -> String {
+pub async fn catalog_search_probe_prepare(rows: u32) -> Result<String, wasm_bindgen::JsValue> {
+    use serde_json::json;
+    use trove_core::library::Library;
+    use web_time::Instant;
+    use weft_core::service::Owner;
+
+    let owner = Owner::open(PROBE_DATABASE)
+        .await
+        .map_err(|error| browser_error("open corpus", error))?;
+    let library = Library::local(owner.clone(), "catalog-search-probe");
+    let result = async {
+        let start = Instant::now();
+        corpus::seed(&library, rows)
+            .await
+            .map_err(|error| browser_error("seed corpus", error))?;
+        let seed_ms = sample::milliseconds(start);
+        let start = Instant::now();
+        let version = library
+            .catalog()
+            .rebuild_search()
+            .await
+            .map_err(|error| browser_error("rebuild search index", error))?;
+        let rebuild_ms = sample::milliseconds(start);
+        let state = library
+            .state()
+            .await
+            .map_err(|error| browser_error("read corpus state", error))?;
+        let index_size = sample::index_size(&owner, &library.space().workspace_id)
+            .await
+            .map_err(|error| browser_error("measure search index", error))?;
+        let expected = i64::from(rows + corpus::FIXED_ITEMS);
+        if index_size.documents != expected {
+            return Err(browser_error(
+                "measure search index",
+                format_args!(
+                    "expected {expected} documents, found {}",
+                    index_size.documents
+                ),
+            ));
+        }
+        Ok(
+            json!({"corpus_version": corpus::CORPUS_VERSION, "generated_items": rows,
+            "graph_items": state.item_count, "index_size": index_size, "seed_ms": seed_ms,
+            "rebuild_ms": rebuild_ms, "version": version, "queries": sample::QUERIES.len()})
+            .to_string(),
+        )
+    }
+    .await;
+    let closed = owner.close().await;
+    let result = result?;
+    closed.map_err(|error| browser_error("close corpus", error))?;
+    Ok(result)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn catalog_search_probe_measure(
+    cold_case: Option<usize>,
+    rounds: u32,
+) -> Result<String, wasm_bindgen::JsValue> {
     use serde_json::json;
     use trove_core::library::Library;
     use web_time::Instant;
     use weft_core::service::Owner;
 
     let start = Instant::now();
-    let owner = Owner::open(PROBE_DATABASE).await.unwrap();
+    let owner = Owner::open(PROBE_DATABASE)
+        .await
+        .map_err(|error| browser_error("reopen corpus", error))?;
     let library = Library::local(owner.clone(), "catalog-search-probe");
     let result = if let Some(case) = cold_case {
-        let measured = sample::read(&library, case).await.unwrap();
-        json!({"sample": measured, "opened_and_query_ms": sample::milliseconds(start)})
+        sample::read(&library, case).await.map(|sample| {
+            json!({ "sample": sample, "opened_and_query_ms": sample::milliseconds(start) })
+        })
     } else {
-        json!(sample::hot(&library, rounds).await.unwrap())
+        sample::hot(&library, rounds)
+            .await
+            .map(|samples| json!(samples))
     };
-    owner.close().await.unwrap();
-    result.to_string()
+    let closed = owner.close().await;
+    let result = result.map_err(|error| browser_error("query corpus", error))?;
+    closed.map_err(|error| browser_error("close corpus", error))?;
+    Ok(result.to_string())
 }
