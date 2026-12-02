@@ -306,8 +306,8 @@ async fn published_file_replays_across_reopen_and_concurrent_representations_sha
     assert_eq!(directory_entries[0].id, directory.created_edges["entry"]);
     assert_eq!(directory_entries[0].name, "source.bin");
     let ready = library.state().await.unwrap();
-    assert_eq!(ready.item_count, baseline.item_count + 3);
-    assert_eq!(ready.edge_count, baseline.edge_count + 5);
+    assert_eq!(ready.item_count, baseline.item_count + 5);
+    assert_eq!(ready.edge_count, baseline.edge_count + 9);
     assert_eq!(ready.change_head, baseline.change_head + 2);
     drop(sibling);
     drop(library);

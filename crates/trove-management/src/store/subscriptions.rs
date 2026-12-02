@@ -578,6 +578,7 @@ impl ManagementStore {
         workspace: &str,
         item: &SubscriptionItem,
         artifact: &str,
+        view_source: Option<&str>,
         now: i64,
     ) -> Result<Option<runs::Model>> {
         let key = SubscriptionKey {
@@ -678,6 +679,7 @@ impl ManagementStore {
                     request: request.clone(),
                     placement: None,
                     capture_writeback: None,
+                    view_source: view_source.map(str::to_owned),
                 };
                 let mut row = binding::ActiveModel {
                     command_id: Set(command.clone()),

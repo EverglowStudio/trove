@@ -386,14 +386,24 @@ impl Management {
                 if state.next_check_at_ms.is_none_or(|due| due > now) {
                     return Ok(None);
                 }
-                let plugin = match self.plugin(&item.subscription.source_provider).await {
-                    Ok(p) => p,
-                    Err(Error::NotFound) => return Ok(None),
-                    Err(e) => return Err(e),
+                let plugin = self
+                    .plugins
+                    .lock()
+                    .await
+                    .get(&item.subscription.source_provider)
+                    .cloned();
+                let Some(plugin) = plugin else {
+                    return Ok(None);
                 };
                 let Some(run) = self
                     .store
-                    .admit_subscription(workspace, &item, &plugin.manifest().artifact, now)
+                    .admit_subscription(
+                        workspace,
+                        &item,
+                        &plugin.handle.manifest().artifact,
+                        plugin.metadata.view.as_ref().map(|view| view.id.as_str()),
+                        now,
+                    )
                     .await?
                 else {
                     return Ok(None);
@@ -433,7 +443,8 @@ impl Management {
         } else {
             let mut record = self.ingest.jobs().query(&key).await?;
             let mut failure = None;
-            let mut publications = Publications::default();
+            let binding = self.store.binding(&run.command_id).await?;
+            let mut publications = Publications::new(binding.view_source.clone());
             if let JobRecord::Full(job) = &record
                 && run.execution_node_id == self.store.node_id
                 && !job.paused_by_user
@@ -449,7 +460,6 @@ impl Management {
                 if job.published_files > 0 {
                     let _ = publications.drain(&library, self.ingest.jobs(), job).await;
                 }
-                let binding = self.store.binding(&run.command_id).await?;
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
                 let execution = match self
                     .start_file(start, None, Some(binding), Some(previous))

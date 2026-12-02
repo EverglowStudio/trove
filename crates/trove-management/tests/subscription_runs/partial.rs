@@ -1,13 +1,16 @@
 use super::*;
 use crate::support::partial::{FIRST, HEAD, LAST, MIDDLE, PREFIX, ROOT};
 use trove_core::library::{
-    Library,
-    catalog::{AUTHORED_RELATION, WORK_FILE_RELATION},
+    ItemEdge, Library,
+    catalog::{
+        ARTIFACT_FILE_RELATION, AUTHORED_RELATION, WORK_ARTIFACT_RELATION, WORK_FILE_RELATION,
+        facts::{SOURCE_PROVIDER, TimeField},
+    },
 };
 use weft_core::items::{ItemQuery, ItemQueryScope};
 use weft_ingest::jobs::{JobKey as DurableKey, JobState};
 
-async fn graph(h: &Harness, file: &str) -> (String, String) {
+async fn graph(h: &Harness, file: &str) -> (String, String, String, ItemEdge, i64) {
     let library = Library::local(h.route_owner.clone(), SPACE);
     let parent = async |child: String, relation: &str| {
         let parents = library
@@ -26,11 +29,34 @@ async fn graph(h: &Harness, file: &str) -> (String, String) {
             .await
             .unwrap();
         assert_eq!(parents.entries.len(), 1);
-        parents.entries[0].item.id.clone()
+        parents.entries.into_iter().next().unwrap()
     };
-    let work = parent(file.into(), WORK_FILE_RELATION).await;
-    let author = parent(work.clone(), AUTHORED_RELATION).await;
-    (author, work)
+    let work = parent(file.into(), WORK_FILE_RELATION).await.item.id;
+    let author = parent(work.clone(), AUTHORED_RELATION).await.item.id;
+    let binding = parent(file.into(), ARTIFACT_FILE_RELATION).await;
+    let artifact = binding.item.id;
+    let edge = binding.edge.unwrap();
+    assert_eq!(
+        parent(artifact.clone(), WORK_ARTIFACT_RELATION)
+            .await
+            .item
+            .id,
+        work
+    );
+    let member = library.catalog().get(artifact.clone()).await.unwrap();
+    assert_eq!(member.properties[SOURCE_PROVIDER], "synthetic");
+    let imported = member.properties[TimeField::FirstImport.property()]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        member.properties[TimeField::LatestImport.property()],
+        imported
+    );
+    assert_eq!(
+        edge.properties[TimeField::BindingImported.property()],
+        imported
+    );
+    (author, work, artifact, edge, imported)
 }
 
 async fn read_gate(h: &Harness) -> (u8, tokio::net::UnixStream) {
@@ -64,10 +90,9 @@ async fn pg_ordinary_partial_batch() {
     ordinary_batch(url, b'?').await;
 }
 
-async fn ordinary_batch(url: String, middle_reply: u8) {
-    let h = Harness::database(Some(url.clone())).await;
+async fn start_subscription(h: &Harness) -> (SubscriptionKey, SubscriptionDraft) {
     let mut draft = draft(&h.platform.identity().await.unwrap());
-    let (account, _) = fixture_account(&h, "valid").await;
+    let (account, _) = fixture_account(h, "valid").await;
     draft.config.account_ref = Some(account);
     draft.external_id.value = ROOT.into();
     let key = h
@@ -99,6 +124,84 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
         .update_subscription(update(&key, &draft.config))
         .await
         .unwrap();
+    (key, draft)
+}
+
+async fn running_job(h: &Harness, key: &SubscriptionKey) -> DurableKey {
+    DurableKey {
+        namespace: "trove".into(),
+        command_id: h
+            .management
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .runtime
+            .active_command_id
+            .clone()
+            .unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn two_members_project_while_a_third_target_is_still_reading() {
+    let h = Harness::database(None).await;
+    let (key, _) = start_subscription(&h).await;
+    let mut gates = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let (marker, stream) = read_gate(&h).await;
+        assert!(gates.insert(marker, stream).is_none());
+    }
+    let job = running_job(&h, &key).await;
+    let jobs = h.ingest.jobs();
+    let verify = async |source: &str, unpublished: &[&str]| {
+        let receipt = until(async || {
+            jobs.targets(&job, "", 8)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.source.id == source && t.projected)
+                .and_then(|t| t.publication)
+        })
+        .await;
+        let (_, _, member, edge, imported) = graph(&h, &receipt.object.item_id).await;
+        assert_eq!(Some(imported), receipt.first_published_at_ms);
+        assert_eq!(edge.name, format!("{source}.bin"));
+        let targets = jobs.targets(&job, "", 8).await.unwrap();
+        for source in unpublished {
+            let target = targets
+                .iter()
+                .find(|target| target.source.id == *source)
+                .unwrap();
+            assert!(target.publication.is_none() && !target.projected);
+        }
+        assert_eq!(jobs.query(&job).await.unwrap().state(), JobState::Running);
+        (member, receipt.object.file.unwrap())
+    };
+    let first = verify(FIRST, &[MIDDLE, LAST]).await;
+    gates.remove(&b'm').unwrap().write_u8(b'+').await.unwrap();
+    let second = verify(MIDDLE, &[LAST]).await;
+    assert_ne!(first.0, second.0);
+    assert_eq!(first.1, second.1);
+    gates.remove(&b'l').unwrap().write_u8(b'+').await.unwrap();
+    until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|run| run.state == "completed" && run.published == 3)
+    })
+    .await;
+    assert!(h.finish().await.is_none());
+}
+
+async fn ordinary_batch(url: String, middle_reply: u8) {
+    let h = Harness::database(Some(url.clone())).await;
+    let (key, mut draft) = start_subscription(&h).await;
 
     let mut last = None;
     for _ in 0..2 {
@@ -111,18 +214,7 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
             _ => panic!("unexpected file"),
         }
     }
-    let job = DurableKey {
-        namespace: "trove".into(),
-        command_id: h
-            .management
-            .get_subscription(key.clone())
-            .await
-            .unwrap()
-            .runtime
-            .active_command_id
-            .clone()
-            .unwrap(),
-    };
+    let job = running_job(&h, &key).await;
     let jobs = h.ingest.jobs();
     let first = until(async || {
         let targets = jobs.targets(&job, "", 8).await.unwrap();
@@ -135,7 +227,7 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
         targets
             .into_iter()
             .find(|t| t.source.id == FIRST && t.projected)
-            .map(|t| t.publication.unwrap().object.item_id)
+            .and_then(|t| t.publication)
     })
     .await;
     assert_eq!(jobs.query(&job).await.unwrap().state(), JobState::Running);
@@ -148,7 +240,9 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
             .checkpoint,
         b"previous"
     );
-    let first_graph = graph(&h, &first).await;
+    let first_graph = graph(&h, &first.object.item_id).await;
+    assert_eq!(first_graph.3.name, format!("{FIRST}.bin"));
+    assert_eq!(Some(first_graph.4), first.first_published_at_ms);
     last.as_mut().unwrap().write_u8(b'+').await.unwrap();
     let history = || SubscriptionHistoryRequest {
         key: Some(key.clone()).into(),
@@ -204,7 +298,7 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
     assert_eq!(state.retry_keys, [MIDDLE, "unseen"]);
     assert!(state.paused_reason.is_none());
     assert_eq!(state.skip_keys, ["skipped"]);
-    assert_eq!(graph(&h, &first).await, first_graph);
+    assert_eq!(graph(&h, &first.object.item_id).await, first_graph);
     assert_eq!(graph(&h, &last_id).await, last_graph);
     assert!(
         h.ingest

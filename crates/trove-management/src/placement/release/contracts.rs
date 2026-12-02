@@ -400,6 +400,7 @@ fn completed_source_is_not_a_blanket_exemption_for_other_jobs_or_unresolved_work
             }),
             sealed: true,
             publication: Some(PublicationReceipt {
+                first_published_at_ms: None,
                 object: object.clone(),
                 effect: PublicationEffect::Created,
                 item_receipt: None,
@@ -502,6 +503,7 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
         ));
         let value = store::Binding {
             capture_writeback: None,
+            view_source: None,
             start_on_submit: false,
             recovery_start: None,
             source_id: p.intent.source_id.clone(),

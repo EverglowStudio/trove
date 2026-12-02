@@ -1,16 +1,26 @@
 use super::{Execution, Failure, ProjectionFailure, Result, storage, store};
 use crate::{Error, api::Job};
 use std::{collections::BTreeMap, collections::BTreeSet, time::Duration};
-use trove_core::library::{Library, catalog::projection::PublicationMetadata};
+use trove_core::library::{
+    Library,
+    catalog::projection::{PublicationMetadata, PublishedFile},
+};
 use weft_ingest::jobs::{JobSnapshot, JobState, JobStore, TargetCheckpoint};
 
-#[derive(Default)]
 pub(super) struct Publications {
+    view_source: Option<String>,
     // An immutable invalid envelope cannot prevent later, valid siblings being projected.
     invalid: BTreeMap<String, Error>,
 }
 
 impl Publications {
+    pub(super) fn new(view_source: Option<String>) -> Self {
+        Self {
+            view_source,
+            invalid: BTreeMap::new(),
+        }
+    }
+
     pub(super) async fn observe(
         &mut self,
         execution: &Execution,
@@ -75,7 +85,16 @@ impl Publications {
                     };
                     if let Err(error) = library
                         .catalog()
-                        .project_metadata(&job.request.plugin_id, &receipt.object.item_id, &public)
+                        .project_metadata(
+                            &job.request.plugin_id,
+                            PublishedFile {
+                                item_id: &receipt.object.item_id,
+                                file: receipt.object.file.as_ref(),
+                                first_published_at_ms: receipt.first_published_at_ms,
+                                view_source: self.view_source.as_deref(),
+                            },
+                            &public,
+                        )
                         .await
                     {
                         retry.get_or_insert_with(|| {

@@ -1,9 +1,12 @@
 //! Project a provider's public metadata onto an already published File.
+mod members;
+
 use super::{
-    facts::{self, FactOrigin, Facts, MediaKind, SourceFacts, TimeField, TimeInput},
+    facts::{self, FactOrigin, Facts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput},
     normalize::{normalize_mime, normalize_time},
     *,
 };
+use crate::library::ItemFile;
 use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::Value;
 use std::fmt;
@@ -46,6 +49,12 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 
 fn media_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<MediaKind, D::Error> {
     MediaKind::deserialize(String::deserialize(deserializer)?.into_deserializer())
+}
+
+fn media_role<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MediaRole>, D::Error> {
+    MediaRole::deserialize(String::deserialize(deserializer)?.into_deserializer()).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -92,10 +101,26 @@ struct PublicMedia {
     kind: MediaKind,
     #[serde(default, deserialize_with = "present")]
     mime: Option<String>,
+    #[serde(default, deserialize_with = "media_role")]
+    role: Option<MediaRole>,
+    #[serde(default, deserialize_with = "present")]
+    page_ordinal: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    collection: Option<String>,
 }
 
 /// An envelope whose immutable provider bytes passed strict structural validation.
 pub struct PublicationMetadata(PublicMetadata);
+
+/// Exact File evidence supplied by the publisher. The view source comes from
+/// the registered plugin's view declaration. Import time belongs to the receipt.
+#[derive(Clone, Copy, Default)]
+pub struct PublishedFile<'a> {
+    pub item_id: &'a str,
+    pub file: Option<&'a ItemFile>,
+    pub first_published_at_ms: Option<i64>,
+    pub view_source: Option<&'a str>,
+}
 
 impl PublicationMetadata {
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
@@ -129,6 +154,12 @@ impl PublicationMetadata {
         if let Some(mime) = &mut metadata.media.mime {
             *mime = normalize_mime(mime)
                 .ok_or_else(|| ConnectError::invalid_argument("invalid media MIME type"))?;
+        }
+        if metadata.media.page_ordinal.is_some_and(|page| page <= 0) {
+            return Err(ConnectError::invalid_argument("invalid media page ordinal"));
+        }
+        if let Some(collection) = &metadata.media.collection {
+            nonempty(collection, MAX_ITEM_TITLE_BYTES, "media collection")?;
         }
         metadata.tags.sort_unstable();
         metadata.tags.dedup();
@@ -190,7 +221,7 @@ fn update_properties(
         .get_mut(facts::DATE_FACTS)
         .and_then(Value::as_object_mut)
     {
-        // Only the Published entry belongs to this envelope.
+        // Keep facts from other source observations.
         if let Some(previous) = item
             .properties
             .get(facts::DATE_FACTS)
@@ -200,8 +231,11 @@ fn update_properties(
                 dates.entry(field.clone()).or_insert_with(|| fact.clone());
             }
         }
-        let civil = TimeField::Published.civil_property();
-        if item.properties.contains_key(civil) {
+        for field in TimeField::ALL {
+            let civil = field.civil_property();
+            if !properties.contains_key(field.property()) || !item.properties.contains_key(civil) {
+                continue;
+            }
             mutations.push(ItemMutation::SetProperty {
                 item: ItemRef::Id(item.summary.id.clone()),
                 key: civil.into(),
@@ -232,30 +266,36 @@ impl Catalog<'_> {
         public_metadata: &[u8],
     ) -> Result<(), ConnectError> {
         let public = PublicationMetadata::parse(public_metadata)?;
-        self.project_metadata(provider, file_item_id, &public).await
+        self.project_metadata(
+            provider,
+            PublishedFile {
+                item_id: file_item_id,
+                ..PublishedFile::default()
+            },
+            &public,
+        )
+        .await
     }
 
     /// Apply an already parsed envelope. Errors here can depend on live Catalog or storage state.
     pub async fn project_metadata(
         &self,
         provider: &str,
-        file_item_id: &str,
+        file: PublishedFile<'_>,
         public: &PublicationMetadata,
     ) -> Result<(), ConnectError> {
         nonempty(provider, 1024, "publication provider")?;
         let public = &public.0;
         let version = self.library.state().await?.applied_version;
         let result = self
-            .project_at(provider, file_item_id, public, version.clone())
+            .project_at(provider, file, public, version.clone())
             .await;
         if let Err(error) = &result
             && error.code == ErrorCode::Aborted
         {
             let current = self.library.state().await?.applied_version;
             if current != version {
-                return self
-                    .project_at(provider, file_item_id, public, current)
-                    .await;
+                return self.project_at(provider, file, public, current).await;
             }
         }
         result
@@ -264,13 +304,11 @@ impl Catalog<'_> {
     async fn project_at(
         &self,
         provider: &str,
-        file_item_id: &str,
+        file: PublishedFile<'_>,
         public: &PublicMetadata,
         version: ItemVersion,
     ) -> Result<(), ConnectError> {
-        let mutations = self
-            .publication_mutations(provider, file_item_id, public)
-            .await?;
+        let mutations = self.publication_mutations(provider, file, public).await?;
         if mutations.is_empty() {
             // Each query has its own snapshot. A no-op requires one consistent version.
             if self.library.state().await?.applied_version != version {
@@ -299,14 +337,17 @@ impl Catalog<'_> {
     async fn publication_mutations(
         &self,
         provider: &str,
-        file_item_id: &str,
+        publication: PublishedFile<'_>,
         public: &PublicMetadata,
     ) -> Result<Vec<ItemMutation>, ConnectError> {
-        let file = self.library.get(file_item_id.into()).await?;
+        let file = self.library.get(publication.item_id.into()).await?;
         if !file.summary.alive || file.summary.kind != ItemContentKind::File {
             return Err(ConnectError::invalid_argument(
                 "publication requires a live File item",
             ));
+        }
+        if publication.file.is_some() && file.summary.file.as_ref() != publication.file {
+            return Err(ConnectError::aborted("published File version has changed"));
         }
         let media_key = public.media.external_id.key()?;
         check_binding(&file, EXTERNAL_ID_PROPERTY, &media_key)?;
@@ -357,12 +398,14 @@ impl Catalog<'_> {
         self.publication_edge(
             WORK_FILE_RELATION,
             &work,
-            &ItemRef::Id(file_item_id.into()),
+            &ItemRef::Id(publication.item_id.into()),
             provider,
             Some(&public.media.name),
             &mut mutations,
         )
         .await?;
+        self.publication_member(provider, publication, public, &work, &file, &mut mutations)
+            .await?;
         for (index, tag) in public.tags.iter().enumerate() {
             let external_id = ExternalId {
                 namespace: provider.into(),

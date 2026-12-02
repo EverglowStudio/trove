@@ -31,11 +31,14 @@ pub const AUTHOR_TYPE: &str = "trove:author";
 pub const PERSON_TYPE: &str = "trove:person";
 pub const PUBLIC_IDENTITY_TYPE: &str = "trove:public_identity";
 pub const WORK_TYPE: &str = "trove:work";
+pub const ARTIFACT_TYPE: &str = "file-store:artifact";
 pub const TAG_TYPE: &str = "trove:tag";
 
 pub const PERSON_IDENTITY_RELATION: &str = "trove:identity";
 pub const AUTHORED_RELATION: &str = "trove:authored";
 pub const WORK_FILE_RELATION: &str = "trove:file";
+pub const WORK_ARTIFACT_RELATION: &str = "file-store:artifact";
+pub const ARTIFACT_FILE_RELATION: &str = "file-store:blob";
 pub const WORK_TAG_RELATION: &str = "trove:tagged";
 pub const TAG_PARENT_RELATION: &str = "trove:tag_parent";
 pub const TAG_ALIAS_RELATION: &str = "trove:tag_alias";

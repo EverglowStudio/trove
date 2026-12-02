@@ -14,6 +14,8 @@ pub(crate) struct Binding {
     pub placement: Option<crate::placement::PlacementSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_writeback: Option<CaptureWriteback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_source: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -173,6 +175,7 @@ impl ManagementStore {
                 source_revision: revision,
                 placement: None,
                 capture_writeback: None,
+                view_source: None,
                 request: SubmitJob {
                     key,
                     incremental: None,
