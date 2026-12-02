@@ -165,6 +165,7 @@ impl Observer {
     pub(super) async fn open(
         root: &Path,
         folder: &Path,
+        volume: &Volume,
         nas: &NasHost,
         key: &SubscriptionKey,
     ) -> Result<Self> {
@@ -182,6 +183,7 @@ impl Observer {
             &serde_json::to_vec(&json!({
                 "trove":PathBuf::from(cli), "socket":endpoints.management_socket,
                 "workspace":key.workspace_id, "subscription":key.item_id,
+                "mount":{"id":volume.mount_id, "data_root":volume.run.join("library"), "cas_root":volume.run.join("library/cas")},
             }))
             .map_err(|_| Error::Invalid("invalid Finder sample"))?,
         );
@@ -244,6 +246,11 @@ impl Observer {
                 && read["published_files"] == index + 1
                 && read["sha256"] == format!("{:x}", Sha256::digest(body))
                 && read["length"] == body.len()
+                && read["cold_first_block"] == true
+                && read["content_hash"] == blake3::hash(body).to_hex().as_str()
+                && read["published_targets"]
+                    .as_object()
+                    .is_some_and(|targets| targets.values().any(|v| v == &read["canonical_file"]))
                 && read["published_targets"]
                     .as_object()
                     .map(|targets| targets.len())

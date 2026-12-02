@@ -151,7 +151,7 @@ pub(super) async fn observe(
     peer: &ReadPeer,
     root: &Path,
     events: UnixListener,
-    finder_folder: Option<&Path>,
+    finder_folder: Option<(&Path, &super::finder::Volume)>,
 ) {
     let workspace = replica.space().workspace_id;
     let library = Library::local(nas.owner(), &workspace);
@@ -160,8 +160,8 @@ pub(super) async fn observe(
         .unwrap();
     let (key, config) = prepare(&rpc, nas.owner().identity(), &workspace).await;
     let mut finder = match finder_folder {
-        Some(folder) => Some(
-            super::finder::Observer::open(root, folder, nas, &key)
+        Some((folder, volume)) => Some(
+            super::finder::Observer::open(root, folder, volume, nas, &key)
                 .await
                 .unwrap(),
         ),

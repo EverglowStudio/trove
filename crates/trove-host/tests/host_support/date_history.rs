@@ -381,7 +381,7 @@ async fn round_trip(signed: bool) {
         file_at_date(&replica, &view, "2026-06-02", historical_file).await,
         old
     );
-    let observe = async |folder: Option<&Path>| {
+    let observe = async |folder: Option<(&Path, &finder::Volume)>| {
         Box::pin(subscription::observe(
             &nas,
             &replica,
@@ -401,7 +401,7 @@ async fn round_trip(signed: bool) {
         let session = volume
             .mounted(true, async |mounted| {
                 let folder = mounted.join("date-type").join(&day).join("other");
-                observe(Some(&folder)).await;
+                observe(Some((&folder, &volume))).await;
                 Ok(())
             })
             .await
