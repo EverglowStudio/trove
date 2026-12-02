@@ -74,6 +74,7 @@ fn date_providers() -> [ProviderViewSpec; 1] {
         creator_role: None,
         group_as_work_in_date_type: true,
         date_creator_split_at: None,
+        date_fold_historical_video: false,
         date_source_label: None,
     }]
 }

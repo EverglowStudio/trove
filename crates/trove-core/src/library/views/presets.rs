@@ -55,6 +55,8 @@ pub struct ProviderViewSpec {
     pub date_source_label: Option<DateSourceLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_creator_split_at: Option<u32>,
+    #[serde(default)]
+    pub date_fold_historical_video: bool,
 }
 
 impl ProviderViewSpec {
@@ -585,6 +587,56 @@ fn loose_files(type_group: &str) -> Branch {
     }
 }
 
+fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
+    let sources = providers
+        .iter()
+        .filter(|spec| spec.date_fold_historical_video)
+        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let historical = plan::predicate_and(
+        plan::predicate_or(sources),
+        date_layout::present(date_layout::DateLeaf::HistoricalVideo.property()),
+    );
+    let leaf = |id| {
+        date_type_files(
+            id,
+            vec![NameToken::DateLeaf {
+                layout: date_layout::DateLeaf::HistoricalVideo,
+            }],
+        )
+    };
+    vec![
+        Branch {
+            id: "historical-folded".into(),
+            label: "historical-folded".into(),
+            predicate: plan::predicate_and(
+                historical.clone(),
+                date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
+            ),
+            date_sources: Vec::new(),
+            next: scalar_group(
+                "date_type:video:historical:source",
+                SOURCE_PROVIDER,
+                scalar_group(
+                    "date_type:video:historical:channel",
+                    date_layout::HISTORICAL_VIDEO_CHANNEL,
+                    leaf("date_type:video:historical:channel:files"),
+                ),
+            ),
+        },
+        Branch {
+            id: "historical-flat".into(),
+            label: "historical-flat".into(),
+            predicate: historical,
+            date_sources: Vec::new(),
+            next: leaf("date_type:video:historical:flat:files"),
+        },
+    ]
+}
+
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
     let work = plan::predicate_or(
         providers
@@ -639,7 +691,8 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
         });
     }
     other_branches.push(loose_files("other"));
-    let mut video_branches = date_creator_branches(providers, "video");
+    let mut video_branches = historical_video_branches(providers);
+    video_branches.extend(date_creator_branches(providers, "video"));
     let video_files = if video_branches.is_empty() {
         loose_files("video").next
     } else {

@@ -52,6 +52,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: true,
             date_creator_split_at: None,
+            date_fold_historical_video: false,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -62,6 +63,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: true,
             date_creator_split_at: None,
+            date_fold_historical_video: false,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -72,6 +74,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: Some("uploader".into()),
             group_as_work_in_date_type: true,
             date_creator_split_at: None,
+            date_fold_historical_video: false,
             date_source_label: None,
         },
         ProviderViewSpec {
@@ -82,6 +85,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: false,
             date_creator_split_at: None,
+            date_fold_historical_video: false,
             date_source_label: Some(DateSourceLabel {
                 code: None,
                 separator: Some(".".into()),
@@ -96,6 +100,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             creator_role: None,
             group_as_work_in_date_type: false,
             date_creator_split_at: None,
+            date_fold_historical_video: false,
             date_source_label: None,
         },
     ]
