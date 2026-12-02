@@ -51,7 +51,7 @@ fn next_window(
 ) -> Option<&SubscriptionBackfillWindow> {
     queue
         .iter()
-        .find(|w| !w.completed && if w.dry_run { !w.previewed } else { enabled })
+        .find(|w| !w.archived && !w.completed && if w.dry_run { !w.previewed } else { enabled })
 }
 pub(crate) fn has_pending_preview(row: &states::Model) -> Result<bool> {
     Ok(next_window(&windows(row)?, false).is_some())
@@ -258,11 +258,13 @@ impl ManagementStore {
             .checked_add(1)
             .ok_or(Error::Capacity)?;
         let is_preview = input.dry_run;
+        let archive = input.archive;
         let next = SubscriptionBackfillWindow {
             window_id: input.window_id,
             after: input.after,
             through: input.through,
             dry_run: input.dry_run,
+            archived: archive,
             revision,
             ..Default::default()
         };
@@ -272,19 +274,26 @@ impl ManagementStore {
             let row = state_in(&tx, key).await?;
             let mut queue = windows(&row)?;
             if let Some(window) = queue.iter_mut().find(|w| w.window_id == next.window_id) {
-                if window.revision == revision
-                    && window.after == next.after
+                let same_range = window.after == next.after
                     && window.through == next.through
-                    && window.dry_run == next.dry_run
-                {
+                    && window.dry_run == next.dry_run;
+                if window.revision == revision && same_range && window.archived == archive {
                     return Ok(());
                 }
                 if window.revision != input.expected_revision || row.active_command_id.is_some() {
                     return Err(Error::Conflict);
                 }
-                *window = next;
+                if archive {
+                    if !same_range {
+                        return Err(Error::Conflict);
+                    }
+                    window.archived = true;
+                    window.revision = revision;
+                } else {
+                    *window = next;
+                }
             } else {
-                if input.expected_revision != 0 {
+                if archive || input.expected_revision != 0 {
                     return Err(Error::Conflict);
                 }
                 queue.push(next);
@@ -292,7 +301,10 @@ impl ManagementStore {
             let credential_paused = row.paused_reason.is_some();
             let mut model = row.into_active_model();
             model.backfill_windows = Set(pack(&queue)?);
-            if !credential_paused && (is_preview || model.next_check_at_ms.as_ref().is_some()) {
+            if !archive
+                && !credential_paused
+                && (is_preview || model.next_check_at_ms.as_ref().is_some())
+            {
                 model.next_check_at_ms = Set(Some(now));
             }
             model.update(&tx).await?;
@@ -339,7 +351,10 @@ impl ManagementStore {
                 last_diagnostic_label: history.as_ref().and_then(|r| r.diagnostic_label.clone()),
                 last_error: history.and_then(|r| r.error).map(task_code).transpose()?,
                 paused_for_credentials: row.paused_reason.as_deref() == Some("credentials"),
-                backfill_pending: windows.len() as u64 - completed,
+                backfill_pending: windows
+                    .iter()
+                    .filter(|w| !w.completed && !w.archived)
+                    .count() as u64,
                 backfill_completed: completed,
             });
         }

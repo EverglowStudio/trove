@@ -209,6 +209,17 @@ async fn contract(database: Option<String>) {
         panic!("provider read in progress");
     };
     assert_eq!(active.state, weft_ingest::jobs::JobState::Running);
+    let mut archive_completed = live.clone();
+    archive_completed.archive = true;
+    archive_completed.expected_revision = 2;
+    assert_eq!(
+        client
+            .put_subscription_backfill(archive_completed.clone())
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Aborted
+    );
     let mut remote = draft.config.clone();
     remote.execution_node_id = "peer-mac".into();
     assert_eq!(
@@ -277,6 +288,53 @@ async fn contract(database: Option<String>) {
     assert!(next.is_empty());
     assert_eq!(digest[0].backfill_completed, 1);
     assert!(digest[0].last_run_at_ms.is_some());
+    // Archive keeps completed receipts and a pending window's unfinished state.
+    let kept = client
+        .put_subscription_backfill(archive_completed)
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(kept.runtime.backfills[0].completed && kept.runtime.backfills[0].archived);
+    let mut pending = PutSubscriptionBackfillRequest {
+        key: Some(key.clone()).into(),
+        window_id: id(),
+        after: b"older".to_vec(),
+        through: b"old".to_vec(),
+        ..Default::default()
+    };
+    client
+        .put_subscription_backfill(pending.clone())
+        .await
+        .unwrap();
+    pending.expected_revision = 1;
+    pending.archive = true;
+    let mut wrong = pending.clone();
+    wrong.after = b"other".to_vec();
+    assert_eq!(
+        client
+            .put_subscription_backfill(wrong)
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::Aborted
+    );
+    let held = client
+        .put_subscription_backfill(pending.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        held,
+        client
+            .put_subscription_backfill(pending)
+            .await
+            .unwrap()
+            .into_owned()
+    );
+    let held_window = &held.runtime.backfills[1];
+    assert!(held_window.archived && !held_window.completed && !held_window.previewed);
+    assert_eq!(held_window.revision, 2);
+    assert_eq!(held.runtime.checkpoint, b"head-1");
     let before = client
         .get_subscription(key.clone())
         .await
@@ -320,6 +378,12 @@ async fn contract(database: Option<String>) {
     })
     .await;
     assert_eq!(assignment.request.target_node, local);
+    assert_eq!(
+        assignment.request.incremental,
+        Some(weft_ingest::IncrementalDiscovery::Checkpoint(
+            b"head-1".to_vec()
+        ))
+    );
     assert_eq!(assignment.subscription_id, key.item_id);
     let cmd = assignment.request.key.command_id.clone();
     let local_scope = h.ingest.jobs().query(&job_key).await.unwrap();

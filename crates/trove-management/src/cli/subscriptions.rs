@@ -63,7 +63,7 @@ pub(super) enum SubscriptionCommand {
         page: PageArgs,
     },
     #[command(
-        about = "从 stdin 读取回填窗口 JSON（windowId、after、through、dryRun、expectedRevision）"
+        about = "从 stdin 读取回填窗口 JSON（windowId、after、through、dryRun、expectedRevision、archive）"
     )]
     Backfill {
         #[command(flatten)]
@@ -76,6 +76,8 @@ pub(super) enum SubscriptionCommand {
         through_text: Option<String>,
         #[arg(long, requires = "window_id")]
         dry_run: bool,
+        #[arg(long, requires_all = ["window_id", "expected_revision"], help = "保留指定窗口的范围和结果，并将它移出调度")]
+        archive: bool,
         #[arg(long, requires = "window_id")]
         expected_revision: Option<u64>,
     },
@@ -100,6 +102,8 @@ struct BackfillInput {
     through: Vec<u8>,
     #[serde(default, alias = "dry_run")]
     dry_run: bool,
+    #[serde(default)]
+    archive: bool,
     #[serde(
         default,
         alias = "expected_revision",
@@ -201,6 +205,7 @@ where
             after_text,
             through_text,
             dry_run,
+            archive,
             expected_revision,
         } => {
             let input = match (window_id, after_text, through_text) {
@@ -209,9 +214,10 @@ where
                     after: after.into_bytes(),
                     through: through.into_bytes(),
                     dry_run,
+                    archive,
                     expected_revision: expected_revision.unwrap_or_default(),
                 },
-                (None, None, None) if !dry_run && expected_revision.is_none() => {
+                (None, None, None) if !dry_run && !archive && expected_revision.is_none() => {
                     stdin_json::<BackfillInput>()?
                 }
                 _ => {
@@ -228,6 +234,7 @@ where
                         after: input.after,
                         through: input.through,
                         dry_run: input.dry_run,
+                        archive: input.archive,
                         expected_revision: input.expected_revision,
                         ..Default::default()
                     })
@@ -309,13 +316,19 @@ where
                 .into_iter()
                 .next();
             let completed = runtime.backfills.iter().filter(|w| w.completed).count();
+            let archived = runtime.backfills.iter().filter(|w| w.archived).count();
+            let pending = runtime
+                .backfills
+                .iter()
+                .filter(|w| !w.completed && !w.archived)
+                .count();
             entries.push(serde_json::json!({
                 "item_id": item_id, "provider_id": draft.source_provider, "enabled": draft.config.enabled,
                 "paused_reason": runtime.paused_reason, "next_check_at_ms": runtime.next_check_at_ms,
                 "last_state": last.as_ref().map(|r| &r.state), "last_error": last.as_ref().and_then(|r| r.error),
                 "last_diagnostic_label": last.as_ref().and_then(|r| r.diagnostic_label.as_deref()),
                 "last_run_at_ms": last.as_ref().map(|r| r.started_at_ms),
-                "backfill_pending": runtime.backfills.len() - completed, "backfill_completed": completed,
+                "backfill_pending": pending, "backfill_completed": completed, "backfill_archived": archived,
                 "retry_count": runtime.retry_keys.len(), "skip_count": runtime.skip_keys.len(),
             }));
         }

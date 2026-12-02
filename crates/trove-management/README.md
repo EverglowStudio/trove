@@ -533,6 +533,12 @@ and its active run and queued discovery previews have drained. Either paired
 node can edit the interval. A remote assignee can retrieve the original binding
 after completion or a later reassignment.
 
+To retain a historical window while resuming ordinary increments, pass `--archive`
+to `subscription backfill` with its ID, exact bounds, dry-run mode and current
+`--expected-revision`. Archive on a drained subscription keeps the original
+completion, preview and command receipts. A later explicit backfill at the new
+revision can schedule that window again.
+
 An authentication failure records the credential revision read for that
 attempt. The subscription digest shows the pause and clears its next check.
 Refreshing credentials on the execution node lets the same file job reclaim

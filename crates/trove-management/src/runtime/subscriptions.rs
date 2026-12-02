@@ -221,7 +221,10 @@ impl Management {
             .subscription(key.item_id.clone())
             .await
             .map_err(catalog_error)?;
-        if r.dry_run && item.subscription.config.execution_node_id != self.store.node_id {
+        if r.dry_run
+            && !r.archive
+            && item.subscription.config.execution_node_id != self.store.node_id
+        {
             return Err(Error::Invalid(
                 "discovery preview requires the publishing node",
             ));

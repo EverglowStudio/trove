@@ -99,10 +99,13 @@ message SubscriptionRuntimeState {
 message SubscriptionBackfillWindow {
   string window_id = 1; bytes after = 2; bytes through = 3;
   bool dry_run = 4; uint64 revision = 5; bool completed = 6; bool previewed = 7;
+  bool archived = 8;
 }
 message PutSubscriptionBackfillRequest {
   SubscriptionKey key = 1; string window_id = 2; bytes after = 3; bytes through = 4;
   bool dry_run = 5; uint64 expected_revision = 6;
+  // Retain an existing exact window and its outcome, and stop future dispatch.
+  bool archive = 7;
 }
 // Seed only a disabled, drained subscription before its first run. Replaying
 // identical seed material is idempotent. Keys and checkpoints stay node-local.
