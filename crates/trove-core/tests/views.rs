@@ -51,6 +51,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: None,
             group_as_work_in_date_type: true,
+            date_keep_videos_flat: false,
             date_creator_split_at: None,
             date_fold_historical_video: false,
             date_source_label: None,
@@ -62,6 +63,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: None,
             group_as_work_in_date_type: true,
+            date_keep_videos_flat: false,
             date_creator_split_at: None,
             date_fold_historical_video: false,
             date_source_label: None,
@@ -73,6 +75,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::CreatorWorks,
             creator_role: Some("uploader".into()),
             group_as_work_in_date_type: true,
+            date_keep_videos_flat: false,
             date_creator_split_at: None,
             date_fold_historical_video: false,
             date_source_label: None,
@@ -84,6 +87,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
             date_creator_split_at: None,
             date_fold_historical_video: false,
             date_source_label: Some(DateSourceLabel {
@@ -99,6 +103,7 @@ fn test_providers() -> Vec<ProviderViewSpec> {
             layout: NativeViewLayout::SourceTree,
             creator_role: None,
             group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
             date_creator_split_at: None,
             date_fold_historical_video: false,
             date_source_label: None,
@@ -2103,6 +2108,9 @@ async fn date_type_work_names_fixture() {
         ..Default::default()
     })
     .unwrap();
+    let mut video_props = artifact_props.clone();
+    video_props.insert(SOURCE_KEY.into(), "video".into());
+    video_props.insert(MEDIA_KIND.into(), "video".into());
     let records = library
         .apply(
             "work-name-records".into(),
@@ -2120,6 +2128,12 @@ async fn date_type_work_names_fixture() {
                     artifact_props,
                     vec!["fixture:artifact".into()],
                     "artifact",
+                ),
+                item(
+                    "video",
+                    video_props,
+                    vec!["fixture:artifact".into()],
+                    "video",
                 ),
                 ItemMutation::Create {
                     temp_id: "file".into(),
@@ -2145,6 +2159,38 @@ async fn date_type_work_names_fixture() {
             &ids["artifact"],
             presets::ARTIFACT_RELATION,
             ItemProperties::new(),
+        ),
+        link(
+            "video-artifact",
+            &ids["work"],
+            &ids["video"],
+            presets::ARTIFACT_RELATION,
+            ItemProperties::new(),
+        ),
+        link(
+            "video-file",
+            &ids["video"],
+            &ids["file"],
+            presets::FILE_RELATION,
+            fact_properties(&Facts {
+                source: Some(SourceFacts {
+                    provider: Some("beta".into()),
+                    key: "video".into(),
+                }),
+                media: Some(MediaFacts {
+                    kind: MediaKind::Video,
+                    mime: Some("video/mp4".into()),
+                    role: MediaRole::Primary,
+                    display_unit_ref: Some(ids["work"].clone()),
+                    page_ordinal: None,
+                }),
+                presentation: Some(PresentationFacts {
+                    original_name: Some("clip.mp4".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
         ),
         link(
             "creator",
@@ -2192,7 +2238,13 @@ async fn date_type_work_names_fixture() {
         .apply("work-name-links".into(), None, relations)
         .await
         .unwrap();
-    let views = library.views_with_providers(&test_providers()).unwrap();
+    let mut providers = test_providers();
+    providers
+        .iter_mut()
+        .find(|spec| spec.id == "beta")
+        .unwrap()
+        .date_keep_videos_flat = true;
+    let views = library.views_with_providers(&providers).unwrap();
     let plan = views.open(&presets::date_type().identity).await.unwrap();
     let days = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
     assert_eq!(days.entries.len(), 1);
@@ -2205,6 +2257,17 @@ async fn date_type_work_names_fixture() {
         128,
     )
     .await;
+    let video = directory(
+        types
+            .entries
+            .iter()
+            .find(|entry| entry.name == "video")
+            .unwrap(),
+    );
+    let direct = readable::lookup(&views, &plan, video, "bt clip.mp4").await;
+    assert!(
+        matches!(&direct.identity, EntryIdentity::Representation { artifact, .. } if artifact == &ids["video"])
+    );
     let other = directory(
         types
             .entries

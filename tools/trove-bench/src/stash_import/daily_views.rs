@@ -78,6 +78,7 @@ fn file_store_matching(
 
 pub(super) async fn save(
     library: &Library,
+    providers: &[ProviderViewSpec],
     snapshot: &str,
     key: &str,
     rated: &str,
@@ -85,9 +86,11 @@ pub(super) async fn save(
 ) -> Result<Vec<Selection>> {
     let mut selections = Vec::new();
     let native = presets::native();
-    let date = presets::date_type();
+    let date = presets::date_type_with_providers(providers);
+    let date_key = digest(&(key, &date.providers))?;
     for (name, mut definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
+        let key = if date_type { date_key.as_str() } else { key };
         let version = if date_type { 3 } else { 2 };
         definition.identity = ViewRef {
             id: format!("stash:daily:{name}:{key}"),

@@ -289,6 +289,7 @@ pub(super) fn file_store_program(
         layout: NativeViewLayout::SourceTree,
         creator_role: None,
         group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
         date_creator_split_at: None,
         date_fold_historical_video: false,
         date_source_label: None,

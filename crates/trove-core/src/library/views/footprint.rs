@@ -245,7 +245,7 @@ impl ViewFootprint {
         for token in &name.tokens {
             match token {
                 NameToken::Title => self.reads_work_titles = true,
-                NameToken::Creator => {
+                NameToken::Creator | NameToken::DateCreator => {
                     self.grouping(&presets::creator_group("creator"));
                 }
                 NameToken::FileHash => self.reads_files = true,

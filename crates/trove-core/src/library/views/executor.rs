@@ -988,7 +988,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 Ok((id, naming))
             })
             .collect::<Result<BTreeMap<_, _>, ConnectError>>()?;
-        if name.tokens.contains(&names::NameToken::Creator) {
+        if name.tokens.iter().any(|token| {
+            matches!(
+                token,
+                names::NameToken::Creator | names::NameToken::DateCreator
+            )
+        }) {
             let owners = facts
                 .iter()
                 .map(|(id, naming)| {

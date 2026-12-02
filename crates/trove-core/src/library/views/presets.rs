@@ -51,6 +51,8 @@ pub struct ProviderViewSpec {
     pub creator_role: Option<String>,
     #[serde(default)]
     pub group_as_work_in_date_type: bool,
+    #[serde(default)]
+    pub date_keep_videos_flat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_source_label: Option<DateSourceLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -638,29 +640,67 @@ fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
 }
 
 pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
+    let work_providers = |keep_videos_flat| {
+        providers
+            .iter()
+            .filter(|spec| {
+                spec.group_as_work_in_date_type && spec.date_keep_videos_flat == keep_videos_flat
+            })
+            .map(|spec| property(SOURCE_PROVIDER, &spec.id))
+            .collect::<Vec<_>>()
+    };
+    let mut video = plan::predicate_and(
+        property(MEDIA_KIND, "video"),
+        ItemPredicate::Not {
+            predicate: Box::new(plan::predicate_or(work_providers(false))),
+        },
+    );
+    let adaptive_video = providers
+        .iter()
+        .filter(|spec| {
+            spec.group_as_work_in_date_type
+                && !spec.date_keep_videos_flat
+                && spec.date_creator_split_at.is_some()
+        })
+        .map(|spec| property(SOURCE_PROVIDER, &spec.id))
+        .collect::<Vec<_>>();
+    if !adaptive_video.is_empty() {
+        video = plan::predicate_or(vec![
+            video,
+            plan::predicate_and(
+                property(MEDIA_KIND, "video"),
+                plan::predicate_and(
+                    plan::predicate_or(adaptive_video),
+                    date_layout::present(date_layout::CREATOR),
+                ),
+            ),
+        ]);
+    }
     let work = plan::predicate_or(
         providers
             .iter()
             .filter(|spec| spec.group_as_work_in_date_type)
             .map(|spec| {
-                let source = property(SOURCE_PROVIDER, &spec.id);
-                if spec.date_creator_split_at.is_none() {
-                    return source;
+                let mut predicate = property(SOURCE_PROVIDER, &spec.id);
+                if spec.date_keep_videos_flat {
+                    predicate = plan::predicate_and(
+                        predicate,
+                        ItemPredicate::Not {
+                            predicate: Box::new(property(MEDIA_KIND, "video")),
+                        },
+                    );
                 }
-                plan::predicate_and(
-                    source,
-                    ItemPredicate::Not {
-                        predicate: Box::new(date_layout::present(date_layout::CREATOR)),
-                    },
-                )
+                if spec.date_creator_split_at.is_some() {
+                    predicate = plan::predicate_and(
+                        predicate,
+                        ItemPredicate::Not {
+                            predicate: Box::new(date_layout::present(date_layout::CREATOR)),
+                        },
+                    );
+                }
+                predicate
             })
             .collect(),
-    );
-    let video = plan::predicate_and(
-        property(MEDIA_KIND, "video"),
-        ItemPredicate::Not {
-            predicate: Box::new(work.clone()),
-        },
     );
     let mut other_branches = date_creator_branches(providers, "other");
     if providers.iter().any(|spec| spec.group_as_work_in_date_type) {
@@ -677,7 +717,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                         name: template(vec![
                             NameToken::ProviderCode,
                             NameToken::DatePublication,
-                            NameToken::Creator,
+                            NameToken::DateCreator,
                             NameToken::Title,
                         ]),
                     },

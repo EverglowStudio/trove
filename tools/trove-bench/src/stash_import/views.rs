@@ -4,6 +4,7 @@
 use super::{Failure, Result, digest, metadata, source::Source, source_tree};
 use serde::Serialize;
 use std::sync::Arc;
+use std::{io::Read, path::PathBuf};
 use trove_core::library::{
     catalog::{
         WORK_FILE_RELATION, WORK_TYPE,
@@ -19,7 +20,26 @@ use weft_core::items::DIRECTORY_TYPE;
 mod daily;
 
 #[derive(clap::Args, Clone, Debug, Default)]
-pub struct Options {}
+pub struct Options {
+    #[arg(long, help = "保存到日常日期视图的来源声明 JSON 数组")]
+    date_providers: Option<PathBuf>,
+}
+
+impl Options {
+    fn date_providers(&self) -> Result<Vec<ProviderViewSpec>> {
+        let Some(path) = &self.date_providers else {
+            return Ok(Vec::new());
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(64 * 1024 + 1).read_to_end(&mut bytes))
+            .map_err(|_| Failure("date_provider_specs"))?;
+        if bytes.len() > 64 * 1024 {
+            return Err(Failure("date_provider_specs"));
+        }
+        serde_json::from_slice(&bytes).map_err(|_| Failure("date_provider_specs"))
+    }
+}
 
 /// Only identities and bounded counts are returned, never titles or file paths.
 #[derive(Debug, Serialize)]
@@ -216,9 +236,10 @@ pub async fn run(
     source: &Source,
     host: &Arc<TroveHost>,
     library: &Library,
-    _options: &Options,
+    options: &Options,
 ) -> Result<Report> {
     source.check()?;
+    let providers = options.date_providers()?;
     let space = library.space();
     let local = Library::local(host.files().owner(), &space.workspace_id);
     let supplied = library
@@ -370,6 +391,7 @@ pub async fn run(
         .map_err(|_| Failure("saved_view_page"))?;
     let daily_views = daily::save(
         &local,
+        &providers,
         source.snapshot(),
         &key,
         &saved_view_item_id,

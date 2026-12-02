@@ -38,6 +38,7 @@ pub enum NameToken {
     },
     Title,
     Creator,
+    DateCreator,
     ProviderCode,
     /// Optional explicitly selected namespace label; absent without that proof.
     SourceLabel,
@@ -106,6 +107,10 @@ impl NameTemplate {
                     }
                 }
                 NameToken::Creator => facts.creator.clone().unwrap_or_default(),
+                NameToken::DateCreator => facts
+                    .creator
+                    .clone()
+                    .unwrap_or_else(|| "unknown_creator".into()),
                 NameToken::ProviderCode => {
                     provider_code_with(facts.provider.as_deref(), providers).to_owned()
                 }
