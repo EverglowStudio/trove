@@ -1,4 +1,6 @@
 //! A mounted selection on a SQLite replica is adjudicated by its paired NAS.
+#[path = "finder_trash.rs"]
+mod finder_trash;
 #[path = "../../src/mount/derived/tests/generation.rs"]
 mod generation;
 
@@ -6,7 +8,10 @@ use super::{
     NasHost, date_history, import_local, remote_read,
     support::{self, WAIT, id},
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use trove_core::library::{
     Library,
     views::{ViewLookupRequest, presets, saved::CREATED_VIEW},
@@ -28,7 +33,7 @@ fn mapping(
     node: &str,
     pair: &Path,
     management_token: Option<&Path>,
-) -> remote_read::MountPeer {
+) -> PathBuf {
     let path = root.join(id());
     support::write(
         &path,
@@ -38,7 +43,7 @@ fn mapping(
         }))
         .unwrap(),
     );
-    remote_read::read(&path, workspace, true).unwrap()
+    path
 }
 
 async fn listing(host: &Management, workspace: &str) -> RecentlyDeletedEntries {
@@ -157,10 +162,16 @@ async fn restore_from_cli(root: &Path, nas: &NasHost, receipt: &MemberTrashRecei
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated PostgreSQL, the local-import provider and a matching trove CLI"]
 async fn trash_and_restore_at_the_verified_library_authority() {
-    Box::pin(round_trip()).await;
+    Box::pin(round_trip(false)).await;
 }
 
-async fn round_trip() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an unlocked Finder, a disposable signed weftfs volume, isolated PostgreSQL and the local-import provider"]
+async fn finder_delete_cancel_confirm_and_restore_share_one_signed_session() {
+    Box::pin(round_trip(true)).await;
+}
+
+async fn round_trip(signed: bool) {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let root = tmp.path();
     let mut input = support::input(root);
@@ -214,7 +225,35 @@ async fn round_trip() {
     let day = date_history::imported_day(&nas.owner(), &library, file).await;
     let url = format!("https://{}", nas.endpoints().unwrap().listen);
     let pair = support::pair_file_for(root, &url, workspace);
-    let mut managed = mapping(root, workspace, &node, &pair, Some(&token));
+    let managed_path = mapping(root, workspace, &node, &pair, Some(&token));
+    if signed {
+        let pages = finder_trash::seed(&library, &view, file).await;
+        let volume = date_history::finder::Volume::new(&managed_path, workspace, root_item, &view)
+            .await
+            .unwrap();
+        let mut original = None;
+        let session = volume
+            .mounted(true, async |mounted| {
+                original = Some(pages.inodes(mounted)?);
+                Box::pin(finder_trash::exercise(root, mounted, &nas, &pages, bytes)).await?;
+                assert_eq!(Some(pages.inodes(mounted)?), original);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reopened = volume
+            .mounted(false, async |mounted| {
+                assert_eq!(Some(pages.inodes(mounted)?), original);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_ne!(session, reopened);
+        Box::pin(pages.verify_restored(&library)).await;
+        nas.close().await.unwrap();
+        return;
+    }
+    let mut managed = remote_read::read(&managed_path, workspace, true).unwrap();
     let config = support::mac(&root.join("mac"));
     TroveHost::initialize(config.clone())
         .await
@@ -259,6 +298,7 @@ async fn round_trip() {
         mapping(root, workspace, &other_node, &pair, Some(&token)),
         mapping(root, workspace, &node, &pair, Some(&wrong)),
     ] {
+        let rejected = remote_read::read(&rejected, workspace, true).unwrap();
         assert!(matches!(
             namespace(&rejected.volume)
                 .remove_file(&id(), &selected)

@@ -19,6 +19,7 @@ use trove_management::api::SubscriptionKey;
 
 pub(crate) struct Volume {
     run: PathBuf,
+    mount: PathBuf,
     mapping: PathBuf,
     workspace: String,
     root_item: String,
@@ -39,7 +40,12 @@ impl Volume {
             .prefix("date-")
             .tempdir_in(fs::canonicalize(base)?)?
             .keep();
-        fs::create_dir(run.join("mount"))?;
+        // Finder can resolve volumes by their display name when it follows a file reference.
+        let name = run
+            .file_name()
+            .ok_or(Error::Invalid("missing fixture name"))?;
+        let mount = run.join(name);
+        fs::create_dir(&mount)?;
         fs::create_dir(run.join("native"))?;
         let init = Command::new(env!("CARGO_BIN_EXE_trove-daemon"))
             .arg("--data-root")
@@ -53,6 +59,7 @@ impl Volume {
         )?;
         Ok(Self {
             run,
+            mount,
             mapping: mapping.into(),
             workspace: workspace.into(),
             root_item: root_item.into(),
@@ -66,7 +73,7 @@ impl Volume {
         initialize: bool,
         probe: impl AsyncFnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
-        let mount = self.run.join("mount");
+        let mount = &self.mount;
         let phase = if initialize { "mount-init" } else { "mount" };
         let mut command = Command::new(env!("CARGO_BIN_EXE_trove-daemon"));
         command
@@ -76,7 +83,7 @@ impl Volume {
             .arg("--mount-id")
             .arg(&self.mount_id)
             .arg("--mount-path")
-            .arg(&mount)
+            .arg(mount)
             .arg("--workspace-id")
             .arg(&self.workspace)
             .arg("--root-item-id")
@@ -86,7 +93,9 @@ impl Volume {
             .arg("--sync-metadata")
             .arg("--view")
             .arg(format!("{}=date-type", self.view))
-            .args(["--volume-name", "Trove date test", "--uid"])
+            .arg("--volume-name")
+            .arg(mount.file_name().expect("fixture has a name"))
+            .arg("--uid")
             .arg(nix::unistd::geteuid().to_string())
             .arg("--gid")
             .arg(nix::unistd::getegid().to_string())
@@ -104,18 +113,17 @@ impl Volume {
                 .ok_or(Error::Invalid("missing signed mount session"))?
                 .to_string();
             check(
-                nix::sys::statfs::statfs(&mount)
-                    .is_ok_and(|s| s.filesystem_type_name() == "weftfs"),
+                nix::sys::statfs::statfs(mount).is_ok_and(|s| s.filesystem_type_name() == "weftfs"),
                 "expected a signed weftfs mount",
             )?;
-            Box::pin(probe(&mount)).await?;
+            Box::pin(probe(mount)).await?;
             Ok((startup, session))
         })
         .await;
         let stopped = daemon.stop("-TERM").await.and_then(|output| {
             successful_exit(&output, observed.as_ref().ok().map(|(startup, _)| startup))
         });
-        let detached = unmounted(&self.run, &mount, phase).await;
+        let detached = unmounted(&self.run, mount, phase).await;
         Error::combine(observed, Error::combine(stopped, detached)).map(|(_, session)| session)
     }
 
