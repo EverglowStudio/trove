@@ -1763,13 +1763,6 @@ fn representation_entries(
             }
             let mut facts = name_facts(&row.properties)?;
             facts.file_hash = row.file.file.as_ref().map(|file| file.hash.clone());
-            // The collection belongs to this exact media binding. Never name
-            // the file using an unrelated Source or a sibling binding.
-            if name.tokens.contains(&names::NameToken::DateSourceLabel) {
-                facts
-                    .source_label
-                    .clone_from(&facts.presentation.collection);
-            }
             if row
                 .properties
                 .get(DISPLAY_UNIT_REF)

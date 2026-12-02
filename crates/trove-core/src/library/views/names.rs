@@ -187,11 +187,13 @@ fn date_source_label(facts: &NameFacts, providers: &[ProviderViewSpec]) -> Strin
     let Some(separator) = rule.separator.as_deref() else {
         return shorten_source(code, max);
     };
-    let Some(source) = facts
-        .source_label
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    else {
+    let source = facts.presentation.collection.as_deref().or_else(|| {
+        (provider == Some("local"))
+            .then_some(facts.presentation.source_relative_path.as_deref())
+            .flatten()
+            .and_then(|path| path.split('/').next())
+    });
+    let Some(source) = source.filter(|value| !value.trim().is_empty()) else {
         return shorten_source(code, max);
     };
     let source = shorten_source(source, max);

@@ -51,13 +51,13 @@ pub struct ProviderViewSpec {
     pub creator_role: Option<String>,
     #[serde(default)]
     pub group_as_work_in_date_type: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub date_keep_videos_flat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_source_label: Option<DateSourceLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_creator_split_at: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub date_fold_historical_video: bool,
 }
 

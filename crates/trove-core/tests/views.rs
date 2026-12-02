@@ -2204,7 +2204,11 @@ async fn date_type_work_names_fixture() {
         ("first", MediaRole::Primary, Some(1), "page.jpg"),
         ("second", MediaRole::Primary, Some(2), "page.jpg"),
         ("attachment", MediaRole::Attachment, None, "附件.zip"),
-        ("cover", MediaRole::Cover, None, "cover.jpg"),
+        ("attachment-json", MediaRole::Attachment, None, "data.json"),
+        ("archive", MediaRole::Ugoira, None, "animation.zip"),
+        ("original-cover", MediaRole::Primary, None, "cover.jpg"),
+        ("aux-cover", MediaRole::Cover, None, "cover.jpg"),
+        ("aux-sidecar", MediaRole::Sidecar, None, "data.json"),
     ] {
         let props = fact_properties(&Facts {
             source: Some(SourceFacts {
@@ -2303,10 +2307,16 @@ async fn date_type_work_names_fixture() {
         128,
     )
     .await;
-    assert_eq!(files.entries.len(), 3);
+    assert_eq!(files.entries.len(), 6);
     assert_eq!(files.entries[0].name, "0001.jpg");
     assert_eq!(files.entries[1].name, "0002.jpg");
-    assert_eq!(files.entries[2].name, "附件.zip");
+    assert_eq!(
+        files.entries[2..]
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        ["附件.zip", "data.json", "ugoira.zip", "cover.jpg"].into(),
+    );
     assert!(files.entries.iter().all(|entry| matches!(&entry.identity, EntryIdentity::Representation { work, file, .. } if work == &ids["work"] && file == &ids["file"])));
     drop(views);
     drop(library);
