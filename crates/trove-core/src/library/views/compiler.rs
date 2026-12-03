@@ -1,7 +1,10 @@
 //! Checked reads from the live Owner or a pinned Item projection.
 use super::{backend::QueryRead, read::ViewReadState, *};
 use crate::library::{ItemList, ItemQuery, ItemSpaceKey};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use weft_core::{
     ConnectError,
     items::*,
@@ -9,9 +12,32 @@ use weft_core::{
 };
 use weft_storage::{ItemReadSnapshot, Store};
 
+const MAX_PINNED_COUNTS: usize = 512;
+
+/// Adaptive parent counts are repeated while compiling their descendants.
+/// Keep the checked results with the immutable Item reads that produced them.
+pub struct ViewReadSnapshot {
+    reads: ItemReadSnapshot,
+    counts: Mutex<HashMap<[u8; 32], DateCount>>,
+}
+
+impl ViewReadSnapshot {
+    pub fn new(reads: ItemReadSnapshot) -> Self {
+        Self {
+            reads,
+            counts: Mutex::default(),
+        }
+    }
+
+    pub fn items(&self) -> &ItemReadSnapshot {
+        &self.reads
+    }
+}
+
 pub struct ViewCompiler<'a> {
     source: ReadFrom<'a>,
     state: ViewReadState,
+    counts: Option<&'a Mutex<HashMap<[u8; 32], DateCount>>>,
 }
 
 enum ReadFrom<'a> {
@@ -24,6 +50,7 @@ impl<'a> ViewCompiler<'a> {
         Self {
             source: ReadFrom::Owner(owner),
             state: ViewReadState { space, version },
+            counts: None,
         }
     }
 
@@ -34,6 +61,14 @@ impl<'a> ViewCompiler<'a> {
                 space,
                 version: reads.version().clone(),
             },
+            counts: None,
+        }
+    }
+
+    pub fn pinned_for_compilation(snapshot: &'a ViewReadSnapshot, space: ItemSpaceKey) -> Self {
+        Self {
+            counts: Some(&snapshot.counts),
+            ..Self::pinned(snapshot.items(), space)
         }
     }
 
@@ -197,13 +232,46 @@ impl QueryRead for ViewCompiler<'_> {
         DateMemberPage,
         checked
     );
-    versioned_read!(
-        count_raw,
-        item_selection_count_checked,
-        CountSelectionMembers,
-        DateCount,
-        checked
-    );
+    async fn count_raw(&self, request: CountSelectionMembers) -> Result<DateCount, ConnectError> {
+        if request.space != self.state.space {
+            return Err(plan::invalid("view request belongs to another space"));
+        }
+        let cache = self
+            .counts
+            .map(|counts| {
+                let input =
+                    serde_json::to_vec(&(&request.space, &self.state.version, &request.request))
+                        .map_err(|_| plan::invalid("count request encoding"))?;
+                Ok::<_, ConnectError>((counts, *blake3::hash(&input).as_bytes()))
+            })
+            .transpose()?;
+        if let Some((counts, key)) = &cache {
+            let entries = counts
+                .lock()
+                .map_err(|_| ConnectError::internal("view count cache"))?;
+            if let Some(value) = entries.get(key) {
+                return Ok(value.clone());
+            }
+        }
+        let expected = self.state.version.clone();
+        let count = self
+            .read(move |store| {
+                Box::pin(async move {
+                    versioned_read!(@checked store, request, expected, item_selection_count_checked)
+                })
+            })
+            .await?;
+        if let Some((counts, key)) = cache {
+            let mut entries = counts
+                .lock()
+                .map_err(|_| ConnectError::internal("view count cache"))?;
+            if entries.len() >= MAX_PINNED_COUNTS {
+                entries.clear();
+            }
+            entries.insert(key, count.clone());
+        }
+        Ok(count)
+    }
     versioned_read!(
         properties_raw,
         item_properties,

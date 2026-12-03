@@ -8,8 +8,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use trove_core::library::views::{
-    DirectoryKey, EntryIdentity, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan, ViewTarget,
-    presets::DATE_TYPE_VIEW,
+    DirectoryKey, EntryIdentity, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
+    ViewReadSnapshot, ViewTarget, presets::DATE_TYPE_VIEW,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -148,7 +148,7 @@ pub struct Namespace {
 
 struct PinnedDateReader<'a> {
     namespace: &'a Namespace,
-    reads: ItemReadSnapshot,
+    reads: ViewReadSnapshot,
 }
 
 impl Namespace {
@@ -226,7 +226,7 @@ impl Namespace {
         directory: &DerivedDirectory,
         after: &str,
         limit: u32,
-        snapshot: Option<&ItemReadSnapshot>,
+        snapshot: Option<&ViewReadSnapshot>,
     ) -> CatalogResult<DerivedPage> {
         if !(1..=128).contains(&limit) || after.len() > MAX_CURSOR_BYTES {
             return Err(CatalogError::Invalid);
@@ -235,7 +235,10 @@ impl Namespace {
         let plan = decode_plan(&binding.plan)?;
         let key = directory_key(&plan, &binding.plan.root, directory)?;
         let offset = PageCursor::offset(after, binding, &plan, directory)?;
-        let compiler = self.compiler(&binding.input, snapshot);
+        let compiler = match snapshot {
+            Some(reads) => ViewCompiler::pinned_for_compilation(reads, binding.input.space.clone()),
+            None => self.compiler(&binding.input, None),
+        };
         let views = compiler.views(&plan).map_err(catalog_error)?;
         let cache = || {
             self.pending_pages
@@ -373,7 +376,7 @@ impl DerivedNamespace for Namespace {
                 },
                 reader: Box::new(PinnedDateReader {
                     namespace: self,
-                    reads,
+                    reads: ViewReadSnapshot::new(reads),
                 }),
             }))
         })
@@ -487,7 +490,7 @@ impl DerivedNamespace for PinnedDateReader<'_> {
     ) -> DerivedFuture<'a, DerivedRefresh> {
         Box::pin(
             self.namespace
-                .refresh_plan(current, target, Some(&self.reads)),
+                .refresh_plan(current, target, Some(self.reads.items())),
         )
     }
 
@@ -498,7 +501,7 @@ impl DerivedNamespace for PinnedDateReader<'_> {
     ) -> DerivedFuture<'a, DerivedPlan> {
         Box::pin(
             self.namespace
-                .prepare_view(encoded, input, Some(&self.reads)),
+                .prepare_view(encoded, input, Some(self.reads.items())),
         )
     }
 

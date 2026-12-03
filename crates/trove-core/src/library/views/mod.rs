@@ -19,7 +19,7 @@ mod readable_names;
 pub mod saved;
 mod types;
 #[cfg(not(target_arch = "wasm32"))]
-pub use compiler::ViewCompiler;
+pub use compiler::{ViewCompiler, ViewReadSnapshot};
 
 pub use executor::{Views, validate_components};
 pub use plan::{ViewPlan, split_group};

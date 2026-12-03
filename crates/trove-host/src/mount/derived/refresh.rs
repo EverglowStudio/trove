@@ -2,7 +2,10 @@
 //! read version. A failure to prove a subtree stable recompiles it normally.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use trove_core::library::views::{SourceTree, ViewFootprint, read::HYDRATION_PATHS};
+use trove_core::library::views::{
+    DateGroupKey, GroupValue, SourceTree, ViewFootprint, read::HYDRATION_PATHS,
+};
+use weft_mount_catalog::DerivedRootAppend;
 use weft_storage::{Store, items::*};
 
 enum Scope {
@@ -55,21 +58,53 @@ impl Namespace {
                 CatalogError::Item(e)
             }
         })?;
-        let (keys, complete_subtrees) = match scope {
-            Scope::Unchanged => (Vec::new(), false),
-            Scope::Directories(keys) => (keys, false),
+        let (keys, complete_subtrees, root_append) = match scope {
+            Scope::Unchanged => (Vec::new(), false, None),
+            Scope::Directories(keys) => (keys, false, None),
             Scope::ImportDays(artifacts) => {
                 let rebound = plan
                     .with_input_version(&target.space, &target.version)
                     .map_err(catalog_error)?;
-                let keys = self
+                let (direction, entries) = self
                     .compiler(target, snapshot)
                     .views(&rebound)
                     .map_err(catalog_error)?
-                    .import_day_directories(&rebound.definition.identity, artifacts)
+                    .import_day_entries(&rebound.definition.identity, artifacts)
                     .await
                     .map_err(catalog_error)?;
-                (keys, true)
+                let keys = entries
+                    .iter()
+                    .map(|entry| match &entry.target {
+                        ViewTarget::Directory { key } => Ok(key.clone()),
+                        _ => Err(CatalogError::Conflict),
+                    })
+                    .collect::<CatalogResult<Vec<_>>>()?;
+                // This saved calendar admits only days from June 2026 forward.
+                // Their ISO names retain the same order as the calendar.
+                let root_append = if keys.iter().all(|key| {
+                    key.groups.last().is_some_and(|binding| {
+                        matches!(
+                            &binding.value,
+                            GroupValue::Date {
+                                key: DateGroupKey::Day {
+                                    year: 2026..=9999,
+                                    ..
+                                }
+                            }
+                        )
+                    })
+                }) {
+                    Some(DerivedRootAppend {
+                        entries: entries
+                            .into_iter()
+                            .map(|value| entry(value, &root))
+                            .collect::<CatalogResult<_>>()?,
+                        direction,
+                    })
+                } else {
+                    None
+                };
+                (keys, true, root_append)
             }
             Scope::Full => {
                 return Ok(DerivedRefresh::Full(
@@ -98,6 +133,7 @@ impl Namespace {
             plan: self.prepare_view(&current.plan, target, snapshot).await?,
             dirty_directories: keys,
             dirty_subtrees,
+            root_append,
         })
     }
 }

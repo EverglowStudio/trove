@@ -124,11 +124,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
 
     /// Read the day partitions occupied by newly added Artifact anchors using
     /// the same matching, date policy and calendar as the whole root.
-    pub async fn import_day_directories(
+    pub async fn import_day_entries(
         &self,
         view: &ViewRef,
         artifacts: Vec<String>,
-    ) -> Result<Vec<DirectoryKey>, ConnectError> {
+    ) -> Result<(crate::library::ItemSortDirection, Vec<ViewEntry>), ConnectError> {
         let plan = self.open(view).await?;
         let (node, mut selection) = self.resolve(&plan, &plan.root).await?;
         let Operation::Group {
@@ -146,7 +146,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             selection.query.predicate,
             ItemPredicate::Ids { ids: artifacts },
         );
-        let mut keys = Vec::new();
+        let mut entries = Vec::new();
         let mut after = String::new();
         loop {
             let page = Box::pin(self.reader.groups(
@@ -158,13 +158,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 128,
             ))
             .await?;
-            keys.extend(
-                page.entries
-                    .into_iter()
-                    .map(|row| plan::child_key(&plan.root, node, row.key, next)),
-            );
+            entries.extend(page.entries.into_iter().map(|row| {
+                directory_entry(plan::child_key(&plan.root, node, row.key, next), row.title)
+            }));
             if !page.has_more {
-                return Ok(keys);
+                return Ok((*direction, entries));
             }
             after = page.through;
         }

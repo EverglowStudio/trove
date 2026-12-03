@@ -296,6 +296,7 @@ async fn complete_partial(
         plan,
         dirty_directories,
         dirty_subtrees,
+        root_append,
     } = snapshot
         .reader
         .plan_refresh(&previous, &snapshot.input)
@@ -306,6 +307,7 @@ async fn complete_partial(
     };
     assert_eq!(dirty_directories.len(), 2);
     assert_eq!(dirty_subtrees.len(), 1);
+    assert_eq!(root_append.as_ref().unwrap().entries.len(), 1);
     let dirty_day: DirectoryKey =
         decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
     assert_eq!(dirty_day.groups.len(), 1);
@@ -326,6 +328,7 @@ async fn complete_partial(
                 previous: &previous,
                 dirty_directories: &dirty_directories,
                 dirty_subtrees: &dirty_subtrees,
+                root_append: root_append.as_ref(),
             }),
             Some(snapshot),
         )
