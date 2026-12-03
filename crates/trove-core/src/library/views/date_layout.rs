@@ -523,6 +523,13 @@ pub(crate) fn display_name(key: &str) -> String {
     }
 }
 
+pub(crate) fn historical_video_display_name(properties: &ItemProperties) -> Option<String> {
+    let leaf = properties
+        .get(DateLeaf::HistoricalVideo.property())?
+        .as_str()?;
+    indexed_leaf(leaf).ok().map(|key| display_name(&key))
+}
+
 pub(super) fn exact_index_name(leaf: &str) -> Option<String> {
     if leaf.is_empty()
         || leaf.len() > 255

@@ -16,7 +16,7 @@ use weft_storage::{
     },
 };
 
-pub(super) const FORMAT: i32 = 3;
+pub(super) const FORMAT: i32 = 4;
 const STATE: &str = "trove_search_watermark";
 const DOCUMENT: &str = "trove_search_document";
 const POSTING: &str = "trove_search_posting";

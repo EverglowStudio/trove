@@ -681,6 +681,11 @@ impl Occurrences {
                         );
                     }
                 }
+                if let Some(name) =
+                    date_layout::historical_video_display_name(&binding.edge.properties)
+                {
+                    doc.push(SearchField::FileName, &name, &evidence);
+                }
                 push_presentation(doc, &binding.edge.properties, &evidence, true);
             }
         }
