@@ -45,6 +45,12 @@ struct DirectoryRead<'a> {
     node: &'a Node,
 }
 
+pub struct ImportDayPartitions {
+    pub direction: crate::library::ItemSortDirection,
+    pub days: Vec<ViewEntry>,
+    pub subtrees: Vec<DirectoryKey>,
+}
+
 /// A short-lived reader borrowing the Library. Requests never retain a database
 /// transaction, background worker, or unbounded list of members between pages.
 pub struct Views<'a, R: ViewRead> {
@@ -122,13 +128,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
         plan.check_read_state(&self.reader.state().await?)
     }
 
-    /// Read the day partitions occupied by newly added Artifact anchors using
-    /// the same matching, date policy and calendar as the whole root.
-    pub async fn import_day_entries(
+    /// Find the fixed type directories reached by newly added Artifact
+    /// anchors, using the same first-match branches and calendar as browsing.
+    pub async fn import_day_partitions(
         &self,
         view: &ViewRef,
         artifacts: Vec<String>,
-    ) -> Result<(crate::library::ItemSortDirection, Vec<ViewEntry>), ConnectError> {
+    ) -> Result<ImportDayPartitions, ConnectError> {
         let plan = self.open(view).await?;
         let (node, mut selection) = self.resolve(&plan, &plan.root).await?;
         let Operation::Group {
@@ -142,30 +148,64 @@ impl<'a, R: ViewRead> Views<'a, R> {
         else {
             return Err(plan::invalid("view does not group by day"));
         };
-        selection.query.predicate = plan::predicate_and(
-            selection.query.predicate,
-            ItemPredicate::Ids { ids: artifacts },
-        );
-        let mut entries = Vec::new();
-        let mut after = String::new();
-        loop {
-            let page = Box::pin(self.reader.groups(
-                selection.clone(),
-                key.clone(),
-                None,
-                *direction,
-                after,
-                128,
-            ))
-            .await?;
-            entries.extend(page.entries.into_iter().map(|row| {
-                directory_entry(plan::child_key(&plan.root, node, row.key, next), row.title)
-            }));
-            if !page.has_more {
-                return Ok((*direction, entries));
-            }
-            after = page.through;
+        let Operation::Branch {
+            branches,
+            directories: true,
+        } = &next.operation
+        else {
+            return Err(plan::invalid("date root requires fixed type directories"));
+        };
+        if branches
+            .last()
+            .is_none_or(|branch| branch.predicate != ItemPredicate::default())
+            || branches
+                .iter()
+                .any(|branch| !branch.date_sources.is_empty())
+        {
+            return Err(plan::invalid(
+                "date type partitions must cover the whole day",
+            ));
         }
+        selection.narrow_units(ItemPredicate::Ids { ids: artifacts });
+        let mut days = BTreeMap::new();
+        let mut subtrees = Vec::new();
+        for (index, branch) in branches.iter().enumerate() {
+            let mut matching = selection.clone();
+            matching.narrow_units(branch_predicate(branches, index));
+            let mut after = String::new();
+            loop {
+                let page = Box::pin(self.reader.groups(
+                    matching.clone(),
+                    key.clone(),
+                    None,
+                    *direction,
+                    after,
+                    128,
+                ))
+                .await?;
+                for row in page.entries {
+                    let GroupValue::Date { key } = row.key else {
+                        return Err(plan::invalid("calendar returned a non-date key"));
+                    };
+                    let day = plan::child_key(&plan.root, node, GroupValue::Date { key }, next);
+                    let branch_key = GroupValue::Branch {
+                        id: branch.id.clone(),
+                    };
+                    subtrees.push(plan::child_key(&day, next, branch_key, &branch.next));
+                    days.entry(row.title.clone())
+                        .or_insert_with(|| directory_entry(day, row.title));
+                }
+                if !page.has_more {
+                    break;
+                }
+                after = page.through;
+            }
+        }
+        Ok(ImportDayPartitions {
+            direction: *direction,
+            days: days.into_values().collect(),
+            subtrees,
+        })
     }
 
     /// Check a compiled directory against the live input before serving it again.
@@ -1774,29 +1814,12 @@ impl<'a, R: ViewRead> Views<'a, R> {
                     if selection.date_sources.len() > 8 {
                         return Err(plan::invalid("date source constraint budget exceeded"));
                     }
-                    // First matching branch wins, even when caller predicates overlap.
-                    let predicate = if index == 0 {
-                        branch.predicate.clone()
-                    } else {
-                        let prior = plan::predicate_or(
-                            branches[..index]
-                                .iter()
-                                .map(|b| b.predicate.clone())
-                                .collect(),
-                        );
-                        plan::predicate_and(
-                            branch.predicate.clone(),
-                            ItemPredicate::Not {
-                                predicate: Box::new(prior),
-                            },
-                        )
-                    };
                     // Identity inputs are already the final unit, including
                     // dated selections. Admit this branch before date reduction
                     // so indexed kind/provider constraints can drive the query.
                     // Projected and composite units remain constrained after
                     // projection through narrow_units' existing guard.
-                    selection.narrow_units(predicate);
+                    selection.narrow_units(branch_predicate(branches, index));
                     node = &branch.next;
                 }
                 (
@@ -1850,6 +1873,26 @@ impl<'a, R: ViewRead> Views<'a, R> {
         }
         Err(plan::invalid("view/source tree depth exceeded"))
     }
+}
+
+/// First matching branch wins, even when caller predicates overlap.
+fn branch_predicate(branches: &[Branch], index: usize) -> ItemPredicate {
+    let predicate = branches[index].predicate.clone();
+    if index == 0 {
+        return predicate;
+    }
+    let prior = plan::predicate_or(
+        branches[..index]
+            .iter()
+            .map(|branch| branch.predicate.clone())
+            .collect(),
+    );
+    plan::predicate_and(
+        predicate,
+        ItemPredicate::Not {
+            predicate: Box::new(prior),
+        },
+    )
 }
 
 fn narrow(

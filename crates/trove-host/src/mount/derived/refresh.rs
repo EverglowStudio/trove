@@ -58,21 +58,22 @@ impl Namespace {
                 CatalogError::Item(e)
             }
         })?;
-        let (keys, complete_subtrees, root_append) = match scope {
-            Scope::Unchanged => (Vec::new(), false, None),
-            Scope::Directories(keys) => (keys, false, None),
+        let (keys, subtrees, root_append) = match scope {
+            Scope::Unchanged => (Vec::new(), Vec::new(), None),
+            Scope::Directories(keys) => (keys, Vec::new(), None),
             Scope::ImportDays(artifacts) => {
                 let rebound = plan
                     .with_input_version(&target.space, &target.version)
                     .map_err(catalog_error)?;
-                let (direction, entries) = self
+                let partitions = self
                     .compiler(target, snapshot)
                     .views(&rebound)
                     .map_err(catalog_error)?
-                    .import_day_entries(&rebound.definition.identity, artifacts)
+                    .import_day_partitions(&rebound.definition.identity, artifacts)
                     .await
                     .map_err(catalog_error)?;
-                let keys = entries
+                let keys = partitions
+                    .days
                     .iter()
                     .map(|entry| match &entry.target {
                         ViewTarget::Directory { key } => Ok(key.clone()),
@@ -95,16 +96,17 @@ impl Namespace {
                     })
                 }) {
                     Some(DerivedRootAppend {
-                        entries: entries
+                        entries: partitions
+                            .days
                             .into_iter()
                             .map(|value| entry(value, &root))
                             .collect::<CatalogResult<_>>()?,
-                        direction,
+                        direction: partitions.direction,
                     })
                 } else {
                     None
                 };
-                (keys, true, root_append)
+                (keys, partitions.subtrees, root_append)
             }
             Scope::Full => {
                 return Ok(DerivedRefresh::Full(
@@ -123,11 +125,11 @@ impl Namespace {
             .into_iter()
             .map(|key| encode(&key, MAX_DERIVED_KEY_BYTES))
             .collect::<CatalogResult<BTreeSet<_>>>()?;
-        let dirty_subtrees = if complete_subtrees {
-            keys.clone()
-        } else {
-            BTreeSet::new()
-        };
+        let dirty_subtrees = subtrees
+            .into_iter()
+            .map(|key| encode(&key, MAX_DERIVED_KEY_BYTES))
+            .collect::<CatalogResult<BTreeSet<_>>>()?;
+        keys.extend(dirty_subtrees.iter().cloned());
         keys.insert(current.plan.root.key.clone());
         Ok(DerivedRefresh::Partial {
             plan: self.prepare_view(&current.plan, target, snapshot).await?,

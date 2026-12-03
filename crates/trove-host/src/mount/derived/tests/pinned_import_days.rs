@@ -305,12 +305,16 @@ async fn complete_partial(
     else {
         panic!("a new dated member should refresh its day");
     };
-    assert_eq!(dirty_directories.len(), 2);
+    assert_eq!(dirty_directories.len(), 3);
     assert_eq!(dirty_subtrees.len(), 1);
     assert_eq!(root_append.as_ref().unwrap().entries.len(), 1);
     let dirty_day: DirectoryKey =
         decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
-    assert_eq!(dirty_day.groups.len(), 1);
+    assert_eq!(dirty_day.groups.len(), 2);
+    assert_eq!(
+        dirty_day.groups[1].value,
+        GroupValue::Branch { id: "video".into() }
+    );
     assert_eq!(
         dirty_day.groups[0].value,
         GroupValue::Date { key: expected_day }

@@ -21,7 +21,7 @@ mod types;
 #[cfg(not(target_arch = "wasm32"))]
 pub use compiler::{ViewCompiler, ViewReadSnapshot};
 
-pub use executor::{Views, validate_components};
+pub use executor::{ImportDayPartitions, Views, validate_components};
 pub use plan::{ViewPlan, split_group};
 pub use presets::{
     DateSourceLabel, NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata,
