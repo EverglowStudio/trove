@@ -218,7 +218,7 @@ dependencies = [
 [[package]]
 name = "connectrpc"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=f8daaf239bd8d56d69c502857385a8300d994f0e#f8daaf239bd8d56d69c502857385a8300d994f0e"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=9e678baea86d539af79e058c5d31ae03c18f3bb5#9e678baea86d539af79e058c5d31ae03c18f3bb5"
 dependencies = [
  "async-trait",
  "base64",
@@ -251,7 +251,7 @@ dependencies = [
 [[package]]
 name = "connectrpc-build"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=f8daaf239bd8d56d69c502857385a8300d994f0e#f8daaf239bd8d56d69c502857385a8300d994f0e"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=9e678baea86d539af79e058c5d31ae03c18f3bb5#9e678baea86d539af79e058c5d31ae03c18f3bb5"
 dependencies = [
  "anyhow",
  "buffa",
@@ -263,7 +263,7 @@ dependencies = [
 [[package]]
 name = "connectrpc-codegen"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=f8daaf239bd8d56d69c502857385a8300d994f0e#f8daaf239bd8d56d69c502857385a8300d994f0e"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=9e678baea86d539af79e058c5d31ae03c18f3bb5#9e678baea86d539af79e058c5d31ae03c18f3bb5"
 dependencies = [
  "anyhow",
  "buffa",
@@ -1651,7 +1651,7 @@ dependencies = [
 [[package]]
 name = "tracing-core"
 version = "0.1.36"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=f8daaf239bd8d56d69c502857385a8300d994f0e#f8daaf239bd8d56d69c502857385a8300d994f0e"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=9e678baea86d539af79e058c5d31ae03c18f3bb5#9e678baea86d539af79e058c5d31ae03c18f3bb5"
 dependencies = [
  "once_cell",
 ]
@@ -1841,7 +1841,7 @@ dependencies = [
 [[package]]
 name = "weft-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=f8daaf239bd8d56d69c502857385a8300d994f0e#f8daaf239bd8d56d69c502857385a8300d994f0e"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=9e678baea86d539af79e058c5d31ae03c18f3bb5#9e678baea86d539af79e058c5d31ae03c18f3bb5"
 dependencies = [
  "async-stream",
  "buffa",
@@ -1863,7 +1863,7 @@ dependencies = [
 [[package]]
 name = "weft-route-client"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=f8daaf239bd8d56d69c502857385a8300d994f0e#f8daaf239bd8d56d69c502857385a8300d994f0e"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=9e678baea86d539af79e058c5d31ae03c18f3bb5#9e678baea86d539af79e058c5d31ae03c18f3bb5"
 dependencies = [
  "weft-plugin-sdk",
 ]
