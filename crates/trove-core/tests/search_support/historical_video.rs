@@ -26,18 +26,30 @@ const SOURCES: [&str; 2] = ["fixture-one", "fixture-two"];
 const COLLECTION: &str = "Channel";
 const ORIGINAL_NAME: &str = "source-video.mp4";
 
+fn fixture_names() -> [String; 2] {
+    // The native tests can replay witnessed names without committing them.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(names) = std::env::var("TROVE_SEARCH_HISTORICAL_VIDEO_TEST_NAMES") {
+        return serde_json::from_str(&names).expect("expected two witnessed filenames");
+    }
+    NAMES.map(str::to_owned)
+}
+
 pub(super) struct Fixture {
     file: String,
     root: String,
     members: [String; 2],
     bindings: [String; 2],
     first_scope: String,
+    names: [String; 2],
 }
 
 impl Fixture {
     pub(super) async fn create(owner: &Arc<Owner>) -> Self {
         let library = Library::local(owner.clone(), SPACE);
         library.catalog().initialize().await.unwrap();
+        library.saved_views().initialize().await.unwrap();
+        let names = fixture_names();
         let mut mutations = vec![
             directory("scope", "Authorized directory"),
             file("video", "Shared bytes"),
@@ -57,7 +69,7 @@ impl Fixture {
             display_unit_ref: None,
             page_ordinal: None,
         };
-        for (i, (provider, name)) in SOURCES.into_iter().zip(NAMES).enumerate() {
+        for (i, (provider, name)) in SOURCES.into_iter().zip(&names).enumerate() {
             let work = format!("work-{i}");
             let member = format!("member-{i}");
             let parent = format!("{DAY}/video/{provider}/{COLLECTION}");
@@ -149,6 +161,7 @@ impl Fixture {
             members: std::array::from_fn(|i| graph.created_items[&format!("member-{i}")].clone()),
             bindings: std::array::from_fn(|i| graph.created_edges[&format!("binding-{i}")].clone()),
             first_scope: graph.created_edges["scope-member-0"].clone(),
+            names,
         }
     }
 
@@ -156,7 +169,9 @@ impl Fixture {
         let views = library.views().unwrap();
         let view = presets::date_type().identity;
         let plan = views.open(&view).await.unwrap();
-        for (index, (provider, name)) in SOURCES.into_iter().zip(NAMES).enumerate() {
+        for (index, (provider, name)) in SOURCES.into_iter().zip(self.names.each_ref()).enumerate()
+        {
+            let name = name.as_str();
             let mut directory = plan.root.clone();
             for component in [DAY, "video", provider, COLLECTION, name] {
                 let row = views
@@ -246,14 +261,15 @@ impl Fixture {
             .catalog()
             .search(SearchRequest {
                 scope: self.scope(),
-                ..request(NAMES[0])
+                ..request(&self.names[0])
             })
             .await
             .unwrap();
         assert_eq!(revoked.total, 0);
         assert!(revoked.hits.is_empty() && revoked.next.is_none());
-        self.hit(&library, NAMES[0], ItemQueryScope::All).await;
-        self.hit(&library, NAMES[1], self.scope()).await;
+        self.hit(&library, &self.names[0], ItemQueryScope::All)
+            .await;
+        self.hit(&library, &self.names[1], self.scope()).await;
         library
             .apply(
                 "grant-video-owner".into(),
@@ -264,7 +280,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        self.hit(&library, NAMES[0], self.scope()).await;
+        self.hit(&library, &self.names[0], self.scope()).await;
         let before = checkpoint(owner).await;
 
         // Persist the previous watermark at the current graph version so the
