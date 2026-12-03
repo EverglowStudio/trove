@@ -642,13 +642,7 @@ fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
         .filter(|spec| spec.date_fold_historical_video)
         .map(|spec| property(SOURCE_PROVIDER, &spec.id))
         .collect::<Vec<_>>();
-    if sources.is_empty() {
-        return Vec::new();
-    }
-    let historical = plan::predicate_and(
-        plan::predicate_or(sources),
-        date_layout::present(date_layout::DateLeaf::HistoricalVideo.property()),
-    );
+    let leaf_present = date_layout::present(date_layout::DateLeaf::HistoricalVideo.property());
     let leaf = |id| {
         date_type_files(
             id,
@@ -657,33 +651,52 @@ fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
             }],
         )
     };
-    vec![
-        Branch {
-            id: "historical-folded".into(),
-            label: "historical-folded".into(),
-            predicate: plan::predicate_and(
-                historical.clone(),
+    let mut admitted = vec![date_layout::present(date_layout::ASSET)];
+    let include_flat = !sources.is_empty();
+    let folded = plan::predicate_or(sources);
+    if include_flat {
+        admitted.push(folded.clone());
+    }
+    let mut branches = vec![Branch {
+        id: "historical-folded".into(),
+        label: "historical-folded".into(),
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                leaf_present.clone(),
                 date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
-            ),
-            date_sources: Vec::new(),
-            next: scalar_group(
-                "date_type:video:historical:source",
-                SOURCE_PROVIDER,
-                scalar_group(
-                    "date_type:video:historical:channel",
-                    date_layout::HISTORICAL_VIDEO_CHANNEL,
-                    leaf("date_type:video:historical:channel:files"),
+                plan::predicate_or(admitted),
+            ],
+        },
+        date_sources: Vec::new(),
+        next: scalar_group(
+            "date_type:video:historical:source",
+            SOURCE_PROVIDER,
+            scalar_group(
+                "date_type:video:historical:channel",
+                date_layout::HISTORICAL_VIDEO_CHANNEL,
+                node(
+                    "date_type:video:historical:item",
+                    Operation::OptionalLevel {
+                        key: Grouping::Property {
+                            source: DateSourceSelector::Unit,
+                            path: vec![date_layout::ASSET.into()],
+                        },
+                        next: Box::new(leaf("date_type:video:historical:channel:files")),
+                    },
                 ),
             ),
-        },
-        Branch {
+        ),
+    }];
+    if include_flat {
+        branches.push(Branch {
             id: "historical-flat".into(),
             label: "historical-flat".into(),
-            predicate: historical,
+            predicate: plan::predicate_and(leaf_present, folded),
             date_sources: Vec::new(),
             next: leaf("date_type:video:historical:flat:files"),
-        },
-    ]
+        });
+    }
+    branches
 }
 
 fn historical_other_branch() -> Branch {
@@ -730,6 +743,10 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             predicate: Box::new(plan::predicate_or(grouped_videos)),
         });
         video_policies.push(date_layout::historical_flat());
+        video_policies.push(plan::predicate_and(
+            date_layout::present(date_layout::DateLeaf::HistoricalVideo.property()),
+            date_layout::present(date_layout::ASSET),
+        ));
     }
     let adaptive_video = providers
         .iter()
@@ -845,18 +862,14 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
     other_branches.push(flat_files("other", "files", ItemPredicate::default()));
     let mut video_branches = historical_video_branches(providers);
     video_branches.extend(date_creator_branches(providers, "video"));
-    let video_files = if video_branches.is_empty() {
-        flat_files("video", "files", ItemPredicate::default()).next
-    } else {
-        video_branches.push(flat_files("video", "files", ItemPredicate::default()));
-        node(
-            "date_type:video:policy",
-            Operation::Branch {
-                branches: video_branches,
-                directories: false,
-            },
-        )
-    };
+    video_branches.push(flat_files("video", "files", ItemPredicate::default()));
+    let video_files = node(
+        "date_type:video:policy",
+        Operation::Branch {
+            branches: video_branches,
+            directories: false,
+        },
+    );
     let mut view = definition(
         DATE_TYPE_VIEW,
         providers.to_vec(),

@@ -122,6 +122,24 @@ async fn historical_date_fixture() {
             "original-retained-import.mp4",
             None,
         ),
+        (
+            14,
+            "archive",
+            "video",
+            "2026-06-02/video/archive/Collection/Original item/old-name.mp4",
+            "2026-06-02/video/archive/Collection/Registered item/check.mp4",
+            "source-original-registered.mp4",
+            None,
+        ),
+        (
+            9,
+            "stream",
+            "video",
+            "2026-06-02/video/stream/Recordings/Original item/old-name.mp4",
+            "2026-06-02/video/stream/Recordings/Registered item/check.mp4",
+            "source-original-nine.mp4",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(
@@ -386,7 +404,8 @@ async fn historical_date_fixture() {
     saved.initialize().await.unwrap();
     let providers: Vec<ProviderViewSpec> = serde_json::from_value(json!([
         {"id": "stream", "layout": "flat_works", "short_code": "st", "date_fold_historical_video": true, "date_source_label": {"separator": ".", "max_chars": 18}},
-        {"id": "illustrator", "layout": "flat_works", "group_as_work_in_date_type": true, "date_creator_split_at": 500}
+        {"id": "illustrator", "layout": "flat_works", "group_as_work_in_date_type": true, "date_creator_split_at": 500},
+        {"id": "archive", "layout": "flat_works", "group_as_work_in_date_type": true}
     ])).unwrap();
     let definition = presets::date_type_with_providers(&providers);
     let matching = presets::registry()
@@ -466,8 +485,8 @@ async fn historical_date_fixture() {
             .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 16)
             .await
             .unwrap();
-        if path.starts_with("2026-06-02/video/stream/Recordings/") {
-            assert_eq!(compiled.len(), 2);
+        if parent == ["2026-06-02", "video", "stream", "Recordings"] {
+            assert_eq!(compiled.len(), 3);
         }
         assert!(
             compiled

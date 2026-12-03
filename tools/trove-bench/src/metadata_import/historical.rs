@@ -412,7 +412,7 @@ impl Placement {
             )
         } else if self.type_group == "video"
             && components.get(2) == Some(&self.provider.as_str())
-            && destination.is_some_and(|path| path.split('/').count() == 6)
+            && destination.is_some_and(|path| matches!(path.split('/').count(), 6 | 7))
         {
             date_layout::historical_video_coordinates(HistoricalVideoPath {
                 view: "date-type",

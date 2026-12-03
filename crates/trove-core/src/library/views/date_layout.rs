@@ -592,7 +592,8 @@ pub fn historical_video_placement(
 }
 
 /// Recover the path's coordinates independently of the consuming definition.
-/// The date view still checks its source declaration before selecting them.
+/// An unfolded registered output is authoritative. Folded outputs still use
+/// the source declaration when selecting their date layout.
 pub fn historical_video_coordinates(
     path: HistoricalVideoPath<'_>,
 ) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
@@ -606,6 +607,20 @@ pub fn historical_video_coordinates(
     {
         return Ok(None);
     }
+    let registered = path.registered.map(path_components).transpose()?;
+    if let Some([view, day, kind, source, collection, asset, leaf]) = registered.as_deref()
+        && logical.len() == 6
+        && view == path.view
+        && [day, kind, source] == [&logical[0], &logical[1], &logical[2]]
+        && source == path.source
+    {
+        // The original publisher may shorten collection item names. Retain
+        // the recorded spelling and use the logical edge only for identity.
+        let (mut artifact, binding) = video_leaf(leaf.clone());
+        artifact.insert(HISTORICAL_VIDEO_CHANNEL.into(), collection.clone().into());
+        artifact.insert(ASSET.into(), asset.clone().into());
+        return Ok(Some((artifact, binding)));
+    }
     let channel = match logical.as_slice() {
         [_, _, _] => None,
         [_, _, source, channel, rest @ ..] if source == path.source && !rest.is_empty() => {
@@ -618,8 +633,7 @@ pub fn historical_video_coordinates(
         .last()
         .cloned()
         .ok_or_else(|| plan::invalid("missing historical video name"))?;
-    if let Some(registered) = path.registered {
-        let registered = path_components(registered)?;
+    if let Some(registered) = registered {
         if registered.len() == parent_len + 2
             && registered[0] == path.view
             && registered[1..=parent_len] == logical[..parent_len]
@@ -631,13 +645,17 @@ pub fn historical_video_coordinates(
             ));
         }
     }
-    let key = DateLeaf::HistoricalVideo.property().to_owned();
-    let binding = [(key.clone(), leaf.clone().into())].into();
-    let mut artifact = ItemProperties::from([(key, leaf.into())]);
+    let (mut artifact, binding) = video_leaf(leaf);
     if let Some(channel) = channel {
         artifact.insert(HISTORICAL_VIDEO_CHANNEL.into(), channel.into());
     }
     Ok(Some((artifact, binding)))
+}
+
+fn video_leaf(leaf: String) -> (ItemProperties, ItemProperties) {
+    let key = DateLeaf::HistoricalVideo.property().to_owned();
+    let binding = [(key.clone(), leaf.clone().into())].into();
+    ([(key, leaf.into())].into(), binding)
 }
 
 /// The legacy adaptive edge names both the author group and the layout that
