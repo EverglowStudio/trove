@@ -32,6 +32,40 @@ pub(super) const HISTORICAL_VIDEO_CHANNEL: &str = "trove:date_video_channel";
 pub(super) const HISTORICAL_OTHER_COLLECTION: &str = "trove:date_other_collection";
 pub(super) const HISTORICAL_OTHER_WORK: &str = "trove:date_other_work";
 
+/// The current daily view prefers the archived civil day, then the import
+/// instant, then the civil import day. Raw tombstones still carry these facts.
+/// An invalid scalar cannot certify where the previous generation placed it.
+pub(super) fn retained_import_day(
+    properties: &ItemProperties,
+) -> Option<Option<super::DateGroupKey>> {
+    use crate::library::catalog::facts::TimeField;
+    use jiff::{Timestamp, tz::TimeZoneDatabase};
+
+    let import = TimeField::LatestImport;
+    let date = if let Some(value) = properties.get(HISTORICAL_IMPORT_DAY) {
+        civil_date(value.as_i64()?)?
+    } else if let Some(value) = properties.get(import.property()) {
+        let time = Timestamp::from_millisecond(value.as_i64()?).ok()?;
+        let zone = TimeZoneDatabase::bundled().get(GROUP_TZ).ok()?;
+        time.to_zoned(zone).date()
+    } else if let Some(value) = properties.get(import.civil_property()) {
+        civil_date(value.as_i64()?)?
+    } else {
+        return Some(None);
+    };
+    Some(Some(super::DateGroupKey::Day {
+        year: date.year(),
+        month: date.month().try_into().ok()?,
+        day: date.day().try_into().ok()?,
+    }))
+}
+
+fn civil_date(days: i64) -> Option<jiff::civil::Date> {
+    jiff::civil::Date::constant(1970, 1, 1)
+        .checked_add(jiff::Span::new().try_days(days).ok()?)
+        .ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DateLeaf {

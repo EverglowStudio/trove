@@ -1,5 +1,5 @@
 use super::{read::*, *};
-use crate::library::{ItemPredicate, catalog::facts::*};
+use crate::library::{ItemPredicate, ItemProperties, catalog::facts::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::ConnectError;
@@ -49,6 +49,78 @@ pub struct ImportDayPartitions {
     pub direction: crate::library::ItemSortDirection,
     pub days: Vec<ViewEntry>,
     pub subtrees: Vec<DirectoryKey>,
+}
+
+impl ViewPlan {
+    /// Identify possible partitions of Items whose date and classification
+    /// facts stayed fixed, even when a visibility change hid their last binding.
+    pub fn retained_import_day_partitions(
+        &self,
+        members: &[ItemProperties],
+    ) -> Option<ImportDayPartitions> {
+        if !self.has_partitioned_import_days(&self.root) {
+            return None;
+        }
+        let calendar = &self.definition.tree;
+        let Operation::Group {
+            direction, next, ..
+        } = &calendar.operation
+        else {
+            return None;
+        };
+        let Operation::Branch { branches, .. } = &next.operation else {
+            return None;
+        };
+        let mut days = BTreeMap::new();
+        let mut subtrees = BTreeMap::new();
+        for properties in members {
+            let Some(key) = date_layout::retained_import_day(properties)? else {
+                continue;
+            };
+            let label = read::calendar_name(key);
+            let day = plan::child_key(&self.root, calendar, GroupValue::Date { key }, next);
+            let provider = properties
+                .get(SOURCE_PROVIDER)
+                .and_then(serde_json::Value::as_str);
+            let grouped_video = self.definition.providers.iter().any(|spec| {
+                spec.group_as_work_in_date_type
+                    && !spec.date_keep_videos_flat
+                    && provider.is_none_or(|provider| spec.id == provider)
+            });
+            let kind = match properties
+                .get(MEDIA_KIND)
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("video") if !grouped_video => Some("video"),
+                None | Some("video") => None,
+                Some(_) => Some("other"),
+            };
+            for branch in branches
+                .iter()
+                .filter(|branch| kind.is_none_or(|kind| branch.id == kind))
+            {
+                subtrees
+                    .entry((label.clone(), branch.id.clone()))
+                    .or_insert_with(|| {
+                        plan::child_key(
+                            &day,
+                            next,
+                            GroupValue::Branch {
+                                id: branch.id.clone(),
+                            },
+                            &branch.next,
+                        )
+                    });
+            }
+            days.entry(label.clone())
+                .or_insert_with(|| directory_entry(day, label));
+        }
+        Some(ImportDayPartitions {
+            direction: *direction,
+            days: days.into_values().collect(),
+            subtrees: subtrees.into_values().collect(),
+        })
+    }
 }
 
 /// A short-lived reader borrowing the Library. Requests never retain a database

@@ -3,15 +3,19 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::views::{
-    DateGroupKey, GroupValue, SourceTree, ViewFootprint, read::HYDRATION_PATHS,
+    DateGroupKey, GroupValue, ImportDayPartitions, SourceTree, ViewFootprint, ViewLookupRequest,
+    read::HYDRATION_PATHS,
 };
 use weft_mount_catalog::DerivedRootAppend;
 use weft_storage::{Store, items::*};
+
+mod retained;
 
 enum Scope {
     Unchanged,
     Directories(Vec<DirectoryKey>),
     ImportDays(Vec<String>),
+    RetainedImportDays(retained::MemberChanges),
     Full,
 }
 
@@ -72,41 +76,57 @@ impl Namespace {
                     .import_day_partitions(&rebound.definition.identity, artifacts)
                     .await
                     .map_err(catalog_error)?;
-                let keys = partitions
-                    .days
-                    .iter()
-                    .map(|entry| match &entry.target {
-                        ViewTarget::Directory { key } => Ok(key.clone()),
-                        _ => Err(CatalogError::Conflict),
-                    })
-                    .collect::<CatalogResult<Vec<_>>>()?;
-                // This saved calendar admits only days from June 2026 forward.
-                // Their ISO names retain the same order as the calendar.
-                let root_append = if keys.iter().all(|key| {
-                    key.groups.last().is_some_and(|binding| {
-                        matches!(
-                            &binding.value,
-                            GroupValue::Date {
-                                key: DateGroupKey::Day {
-                                    year: 2026..=9999,
-                                    ..
-                                }
-                            }
-                        )
-                    })
-                }) {
-                    Some(DerivedRootAppend {
-                        entries: partitions
-                            .days
-                            .into_iter()
-                            .map(|value| entry(value, &root))
-                            .collect::<CatalogResult<_>>()?,
-                        direction: partitions.direction,
-                    })
-                } else {
-                    None
+                import_day_refresh(&root, partitions, true)?
+            }
+            Scope::RetainedImportDays(changes) => {
+                let retained = {
+                    let target = target.clone();
+                    self.owner
+                        .storage(move |store| {
+                            Box::pin(
+                                async move { Ok(retained::read(store, &target, changes).await) },
+                            )
+                        })
+                        .await
+                        .map_err(catalog_error)?
+                        .map_err(|error| match error {
+                            ItemError::StaleVersion => CatalogError::StaleDirectory,
+                            other => CatalogError::Item(other),
+                        })?
                 };
-                (keys, partitions.subtrees, root_append)
+                let Some(partitions) = retained
+                    .as_deref()
+                    .and_then(|members| plan.retained_import_day_partitions(members))
+                    .filter(|partitions| !partitions.days.is_empty())
+                else {
+                    return Ok(DerivedRefresh::Full(
+                        self.prepare_view(&current.plan, target, snapshot).await?,
+                    ));
+                };
+                let rebound = plan
+                    .with_input_version(&target.space, &target.version)
+                    .map_err(catalog_error)?;
+                let compiler = self.compiler(target, snapshot);
+                let views = compiler.views(&rebound).map_err(catalog_error)?;
+                let mut days_remain = true;
+                for day in &partitions.days {
+                    // The regular calendar lookup only asks whether this day
+                    // has a member. An empty day needs a fresh calendar listing.
+                    let current = views
+                        .lookup(ViewLookupRequest {
+                            view: rebound.definition.identity.clone(),
+                            directory: root.clone(),
+                            generation: rebound.generation.clone(),
+                            name: day.name.clone(),
+                        })
+                        .await
+                        .map_err(catalog_error)?;
+                    if current.entry.as_ref() != Some(day) {
+                        days_remain = false;
+                        break;
+                    }
+                }
+                import_day_refresh(&root, partitions, days_remain)?
             }
             Scope::Full => {
                 return Ok(DerivedRefresh::Full(
@@ -138,6 +158,55 @@ impl Namespace {
             root_append,
         })
     }
+}
+
+type ImportDayRefresh = (
+    Vec<DirectoryKey>,
+    Vec<DirectoryKey>,
+    Option<DerivedRootAppend>,
+);
+
+fn import_day_refresh(
+    root: &DirectoryKey,
+    partitions: ImportDayPartitions,
+    merge_calendar: bool,
+) -> CatalogResult<ImportDayRefresh> {
+    let keys = partitions
+        .days
+        .iter()
+        .map(|day| match &day.target {
+            ViewTarget::Directory { key } => Ok(key.clone()),
+            _ => Err(CatalogError::Conflict),
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+    // This saved calendar admits only days from June 2026 forward.
+    // Their ISO names retain the same order as the calendar.
+    let root_append = if merge_calendar
+        && keys.iter().all(|key| {
+            key.groups.last().is_some_and(|binding| {
+                matches!(
+                    &binding.value,
+                    GroupValue::Date {
+                        key: DateGroupKey::Day {
+                            year: 2026..=9999,
+                            ..
+                        }
+                    },
+                )
+            })
+        }) {
+        Some(DerivedRootAppend {
+            entries: partitions
+                .days
+                .into_iter()
+                .map(|day| entry(day, root))
+                .collect::<CatalogResult<_>>()?,
+            direction: partitions.direction,
+        })
+    } else {
+        None
+    };
+    Ok((keys, partitions.subtrees, root_append))
 }
 
 async fn incident(
@@ -240,10 +309,15 @@ async fn scope(
     if !affected {
         return Ok(Scope::Unchanged);
     }
-    if plan.has_partitioned_import_days(root)
-        && let Some(artifacts) = added_date_artifacts(f, s)
-    {
-        return Ok(Scope::ImportDays(artifacts));
+    if plan.has_partitioned_import_days(root) {
+        if let Some(artifacts) = added_date_artifacts(f, s) {
+            return Ok(Scope::ImportDays(artifacts));
+        }
+        if let Some(changes) =
+            retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
+        {
+            return Ok(Scope::RetainedImportDays(changes));
+        }
     }
     if f.has_adaptive || !plan.has_local_anchors() {
         return Ok(Scope::Full);
@@ -334,8 +408,8 @@ async fn scope(
 }
 
 /// New members can affect all names and adaptive layout within their day.
-/// Existing members may also depend on a changed Work, binding or File; those
-/// edits need the full pinned plan to cover both the old and new positions.
+/// This path only needs anchors from the current view. Retained members are
+/// considered separately because they can still affect their old positions.
 fn added_date_artifacts(
     footprint: &ViewFootprint,
     summary: &ItemChangeSummary,

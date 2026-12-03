@@ -289,7 +289,8 @@ async fn complete_partial(
     request: &DerivedMount,
     snapshot: &DerivedSnapshot<'_>,
     old: Entry,
-    expected_day: DateGroupKey,
+    expected_days: &[DateGroupKey],
+    append_days: bool,
 ) -> Entry {
     let previous = current(catalog, mount_id).await;
     let DerivedRefresh::Partial {
@@ -303,22 +304,26 @@ async fn complete_partial(
         .await
         .unwrap()
     else {
-        panic!("a new dated member should refresh its day");
+        panic!("the member change should refresh {expected_days:?}, calendar merge {append_days}");
     };
-    assert_eq!(dirty_directories.len(), 3);
-    assert_eq!(dirty_subtrees.len(), 1);
-    assert_eq!(root_append.as_ref().unwrap().entries.len(), 1);
-    let dirty_day: DirectoryKey =
-        decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
-    assert_eq!(dirty_day.groups.len(), 2);
+    assert_eq!(dirty_directories.len(), 1 + 2 * expected_days.len());
+    assert_eq!(dirty_subtrees.len(), expected_days.len());
     assert_eq!(
-        dirty_day.groups[1].value,
-        GroupValue::Branch { id: "video".into() }
+        root_append.as_ref().map(|append| append.entries.len()),
+        append_days.then_some(expected_days.len())
     );
-    assert_eq!(
-        dirty_day.groups[0].value,
-        GroupValue::Date { key: expected_day }
-    );
+    for raw in &dirty_subtrees {
+        let dirty_day: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
+        assert_eq!(dirty_day.groups.len(), 2);
+        assert_eq!(
+            dirty_day.groups[1].value,
+            GroupValue::Branch { id: "video".into() }
+        );
+        let GroupValue::Date { key } = dirty_day.groups[0].value else {
+            panic!("a date partition requires a calendar key")
+        };
+        assert!(expected_days.contains(&key));
+    }
     let candidate = catalog
         .begin_derived_using(mount_id, request, Some(snapshot))
         .await
@@ -442,7 +447,7 @@ async fn pinned_import_days() {
         month: 7,
         day: 2,
     };
-    let first = complete_partial(&catalog, mount_id, &request, &snapshot, old, day).await;
+    let first = complete_partial(&catalog, mount_id, &request, &snapshot, old, &[day], true).await;
     let actual = all_files(&catalog, mount_id, first.occurrence_id).await;
     assert_eq!(actual.len(), 2);
     assert_body(&owner, &actual, "a.mp4", b"publication A").await;
@@ -467,7 +472,8 @@ async fn pinned_import_days() {
         )
         .await
         .unwrap();
-    let second = complete_partial(&catalog, mount_id, &request, &snapshot, first, day).await;
+    let second =
+        complete_partial(&catalog, mount_id, &request, &snapshot, first, &[day], true).await;
     let actual = all_files(&catalog, mount_id, second.occurrence_id).await;
     assert_eq!(actual.len(), 3);
     assert_body(&owner, &actual, "a.mp4", b"publication A").await;
@@ -554,6 +560,271 @@ async fn pinned_import_days() {
         use weft_mount_bridge::MountService;
         mount.detach(info.session).await.unwrap();
     }
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_member_and_reused_work_refresh_only_affected_dates() {
+    Box::pin(retained_day()).await;
+}
+
+async fn retained_day() {
+    use trove_core::library::catalog::EXTERNAL_ID_PROPERTY;
+    use trove_management::{
+        api::{RecentlyDeletedPage, RestoreMemberRequest},
+        recently_deleted::TrashScope,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let host =
+        crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
+            .await
+            .unwrap();
+    let config = mount_tests::config(&host, directory.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    let space = library.space();
+    library.catalog().initialize().await.unwrap();
+    let input = directory.path().join("publication");
+    publish(
+        &library,
+        &owner,
+        &input,
+        "control.mp4",
+        b"control body",
+        JULY_01,
+    )
+    .await;
+    let member = publish(
+        &library,
+        &owner,
+        &input,
+        "selected.mp4",
+        b"selected body",
+        JULY_02,
+    )
+    .await;
+    pin_historical_day(&library, &member, "2026-07-03", JULY_02).await;
+
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let definition = presets::date_type();
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let saved_id = saved
+        .create(id(), None, definition, matching, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+    let plan = saved.open(saved_id).await.unwrap();
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let mount_id = &config.mount_id;
+    let request = DerivedMount {
+        boundary_id: id(),
+        parent: OccurrenceId::ROOT,
+        name: "date-type".into(),
+        plan: saved_plan(&plan, &plan.root).unwrap(),
+    };
+    let old = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(request.clone()).await.unwrap(),
+        None,
+    )
+    .await;
+    let files = all_files(&catalog, mount_id, old.occurrence_id).await;
+    assert_eq!(files.len(), 2);
+    let day = catalog
+        .lookup(mount_id, old.occurrence_id, "2026-07-03")
+        .await
+        .unwrap();
+    let video = catalog
+        .lookup(mount_id, day.occurrence_id, "video")
+        .await
+        .unwrap();
+    let original = catalog
+        .lookup(mount_id, video.occurrence_id, "fixture selected.mp4")
+        .await
+        .unwrap();
+    let selected = catalog
+        .selected_derived_file(mount_id, original.stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    namespace.remove_file(&id(), &selected).await.unwrap();
+
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let expected = DateGroupKey::Day {
+        year: 2026,
+        month: 7,
+        day: 3,
+    };
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "concurrent".into(),
+                title: "Concurrent item".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![],
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let after_delete = complete_partial(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        old,
+        &[expected],
+        false,
+    )
+    .await;
+    assert!(matches!(
+        catalog
+            .lookup(mount_id, after_delete.occurrence_id, "2026-07-03")
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+    let remaining = all_files(&catalog, mount_id, after_delete.occurrence_id).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining["2026-07-01/video/fixture control.mp4"],
+        files["2026-07-01/video/fixture control.mp4"]
+    );
+    drop(snapshot);
+
+    let scope = TrashScope::library_owner(&config.workspace_id).unwrap();
+    let management = host.management();
+    let removed = management
+        .list_recently_deleted(
+            &scope,
+            RecentlyDeletedPage {
+                workspace_id: config.workspace_id.clone(),
+                limit: 16,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let receipt = removed.entries[0].deletion.as_option().unwrap();
+    management
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: receipt.key.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let restored = complete_partial(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        after_delete,
+        &[expected],
+        true,
+    )
+    .await;
+    assert_eq!(
+        all_files(&catalog, mount_id, restored.occurrence_id).await,
+        files
+    );
+    let day = catalog
+        .lookup(mount_id, restored.occurrence_id, "2026-07-03")
+        .await
+        .unwrap();
+    let video = catalog
+        .lookup(mount_id, day.occurrence_id, "video")
+        .await
+        .unwrap();
+    let restored_file = catalog
+        .lookup(mount_id, video.occurrence_id, &original.name)
+        .await
+        .unwrap();
+    assert_eq!(restored_file.file_id, original.file_id);
+    drop(snapshot);
+
+    let EntryIdentity::Representation { work, .. } =
+        decode::<EntryIdentity>(&selected.member_key, MAX_DERIVED_KEY_BYTES).unwrap()
+    else {
+        panic!("expected original Work and Artifact")
+    };
+    let work = library.get(work).await.unwrap();
+    let (source, work_key): (&str, &str) =
+        serde_json::from_str(work.properties[EXTERNAL_ID_PROPERTY].as_str().unwrap()).unwrap();
+    let public = serde_json::json!({
+        "author": { "external_id": { "namespace": "fixture", "value": "fixture-author" } },
+        "work": { "external_id": { "namespace": source, "value": work_key }, "title": "Edited Work" },
+        "media": {
+            "external_id": { "namespace": "fixture", "value": "another-member" },
+            "name": "new member.mp4", "kind": "video",
+        },
+    });
+    let metadata = PublicationMetadata::parse(&serde_json::to_vec(&public).unwrap()).unwrap();
+    library
+        .catalog()
+        .project_metadata(
+            "fixture",
+            PublishedFile {
+                item_id: &member,
+                file: restored_file.file.as_ref(),
+                first_published_at_ms: Some(JULY_02 + 2 * DAY_MS),
+                ..Default::default()
+            },
+            &metadata,
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let new_day = DateGroupKey::Day {
+        year: 2026,
+        month: 7,
+        day: 4,
+    };
+    let with_member = complete_partial(
+        &catalog,
+        mount_id,
+        &request,
+        &snapshot,
+        restored,
+        &[expected, new_day],
+        true,
+    )
+    .await;
+    let additional = all_files(&catalog, mount_id, with_member.occurrence_id).await;
+    assert_eq!(additional.len(), 3);
+    assert_eq!(
+        &additional["2026-07-04/video/fixture new member.mp4"],
+        restored_file.file.as_ref().unwrap()
+    );
+    let (_, full) = complete_full(&catalog, mount_id, &request, &snapshot).await;
+    let full =
+        generation::install_generation(&catalog, full.unwrap(), Some(with_member.stamp())).await;
+    assert_eq!(
+        all_files(&catalog, mount_id, full.occurrence_id).await,
+        additional
+    );
+    drop(snapshot);
     mount.close().await.unwrap();
     host.close().await.unwrap();
 }
