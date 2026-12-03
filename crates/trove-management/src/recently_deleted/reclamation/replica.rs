@@ -2,7 +2,9 @@
 mod settlement;
 
 use super::{authority::Proof, *};
-use weft_storage::items::{ItemEdge, ItemVersion, publication::publication_state};
+use weft_storage::items::{
+    ItemEdge, ItemVersion, MAX_ITEM_MUTATIONS, publication::publication_state,
+};
 
 pub(crate) const TABLE: &str = "trove_management_replica_reclamation";
 const PAGE: u64 = 8;
@@ -102,7 +104,7 @@ impl Grant {
                 .any(|v| v[0].peer_id >= v[1].peer_id)
             || self.files.is_empty()
             || self.files.len() > BOUND as usize
-            || self.files.iter().map(|f| f.edges.len()).sum::<usize>() > BOUND as usize
+            || self.files.iter().map(|f| f.edges.len()).sum::<usize>() > MAX_ITEM_MUTATIONS
         {
             return Err(Error::Schema);
         }
@@ -221,7 +223,7 @@ impl Management {
                     .into_iter()
                     .filter_map(|(space, file)| (space == candidate.space).then_some(file))
                     .collect();
-                if files.iter().map(|file| file.edges.len()).sum::<usize>() > BOUND as usize {
+                if files.iter().map(|file| file.edges.len()).sum::<usize>() > MAX_ITEM_MUTATIONS {
                     continue;
                 }
                 let required_version = publication_state(&tx, &candidate.space)

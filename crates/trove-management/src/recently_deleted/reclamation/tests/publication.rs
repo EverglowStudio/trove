@@ -441,6 +441,10 @@ async fn verify_owned_positions(node: &Node, root: &Path, scope: &TrashScope, ba
             Some(published.object.clone())
         );
         if compact {
+            Box::pin(super::replica::placements::verify_replica(
+                node, root, scope, &path, &deletion, &file, &original,
+            ))
+            .await;
             assert_eq!(
                 deliver_with_exclusion(
                     &node.platform,

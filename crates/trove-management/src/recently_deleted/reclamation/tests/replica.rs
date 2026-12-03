@@ -1,4 +1,5 @@
 mod cache_crash;
+pub(super) mod placements;
 
 use super::*;
 use crate::recently_deleted::reclamation::replica::{Page, Receipt};

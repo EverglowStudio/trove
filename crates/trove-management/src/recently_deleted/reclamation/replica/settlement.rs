@@ -275,11 +275,14 @@ impl ManagementStore {
             }) else {
                 return Ok(Err(Keep::OtherReference));
             };
-            let edges = match publication_edges_touching(tx, &space, &proof.id, BOUND).await {
-                Ok(edges) => edges,
-                Err(ItemError::Capacity) => return Ok(Err(Keep::CoverageUnknown)),
-                Err(error) => return Err(item_error(error)),
-            };
+            let edges =
+                match publication_edges_touching(tx, &space, &proof.id, MAX_ITEM_MUTATIONS as u32)
+                    .await
+                {
+                    Ok(edges) => edges,
+                    Err(ItemError::Capacity) => return Ok(Err(Keep::CoverageUnknown)),
+                    Err(error) => return Err(item_error(error)),
+                };
             if edges.len() != proof.edges.len() {
                 return Ok(Err(Keep::OtherReference));
             }
