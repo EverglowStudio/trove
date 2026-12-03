@@ -1,0 +1,416 @@
+use super::*;
+use crate::mount::tests as mount_tests;
+use std::{collections::BTreeMap, path::Path};
+use trove_core::library::catalog::projection::{PublicationMetadata, PublishedFile};
+use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, GenerationRootRef};
+
+const JULY_01: i64 = 1_782_835_200_000;
+const JULY_02: i64 = JULY_01 + 86_400_000;
+
+fn mounted_name(name: &str) -> String {
+    format!("fixture {name}")
+}
+
+fn id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+async fn publish(
+    library: &Library,
+    owner: &Owner,
+    input: &Path,
+    name: &str,
+    bytes: &[u8],
+    time: i64,
+) -> String {
+    std::fs::write(input, bytes).unwrap();
+    let manifest = owner.files().unwrap().import_file(input).await.unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "video/mp4".into(),
+    };
+    let item_id = library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "body".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: name.into(),
+                properties: Default::default(),
+                file: Some(file.clone()),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items
+        .remove("body")
+        .unwrap();
+    let metadata = PublicationMetadata::from_file("fixture", name, name, &file, None);
+    library
+        .catalog()
+        .project_metadata(
+            "fixture",
+            PublishedFile {
+                item_id: &item_id,
+                file: Some(&file),
+                first_published_at_ms: Some(time),
+                ..Default::default()
+            },
+            &metadata,
+        )
+        .await
+        .unwrap();
+    item_id
+}
+
+async fn all_files(
+    catalog: &CatalogStore,
+    mount: &str,
+    root: OccurrenceId,
+) -> BTreeMap<String, ItemFile> {
+    let mut pending = vec![(String::new(), root)];
+    let mut files = BTreeMap::new();
+    while let Some((path, parent)) = pending.pop() {
+        let mut after = String::new();
+        loop {
+            let page = catalog.page(mount, parent, &after, 16).await.unwrap();
+            for child in page.entries {
+                let name = format!("{path}{}", child.name);
+                if let Some(file) = child.file {
+                    assert!(files.insert(name, file).is_none());
+                } else {
+                    pending.push((format!("{name}/"), child.occurrence_id));
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+    }
+    files
+}
+
+async fn assert_body(owner: &Owner, files: &BTreeMap<String, ItemFile>, name: &str, bytes: &[u8]) {
+    let path = format!("2026-07-02/video/{}", mounted_name(name));
+    let file = files
+        .get(&path)
+        .unwrap_or_else(|| panic!("missing {path} in {files:?}"));
+    let cas = owner.files().unwrap();
+    let ready = cas.ready_path(&file.hash).await.unwrap();
+    assert_eq!(std::fs::read(ready).unwrap(), bytes);
+}
+
+#[cfg(target_os = "macos")]
+async fn assert_mounted_body(
+    mount: &weft_file_host::mount::MountHost,
+    session: &weft_mount_bridge::MountSession,
+    root: &weft_mount_bridge::Snapshot,
+    name: &str,
+    bytes: &[u8],
+) {
+    use weft_mount_bridge::{self as wire, MountService};
+    let target = |item: &wire::Snapshot| wire::ItemRequest {
+        session: session.clone(),
+        item: item.entry.identity(),
+        native_incarnation: item.native_incarnation,
+    };
+    let leaf_name = mounted_name(name);
+    let mut chain = vec![root.clone()];
+    for component in ["date-type", "2026-07-02", "video", leaf_name.as_str()] {
+        let item = mount
+            .lookup(wire::LookupRequest {
+                target: target(chain.last().unwrap()),
+                name: component.into(),
+            })
+            .await
+            .unwrap();
+        chain.push(item);
+    }
+    let opened = mount
+        .open(wire::OpenRequest {
+            target: target(chain.last().unwrap()),
+            handle_id: id(),
+            mode: wire::OpenMode::Read,
+        })
+        .await
+        .unwrap();
+    let handle = wire::HandleRequest {
+        session: session.clone(),
+        handle_id: opened.handle_id,
+    };
+    let loaded = mount
+        .read(wire::ReadRequest {
+            handle: handle.clone(),
+            offset: 0,
+            length: 128,
+        })
+        .await
+        .unwrap();
+    assert_eq!(loaded.data, bytes);
+    MountService::close(mount, handle).await.unwrap();
+    for entry in chain.into_iter().skip(1).rev() {
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: target(&entry),
+                retain_id: entry.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+async fn current(catalog: &CatalogStore, mount_id: &str) -> DerivedBinding {
+    catalog
+        .derived_generations(mount_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.phase == DerivedPhase::Current)
+        .unwrap()
+        .binding
+}
+
+async fn complete_partial(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    request: &DerivedMount,
+    snapshot: &DerivedSnapshot<'_>,
+    old: Entry,
+) -> Entry {
+    let previous = current(catalog, mount_id).await;
+    let DerivedRefresh::Partial {
+        plan,
+        dirty_directories,
+        dirty_subtrees,
+    } = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap()
+    else {
+        panic!("a new dated member should refresh its day");
+    };
+    assert_eq!(dirty_directories.len(), 2);
+    assert_eq!(dirty_subtrees.len(), 1);
+    let candidate = catalog
+        .begin_derived_using(mount_id, request, Some(snapshot))
+        .await
+        .unwrap();
+    let next = catalog
+        .complete_derived_using(
+            mount_id,
+            &candidate.binding,
+            &plan,
+            Some(DerivedReuse {
+                previous: &previous,
+                dirty_directories: &dirty_directories,
+                dirty_subtrees: &dirty_subtrees,
+            }),
+            Some(snapshot),
+        )
+        .await
+        .unwrap();
+    generation::install_generation(catalog, next, Some(old.stamp())).await
+}
+
+async fn complete_full(
+    catalog: &CatalogStore,
+    mount_id: &str,
+    request: &DerivedMount,
+    snapshot: &DerivedSnapshot<'_>,
+) -> (DerivedBinding, CatalogResult<GenerationRootRef>) {
+    let candidate = catalog
+        .begin_derived_using(mount_id, request, Some(snapshot))
+        .await
+        .unwrap();
+    let plan = snapshot
+        .reader
+        .prepare(&request.plan, &snapshot.input)
+        .await
+        .unwrap();
+    let result = catalog
+        .complete_derived_using(mount_id, &candidate.binding, &plan, None, Some(snapshot))
+        .await;
+    (candidate.binding, result)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_members_publish_pinned_days_while_the_library_keeps_committing() {
+    // Keep the checked query executor on a separate frame under the test runner.
+    Box::pin(pinned_import_days()).await;
+}
+
+async fn pinned_import_days() {
+    let directory = tempfile::tempdir().unwrap();
+    let host =
+        crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
+            .await
+            .unwrap();
+    let config = mount_tests::config(&host, directory.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    let space = library.space();
+    library.catalog().initialize().await.unwrap();
+    library.saved_views().initialize().await.unwrap();
+    let input = directory.path().join("publication");
+    publish(&library, &owner, &input, "old.mp4", b"old bytes", JULY_01).await;
+    let mut definition = presets::date_type_with_providers(&[ProviderViewSpec {
+        id: "fixture".into(),
+        label: String::new(),
+        short_code: None,
+        layout: NativeViewLayout::FlatWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_work_folder_hash_suffix: false,
+        date_source_label: None,
+        date_creator_split_at: Some(500),
+        date_fold_historical_video: false,
+    }]);
+    definition.identity.id = "daily-date-view".into();
+    definition.query.id = "daily-artifacts".into();
+    let query = presets::date_type_query(
+        definition.query.clone(),
+        ItemPredicate::Not {
+            predicate: Box::new(ItemPredicate::Ids { ids: vec![id()] }),
+        },
+    )
+    .unwrap();
+    let matching = QueryRegistry::new(vec![query])
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let plan = ViewPlan::from_compiled(
+        definition,
+        matching,
+        &read::ViewReadState {
+            space: space.clone(),
+            version: (&library.state().await.unwrap()).into(),
+        },
+    )
+    .unwrap();
+    assert!(plan.has_partitioned_import_days(&plan.root));
+    let namespace = Arc::new(Namespace::new(owner.clone()));
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let request = DerivedMount {
+        boundary_id: id(),
+        parent: OccurrenceId::ROOT,
+        name: "date-type".into(),
+        plan: saved_plan(&plan, &plan.root).unwrap(),
+    };
+    let mount_id = &config.mount_id;
+    let old = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(request.clone()).await.unwrap(),
+        None,
+    )
+    .await;
+    let initial_files = all_files(&catalog, mount_id, old.occurrence_id).await;
+    assert_eq!(initial_files.len(), 1);
+    #[cfg(target_os = "macos")]
+    let info = {
+        use weft_mount_bridge::MountService;
+        mount
+            .bootstrap(weft_mount_bridge::BootstrapRequest {
+                mount_id: mount_id.clone(),
+                process: weft_file_host::mount::extension_process_identity(
+                    std::process::id(),
+                    id(),
+                )
+                .unwrap(),
+            })
+            .await
+            .unwrap()
+    };
+
+    let a = publish(&library, &owner, &input, "a.mp4", b"publication A", JULY_02).await;
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    publish(&library, &owner, &input, "b.mp4", b"publication B", JULY_02).await;
+    let first = complete_partial(&catalog, mount_id, &request, &snapshot, old).await;
+    let actual = all_files(&catalog, mount_id, first.occurrence_id).await;
+    assert_eq!(actual.len(), 2);
+    assert_body(&owner, &actual, "a.mp4", b"publication A").await;
+    #[cfg(target_os = "macos")]
+    assert_mounted_body(&mount, &info.session, &info.root, "a.mp4", b"publication A").await;
+    drop(snapshot);
+
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "unrelated".into(),
+                title: "unrelated".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![],
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let second = complete_partial(&catalog, mount_id, &request, &snapshot, first).await;
+    let actual = all_files(&catalog, mount_id, second.occurrence_id).await;
+    assert_eq!(actual.len(), 3);
+    assert_body(&owner, &actual, "a.mp4", b"publication A").await;
+    assert_body(&owner, &actual, "b.mp4", b"publication B").await;
+    #[cfg(target_os = "macos")]
+    assert_mounted_body(&mount, &info.session, &info.root, "b.mp4", b"publication B").await;
+    drop(snapshot);
+
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let (_, full) = complete_full(&catalog, mount_id, &request, &snapshot).await;
+    let full = generation::install_generation(&catalog, full.unwrap(), Some(second.stamp())).await;
+    assert_eq!(
+        all_files(&catalog, mount_id, full.occurrence_id).await,
+        actual
+    );
+    drop(snapshot);
+
+    publish(&library, &owner, &input, "c.mp4", b"publication C", JULY_02).await;
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(a),
+            }],
+        )
+        .await
+        .unwrap();
+    let (stale, result) = complete_full(&catalog, mount_id, &request, &snapshot).await;
+    assert!(matches!(result, Err(CatalogError::StaleDirectory)));
+    drop(snapshot);
+    catalog
+        .release_derived(mount_id, &stale.generation_id)
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let (_, next) = complete_full(&catalog, mount_id, &request, &snapshot).await;
+    let latest = generation::install_generation(&catalog, next.unwrap(), Some(full.stamp())).await;
+    let files = all_files(&catalog, mount_id, latest.occurrence_id).await;
+    assert_eq!(files.len(), 3);
+    assert!(!files.contains_key("2026-07-02/video/fixture a.mp4"));
+    assert_body(&owner, &files, "b.mp4", b"publication B").await;
+    assert_body(&owner, &files, "c.mp4", b"publication C").await;
+    drop(snapshot);
+    #[cfg(target_os = "macos")]
+    {
+        use weft_mount_bridge::MountService;
+        mount.detach(info.session).await.unwrap();
+    }
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}

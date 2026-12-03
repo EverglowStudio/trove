@@ -3,12 +3,14 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::views::{SourceTree, ViewFootprint, read::HYDRATION_PATHS};
-use weft_mount_catalog::DerivedRefresh;
 use weft_storage::{Store, items::*};
 
 enum Scope {
     Unchanged,
-    Directories(Vec<DirectoryKey>),
+    Directories {
+        keys: Vec<DirectoryKey>,
+        complete_subtrees: bool,
+    },
     Full,
 }
 
@@ -17,6 +19,7 @@ impl Namespace {
         &self,
         current: &DerivedBinding,
         target: &DerivedInputVersion,
+        snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<DerivedRefresh> {
         let plan = decode_plan(&current.plan)?;
         let root: DirectoryKey = decode(&current.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
@@ -26,38 +29,34 @@ impl Namespace {
         let footprint = ViewFootprint::of(&plan, &root).map_err(catalog_error)?;
         let candidate = plan.clone();
         let boundary = root.clone();
-        let scope = self
-            .owner
-            .storage(move |store| {
-                Box::pin(async move {
-                    Ok(async {
-                        let delta = store.item_change_summary(&key, &from, &expected).await?;
-                        match delta {
-                            ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
-                            ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => {
-                                Ok(Scope::Full)
-                            }
-                            ItemChangeDelta::Summary(summary) => {
-                                scope(
-                                    store, &key, &expected, &candidate, &boundary, &footprint,
-                                    &summary,
-                                )
-                                .await
-                            }
-                        }
-                    }
-                    .await)
-                })
-            })
-            .await
-            .map_err(catalog_error)?
-            .map_err(|e| {
-                if e == ItemError::StaleVersion {
-                    CatalogError::StaleDirectory
-                } else {
-                    CatalogError::Item(e)
+        let read = async move |store: &Store| {
+            let delta = store.item_change_summary(&key, &from, &expected).await?;
+            match delta {
+                ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
+                ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => Ok(Scope::Full),
+                ItemChangeDelta::Summary(summary) => {
+                    scope(
+                        store, &key, &expected, &candidate, &boundary, &footprint, &summary,
+                    )
+                    .await
                 }
-            })?;
+            }
+        };
+        let result = if let Some(snapshot) = snapshot {
+            snapshot.read(read).await
+        } else {
+            self.owner
+                .storage(move |store| Box::pin(async move { Ok(read(store).await) }))
+                .await
+                .map_err(catalog_error)?
+        };
+        let scope = result.map_err(|e| {
+            if e == ItemError::StaleVersion {
+                CatalogError::StaleDirectory
+            } else {
+                CatalogError::Item(e)
+            }
+        })?;
         match scope {
             Scope::Unchanged => {
                 let rebound = plan
@@ -65,15 +64,28 @@ impl Namespace {
                     .map_err(catalog_error)?;
                 Ok(DerivedRefresh::Unchanged(saved_plan(&rebound, &root)?))
             }
-            Scope::Directories(keys) => Ok(DerivedRefresh::Partial {
-                plan: self.prepare(&current.plan, target).await?,
-                dirty_directories: keys
+            Scope::Directories {
+                keys,
+                complete_subtrees,
+            } => {
+                let mut keys = keys
                     .into_iter()
                     .map(|key| encode(&key, MAX_DERIVED_KEY_BYTES))
-                    .collect::<CatalogResult<_>>()?,
-            }),
+                    .collect::<CatalogResult<BTreeSet<_>>>()?;
+                let dirty_subtrees = if complete_subtrees {
+                    keys.clone()
+                } else {
+                    BTreeSet::new()
+                };
+                keys.insert(current.plan.root.key.clone());
+                Ok(DerivedRefresh::Partial {
+                    plan: self.prepare_view(&current.plan, target, snapshot).await?,
+                    dirty_directories: keys,
+                    dirty_subtrees,
+                })
+            }
             Scope::Full => Ok(DerivedRefresh::Full(
-                self.prepare(&current.plan, target).await?,
+                self.prepare_view(&current.plan, target, snapshot).await?,
             )),
         }
     }
@@ -179,6 +191,14 @@ async fn scope(
     if !affected {
         return Ok(Scope::Unchanged);
     }
+    if plan.has_partitioned_import_days(root)
+        && let Some(directories) = added_date_directories(store, key, version, plan, f, s).await?
+    {
+        return Ok(Scope::Directories {
+            keys: directories,
+            complete_subtrees: true,
+        });
+    }
     if f.has_adaptive || !plan.has_local_anchors() {
         return Ok(Scope::Full);
     }
@@ -199,7 +219,10 @@ async fn scope(
             Some(ItemRelationDirection::Incoming),
         ).await?
     {
-        return Ok(Scope::Directories(keys));
+        return Ok(Scope::Directories {
+            keys,
+            complete_subtrees: false,
+        });
     }
     if let Some(source) = &f.source_tree
         && plan.has_local_source_tree()
@@ -261,10 +284,90 @@ async fn scope(
             }
         }
         if let Some(keys) = plan.changed_source_directories(root, paths) {
-            return Ok(Scope::Directories(keys));
+            return Ok(Scope::Directories {
+                keys,
+                complete_subtrees: false,
+            });
         }
     }
     Ok(Scope::Full)
+}
+
+/// New members can affect all names and adaptive layout within their day.
+/// Existing members may also depend on a changed Work, binding or File; those
+/// edits need the full pinned plan to cover both the old and new positions.
+async fn added_date_directories(
+    store: &Store,
+    key: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    plan: &ViewPlan,
+    footprint: &ViewFootprint,
+    summary: &ItemChangeSummary,
+) -> ItemResult<Option<Vec<DirectoryKey>>> {
+    use trove_core::library::catalog::{
+        ARTIFACT_FILE_RELATION, AUTHORED_RELATION, WORK_ARTIFACT_RELATION, facts::TimeField,
+    };
+    if summary.existing_edges_changed || summary.touched_item_ids != summary.created_item_ids {
+        return Ok(None);
+    }
+    let mut artifacts = BTreeSet::new();
+    for edge in &summary.added_edges {
+        let artifact = match edge.relation.as_str() {
+            WORK_ARTIFACT_RELATION => &edge.child,
+            ARTIFACT_FILE_RELATION => &edge.parent,
+            AUTHORED_RELATION if summary.created_item_ids.contains(&edge.child) => continue,
+            relation if !footprint.relations.contains(relation) => continue,
+            _ => return Ok(None),
+        };
+        if !summary.created_item_ids.contains(artifact) {
+            return Ok(None);
+        }
+        artifacts.insert(artifact.clone());
+    }
+    if artifacts.is_empty() {
+        return Ok(None);
+    }
+    let instant = vec![TimeField::LatestImport.property().to_owned()];
+    let civil = vec![TimeField::LatestImport.civil_property().to_owned()];
+    let ids = artifacts.into_iter().collect::<Vec<_>>();
+    let mut directories = Vec::new();
+    for chunk in ids.chunks(MAX_ITEM_PROPERTY_OWNERS) {
+        let page = store
+            .item_properties(
+                key,
+                &ItemPropertyReadRequest {
+                    owners: chunk
+                        .iter()
+                        .map(|id| ItemPropertyOwner::Item { id: id.clone() })
+                        .collect(),
+                    paths: vec![instant.clone(), civil.clone()],
+                    expected: version.clone(),
+                },
+            )
+            .await?;
+        if page.version != *version {
+            return Err(ItemError::StaleVersion);
+        }
+        if page.entries.len() != chunk.len() {
+            return Ok(None);
+        }
+        for entry in page.entries {
+            let get = |path: &[String]| {
+                entry
+                    .values
+                    .iter()
+                    .find(|v| v.path == path)
+                    .and_then(|v| v.value.as_ref())
+            };
+            let Ok(directory) = plan.import_day_directory(get(&instant), get(&civil)) else {
+                return Ok(None);
+            };
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+    }
+    Ok(Some(directories))
 }
 
 /// Only wholly new Source and Path owners qualify. All their witnesses are

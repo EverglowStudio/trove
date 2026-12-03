@@ -703,6 +703,7 @@ async fn source_tree_non_local_step_predicate_forces_full_refresh_and_drops_stal
         DerivedRefresh::Partial {
             plan,
             dirty_directories,
+            ..
         } => {
             let candidate = catalog.begin_derived(&mount_id, &request).await.unwrap();
             catalog
@@ -892,6 +893,7 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
     let DerivedRefresh::Partial {
         plan: next_plan,
         dirty_directories,
+        ..
     } = decision
     else {
         panic!("expected Partial refresh for owner-local source insert, got {decision:?}");

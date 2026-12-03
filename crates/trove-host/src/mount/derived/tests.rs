@@ -165,6 +165,7 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
 mod generation;
 mod managed_trash;
 mod paging;
+mod pinned_import_days;
 mod refresh_scope;
 
 async fn published_names(

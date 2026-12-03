@@ -14,11 +14,14 @@ use trove_core::library::views::{
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
     CatalogError, CatalogResult, DerivedBinding, DerivedDirectory, DerivedEntry, DerivedFuture,
-    DerivedInputVersion, DerivedMount, DerivedNamespace, DerivedPage, DerivedPlan, DerivedTarget,
-    EntryStamp, GenerationPublication, MAX_DERIVED_KEY_BYTES, MAX_DERIVED_PAGE_BYTES,
-    MAX_DERIVED_PLAN_BYTES, OccurrenceId,
+    DerivedInputVersion, DerivedMount, DerivedNamespace, DerivedPage, DerivedPlan, DerivedRefresh,
+    DerivedSnapshot, DerivedTarget, EntryStamp, GenerationPublication, MAX_DERIVED_KEY_BYTES,
+    MAX_DERIVED_PAGE_BYTES, MAX_DERIVED_PLAN_BYTES, OccurrenceId,
 };
-use weft_storage::items::ItemError;
+use weft_storage::{
+    ItemReadSnapshot,
+    items::{ItemError, ItemSpaceKey},
+};
 
 pub(super) mod recent;
 mod refresh;
@@ -143,6 +146,11 @@ pub struct Namespace {
     pending_pages: Mutex<PendingPages>,
 }
 
+struct PinnedDateReader<'a> {
+    namespace: &'a Namespace,
+    reads: ItemReadSnapshot,
+}
+
 impl Namespace {
     pub fn new(owner: Arc<Owner>) -> Self {
         Self::with_authority(owner, None)
@@ -174,12 +182,42 @@ impl Namespace {
         self.authority.is_some()
     }
 
-    fn compiler(&self, input: &DerivedInputVersion) -> ViewCompiler {
-        ViewCompiler::new(
-            self.owner.clone(),
-            input.space.clone(),
-            input.version.clone(),
-        )
+    fn compiler<'a>(
+        &self,
+        input: &DerivedInputVersion,
+        snapshot: Option<&'a ItemReadSnapshot>,
+    ) -> ViewCompiler<'a> {
+        match snapshot {
+            Some(reads) => ViewCompiler::pinned(reads, input.space.clone()),
+            None => ViewCompiler::new(
+                self.owner.clone(),
+                input.space.clone(),
+                input.version.clone(),
+            ),
+        }
+    }
+
+    async fn prepare_view(
+        &self,
+        encoded: &DerivedPlan,
+        input: &DerivedInputVersion,
+        snapshot: Option<&ItemReadSnapshot>,
+    ) -> CatalogResult<DerivedPlan> {
+        let plan = decode_plan(encoded)?
+            .with_input_version(&input.space, &input.version)
+            .map_err(catalog_error)?;
+        let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
+        self.compiler(input, snapshot)
+            .views(&plan)
+            .map_err(catalog_error)?
+            .validate_directory(&plan.definition.identity, &root)
+            .await
+            .map_err(catalog_error)?;
+        let prepared = saved_plan(&plan, &root)?;
+        if prepared.digest != encoded.digest || prepared.root != encoded.root {
+            return Err(CatalogError::Conflict);
+        }
+        Ok(prepared)
     }
 
     async fn directory_page(
@@ -188,6 +226,7 @@ impl Namespace {
         directory: &DerivedDirectory,
         after: &str,
         limit: u32,
+        snapshot: Option<&ItemReadSnapshot>,
     ) -> CatalogResult<DerivedPage> {
         if !(1..=128).contains(&limit) || after.len() > MAX_CURSOR_BYTES {
             return Err(CatalogError::Invalid);
@@ -196,7 +235,7 @@ impl Namespace {
         let plan = decode_plan(&binding.plan)?;
         let key = directory_key(&plan, &binding.plan.root, directory)?;
         let offset = PageCursor::offset(after, binding, &plan, directory)?;
-        let compiler = self.compiler(&binding.input);
+        let compiler = self.compiler(&binding.input, snapshot);
         let views = compiler.views(&plan).map_err(catalog_error)?;
         let cache = || {
             self.pending_pages
@@ -299,6 +338,47 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 }
 
 impl DerivedNamespace for Namespace {
+    fn foreground_refresh(&self, encoded: &DerivedPlan) -> bool {
+        if encoded.format != FORMAT {
+            return false;
+        }
+        let Ok(plan) = decode_plan(encoded) else {
+            return false;
+        };
+        let Ok(root) = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES) else {
+            return false;
+        };
+        plan.has_partitioned_import_days(&root)
+    }
+
+    fn pin<'a>(
+        &'a self,
+        encoded: &'a DerivedPlan,
+        space: &'a ItemSpaceKey,
+    ) -> DerivedFuture<'a, Option<DerivedSnapshot<'a>>> {
+        Box::pin(async move {
+            if !self.foreground_refresh(encoded) {
+                return Ok(None);
+            }
+            let key = space.clone();
+            let reads = self
+                .owner
+                .storage(move |store| Box::pin(async move { Ok(store.pin_item_reads(&key).await) }))
+                .await
+                .map_err(catalog_error)??;
+            Ok(Some(DerivedSnapshot {
+                input: DerivedInputVersion {
+                    space: space.clone(),
+                    version: reads.version().clone(),
+                },
+                reader: Box::new(PinnedDateReader {
+                    namespace: self,
+                    reads,
+                }),
+            }))
+        })
+    }
+
     fn root_access_key(&self, plan: &DerivedPlan) -> CatalogResult<Option<Vec<u8>>> {
         if plan.format == recent::FORMAT {
             self.recent_access_key(plan).map(Some)
@@ -357,7 +437,7 @@ impl DerivedNamespace for Namespace {
                     current.plan.clone(),
                 ));
             }
-            self.refresh_plan(current, target).await
+            self.refresh_plan(current, target, None).await
         })
     }
 
@@ -370,21 +450,7 @@ impl DerivedNamespace for Namespace {
             if encoded.format == recent::FORMAT {
                 return self.prepare_recent(encoded, input).await;
             }
-            let plan = decode_plan(encoded)?
-                .with_input_version(&input.space, &input.version)
-                .map_err(catalog_error)?;
-            let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
-            self.compiler(input)
-                .views(&plan)
-                .map_err(catalog_error)?
-                .validate_directory(&plan.definition.identity, &root)
-                .await
-                .map_err(catalog_error)?;
-            let prepared = saved_plan(&plan, &root)?;
-            if prepared.digest != encoded.digest || prepared.root != encoded.root {
-                return Err(CatalogError::Conflict);
-            }
-            Ok(prepared)
+            self.prepare_view(encoded, input, None).await
         })
     }
 
@@ -399,7 +465,9 @@ impl DerivedNamespace for Namespace {
             if binding.plan.format == recent::FORMAT {
                 return self.recent_page(binding, directory, after, limit).await;
             }
-            let result = self.directory_page(binding, directory, after, limit).await;
+            let result = self
+                .directory_page(binding, directory, after, limit, None)
+                .await;
             if matches!(result, Err(CatalogError::StaleDirectory)) {
                 self.pending_pages
                     .lock()
@@ -408,6 +476,43 @@ impl DerivedNamespace for Namespace {
             }
             result
         })
+    }
+}
+
+impl DerivedNamespace for PinnedDateReader<'_> {
+    fn plan_refresh<'a>(
+        &'a self,
+        current: &'a DerivedBinding,
+        target: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, DerivedRefresh> {
+        Box::pin(
+            self.namespace
+                .refresh_plan(current, target, Some(&self.reads)),
+        )
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        encoded: &'a DerivedPlan,
+        input: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, DerivedPlan> {
+        Box::pin(
+            self.namespace
+                .prepare_view(encoded, input, Some(&self.reads)),
+        )
+    }
+
+    fn page<'a>(
+        &'a self,
+        binding: &'a DerivedBinding,
+        directory: &'a DerivedDirectory,
+        after: &'a str,
+        limit: u32,
+    ) -> DerivedFuture<'a, DerivedPage> {
+        Box::pin(
+            self.namespace
+                .directory_page(binding, directory, after, limit, Some(&self.reads)),
+        )
     }
 }
 

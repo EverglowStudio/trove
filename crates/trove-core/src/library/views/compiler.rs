@@ -1,25 +1,58 @@
-//! Short live reads used while compiling a saved view into a mount generation.
+//! Checked reads from the live Owner or a pinned Item projection.
 use super::{backend::QueryRead, read::ViewReadState, *};
 use crate::library::{ItemList, ItemQuery, ItemSpaceKey};
 use std::sync::Arc;
-use weft_core::{ConnectError, items::*, service::Owner};
+use weft_core::{
+    ConnectError,
+    items::*,
+    service::{Owner, StorageFuture},
+};
+use weft_storage::{ItemReadSnapshot, Store};
 
-pub struct ViewCompiler {
-    owner: Arc<Owner>,
+pub struct ViewCompiler<'a> {
+    source: ReadFrom<'a>,
     state: ViewReadState,
 }
 
-impl ViewCompiler {
+enum ReadFrom<'a> {
+    Owner(Arc<Owner>),
+    Snapshot(&'a ItemReadSnapshot),
+}
+
+impl<'a> ViewCompiler<'a> {
     pub fn new(owner: Arc<Owner>, space: ItemSpaceKey, version: ItemReadVersion) -> Self {
         Self {
-            owner,
+            source: ReadFrom::Owner(owner),
             state: ViewReadState { space, version },
+        }
+    }
+
+    pub fn pinned(reads: &'a ItemReadSnapshot, space: ItemSpaceKey) -> Self {
+        Self {
+            source: ReadFrom::Snapshot(reads),
+            state: ViewReadState {
+                space,
+                version: reads.version().clone(),
+            },
         }
     }
 
     pub fn views(&self, plan: &ViewPlan) -> Result<Views<'_, Self>, ConnectError> {
         plan.check_read_state(&self.state)?;
         Views::from_saved(self, plan.clone())
+    }
+
+    async fn read<T, F>(&self, operation: F) -> Result<T, ConnectError>
+    where
+        T: Send + 'static,
+        F: for<'s> FnOnce(&'s Store) -> StorageFuture<'s, Result<T, ConnectError>> + Send + 'static,
+    {
+        match &self.source {
+            ReadFrom::Owner(owner) => owner.storage(operation).await,
+            ReadFrom::Snapshot(reads) => {
+                reads.read(async move |store| operation(store).await).await
+            }
+        }
     }
 }
 
@@ -30,8 +63,7 @@ macro_rules! versioned_read {
                 return Err(plan::invalid("view request belongs to another space"));
             }
             let expected = self.state.version.clone();
-            self.owner
-                .storage(move |store| {
+            self.read(move |store| {
                     Box::pin(async move {
                         versioned_read!(@$kind store, request, expected, $method)
                     })
@@ -66,7 +98,7 @@ macro_rules! versioned_read {
     }};
 }
 
-impl QueryRead for ViewCompiler {
+impl QueryRead for ViewCompiler<'_> {
     fn space(&self) -> ItemSpaceKey {
         self.state.space.clone()
     }
@@ -92,16 +124,15 @@ impl QueryRead for ViewCompiler {
     ) -> Result<ItemList, ConnectError> {
         let space = self.space();
         let version = self.state.version.clone();
-        self.owner
-            .storage(move |store| {
-                Box::pin(async move {
-                    store
-                        .item_query_checked(&space, &version, &query, &after, limit)
-                        .await
-                        .map_err(item_error)
-                })
+        self.read(move |store| {
+            Box::pin(async move {
+                store
+                    .item_query_checked(&space, &version, &query, &after, limit)
+                    .await
+                    .map_err(item_error)
             })
-            .await
+        })
+        .await
     }
     versioned_read!(
         source_children_raw,
