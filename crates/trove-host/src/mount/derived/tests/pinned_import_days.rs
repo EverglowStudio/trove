@@ -335,7 +335,7 @@ async fn pinned_import_days() {
 
     let a = publish(&library, &owner, &input, "a.mp4", b"publication A", JULY_02).await;
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    publish(&library, &owner, &input, "b.mp4", b"publication B", JULY_02).await;
+    let b = publish(&library, &owner, &input, "b.mp4", b"publication B", JULY_02).await;
     let first = complete_partial(&catalog, mount_id, &request, &snapshot, old).await;
     let actual = all_files(&catalog, mount_id, first.occurrence_id).await;
     assert_eq!(actual.len(), 2);
@@ -405,6 +405,42 @@ async fn pinned_import_days() {
     assert!(!files.contains_key("2026-07-02/video/fixture a.mp4"));
     assert_body(&owner, &files, "b.mp4", b"publication B").await;
     assert_body(&owner, &files, "c.mp4", b"publication C").await;
+    drop(snapshot);
+
+    let b_version = &files["2026-07-02/video/fixture b.mp4"];
+    library
+        .catalog()
+        .project_metadata(
+            "fixture",
+            PublishedFile {
+                item_id: &b,
+                file: Some(b_version),
+                first_published_at_ms: Some(JULY_02),
+                reimported_at_ms: Some(JULY_02 + 86_400_000),
+                ..Default::default()
+            },
+            &PublicationMetadata::from_file("fixture", "b.mp4", "b.mp4", b_version, None),
+        )
+        .await
+        .unwrap();
+    let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
+    let before_move = current(&catalog, mount_id).await;
+    assert!(matches!(
+        snapshot
+            .reader
+            .plan_refresh(&before_move, &snapshot.input)
+            .await
+            .unwrap(),
+        DerivedRefresh::Full(_)
+    ));
+    let (_, moved) = complete_full(&catalog, mount_id, &request, &snapshot).await;
+    let moved =
+        generation::install_generation(&catalog, moved.unwrap(), Some(latest.stamp())).await;
+    let after_move = all_files(&catalog, mount_id, moved.occurrence_id).await;
+    assert_eq!(after_move.len(), 3);
+    assert!(!after_move.contains_key("2026-07-02/video/fixture b.mp4"));
+    assert_eq!(&after_move["2026-07-03/video/fixture b.mp4"], b_version);
+    assert_body(&owner, &after_move, "c.mp4", b"publication C").await;
     drop(snapshot);
     #[cfg(target_os = "macos")]
     {
