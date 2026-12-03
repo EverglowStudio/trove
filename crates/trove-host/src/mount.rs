@@ -178,6 +178,7 @@ struct MountCommands<M, U> {
 }
 
 struct Signals {
+    stop: CancellationToken,
     ready: oneshot::Sender<Result<Mounted>>,
     failure: watch::Sender<Option<Error>>,
     mounted: watch::Sender<Option<Arc<MountHost>>>,
@@ -190,13 +191,12 @@ impl Lifetime {
         config: Config,
         initialize: bool,
     ) -> Self {
-        Self::spawn(move |stop, signals| async move {
+        Self::spawn(move |signals| async move {
             run(
                 &files,
                 management,
                 config,
                 initialize,
-                stop,
                 signals,
                 MountCommands {
                     mount: filesystem::mount,
@@ -209,20 +209,18 @@ impl Lifetime {
     }
 
     fn spawn<F: Future<Output = Result<()>> + Send + 'static>(
-        worker: impl FnOnce(CancellationToken, Signals) -> F,
+        worker: impl FnOnce(Signals) -> F,
     ) -> Self {
         let stop = CancellationToken::new();
         let (ready, opening) = oneshot::channel();
         let (failure, failed) = watch::channel(None);
         let (mounted, attached) = watch::channel(None);
-        let task = tokio::spawn(worker(
-            stop.clone(),
-            Signals {
-                ready,
-                failure,
-                mounted,
-            },
-        ));
+        let task = tokio::spawn(worker(Signals {
+            stop: stop.clone(),
+            ready,
+            failure,
+            mounted,
+        }));
         Self {
             opening: weft_core::task::Owned::observe(
                 async move {
@@ -358,7 +356,6 @@ async fn run<M, U>(
     management: Arc<trove_management::Management>,
     config: Config,
     initialize: bool,
-    stop: CancellationToken,
     signals: Signals,
     commands: MountCommands<M, U>,
     service_failure: impl Future<Output = Error>,
@@ -369,6 +366,7 @@ where
 {
     tokio::pin!(service_failure);
     let Signals {
+        stop,
         ready,
         failure,
         mounted: attached,

@@ -232,7 +232,7 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
     let (unmounted, unmount) = oneshot::channel();
     let files = host.files();
     let management = host.management();
-    let lifetime = Lifetime::spawn(move |stop, signals| async move {
+    let lifetime = Lifetime::spawn(move |signals| async move {
         // Hold the OS mount command in flight. The ordinary worker owns the
         // real catalog, MountHost and authenticated listener.
         let commands = MountCommands {
@@ -265,7 +265,6 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
             management,
             config,
             true,
-            stop,
             signals,
             commands,
             route_failure,
@@ -302,8 +301,8 @@ async fn standalone_wait_observes_the_owner_route_worker_before_mount_drain() {
     let host = TroveHost::initialize(library(&temp.path().join("library")))
         .await
         .unwrap();
-    let mount = Lifetime::spawn(|stop, signals| async move {
-        stop.cancelled().await;
+    let mount = Lifetime::spawn(|signals| async move {
+        signals.stop.cancelled().await;
         drop(signals);
         Ok(())
     });
