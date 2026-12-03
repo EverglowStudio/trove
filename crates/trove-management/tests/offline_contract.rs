@@ -8,6 +8,9 @@ use sea_orm::{
 use std::{collections::BTreeMap, fs, path::Path};
 use trove_management::ManagementStore;
 
+const CURRENT_MANAGEMENT_VERSION: i32 = 17;
+const PREVIOUS_RELEASE_MANAGEMENT_VERSION: i32 = 11;
+
 fn snapshot(root: &Path) -> BTreeMap<String, (String, std::time::SystemTime)> {
     fs::read_dir(root)
         .unwrap()
@@ -98,8 +101,12 @@ async fn assert_schema_version_boundary(url: &str) {
             .try_get::<i32>("", "schema_version")
             .unwrap()
     };
-    assert_eq!(version().await, 11);
-    for unsupported in [10, 12] {
+    assert_eq!(version().await, CURRENT_MANAGEMENT_VERSION);
+    for unsupported in [
+        PREVIOUS_RELEASE_MANAGEMENT_VERSION,
+        CURRENT_MANAGEMENT_VERSION - 1,
+        CURRENT_MANAGEMENT_VERSION + 1,
+    ] {
         let update = Query::update()
             .table(table.clone())
             .value(column.clone(), unsupported)
@@ -119,8 +126,13 @@ async fn assert_schema_version_boundary(url: &str) {
         ));
         assert_eq!(version().await, unsupported);
     }
-    let restore = Query::update().table(table).value(column, 11).to_owned();
+    let restore = Query::update()
+        .table(table)
+        .value(column, CURRENT_MANAGEMENT_VERSION)
+        .to_owned();
     db.execute(&restore).await.unwrap();
+    drop(ManagementStore::open(&platform).await.unwrap());
+    ManagementStore::check_offline(db).await.unwrap();
     let retired = Table::alter()
         .table(Alias::new("trove_management_record"))
         .add_column(ColumnDef::new(Alias::new("subscription_id")).string())
