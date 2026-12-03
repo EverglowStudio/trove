@@ -1,5 +1,5 @@
 use super::*;
-use crate::support::partial::{FIRST, HEAD, LAST, MIDDLE, PREFIX, ROOT};
+use crate::support::partial::{FIRST, HEAD, LAST, MIDDLE, MIDDLE_CONTENT, PREFIX, ROOT};
 use trove_core::library::{
     ItemEdge, Library,
     catalog::{
@@ -368,7 +368,8 @@ async fn two_members_project_while_a_third_target_is_still_reading() {
     }
     let job = running_job(&h, &key).await;
     let jobs = h.ingest.jobs();
-    let verify = async |source: &str, unpublished: &[&str]| {
+    let library = Library::local(h.route_owner.clone(), SPACE);
+    let verify = async |source: &str, expected: &[u8], unpublished: &[&str]| {
         let receipt = until(async || {
             jobs.targets(&job, "", 8)
                 .await
@@ -381,6 +382,22 @@ async fn two_members_project_while_a_third_target_is_still_reading() {
         let (_, _, member, edge, imported) = graph(&h, &receipt.object.item_id).await;
         assert_eq!(Some(imported), receipt.first_published_at_ms);
         assert_eq!(edge.name, format!("{source}.bin"));
+        let file = h
+            .route_owner
+            .item_get_file_meta(weft_core::items::GetItem {
+                space: library.space(),
+                item_id: receipt.object.item_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.object.file.as_ref(), Some(&file));
+        assert_eq!(file.hash, blake3::hash(expected).to_hex().as_str());
+        assert_eq!(
+            tokio::fs::read(h.files.ready_path(&file.hash).await.unwrap())
+                .await
+                .unwrap(),
+            expected
+        );
         let targets = jobs.targets(&job, "", 8).await.unwrap();
         for source in unpublished {
             let target = targets
@@ -390,13 +407,13 @@ async fn two_members_project_while_a_third_target_is_still_reading() {
             assert!(target.publication.is_none() && !target.projected);
         }
         assert_eq!(jobs.query(&job).await.unwrap().state(), JobState::Running);
-        (member, receipt.object.file.unwrap())
+        (member, receipt.object.item_id)
     };
-    let first = verify(FIRST, &[MIDDLE, LAST]).await;
+    let first = verify(FIRST, CONTENT, &[MIDDLE, LAST]).await;
     gates.remove(&b'm').unwrap().write_u8(b'+').await.unwrap();
-    let second = verify(MIDDLE, &[LAST]).await;
+    let second = verify(MIDDLE, MIDDLE_CONTENT, &[LAST]).await;
     assert_ne!(first.0, second.0);
-    assert_eq!(first.1, second.1);
+    assert_ne!(first.1, second.1);
     gates.remove(&b'l').unwrap().write_u8(b'+').await.unwrap();
     until(async || {
         h.management

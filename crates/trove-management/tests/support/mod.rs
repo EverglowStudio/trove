@@ -360,11 +360,7 @@ impl Plugin for Fixture {
             };
             return Ok(Box::pin(stream));
         }
-        let body = if request.target.id == partial::MIDDLE {
-            b"next provider fixture bytes through Connect, disk, CAS and Item".as_slice()
-        } else {
-            CONTENT
-        };
+        let body = partial::body(&request.target.id);
         let stream = async_stream::try_stream! {
             yield ReadFrame { invocation:Some(call.invocation.clone()).into(), sequence:1, offset:0,
                 data:body.to_vec(), ..Default::default() };

@@ -4,6 +4,8 @@ pub const ROOT: &str = "ordinary-paged";
 pub const FIRST: &str = "file-z";
 pub const MIDDLE: &str = "file-a";
 pub const LAST: &str = "file-m";
+pub const MIDDLE_CONTENT: &[u8] =
+    b"next provider fixture bytes through Connect, disk, CAS and Item";
 pub const PREFIX: &[u8] = &[0, 255, 17];
 pub const HEAD: &[u8] = &[230, 0];
 
@@ -22,10 +24,18 @@ pub(crate) fn file(id: &str) -> Option<Target> {
         id: id.into(),
         display_name: name,
         version: "v1".into(),
-        size: Some(CONTENT.len() as u64),
+        size: Some(body(id).len() as u64),
         public_metadata: serde_json::to_vec(&envelope).unwrap(),
         ..Default::default()
     })
+}
+
+pub(crate) fn body(id: &str) -> &'static [u8] {
+    if id == MIDDLE {
+        MIDDLE_CONTENT
+    } else {
+        CONTENT
+    }
 }
 
 pub(super) fn discover(
