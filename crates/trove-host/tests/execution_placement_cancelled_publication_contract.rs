@@ -6,6 +6,7 @@ mod placement_support;
 
 use placement_support::*;
 use std::{io::Write, path::PathBuf};
+use trove_core::library::{ItemQuery, ItemQueryScope, Library, catalog::ARTIFACT_FILE_RELATION};
 use trove_host::TroveHost;
 use trove_management::{ManagementStore, placement::*};
 use weft_ingest::jobs::{JobClaim, TargetSnapshot};
@@ -192,18 +193,67 @@ async fn cancel_and_join(h: &Harness, intent: &PlacementIntent, sealed: &SealedF
     job
 }
 
+async fn assert_original_ingest(host: &TroveHost, job: &JobRecord, target: &TargetSnapshot) {
+    let ingest = host.files().ingest();
+    let jobs = ingest.jobs();
+    assert_eq!(jobs.query(job.key()).await.unwrap(), *job);
+    assert_eq!(jobs.target(job.key(), &target.key).await.unwrap(), *target);
+    let object = &target.publication.as_ref().unwrap().object;
+    assert_eq!(
+        jobs.publication_object(&object.reference).await.unwrap(),
+        Some(object.clone())
+    );
+}
+
+async fn assert_startup_projection(
+    host: &TroveHost,
+    cancelled: JobRecord,
+    unprojected: &TargetSnapshot,
+) -> (JobRecord, TargetSnapshot) {
+    assert!(!unprojected.projected);
+    let JobRecord::Full(mut job) = cancelled else {
+        panic!("the original cancellation retains its durable details")
+    };
+    // Startup consumes the committed File receipt exactly once. The ACK updates
+    // the job revision and the projection bit while preserving the publication.
+    job.revision += 1;
+    let library = Library::local(host.files().owner(), &job.request.space.workspace_id);
+    let job = JobRecord::Full(job);
+    let mut projected = unprojected.clone();
+    projected.projected = true;
+    assert_original_ingest(host, &job, &projected).await;
+    let members = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: projected.item_id.clone().unwrap(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(members.entries.len(), 1);
+    (job, projected)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_published_original_reopens_and_fixes_same_intent_without_provider() {
     let h = Harness::open(CONTENT).await;
     let intent = h.intent("file", Processing::Original).await;
     let sealed = publish_before_complete(&h, &intent).await;
     let cancelled = cancel_and_join(&h, &intent, &sealed).await;
-    let original_result = h
+    let mut original_result = h
         .host
         .management()
         .wait(&intent.key.job.command_id)
         .await
         .unwrap();
+    assert_original_ingest(&h.host, &cancelled, &sealed.target).await;
     let events = std::fs::read(&h.events).unwrap();
     h.host.close().await.unwrap();
 
@@ -211,6 +261,18 @@ async fn cancelled_published_original_reopens_and_fixes_same_intent_without_prov
         .await
         .unwrap();
     assert!(reopened.management().plugins().await.plugins.is_empty());
+    let (projected_job, projected_target) =
+        assert_startup_projection(&reopened, cancelled, &sealed.target).await;
+    let revision = original_result.revision.as_mut().unwrap();
+    *revision += 1;
+    assert_eq!(
+        reopened
+            .management()
+            .wait(&intent.key.job.command_id)
+            .await
+            .unwrap(),
+        original_result
+    );
     let placement = reopened.execution_placement().unwrap();
     let pending = placement.submit(intent.clone()).await.unwrap();
     assert!(matches!(pending.processing, ProcessingState::Pending));
@@ -263,26 +325,7 @@ async fn cancelled_published_original_reopens_and_fixes_same_intent_without_prov
         .unwrap();
     assert_eq!(bytes.bytes, CONTENT);
     assert!(bytes.eof);
-    assert_eq!(
-        reopened
-            .files()
-            .ingest()
-            .jobs()
-            .query(&intent.key.job)
-            .await
-            .unwrap(),
-        cancelled
-    );
-    assert_eq!(
-        reopened
-            .files()
-            .ingest()
-            .jobs()
-            .target(&intent.key.job, &sealed.target.key)
-            .await
-            .unwrap(),
-        sealed.target
-    );
+    assert_original_ingest(&reopened, &projected_job, &projected_target).await;
     ManagementStore::check_offline(reopened.files().platform().connection())
         .await
         .unwrap();
@@ -294,6 +337,7 @@ async fn cancelled_published_original_reopens_and_fixes_same_intent_without_prov
     let reopened = TroveHost::open(config(&h.root.path().join("host")))
         .await
         .unwrap();
+    assert_original_ingest(&reopened, &projected_job, &projected_target).await;
     let placement = reopened.execution_placement().unwrap();
     assert_eq!(placement.snapshot(&intent.key).await.unwrap(), fixed);
     assert_eq!(
@@ -307,16 +351,7 @@ async fn cancelled_published_original_reopens_and_fixes_same_intent_without_prov
         result
     );
     assert_eq!(placement.snapshot(&intent.key).await.unwrap(), fixed);
-    assert_eq!(
-        reopened
-            .files()
-            .ingest()
-            .jobs()
-            .query(&intent.key.job)
-            .await
-            .unwrap(),
-        cancelled
-    );
+    assert_original_ingest(&reopened, &projected_job, &projected_target).await;
     ManagementStore::check_offline(reopened.files().platform().connection())
         .await
         .unwrap();
@@ -379,11 +414,14 @@ async fn cancelled_published_original_cannot_recover_corrupt_cas() {
     let intent = h.intent("file", Processing::Original).await;
     let sealed = publish_before_complete(&h, &intent).await;
     let cancelled = cancel_and_join(&h, &intent, &sealed).await;
+    assert_original_ingest(&h.host, &cancelled, &sealed.target).await;
     let events = std::fs::read(&h.events).unwrap();
     h.host.close().await.unwrap();
     let reopened = TroveHost::open(config(&h.root.path().join("host")))
         .await
         .unwrap();
+    let (projected_job, projected_target) =
+        assert_startup_projection(&reopened, cancelled, &sealed.target).await;
     let path = reopened
         .files()
         .files()
@@ -407,16 +445,7 @@ async fn cancelled_published_original_cannot_recover_corrupt_cas() {
         placement.snapshot(&intent.key).await.unwrap().processing,
         ProcessingState::Pending
     ));
-    assert_eq!(
-        reopened
-            .files()
-            .ingest()
-            .jobs()
-            .query(&intent.key.job)
-            .await
-            .unwrap(),
-        cancelled
-    );
+    assert_original_ingest(&reopened, &projected_job, &projected_target).await;
     assert_eq!(std::fs::read(&h.events).unwrap(), events);
     assert!(reopened.close().await.is_err());
 }
