@@ -149,6 +149,15 @@ async fn historical_date_fixture() {
             "source-original-ten.mp4",
             None,
         ),
+        (
+            11,
+            "archive",
+            "video",
+            "2026-06-02/video/archive/Collection/unmaterialized.mp4",
+            "2026-06-02/video/archive/Collection/unmaterialized.mp4",
+            "source-original-eleven.mp4",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(
@@ -273,6 +282,9 @@ async fn historical_date_fixture() {
             ],
         )
         .await;
+        if id == 11 {
+            continue;
+        }
         insert(
             &connection,
             "managed_output_owners",
