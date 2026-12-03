@@ -6,9 +6,11 @@ mod support;
 
 use account_job_route_support::*;
 use futures::FutureExt;
+use sea_orm::TransactionTrait;
 use support::{Harness, route_counts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trove_management::{Error, api};
+use weft_ingest::jobs::JobStore;
 use weft_route::RouteError;
 
 #[test]
@@ -63,32 +65,41 @@ async fn ordinary_account_job_binds_route_to_claim_and_waits_for_release() {
     );
     assert!(h.management.wait(&command).now_or_never().is_none());
     route_counts(&h, 1, 0).await;
-    let snapshot = h
-        .ingest
-        .jobs()
-        .query(&key(&command))
+    let job_key = key(&command);
+    // Catalog can acknowledge the single published target while the route is held.
+    // Read its flag and the revision it belongs to in one SQLite snapshot.
+    let tx = h.platform.connection().begin().await.unwrap();
+    let snapshot = JobStore::query_connection(&tx, &job_key)
         .await
         .unwrap()
         .into_full()
         .unwrap();
+    let target_key = snapshot.root_target.as_deref().unwrap();
+    let target = JobStore::target_connection(&tx, &job_key, target_key)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(snapshot.attempt, resolve.route.attempt);
     assert_eq!(snapshot.request.source, TARGET);
     assert!(snapshot.request.expected_root.is_none());
     gate.release();
-    assert_eq!(bounded(h.management.wait(&command)).await.unwrap(), job);
+    let completed = bounded(h.management.wait(&command)).await.unwrap();
+    assert_eq!(
+        completed,
+        api::Job {
+            revision: Some(snapshot.revision + u64::from(!target.projected)),
+            ..job
+        }
+    );
     route_counts(&h, 0, 0).await;
     assert!(revoked.is_cancelled());
     assert!(matches!(
         h.routes.watch_lease(resolve.route.lease_id).await,
         Err(RouteError::Unavailable)
     ));
-    let target = h
-        .ingest
-        .jobs()
-        .targets(&key(&command), "", 2)
-        .await
-        .unwrap()
-        .remove(0);
+    let target = h.ingest.jobs().target(&job_key, target_key).await.unwrap();
+    assert!(target.projected);
+    assert_eq!(h.management.job(&command).await.unwrap(), completed);
     let hash = target.intent.unwrap().file.unwrap().hash;
     assert_eq!(
         tokio::fs::read(h.files.ready_path(&hash).await.unwrap())
