@@ -249,24 +249,18 @@ impl ManagementStore {
                 return Ok(Proof::Retain(Keep::CoverageUnknown));
             };
             let object = &publication.object;
-            let source = &target.target.source;
-            let Some(file) = object.file.as_ref() else {
+            if object.file.is_none() {
                 return Ok(Proof::Retain(Keep::CoverageUnknown));
-            };
-            let public = if source.public_metadata.is_empty() {
-                Ok(PublicationMetadata::from_file(
-                    &target.plugin_id,
-                    &source.id,
-                    &source.name,
-                    file,
-                    None,
-                ))
-            } else {
-                PublicationMetadata::parse(&source.public_metadata)
-            };
-            let key = public
-                .and_then(|value| value.member_external_id(&target.plugin_id))
-                .and_then(|value| value.key());
+            }
+            let source = &target.target.source;
+            let key = PublicationMetadata::target_member_external_id(
+                &target.plugin_id,
+                &source.id,
+                &source.public_metadata,
+            )
+            .and_then(|id| id.map(|id| id.key()).transpose())
+            .ok()
+            .flatten();
             if target.target_node != self.node_id
                 || !target.target.sealed
                 || !target.target.projected
@@ -277,7 +271,7 @@ impl ManagementStore {
                         && object.file.as_ref() == Some(&member.file)
                         && key
                             .as_ref()
-                            .is_ok_and(|key| member.source_member_key.as_ref() == Some(key))
+                            .is_some_and(|key| member.source_member_key.as_ref() == Some(key))
                 })
             {
                 return Ok(Proof::Retain(Keep::OtherReference));

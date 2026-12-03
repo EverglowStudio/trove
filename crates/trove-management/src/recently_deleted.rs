@@ -310,19 +310,13 @@ fn subscription_member_key(
     source: &weft_ingest::jobs::SourceTarget,
 ) -> weft_ingest::jobs::JobResult<Option<String>> {
     use trove_core::library::catalog::projection::PublicationMetadata;
-    let member = if source.public_metadata.is_empty() {
-        PublicationMetadata::file_member_external_id(&request.plugin_id, &source.id)
-    } else {
-        let Ok(metadata) = PublicationMetadata::parse(&source.public_metadata) else {
-            // Invalid envelopes retain their existing per-target projection error.
-            return Ok(None);
-        };
-        metadata.member_external_id(&request.plugin_id)
-    };
-    member
-        .and_then(|id| id.key())
-        .map(Some)
-        .map_err(|_| weft_ingest::jobs::JobError::Schema)
+    PublicationMetadata::target_member_external_id(
+        &request.plugin_id,
+        &source.id,
+        &source.public_metadata,
+    )
+    .and_then(|id| id.map(|id| id.key()).transpose())
+    .map_err(|_| weft_ingest::jobs::JobError::Schema)
 }
 
 fn subscription_member_excluded<'a>(

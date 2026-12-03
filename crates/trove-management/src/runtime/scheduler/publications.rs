@@ -104,24 +104,21 @@ impl Publications {
                 tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
                 let receipt = target.publication.ok_or(Error::Schema)?;
                 let file = receipt.object.file.as_ref().ok_or(Error::Schema)?;
-                let public = if target.source.public_metadata.is_empty() {
-                    PublicationMetadata::from_file(
-                        &request.plugin_id,
-                        &target.source.id,
-                        &target.source.name,
-                        file,
-                        self.local_collection.as_deref(),
-                    )
-                } else {
-                    match PublicationMetadata::parse(&target.source.public_metadata) {
-                        Ok(public) => public,
-                        Err(error) => {
-                            self.invalid.insert(
-                                after.clone(),
-                                super::super::subscriptions::catalog_error(error),
-                            );
-                            continue;
-                        }
+                let public = match PublicationMetadata::from_target(
+                    &request.plugin_id,
+                    &target.source.id,
+                    &target.source.name,
+                    file,
+                    self.local_collection.as_deref(),
+                    &target.source.public_metadata,
+                ) {
+                    Ok(public) => public,
+                    Err(error) => {
+                        self.invalid.insert(
+                            after.clone(),
+                            super::super::subscriptions::catalog_error(error),
+                        );
+                        continue;
                     }
                 };
                 let published = PublishedFile {

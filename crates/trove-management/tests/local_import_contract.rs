@@ -16,11 +16,13 @@ use tokio::sync::Notify;
 use trove_core::library::{
     ItemQuery, ItemQueryScope, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION,
-        facts::{SOURCE_PROVIDER, TimeField},
+        ARTIFACT_FILE_RELATION, EXTERNAL_ID_PROPERTY,
+        facts::{MEDIA_ROLE, SOURCE_PROVIDER, TimeField},
+        projection::{PublicationMetadata, PublishedFile},
     },
     views::{
-        EntryIdentity, ViewLookupRequest, ViewPageRequest, ViewTarget, presets, saved::CREATED_VIEW,
+        EntryIdentity, ViewLookupRequest, ViewPageRequest, ViewPlan, ViewTarget, presets,
+        saved::CREATED_VIEW,
     },
 };
 use trove_management::{Execution, Management, ManagementStore, api::*};
@@ -496,7 +498,7 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
     temporary.close().unwrap();
 }
 
-async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
+async fn open_local_date_view(library: &Library) -> (String, ViewPlan) {
     let saved = library.saved_views();
     saved.initialize().await.unwrap();
     let mut definition = presets::date_type();
@@ -512,6 +514,12 @@ async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
         .created_items[CREATED_VIEW]
         .clone();
     let plan = saved.open(saved_id.clone()).await.unwrap();
+    (saved_id, plan)
+}
+
+async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
+    let saved = library.saved_views();
+    let (saved_id, plan) = open_local_date_view(library).await;
     let lookup = |directory, name: &str| {
         saved.lookup(
             saved_id.clone(),
@@ -564,6 +572,199 @@ async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
         }
     }
     assert_eq!(seen.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central supplies the real local-import executable and matching artifact; no nested build"]
+async fn local_date_view_excludes_observed_companions_and_preserves_attachment_bytes() {
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temporary.path().join("films");
+    fs::create_dir(&root).unwrap();
+    let files: [(&str, &[u8], &str); 7] = [
+        ("film.mp4", b"original video", "primary"),
+        ("film.srt", b"subtitle", "subtitle"),
+        ("film.zh-Hant.vtt", b"another subtitle", "subtitle"),
+        ("film.info.json", br#"{"title":"companioned"}"#, "metadata"),
+        ("film.json", br#"{"custom":"document"}"#, "primary"),
+        ("orphan.info.json", br#"{"title":"independent"}"#, "primary"),
+        ("orphan.srt", b"independent text", "primary"),
+    ];
+    for (name, bytes, _) in files {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    let h = Harness::open(temporary.path()).await;
+    let source = h.source(&root, None).await;
+    let command = h.submit(&source).await;
+    let execution = h
+        .management
+        .start(Start {
+            command_id: command.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            context_json: serde_json::to_vec(&serde_json::json!({"root": root})).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    drop(execution);
+    let job = tokio::time::timeout(WAIT, h.management.wait(&command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, "completed");
+    assert_eq!(job.published_files, files.len() as u64);
+    let mappings = h
+        .management
+        .mappings(MappingPage {
+            command_id: command,
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(mappings.next.is_empty());
+    let library = Library::local(h.owner.clone(), space().workspace_id);
+    let mut expected = BTreeMap::new();
+    let mut companion = None;
+    for mapping in mappings
+        .mappings
+        .iter()
+        .filter(|mapping| !mapping.directory)
+    {
+        let item = library.get(mapping.item_id.clone()).await.unwrap();
+        let (name, bytes, role) = files
+            .iter()
+            .find(|(name, _, _)| *name == item.summary.title)
+            .copied()
+            .unwrap();
+        let members = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: mapping.item_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap();
+        let [member] = members.entries.as_slice() else {
+            panic!("one logical member for each imported file")
+        };
+        let artifact = library.get(member.item.id.clone()).await.unwrap();
+        assert_eq!(artifact.properties[MEDIA_ROLE], role);
+        let member_key =
+            PublicationMetadata::file_member_external_id("weft.local-import", &mapping.remote_id)
+                .unwrap()
+                .key()
+                .unwrap();
+        assert_eq!(artifact.properties[EXTERNAL_ID_PROPERTY], member_key);
+        let file = item.summary.file.unwrap();
+        let ready = h.files.ready_path(&file.hash).await.unwrap();
+        assert_eq!(fs::read(ready).unwrap(), bytes);
+        if role == "primary" {
+            let kind = if name == "film.mp4" { "video" } else { "other" };
+            expected.insert(
+                (kind.into(), format!("lc.films {name}")),
+                mapping.item_id.clone(),
+            );
+        } else if name == "film.info.json" {
+            companion = Some((
+                mapping.item_id.clone(),
+                file,
+                artifact.properties[TimeField::LatestImport.property()]
+                    .as_i64()
+                    .unwrap(),
+            ));
+        }
+    }
+    assert_eq!(expected.len(), 4);
+    let (file_id, file, imported_at) = companion.unwrap();
+    // Exact same File and name, explicitly an attachment of a different Work.
+    let attachment = PublicationMetadata::parse(
+        br#"{"author":{"external_id":{"namespace":"fixture","value":"author"}},
+             "work":{"external_id":{"namespace":"fixture","value":"work"},"title":"Attachment"},
+             "media":{"external_id":{"namespace":"fixture","value":"asset"},"name":"film.info.json",
+                      "kind":"file","role":"attachment"}}"#,
+    )
+    .unwrap();
+    library
+        .catalog()
+        .project_metadata(
+            "fixture",
+            PublishedFile {
+                item_id: &file_id,
+                file: Some(&file),
+                first_published_at_ms: Some(imported_at),
+                ..PublishedFile::default()
+            },
+            &attachment,
+        )
+        .await
+        .unwrap();
+    expected.insert(("other".into(), "fixture film.info.json".into()), file_id);
+
+    let saved = library.saved_views();
+    let (view_id, plan) = open_local_date_view(&library).await;
+    let page = |directory| {
+        saved.page(
+            view_id.clone(),
+            ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory,
+                generation: Some(plan.generation.clone()),
+                limit: 16,
+                after: String::new(),
+            },
+        )
+    };
+    let mut actual = BTreeMap::new();
+    for day in page(plan.root.clone()).await.unwrap().entries {
+        let ViewTarget::Directory { key } = day.target else {
+            panic!("day directory required")
+        };
+        for category in page(key).await.unwrap().entries {
+            let ViewTarget::Directory { key } = category.target else {
+                panic!("category directory required")
+            };
+            let leaves = page(key.clone()).await.unwrap();
+            assert!(!leaves.has_more);
+            for leaf in leaves.entries {
+                let ViewTarget::File { item } = &leaf.target else {
+                    panic!("leaf file required")
+                };
+                let lookup = saved
+                    .lookup(
+                        view_id.clone(),
+                        ViewLookupRequest {
+                            view: plan.definition.identity.clone(),
+                            directory: key.clone(),
+                            generation: plan.generation.clone(),
+                            name: leaf.name.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(lookup.entry.as_ref(), Some(&leaf));
+                assert!(
+                    actual
+                        .insert((category.name.clone(), leaf.name), item.id.clone())
+                        .is_none()
+                );
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+    h.finish().await;
+    temporary.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

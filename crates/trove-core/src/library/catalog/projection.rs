@@ -18,6 +18,7 @@ use weft_core::{
 
 pub const SUMMARY_PROPERTY: &str = "trove:summary";
 const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
+const LOCAL_IMPORT_PROVIDER: &str = "weft.local-import";
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
 
 // Require a JSON object at each record boundary. Serde's derived struct
@@ -119,6 +120,19 @@ struct PublicMedia {
     collection: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalCompanion {
+    companion: CompanionRole,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompanionRole {
+    Subtitle,
+    Metadata,
+}
+
 /// An envelope whose immutable provider bytes passed strict structural validation.
 pub struct PublicationMetadata(PublicMetadata);
 pub const PUBLICATION_MEMBER_NAMESPACE: &str = "trove:publication-member";
@@ -139,7 +153,7 @@ impl<'a> PublishedFile<'a> {
     fn view_source(self, provider: &str) -> Option<&'a str> {
         self.view
             .map(|view| view.id.as_str())
-            .or_else(|| (provider == "weft.local-import").then_some("local"))
+            .or_else(|| (provider == LOCAL_IMPORT_PROVIDER).then_some("local"))
     }
 }
 
@@ -166,6 +180,50 @@ impl PublicationMetadata {
     ) -> Result<ExternalId, ConnectError> {
         let source = file_external_id(provider, target);
         member_external_id(provider, &source, &source)
+    }
+
+    /// The publisher and deletion fence use the same identity for a file-only
+    /// target regardless of whether its source observed a companion role.
+    pub fn target_member_external_id(
+        provider: &str,
+        target: &str,
+        public_metadata: &[u8],
+    ) -> Result<Option<ExternalId>, ConnectError> {
+        if uses_file_identity(provider, public_metadata) {
+            return Self::file_member_external_id(provider, target).map(Some);
+        }
+        match Self::parse(public_metadata) {
+            Ok(public) => public.member_external_id(provider).map(Some),
+            // Invalid envelopes remain errors for the per-target projection.
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Interpret durable evidence from source discovery. Local role evidence
+    /// augments a file-only target without setting author, work, or file identity.
+    pub fn from_target(
+        provider: &str,
+        target: &str,
+        name: &str,
+        file: &ItemFile,
+        collection: Option<&str>,
+        public_metadata: &[u8],
+    ) -> Result<Self, ConnectError> {
+        if !uses_file_identity(provider, public_metadata) {
+            return Self::parse(public_metadata);
+        }
+        let mut publication = Self::from_file(provider, target, name, file, collection);
+        if !public_metadata.is_empty() {
+            let mut json = serde_json::Deserializer::from_slice(public_metadata);
+            let evidence: LocalCompanion = object(&mut json)
+                .and_then(|value| json.end().map(|()| value))
+                .map_err(|_| ConnectError::invalid_argument("invalid local companion metadata"))?;
+            publication.0.media.role = Some(match evidence.companion {
+                CompanionRole::Subtitle => MediaRole::Subtitle,
+                CompanionRole::Metadata => MediaRole::Metadata,
+            });
+        }
+        Ok(publication)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ConnectError> {
@@ -269,6 +327,10 @@ impl PublicationMetadata {
             tags: Vec::new(),
         })
     }
+}
+
+fn uses_file_identity(provider: &str, public_metadata: &[u8]) -> bool {
+    provider == LOCAL_IMPORT_PROVIDER || public_metadata.is_empty()
 }
 
 impl PublicMetadata {
