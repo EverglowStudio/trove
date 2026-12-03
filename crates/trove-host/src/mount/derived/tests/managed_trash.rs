@@ -96,8 +96,9 @@ async fn selected_occurrence() {
         .await
         .unwrap();
     let file_id = &created.created_items["body"];
-    let primary_name = "first (2) 100%.bin";
-    for name in [primary_name, "second.bin"] {
+    let primary_name = "first: (2) 100%.bin";
+    let second_name = "First: (2) 100%.bin";
+    for name in [primary_name, second_name] {
         let payload = serde_json::json!({
             "author": {"external_id": {"namespace": "fixture", "value": "test-author"}},
             "work": {"external_id": {"namespace": "fixture", "value": name}, "title": name},
@@ -233,7 +234,7 @@ async fn selected_occurrence() {
     let second = page
         .entries
         .iter()
-        .find(|e| e.name.ends_with("second.bin"))
+        .find(|e| e.name.ends_with(second_name))
         .expect("second file in date view");
     for entry in [first, original, second] {
         assert_eq!(entry.kind, EntryKind::File);
