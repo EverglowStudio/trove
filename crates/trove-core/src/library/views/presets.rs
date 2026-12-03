@@ -651,22 +651,13 @@ fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
             }],
         )
     };
-    let mut admitted = vec![date_layout::present(date_layout::ASSET)];
-    let include_flat = !sources.is_empty();
-    let folded = plan::predicate_or(sources);
-    if include_flat {
-        admitted.push(folded.clone());
-    }
     let mut branches = vec![Branch {
         id: "historical-folded".into(),
         label: "historical-folded".into(),
-        predicate: ItemPredicate::And {
-            predicates: vec![
-                leaf_present.clone(),
-                date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
-                plan::predicate_or(admitted),
-            ],
-        },
+        predicate: plan::predicate_and(
+            leaf_present.clone(),
+            date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
+        ),
         date_sources: Vec::new(),
         next: scalar_group(
             "date_type:video:historical:source",
@@ -687,11 +678,11 @@ fn historical_video_branches(providers: &[ProviderViewSpec]) -> Vec<Branch> {
             ),
         ),
     }];
-    if include_flat {
+    if !sources.is_empty() {
         branches.push(Branch {
             id: "historical-flat".into(),
             label: "historical-flat".into(),
-            predicate: plan::predicate_and(leaf_present, folded),
+            predicate: plan::predicate_and(leaf_present, plan::predicate_or(sources)),
             date_sources: Vec::new(),
             next: leaf("date_type:video:historical:flat:files"),
         });
@@ -745,7 +736,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
         video_policies.push(date_layout::historical_flat());
         video_policies.push(plan::predicate_and(
             date_layout::present(date_layout::DateLeaf::HistoricalVideo.property()),
-            date_layout::present(date_layout::ASSET),
+            date_layout::present(date_layout::HISTORICAL_VIDEO_CHANNEL),
         ));
     }
     let adaptive_video = providers

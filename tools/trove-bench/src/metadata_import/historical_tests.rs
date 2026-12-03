@@ -140,6 +140,15 @@ async fn historical_date_fixture() {
             "source-original-nine.mp4",
             None,
         ),
+        (
+            10,
+            "archive",
+            "video",
+            "2026-06-02/video/archive/Collection/Folder/preserved.mp4",
+            "2026-06-02/video/archive/Collection/preserved.mp4",
+            "source-original-ten.mp4",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(

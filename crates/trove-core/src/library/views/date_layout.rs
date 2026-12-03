@@ -592,8 +592,7 @@ pub fn historical_video_placement(
 }
 
 /// Recover the path's coordinates independently of the consuming definition.
-/// An unfolded registered output is authoritative. Folded outputs still use
-/// the source declaration when selecting their date layout.
+/// Prefer the registered output when it carries a matching source prefix.
 pub fn historical_video_coordinates(
     path: HistoricalVideoPath<'_>,
 ) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
