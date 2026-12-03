@@ -45,10 +45,18 @@ async fn persistent_date_names() {
         size: manifest.size,
         media_type: "video/mp4".into(),
     };
-    let initial = publish(&library, &spec, &file, "first", "clip.mp4", 9).await;
-    let before = listing(&library, &view).await;
+    let initial = publish(
+        &library,
+        &spec,
+        &file,
+        "first",
+        "clip (2) 100% Cafe\u{301}~.mp4",
+        9,
+    )
+    .await;
+    let before = listing(&library, &view, &owner).await;
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].name, "st.channel clip.mp4");
+    assert_eq!(before[0].name, "st.channel clip (2) 100% Café~.mp4");
     assert_eq!(initial, member_file(&before[0]));
 
     // Reserve the first suffixed candidate through a literal source name. A
@@ -62,13 +70,21 @@ async fn persistent_date_names() {
     )
     .to_hex();
     let suffix = blake3::hash(member_key.as_bytes()).to_hex();
-    let literal = format!("clip__{}.mp4", &suffix[..8]);
+    let literal = format!("clip (2) 100% Café~__{}.mp4", &suffix[..8]);
     let _ = publish(&library, &spec, &file, "literal", &literal, 4).await;
-    let late = publish(&library, &spec, &file, COLLIDING_MEMBER, "clip.mp4", 1).await;
-    let after = listing(&library, &view).await;
+    let late = publish(
+        &library,
+        &spec,
+        &file,
+        COLLIDING_MEMBER,
+        "clip (2) 100% Café~.mp4",
+        1,
+    )
+    .await;
+    let after = listing(&library, &view, &owner).await;
     assert_eq!(after.len(), 3);
     assert_eq!(late, member_file(&after[0]));
-    let suffixed = format!("st.channel clip__{}-1.mp4", &suffix[..8]);
+    let suffixed = format!("st.channel clip (2) 100% Café~__{}-1.mp4", &suffix[..8]);
     assert_eq!(after[0].name, suffixed);
     let first = after
         .iter()
@@ -76,10 +92,17 @@ async fn persistent_date_names() {
         .unwrap();
     assert_eq!(first, &before[0]);
 
-    let long = format!("{}.mp4", "Cafe\u{301}(100%) 繁體".repeat(25));
-    let _ = publish(&library, &spec, &file, "long-one", &long, 3).await;
+    let long = format!("{}{}.mp4", "Café(100%) 繁體".repeat(13), "x".repeat(6));
+    let expected_long = format!("st.channel {long}");
+    assert_eq!(expected_long.len(), 255);
+    let first_long = publish(&library, &spec, &file, "long-one", &long, 3).await;
     let last = publish(&library, &spec, &file, "long-two", &long, 2).await;
-    let after = listing(&library, &view).await;
+    let after = listing(&library, &view, &owner).await;
+    assert!(
+        after
+            .iter()
+            .any(|entry| member_file(entry) == first_long && entry.name == expected_long)
+    );
     let long_collision = after
         .iter()
         .find(|entry| member_file(entry) == last)
@@ -87,6 +110,7 @@ async fn persistent_date_names() {
     assert!(long_collision.name.contains("__"));
     assert!(long_collision.name.ends_with(".mp4"));
     assert!(long_collision.name.len() <= 255);
+    assert!(long_collision.name.contains("Café(100%)"));
     drop(library);
     owner.close().await.unwrap();
 
@@ -95,7 +119,7 @@ async fn persistent_date_names() {
         .attach_files(FileStore::open(&cas).unwrap())
         .unwrap();
     let library = Library::local(reopened.clone(), "date-name-allocation");
-    assert_eq!(listing(&library, &view).await, after);
+    assert_eq!(listing(&library, &view, &reopened).await, after);
     let mut reader = reopened
         .files()
         .unwrap()
@@ -116,7 +140,7 @@ async fn persistent_date_names() {
         )
         .await
         .unwrap();
-    let left = listing(&library, &view).await;
+    let left = listing(&library, &view, &reopened).await;
     assert_eq!(left.len(), 4);
     assert_eq!(left[0].name, suffixed);
     reopened.close().await.unwrap();
@@ -186,11 +210,16 @@ fn member_file(entry: &ViewEntry) -> &str {
     file
 }
 
-async fn listing(library: &Library, id: &str) -> Vec<ViewEntry> {
-    listing_on_day(library, id, "2026-12-03").await
+async fn listing(library: &Library, id: &str, owner: &std::sync::Arc<Owner>) -> Vec<ViewEntry> {
+    listing_on_day(library, id, owner, "2026-12-03").await
 }
 
-async fn listing_on_day(library: &Library, id: &str, date: &str) -> Vec<ViewEntry> {
+async fn listing_on_day(
+    library: &Library,
+    id: &str,
+    owner: &std::sync::Arc<Owner>,
+    date: &str,
+) -> Vec<ViewEntry> {
     let saved = library.saved_views();
     let plan = saved.open(id.into()).await.unwrap();
     let lookup = |directory, name: String| {
@@ -215,6 +244,14 @@ async fn listing_on_day(library: &Library, id: &str, date: &str) -> Vec<ViewEntr
         .entry
         .unwrap();
     let parent = directory(&kind);
+    let state = library.state().await.unwrap();
+    let compiler = ViewCompiler::new(owner.clone(), state.key.clone(), (&state).into());
+    let materialized = compiler
+        .views(&plan)
+        .unwrap()
+        .materialize_directory(&plan.definition.identity, &parent, &plan.generation, 32)
+        .await
+        .unwrap();
     let mut entries = Vec::new();
     let mut after = String::new();
     loop {
@@ -246,6 +283,7 @@ async fn listing_on_day(library: &Library, id: &str, date: &str) -> Vec<ViewEntr
         }
         after = page.through;
     }
+    assert_eq!(entries, materialized);
     entries
 }
 
@@ -290,7 +328,7 @@ async fn historical_reimport() {
         .unwrap()
         .created_items[saved::CREATED_VIEW]
         .clone();
-    let original = listing(&library, &view).await;
+    let original = listing(&library, &view, &owner).await;
     let EntryIdentity::Representation { artifact, .. } = &original[0].identity else {
         panic!()
     };
@@ -347,7 +385,7 @@ async fn historical_reimport() {
             .unwrap();
         assert_eq!(only_date(&library, &view).await, "2026-09-23");
         assert_eq!(
-            listing_on_day(&library, &view, "2026-09-23").await[0].name,
+            listing_on_day(&library, &view, &owner, "2026-09-23").await[0].name,
             original[0].name
         );
         let member = library.get(artifact.clone()).await.unwrap();
@@ -381,7 +419,7 @@ async fn historical_reimport() {
     );
     assert_eq!(only_date(&library, &view).await, "2026-12-04");
     assert_eq!(
-        listing_on_day(&library, &view, "2026-12-04").await[0].name,
+        listing_on_day(&library, &view, &owner, "2026-12-04").await[0].name,
         "st.channel renamed.mp4"
     );
     owner.close().await.unwrap();
@@ -470,7 +508,7 @@ async fn grouped_date_names() {
         let external = |value: &str| json!({"namespace": PROVIDER, "value": value});
         let public = PublicationMetadata::parse(&serde_json::to_vec(&json!({
             "author": {"external_id":external("author"),"title":"Creator"},
-            "work": {"external_id":external(work),"title":"Shared title","published_at":"2020-01-02T00:04:00+09:00"},
+            "work": {"external_id":external(work),"title":"Shared (2) 100% title","published_at":"2020-01-02T00:04:00+09:00"},
             "media": {"external_id":external(media),"name":"note.json","kind":"file","role":"attachment"}
         })).unwrap()).unwrap();
         library
@@ -536,7 +574,7 @@ async fn add_registered_flat_names(library: &Library, spec: &ProviderViewSpec, f
         (
             "old-document",
             MediaKind::File,
-            historical_flat_alias(day, "other", "document-old.json", "document-retained.json")
+            historical_flat_alias(day, "other", "document (2).json", "document %282%29.json")
                 .unwrap(),
         ),
         (
@@ -646,7 +684,7 @@ async fn grouped_and_flat_entries(
     for (parent, names, total) in [
         (
             other.clone(),
-            &["document-old.json", "document-retained.json"][..],
+            &["document (2).json", "document %282%29.json"][..],
             4,
         ),
         (video, &["clip-old.mp4"][..], 1),
@@ -685,11 +723,11 @@ async fn grouped_and_flat_entries(
     let mut members = BTreeSet::new();
     for (folder, expected_names) in [
         (
-            "gl 20-01-02 00:04 Creator Shared title",
+            "gl 20-01-02 00:04 Creator Shared (2) 100% title",
             &["note.json", "note__c.json"][..],
         ),
         (
-            "gl 20-01-02 00:04 Creator Shared title [2]",
+            "gl 20-01-02 00:04 Creator Shared (2) 100% title [2]",
             &["note.json"][..],
         ),
     ] {

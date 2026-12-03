@@ -96,7 +96,8 @@ async fn selected_occurrence() {
         .await
         .unwrap();
     let file_id = &created.created_items["body"];
-    for name in ["first.bin", "second.bin"] {
+    let primary_name = "first (2) 100%.bin";
+    for name in [primary_name, "second.bin"] {
         let payload = serde_json::json!({
             "author": {"external_id": {"namespace": "fixture", "value": "test-author"}},
             "work": {"external_id": {"namespace": "fixture", "value": name}, "title": name},
@@ -152,12 +153,12 @@ async fn selected_occurrence() {
     let primary = before
         .entries
         .iter()
-        .find(|entry| entry.name.ends_with("first.bin"))
+        .find(|entry| entry.name.ends_with(primary_name))
         .unwrap();
     let EntryIdentity::Representation { binding, .. } = &primary.identity else {
         panic!("expected managed member");
     };
-    let alias_name = "legacy alias.bin";
+    let alias_name = "legacy %28alias%29 (2).bin";
     let (_, properties) = trove_core::library::views::date_layout::historical_flat_alias(
         "2026-06-02",
         "other",
@@ -238,6 +239,13 @@ async fn selected_occurrence() {
         assert_eq!(entry.kind, EntryKind::File);
         assert_eq!(&entry.canonical_item_id, file_id);
         assert_eq!(entry.file.as_ref(), Some(&bytes));
+        assert_eq!(
+            store
+                .lookup(mount_id, group.occurrence_id, &entry.name)
+                .await
+                .unwrap(),
+            *entry
+        );
         let native = store
             .attributes_native(mount_id, entry.occurrence_id, entry.native_incarnation)
             .await

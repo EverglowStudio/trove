@@ -203,7 +203,14 @@ pub(crate) fn desired_name(
         .fallback()
         .ok_or_else(|| plan::invalid("missing date name template"))?;
     let providers = provider.map(std::slice::from_ref).unwrap_or_default();
-    file_names::render_with(&template, facts, providers)
+    let raw = template
+        .render_with(facts, providers)?
+        .nfc()
+        .collect::<String>();
+    match exact_index_name(&raw) {
+        Some(key) => Ok(key),
+        None => file_names::render_with(&template, facts, providers),
+    }
 }
 
 pub(super) fn work_template() -> NameTemplate {
@@ -297,7 +304,7 @@ pub fn historical_work_name(
 ) -> Result<(ItemProperties, ItemProperties), ConnectError> {
     let folder = group_component(folder)?;
     let scope = work_scope(day, &folder)?;
-    let leaf = file_names::component(leaf)?;
+    let leaf = indexed_leaf(leaf)?;
     let mut artifact = folder_assignment(day, work_owner(day, provider, work_key), folder)?;
     artifact.insert(NAME_CLAIM.into(), name_claim(&scope, &leaf).into());
     Ok((artifact, assigned_leaf(leaf)))
@@ -331,6 +338,18 @@ pub(crate) fn attachment_candidate(base: &str, asset: &str) -> Result<String, Co
 }
 
 fn suffixed_file_name(base: &str, suffix: &str) -> Result<String, ConnectError> {
+    if base.len() > readable_names::BASE_BYTES {
+        let base = readable_names::unescape(base)?;
+        let suffix = readable_names::unescape(suffix)?;
+        let (stem, ext) = readable_names::split_extension(&base);
+        let budget = 255usize
+            .checked_sub(suffix.len() + ext.len())
+            .ok_or_else(executor::name_capacity)?;
+        return indexed_leaf(&format!(
+            "{}{suffix}{ext}",
+            &stem[..stem.floor_char_boundary(budget)]
+        ));
+    }
     let (stem, ext) = readable_names::split_extension(base);
     let budget = readable_names::BASE_BYTES
         .checked_sub(suffix.len() + ext.len())
@@ -357,13 +376,8 @@ pub fn historical_flat_alias(
     first: &str,
     second: &str,
 ) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    // Use the filesystem's canonical Unicode spelling before applying the
-    // view's escapes. Escaping every decomposed scalar could truncate an
-    // otherwise short managed name and obscure its distinguishing suffix.
-    let primary = first.nfc().collect::<String>();
-    let alternate = second.nfc().collect::<String>();
-    let (mut artifact, mut binding) = historical_flat_name(day, kind, &primary)?;
-    let alias = file_names::component(&alternate)?;
+    let (mut artifact, mut binding) = historical_flat_name(day, kind, first)?;
+    let alias = indexed_leaf(second)?;
     if binding
         .get(ASSIGNED_LEAF)
         .and_then(serde_json::Value::as_str)
@@ -382,7 +396,7 @@ pub fn historical_flat_name(
     kind: &str,
     leaf: &str,
 ) -> Result<(ItemProperties, ItemProperties), ConnectError> {
-    let leaf = file_names::component(leaf)?;
+    let leaf = indexed_leaf(leaf)?;
     let claim = name_claim(&format!("{day}/{kind}"), &leaf);
     Ok((
         [(NAME_CLAIM.into(), claim.into())].into(),
@@ -439,7 +453,7 @@ pub fn historical_other_coordinates(
             ));
         }
     };
-    let leaf = file_names::component(leaf)?;
+    let leaf = indexed_leaf(leaf)?;
     artifact.insert(NAME_CLAIM.into(), name_claim(&parent, &leaf).into());
     Ok(Some((artifact, assigned_leaf(leaf))))
 }
@@ -465,6 +479,28 @@ pub(crate) fn display_name(key: &str) -> String {
         key.into()
     } else {
         decoded
+    }
+}
+
+pub(super) fn exact_index_name(leaf: &str) -> Option<String> {
+    if leaf.is_empty()
+        || leaf.len() > 255
+        || matches!(leaf, "." | "..")
+        || leaf.starts_with(".weft-publish-")
+        || leaf.contains(['/', '\0'])
+    {
+        return None;
+    }
+    // A valid NFC component can expand past the generic display budget when
+    // encoded for graph lookup. Only the native spelling consumes FSKit bytes.
+    Some(readable_names::encode(leaf, usize::MAX, false, false))
+}
+
+pub(super) fn indexed_leaf(leaf: &str) -> Result<String, ConnectError> {
+    let leaf = leaf.nfc().collect::<String>();
+    match exact_index_name(&leaf) {
+        Some(key) => Ok(key),
+        None => file_names::component(&leaf),
     }
 }
 
@@ -686,10 +722,11 @@ fn path_components(path: &str) -> Result<Vec<String>, ConnectError> {
 }
 
 fn group_component(value: &str) -> Result<String, ConnectError> {
-    executor::validate_components(&[value.to_owned()], 1)?;
-    let encoded = readable_names::component(value)?;
+    let value = value.nfc().collect::<String>();
+    executor::validate_components(std::slice::from_ref(&value), 1)?;
+    let encoded = readable_names::component(&value)?;
     if !readable_names::decode(&encoded)?.1 {
-        return Ok(value.to_owned());
+        return Ok(value);
     }
     // Preserve an exact, queryable group value even if escaping expands the
     // UTF-8 prefix. Reserve the hash before choosing the prefix.

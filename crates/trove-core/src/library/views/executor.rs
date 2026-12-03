@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use weft_core::ConnectError;
 
 mod batched_names;
+mod date_names;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -197,7 +198,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
             }
             after = through;
         }
-        if !matches!(
+        if date_names::enabled(&plan) {
+            date_names::assign_materialized(&mut entries)?;
+        } else if !matches!(
             &node.operation,
             Operation::Group {
                 key: Grouping::Calendar { .. },
@@ -239,7 +242,11 @@ impl<'a, R: ViewRead> Views<'a, R> {
             return Err(name_capacity());
         }
         let mut bases = BTreeMap::<String, Vec<usize>>::new();
+        let date_names = date_names::enabled(&plan);
         for (index, entry) in entries.iter().enumerate() {
+            if date_names && date_names::wide_key(&entry.name) {
+                continue;
+            }
             let (base, _) = readable_names::parse(&entry.name)?;
             bases.entry(base).or_default().push(index);
         }
@@ -313,6 +320,36 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 }
             }
         }
+        if date_names {
+            for entry in &mut entries {
+                let (base, disambiguate) = if date_names::wide_key(&entry.name) {
+                    (entry.name.clone(), true)
+                } else {
+                    let (base, rank) = readable_names::parse(&entry.name)?;
+                    (base, rank != 0)
+                };
+                let literal = date_names::literal(&base);
+                if disambiguate || date_names::has_normalization_alias(&literal) {
+                    let bucket = Box::pin(self.date_allocated_bucket(
+                        DirectoryRead {
+                            plan: &plan,
+                            directory: &request.directory,
+                            node,
+                        },
+                        &selection,
+                        &literal,
+                    ))
+                    .await?;
+                    entry.name = bucket
+                        .into_iter()
+                        .find(|candidate| candidate.identity == entry.identity)
+                        .ok_or_else(plan::stale)?
+                        .name;
+                } else {
+                    entry.name = literal;
+                }
+            }
+        }
         // A snapshot result is discarded if any graph/source/schema fact changed
         // while formatting the bounded page. No mixed-generation success escapes.
         plan.check_read_state(&self.reader.state().await?)?;
@@ -341,7 +378,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
         })
     }
 
-    pub async fn lookup(&self, request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
+    pub async fn lookup(&self, mut request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
+        if request.view.id == presets::DATE_TYPE_VIEW {
+            date_names::normalize(&mut request.name);
+        }
         if request.name.is_empty() || request.name.len() > 255 || request.name.contains(['/', '\0'])
         {
             return Err(plan::invalid("invalid lookup component"));
@@ -368,7 +408,39 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 flat
             };
         }
-        let entry = if let Ok((base, _)) = readable_names::parse(&request.name) {
+        let entry = if date_names::enabled(&plan) && date_names::needs_literal_lookup(&request.name)
+        {
+            let mut direct = BTreeMap::new();
+            for key in date_names::literal_bases(&request.name)? {
+                let bucket = Box::pin(self.name_bucket(
+                    &plan,
+                    &request.directory,
+                    node,
+                    selection.clone(),
+                    &key,
+                ))
+                .await?;
+                date_names::collect_named(&mut direct, bucket, &request.name)?;
+            }
+            if let Some(entry) = direct.into_values().next() {
+                Some(entry)
+            } else if let Some(base) = date_names::unnumber(&request.name) {
+                Box::pin(self.date_allocated_bucket(
+                    DirectoryRead {
+                        plan: &plan,
+                        directory: &request.directory,
+                        node,
+                    },
+                    &selection,
+                    &base,
+                ))
+                .await?
+                .into_iter()
+                .find(|entry| entry.name == request.name)
+            } else {
+                None
+            }
+        } else if let Ok((base, _)) = readable_names::parse(&request.name) {
             Box::pin(self.name_bucket(&plan, &request.directory, node, selection, &base))
                 .await?
                 .into_iter()
@@ -494,201 +566,218 @@ impl<'a, R: ViewRead> Views<'a, R> {
         plan: &ViewPlan,
         directory: &DirectoryKey,
         node: &Node,
-        mut selection: Selection,
+        selection: Selection,
         base: &str,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
-        let entries = match &node.operation {
-            Operation::Members { name, open } => {
-                Box::pin(self.member_name_bucket(
-                    DirectoryRead {
-                        plan,
-                        directory,
-                        node,
-                    },
-                    &selection,
-                    name,
-                    open,
-                    base,
-                ))
-                .await?
+        let wide_date = date_names::enabled(plan) && date_names::wide_key(base);
+        let mut pending = vec![(directory.clone(), node, selection)];
+        let mut matches = Vec::new();
+        while let Some((directory, node, mut selection)) = pending.pop() {
+            let directory = &directory;
+            if wide_date
+                && !matches!(
+                    &node.operation,
+                    Operation::Representations { .. }
+                        | Operation::Branch {
+                            directories: false,
+                            ..
+                        }
+                        | Operation::Adaptive { .. }
+                        | Operation::OptionalLevel { .. },
+                )
+            {
+                continue;
             }
-            Operation::Group {
-                key: Grouping::Calendar { granularity },
-                next,
-                ..
-            } => {
-                let Ok(key) = parse_calendar(base, *granularity) else {
-                    return Ok(Vec::new());
-                };
-                if read::calendar_name(key) != base {
-                    return Ok(Vec::new());
-                }
-                narrow(
-                    &mut selection,
-                    &Grouping::Calendar {
-                        granularity: *granularity,
-                    },
-                    &GroupValue::Date { key },
-                )?;
-                if self.reader.count(selection, 1).await?.value == 0 {
-                    Vec::new()
-                } else {
-                    vec![directory_entry(
-                        plan::child_key(directory, node, GroupValue::Date { key }, next),
-                        base.into(),
-                    )]
-                }
-            }
-            Operation::Group { key, next, .. } => {
-                let rows = Box::pin(self.reader.group_name_candidates(
-                    selection.clone(),
-                    key.clone(),
-                    base.into(),
-                ))
-                .await?;
-                Box::pin(self.group_entries(
-                    DirectoryRead {
-                        plan,
-                        directory,
-                        node,
-                    },
-                    &selection,
-                    key,
-                    next,
-                    rows,
-                ))
-                .await?
-                .into_iter()
-                .filter(|row| row.name == base)
-                .collect()
-            }
-            Operation::OptionalLevel { key, next } => {
-                let mut known = selection.clone();
-                known.narrow_units(ItemPredicate::Not {
-                    predicate: Box::new(read::group_predicate(
-                        &weft_core::items::ItemGroupConstraint {
-                            selector: read::selector(key)?,
-                            key: weft_core::items::ItemGroupKey::Missing,
+            let entries = match &node.operation {
+                Operation::Members { name, open } => {
+                    Box::pin(self.member_name_bucket(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
                         },
-                    )?),
-                });
-                let rows = Box::pin(self.reader.group_name_candidates(
-                    known.clone(),
-                    key.clone(),
-                    base.into(),
-                ))
-                .await?;
-                let mut entries = Box::pin(self.group_entries(
-                    DirectoryRead {
-                        plan,
-                        directory,
-                        node,
-                    },
-                    &known,
-                    key,
+                        &selection,
+                        name,
+                        open,
+                        base,
+                    ))
+                    .await?
+                }
+                Operation::Group {
+                    key: Grouping::Calendar { granularity },
                     next,
-                    rows,
-                ))
-                .await?
-                .into_iter()
-                .filter(|row| row.name == base)
-                .collect::<Vec<_>>();
-                let child = plan::child_key(directory, node, GroupValue::Missing, next);
-                let (_, selected) = self.resolve(plan, &child).await?;
-                entries
-                    .extend(Box::pin(self.name_bucket(plan, &child, next, selected, base)).await?);
-                entries
-            }
-            Operation::Branch {
-                branches,
-                directories: false,
-            } => {
-                let mut entries = Vec::new();
-                for branch in branches {
-                    let child = plan::child_key(
-                        directory,
-                        node,
-                        GroupValue::Branch {
-                            id: branch.id.clone(),
-                        },
-                        &branch.next,
-                    );
-                    let (_, selected) = self.resolve(plan, &child).await?;
-                    entries.extend(
-                        Box::pin(self.name_bucket(plan, &child, &branch.next, selected, base))
-                            .await?,
-                    );
-                    if entries.len() > readable_names::BUCKET_LIMIT as usize {
-                        return Err(name_capacity());
+                    ..
+                } => {
+                    let Ok(key) = parse_calendar(base, *granularity) else {
+                        continue;
+                    };
+                    if read::calendar_name(key) != base {
+                        continue;
                     }
-                }
-                entries
-            }
-            Operation::Branch {
-                branches,
-                directories: true,
-            } => {
-                let mut entries = Vec::new();
-                for branch in branches {
-                    if readable_names::component(&branch.label)? == base {
-                        entries.push(directory_entry(
-                            plan::child_key(
-                                directory,
-                                node,
-                                GroupValue::Branch {
-                                    id: branch.id.clone(),
-                                },
-                                &branch.next,
-                            ),
+                    narrow(
+                        &mut selection,
+                        &Grouping::Calendar {
+                            granularity: *granularity,
+                        },
+                        &GroupValue::Date { key },
+                    )?;
+                    if self.reader.count(selection, 1).await?.value == 0 {
+                        Vec::new()
+                    } else {
+                        vec![directory_entry(
+                            plan::child_key(directory, node, GroupValue::Date { key }, next),
                             base.into(),
-                        ));
+                        )]
                     }
                 }
-                entries
-            }
-            Operation::Adaptive {
-                threshold,
-                flat,
-                split,
-                ..
-            } => {
-                let count = self.reader.count(selection.clone(), *threshold).await?;
-                let child = if plan::split_group(count.value, *threshold) {
-                    split
-                } else {
-                    flat
-                };
-                return Box::pin(self.name_bucket(plan, directory, child, selection, base)).await;
-            }
-            Operation::PreserveSourceTree { source, name } => {
-                Box::pin(self.source_name_bucket(
-                    DirectoryRead {
-                        plan,
-                        directory,
-                        node,
-                    },
-                    &selection,
-                    source,
-                    name,
-                    source_position(directory, node).as_ref(),
-                    base,
-                ))
-                .await?
-            }
-            Operation::ExpandWork { name, .. }
-            | Operation::Representations { name, .. }
-            | Operation::Occurrences { name } => {
-                Box::pin(self.assertion_name_bucket(plan, node, &selection, name, base)).await?
-            }
-        };
-        let entries = entries
-            .into_iter()
-            .map(|mut entry| {
+                Operation::Group { key, next, .. } => {
+                    let rows = Box::pin(self.reader.group_name_candidates(
+                        selection.clone(),
+                        key.clone(),
+                        base.into(),
+                    ))
+                    .await?;
+                    Box::pin(self.group_entries(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
+                        },
+                        &selection,
+                        key,
+                        next,
+                        rows,
+                    ))
+                    .await?
+                    .into_iter()
+                    .filter(|row| row.name == base)
+                    .collect()
+                }
+                Operation::OptionalLevel { key, next } => {
+                    let mut known = selection.clone();
+                    known.narrow_units(ItemPredicate::Not {
+                        predicate: Box::new(read::group_predicate(
+                            &weft_core::items::ItemGroupConstraint {
+                                selector: read::selector(key)?,
+                                key: weft_core::items::ItemGroupKey::Missing,
+                            },
+                        )?),
+                    });
+                    let rows = if wide_date {
+                        Vec::new()
+                    } else {
+                        Box::pin(self.reader.group_name_candidates(
+                            known.clone(),
+                            key.clone(),
+                            base.into(),
+                        ))
+                        .await?
+                    };
+                    let entries = Box::pin(self.group_entries(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
+                        },
+                        &known,
+                        key,
+                        next,
+                        rows,
+                    ))
+                    .await?
+                    .into_iter()
+                    .filter(|row| row.name == base)
+                    .collect::<Vec<_>>();
+                    let child = plan::child_key(directory, node, GroupValue::Missing, next);
+                    let (_, selected) = self.resolve(plan, &child).await?;
+                    pending.push((child, next.as_ref(), selected));
+                    entries
+                }
+                Operation::Branch {
+                    branches,
+                    directories: false,
+                } => {
+                    for branch in branches.iter().rev() {
+                        let child = plan::child_key(
+                            directory,
+                            node,
+                            GroupValue::Branch {
+                                id: branch.id.clone(),
+                            },
+                            &branch.next,
+                        );
+                        let (_, selected) = self.resolve(plan, &child).await?;
+                        pending.push((child, &branch.next, selected));
+                    }
+                    continue;
+                }
+                Operation::Branch {
+                    branches,
+                    directories: true,
+                } => {
+                    let mut entries = Vec::new();
+                    for branch in branches {
+                        if readable_names::component(&branch.label)? == base {
+                            entries.push(directory_entry(
+                                plan::child_key(
+                                    directory,
+                                    node,
+                                    GroupValue::Branch {
+                                        id: branch.id.clone(),
+                                    },
+                                    &branch.next,
+                                ),
+                                base.into(),
+                            ));
+                        }
+                    }
+                    entries
+                }
+                Operation::Adaptive {
+                    threshold,
+                    flat,
+                    split,
+                    ..
+                } => {
+                    let count = self.reader.count(selection.clone(), *threshold).await?;
+                    let child = if plan::split_group(count.value, *threshold) {
+                        split
+                    } else {
+                        flat
+                    };
+                    pending.push((directory.clone(), child.as_ref(), selection));
+                    continue;
+                }
+                Operation::PreserveSourceTree { source, name } => {
+                    Box::pin(self.source_name_bucket(
+                        DirectoryRead {
+                            plan,
+                            directory,
+                            node,
+                        },
+                        &selection,
+                        source,
+                        name,
+                        source_position(directory, node).as_ref(),
+                        base,
+                    ))
+                    .await?
+                }
+                Operation::ExpandWork { name, .. }
+                | Operation::Representations { name, .. }
+                | Operation::Occurrences { name } => {
+                    Box::pin(self.assertion_name_bucket(plan, node, &selection, name, base)).await?
+                }
+            };
+            matches.extend(entries.into_iter().map(|mut entry| {
                 entry.name = base.into();
                 entry
-            })
-            .collect();
-        number_entries(entries, base)
+            }));
+            if matches.len() > readable_names::BUCKET_LIMIT as usize {
+                return Err(name_capacity());
+            }
+        }
+        bucket_entries(matches, base, wide_date)
     }
 
     async fn source_name_bucket(
@@ -826,6 +915,10 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             file_names::Context::Binding
         };
+        let wide_date = date_names::enabled(plan) && date_names::wide_key(base);
+        if wide_date && !matches!(name.tokens.as_slice(), [names::NameToken::DateLeaf { .. }]) {
+            return Ok(Vec::new());
+        }
         let mut candidates =
             file_names::candidates_with(base, name, context, &plan.definition.providers)?;
         for candidate in &mut candidates {
@@ -900,7 +993,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 return Err(name_capacity());
             }
         }
-        number_entries(entries.into_values().collect(), base)
+        bucket_entries(entries.into_values().collect(), base, wide_date)
     }
 
     async fn member_entries(
@@ -1906,7 +1999,9 @@ fn representation_entries(
             let alias = alias
                 .as_str()
                 .ok_or_else(|| plan::invalid("invalid historical date alias"))?;
-            readable_names::parse(alias)?;
+            if !date_names::wide_key(alias) {
+                readable_names::parse(alias)?;
+            }
             if alias == entry.name {
                 return Err(plan::invalid(
                     "historical alias duplicates its primary name",
@@ -2141,9 +2236,20 @@ fn name_filter(candidates: &[file_names::Candidate]) -> FileNamePredicate {
 }
 
 fn number_entries(entries: Vec<ViewEntry>, base: &str) -> Result<Vec<ViewEntry>, ConnectError> {
+    bucket_entries(entries, base, false)
+}
+
+fn bucket_entries(
+    entries: Vec<ViewEntry>,
+    base: &str,
+    wide_date: bool,
+) -> Result<Vec<ViewEntry>, ConnectError> {
     let mut ordered = BTreeMap::new();
     for entry in entries.into_iter().filter(|entry| entry.name == base) {
         ordered.insert(identity_key(&entry)?, entry);
+    }
+    if wide_date {
+        return Ok(ordered.into_values().collect());
     }
     let mut entries = Vec::with_capacity(ordered.len());
     assign_bucket(base, ordered, |mut entry, name| {

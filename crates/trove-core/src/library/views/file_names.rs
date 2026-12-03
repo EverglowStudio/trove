@@ -47,13 +47,20 @@ pub(super) fn render_with(
         && let Some(fallback) = layout.fallback()
     {
         if let Some(name) = facts.date_leaf_names.get(layout) {
-            labels::parse(name)?;
+            if name.len() <= labels::BASE_BYTES {
+                labels::parse(name)?;
+            }
             return Ok(name.clone());
         }
         if *layout == DateLeaf::FlatFile {
             return render_with(&fallback, facts, providers);
         }
         return Err(super::plan::invalid("missing assigned date work leaf"));
+    }
+    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
+        && let Some(name) = facts.date_leaf_names.get(layout)
+    {
+        return super::date_layout::indexed_leaf(name);
     }
     let raw = template.render_with(facts, providers)?;
     let base = component(&raw)?;
@@ -175,6 +182,33 @@ pub(super) fn candidates_with(
     context: Context,
     providers: &[ProviderViewSpec],
 ) -> Result<Vec<Candidate>, ConnectError> {
+    if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
+        && base.len() > labels::BASE_BYTES
+    {
+        let mut candidates = vec![Candidate {
+            owner: string_predicate(
+                vec![layout.property().into()],
+                if layout.fallback().is_some() {
+                    base.into()
+                } else {
+                    labels::unescape(base)?
+                },
+                false,
+            )?,
+            ..Candidate::default()
+        }];
+        if *layout == DateLeaf::FlatFile && matches!(context, Context::Binding) {
+            candidates.push(Candidate {
+                owner: string_predicate(
+                    vec![super::date_layout::FLAT_ALIAS_LEAF.into()],
+                    base.into(),
+                    false,
+                )?,
+                ..Candidate::default()
+            });
+        }
+        return Ok(candidates);
+    }
     labels::parse(base)?;
     if let [NameToken::DateLeaf { layout }] = template.tokens.as_slice()
         && let Some(fallback) = layout.fallback()

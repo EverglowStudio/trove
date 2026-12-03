@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 use trove_core::library::views::date_layout;
 
+const CREATOR_FOLDER: &str = "alCreator (2) 100%";
+
 #[tokio::test]
 async fn saved_date_creator_layout_moves_pages_across_the_500_boundary() {
     boxed_fixture(creator_boundary).await;
@@ -91,7 +93,7 @@ async fn create_pages(
         let id = format!("page-{page}");
         let slug = format!("work-{page:04}");
         let (placement, names) =
-            date_layout::creator_placement("alCreator", &slug, 1, "jpg").unwrap();
+            date_layout::creator_placement(CREATOR_FOLDER, &slug, 1, "jpg").unwrap();
         let media = MediaFacts {
             kind: MediaKind::Image,
             mime: Some("image/jpeg".into()),
@@ -187,7 +189,7 @@ async fn read_creator_page(
         )
     };
     let mut parent = plan.root.clone();
-    for name in ["2026-06-02", "other", "alCreator"] {
+    for name in ["2026-06-02", "other", CREATOR_FOLDER] {
         let found = lookup(parent, name)
             .await
             .unwrap_or_else(|error| panic!("look up {name} at {count} pages: {error}"));
