@@ -28,7 +28,7 @@ mod replies;
 #[path = "cli/subscriptions.rs"]
 mod subscriptions;
 
-const RECORD_KINDS: [&str; 2] = ["account", "source"];
+const RECORD_KINDS: [&str; 3] = ["account", "source", "subscription-provider-route"];
 
 #[derive(Parser)]
 #[command(
@@ -450,6 +450,12 @@ enum PluginCommand {
 #[derive(Subcommand)]
 enum RouteCommand {
     List,
+    #[command(about = "读取工作区内由本节点执行的订阅提供方线路")]
+    Provider {
+        provider: String,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     Enable {
         node_id: String,
     },
@@ -1315,6 +1321,20 @@ where
         ),
         Command::Plugin(PluginCommand::List) => call!(list_plugins, Empty::default()),
         Command::Routes(RouteCommand::List) => call!(list_routes, Empty::default()),
+        Command::Routes(RouteCommand::Provider {
+            provider,
+            workspace: selected_workspace,
+        }) => call!(
+            lookup_remote,
+            RemoteKey {
+                kind: "subscription-provider-route".into(),
+                workspace_id: self::workspace(selected_workspace, workspace)?,
+                remote_id: provider.clone(),
+                provider,
+                ..Default::default()
+            },
+            replies::record
+        ),
         Command::Routes(RouteCommand::Enable { node_id }) => call!(
             enable_route,
             RouteEnable {

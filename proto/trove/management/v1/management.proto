@@ -122,6 +122,16 @@ message SubscriptionRun {
 }
 message SubscriptionHistory { repeated SubscriptionRun runs = 1; string next = 2; }
 
+// Configuration of new subscription runs executed by this Management node.
+// Set inherit to true to use each subscription's recorded route policy.
+message SubscriptionProviderRoute {
+  string id = 1;
+  string workspace_id = 2;
+  string provider = 3;
+  RouteChoice route = 4;
+  bool inherit = 5;
+}
+
 message Record {
   reserved 4, 5;
   reserved "subscription", "association";
@@ -129,6 +139,7 @@ message Record {
   oneof value {
     Account account = 2;
     Source source = 3;
+    SubscriptionProviderRoute subscription_provider_route = 6;
   }
 }
 message Mutation {

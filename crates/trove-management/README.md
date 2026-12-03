@@ -513,7 +513,7 @@ changes wake that owner's observers without starting another worker or pool.
 | Native entry | Contract |
 | --- | --- |
 | `management.store.mutate(api::Mutation)` | Canonical nonnil UUID identities; create at revision zero, otherwise exact revision. Same command/input returns its original receipt; changed input conflicts. |
-| `get`, `lookup_remote`, `list`, `changes` | Account and one-time Source records, provider remote-identity lookup and live keyset pages of 1–128 records. |
+| `get`, `lookup_remote`, `list`, `changes` | Account, one-time Source and subscription provider route records, provider remote-identity lookup and live keyset pages of 1–128 records. |
 | `put_credential`, `resolve_credential`, `restore_credential`, `delete_credential`, `credential_state` | Same-database private projection with exact local revision and command UUID. Content changes advance revision; canonical no-ops do not. Public status contains phase/sync metadata, never the bounded 64 KiB payload. |
 | `submit(api::Submit)` | Commits the one-time Source intent, ingest job and start policy in one transaction. Omitted `start` means true. Use false to defer dispatch until Start supplies its route and account. |
 | `start(api::Start) -> Execution` | Explicit account XOR anonymous plus local/direct/node/pool route. Owns the full operation and route release; dropping an observer does not drop work. |
@@ -532,6 +532,40 @@ runs on the scheduler for that workspace after the subscription is disabled
 and its active run and queued discovery previews have drained. Either paired
 node can edit the interval. A remote assignee can retrieve the original binding
 after completion or a later reassignment.
+
+Use one subscription provider route on the execution node to select the route
+for future network runs in a workspace. The provider policy takes precedence
+over the subscription's own route when the local scheduler admits a new job.
+Already admitted jobs keep the frozen selection through retries and restarts.
+Subscription configuration, accounts, checkpoints and history are independent of
+the route record. Remote execution continues to use the route selected for the
+assignee's node in the subscription configuration.
+
+First use `trove --profile PROFILE routes list` to identify a route in the
+execution node's catalog. Write a policy with the existing revisioned mutation
+command. Replace the example values and use two fresh UUIDv7 IDs for creation.
+
+```sh
+trove --profile PROFILE mutate <<'JSON'
+{
+  "commandId": "COMMAND_UUID",
+  "expectedRevision": "0",
+  "record": {"subscriptionProviderRoute": {
+    "id": "POLICY_UUID",
+    "workspaceId": "WORKSPACE",
+    "provider": "PROVIDER",
+    "route": {"node": "ROUTE_NODE"}
+  }}
+}
+JSON
+
+trove --profile PROFILE routes provider PROVIDER --workspace WORKSPACE
+```
+
+To edit the policy, reuse its record ID, supply its current revision and use a
+new command ID. Retry an interrupted mutation with its original command ID and
+payload. A route may select a node, a pool or explicit Direct. Set `inherit` to
+`true` in place of `route` to use the recorded policy of each subscription.
 
 To retain a historical window while resuming ordinary increments, pass `--archive`
 to `subscription backfill` with its ID, exact bounds, dry-run mode and current

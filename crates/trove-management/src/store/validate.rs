@@ -35,7 +35,7 @@ pub(crate) fn node_id(value: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn kind(value: &str) -> Result<()> {
-    if !matches!(value, "account" | "source") {
+    if !matches!(value, "account" | "source" | "subscription-provider-route") {
         return Err(Error::Invalid("unknown record kind"));
     }
     Ok(())
@@ -76,6 +76,38 @@ pub(super) fn record(value: &mut Record) -> Result<Identity> {
                 String::new(),
                 v.provider.clone(),
                 &v.remote_id,
+            )
+        }
+        record::Value::SubscriptionProviderRoute(v) => {
+            known_fields(v.as_ref())?;
+            uuid(&v.id)?;
+            text(&v.workspace_id, 256)?;
+            node_id(&v.provider)?;
+            if matches!(v.provider.as_str(), "." | ".." | "weft.local-import") {
+                return Err(Error::Invalid("network subscription provider required"));
+            }
+            if v.inherit == v.route.as_option().is_some() {
+                return Err(Error::Invalid(
+                    "select one network route or explicitly inherit",
+                ));
+            }
+            if let Some(route) = v.route.as_option() {
+                known_fields(route)?;
+                match &route.selection {
+                    Some(route_choice::Selection::Direct(true)) => {}
+                    Some(route_choice::Selection::Node(id) | route_choice::Selection::Pool(id)) => {
+                        weft_route::validate_route_id(id)
+                            .map_err(|_| Error::Invalid("invalid subscription route identifier"))?;
+                    }
+                    _ => return Err(Error::Invalid("network subscription route required")),
+                }
+            }
+            (
+                v.id.clone(),
+                "subscription-provider-route",
+                v.workspace_id.clone(),
+                v.provider.clone(),
+                &v.provider,
             )
         }
         record::Value::Source(v) => {

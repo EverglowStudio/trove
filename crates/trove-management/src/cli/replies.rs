@@ -24,6 +24,13 @@ pub(super) fn record(value: &Record) -> Result<(), Failure> {
     let representable = match &value.value {
         Some(record::Value::Account(account)) => account.unknown_fields().is_empty(),
         Some(record::Value::Source(source)) => source.unknown_fields().is_empty(),
+        Some(record::Value::SubscriptionProviderRoute(route)) => {
+            route.unknown_fields().is_empty()
+                && route
+                    .route
+                    .as_option()
+                    .is_none_or(|choice| choice.unknown_fields().is_empty())
+        }
         None => false,
     };
     if !representable || !value.unknown_fields().is_empty() {

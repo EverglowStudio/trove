@@ -2,6 +2,7 @@
 mod interrupts;
 mod pair;
 mod partial;
+mod provider_route;
 
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

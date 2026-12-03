@@ -217,13 +217,18 @@ impl ManagementStore {
             .mutate_in(&tx, command, ScopeInitialization::Original)
             .await;
         let receipt = finish(tx, result).await?;
-        if !receipt.duplicate
-            && receipt
+        if !receipt.duplicate {
+            match receipt
                 .record
                 .as_option()
-                .is_some_and(|record| matches!(&record.value, Some(record::Value::Account(_))))
-        {
-            self.notify_storage_changed().await?;
+                .and_then(|record| record.value.as_ref())
+            {
+                Some(record::Value::Account(_)) => self.notify_storage_changed().await?,
+                Some(record::Value::SubscriptionProviderRoute(_)) => {
+                    self.schedule_changed.notify_one()
+                }
+                _ => {}
+            }
         }
         Ok(receipt)
     }
@@ -350,27 +355,29 @@ impl ManagementStore {
         read(&self.connection, &key.kind, &key.id).await
     }
     pub async fn lookup_remote(&self, key: RemoteKey) -> Result<Record> {
-        if !matches!(key.kind.as_str(), "account" | "source") {
-            return Err(Error::Invalid("remote lookup requires account or source"));
+        validate::kind(&key.kind)?;
+        if key.kind == "subscription-provider-route" && key.remote_id != key.provider {
+            return Err(Error::Invalid(
+                "subscription route lookup requires the provider identity",
+            ));
         }
         text(&key.provider, 128)?;
         text(&key.remote_id, 4096)?;
         if key.kind == "account" && !key.workspace_id.is_empty() {
             return Err(Error::Invalid("accounts have no workspace scope"));
         }
-        if key.kind == "source" {
+        if key.kind != "account" {
             text(&key.workspace_id, 256)?;
         }
-        let remote = blake3::hash(key.remote_id.as_bytes()).to_hex().to_string();
-        let row = rows::Entity::find()
-            .filter(rows::Column::Kind.eq(key.kind))
-            .filter(rows::Column::Provider.eq(key.provider))
-            .filter(rows::Column::Workspace.eq(key.workspace_id))
-            .filter(rows::Column::RemoteKey.eq(remote))
-            .one(&self.connection)
-            .await?
-            .ok_or(Error::NotFound)?;
-        from_row(row)
+        read_remote(
+            &self.connection,
+            &key.kind,
+            &key.workspace_id,
+            &key.provider,
+            &key.remote_id,
+        )
+        .await?
+        .ok_or(Error::NotFound)
     }
     /// Live UUID keysets. Reuse the original filters for every continuation.
     pub async fn list(&self, page: Page) -> Result<Records> {
@@ -446,6 +453,25 @@ pub(crate) async fn read(db: &impl ConnectionTrait, kind: &str, id: &str) -> Res
     }
     from_row(row)
 }
+async fn read_remote(
+    db: &impl ConnectionTrait,
+    kind: &str,
+    workspace: &str,
+    provider: &str,
+    remote_id: &str,
+) -> Result<Option<Record>> {
+    let remote = blake3::hash(remote_id.as_bytes()).to_hex().to_string();
+    rows::Entity::find()
+        .filter(rows::Column::Kind.eq(kind))
+        .filter(rows::Column::Provider.eq(provider))
+        .filter(rows::Column::Workspace.eq(workspace))
+        .filter(rows::Column::RemoteKey.eq(remote))
+        .one(db)
+        .await?
+        .map(from_row)
+        .transpose()
+}
+
 fn from_row(row: rows::Model) -> Result<Record> {
     let mut value: Record = decode(&row.payload)?;
     let identity = validate::record(&mut value)?;

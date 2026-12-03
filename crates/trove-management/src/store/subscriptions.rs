@@ -664,23 +664,46 @@ impl ManagementStore {
                 max_file_bytes: weft_core::files::MAX_FILE_SIZE,
             };
             request.validate()?;
-            let selection = match &config.route_policy {
-                SubscriptionRoute::Local => route_choice::Selection::Local(true),
-                SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
-                SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
-                SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
+            // Resolve network routes at admission on the node owning the route
+            // catalog. Recovering an existing command reuses its frozen selectors.
+            let provider_route = if config.execution_node_id == self.node_id
+                && config.route_policy != SubscriptionRoute::Local
+            {
+                read_remote(
+                    &tx,
+                    "subscription-provider-route",
+                    workspace,
+                    &draft.source_provider,
+                    &draft.source_provider,
+                )
+                .await?
+                .map(|record| match record.value {
+                    Some(record::Value::SubscriptionProviderRoute(value)) => {
+                        Ok(value.route.into_option())
+                    }
+                    _ => Err(Error::Schema),
+                })
+                .transpose()?
+                .flatten()
+            } else {
+                None
             };
+            let route = provider_route.unwrap_or_else(|| RouteChoice {
+                selection: Some(match &config.route_policy {
+                    SubscriptionRoute::Local => route_choice::Selection::Local(true),
+                    SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
+                    SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
+                    SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
+                }),
+                ..Default::default()
+            });
             let mut retry = retry_queue(&state)?;
             let context = run_context(&config.filters, &state, &retry)?;
             let start = Start {
                 command_id: command.clone(),
                 account_id: config.account_ref.clone(),
                 anonymous: config.account_ref.is_none(),
-                route: Some(RouteChoice {
-                    selection: Some(selection),
-                    ..Default::default()
-                })
-                .into(),
+                route: Some(route).into(),
                 context_json: context,
                 ..Default::default()
             };
