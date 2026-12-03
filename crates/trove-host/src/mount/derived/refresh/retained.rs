@@ -5,13 +5,12 @@ use trove_core::library::catalog::{
     WORK_TYPE,
 };
 use weft_storage::{
-    items::publication::{publication_edges_from, publication_item},
+    items::publication::{publication_edges_from, publication_edges_to, publication_item},
     sea_orm::{AccessMode, DatabaseTransaction, DbBackend, IsolationLevel, TransactionTrait},
 };
 
 pub(super) struct MemberChanges {
-    touched: BTreeSet<String>,
-    endpoints: BTreeSet<String>,
+    members: BTreeSet<String>,
     owners: BTreeSet<String>,
     existing_works: BTreeSet<String>,
 }
@@ -48,10 +47,11 @@ pub(super) fn visibility_changes(
         .difference(&summary.created_item_ids)
         .cloned()
         .collect();
+    let mut members = summary.edge_endpoint_ids.clone();
+    members.extend(touched.iter().cloned());
     Some(MemberChanges {
-        owners: touched.clone(),
-        touched,
-        endpoints: summary.edge_endpoint_ids.clone(),
+        members,
+        owners: touched,
         existing_works: BTreeSet::new(),
     })
 }
@@ -72,7 +72,7 @@ pub(super) fn publication_changes(
         return None;
     }
     let mut owners = existing_works.clone();
-    let mut endpoints = BTreeSet::new();
+    let mut members = BTreeSet::new();
     for edge in &summary.added_edges {
         let artifact = match edge.relation.as_str() {
             WORK_ARTIFACT_RELATION => &edge.child,
@@ -87,14 +87,13 @@ pub(super) fn publication_changes(
         if !summary.created_item_ids.contains(artifact) {
             return None;
         }
-        endpoints.insert(artifact.clone());
+        members.insert(artifact.clone());
     }
-    if owners.is_empty() || endpoints.is_empty() {
+    if owners.is_empty() || members.is_empty() {
         return None;
     }
     Some(MemberChanges {
-        touched: BTreeSet::new(),
-        endpoints,
+        members,
         owners,
         existing_works,
     })
@@ -137,23 +136,11 @@ async fn read_at(
         return Err(ItemError::StaleVersion);
     }
     for id in changes.existing_works {
-        let Some(item) = publication_item(tx, space, &id).await? else {
-            return Ok(None);
-        };
-        // Existing touched Artifacts could have moved since the previous
-        // generation. Only an unchanged Work identity proves stable dates.
-        if !item.summary.types.iter().any(|kind| kind == WORK_TYPE)
-            || item
-                .summary
-                .types
-                .iter()
-                .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | WORK_TYPE))
-        {
+        if !exclusive_work(tx, space, &id).await? {
             return Ok(None);
         }
     }
-    let mut ids = changes.endpoints;
-    ids.extend(changes.touched.iter().cloned());
+    let mut ids = changes.members;
     if ids.len() > MAX_CHANGE_SUMMARY_IDS {
         return Ok(None);
     }
@@ -194,11 +181,38 @@ async fn read_at(
         let Some(item) = publication_item(tx, space, &id).await? else {
             return Ok(None);
         };
-        if changes.touched.contains(&id)
-            || item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE)
-        {
-            members.push(item.properties);
-        }
+        members.push(item.properties);
     }
     Ok(Some(members))
+}
+
+async fn exclusive_work(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<bool> {
+    let Some(item) = publication_item(tx, space, id).await? else {
+        return Ok(false);
+    };
+    // A changed unit or File could have moved between old and new positions.
+    // An edited Work may only contribute through its outgoing member edges.
+    if item.summary.kind != ItemContentKind::Metadata
+        || !item.summary.types.iter().any(|kind| kind == WORK_TYPE)
+        || item
+            .summary
+            .types
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | WORK_TYPE))
+    {
+        return Ok(false);
+    }
+    for relation in [WORK_ARTIFACT_RELATION, ARTIFACT_FILE_RELATION] {
+        if !publication_edges_to(tx, space, id, relation, None, 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
