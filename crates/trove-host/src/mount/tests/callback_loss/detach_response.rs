@@ -152,6 +152,7 @@ impl MountService for Service {
         disconnect(wire::MountSession) -> ();
         synchronize(wire::MountSession) -> ();
         statistics(wire::MountSession) -> wire::VolumeStatistics;
+        watch_live_directories(wire::WatchLiveDirectoriesRequest) -> wire::LiveDirectoryChanges;
         lookup(wire::LookupRequest) -> wire::Snapshot;
         get(wire::ItemRequest) -> wire::Snapshot;
         page(wire::PageRequest) -> wire::DirectoryPage;

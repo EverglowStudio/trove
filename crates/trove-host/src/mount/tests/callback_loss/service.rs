@@ -318,6 +318,7 @@ impl MountService for Observed {
         disconnect(MountSession) -> ();
         synchronize(MountSession) -> ();
         statistics(MountSession) -> VolumeStatistics;
+        watch_live_directories(WatchLiveDirectoriesRequest) -> LiveDirectoryChanges;
         lookup(LookupRequest) -> Snapshot;
         get(ItemRequest) -> Snapshot;
         page(PageRequest) -> DirectoryPage;
