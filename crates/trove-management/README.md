@@ -537,9 +537,10 @@ Use one subscription provider route on the execution node to select the route
 for future network runs in a workspace. The provider policy takes precedence
 over the subscription's own route when the local scheduler admits a new job.
 Already admitted jobs keep the frozen selection through retries and restarts.
-Subscription configuration, accounts, checkpoints and history are independent of
-the route record. Remote execution continues to use the route selected for the
-assignee's node in the subscription configuration.
+Omit `config.route_policy` from a new subscription to inherit this policy.
+An inheriting subscription waits for a configured provider route on its
+publishing and execution node. Keep an explicit route for remote execution.
+Accounts, checkpoints and history are independent of the route record.
 
 First use `trove --profile PROFILE routes list` to identify a route in the
 execution node's catalog. Write a policy with the existing revisioned mutation

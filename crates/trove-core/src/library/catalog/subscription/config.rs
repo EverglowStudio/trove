@@ -64,13 +64,21 @@ pub struct SubscriptionFilters {
 }
 
 /// References the same route choices as ingest. Endpoints and credentials are local.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionRoute {
+    #[default]
+    Inherit,
     Local,
     Direct,
     Node(String),
     Pool(String),
+}
+
+impl SubscriptionRoute {
+    fn is_inherit(&self) -> bool {
+        *self == Self::Inherit
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +88,7 @@ pub struct SubscriptionConfig {
     pub interval_secs: u32,
     #[serde(default)]
     pub filters: SubscriptionFilters,
+    #[serde(default, skip_serializing_if = "SubscriptionRoute::is_inherit")]
     pub route_policy: SubscriptionRoute,
     pub execution_node_id: String,
     pub parent_item_id: Option<String>,

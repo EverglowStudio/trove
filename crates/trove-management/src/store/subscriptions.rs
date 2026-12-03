@@ -620,6 +620,47 @@ impl ManagementStore {
             {
                 return Ok(None);
             }
+            // Resolve network routes at admission on the node owning the route
+            // catalog. Recovering an existing command reuses its frozen selectors.
+            let provider_route = if config.execution_node_id == self.node_id
+                && config.route_policy != SubscriptionRoute::Local
+            {
+                read_remote(
+                    &tx,
+                    "subscription-provider-route",
+                    workspace,
+                    &draft.source_provider,
+                    &draft.source_provider,
+                )
+                .await?
+                .map(|record| match record.value {
+                    Some(record::Value::SubscriptionProviderRoute(value)) => {
+                        Ok(value.route.into_option())
+                    }
+                    _ => Err(Error::Schema),
+                })
+                .transpose()?
+                .flatten()
+            } else {
+                None
+            };
+            let route = if let Some(route) = provider_route {
+                route
+            } else {
+                let selection = match &config.route_policy {
+                    // A draft may be created before its execution node is configured.
+                    // Wait without opening a job or changing its checkpoint.
+                    SubscriptionRoute::Inherit => return Ok(None),
+                    SubscriptionRoute::Local => route_choice::Selection::Local(true),
+                    SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
+                    SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
+                    SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
+                };
+                RouteChoice {
+                    selection: Some(selection),
+                    ..Default::default()
+                }
+            };
             let queue = windows(&state)?;
             let window = next_window(&queue, config.enabled).cloned();
             let dry = window.as_ref().is_some_and(|w| w.dry_run);
@@ -664,39 +705,6 @@ impl ManagementStore {
                 max_file_bytes: weft_core::files::MAX_FILE_SIZE,
             };
             request.validate()?;
-            // Resolve network routes at admission on the node owning the route
-            // catalog. Recovering an existing command reuses its frozen selectors.
-            let provider_route = if config.execution_node_id == self.node_id
-                && config.route_policy != SubscriptionRoute::Local
-            {
-                read_remote(
-                    &tx,
-                    "subscription-provider-route",
-                    workspace,
-                    &draft.source_provider,
-                    &draft.source_provider,
-                )
-                .await?
-                .map(|record| match record.value {
-                    Some(record::Value::SubscriptionProviderRoute(value)) => {
-                        Ok(value.route.into_option())
-                    }
-                    _ => Err(Error::Schema),
-                })
-                .transpose()?
-                .flatten()
-            } else {
-                None
-            };
-            let route = provider_route.unwrap_or_else(|| RouteChoice {
-                selection: Some(match &config.route_policy {
-                    SubscriptionRoute::Local => route_choice::Selection::Local(true),
-                    SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
-                    SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
-                    SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
-                }),
-                ..Default::default()
-            });
             let mut retry = retry_queue(&state)?;
             let context = run_context(&config.filters, &state, &retry)?;
             let start = Start {

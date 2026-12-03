@@ -160,9 +160,36 @@ async fn provider_route_from_cli_applies_to_new_occurrences_after_restart() {
         "unavailable-future-route"
     );
 
-    let mut new_draft = draft(&node);
-    new_draft.external_id.value = "subscription-auth".into();
-    let next = create(&client, &new_draft).await;
+    // The actual CLI stdin omits the route entirely, just like an operator
+    // creating a subscription after choosing a route once for the provider.
+    let command = id();
+    let reply = h
+        .cli(
+            &[
+                "subscription",
+                "ensure",
+                "--workspace",
+                SPACE,
+                "--command-id",
+                &command,
+            ],
+            &serde_json::to_vec(&json!({
+                "kind": "public_identity",
+                "title": "Inherited",
+                "source_provider": PROVIDER,
+                "external_id": {"namespace": "fixture", "value": "subscription-auth"},
+                "config": {"enabled": false, "interval_secs": 3600, "execution_node_id": node}
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    let entry: SubscriptionEntry = serde_json::from_slice(&reply.stdout).unwrap();
+    let next = entry.key.into_option().unwrap();
     let expected = seed(&client, &next).await;
     h.management.start_scheduler(SPACE);
     enable(&client, &next).await;
@@ -177,13 +204,10 @@ async fn provider_route_from_cli_applies_to_new_occurrences_after_restart() {
     let next_entry = client.get_subscription(next).await.unwrap().into_owned();
     assert_eq!(next_entry.runtime.checkpoint, expected.runtime.checkpoint);
     assert_eq!(next_entry.runtime.skip_keys, expected.runtime.skip_keys);
-    assert_eq!(
-        serde_json::from_slice::<SubscriptionDraft>(&next_entry.draft_json)
-            .unwrap()
-            .config
-            .route_policy,
-        SubscriptionRoute::Direct
-    );
+    let stored: Value = serde_json::from_slice(&next_entry.draft_json).unwrap();
+    assert!(stored["config"].get("route_policy").is_none());
+    let parsed: SubscriptionDraft = serde_json::from_value(stored).unwrap();
+    assert_eq!(parsed.config.route_policy, SubscriptionRoute::Inherit);
     assert_eq!(first_finished(&client, &old).await, old_run);
     put_policy(&h, &mutation(&policy, 2, Value::Null)).await;
     drop(client);
