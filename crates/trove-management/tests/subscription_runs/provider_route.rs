@@ -169,11 +169,9 @@ async fn provider_route_from_cli_applies_to_new_occurrences_after_restart() {
     let failed = first_finished(&client, &next).await;
     assert_eq!(failed.state, "failed");
     assert_eq!(failed.published, 0);
-    assert!(
-        failed
-            .diagnostic_label
-            .as_deref()
-            .is_some_and(|label| label.contains("route.unavailable"))
+    assert_eq!(
+        failed.diagnostic_label.as_deref(),
+        Some("connect/unavailable")
     );
     assert_eq!(failed.previous_checkpoint, expected.runtime.checkpoint);
     let next_entry = client.get_subscription(next).await.unwrap().into_owned();
