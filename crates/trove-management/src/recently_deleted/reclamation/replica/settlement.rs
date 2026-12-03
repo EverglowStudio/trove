@@ -5,7 +5,7 @@ use super::{
 use crate::placement::retention::covers;
 use std::sync::Arc;
 use weft_core::{CancellationToken, files::FileStore};
-use weft_file_cache::{CacheError, FileCache};
+use weft_file_cache::{CacheError, ExactEviction, FileCache};
 use weft_ingest::jobs::{JobError, JobStore};
 use weft_storage::{
     Store,
@@ -53,16 +53,16 @@ impl ManagementStore {
         stop: CancellationToken,
     ) -> Result<Receipt> {
         let previous = self.current_replica(&self.connection, &grant).await?;
-        if previous.cas.state.settled() {
-            acknowledge_eviction(
-                cache,
-                self.eviction_id(&grant),
-                previous.removed_cache_blocks,
-            )
-            .await;
-            return Ok(previous);
-        }
-        if stop.is_cancelled() {
+        let operation = self.eviction_id(&grant);
+        let previous = if previous.cas.state == ReclamationState::Prepared && !stop.is_cancelled() {
+            self.replay_replica_cache(&grant, cache.clone()).await?
+        } else {
+            previous
+        };
+        // A committed cache receipt can outlive its original process. Collect it
+        // before acquiring CAS locks or evaluating permission to remove new data.
+        acknowledge_eviction(cache.clone(), operation, previous.removed_cache_blocks).await;
+        if previous.cas.state.settled() || stop.is_cancelled() {
             return Ok(previous);
         }
         let expected = grant.manifest();
@@ -108,17 +108,42 @@ impl ManagementStore {
         if receipt.removed_cache_blocks > previous.removed_cache_blocks {
             #[cfg(test)]
             interrupt_at("after_commit");
-            acknowledge_eviction(
-                cache,
-                self.eviction_id(&grant),
-                receipt.removed_cache_blocks,
-            )
-            .await;
+            acknowledge_eviction(cache, operation, receipt.removed_cache_blocks).await;
         }
         if receipt.cas.state.settled() {
             self.notify_storage_changed().await?;
         }
         Ok(receipt)
+    }
+
+    async fn replay_replica_cache(&self, grant: &Grant, cache: Arc<FileCache>) -> Result<Receipt> {
+        let tx = self.begin().await?;
+        let result = async {
+            let mut receipt = self.current_replica(&tx, grant).await?;
+            if receipt.cas.state != ReclamationState::Prepared {
+                return Ok(receipt);
+            }
+            let manifest = grant.manifest();
+            let operation = self.eviction_id(grant);
+            let committed_blocks = receipt.removed_cache_blocks;
+            let retired = tokio::task::spawn_blocking(move || {
+                cache.replay_exact(&manifest, operation, committed_blocks)
+            })
+            .await?
+            .map_err(|error| match error {
+                CacheError::Busy => Error::Capacity,
+                CacheError::Closed => Error::Closed,
+                CacheError::Io(source) => Error::Io(source),
+                _ => Error::Evidence("cache eviction receipt could not be verified"),
+            })?;
+            if let Some(eviction) = retired {
+                receipt.record_cache_eviction(eviction);
+                record(&tx, &receipt).await?;
+            }
+            Ok(receipt)
+        }
+        .await;
+        store::finish(tx, result).await
     }
 
     async fn finish_replica(
@@ -159,11 +184,7 @@ impl ManagementStore {
                 if value.blocks != 0 {
                     interrupt_at("before_commit");
                 }
-                receipt.removed_cache_blocks += u64::from(value.blocks);
-                receipt.removed_cache_bytes += value.bytes;
-                receipt.cache_allocated_bytes += value.allocated_bytes;
-                receipt.externally_linked_cache_blocks += u64::from(value.externally_linked_blocks);
-                receipt.externally_linked_cache_bytes += value.externally_linked_bytes;
+                receipt.record_cache_eviction(value);
                 if !value.more {
                     let (removed, missing) = held.finish(stop).await?;
                     if missing {
@@ -300,6 +321,16 @@ impl ManagementStore {
             Err(JobError::Capacity) => Ok(Err(Keep::CoverageUnknown)),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+impl Receipt {
+    fn record_cache_eviction(&mut self, value: ExactEviction) {
+        self.removed_cache_blocks += u64::from(value.blocks);
+        self.removed_cache_bytes += value.bytes;
+        self.cache_allocated_bytes += value.allocated_bytes;
+        self.externally_linked_cache_blocks += u64::from(value.externally_linked_blocks);
+        self.externally_linked_cache_bytes += value.externally_linked_bytes;
     }
 }
 

@@ -113,24 +113,100 @@ async fn replica_cache_credits_survive_sigkill_on_both_sides_of_commit() {
             )
         };
         let record_bytes = manifest.size + 3 * 120;
-        if phase == "before_commit" {
+        let (final_blocks, final_bytes) = if phase == "before_commit" {
             assert_eq!(before.cas.state, ReclamationState::Prepared);
             assert_eq!(before.removed_cache_blocks, 0);
             assert_eq!(before.removed_cache_bytes, 0);
+            let scope = TrashScope::library_owner(WORKSPACE).unwrap().space();
+            let file_id = &grant.files.first().unwrap().id;
+            replica
+                .platform
+                .item_set_file_choice(&scope, file_id, Some("fixture-source"), true)
+                .await
+                .unwrap();
+
+            // A second authenticated peer can serve the selected local copy.
+            let (mirror, mirror_socket) = Authority::bind().await;
+            let mirror_listener = mirror.serve(&replica, mirror_socket);
+            let peer = ReadPeer::scoped(
+                mirror.client(),
+                peer_scope(),
+                replica.owner.identity().to_owned(),
+            )
+            .unwrap();
+            let reader = cache.open_remote(manifest.clone(), peer, 60).unwrap();
+            let read = reader
+                .read_at(0, 64, Priority::Foreground, CancellationToken::new())
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            assert_eq!(read.as_slice(), &[113; 64]);
+            drop(read);
+            reader.close().await.unwrap();
+            mirror_listener.close().await;
+            let recached = cache.snapshot().disk_bytes;
+            assert_eq!(recached, weft_core::files::CHUNK_SIZE as u64 + 120);
+            let recached_path = cache_path
+                .join("blocks")
+                .join(format!("{}-0000000000000000.block", manifest.hash));
+            let recached_inode = fs::metadata(&recached_path).unwrap().ino();
+
+            for attempt in 1..=2 {
+                let replayed = Box::pin(apply()).await.unwrap();
+                let queried = replica
+                    .management
+                    .store
+                    .replica_reclamation_receipt(&node_id, &grant.trash_id)
+                    .await
+                    .unwrap();
+                assert_eq!(replayed, queried);
+                assert_eq!(replayed.cas.state, ReclamationState::Prepared);
+                assert_eq!(replayed.cas.reason, Some(RetainedBecause::Selected));
+                assert_eq!(replayed.removed_cache_blocks, 3);
+                assert_eq!(replayed.removed_cache_bytes, record_bytes);
+                assert_eq!(replayed.externally_linked_cache_blocks, 1);
+                assert_eq!(
+                    replayed.externally_linked_cache_bytes,
+                    linked.blocks() * 512
+                );
+                assert!(replayed.cache_allocated_bytes > 0);
+                assert!(!journal.exists());
+                assert_eq!(cache.snapshot().disk_bytes, recached);
+                assert_eq!(fs::metadata(&recached_path).unwrap().ino(), recached_inode);
+                assert_body(&replica, &manifest).await;
+                println!(
+                    "REPLICA_CACHE_SELECTED retry={attempt} recached_bytes={recached} recorded_blocks={} recorded_bytes={} linked_blocks={} linked_bytes={} evidence_records=0 cas_bytes={}",
+                    queried.removed_cache_blocks,
+                    queried.removed_cache_bytes,
+                    queried.externally_linked_cache_blocks,
+                    queried.externally_linked_cache_bytes,
+                    manifest.size
+                );
+            }
+
+            replica
+                .platform
+                .item_set_file_choice(&scope, file_id, None, false)
+                .await
+                .unwrap();
             let pin = cache.pin(&manifest).unwrap();
-            let replayed = Box::pin(apply()).await.unwrap();
-            assert_eq!(replayed.cas.state, ReclamationState::Prepared);
-            assert_eq!(replayed.removed_cache_bytes, record_bytes);
+            let pinned = Box::pin(apply()).await.unwrap();
+            assert_eq!(pinned.cas.state, ReclamationState::Prepared);
+            assert_eq!(pinned.cas.reason, Some(RetainedBecause::Busy));
+            assert_eq!(pinned.removed_cache_bytes, record_bytes);
             assert_body(&replica, &manifest).await;
             drop(pin);
+            (4, record_bytes + recached)
         } else {
             assert_eq!(before.cas.state, ReclamationState::Released);
             assert_eq!(before.removed_cache_bytes, record_bytes);
-        }
+            (3, record_bytes)
+        };
         let settled = Box::pin(apply()).await.unwrap();
         assert_eq!(settled.cas.state, ReclamationState::Released);
-        assert_eq!(settled.removed_cache_blocks, 3);
-        assert_eq!(settled.removed_cache_bytes, record_bytes);
+        assert_eq!(settled.removed_cache_blocks, final_blocks);
+        assert_eq!(settled.removed_cache_bytes, final_bytes);
         assert_eq!(settled.externally_linked_cache_blocks, 1);
         assert_eq!(settled.externally_linked_cache_bytes, linked.blocks() * 512);
         assert!(settled.cache_allocated_bytes > 0);
