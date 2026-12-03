@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 url = "2"
-weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "da6ce382a436db330fa0a8d02de63ffc785c9099", optional = true }
+weft-route-client = { git = "https://github.com/EverglowStudio/weft.git", rev = "1a1a79f95e96aed0cf83af12257b621ac9fd72e4", optional = true }
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "da6ce382a436db330fa0a8d02de63ffc785c9099" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "1a1a79f95e96aed0cf83af12257b621ac9fd72e4" }
