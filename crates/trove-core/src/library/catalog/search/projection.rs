@@ -588,7 +588,12 @@ impl Labels {
         }
         for relations in [&self.aliases, &self.profiles] {
             for peer in relations.get(&item.id).into_iter().flatten() {
-                self.labels(doc, SearchField::Alias, &peer.item, &[peer.item.id.clone()]);
+                self.labels(
+                    doc,
+                    SearchField::Alias,
+                    &peer.item,
+                    std::slice::from_ref(&peer.item.id),
+                );
             }
         }
         for (field, links, aliases) in [
@@ -596,7 +601,7 @@ impl Labels {
             (SearchField::Tag, &self.tags, &self.aliases),
         ] {
             for peer in links.get(&item.id).into_iter().flatten() {
-                self.labels(doc, field, &peer.item, &[peer.item.id.clone()]);
+                self.labels(doc, field, &peer.item, std::slice::from_ref(&peer.item.id));
                 for alias in aliases.get(&peer.item.id).into_iter().flatten() {
                     self.labels(
                         doc,

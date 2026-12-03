@@ -426,7 +426,6 @@ async fn page(
             authorized.as_ref(),
             counted_literal,
             &last,
-            HIT_BATCH,
         )
         .await?;
         if documents.is_empty() {

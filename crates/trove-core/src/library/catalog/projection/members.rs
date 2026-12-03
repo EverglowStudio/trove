@@ -169,9 +169,13 @@ impl Catalog<'_> {
             artifact,
             file,
             &public.media.name,
-            provider,
+            Assertion {
+                source: provider.into(),
+                confirmed: false,
+                role: None,
+                properties: binding_names,
+            },
             &binding,
-            binding_names,
             mutations,
         )
         .await
@@ -182,9 +186,8 @@ impl Catalog<'_> {
         artifact: ItemRef,
         file: &Item,
         name: &str,
-        provider: &str,
+        assertion: Assertion,
         binding: &Facts,
-        properties: ItemProperties,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
         if let ItemRef::Id(parent) = &artifact {
@@ -227,7 +230,7 @@ impl Catalog<'_> {
                             name: name.into(),
                         });
                     }
-                    let mut properties = properties;
+                    let mut properties = assertion.properties;
                     properties.extend(facts::fact_properties(binding)?);
                     let changes: Vec<_> = properties
                         .into_iter()
@@ -258,12 +261,7 @@ impl Catalog<'_> {
             ARTIFACT_FILE_RELATION.into(),
             artifact,
             ItemRef::Id(file.summary.id.clone()),
-            Assertion {
-                source: provider.into(),
-                confirmed: false,
-                role: None,
-                properties,
-            },
+            assertion,
             binding,
         )?;
         if let ItemMutation::Link { name: label, .. } = &mut assertion {

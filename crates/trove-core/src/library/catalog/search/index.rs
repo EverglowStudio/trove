@@ -1,5 +1,5 @@
 use super::{
-    Rank, item_error,
+    HIT_BATCH, Rank, item_error,
     projection::{self, Document, INPUT_BATCH},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -830,7 +830,6 @@ pub(super) async fn candidates(
     authorized: Option<&BTreeSet<String>>,
     counted_literal: Option<&str>,
     after: &str,
-    limit: usize,
 ) -> Result<Vec<Document>, ConnectError> {
     if authorized.is_some_and(BTreeSet::is_empty) {
         return Ok(Vec::new());
@@ -845,7 +844,7 @@ pub(super) async fn candidates(
             .and_where(Expr::col("token").eq(key))
             .and_where(Expr::col("item_id").gt(after))
             .order_by("item_id", Order::Asc)
-            .limit(limit as u64);
+            .limit(HIT_BATCH as u64);
         if let Some(ids) = authorized {
             seek.and_where(Expr::col("item_id").is_in(ids));
         }
@@ -875,7 +874,7 @@ pub(super) async fn candidates(
         .distinct()
         .from_subquery(postings, "posting_runs")
         .order_by("item_id", Order::Asc)
-        .limit(limit as u64)
+        .limit(HIT_BATCH as u64)
         .to_owned();
     let stmt = Query::select()
         .column("body")
