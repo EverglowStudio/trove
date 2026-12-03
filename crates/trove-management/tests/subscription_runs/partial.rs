@@ -407,13 +407,14 @@ async fn two_members_project_while_a_third_target_is_still_reading() {
             assert!(target.publication.is_none() && !target.projected);
         }
         assert_eq!(jobs.query(&job).await.unwrap().state(), JobState::Running);
-        (member, receipt.object.item_id)
+        (member, receipt.object.item_id, file.hash)
     };
-    let first = verify(FIRST, CONTENT, &[MIDDLE, LAST]).await;
+    let (first_member, first_file, first_hash) = verify(FIRST, CONTENT, &[MIDDLE, LAST]).await;
     gates.remove(&b'm').unwrap().write_u8(b'+').await.unwrap();
-    let second = verify(MIDDLE, MIDDLE_CONTENT, &[LAST]).await;
-    assert_ne!(first.0, second.0);
-    assert_ne!(first.1, second.1);
+    let (second_member, second_file, second_hash) = verify(MIDDLE, MIDDLE_CONTENT, &[LAST]).await;
+    assert_ne!(first_member, second_member);
+    assert_ne!(first_file, second_file);
+    assert_ne!(first_hash, second_hash);
     gates.remove(&b'l').unwrap().write_u8(b'+').await.unwrap();
     until(async || {
         h.management
@@ -425,7 +426,9 @@ async fn two_members_project_while_a_third_target_is_still_reading() {
             .unwrap()
             .runs
             .into_iter()
-            .find(|run| run.state == "completed" && run.published == 3)
+            .find(|run| {
+                run.command_id == job.command_id && run.state == "completed" && run.published == 3
+            })
     })
     .await;
     assert!(h.finish().await.is_none());
