@@ -115,6 +115,18 @@ struct Cursor {
     rank: Rank,
 }
 
+#[derive(Clone, Copy)]
+struct DirectoryScope<'a> {
+    root: &'a str,
+    depth: ItemQueryDepth,
+}
+
+struct SearchEvidence<'a> {
+    items: BTreeSet<String>,
+    directory: Option<DirectoryScope<'a>>,
+    name_parents: Option<BTreeSet<String>>,
+}
+
 fn cursor_error() -> ConnectError {
     ConnectError::invalid_argument("invalid catalog search cursor")
 }
@@ -491,14 +503,14 @@ async fn page(
     })
 }
 
-async fn evidence(
+async fn evidence<'a>(
     store: &Store,
     space: &ItemSpaceKey,
     version: &ItemReadVersion,
-    scope: &ItemQueryScope,
+    scope: &'a ItemQueryScope,
     documents: &[Document],
     admitted: &BTreeSet<String>,
-) -> Result<Option<BTreeSet<String>>, ConnectError> {
+) -> Result<Option<SearchEvidence<'a>>, ConnectError> {
     let ItemQueryScope::Reachable {
         root,
         relation,
@@ -509,26 +521,67 @@ async fn evidence(
     else {
         return Ok(None);
     };
-    let ids: BTreeSet<_> = documents
-        .iter()
-        .filter(|doc| admitted.contains(&doc.item_id))
+    let documents = || {
+        documents
+            .iter()
+            .filter(|doc| admitted.contains(&doc.item_id))
+    };
+    let ids: BTreeSet<_> = documents()
         .flat_map(Document::dependencies)
         .cloned()
         .collect();
+    let reachable = |depth| ItemQueryScope::Reachable {
+        root: root.clone(),
+        relation: relation.clone(),
+        direction: *direction,
+        depth,
+        include_self: true,
+    };
     let visible = allowed(
         store,
         space,
         version,
-        ItemQueryScope::Reachable {
-            root: root.clone(),
-            relation: relation.clone(),
-            direction: *direction,
-            depth: *depth,
-            include_self: true,
-        },
+        reachable(*depth),
         ItemPredicate::default(),
         ids.into_iter().collect(),
     )
     .await?;
-    Ok(Some(visible))
+    let directory = (relation == DIRECTORY_RELATION
+        && *direction == ItemRelationDirection::Outgoing)
+        .then_some(DirectoryScope {
+            root,
+            depth: *depth,
+        });
+    let name_parents = if let Some(DirectoryScope {
+        depth: ItemQueryDepth::UpTo { hops },
+        ..
+    }) = directory
+    {
+        // A placement at the boundary needs one more hop than its parent.
+        let parents = documents()
+            .flat_map(Document::directory_name_parents)
+            .filter(|id| visible.contains(*id))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        Some(if let Some(hops) = hops.checked_sub(1) {
+            allowed(
+                store,
+                space,
+                version,
+                reachable(ItemQueryDepth::UpTo { hops }),
+                ItemPredicate::default(),
+                parents.into_iter().collect(),
+            )
+            .await?
+        } else {
+            BTreeSet::new()
+        })
+    } else {
+        None
+    };
+    Ok(Some(SearchEvidence {
+        items: visible,
+        directory,
+        name_parents,
+    }))
 }

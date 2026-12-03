@@ -15,6 +15,8 @@ use weft_storage::{
     },
 };
 
+mod scoped_paths;
+
 const SPACE: &str = "catalog-search-contract";
 const HASH: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
 
@@ -860,8 +862,13 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
         )
         .await
         .unwrap();
+    let scoped = Library::local(owner.clone(), scoped_paths::SPACE);
+    let placements = scoped_paths::verify(&scoped).await;
     owner.close().await.unwrap();
     let started = Instant::now();
+    #[cfg(not(target_arch = "wasm32"))]
+    let reopened = Owner::open_existing(database).await.unwrap();
+    #[cfg(target_arch = "wasm32")]
     let reopened = Owner::open(database).await.unwrap();
     let library = Library::local(reopened.clone(), SPACE);
     let after = library.catalog().search(request("隐去目击")).await.unwrap();
@@ -878,6 +885,8 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
         fixture.items["mountain"]
     );
     let reopened_ms = elapsed(started);
+    let scoped = Library::local(reopened.clone(), scoped_paths::SPACE);
+    scoped_paths::verify_current(&scoped, &placements).await;
     let (indexed_documents, index_payload_bytes) = index_metrics(&reopened).await;
     let ranked = Library::local(reopened.clone(), "catalog-search-ranked-literals");
     verify_ranked_literals(&ranked).await;
@@ -904,6 +913,8 @@ pub async fn reopen_in_worker(database: &str) -> bool {
     let library = Library::local(owner.clone(), SPACE);
     let page = library.catalog().search(request("断点高地")).await.unwrap();
     let found = page.total == 1 && page.hits[0].title == "断点高地";
+    let scoped = Library::local(owner.clone(), scoped_paths::SPACE);
+    scoped_paths::verify_in_new_worker(&scoped).await;
     owner.close().await.unwrap();
     found
 }

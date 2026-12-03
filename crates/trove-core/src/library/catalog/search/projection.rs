@@ -1,5 +1,5 @@
 use super::{
-    Rank, SearchField, SearchHit, SearchKind, item_error,
+    Rank, SearchEvidence, SearchField, SearchHit, SearchKind, item_error,
     text::{QueryText, SearchText},
 };
 use crate::library::catalog::{
@@ -22,8 +22,18 @@ const SOURCE_PATH: &str = "file-store:source_path";
 const PATH_BLOB: &str = "file-store:path_blob";
 const MAX_FIELD_CHARS: usize = 1024;
 const MAX_PATH_DEPTH: usize = 256;
-const MAX_PATHS_PER_ITEM: usize = 128;
 pub(super) const INPUT_BATCH: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DirectoryField {
+    Name,
+    Path { library_root: bool },
+}
+
+fn field_value(value: &str) -> String {
+    value.trim().chars().take(MAX_FIELD_CHARS).collect()
+}
 
 #[derive(Serialize, Deserialize)]
 struct Field {
@@ -31,6 +41,70 @@ struct Field {
     value: String,
     text: SearchText,
     evidence: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<DirectoryField>,
+}
+
+impl Field {
+    fn new(
+        kind: SearchField,
+        value: String,
+        evidence: &[String],
+        directory: Option<DirectoryField>,
+    ) -> Self {
+        Self {
+            kind,
+            text: SearchText::new(&value),
+            value,
+            evidence: evidence.to_vec(),
+            directory,
+        }
+    }
+
+    fn visible_in_library(&self) -> bool {
+        self.directory
+            != Some(DirectoryField::Path {
+                library_root: false,
+            })
+    }
+
+    fn visible(&self, item_id: &str, evidence: Option<&SearchEvidence<'_>>) -> bool {
+        if evidence.is_some_and(|scope| !self.evidence.iter().all(|id| scope.items.contains(id))) {
+            return false;
+        }
+        let Some((scope, directory)) =
+            evidence.and_then(|scope| scope.directory.map(|dir| (scope, dir)))
+        else {
+            return self.visible_in_library();
+        };
+        match self.directory {
+            Some(DirectoryField::Name) => {
+                item_id != directory.root
+                    && scope
+                        .name_parents
+                        .as_ref()
+                        .is_none_or(|parents| self.evidence.iter().all(|id| parents.contains(id)))
+            }
+            Some(DirectoryField::Path { .. }) => {
+                self.evidence.last().map(String::as_str) == Some(directory.root)
+                    && match directory.depth {
+                        ItemQueryDepth::All => true,
+                        ItemQueryDepth::UpTo { hops } => self.evidence.len() <= hops as usize,
+                    }
+            }
+            None => true,
+        }
+    }
+
+    fn shares_title_evidence(&self, candidate: &Self) -> bool {
+        if matches!(self.directory, Some(DirectoryField::Path { .. }))
+            && candidate.directory == Some(DirectoryField::Name)
+        {
+            return self.evidence.first() == candidate.evidence.first()
+                && self.value.rsplit('/').next() == Some(candidate.value.as_str());
+        }
+        self.evidence == candidate.evidence
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,7 +116,7 @@ pub(super) struct Document {
 
 impl Document {
     fn push(&mut self, kind: SearchField, value: &str, evidence: &[String]) {
-        let value: String = value.trim().chars().take(MAX_FIELD_CHARS).collect();
+        let value = field_value(value);
         if value.is_empty()
             || self.fields.iter().any(|field| {
                 field.kind == kind && field.value == value && field.evidence == evidence
@@ -50,12 +124,7 @@ impl Document {
         {
             return;
         }
-        self.fields.push(Field {
-            kind,
-            text: SearchText::new(&value),
-            value,
-            evidence: evidence.to_vec(),
-        });
+        self.fields.push(Field::new(kind, value, evidence, None));
     }
 
     pub fn keys(&self) -> BTreeSet<String> {
@@ -68,7 +137,11 @@ impl Document {
 
     pub fn literal_priorities(&self) -> BTreeMap<String, i32> {
         let mut priorities = BTreeMap::<String, i32>::new();
-        for field in &self.fields {
+        for field in self
+            .fields
+            .iter()
+            .filter(|field| field.visible_in_library())
+        {
             field
                 .text
                 .literals(field.kind != SearchField::Summary, |term, matched| {
@@ -85,7 +158,7 @@ impl Document {
             for field in self
                 .fields
                 .iter()
-                .filter(|field| field.kind != SearchField::Summary)
+                .filter(|field| field.visible_in_library() && field.kind != SearchField::Summary)
             {
                 if let Some(matched) = field.text.literal_match(term) {
                     *priority = (*priority).min(Rank::priority(matched, field.kind));
@@ -99,14 +172,19 @@ impl Document {
         self.fields.iter().flat_map(|field| &field.evidence)
     }
 
+    pub fn directory_name_parents(&self) -> impl Iterator<Item = &String> {
+        self.fields
+            .iter()
+            .filter(|field| field.directory == Some(DirectoryField::Name))
+            .flat_map(|field| &field.evidence)
+    }
+
     pub fn hit(
         &self,
         query: &QueryText,
-        visible: Option<&BTreeSet<String>>,
+        evidence: Option<&SearchEvidence<'_>>,
     ) -> Option<(Rank, SearchHit)> {
-        let allowed = |field: &Field| {
-            visible.is_none_or(|ids| field.evidence.iter().all(|id| ids.contains(id)))
-        };
+        let allowed = |field: &Field| field.visible(&self.item_id, evidence);
         let (rank, field) = self
             .fields
             .iter()
@@ -131,7 +209,7 @@ impl Document {
             })
             .min_by_key(|candidate| {
                 (
-                    candidate.evidence != field.evidence,
+                    !field.shares_title_evidence(candidate),
                     candidate.kind,
                     &candidate.value,
                 )
@@ -625,51 +703,65 @@ impl Occurrences {
     }
 }
 
-fn directory_fields(doc: &mut Document, parents: &Relations, id: &str) -> Result<(), ConnectError> {
-    let mut pending: Vec<_> = parents
-        .get(id)
-        .into_iter()
-        .flatten()
-        .map(|edge| {
-            let name = edge.edge.name.clone();
-            let evidence = vec![edge.item.id.clone()];
-            doc.push(
-                if doc.kind == SearchKind::File {
-                    SearchField::FileName
-                } else {
-                    SearchField::Alias
-                },
-                &name,
-                &evidence,
-            );
-            (name, evidence)
-        })
-        .collect();
-    let mut paths = 0;
-    while let Some((path, evidence)) = pending.pop() {
-        let top = evidence.last().expect("directory path has a parent");
-        if let Some(ancestors) = parents.get(top) {
-            for ancestor in ancestors {
-                if ancestor.item.id == id || evidence.contains(&ancestor.item.id) {
-                    continue;
-                }
-                let mut evidence = evidence.clone();
-                evidence.push(ancestor.item.id.clone());
-                pending.push((format!("{}/{path}", ancestor.edge.name), evidence));
-            }
-        } else if valid_path(&path) {
-            // The root's title names the library container. The relative path
-            // starts at its child edge; the root is still part of the proof.
-            doc.push(SearchField::RelativePath, &path, &evidence);
-            paths += 1;
-        }
-        if paths + pending.len() > MAX_PATHS_PER_ITEM {
-            return Err(ConnectError::resource_exhausted(
-                "too many catalog directory paths",
+fn directory_fields(doc: &mut Document, parents: &Relations, id: &str) {
+    let incoming = |child: &str| parents.get(child).map(Vec::as_slice).unwrap_or_default();
+    let name_field = if doc.kind == SearchKind::File {
+        SearchField::FileName
+    } else {
+        SearchField::Alias
+    };
+    for edge in incoming(id) {
+        let name = field_value(&edge.edge.name);
+        if !name.is_empty() {
+            doc.fields.push(Field::new(
+                name_field,
+                name,
+                std::slice::from_ref(&edge.item.id),
+                Some(DirectoryField::Name),
             ));
         }
     }
-    Ok(())
+
+    // Each directory can be a browse root. Keep the suffix from that root
+    // and the exact chain of live parents that supplies its components.
+    // The adjacency reader pages through wide branches. Depth-first iteration
+    // retains only one path and one iterator per level.
+    let mut pending = vec![incoming(id).iter()];
+    let mut evidence = Vec::new();
+    let mut components = Vec::new();
+    while let Some(edges) = pending.last_mut() {
+        let Some(edge) = edges.next() else {
+            pending.pop();
+            evidence.pop();
+            components.pop();
+            continue;
+        };
+        if edge.item.id == id || evidence.contains(&edge.item.id) {
+            continue;
+        }
+        evidence.push(edge.item.id.clone());
+        components.push(edge.edge.name.as_str());
+        let ancestors = incoming(&edge.item.id);
+        let library_root = ancestors.is_empty();
+        // The direct name already indexes a single-component placement.
+        if components.len() > 1 {
+            let path = components
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/");
+            if valid_path(&path) {
+                doc.fields.push(Field::new(
+                    SearchField::RelativePath,
+                    field_value(&path),
+                    &evidence,
+                    Some(DirectoryField::Path { library_root }),
+                ));
+            }
+        }
+        pending.push(ancestors.iter());
+    }
 }
 
 pub(super) async fn documents(
@@ -713,7 +805,7 @@ pub(super) async fn documents(
         } else {
             labels.apply(&mut doc, item);
         }
-        directory_fields(&mut doc, &paths, &item.id)?;
+        directory_fields(&mut doc, &paths, &item.id);
         if !doc.fields.is_empty() {
             documents.push(doc);
         }
