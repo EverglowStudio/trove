@@ -36,7 +36,8 @@ pub(super) struct State {
     format: i32,
     incarnation: String,
     pub version: ItemReadVersion,
-    /// A durable rebuild cursor. None is a complete, visible generation.
+    /// A durable scan cursor or the finished-scan marker during catch-up.
+    /// None is a complete, visible generation.
     building_after: Option<String>,
 }
 
@@ -608,13 +609,14 @@ pub(super) async fn synchronize(
         write(store, space, Some(&prior), &next, Some(&[]), Vec::new()).await?;
         return Ok(next);
     }
-    let delta = store
-        .item_change_summary(space, &prior.version, &latest)
+    let Some(changes) = store
+        .item_change_summary_page(space, &prior.version, &latest)
         .await
-        .map_err(item_error)?;
-    let ItemChangeDelta::Summary(delta) = delta else {
+        .map_err(item_error)?
+    else {
         return begin_rebuild(store, space, latest, Some(&prior)).await;
     };
+    let delta = changes.summary;
     if delta.definitions_changed {
         return begin_rebuild(store, space, latest, Some(&prior)).await;
     }
@@ -644,9 +646,11 @@ pub(super) async fn synchronize(
             .await?,
         );
     }
+    // Documents come from the checked live graph. Publish the generation only
+    // after every change through that graph version has been covered.
     let next = State {
-        version: latest,
-        building_after: None,
+        building_after: (changes.through != latest).then(|| FINISHED_SCAN.to_owned()),
+        version: changes.through,
         ..prior.clone()
     };
     write(
@@ -899,43 +903,55 @@ mod tests {
         },
     };
     use std::sync::Arc;
-    use weft_core::service::Owner;
+    use weft_core::{ErrorCode, service::Owner};
+
+    async fn advance(owner: &Owner, library: &Library) -> State {
+        let space = library.space();
+        owner
+            .storage(move |store| Box::pin(async move { synchronize(store, &space, false).await }))
+            .await
+            .unwrap()
+    }
+
+    fn work(id: impl Into<String>, title: impl Into<String>) -> ItemMutation {
+        crate::library::catalog::record_mutation(
+            id.into(),
+            Record {
+                title: title.into(),
+                type_id: WORK_TYPE.into(),
+                external_id: None,
+                properties: Default::default(),
+            },
+        )
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn an_interrupted_build_repairs_rows_behind_the_cursor_after_reopen() {
+        if let Ok(database) = std::env::var("TROVE_SEARCH_REOPEN_DATABASE") {
+            assert_reopened_build(
+                &database,
+                &std::env::var("TROVE_SEARCH_REOPEN_INCARNATION").unwrap(),
+                &std::env::var("TROVE_SEARCH_REOPEN_ITEM").unwrap(),
+            )
+            .await;
+            println!("search rebuild resumed in a new process");
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let database = format!("sqlite:{}", temp.path().join("search.sqlite").display());
         let owner = Owner::open(&database).await.unwrap();
         let library = Library::local(owner.clone(), "search-rebuild-checkpoint");
         library.catalog().initialize().await.unwrap();
         let mutations = (0..(INPUT_BATCH * BUILD_PAGES_PER_TURN + 32))
-            .map(|i| {
-                crate::library::catalog::record_mutation(
-                    format!("work-{i}"),
-                    Record {
-                        title: if i == 0 {
-                            "候选旧名".into()
-                        } else {
-                            format!("索引样本作业 {i}")
-                        },
-                        type_id: WORK_TYPE.into(),
-                        external_id: None,
-                        properties: Default::default(),
-                    },
-                )
-                .unwrap()
-            })
+            .map(|i| work(format!("work-{i}"), format!("索引样本作业 {i}")))
             .collect();
         let result = library
             .apply("search-build-input".into(), None, mutations)
             .await
             .unwrap();
         let touched = result.created_items.values().min().unwrap().clone();
-        let space = library.space();
-        let first = owner
-            .storage(move |store| Box::pin(async move { synchronize(store, &space, false).await }))
-            .await
-            .unwrap();
+        let first = advance(&owner, &library).await;
         assert!(!first.ready());
         assert!(
             first
@@ -943,22 +959,64 @@ mod tests {
                 .as_ref()
                 .is_some_and(|after| !after.is_empty() && after != FINISHED_SCAN)
         );
-        library
-            .apply(
-                "search-mid-build-edit".into(),
-                None,
-                vec![ItemMutation::SetTitle {
-                    item: ItemRef::Id(touched.clone()),
-                    title: "断点后的唯一名称".into(),
-                }],
-            )
-            .await
-            .unwrap();
+        for number in 0..258 {
+            library
+                .apply(
+                    format!("search-mid-build-edit-{number}"),
+                    None,
+                    vec![ItemMutation::SetTitle {
+                        item: ItemRef::Id(touched.clone()),
+                        title: format!("断点后的唯一名称 {number}"),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
         owner.close().await.unwrap();
         let owner = Owner::open(&database).await.unwrap();
         let library = Library::local(Arc::clone(&owner), "search-rebuild-checkpoint");
+        let scanned = advance(&owner, &library).await;
+        assert_eq!(scanned.building_after.as_deref(), Some(FINISHED_SCAN));
+        assert_eq!(scanned.incarnation, first.incarnation);
+        let catching_up = advance(&owner, &library).await;
+        assert_eq!(
+            catching_up.version.change_head,
+            first.version.change_head + 256
+        );
+        assert_eq!(catching_up.building_after.as_deref(), Some(FINISHED_SCAN));
+        assert_eq!(catching_up.incarnation, first.incarnation);
+        owner.close().await.unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--nocapture",
+                "an_interrupted_build_repairs_rows_behind_the_cursor_after_reopen",
+            ])
+            .env("TROVE_SEARCH_REOPEN_DATABASE", &database)
+            .env("TROVE_SEARCH_REOPEN_INCARNATION", &catching_up.incarnation)
+            .env("TROVE_SEARCH_REOPEN_ITEM", &touched)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("search rebuild resumed in a new process"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn assert_reopened_build(database: &str, incarnation: &str, touched: &str) {
+        let owner = Owner::open(database).await.unwrap();
+        let library = Library::local(Arc::clone(&owner), "search-rebuild-checkpoint");
+        let space = library.space();
+        let checkpoint = owner
+            .storage(move |store| Box::pin(async move { state(store, &space).await }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.rebuild_id(), incarnation);
+        assert_eq!(checkpoint.building_after.as_deref(), Some(FINISHED_SCAN));
         let query = SearchRequest {
-            text: "断点后的唯一名称".into(),
+            text: "断点后的唯一名称 257".into(),
             scope: ItemQueryScope::All,
             predicate: ItemPredicate::default(),
             after: String::new(),
@@ -967,17 +1025,296 @@ mod tests {
         let result: SearchPage = library.catalog().search(query.clone()).await.unwrap();
         assert_eq!(result.total, 1);
         assert_eq!(result.hits[0].item_id, touched);
-        let space = library.space();
-        let final_state = owner
-            .storage(move |store| Box::pin(async move { state(store, &space).await }))
-            .await
-            .unwrap()
-            .unwrap();
+        let final_state = advance(&owner, &library).await;
         assert!(final_state.ready());
-        assert_eq!(first.rebuild_id(), final_state.rebuild_id());
-        assert!(final_state.version.change_head > first.version.change_head);
+        assert_eq!(final_state.rebuild_id(), incarnation);
+        assert_eq!(
+            final_state.version.change_head,
+            checkpoint.version.change_head + 2
+        );
         library.catalog().rebuild_search().await.unwrap();
         assert_eq!(library.catalog().search(query).await.unwrap(), result);
         owner.close().await.unwrap();
+    }
+
+    async fn a_large_gap_keeps_the_index_and_invalidates_the_old_cursor(database: &str) {
+        let owner = Owner::open(database).await.unwrap();
+        let library = Library::local(Arc::clone(&owner), "search-catchup-ready");
+        library.catalog().initialize().await.unwrap();
+        let directory_member = |id: &str| ItemMutation::Link {
+            temp_id: format!("scope-{id}"),
+            parent: ItemRef::Temp("scope".into()),
+            child: ItemRef::Temp(id.into()),
+            relation: DIRECTORY_RELATION.into(),
+            name: id.into(),
+            types: Vec::new(),
+            order: ItemOrderTarget::End,
+            properties: Default::default(),
+        };
+        let seeded = library
+            .apply(
+                "search-catchup-ready-seed".into(),
+                None,
+                vec![
+                    work("first", "巡航材料 甲"),
+                    work("second", "巡航材料 乙"),
+                    ItemMutation::Create {
+                        temp_id: "scope".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![DIRECTORY_TYPE.into()],
+                        title: "授权目录".into(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    directory_member("first"),
+                    directory_member("second"),
+                ],
+            )
+            .await
+            .unwrap();
+        let first = seeded.created_items["first"].clone();
+        let second = seeded.created_items["second"].clone();
+        let request = SearchRequest {
+            text: "巡航材料".into(),
+            scope: ItemQueryScope::Reachable {
+                root: seeded.created_items["scope"].clone(),
+                relation: DIRECTORY_RELATION.into(),
+                direction: ItemRelationDirection::Outgoing,
+                depth: ItemQueryDepth::All,
+                include_self: false,
+            },
+            predicate: Default::default(),
+            after: String::new(),
+            limit: 1,
+        };
+        let old_page = library.catalog().search(request.clone()).await.unwrap();
+        assert_eq!(old_page.total, 2);
+        let old_cursor = old_page.next.unwrap();
+        let original = advance(&owner, &library).await;
+        assert!(original.ready());
+        for number in 0..258 {
+            let item = if number < 256 { &first } else { &second };
+            let mut mutations = vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(item.clone()),
+                title: format!("巡航材料 {number}"),
+            }];
+            if number == 257 {
+                mutations.push(ItemMutation::Unlink {
+                    edge_id: seeded.created_edges["scope-first"].clone(),
+                });
+            }
+            library
+                .apply(format!("search-ready-edit-{number}"), None, mutations)
+                .await
+                .unwrap();
+        }
+        let partial = advance(&owner, &library).await;
+        assert_eq!(
+            partial.version.change_head,
+            original.version.change_head + 256
+        );
+        assert_eq!(partial.building_after.as_deref(), Some(FINISHED_SCAN));
+        assert_eq!(partial.incarnation, original.incarnation);
+        library
+            .apply(
+                "search-ready-edit-during-catchup".into(),
+                None,
+                vec![ItemMutation::SetTitle {
+                    item: ItemRef::Id(second.clone()),
+                    title: "巡航材料 重开".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        owner.close().await.unwrap();
+
+        let owner = Owner::open(database).await.unwrap();
+        let library = Library::local(Arc::clone(&owner), "search-catchup-ready");
+        let error = library
+            .catalog()
+            .search(SearchRequest {
+                after: old_cursor,
+                ..request.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Aborted);
+        let restricted = library.catalog().search(request).await.unwrap();
+        assert_eq!(restricted.total, 1);
+        assert_eq!(restricted.hits[0].item_id, second);
+        assert_eq!(restricted.hits[0].title, "巡航材料 重开");
+        let complete = advance(&owner, &library).await;
+        assert!(complete.ready());
+        assert_eq!(
+            complete.version.change_head,
+            original.version.change_head + 259
+        );
+        assert_eq!(complete.incarnation, original.incarnation);
+
+        let temporary_works = MAX_CHANGE_SUMMARY_IDS + 1;
+        for start in (0..temporary_works).step_by(32) {
+            library
+                .apply(
+                    format!("search-catchup-work-window-{start}"),
+                    None,
+                    (start..temporary_works.min(start + 32))
+                        .map(|number| work(format!("sample-{number}"), "条目分批"))
+                        .collect(),
+                )
+                .await
+                .unwrap();
+        }
+        let partial = advance(&owner, &library).await;
+        assert_eq!(partial.building_after.as_deref(), Some(FINISHED_SCAN));
+        assert_eq!(partial.incarnation, original.incarnation);
+        let split_request = SearchRequest {
+            text: "条目分批".into(),
+            scope: ItemQueryScope::All,
+            predicate: Default::default(),
+            after: String::new(),
+            limit: 20,
+        };
+        let page = library
+            .catalog()
+            .search(split_request.clone())
+            .await
+            .unwrap();
+        assert_eq!(page.total, temporary_works as u64);
+        assert_eq!(
+            advance(&owner, &library).await.incarnation,
+            original.incarnation
+        );
+
+        library
+            .apply(
+                "search-catchup-oversized-summary".into(),
+                None,
+                (0..temporary_works)
+                    .map(|number| work(format!("bulk-{number}"), "单批新增"))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let rebuilt = advance(&owner, &library).await;
+        assert_ne!(rebuilt.incarnation, original.incarnation);
+        assert_eq!(rebuilt.building_after.as_deref(), Some(""));
+        assert_eq!(
+            library
+                .catalog()
+                .search(split_request.clone())
+                .await
+                .unwrap()
+                .total,
+            temporary_works as u64
+        );
+
+        library
+            .apply(
+                "search-catchup-definition-change".into(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "catchup-property-definition".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![PROPERTY_SCHEMA_TYPE.into()],
+                    title: "catchup property definition".into(),
+                    properties: ItemProperties::from([(
+                        SCHEMA_DEFINITION_PROPERTY.into(),
+                        serde_json::to_value(ItemPropertyDefinition {
+                            name: "test:search-catchup".into(),
+                            value_index: true,
+                            value_type: ItemSchemaValueType::Any,
+                            cardinality: ItemSchemaCardinality::One,
+                            ref_types: Vec::new(),
+                        })
+                        .unwrap(),
+                    )]),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let redefined = advance(&owner, &library).await;
+        assert_ne!(redefined.incarnation, rebuilt.incarnation);
+        assert_eq!(redefined.building_after.as_deref(), Some(""));
+        assert_eq!(
+            library.catalog().search(split_request).await.unwrap().total,
+            temporary_works as u64
+        );
+
+        let prior = advance(&owner, &library).await;
+        for number in 0..3 {
+            library
+                .apply(
+                    format!("search-catchup-missing-summary-{number}"),
+                    None,
+                    vec![ItemMutation::SetTitle {
+                        item: ItemRef::Id(second.clone()),
+                        title: format!("缺失摘要测试 {number}"),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let space = library.space();
+        let missing_head = prior.version.change_head as i64 + 2;
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    let erase = Query::update()
+                        .table("weft_item_operation")
+                        .value("change_summary", Expr::val(Option::<Vec<u8>>::None))
+                        .and_where(Expr::col("app_id").eq(&space.app_id))
+                        .and_where(Expr::col("workspace_id").eq(&space.workspace_id))
+                        .and_where(Expr::col("change_sequence").eq(missing_head))
+                        .to_owned();
+                    let affected = db!(store.connection().execute(&erase))
+                        .map_err(database_error)?
+                        .rows_affected();
+                    assert_eq!(affected, 1);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        let prefix = advance(&owner, &library).await;
+        assert_eq!(prefix.version.change_head, prior.version.change_head + 1);
+        assert_eq!(prefix.building_after.as_deref(), Some(FINISHED_SCAN));
+        assert_eq!(prefix.incarnation, prior.incarnation);
+        let rebuilt = advance(&owner, &library).await;
+        assert_ne!(rebuilt.incarnation, prior.incarnation);
+        assert_eq!(rebuilt.building_after.as_deref(), Some(""));
+        let result = library
+            .catalog()
+            .search(SearchRequest {
+                text: "缺失摘要测试 2".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].item_id, second);
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_search_pages_a_large_gap_without_changing_incarnation() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = format!("sqlite:{}", temp.path().join("search.sqlite").display());
+        a_large_gap_keeps_the_index_and_invalidates_the_old_cursor(&database).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires an isolated TROVE_SEARCH_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_search_pages_a_large_gap_without_changing_incarnation() {
+        let database = std::env::var("TROVE_SEARCH_TEST_DATABASE_URL").unwrap();
+        Store::migrate(&database).await.unwrap();
+        let store = Store::open_existing(&database).await.unwrap();
+        provision(&store).await.unwrap();
+        store.close().await.unwrap();
+        a_large_gap_keeps_the_index_and_invalidates_the_old_cursor(&database).await;
     }
 }
