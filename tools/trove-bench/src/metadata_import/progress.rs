@@ -3,9 +3,9 @@ use super::{Failure, Result, digest, source::TABLES};
 use serde::{Deserialize, Serialize};
 use trove_core::library::ItemSpaceKey;
 
-// V10 records the initial atomic source/fact registers in the durable command.
-pub const FORMAT: &str = "trove-file-store-metadata-v11";
-pub const MAPPING_VERSION: u32 = 11;
+// V12 records the date eligibility of each frozen binding in its original command.
+pub const FORMAT: &str = "trove-file-store-metadata-v12";
+pub const MAPPING_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

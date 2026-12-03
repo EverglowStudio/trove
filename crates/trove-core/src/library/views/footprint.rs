@@ -308,9 +308,14 @@ impl ViewFootprint {
             }
             Operation::Representations { policy, name } => {
                 self.name(name);
-                self.relations.insert(policy.relation.clone());
+                let (relation, _, order) = policy.parts();
+                self.relations.insert(relation.into());
                 self.relations.insert(presets::ARTIFACT_RELATION.into());
-                self.orders(&policy.order);
+                if *policy == BindingPolicy::DateType {
+                    self.properties
+                        .insert(date_layout::HISTORICAL_DATE_EXCLUDED.into());
+                }
+                self.orders(&order);
                 self.reads_files = true;
             }
             Operation::PreserveSourceTree { source, name } => {

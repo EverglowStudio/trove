@@ -201,7 +201,7 @@ fn files_node(id: &str, token: NameToken) -> Node {
     Node {
         id: id.into(),
         operation: Operation::Representations {
-            policy: BindingPolicy {
+            policy: BindingPolicy::Roles {
                 relation: WORK_FILE_RELATION.into(),
                 roles: vec![
                     MediaRole::Primary,

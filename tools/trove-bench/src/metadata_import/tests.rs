@@ -65,6 +65,7 @@ fn source_record_destinations_reject_old_formats_before_touching_lock_or_storage
         "trove-file-store-metadata-v8",
         "trove-file-store-metadata-v9",
         "trove-file-store-metadata-v10",
+        "trove-file-store-metadata-v11",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("old-destination");

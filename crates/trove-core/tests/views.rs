@@ -667,7 +667,7 @@ async fn native_library_fixture() {
     direct_definition.tree = Node {
         id: "bindings".into(),
         operation: Operation::Representations {
-            policy: BindingPolicy {
+            policy: BindingPolicy::Roles {
                 relation: presets::FILE_RELATION.into(),
                 roles: vec![MediaRole::Primary],
                 order: presets::representations().order,
@@ -899,7 +899,7 @@ fn adaptive_view(threshold: u32, result_unit: ResultUnit) -> (QueryRegistry, Vie
                     id: format!("{id}:files"),
                     operation: if result_unit == ResultUnit::Artifact {
                         Operation::Representations {
-                            policy: BindingPolicy {
+                            policy: BindingPolicy::Roles {
                                 relation: presets::FILE_RELATION.into(),
                                 roles: vec![MediaRole::Primary],
                                 order: presets::representations().order,

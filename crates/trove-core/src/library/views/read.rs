@@ -957,12 +957,12 @@ impl<R: QueryRead> ViewRead for R {
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError> {
-        let steps = vec![binding_step(&policy.relation, &policy.roles)?];
+        let (step, order) = direct_binding_step(&policy)?;
         read_bindings(
             self,
             selection,
-            steps,
-            policy.order,
+            vec![step],
+            order,
             filter,
             (after, limit),
             false,
@@ -1394,7 +1394,26 @@ impl<R: QueryRead> ViewRead for R {
     }
 }
 
-pub(super) fn binding_step(
+pub(super) fn direct_binding_step(
+    policy: &BindingPolicy,
+) -> Result<(DateRelationStep, Vec<ItemQueryOrder>), ConnectError> {
+    use crate::library::{ItemEdgePredicate, ItemPropertyState};
+
+    let (relation, roles, order) = policy.parts();
+    let mut step = binding_step(relation, &roles)?;
+    if *policy == BindingPolicy::DateType {
+        let eligible = ItemEdgePredicate::PropertyState {
+            property: super::date_layout::HISTORICAL_DATE_EXCLUDED.into(),
+            state: ItemPropertyState::Missing,
+        };
+        step.edge_predicate = crate::library::ItemEdgePredicate::And {
+            predicates: vec![step.edge_predicate, eligible],
+        };
+    }
+    Ok((step, order))
+}
+
+fn binding_step(
     relation: &str,
     roles: &[crate::library::catalog::facts::MediaRole],
 ) -> Result<DateRelationStep, ConnectError> {

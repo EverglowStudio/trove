@@ -301,7 +301,7 @@ async fn direct_representation_fixture() {
             |id| Node {
                 id: id.into(),
                 operation: Operation::Representations {
-                    policy: BindingPolicy {
+                    policy: BindingPolicy::Roles {
                         relation: presets::FILE_RELATION.into(),
                         roles: vec![MediaRole::Primary],
                         order: presets::representations().order,

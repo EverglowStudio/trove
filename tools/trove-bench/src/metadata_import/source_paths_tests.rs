@@ -393,12 +393,12 @@ fn old_progress_cannot_replay_or_be_reinterpreted_as_current_format() {
         mapping_version: 6,
         limit: None,
     };
-    for old in [6, 7, 8, 9, 10] {
+    for old in [6, 7, 8, 9, 10, 11] {
         scope.mapping_version = old;
         assert_eq!(scope.validate().unwrap_err().0, "journal_scope");
     }
-    assert_eq!(crate::FORMAT, "trove-file-store-metadata-v11");
-    assert_eq!(progress::MAPPING_VERSION, 11);
+    assert_eq!(crate::FORMAT, "trove-file-store-metadata-v12");
+    assert_eq!(progress::MAPPING_VERSION, 12);
 }
 
 #[tokio::test]

@@ -203,8 +203,14 @@ impl ViewRead for MemberSpy {
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError> {
-        assert_eq!(policy.relation, WORK_FILE_RELATION);
-        assert!(policy.roles.contains(&MediaRole::Primary));
+        let BindingPolicy::Roles {
+            relation, roles, ..
+        } = policy
+        else {
+            panic!("expected explicit binding roles")
+        };
+        assert_eq!(relation, WORK_FILE_RELATION);
+        assert!(roles.contains(&MediaRole::Primary));
         let work = summary(12, "video", ItemContentKind::Metadata);
         let file = summary(8, "canonical bytes", ItemContentKind::File);
         let counter = if let Some(filter) = &filter {
@@ -513,7 +519,7 @@ fn rated_views(spy: &MemberSpy) -> Views<'_, MemberSpy> {
     let files = |key: &str, token| Node {
         id: key.into(),
         operation: Operation::Representations {
-            policy: BindingPolicy {
+            policy: BindingPolicy::Roles {
                 relation: WORK_FILE_RELATION.into(),
                 roles: vec![MediaRole::Primary],
                 order: vec![ItemQueryOrder::Time {

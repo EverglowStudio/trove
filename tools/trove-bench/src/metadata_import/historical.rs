@@ -258,6 +258,10 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
     }
     for row in rows {
         let Some(placements) = by_member.remove(&row.required_integer("id")?) else {
+            if key == "binding_id" {
+                row.date_properties
+                    .insert(date_layout::HISTORICAL_DATE_EXCLUDED.into(), true.into());
+            }
             continue;
         };
         // Stale or absent managed rows must not displace an active registration

@@ -17,6 +17,8 @@ use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::Schem
 pub(crate) const GROUP_TZ: &str = "Asia/Shanghai";
 pub const HISTORICAL_IMPORT_DAY: &str = "trove:date:historical_import_day";
 pub const HISTORICAL_IMPORT_ORIGIN: &str = "trove:historical_import_origin";
+/// Set on a frozen binding without an exact member in the source date view.
+pub const HISTORICAL_DATE_EXCLUDED: &str = "trove:date:historical_excluded";
 pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
 pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
 pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";

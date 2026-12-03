@@ -13,7 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 7;
+const DATE_TYPE_VIEW_VERSION: u32 = 8;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -464,7 +464,7 @@ pub fn date_type() -> ViewDefinition {
 fn date_type_query_ref() -> QueryRef {
     QueryRef {
         id: "trove:visible_date_members".into(),
-        version: 2,
+        version: 3,
     }
 }
 
@@ -485,8 +485,7 @@ pub fn date_type_query(
 pub(super) fn date_type_predicate(
     work: DateRelationStep,
 ) -> Result<ItemPredicate, weft_core::ConnectError> {
-    let policy = date_type_bindings();
-    let binding = read::binding_step(&policy.relation, &policy.roles)?;
+    let (binding, _) = read::direct_binding_step(&BindingPolicy::DateType)?;
     let exists = |step: DateRelationStep| ItemPredicate::Exists {
         relation: step.relation,
         direction: step.direction,
@@ -551,20 +550,11 @@ pub(super) fn date_type_work(predicate: ItemPredicate) -> DateRelationStep {
     step
 }
 
-fn date_type_bindings() -> BindingPolicy {
-    let policy = representations();
-    BindingPolicy {
-        relation: policy.files,
-        roles: policy.roles,
-        order: policy.order,
-    }
-}
-
 fn date_type_files(id: &str, tokens: Vec<NameToken>) -> Node {
     node(
         id,
         Operation::Representations {
-            policy: date_type_bindings(),
+            policy: BindingPolicy::DateType,
             name: template(tokens),
         },
     )

@@ -642,7 +642,7 @@ fn terminal_programs(step: &DateRelationStep) -> Vec<(ViewDefinition, CompiledQu
     representation.tree = Node {
         id: "bindings".into(),
         operation: Operation::Representations {
-            policy: BindingPolicy {
+            policy: BindingPolicy::Roles {
                 relation: step.relation.clone(),
                 roles: vec![MediaRole::Primary],
                 order: presets::representations().order,

@@ -9,7 +9,7 @@ use trove_core::library::{
     },
     views::{
         EntryIdentity, ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewTarget,
-        date_layout::{HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN},
+        date_layout::{HISTORICAL_DATE_EXCLUDED, HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN},
         presets,
         saved::CREATED_VIEW,
     },
@@ -412,6 +412,37 @@ async fn historical_date_fixture() {
         ],
     )
     .await;
+    // A current, primary source binding can share the retained date member's
+    // bytes even though this Artifact never had an entry in the old date view.
+    insert(
+        &connection,
+        "artifacts",
+        &[
+            ("id", 16_i64.into()),
+            ("resource_id", 1_i64.into()),
+            ("kind", "video".into()),
+            ("mime_type", "video/mp4".into()),
+            ("original_filename", "unplaced-at-freeze.mp4".into()),
+            (
+                "metadata_json",
+                json!({"local_import":{"imported_at":"2026-06-03T04:00:00Z"}})
+                    .to_string()
+                    .into(),
+            ),
+        ],
+    )
+    .await;
+    insert(
+        &connection,
+        "artifact_blobs",
+        &[
+            ("id", 16_i64.into()),
+            ("artifact_id", 16_i64.into()),
+            ("blob_hash", video_hash.clone().into()),
+            ("role", "content".into()),
+        ],
+    )
+    .await;
     // A stale registration and an unrelated owner share the video's hash.
     // Neither can furnish the selected member's displayed name.
     for (id, state, view, path) in [
@@ -485,6 +516,19 @@ async fn historical_date_fixture() {
         (&state).into(),
     );
     let views = compiler.views(&plan).unwrap();
+    assert!(
+        views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: "2026-06-03".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .is_none()
+    );
     let mut artifacts = BTreeSet::new();
     let mut videos = BTreeSet::new();
     for (id, _, kind, _, path, original, _) in members {
@@ -601,6 +645,25 @@ async fn historical_date_fixture() {
             .unwrap();
         assert_eq!(binding_edge.id, binding);
         assert_eq!(binding_edge.child, file);
+        assert!(
+            !binding_edge
+                .properties
+                .contains_key(HISTORICAL_DATE_EXCLUDED)
+        );
+        if id == 1 {
+            let other = page
+                .entries
+                .iter()
+                .filter_map(|entry| entry.edge.as_ref())
+                .find(|edge| edge.id != binding)
+                .unwrap();
+            assert_eq!(other.child, file);
+            assert_eq!(other.properties[MEDIA_ROLE], "primary");
+            assert_eq!(other.properties[HISTORICAL_DATE_EXCLUDED], true);
+            assert!(compiled.iter().all(|entry| !matches!(
+                &entry.identity, EntryIdentity::Representation { binding, .. } if *binding == other.id
+            )));
+        }
         assert_eq!(
             binding_edge.properties[PRESENTATION_FACTS]["original_name"],
             original
@@ -626,6 +689,42 @@ async fn historical_date_fixture() {
     assert_eq!(artifacts.len(), members.len());
     assert_eq!(videos.len(), 1);
     let historical_file = videos.first().unwrap();
+    let unplaced = open
+        .journal
+        .get("entity", "artifacts", "[16]")
+        .await
+        .unwrap()
+        .unwrap();
+    let unplaced = open.library.get(unplaced.id).await.unwrap();
+    assert_eq!(unplaced.summary.title, "unplaced-at-freeze.mp4");
+    assert_eq!(
+        unplaced.properties[DATE_FACTS]["latest_import"]["raw"]["value"],
+        "2026-06-03T04:00:00Z"
+    );
+    let unplaced_bindings = open
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: unplaced.summary.id,
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [unplaced] = unplaced_bindings.entries.as_slice() else {
+        panic!("expected the frozen binding in the Catalog")
+    };
+    assert_eq!(&unplaced.item.id, historical_file);
+    assert_eq!(
+        unplaced.edge.as_ref().unwrap().properties[HISTORICAL_DATE_EXCLUDED],
+        true
+    );
     live_content_keeps_both_historical_flat_names(
         &open,
         &view,
@@ -668,21 +767,28 @@ async fn live_content_keeps_both_historical_flat_names(
         "work": {"external_id": key("work"), "title": "live work"},
         "media": {"external_id": key("live-video"), "name": "retained.mp4", "kind": "video", "collection": "group"}
     })).unwrap()).unwrap();
+    let publication = PublishedFile {
+        item_id: historical_file,
+        file: Some(&file),
+        first_published_at_ms: Some(1_780_372_800_000),
+        view: Some(provider),
+        ..Default::default()
+    };
     open.library
         .catalog()
-        .project_metadata(
-            "fixture.stream",
-            PublishedFile {
-                item_id: historical_file,
-                file: Some(&file),
-                first_published_at_ms: Some(1_780_372_800_000),
-                view: Some(provider),
-                ..Default::default()
-            },
-            &public,
-        )
+        .project_metadata("fixture.stream", publication, &public)
         .await
         .unwrap();
+    let published_head = open.library.state().await.unwrap().change_head;
+    open.library
+        .catalog()
+        .project_metadata("fixture.stream", publication, &public)
+        .await
+        .unwrap();
+    assert_eq!(
+        open.library.state().await.unwrap().change_head,
+        published_head
+    );
     let saved = open.library.saved_views();
     let plan = saved.open(saved_id.into()).await.unwrap();
     let state = open.library.state().await.unwrap();
@@ -804,4 +910,59 @@ async fn live_content_keeps_both_historical_flat_names(
         let mut reader = files.open_reader(&file.hash).await.unwrap();
         assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
     }
+
+    let EntryIdentity::Representation { binding, .. } = &live.identity else {
+        panic!("expected published binding")
+    };
+    let published_binding = binding.clone();
+    open.library
+        .catalog()
+        .project_metadata(
+            "fixture.stream",
+            PublishedFile {
+                reimported_at_ms: publication.first_published_at_ms.map(|ms| ms + 86_400_000),
+                ..publication
+            },
+            &public,
+        )
+        .await
+        .unwrap();
+    let plan = saved.open(saved_id.into()).await.unwrap();
+    let state = open.library.state().await.unwrap();
+    let compiler = trove_core::library::views::ViewCompiler::new(
+        open.owner.clone(),
+        state.key.clone(),
+        (&state).into(),
+    );
+    let views = compiler.views(&plan).unwrap();
+    let mut directory = plan.root.clone();
+    for name in ["2026-06-03", "video"] {
+        let entry = views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory,
+                generation: plan.generation.clone(),
+                name: name.into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let ViewTarget::Directory { key } = entry.target else {
+            panic!("expected reimport destination directory")
+        };
+        directory = key;
+    }
+    let entries = views
+        .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 4)
+        .await
+        .unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected only the explicitly reimported member")
+    };
+    assert!(matches!(
+        &entry.identity,
+        EntryIdentity::Representation { binding, file, .. }
+            if *binding == published_binding && file == historical_file
+    ));
 }

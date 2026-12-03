@@ -96,7 +96,7 @@ async fn failure_selection(fixture: &Fixture) -> Result<Selection> {
             split: Box::new(Node {
                 id: "failure:overflow-files".into(),
                 operation: Operation::Representations {
-                    policy: BindingPolicy {
+                    policy: BindingPolicy::Roles {
                         relation: presets::FILE_RELATION.into(),
                         roles: presets::representations().roles,
                         order: Vec::new(),

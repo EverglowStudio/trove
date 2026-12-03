@@ -228,9 +228,9 @@ impl ViewPlan {
             return Ok(None);
         };
         let policy = direct_binding_policy(&self.definition.tree)?;
-        let roles = read::binding_step(&policy.relation, &policy.roles)?;
+        let (leaf, _) = read::direct_binding_step(policy)?;
         binding.edge_predicate = crate::library::ItemEdgePredicate::And {
-            predicates: vec![binding.edge_predicate, roles.edge_predicate],
+            predicates: vec![binding.edge_predicate, leaf.edge_predicate],
         };
         Ok(Some(binding))
     }
@@ -419,11 +419,8 @@ fn validate_node(
             name.render(&names::NameFacts::default())?;
         }
         Operation::Representations { policy, name } => {
-            if policy.relation.is_empty()
-                || policy.roles.is_empty()
-                || policy.roles.len() > 16
-                || policy.order.len() > 4
-            {
+            let (relation, roles, order) = policy.parts();
+            if relation.is_empty() || roles.is_empty() || roles.len() > 16 || order.len() > 4 {
                 return Err(invalid("invalid binding policy"));
             }
             name.render(&names::NameFacts::default())?;
@@ -482,7 +479,7 @@ fn validate_binding(view: &ViewDefinition, query: &CompiledQuery) -> Result<(), 
             "direct representation anchors require Identity units",
         ));
     }
-    if policy.relation != binding.relation {
+    if policy.parts().0 != binding.relation {
         return Err(invalid("view policy differs from matched binding relation"));
     }
     Ok(())

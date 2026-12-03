@@ -1,6 +1,7 @@
 use super::{QueryRef, names::NameTemplate};
 use crate::library::{
     ItemPredicate, ItemQueryOrder, ItemScalar, ItemSortDirection, ItemSpaceKey, ItemSummary,
+    catalog::facts::MediaRole,
 };
 use serde::{Deserialize, Serialize};
 pub use weft_core::items::{
@@ -161,12 +162,37 @@ pub struct RepresentationPolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BindingPolicy {
-    pub relation: String,
-    pub roles: Vec<crate::library::catalog::facts::MediaRole>,
-    /// Time keys refer to exact integer properties of the binding Edge.
-    pub order: Vec<ItemQueryOrder>,
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BindingPolicy {
+    /// Use the dated media preset's shared roles, exact membership and ordering.
+    DateType,
+    #[serde(untagged)]
+    Roles {
+        relation: String,
+        roles: Vec<MediaRole>,
+        /// Time keys refer to exact integer properties of the binding Edge.
+        order: Vec<ItemQueryOrder>,
+    },
+}
+
+impl BindingPolicy {
+    pub(super) fn parts(&self) -> (&str, Vec<MediaRole>, Vec<ItemQueryOrder>) {
+        match self {
+            Self::DateType => {
+                let standard = super::presets::representations();
+                (
+                    super::presets::FILE_RELATION,
+                    standard.roles,
+                    standard.order,
+                )
+            }
+            Self::Roles {
+                relation,
+                roles,
+                order,
+            } => (relation, roles.clone(), order.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -91,7 +91,7 @@ pub(super) async fn save(
     for (name, mut definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
         let key = if date_type { date_key.as_str() } else { key };
-        let version = if date_type { 8 } else { 2 };
+        let version = if date_type { 9 } else { 2 };
         // The date preset identity routes mounted leaves to their member
         // file numbers and the corresponding removal authority.
         if !date_type {
