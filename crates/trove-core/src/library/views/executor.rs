@@ -122,6 +122,54 @@ impl<'a, R: ViewRead> Views<'a, R> {
         plan.check_read_state(&self.reader.state().await?)
     }
 
+    /// Read the day partitions occupied by newly added Artifact anchors using
+    /// the same matching, date policy and calendar as the whole root.
+    pub async fn import_day_directories(
+        &self,
+        view: &ViewRef,
+        artifacts: Vec<String>,
+    ) -> Result<Vec<DirectoryKey>, ConnectError> {
+        let plan = self.open(view).await?;
+        let (node, mut selection) = self.resolve(&plan, &plan.root).await?;
+        let Operation::Group {
+            key:
+                key @ Grouping::Calendar {
+                    granularity: DateGranularity::Day,
+                },
+            direction,
+            next,
+        } = &node.operation
+        else {
+            return Err(plan::invalid("view does not group by day"));
+        };
+        selection.query.predicate = plan::predicate_and(
+            selection.query.predicate,
+            ItemPredicate::Ids { ids: artifacts },
+        );
+        let mut keys = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = Box::pin(self.reader.groups(
+                selection.clone(),
+                key.clone(),
+                None,
+                *direction,
+                after,
+                128,
+            ))
+            .await?;
+            keys.extend(
+                page.entries
+                    .into_iter()
+                    .map(|row| plan::child_key(&plan.root, node, row.key, next)),
+            );
+            if !page.has_more {
+                return Ok(keys);
+            }
+            after = page.through;
+        }
+    }
+
     /// Check a compiled directory against the live input before serving it again.
     pub async fn check_read_state(&self, plan: &ViewPlan) -> Result<(), ConnectError> {
         plan.check_read_state(&self.reader.state().await?)

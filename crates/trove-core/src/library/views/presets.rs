@@ -468,7 +468,17 @@ pub fn date_type_query(
     identity: QueryRef,
     works: ItemPredicate,
 ) -> Result<QuerySpec, weft_core::ConnectError> {
-    let work = date_type_work(works);
+    Ok(QuerySpec {
+        identity,
+        scope: ItemQueryScope::All,
+        predicate: date_type_predicate(date_type_work(works))?.into(),
+        result_unit: ResultUnit::Artifact,
+    })
+}
+
+pub(super) fn date_type_predicate(
+    work: DateRelationStep,
+) -> Result<ItemPredicate, weft_core::ConnectError> {
     let policy = date_type_bindings();
     let binding = read::binding_step(&policy.relation, &policy.roles)?;
     let exists = |step: DateRelationStep| ItemPredicate::Exists {
@@ -477,16 +487,10 @@ pub fn date_type_query(
         edge_predicate: step.edge_predicate,
         target_predicate: Box::new(step.target_predicate),
     };
-    Ok(QuerySpec {
-        identity,
-        scope: ItemQueryScope::All,
-        predicate: plan::predicate_and(
-            plan::predicate_and(exists(work), exists(binding)),
-            date_type_minimum(),
-        )
-        .into(),
-        result_unit: ResultUnit::Artifact,
-    })
+    Ok(plan::predicate_and(
+        plan::predicate_and(exists(work), exists(binding)),
+        date_type_minimum(),
+    ))
 }
 
 fn date_type_minimum() -> ItemPredicate {

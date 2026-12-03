@@ -1,11 +1,20 @@
 use super::*;
 use crate::mount::tests as mount_tests;
 use std::{collections::BTreeMap, path::Path};
-use trove_core::library::catalog::projection::{PublicationMetadata, PublishedFile};
+use trove_core::library::{
+    ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemQuery, ItemScalar,
+    catalog::{
+        facts::{FactOrigin, TimeValue},
+        projection::{PublicationMetadata, PublishedFile},
+    },
+};
+use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet};
 use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, GenerationRootRef};
 
 const JULY_01: i64 = 1_782_835_200_000;
-const JULY_02: i64 = JULY_01 + 86_400_000;
+const DAY_MS: i64 = 86_400_000;
+const JULY_02: i64 = JULY_01 + DAY_MS;
+const OTHER_SNAPSHOT: &str = "stash:snapshot";
 
 fn mounted_name(name: &str) -> String {
     format!("fixture {name}")
@@ -64,6 +73,106 @@ async fn publish(
         .await
         .unwrap();
     item_id
+}
+
+async fn initialize_snapshot_filter(library: &Library) {
+    let mut schema = SchemaSet::new("test:daily_date_filter");
+    schema.property(
+        OTHER_SNAPSHOT,
+        ItemSchemaValueType::String,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    library
+        .apply(
+            "test:daily_date_filter".into(),
+            None,
+            schema.mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+fn daily_definition() -> (ViewDefinition, CompiledQuery) {
+    let mut definition = presets::date_type_with_providers(&[ProviderViewSpec {
+        id: "fixture".into(),
+        label: String::new(),
+        short_code: None,
+        layout: NativeViewLayout::FlatWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_work_folder_hash_suffix: false,
+        date_source_label: None,
+        date_creator_split_at: Some(500),
+        date_fold_historical_video: false,
+    }]);
+    definition.identity.id = "daily-date-view".into();
+    definition.query.id = "daily-artifacts".into();
+    let query = presets::date_type_query(
+        definition.query.clone(),
+        ItemPredicate::Not {
+            predicate: Box::new(ItemPredicate::from(ItemFilter {
+                types: Vec::new(),
+                properties: vec![ItemPropertyFilter {
+                    path: vec![OTHER_SNAPSHOT.into()],
+                    operator: ItemPropertyOperator::Eq,
+                    value: ItemScalar::String("other-catalog".into()),
+                }],
+            })),
+        },
+    )
+    .unwrap();
+    let matching = QueryRegistry::new(vec![query])
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    (definition, matching)
+}
+
+async fn pin_historical_day(library: &Library, file: &str, day: &str, instant: i64) {
+    let owners = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: presets::FILE_RELATION.into(),
+                    child: file.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(owners.entries.len(), 1);
+    let artifact = &owners.entries[0].item.id;
+    let history = date_layout::historical_import_properties(
+        day,
+        FactOrigin {
+            source_key: "fixture:history".into(),
+            field: "date".into(),
+        },
+        &TimeValue::Instant { utc_ms: instant },
+    )
+    .unwrap();
+    assert!(history.contains_key(date_layout::HISTORICAL_IMPORT_DAY));
+    library
+        .apply(
+            id(),
+            None,
+            history
+                .into_iter()
+                .map(|(key, value)| ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact.clone()),
+                    key,
+                    value: Some(value),
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
 }
 
 async fn all_files(
@@ -180,6 +289,7 @@ async fn complete_partial(
     request: &DerivedMount,
     snapshot: &DerivedSnapshot<'_>,
     old: Entry,
+    expected_day: DateGroupKey,
 ) -> Entry {
     let previous = current(catalog, mount_id).await;
     let DerivedRefresh::Partial {
@@ -196,6 +306,13 @@ async fn complete_partial(
     };
     assert_eq!(dirty_directories.len(), 2);
     assert_eq!(dirty_subtrees.len(), 1);
+    let dirty_day: DirectoryKey =
+        decode(dirty_subtrees.first().unwrap(), MAX_DERIVED_KEY_BYTES).unwrap();
+    assert_eq!(dirty_day.groups.len(), 1);
+    assert_eq!(
+        dirty_day.groups[0].value,
+        GroupValue::Date { key: expected_day }
+    );
     let candidate = catalog
         .begin_derived_using(mount_id, request, Some(snapshot))
         .await
@@ -256,34 +373,10 @@ async fn pinned_import_days() {
     let space = library.space();
     library.catalog().initialize().await.unwrap();
     library.saved_views().initialize().await.unwrap();
+    initialize_snapshot_filter(&library).await;
     let input = directory.path().join("publication");
     publish(&library, &owner, &input, "old.mp4", b"old bytes", JULY_01).await;
-    let mut definition = presets::date_type_with_providers(&[ProviderViewSpec {
-        id: "fixture".into(),
-        label: String::new(),
-        short_code: None,
-        layout: NativeViewLayout::FlatWorks,
-        creator_role: None,
-        group_as_work_in_date_type: false,
-        date_keep_videos_flat: false,
-        date_work_folder_hash_suffix: false,
-        date_source_label: None,
-        date_creator_split_at: Some(500),
-        date_fold_historical_video: false,
-    }]);
-    definition.identity.id = "daily-date-view".into();
-    definition.query.id = "daily-artifacts".into();
-    let query = presets::date_type_query(
-        definition.query.clone(),
-        ItemPredicate::Not {
-            predicate: Box::new(ItemPredicate::Ids { ids: vec![id()] }),
-        },
-    )
-    .unwrap();
-    let matching = QueryRegistry::new(vec![query])
-        .unwrap()
-        .compile(&definition.query)
-        .unwrap();
+    let (definition, matching) = daily_definition();
     let plan = ViewPlan::from_compiled(
         definition,
         matching,
@@ -335,8 +428,14 @@ async fn pinned_import_days() {
 
     let a = publish(&library, &owner, &input, "a.mp4", b"publication A", JULY_02).await;
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
-    let b = publish(&library, &owner, &input, "b.mp4", b"publication B", JULY_02).await;
-    let first = complete_partial(&catalog, mount_id, &request, &snapshot, old).await;
+    let raw_b = JULY_02 + DAY_MS;
+    let b = publish(&library, &owner, &input, "b.mp4", b"publication B", raw_b).await;
+    let day = DateGroupKey::Day {
+        year: 2026,
+        month: 7,
+        day: 2,
+    };
+    let first = complete_partial(&catalog, mount_id, &request, &snapshot, old, day).await;
     let actual = all_files(&catalog, mount_id, first.occurrence_id).await;
     assert_eq!(actual.len(), 2);
     assert_body(&owner, &actual, "a.mp4", b"publication A").await;
@@ -344,6 +443,7 @@ async fn pinned_import_days() {
     assert_mounted_body(&mount, &info.session, &info.root, "a.mp4", b"publication A").await;
     drop(snapshot);
 
+    pin_historical_day(&library, &b, "2026-07-02", raw_b).await;
     let snapshot = namespace.pin(&request.plan, &space).await.unwrap().unwrap();
     library
         .apply(
@@ -360,7 +460,7 @@ async fn pinned_import_days() {
         )
         .await
         .unwrap();
-    let second = complete_partial(&catalog, mount_id, &request, &snapshot, first).await;
+    let second = complete_partial(&catalog, mount_id, &request, &snapshot, first, day).await;
     let actual = all_files(&catalog, mount_id, second.occurrence_id).await;
     assert_eq!(actual.len(), 3);
     assert_body(&owner, &actual, "a.mp4", b"publication A").await;
@@ -415,8 +515,8 @@ async fn pinned_import_days() {
             PublishedFile {
                 item_id: &b,
                 file: Some(b_version),
-                first_published_at_ms: Some(JULY_02),
-                reimported_at_ms: Some(JULY_02 + 86_400_000),
+                first_published_at_ms: Some(raw_b),
+                reimported_at_ms: Some(raw_b + DAY_MS),
                 ..Default::default()
             },
             &PublicationMetadata::from_file("fixture", "b.mp4", "b.mp4", b_version, None),
@@ -439,7 +539,7 @@ async fn pinned_import_days() {
     let after_move = all_files(&catalog, mount_id, moved.occurrence_id).await;
     assert_eq!(after_move.len(), 3);
     assert!(!after_move.contains_key("2026-07-02/video/fixture b.mp4"));
-    assert_eq!(&after_move["2026-07-03/video/fixture b.mp4"], b_version);
+    assert_eq!(&after_move["2026-07-04/video/fixture b.mp4"], b_version);
     assert_body(&owner, &after_move, "c.mp4", b"publication C").await;
     drop(snapshot);
     #[cfg(target_os = "macos")]

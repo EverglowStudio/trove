@@ -354,82 +354,19 @@ impl ViewPlan {
         let ItemPredicate::And { predicates } = &self.matching.query.predicate else {
             return false;
         };
-        let [
-            ItemPredicate::Exists {
-                relation: work,
-                direction: ItemRelationDirection::Incoming,
-                edge_predicate: work_edge,
-                target_predicate: work_filter,
-            },
-            ItemPredicate::Exists {
-                relation: file,
-                direction: ItemRelationDirection::Outgoing,
-                target_predicate: file_filter,
-                ..
-            },
-        ] = predicates.as_slice()
+        let Some(ItemPredicate::Exists {
+            target_predicate, ..
+        }) = predicates.first()
         else {
             return false;
         };
-        work == presets::ARTIFACT_RELATION
-            && *work_edge == ItemEdgePredicate::default()
-            && owner_local(work_filter)
-            && file == presets::FILE_RELATION
-            && owner_local(file_filter)
-    }
-
-    /// Build the same civil day key as the root's calendar grouping.
-    pub fn import_day_directory(
-        &self,
-        instant_ms: Option<&serde_json::Value>,
-        civil: Option<&serde_json::Value>,
-    ) -> Result<DirectoryKey, ConnectError> {
-        use jiff::{Timestamp, civil::Date, tz::TimeZoneDatabase};
-        let root = &self.definition.tree;
-        let Operation::Group {
-            key:
-                Grouping::Calendar {
-                    granularity: DateGranularity::Day,
-                },
-            next,
-            ..
-        } = &root.operation
-        else {
-            return Err(plan::invalid("view does not group by day"));
-        };
-        let key = if let Some(ms) = instant_ms {
-            let timestamp = ms
-                .as_i64()
-                .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-                .ok_or_else(|| plan::invalid("invalid import instant"))?;
-            let DateTimeZone::Named { name } = &self.definition.dates.group_tz else {
-                return Err(plan::invalid("import days require a named time zone"));
-            };
-            let zone = TimeZoneDatabase::bundled()
-                .get(name)
-                .map_err(|_| plan::invalid("invalid import time zone"))?;
-            Some(timestamp.to_zoned(zone).date())
-        } else if let Some(civil) = civil {
-            Some(
-                civil
-                    .as_str()
-                    .and_then(|ymd| ymd.parse::<Date>().ok())
-                    .ok_or_else(|| plan::invalid("invalid civil import day"))?,
-            )
-        } else {
-            None
-        };
-        let key = key.map_or(DateGroupKey::Unknown, |d| DateGroupKey::Day {
-            year: d.year(),
-            month: d.month() as u8,
-            day: d.day() as u8,
-        });
-        Ok(plan::child_key(
-            &self.root,
-            root,
-            GroupValue::Date { key },
-            next,
-        ))
+        if !owner_local(target_predicate) {
+            return false;
+        }
+        let mut work = presets::date_type_work(ItemPredicate::default());
+        work.target_predicate = target_predicate.as_ref().clone();
+        presets::date_type_predicate(work)
+            .is_ok_and(|expected| expected == self.matching.query.predicate)
     }
 
     /// Candidate directories use the same key constructor as the live executor.
