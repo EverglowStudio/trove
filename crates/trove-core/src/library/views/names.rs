@@ -27,7 +27,19 @@ pub fn file_component(value: &str) -> Result<String, ConnectError> {
 #[serde(deny_unknown_fields)]
 pub struct NameTemplate {
     pub tokens: Vec<NameToken>,
+    #[serde(
+        default = "space_separator",
+        skip_serializing_if = "is_space_separator"
+    )]
     pub separator: String,
+}
+
+fn space_separator() -> String {
+    " ".into()
+}
+
+fn is_space_separator(value: &str) -> bool {
+    value == " "
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

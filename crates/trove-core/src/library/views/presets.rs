@@ -867,27 +867,22 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             directories: false,
         },
     );
-    // The tree already contains each placement rule. Carry only the manifest
-    // fields the executor reads back when it renders a file or a work name.
-    let naming_specs = providers
+    // Retain the settings used to render names and reconstruct the daily tree.
+    // Only the creator branch uses a provider's label in the date layout.
+    let date_specs = providers
         .iter()
-        .map(|spec| ProviderViewSpec {
-            id: spec.id.clone(),
-            label: String::new(),
-            short_code: spec.short_code.clone(),
-            layout: NativeViewLayout::FlatWorks,
-            creator_role: spec.creator_role.clone(),
-            group_as_work_in_date_type: false,
-            date_keep_videos_flat: false,
-            date_work_folder_hash_suffix: false,
-            date_source_label: spec.date_source_label.clone(),
-            date_creator_split_at: None,
-            date_fold_historical_video: false,
+        .cloned()
+        .map(|mut spec| {
+            spec.layout = NativeViewLayout::FlatWorks;
+            if spec.date_creator_split_at.is_none() {
+                spec.label.clear();
+            }
+            spec
         })
         .collect();
     let mut view = definition(
         DATE_TYPE_VIEW,
-        naming_specs,
+        date_specs,
         node(
             "date_type:days",
             Operation::Group {
