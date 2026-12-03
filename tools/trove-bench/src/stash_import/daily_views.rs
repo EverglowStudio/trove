@@ -87,7 +87,7 @@ pub(super) async fn save(
     let mut selections = Vec::new();
     let native = presets::native();
     let date = presets::date_type_with_providers(providers);
-    let date_key = digest(&(key, &date.providers))?;
+    let date_key = digest(&(key, providers))?;
     for (name, mut definition) in [("date-type", date), ("native", native)] {
         let date_type = name == "date-type";
         let key = if date_type { date_key.as_str() } else { key };
@@ -101,7 +101,11 @@ pub(super) async fn save(
             };
         }
         definition.query = QueryRef {
-            id: format!("stash:daily-query:{name}:{key}"),
+            id: if date_type {
+                "stash:daily-query:date-type".into()
+            } else {
+                format!("stash:daily-query:{name}:{key}")
+            },
             version,
         };
         let matching = file_store_matching(&definition, snapshot, date_type)?;
@@ -203,9 +207,32 @@ mod tests {
         let library = Library::local(owner.clone(), "fixture");
         library.catalog().initialize().await.unwrap();
         library.saved_views().initialize().await.unwrap();
-        let daily = save(&library, &[], "snapshot", "fixture", "rated", "stash")
-            .await
-            .unwrap();
+        let providers: Vec<ProviderViewSpec> = (0..14)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("fixture-{i:02}"),
+                    "label": format!("Fixture Provider {i:02}"),
+                    "short_code": format!("ft{i:02}"),
+                    "creator_role": if i < 6 { Some("uploader") } else { None },
+                    "layout": "creator_works",
+                    "group_as_work_in_date_type": i < 5,
+                    "date_keep_videos_flat": i == 4,
+                    "date_creator_split_at": (i == 3).then_some(500),
+                    "date_fold_historical_video": i == 6,
+                    "date_source_label": if i < 9 {
+                        serde_json::json!({"separator":".","max_chars":18})
+                    } else {
+                        serde_json::Value::Null
+                    },
+                }))
+                .unwrap()
+            })
+            .collect();
+        let daily = save(
+            &library, &providers, "snapshot", "fixture", "rated", "stash",
+        )
+        .await
+        .unwrap();
         let date = daily.iter().find(|view| view.name == "date-type").unwrap();
         assert!(date.path.is_empty());
         let plan = library
