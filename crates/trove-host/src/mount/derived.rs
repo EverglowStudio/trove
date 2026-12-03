@@ -341,6 +341,10 @@ pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<Derived
 }
 
 impl DerivedNamespace for Namespace {
+    fn live_directories(&self, encoded: &DerivedPlan) -> bool {
+        self.foreground_refresh(encoded)
+    }
+
     fn foreground_refresh(&self, encoded: &DerivedPlan) -> bool {
         if encoded.format != FORMAT {
             return false;
