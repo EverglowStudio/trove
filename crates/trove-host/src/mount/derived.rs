@@ -415,7 +415,7 @@ impl DerivedNamespace for Namespace {
         &'a self,
         operation: &'a str,
         selection: &'a weft_mount_catalog::DerivedFileSelection,
-    ) -> DerivedFuture<'a, ()> {
+    ) -> DerivedFuture<'a, String> {
         Box::pin(async move {
             if selection.binding.plan.format == recent::FORMAT {
                 return Err(CatalogError::PermissionDenied);
@@ -425,9 +425,18 @@ impl DerivedNamespace for Namespace {
                 .as_ref()
                 .ok_or(CatalogError::PermissionDenied)?;
             let request = trash_request(operation, selection)?;
-            authority.delete(request).await?;
+            let receipt = authority.delete(request).await?;
+            let key = receipt.key.as_option().ok_or(CatalogError::Schema)?;
+            canonical_uuid(&key.trash_id)?;
+            if receipt.command_id != operation
+                || key.workspace_id != selection.binding.input.space.workspace_id
+                || key.deletion_revision == 0
+                || key.deletion_revision != receipt.change_head
+            {
+                return Err(CatalogError::Schema);
+            }
             self.recent_changes.notify_one();
-            Ok(())
+            Ok(format!("trove:trash:{}:delete", key.trash_id))
         })
     }
 

@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 use trove_management::{
     Management,
     api::{
-        ManagementServiceClient, RecentlyDeletedEntries, RecentlyDeletedEntry, RecentlyDeletedKey,
-        RecentlyDeletedPage, TrashMemberRequest,
+        ManagementServiceClient, MemberTrashReceipt, RecentlyDeletedEntries, RecentlyDeletedEntry,
+        RecentlyDeletedKey, RecentlyDeletedPage, TrashMemberRequest,
     },
     recently_deleted::TrashScope,
     remote::RemoteAuthorization,
@@ -186,25 +186,26 @@ impl Authority {
         }
     }
 
-    pub(super) async fn delete(&self, request: TrashMemberRequest) -> CatalogResult<()> {
+    pub(super) async fn delete(
+        &self,
+        request: TrashMemberRequest,
+    ) -> CatalogResult<MemberTrashReceipt> {
         let workspace = request.workspace_id.clone();
         match self {
             Self::Local(host) => {
                 let scope = local_scope(&workspace)?;
                 host.delete_member(&scope, request)
                     .await
-                    .map_err(|error| authority_error(error.code()))?;
+                    .map_err(|error| authority_error(error.code()))
             }
             Self::Remote(remote) => {
                 remote
                     .call(&workspace, async {
-                        remote.management.delete_member(request).await?;
-                        Ok(())
+                        Ok(remote.management.delete_member(request).await?.into_owned())
                     })
-                    .await?;
+                    .await
             }
         }
-        Ok(())
     }
 }
 
