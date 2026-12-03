@@ -198,15 +198,11 @@ pub(super) async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{Fixture, close_source, imported};
+    use trove_core::library::catalog::projection::{PublicationMetadata, PublishedFile};
 
     #[tokio::test]
     async fn daily_date_selection_keeps_the_managed_preset_identity() {
-        let temp = tempfile::tempdir().unwrap();
-        let database = format!("sqlite:{}", temp.path().join("library.sqlite").display());
-        let owner = weft_core::service::Owner::open(&database).await.unwrap();
-        let library = Library::local(owner.clone(), "fixture");
-        library.catalog().initialize().await.unwrap();
-        library.saved_views().initialize().await.unwrap();
         let providers: Vec<ProviderViewSpec> = (0..14)
             .map(|i| {
                 serde_json::from_value(serde_json::json!({
@@ -228,19 +224,150 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let snapshot = "a".repeat(64);
-        let daily = save(&library, &providers, &snapshot, &snapshot, "rated", "stash")
+
+        let fixture = Fixture::new(2).await;
+        let manifest = std::env::var_os("TROVE_TEST_DATE_PROVIDERS").map_or_else(
+            || {
+                let manifest = fixture.directory.path().join("date-providers.json");
+                std::fs::write(&manifest, serde_json::to_vec(&providers).unwrap()).unwrap();
+                manifest
+            },
+            PathBuf::from,
+        );
+        let source = fixture.source().await;
+        let (host, library) = imported(&fixture, &source).await;
+        let report = Box::pin(super::super::run(
+            &source,
+            &host,
+            &library,
+            &Options {
+                date_providers: Some(manifest),
+            },
+        ))
+        .await
+        .unwrap();
+        drop(library);
+        host.close().await.unwrap();
+
+        let (reopened, marker) = metadata::open_target(&fixture.root, &source, false)
             .await
             .unwrap();
-        let date = daily.iter().find(|view| view.name == "date-type").unwrap();
-        assert!(date.path.is_empty());
-        let plan = library
-            .saved_views()
-            .open(date.item_id.clone())
+        let library = Library::local(reopened.files().owner(), marker.workspace);
+        let file_id = publish_sample(&library, &reopened, fixture.directory.path()).await;
+        assert_eq!(
+            report
+                .daily_views
+                .iter()
+                .map(|selection| selection.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "date-type",
+                "native",
+                "imported-file",
+                "_objects",
+                "rated",
+                "stash"
+            ]
+        );
+        let saved = library.saved_views();
+        for selection in report.daily_views {
+            let plan = saved.open(selection.item_id.clone()).await.unwrap();
+            if selection.name == "date-type" {
+                assert!(selection.path.is_empty());
+                assert_eq!(plan.definition.providers.len(), 14);
+                assert_eq!(plan.definition.identity, presets::date_type().identity);
+                assert_eq!(plan.root.view, presets::DATE_TYPE_VIEW);
+                assert_eq!(plan.matching.result_unit, ResultUnit::Artifact);
+                assert!(plan.has_partitioned_import_days(&plan.root));
+                let lookup = |directory, name: &str| {
+                    saved.lookup(
+                        selection.item_id.clone(),
+                        ViewLookupRequest {
+                            view: plan.definition.identity.clone(),
+                            directory,
+                            generation: plan.generation.clone(),
+                            name: name.into(),
+                        },
+                    )
+                };
+                let mut directory = plan.root.clone();
+                for name in ["2026-12-03", "video"] {
+                    let entry = lookup(directory, name).await.unwrap().entry.unwrap();
+                    let ViewTarget::Directory { key } = entry.target else {
+                        panic!("expected a directory");
+                    };
+                    directory = key;
+                }
+                let entry = lookup(directory, "fixture-live sample.mp4")
+                    .await
+                    .unwrap()
+                    .entry
+                    .unwrap();
+                assert!(matches!(entry.target, ViewTarget::File { item } if item.id == file_id));
+            }
+        }
+        drop(library);
+        reopened.close().await.unwrap();
+        close_source(source).await;
+    }
+
+    async fn publish_sample(
+        library: &Library,
+        host: &TroveHost,
+        directory: &std::path::Path,
+    ) -> String {
+        let input = directory.join("sample.mp4");
+        std::fs::write(&input, b"daily view publication fixture").unwrap();
+        let manifest = host
+            .files()
+            .owner()
+            .files()
+            .unwrap()
+            .import_file(input)
             .await
             .unwrap();
-        assert_eq!(plan.definition.identity, presets::date_type().identity);
-        assert_eq!(plan.root.view, presets::DATE_TYPE_VIEW);
-        owner.close().await.unwrap();
+        let file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+        let command = library
+            .apply(
+                "daily-sample".into(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "sample.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(file.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        let item_id = &command.created_items["file"];
+        let external_id = |value| serde_json::json!({"namespace": "fixture-live", "value": value});
+        let public = serde_json::json!({
+            "author": {"external_id": external_id("author"), "title": "sample author"},
+            "work": {"external_id": external_id("work"), "title": "sample"},
+            "media": {"external_id": external_id("sample"), "name": "sample.mp4", "kind": "video"}
+        });
+        let public = PublicationMetadata::parse(&serde_json::to_vec(&public).unwrap()).unwrap();
+        library
+            .catalog()
+            .project_metadata(
+                "fixture-live",
+                PublishedFile {
+                    item_id,
+                    file: Some(&file),
+                    first_published_at_ms: Some(1_796_227_260_000),
+                    ..Default::default()
+                },
+                &public,
+            )
+            .await
+            .unwrap();
+        item_id.clone()
     }
 }
