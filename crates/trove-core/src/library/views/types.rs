@@ -115,6 +115,7 @@ pub struct Branch {
     pub label: String,
     pub predicate: ItemPredicate,
     /// Narrow date owners before reduction without changing publication's owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub date_sources: Vec<weft_core::items::ItemGroupConstraint>,
     pub next: Node,
 }
