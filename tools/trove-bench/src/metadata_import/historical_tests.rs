@@ -4,7 +4,7 @@ use trove_core::library::{
     ItemPredicate, ItemQuery, ItemQueryScope,
     catalog::{
         ARTIFACT_FILE_RELATION,
-        facts::{DATE_FACTS, PRESENTATION_FACTS, TimeField},
+        facts::{DATE_FACTS, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS, TimeField},
         projection::{PublicationMetadata, PublishedFile},
     },
     views::{
@@ -176,6 +176,15 @@ async fn historical_date_fixture() {
             "source-original-thirteen.jpg",
             None,
         ),
+        (
+            15,
+            "stream",
+            "other",
+            "2026-06-02/other/clip attachment.mp4",
+            "2026-06-02/other/clip attachment.mp4",
+            "clip attachment.mp4",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(
@@ -211,11 +220,14 @@ async fn historical_date_fixture() {
             .await;
         }
         let leaf = logical.rsplit('/').next().unwrap();
-        let (kind, mime, hash) = if folder == "video" {
-            ("video", "video/mp4", &video_hash)
+        let (kind, mime, hash) = if matches!(id, 3 | 15) {
+            ("file", None, &video_hash)
+        } else if folder == "video" {
+            ("video", Some("video/mp4"), &video_hash)
         } else {
-            ("image", "image/jpeg", &image_hash)
+            ("image", Some("image/jpeg"), &image_hash)
         };
+        let role = if id == 15 { "attachment" } else { "content" };
         insert(
             &connection,
             "resources",
@@ -252,7 +264,7 @@ async fn historical_date_fixture() {
                 ("id", id.into()),
                 ("artifact_id", id.into()),
                 ("blob_hash", hash.clone().into()),
-                ("role", "content".into()),
+                ("role", role.into()),
             ],
         )
         .await;
@@ -296,7 +308,7 @@ async fn historical_date_fixture() {
                 ("rel_path", logical.into()),
                 ("artifact_id", id.into()),
                 ("blob_hash", hash.clone().into()),
-                ("materialize_role", "content".into()),
+                ("materialize_role", role.into()),
             ],
         )
         .await;
@@ -475,7 +487,7 @@ async fn historical_date_fixture() {
     let views = compiler.views(&plan).unwrap();
     let mut artifacts = BTreeSet::new();
     let mut videos = BTreeSet::new();
-    for (_, _, kind, _, path, original, _) in members {
+    for (id, _, kind, _, path, original, _) in members {
         let parts: Vec<_> = path.split('/').collect();
         let (leaf, parent) = parts.split_last().unwrap();
         let mut directory = plan.root.clone();
@@ -570,7 +582,7 @@ async fn historical_date_fixture() {
             .query(
                 ItemQuery {
                     scope: ItemQueryScope::Children {
-                        parent: artifact,
+                        parent: artifact.clone(),
                         relation: ARTIFACT_FILE_RELATION.into(),
                     },
                     predicate: ItemPredicate::default(),
@@ -593,6 +605,23 @@ async fn historical_date_fixture() {
             binding_edge.properties[PRESENTATION_FACTS]["original_name"],
             original
         );
+        if matches!(id, 3 | 15) {
+            let item = open.library.get(artifact).await.unwrap();
+            let expected = if id == 3 { "video" } else { "file" };
+            assert_eq!(item.properties[MEDIA_KIND], expected);
+            assert_eq!(binding_edge.properties[MEDIA_KIND], expected);
+            assert!(!item.properties.contains_key(MEDIA_MIME));
+            assert!(!binding_edge.properties.contains_key(MEDIA_MIME));
+            assert_eq!(item.properties[PRESENTATION_FACTS]["raw_kind"], "file");
+            assert_eq!(
+                binding_edge.properties[PRESENTATION_FACTS]["raw_kind"],
+                "file"
+            );
+            assert_eq!(
+                binding_edge.properties[MEDIA_ROLE],
+                if id == 3 { "primary" } else { "attachment" }
+            );
+        }
     }
     assert_eq!(artifacts.len(), members.len());
     assert_eq!(videos.len(), 1);

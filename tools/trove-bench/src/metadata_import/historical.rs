@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     ItemProperties,
     catalog::{
-        facts::{FactOrigin, SOURCE_PROVIDER, TimeFact, TimeField, TimeInput, TimeValue},
+        facts::{
+            FactOrigin, MEDIA_KIND, SOURCE_PROVIDER, TimeFact, TimeField, TimeInput, TimeValue,
+        },
         normalize::normalize_time,
     },
     views::date_layout::{self, HistoricalVideoPath},
@@ -206,6 +208,14 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
         .expr_as(col("p", "rel_path"), Alias::new("logical"))
         .expr_as(col("e", "name"), Alias::new("edge_name"))
         .expr_as(col("b", "id"), Alias::new("binding_id"))
+        .expr_as(
+            col("a", "kind")
+                .eq("file")
+                .and(col("a", "mime_type").is_null())
+                .and(col("b", "variant_id").is_null())
+                .and(col("b", "role").eq("content")),
+            Alias::new("untyped_content"),
+        )
         .expr_as(col("r", "provider_id"), Alias::new("provider"))
         .expr_as(col("pp", "rel_path"), Alias::new("parent_path"))
         .expr_as(
@@ -270,12 +280,21 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
                 coordinates.push((placement, properties));
             }
         }
-        let (mut artifact, binding) = match coordinates.as_slice() {
+        let (mut artifact, mut binding) = match coordinates.as_slice() {
             [] => continue,
             [(_, properties)] => properties.clone(),
             [(first, _), (second, _)] => registered_aliases(first, second)?,
             _ => return Err(Failure("source_date_path_ambiguous")),
         };
+        if coordinates
+            .iter()
+            .all(|(placement, _)| placement.registered_untyped_video())
+        {
+            // The old date view classified these original MP4s before the
+            // generic artifact kind. Keep that evidence on its exact member.
+            artifact.insert(MEDIA_KIND.into(), "video".into());
+            binding.insert(MEDIA_KIND.into(), "video".into());
+        }
         row.date_properties = if key == "artifact_id" {
             if let Some((placement, _)) = coordinates.first()
                 && coordinates.iter().all(|(candidate, _)| {
@@ -331,6 +350,7 @@ fn registered_aliases(
 
 struct Placement {
     edge_id: i64,
+    untyped_content: bool,
     logical: String,
     edge_name: String,
     provider: String,
@@ -356,6 +376,10 @@ impl Placement {
             edge_id: row
                 .try_get("", "edge_id")
                 .map_err(|_| Failure("source_date_value"))?,
+            untyped_content: row
+                .try_get::<Option<bool>>("", "untyped_content")
+                .map_err(|_| Failure("source_date_value"))?
+                .unwrap_or_default(),
             logical: required("logical")?,
             edge_name: required("edge_name")?,
             provider: required("provider")?,
@@ -388,6 +412,17 @@ impl Placement {
         }
         let leaf = destination.next()?;
         destination.next().is_none().then_some(leaf)
+    }
+
+    fn registered_untyped_video(&self) -> bool {
+        let mp4 = |name: &str| {
+            name.rsplit_once('.')
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mp4"))
+        };
+        self.untyped_content
+            && self.type_group == "video"
+            && mp4(&self.logical)
+            && self.registered_flat_leaf().is_some_and(mp4)
     }
 
     fn coordinates(&self) -> Result<Option<(ItemProperties, ItemProperties)>> {
