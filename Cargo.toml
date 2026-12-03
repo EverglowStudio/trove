@@ -13,27 +13,27 @@ publish = false
 [workspace.dependencies]
 trove-integration-protocol = { path = "crates/trove-integration-protocol" }
 trove-integration-sdk = { path = "crates/trove-integration-sdk" }
-weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-route = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-account-private = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-host-logging = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-mount-bridge = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-mount-catalog = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-mount-publisher = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-file-cache = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-writeback = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-connectrpc-build = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-connectrpc = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a", default-features = false, features = ["json"] }
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-media-derive = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-uniffi = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
+weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-route = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-account-private = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-plugin-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-host-logging = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-file-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-mount-bridge = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-mount-catalog = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-mount-publisher = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-file-cache = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-writeback = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+connectrpc-build = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+connectrpc = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e", default-features = false, features = ["json"] }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-ui = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-media = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-media-derive = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+weft-archive = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+uniffi = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e", default-features = false, features = ["macro-scaffolding", "async-runtime", "default-async-runtime-tokio", "wasm-unstable-single-threaded"] }
 futures = "0.3"
 serde_json = "1"
 thiserror = "2"
@@ -49,5 +49,5 @@ debug = 0
 strip = "debuginfo"
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "8f177378713ce2e24d8b4cf9a87e92809938cd9a" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "f8daaf239bd8d56d69c502857385a8300d994f0e" }
