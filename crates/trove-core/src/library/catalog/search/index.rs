@@ -1,8 +1,8 @@
 use super::{
-    item_error,
+    Rank, item_error,
     projection::{self, Document, INPUT_BATCH},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{ConnectError, items::*};
 use weft_storage::{
     Store, db,
@@ -10,17 +10,19 @@ use weft_storage::{
         ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, QueryResult, SqliteTransactionMode,
         TransactionOptions, TransactionTrait,
         sea_query::{
-            ColumnDef, Cond, Expr, ExprTrait, Func, Index, OnConflict, Order, Query, Table,
-            UnionType, Value,
+            ColumnDef, Cond, Expr, ExprTrait, Func, Index, OnConflict, Order, Query,
+            SelectStatement, Table, UnionType, Value,
         },
     },
 };
 
-pub(super) const FORMAT: i32 = 1;
+pub(super) const FORMAT: i32 = 2;
 const STATE: &str = "trove_search_watermark";
 const DOCUMENT: &str = "trove_search_document";
 const POSTING: &str = "trove_search_posting";
 const DEPENDENCY: &str = "trove_search_dependency";
+const LITERAL: &str = "trove_search_literal";
+const LITERAL_BY_ITEM: &str = "trove_search_literal_item";
 const BY_ITEM: [(&str, &str); 2] = [
     (POSTING, "trove_search_posting_item"),
     (DEPENDENCY, "trove_search_dependency_item"),
@@ -69,11 +71,40 @@ pub(super) async fn provision(store: &Store) -> Result<(), ConnectError> {
 }
 
 async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
-    if db.get_database_backend() == DbBackend::Postgres {
+    let postgres = db.get_database_backend() == DbBackend::Postgres;
+    if postgres {
         let lock = Query::select()
             .expr(Func::cust("pg_advisory_xact_lock").arg(Func::cust("hashtext").arg(STATE)))
             .to_owned();
         db!(db.query_one(&lock)).map_err(database_error)?;
+    }
+    let byte_order = if postgres {
+        "COLLATE \"C\""
+    } else {
+        "COLLATE BINARY"
+    };
+    let mut literal = Table::create();
+    literal
+        .table(LITERAL)
+        .if_not_exists()
+        .col(ColumnDef::new("workspace").string().not_null())
+        .col(ColumnDef::new("term").string().not_null().extra(byte_order))
+        .col(ColumnDef::new("priority").integer().not_null())
+        .col(
+            ColumnDef::new("item_id")
+                .string()
+                .not_null()
+                .extra(byte_order),
+        )
+        .primary_key(
+            Index::create()
+                .col("workspace")
+                .col("term")
+                .col("priority")
+                .col("item_id"),
+        );
+    if !postgres {
+        literal.extra("WITHOUT ROWID");
     }
     for table in [
         Table::create()
@@ -107,6 +138,7 @@ async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
             .col(ColumnDef::new("item_id").string().not_null())
             .primary_key(Index::create().col("workspace").col("token").col("item_id"))
             .to_owned(),
+        literal,
         Table::create()
             .table(DEPENDENCY)
             .if_not_exists()
@@ -133,6 +165,18 @@ async fn create_layout(db: &DatabaseTransaction) -> Result<(), ConnectError> {
             .to_owned();
         db!(db.execute(&index)).map_err(database_error)?;
     }
+    // One best priority per Item and term. This same index serves deletion
+    // by Item and membership checks for residual candidates.
+    let by_item = Index::create()
+        .name(LITERAL_BY_ITEM)
+        .if_not_exists()
+        .table(LITERAL)
+        .unique()
+        .col("workspace")
+        .col("item_id")
+        .col("term")
+        .to_owned();
+    db!(db.execute(&by_item)).map_err(database_error)?;
     Ok(())
 }
 
@@ -155,6 +199,7 @@ pub(super) async fn validate_layout(store: &Store) -> Result<(), ConnectError> {
         ),
         (DOCUMENT, &["workspace", "item_id", "body"][..]),
         (POSTING, &["workspace", "token", "item_id"][..]),
+        (LITERAL, &["workspace", "term", "item_id", "priority"][..]),
         (DEPENDENCY, &["workspace", "source_id", "item_id"][..]),
     ] {
         let shape = Query::select()
@@ -164,7 +209,12 @@ pub(super) async fn validate_layout(store: &Store) -> Result<(), ConnectError> {
             .to_owned();
         db!(db.query_all(&shape)).map_err(|_| missing())?;
     }
-    let names = BY_ITEM.map(|(_, name)| name);
+    let names: Vec<_> = BY_ITEM
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain([LITERAL_BY_ITEM])
+        .collect();
+    let expected = names.len();
     let indexes = if db.get_database_backend() == DbBackend::Postgres {
         Query::select()
             .column("indexname")
@@ -180,7 +230,7 @@ pub(super) async fn validate_layout(store: &Store) -> Result<(), ConnectError> {
             .and_where(Expr::col("name").is_in(names))
             .to_owned()
     };
-    if db!(db.query_all(&indexes)).map_err(database_error)?.len() != BY_ITEM.len() {
+    if db!(db.query_all(&indexes)).map_err(database_error)?.len() != expected {
         return Err(missing());
     }
     Ok(())
@@ -192,13 +242,21 @@ async fn ensure_local_layout(store: &Store) -> Result<(), ConnectError> {
         let stmt = Query::select()
             .expr(1)
             .from("sqlite_schema")
-            .and_where(Expr::col("type").eq("table"))
-            .and_where(Expr::col("name").eq(STATE))
+            .cond_where(
+                Cond::any()
+                    .add(
+                        Cond::all()
+                            .add(Expr::col("type").eq("table"))
+                            .add(Expr::col("name").is_in([STATE, LITERAL])),
+                    )
+                    .add(
+                        Cond::all()
+                            .add(Expr::col("type").eq("index"))
+                            .add(Expr::col("name").eq(LITERAL_BY_ITEM)),
+                    ),
+            )
             .to_owned();
-        if db!(conn.query_one(&stmt))
-            .map_err(database_error)?
-            .is_none()
-        {
+        if db!(conn.query_all(&stmt)).map_err(database_error)?.len() != 3 {
             provision(store).await?;
         }
     }
@@ -308,7 +366,7 @@ async fn remove(
     space: &ItemSpaceKey,
     ids: Option<&[String]>,
 ) -> Result<(), ConnectError> {
-    for table in [POSTING, DEPENDENCY, DOCUMENT] {
+    for table in [LITERAL, POSTING, DEPENDENCY, DOCUMENT] {
         let mut stmt = Query::delete();
         stmt.from_table(table)
             .and_where(Expr::col("workspace").eq(&space.workspace_id));
@@ -320,11 +378,11 @@ async fn remove(
     Ok(())
 }
 
-async fn insert_rows(
+async fn insert_rows<const N: usize>(
     tx: &DatabaseTransaction,
     table: &'static str,
-    cols: [&'static str; 3],
-    rows: Vec<[Value; 3]>,
+    cols: [&'static str; N],
+    rows: Vec<[Value; N]>,
 ) -> Result<(), ConnectError> {
     let mut rows = rows.into_iter().peekable();
     while rows.peek().is_some() {
@@ -346,12 +404,16 @@ async fn insert(
 ) -> Result<(), ConnectError> {
     let mut rows = Vec::new();
     let mut posts = Vec::new();
+    let mut literals = Vec::new();
     let mut dependencies = Vec::new();
     for document in documents {
         let owner = || Value::from(document.item_id.clone());
         let workspace = || Value::from(space.workspace_id.clone());
         for key in document.keys() {
             posts.push([workspace(), key.into(), owner()]);
+        }
+        for (term, priority) in document.literal_priorities() {
+            literals.push([workspace(), term.into(), owner(), priority.into()]);
         }
         for id in document.dependencies().collect::<BTreeSet<_>>() {
             dependencies.push([workspace(), id.clone().into(), owner()]);
@@ -361,6 +423,13 @@ async fn insert(
     }
     insert_rows(tx, DOCUMENT, ["workspace", "item_id", "body"], rows).await?;
     insert_rows(tx, POSTING, ["workspace", "token", "item_id"], posts).await?;
+    insert_rows(
+        tx,
+        LITERAL,
+        ["workspace", "term", "item_id", "priority"],
+        literals,
+    )
+    .await?;
     insert_rows(
         tx,
         DEPENDENCY,
@@ -601,23 +670,156 @@ pub(super) async fn posting_cost<'a>(
     for key in keys {
         // A capped seek distinguishes rare keys without counting a common
         // posting run on every request.
-        let sample = Query::select()
-            .expr(1)
-            .from(POSTING)
-            .and_where(Expr::col("workspace").eq(&space.workspace_id))
-            .and_where(Expr::col("token").eq(key))
-            .limit(64)
-            .to_owned();
-        let stmt = Query::select()
-            .expr_as(Func::count(Expr::val(1)), "hits")
-            .from_subquery(sample, "cost_sample")
-            .to_owned();
-        let row = db!(store.connection().query_one(&stmt))
-            .map_err(database_error)?
-            .ok_or_else(schema_error)?;
-        cost += row.try_get::<i64>("", "hits").map_err(database_error)?;
+        cost += posting_count(store, space, key, 64).await?;
     }
     Ok(cost)
+}
+
+async fn read_count(store: &Store, query: &SelectStatement) -> Result<i64, ConnectError> {
+    let row = db!(store.connection().query_one(query))
+        .map_err(database_error)?
+        .ok_or_else(schema_error)?;
+    row.try_get("", "hits").map_err(database_error)
+}
+
+async fn posting_count(
+    store: &Store,
+    space: &ItemSpaceKey,
+    key: &str,
+    limit: u64,
+) -> Result<i64, ConnectError> {
+    let run = Query::select()
+        .expr(1)
+        .from(POSTING)
+        .and_where(Expr::col("workspace").eq(&space.workspace_id))
+        .and_where(Expr::col("token").eq(key))
+        .limit(limit)
+        .to_owned();
+    let count = Query::select()
+        .expr_as(Func::count(Expr::val(1)), "hits")
+        .from_subquery(run, "posting_run")
+        .to_owned();
+    read_count(store, &count).await
+}
+
+fn ready_state(space: &ItemSpaceKey, state: &State) -> SelectStatement {
+    Query::select()
+        .expr(1)
+        .from(STATE)
+        .cond_where(conditional(space, state))
+        .to_owned()
+}
+
+pub(super) struct LiteralPage {
+    pub count: u64,
+    pub documents: Vec<(Document, i32)>,
+}
+
+pub(super) async fn literal_page(
+    store: &Store,
+    space: &ItemSpaceKey,
+    state: &State,
+    term: &str,
+    after: Option<&Rank>,
+    limit: usize,
+) -> Result<LiteralPage, ConnectError> {
+    let mut select = Query::select()
+        .from(LITERAL)
+        .and_where(Expr::col("workspace").eq(&space.workspace_id))
+        .and_where(Expr::col("term").eq(term))
+        .and_where(Expr::exists(ready_state(space, state)))
+        .to_owned();
+    // One extra row establishes whether a count is needed. Most queries
+    // match fewer Items than one page and can use the row count directly.
+    let mut candidates = select.clone();
+    candidates
+        .columns(["item_id", "priority"])
+        .order_by("priority", Order::Asc)
+        .order_by("item_id", Order::Asc)
+        .limit(limit as u64);
+    if let Some(after) = after {
+        candidates.and_where(
+            Expr::tuple([Expr::col("priority"), Expr::col("item_id")]).gt(Expr::tuple([
+                Expr::val(Rank::priority(after.matched_as, after.field)),
+                Expr::val(&after.id),
+            ])),
+        );
+    }
+    let priorities = db!(store.connection().query_all(&candidates))
+        .map_err(database_error)?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "item_id")
+                    .map_err(database_error)?,
+                row.try_get::<i32>("", "priority").map_err(database_error)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, ConnectError>>()?;
+    let count = if after.is_none() && priorities.len() < limit {
+        priorities.len() as u64
+    } else {
+        let count = select.expr_as(Func::count(Expr::val(1)), "hits").to_owned();
+        read_count(store, &count)
+            .await?
+            .try_into()
+            .map_err(|_| schema_error())?
+    };
+    if priorities.is_empty() {
+        return Ok(LiteralPage {
+            count,
+            documents: Vec::new(),
+        });
+    }
+    // Look up the bounded page separately. PostgreSQL can plan a join between
+    // differently collated Item ID columns as a full document scan.
+    let page = Query::select()
+        .column("body")
+        .from(DOCUMENT)
+        .and_where(Expr::col("workspace").eq(&space.workspace_id))
+        .and_where(Expr::col("item_id").is_in(priorities.keys()))
+        .and_where(Expr::exists(ready_state(space, state)))
+        .to_owned();
+    let rows = db!(store.connection().query_all(&page)).map_err(database_error)?;
+    if rows.len() != priorities.len() {
+        return Err(item_error(ItemError::StaleVersion));
+    }
+    let documents = rows
+        .iter()
+        .map(|row| {
+            let document = read_document(row)?;
+            let priority = *priorities.get(&document.item_id).ok_or_else(schema_error)?;
+            Ok((document, priority))
+        })
+        .collect::<Result<_, ConnectError>>()?;
+    Ok(LiteralPage { count, documents })
+}
+
+pub(super) async fn remove_covered_keys(
+    store: &Store,
+    space: &ItemSpaceKey,
+    keys: &mut BTreeSet<String>,
+    term: &str,
+    literal_count: u64,
+) -> Result<(), ConnectError> {
+    for key in keys.clone() {
+        // Every indexed word-prefix hit contains each unmodified gram of this
+        // term. Equal cardinality proves this entire run is already counted.
+        if key
+            .strip_prefix('g')
+            .is_some_and(|gram| term.contains(gram))
+            && posting_count(store, space, &key, literal_count.saturating_add(1)).await?
+                == literal_count as i64
+        {
+            keys.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+fn read_document(row: &QueryResult) -> Result<Document, ConnectError> {
+    let body = row.try_get::<Vec<u8>>("", "body").map_err(database_error)?;
+    serde_json::from_slice(&body).map_err(|_| schema_error())
 }
 
 pub(super) async fn candidates(
@@ -626,6 +828,7 @@ pub(super) async fn candidates(
     state: &State,
     keys: &BTreeSet<String>,
     authorized: Option<&BTreeSet<String>>,
+    counted_literal: Option<&str>,
     after: &str,
     limit: usize,
 ) -> Result<Vec<Document>, ConnectError> {
@@ -646,6 +849,16 @@ pub(super) async fn candidates(
         if let Some(ids) = authorized {
             seek.and_where(Expr::col("item_id").is_in(ids));
         }
+        if let Some(term) = counted_literal {
+            let counted = Query::select()
+                .expr(1)
+                .from(LITERAL)
+                .and_where(Expr::col((LITERAL, "workspace")).eq(&space.workspace_id))
+                .and_where(Expr::col((LITERAL, "term")).eq(term))
+                .and_where(Expr::col((LITERAL, "item_id")).equals((POSTING, "item_id")))
+                .to_owned();
+            seek.and_where(Expr::exists(counted).not());
+        }
         Query::select()
             .column("item_id")
             .from_subquery(seek, "posting")
@@ -664,26 +877,16 @@ pub(super) async fn candidates(
         .order_by("item_id", Order::Asc)
         .limit(limit as u64)
         .to_owned();
-    let ready = Query::select()
-        .expr(1)
-        .from(STATE)
-        .cond_where(conditional(space, state))
-        .to_owned();
     let stmt = Query::select()
         .column("body")
         .from(DOCUMENT)
         .and_where(Expr::col("workspace").eq(&space.workspace_id))
         .and_where(Expr::col("item_id").in_subquery(hits))
-        .and_where(Expr::exists(ready))
+        .and_where(Expr::exists(ready_state(space, state)))
         .order_by("item_id", Order::Asc)
         .to_owned();
     let rows = db!(store.connection().query_all(&stmt)).map_err(database_error)?;
-    rows.into_iter()
-        .map(|row| {
-            let body = row.try_get::<Vec<u8>>("", "body").map_err(database_error)?;
-            serde_json::from_slice(&body).map_err(|_| schema_error())
-        })
-        .collect()
+    rows.iter().map(read_document).collect()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

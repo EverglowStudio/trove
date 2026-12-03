@@ -66,6 +66,35 @@ impl Document {
         keys
     }
 
+    pub fn literal_priorities(&self) -> BTreeMap<String, i32> {
+        let mut priorities = BTreeMap::<String, i32>::new();
+        for field in &self.fields {
+            field
+                .text
+                .literals(field.kind != SearchField::Summary, |term, matched| {
+                    let priority = Rank::priority(matched, field.kind);
+                    priorities
+                        .entry(term.to_owned())
+                        .and_modify(|current| *current = (*current).min(priority))
+                        .or_insert(priority);
+                });
+        }
+        // A Latin prefix proves a non-summary match. Another field can rank
+        // higher through an internal substring or an exact match.
+        for (term, priority) in priorities.iter_mut().filter(|(term, _)| term.is_ascii()) {
+            for field in self
+                .fields
+                .iter()
+                .filter(|field| field.kind != SearchField::Summary)
+            {
+                if let Some(matched) = field.text.literal_match(term) {
+                    *priority = (*priority).min(Rank::priority(matched, field.kind));
+                }
+            }
+        }
+        priorities
+    }
+
     pub fn dependencies(&self) -> impl Iterator<Item = &String> {
         self.fields.iter().flat_map(|field| &field.evidence)
     }

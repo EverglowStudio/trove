@@ -438,11 +438,18 @@ async fn index_metrics(owner: &Owner) -> (i64, i64) {
                         &["workspace", "token", "item_id"][..],
                     ),
                     (
+                        "trove_search_literal",
+                        &["workspace", "term", "item_id", "priority"][..],
+                    ),
+                    (
                         "trove_search_dependency",
                         &["workspace", "source_id", "item_id"][..],
                     ),
                 ] {
                     let length = |column: &'static str| {
+                        if column == "priority" {
+                            return Expr::val(4);
+                        }
                         if conn.get_database_backend() == DbBackend::Postgres {
                             Expr::from(Func::cust("octet_length").arg(Expr::col(column)))
                         } else {
@@ -471,6 +478,194 @@ async fn index_metrics(owner: &Owner) -> (i64, i64) {
         })
         .await
         .unwrap()
+}
+
+async fn ranked_pages(library: &Library, mut query: SearchRequest) -> (u64, Vec<SearchHit>) {
+    let mut hits = Vec::new();
+    loop {
+        let page = library.catalog().search(query.clone()).await.unwrap();
+        hits.extend(page.hits);
+        if let Some(next) = page.next {
+            query.after = next;
+        } else {
+            assert_eq!(page.total, hits.len() as u64);
+            return (page.total, hits);
+        }
+    }
+}
+
+async fn verify_ranked_literals(library: &Library) {
+    library.catalog().initialize().await.unwrap();
+    let fixture = library
+        .apply(
+            "ranked-literals-source".into(),
+            None,
+            vec![
+                directory("root", "开放目录"),
+                directory("private", "另一个目录"),
+                directory("prefix", "Prearchive shots"),
+                file("file", "canonical.bin"),
+                record("title", WORK_TYPE, "Archive", None, Default::default()),
+                record("han", TAG_TYPE, "城市", None, Default::default()),
+                record("spaced", WORK_TYPE, "城 市", None, Default::default()),
+                record(
+                    "inside",
+                    WORK_TYPE,
+                    "Prearchive entries",
+                    None,
+                    [(ALIASES_PROPERTY.into(), json!(["archive copy"]))].into(),
+                ),
+                record(
+                    "summary",
+                    WORK_TYPE,
+                    "Filing",
+                    None,
+                    [(SUMMARY_PROPERTY.into(), json!("archive"))].into(),
+                ),
+                record(
+                    "typo",
+                    WORK_TYPE,
+                    "archivf",
+                    None,
+                    [(SUMMARY_PROPERTY.into(), json!("archive"))].into(),
+                ),
+                edge(
+                    "title",
+                    DIRECTORY_RELATION,
+                    "root",
+                    "title",
+                    "entry",
+                    Default::default(),
+                ),
+                edge(
+                    "good",
+                    DIRECTORY_RELATION,
+                    "root",
+                    "file",
+                    "archive public.png",
+                    Default::default(),
+                ),
+                edge(
+                    "other",
+                    DIRECTORY_RELATION,
+                    "private",
+                    "file",
+                    "archive private.png",
+                    Default::default(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let exact_reference = ItemPredicate::Ids {
+        ids: fixture.created_items.values().cloned().collect(),
+    };
+    for term in ["archive", "archiv", "城市"] {
+        let query = SearchRequest {
+            limit: 2,
+            ..request(term)
+        };
+        let ranked = ranked_pages(library, query.clone()).await;
+        assert_eq!(
+            ranked,
+            ranked_pages(
+                library,
+                SearchRequest {
+                    predicate: exact_reference.clone(),
+                    ..query
+                }
+            )
+            .await,
+            "{term}"
+        );
+    }
+    let catalog = library.catalog();
+    let all = catalog.search(request("archive")).await.unwrap();
+    assert_eq!(all.total, 6);
+    assert_eq!(all.hits[0].item_id, fixture.created_items["title"]);
+    assert_eq!(all.hits[4].matched_as, SearchMatch::Typo);
+    assert_eq!(all.hits[5].field, SearchField::Summary);
+    assert!(all.hits.iter().any(|hit| {
+        hit.item_id == fixture.created_items["inside"] && hit.field == SearchField::Title
+    }));
+    let work = catalog
+        .search(SearchRequest {
+            predicate: ItemFilter {
+                types: vec![WORK_TYPE.into()],
+                properties: Vec::new(),
+            }
+            .into(),
+            ..request("archive")
+        })
+        .await
+        .unwrap();
+    assert_eq!(work.total, 4);
+    assert!(work.hits.iter().all(|hit| hit.kind == SearchKind::Work));
+    let scope = ItemQueryScope::Reachable {
+        root: fixture.created_items["root"].clone(),
+        relation: DIRECTORY_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        depth: ItemQueryDepth::All,
+        include_self: false,
+    };
+    let scoped = SearchRequest {
+        scope,
+        ..request("archive")
+    };
+    let first = catalog.search(scoped.clone()).await.unwrap();
+    assert_eq!(first.total, 2);
+    assert_eq!(first.hits[1].snippet, "archive public.png");
+
+    let page = catalog
+        .search(SearchRequest {
+            limit: 1,
+            ..request("archive")
+        })
+        .await
+        .unwrap();
+    let item = ItemRef::Id(fixture.created_items["title"].clone());
+    let edge_id = fixture.created_edges["good"].clone();
+    library
+        .apply(
+            "ranked-literals-hide".into(),
+            None,
+            vec![
+                ItemMutation::Delete { item: item.clone() },
+                ItemMutation::Unlink {
+                    edge_id: edge_id.clone(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let hidden = catalog.search(request("archive")).await.unwrap();
+    assert_eq!(hidden.total, all.total - 1);
+    assert_eq!(catalog.search(scoped.clone()).await.unwrap().total, 0);
+    let stale = catalog
+        .search(SearchRequest {
+            after: page.next.unwrap(),
+            ..request("archive")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Aborted);
+
+    library
+        .apply(
+            "ranked-literals-resume".into(),
+            None,
+            vec![
+                ItemMutation::Restore { item },
+                ItemMutation::RestoreEdge { edge_id },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog.search(scoped).await.unwrap().hits, first.hits);
+    let restored = catalog.search(request("archive")).await.unwrap();
+    assert_eq!(restored.hits, all.hits);
+    catalog.rebuild_search().await.unwrap();
+    assert_eq!(catalog.search(request("archive")).await.unwrap(), restored);
 }
 
 pub async fn run(database: &str, synthetic_works: u32) -> Report {
@@ -684,6 +879,8 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
     );
     let reopened_ms = elapsed(started);
     let (indexed_documents, index_payload_bytes) = index_metrics(&reopened).await;
+    let ranked = Library::local(reopened.clone(), "catalog-search-ranked-literals");
+    verify_ranked_literals(&ranked).await;
     reopened.close().await.unwrap();
     query_times.sort_by(f64::total_cmp);
     Report {

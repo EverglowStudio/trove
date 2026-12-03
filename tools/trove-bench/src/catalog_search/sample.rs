@@ -62,11 +62,18 @@ pub async fn index_size(owner: &Owner, workspace: &str) -> Result<IndexSize, Con
                         &["workspace", "token", "item_id"][..],
                     ),
                     (
+                        "trove_search_literal",
+                        &["workspace", "term", "item_id", "priority"][..],
+                    ),
+                    (
                         "trove_search_dependency",
                         &["workspace", "source_id", "item_id"][..],
                     ),
                 ] {
                     let length = |column: &'static str| {
+                        if column == "priority" {
+                            return Expr::val(4);
+                        }
                         if conn.get_database_backend() == DbBackend::Postgres {
                             Expr::from(Func::cust("octet_length").arg(Expr::col(column)))
                         } else {

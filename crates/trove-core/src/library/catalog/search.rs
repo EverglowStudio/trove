@@ -17,7 +17,7 @@ pub use projection::ALIASES_PROPERTY;
 use projection::Document;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rpc::SearchService;
-use text::QueryText;
+use text::{LiteralQuery, QueryText};
 
 const HIT_BATCH: usize = 64;
 const MAX_CURSOR_BYTES: usize = 1024;
@@ -96,6 +96,15 @@ struct Rank {
     matched_as: SearchMatch,
     field: SearchField,
     id: String,
+}
+
+impl Rank {
+    fn priority(matched_as: SearchMatch, field: SearchField) -> i32 {
+        let matches = SearchMatch::Typo as i32 + 1;
+        let fields = SearchField::Summary as i32 + 1;
+        (i32::from(field == SearchField::Summary) * matches + matched_as as i32) * fields
+            + field as i32
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,8 +359,51 @@ async fn page(
     };
     let mut found = BTreeMap::new();
     let mut total = 0;
-    let mut last = String::new();
     let limit = request.limit as usize;
+    let mut counted_literal = None;
+    if !constrained && let Some(literal) = query.literal() {
+        let term = literal.term();
+        // The ready generation is built from the live All selection at this
+        // exact Item revision. The ranked rows count that same selection.
+        // Scopes that can hide Items or evidence still use graph admission.
+        let first =
+            index::literal_page(store, space, &state, term, after.as_ref(), limit + 1).await?;
+        total = first.count;
+        let admitted = allowed(
+            store,
+            space,
+            &version,
+            request.scope.clone(),
+            request.predicate.clone(),
+            first
+                .documents
+                .iter()
+                .map(|(doc, _)| doc.item_id.clone())
+                .collect(),
+        )
+        .await?;
+        for (document, priority) in first.documents {
+            if !admitted.contains(&document.item_id) {
+                return Err(item_error(ItemError::StaleVersion));
+            }
+            let (rank, hit) = document
+                .hit(query, None)
+                .filter(|(rank, _)| Rank::priority(rank.matched_as, rank.field) == priority)
+                .ok_or_else(|| ConnectError::internal("catalog literal rank is inconsistent"))?;
+            found.insert(rank, hit);
+        }
+        match literal {
+            LiteralQuery::Han(_) => keys.clear(),
+            LiteralQuery::Latin(_) if total > 0 => {
+                counted_literal = Some(term);
+                if total >= HIT_BATCH as u64 {
+                    index::remove_covered_keys(store, space, &mut keys, term, total).await?;
+                }
+            }
+            LiteralQuery::Latin(_) => {}
+        }
+    }
+    let mut last = String::new();
     // Check every candidate batch before counting or taking the top page.
     loop {
         let documents = index::candidates(
@@ -360,6 +412,7 @@ async fn page(
             &state,
             &keys,
             authorized.as_ref(),
+            counted_literal,
             &last,
             HIT_BATCH,
         )

@@ -7,6 +7,8 @@ use weft_core::ConnectError;
 const MAX_QUERY_CHARS: usize = 128;
 const MAX_QUERY_BYTES: usize = 1024;
 const GRAM_WIDTH: usize = 3;
+const MIN_LITERAL_LATIN: usize = 3;
+const MAX_LITERAL_LATIN: usize = 12;
 
 fn normalized(value: &str) -> String {
     let folded: String = value
@@ -56,6 +58,20 @@ pub(super) struct QueryText {
     fuzzy: Option<Vec<char>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiteralQuery<'a> {
+    Han(&'a str),
+    Latin(&'a str),
+}
+
+impl<'a> LiteralQuery<'a> {
+    pub(super) fn term(self) -> &'a str {
+        match self {
+            Self::Han(term) | Self::Latin(term) => term,
+        }
+    }
+}
+
 impl QueryText {
     pub(super) fn new(value: &str) -> Result<Self, ConnectError> {
         if value.len() > MAX_QUERY_BYTES || value.contains('\0') {
@@ -84,6 +100,21 @@ impl QueryText {
 
     pub(super) fn keys(&self) -> BTreeSet<String> {
         self.keys_with_tail(None)
+    }
+
+    pub(super) fn literal(&self) -> Option<LiteralQuery<'_>> {
+        if !self.has_digit
+            && self.folded.chars().all(is_han)
+            && self.folded.chars().count() <= GRAM_WIDTH
+        {
+            return Some(LiteralQuery::Han(&self.folded));
+        }
+        if (MIN_LITERAL_LATIN..=MAX_LITERAL_LATIN).contains(&self.folded.len())
+            && self.folded.bytes().all(|byte| byte.is_ascii_alphabetic())
+        {
+            return Some(LiteralQuery::Latin(&self.folded));
+        }
+        None
     }
 
     pub(super) fn alternate_keys(&self) -> Option<BTreeSet<String>> {
@@ -293,6 +324,57 @@ impl SearchText {
                 romanized_keys(&self.units[start..], String::new(), keys);
             }
         }
+    }
+
+    pub(super) fn literals(&self, include_latin: bool, mut visit: impl FnMut(&str, SearchMatch)) {
+        let mut emit = |term: &str| {
+            let matched = if term == self.folded {
+                SearchMatch::Exact
+            } else {
+                SearchMatch::Original
+            };
+            visit(term, matched);
+        };
+        // Fields with Han also match the literal choices of the reading
+        // units. That path joins normalized words before matching.
+        let compact;
+        let literal = if self.han {
+            compact = self.folded.replace(' ', "");
+            compact.as_str()
+        } else {
+            self.folded.as_str()
+        };
+        if self.han {
+            for run in literal.split(|ch: char| !is_han(ch) || ch.is_numeric()) {
+                for (start, _) in run.char_indices() {
+                    let suffix = &run[start..];
+                    for (end, ch) in suffix.char_indices().take(GRAM_WIDTH) {
+                        emit(&suffix[..end + ch.len_utf8()]);
+                    }
+                }
+            }
+        }
+        if include_latin {
+            for word in literal.split(|ch: char| !ch.is_ascii_alphabetic()) {
+                for width in MIN_LITERAL_LATIN..=MAX_LITERAL_LATIN.min(word.len()) {
+                    emit(&word[..width]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn literal_match(&self, term: &str) -> Option<SearchMatch> {
+        if term == self.folded {
+            return Some(SearchMatch::Exact);
+        }
+        let characters = term.chars();
+        (self.folded.contains(term)
+            || (self.han
+                && self
+                    .units
+                    .windows(characters.clone().count())
+                    .any(|units| units.iter().map(|unit| unit.literal).eq(characters.clone()))))
+        .then_some(SearchMatch::Original)
     }
 
     fn pinyin(&self) -> String {
