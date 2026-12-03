@@ -61,7 +61,7 @@ trove-management = { path = "../trove-management" }
 trove-browser-helper = { path = "../../browser-helper/receiver" }
 weft-file-host.workspace = true
 weft-host-logging.workspace = true
-weft-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "23c27455f4379fde9fd832ac25dbd2514eddbc55" }
+weft-host = { git = "https://github.com/EverglowStudio/weft.git", rev = "da6ce382a436db330fa0a8d02de63ffc785c9099" }
 weft-core.workspace = true
 weft-storage.workspace = true
 weft-ingest.workspace = true
