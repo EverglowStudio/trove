@@ -352,13 +352,20 @@ def project_object(source_fd, dest_fd, digest, size, device, touched):
                 created = True
             except FileExistsError:
                 pass
-            alias = os.stat(digest, dir_fd=dest_shard, follow_symlinks=False)
-            if (alias.st_dev, alias.st_ino, alias.st_mode, alias.st_size) != (
-                original.st_dev, original.st_ino, original.st_mode, original.st_size,
-            ):
+            expected = (original.st_dev, original.st_ino, original.st_size)
+            try:
+                alias = os.stat(digest, dir_fd=dest_shard, follow_symlinks=False)
+                current = os.stat(digest, dir_fd=source_shard, follow_symlinks=False)
+                # Inherited ACLs can report different permissions for the same inode
+                # at two paths. Compare permissions only along the original path.
+                check(stat.S_ISREG(alias.st_mode) and (alias.st_dev, alias.st_ino, alias.st_size) == expected
+                      and (current.st_dev, current.st_ino, current.st_size) == expected
+                      and current.st_mode == original.st_mode, "history_source_object_changed")
+            except (OSError, Refused):
                 if created:
-                    os.unlink(digest, dir_fd=dest_shard)
-                raise Refused("history_source_object_changed")
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(digest, dir_fd=dest_shard)
+                raise
             touched.setdefault(first, set()).add(second)
             return created
 
