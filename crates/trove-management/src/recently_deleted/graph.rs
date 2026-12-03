@@ -6,12 +6,15 @@ use trove_core::library::{
         WORK_FILE_RELATION, WORK_TYPE, facts::MEDIA_ROLE, projection::PUBLICATION_MEMBER_NAMESPACE,
     },
 };
-use weft_ingest::jobs::{JobError, JobStore};
+use weft_ingest::jobs::JobStore;
 use weft_storage::{
     Store,
-    items::publication::{
-        publication_edge, publication_edges_from, publication_edges_touching, publication_item,
-        publication_state,
+    items::{
+        MAX_ITEM_MUTATIONS,
+        publication::{
+            publication_edge, publication_edges_from, publication_edges_to, publication_item,
+            publication_state,
+        },
     },
 };
 
@@ -325,48 +328,50 @@ impl<'a> Graph<'a> {
         key: &str,
         hidden: bool,
     ) -> Result<Vec<ItemMutation>> {
-        let aliases = match JobStore::managed_source_edges_in_transaction(
+        let aliases = JobStore::managed_source_edges_in_transaction(
             self.tx,
             self.space,
             &member.file_id,
             file,
             key,
-            store::MAX_PAGE,
+            MAX_ITEM_MUTATIONS as u32,
         )
-        .await
-        {
-            Ok(aliases) => aliases,
-            Err(JobError::Capacity) if hidden => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        if hidden && !aliases.is_empty() {
-            let edges = match publication_edges_touching(
-                self.tx,
-                self.space,
-                &member.file_id,
-                store::MAX_PAGE,
-            )
-            .await
-            {
-                Ok(edges) => edges,
-                Err(ItemError::Capacity) => return Ok(Vec::new()),
-                Err(error) => return Err(item_error(error)),
-            };
-            for edge in edges.iter().filter(|edge| {
-                edge.visible
-                    && edge.child == member.file_id
-                    && edge.id != member.binding_id
-                    && edge.relation == ARTIFACT_FILE_RELATION
-            }) {
-                if publication_member_key(&self.item(&edge.parent).await?) == Some(key) {
-                    return Ok(Vec::new());
-                }
-            }
+        .await?;
+        if hidden && !aliases.is_empty() && self.other_source_binding(member, key).await? {
+            return Ok(Vec::new());
         }
         Ok(aliases
             .into_iter()
             .map(|edge| hide_edge(&edge.id, &edge.id, hidden))
             .collect())
+    }
+
+    async fn other_source_binding(&self, member: &TrashMember, key: &str) -> Result<bool> {
+        let mut after = None;
+        loop {
+            let page = publication_edges_to(
+                self.tx,
+                self.space,
+                &member.file_id,
+                ARTIFACT_FILE_RELATION,
+                after.as_deref(),
+                store::MAX_PAGE,
+            )
+            .await
+            .map_err(item_error)?;
+            for edge in &page {
+                if edge.visible
+                    && edge.id != member.binding_id
+                    && publication_member_key(&self.item(&edge.parent).await?) == Some(key)
+                {
+                    return Ok(true);
+                }
+            }
+            if page.len() < store::MAX_PAGE as usize {
+                return Ok(false);
+            }
+            after = page.into_iter().next_back().map(|edge| edge.id);
+        }
     }
 
     async fn apply(
@@ -376,6 +381,9 @@ impl<'a> Graph<'a> {
         action: &str,
         mutations: &[ItemMutation],
     ) -> Result<u64> {
+        if mutations.len() > MAX_ITEM_MUTATIONS {
+            return Err(Error::Capacity);
+        }
         let applied = platform
             .item_mutate_in_transaction(
                 self.tx,

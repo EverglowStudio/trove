@@ -91,6 +91,7 @@ async fn completed(
                 &children[0].key(),
             )
             .await
+            .unwrap()
             .unwrap();
             assert!(alias.created);
             assert_eq!(alias.parent_item_id, parent.object.item_id);

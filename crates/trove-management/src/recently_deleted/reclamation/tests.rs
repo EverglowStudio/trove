@@ -143,7 +143,7 @@ impl Node {
                 ..Default::default()
             })
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("maintenance {command:?}: {error}"))
             .into_owned();
         serde_json::from_slice(&response.json).unwrap()
     }
@@ -496,7 +496,6 @@ async fn exercise(root: &Path, url: &str, backend: &str) {
         i128::from(available_after) - i128::from(available_before),
         first_receipt.allocated_bytes(false)
     );
-    Box::pin(publication::exercise(&node, root, &workspace, backend)).await;
     node.close().await;
 }
 

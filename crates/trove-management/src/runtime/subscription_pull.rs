@@ -550,7 +550,10 @@ impl Management {
 
     pub async fn complete_subscription_pull(&self, proof: &JobLeaseProof) -> Result<()> {
         let jobs = self.ingest.jobs();
-        let claim = jobs.bind_lease(proof).await?;
+        let claim = jobs
+            .bind_lease(proof)
+            .await?
+            .with_target_exclusion(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION);
         while let Some(edge) = jobs.next_placement(&proof.key).await? {
             jobs::publish_job_placement(
                 &self.platform,

@@ -7,7 +7,10 @@ use trove_core::library::catalog::{
 use weft_ingest::jobs::{JobError, JobStore, JobTargetFileRole, PublicationObject};
 use weft_storage::{
     Store,
-    items::{ItemContentKind, LocalFileStatus, publication::publication_edges_touching},
+    items::{
+        ItemContentKind, LocalFileStatus, MAX_ITEM_MUTATIONS,
+        publication::publication_edges_touching,
+    },
 };
 
 pub(super) struct Approval {
@@ -140,7 +143,7 @@ impl ManagementStore {
                 tx,
                 &reference.space,
                 &reference.item.summary.id,
-                BOUND,
+                MAX_ITEM_MUTATIONS as u32,
             )
             .await
             {
@@ -160,7 +163,7 @@ impl ManagementStore {
                     &reference.item.summary.id,
                     &recognized[0].file,
                     key,
-                    BOUND,
+                    MAX_ITEM_MUTATIONS as u32,
                 )
                 .await
                 {
