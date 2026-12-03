@@ -37,6 +37,51 @@ mod transport;
 pub mod writeback;
 
 pub use runtime::NasHost;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "only the integrated acceptance runner starts this isolated NAS role"]
+async fn joint_acceptance_isolated_nas() {
+    let config_path = std::path::PathBuf::from(
+        std::env::var_os("TROVE_JOINT_NAS_CONFIG").expect("isolated fixture configuration"),
+    );
+    let mut config = config::Config::read(&config_path).unwrap();
+    assert_eq!(config.workspace_id, "joint-fixture");
+    assert!(config.listen.ip().is_loopback() && config.health_listen.ip().is_loopback());
+    let root = config_path.parent().unwrap();
+    assert_eq!(config.data_root, root.join("nas"));
+    assert_eq!(config.database_url_file, root.join("database-url"));
+    let database_url = std::fs::read_to_string(&config.database_url_file).unwrap();
+    assert!(database_url.starts_with("postgres://postgres@127.0.0.1:"));
+    assert!(database_url.contains("/quality_"));
+    config.volume.test_reserve = Some(1);
+    let mut signals = weft_host::Signals::install().unwrap();
+    NasHost::initialize(config.clone())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let nas = NasHost::open(config).await.unwrap();
+    let endpoints = nas.endpoints().unwrap();
+    let ready = serde_json::json!({
+        "management_socket": endpoints.management_socket,
+        "platform_socket": endpoints.platform_socket,
+        "listen": endpoints.listen,
+        "node_id": nas.owner().identity(),
+        "postgres": true,
+    });
+    std::fs::write(
+        root.join("nas-ready.part"),
+        serde_json::to_vec(&ready).unwrap(),
+    )
+    .unwrap();
+    std::fs::rename(root.join("nas-ready.part"), root.join("nas-ready.json")).unwrap();
+    tokio::select! {
+        result = nas.wait_stopped() => result.unwrap(),
+        _ = signals.wait() => {}
+    }
+    nas.close().await.unwrap();
+}
 use support::{WAIT, id, space};
 use trove_management::{api::*, rpc};
 use weft_core::{
