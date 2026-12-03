@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::library::views::date_layout::display_name as literal;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 pub(super) fn enabled(plan: &ViewPlan) -> bool {
@@ -24,27 +25,6 @@ pub(super) fn normalize(value: &mut String) {
 pub(super) fn wide_key(key: &str) -> bool {
     key.len() > readable_names::BASE_BYTES
         && date_layout::exact_index_name(&literal(key)).as_deref() == Some(key)
-}
-
-/// Date coordinates store the reversible naming key used by graph indexes.
-/// Expose the filesystem component, including literal punctuation.
-pub(super) fn literal(key: &str) -> String {
-    if !key.contains('%') && is_nfc(key) {
-        return key.into();
-    }
-    let decoded = readable_names::unescape(key)
-        .unwrap_or_else(|_| key.to_owned())
-        .nfc()
-        .collect::<String>();
-    if decoded.is_empty()
-        || matches!(decoded.as_str(), "." | "..")
-        || decoded.starts_with(".weft-publish-")
-        || decoded.contains(['/', '\0'])
-    {
-        key.into()
-    } else {
-        decoded
-    }
 }
 
 /// Allocate duplicate names around the literal names already held by siblings.

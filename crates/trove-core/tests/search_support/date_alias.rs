@@ -1,11 +1,20 @@
 use super::*;
 use trove_core::library::{
-    catalog::facts::{MEDIA_ROLE, MediaRole},
-    views::date_layout::historical_flat_alias,
+    catalog::{
+        facts::{
+            FactOrigin, Facts, MediaFacts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput,
+            fact_properties,
+        },
+        normalize::normalize_time,
+    },
+    views::{
+        EntryIdentity, ViewLookupRequest, ViewTarget, date_layout::historical_flat_alias, presets,
+    },
 };
 use weft_storage::sea_orm::TransactionTrait;
 
 const SPACE: &str = "catalog-search-date-alias";
+const DAY: &str = "2026-09-23";
 const PRIMARY: &str = "springnote.json";
 const ALIAS: &str = "Vintage (Café) 100%.log";
 const SIBLING: &str = "shared-aurora.mp4";
@@ -22,9 +31,39 @@ impl Fixture {
     pub(super) async fn create(owner: &std::sync::Arc<Owner>) -> Self {
         let library = Library::local(owner.clone(), SPACE);
         library.catalog().initialize().await.unwrap();
-        let (dates, mut names) =
-            historical_flat_alias("2026-09-23", "other", PRIMARY, ALIAS).unwrap();
-        names.insert(MEDIA_ROLE.into(), json!(MediaRole::Primary));
+        let (mut dates, mut names) = historical_flat_alias(DAY, "other", PRIMARY, ALIAS).unwrap();
+        let media = fact_properties(&Facts {
+            media: Some(MediaFacts {
+                kind: MediaKind::File,
+                role: MediaRole::Primary,
+                mime: None,
+                display_unit_ref: None,
+                page_ordinal: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        names.extend(media.clone());
+        dates.extend(media.clone());
+        dates.extend(
+            fact_properties(&Facts {
+                source: Some(SourceFacts {
+                    provider: None,
+                    key: "fixture".into(),
+                }),
+                times: vec![normalize_time(
+                    TimeField::LatestImport,
+                    Some(TimeInput::Text(format!("{DAY}T10:00:00+08:00"))),
+                    FactOrigin {
+                        source_key: "fixture".into(),
+                        field: "imported_at".into(),
+                    },
+                    None,
+                )],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         let result = library
             .apply(
                 "seed-date-alias".into(),
@@ -77,7 +116,7 @@ impl Fixture {
                         "sibling",
                         "file",
                         SIBLING,
-                        [(MEDIA_ROLE.into(), json!(MediaRole::Primary))].into(),
+                        media,
                     ),
                     edge(
                         "scope-file",
@@ -175,6 +214,44 @@ impl Fixture {
             .await;
     }
 
+    async fn date_view_names(&self, library: &Library) {
+        let view = presets::date_type().identity;
+        let views = library.views().unwrap();
+        let plan = views.open(&view).await.unwrap();
+        let lookup = |directory, name: &str| {
+            views.lookup(ViewLookupRequest {
+                view: view.clone(),
+                directory,
+                generation: plan.generation.clone(),
+                name: name.into(),
+            })
+        };
+        let day = lookup(plan.root.clone(), DAY).await.unwrap().entry.unwrap();
+        let ViewTarget::Directory { key } = day.target else {
+            panic!("expected the date directory");
+        };
+        let other = lookup(key, "other").await.unwrap().entry.unwrap();
+        let ViewTarget::Directory { key } = other.target else {
+            panic!("expected the media type directory");
+        };
+        for name in [PRIMARY, ALIAS] {
+            let entry = lookup(key.clone(), name).await.unwrap().entry.unwrap();
+            assert_eq!(entry.name, name);
+            let EntryIdentity::Representation {
+                artifact,
+                binding,
+                file,
+                ..
+            } = entry.identity
+            else {
+                panic!("expected the dated member binding");
+            };
+            assert_eq!(artifact, self.member);
+            assert_eq!(binding, self.binding);
+            assert_eq!(file, self.file);
+        }
+    }
+
     // Apply the same owner-only visibility tags as a managed delete or restore
     // of a member with another live binding to the shared File.
     async fn set_hidden(&self, owner: &Owner, library: &Library, hidden: bool) {
@@ -223,6 +300,7 @@ impl Fixture {
 
     pub(super) async fn hide_and_verify(&self, owner: &std::sync::Arc<Owner>) {
         let library = Library::local(owner.clone(), SPACE);
+        Box::pin(self.date_view_names(&library)).await;
         self.visible_names(&library).await;
         self.no_hit(&library, "shared aurora", self.scope()).await;
         library
@@ -258,6 +336,7 @@ impl Fixture {
         let library = Library::local(owner.clone(), SPACE);
         self.hidden_names(&library).await;
         self.set_hidden(owner, &library, false).await;
+        Box::pin(self.date_view_names(&library)).await;
         self.visible_names(&library).await;
         library.catalog().rebuild_search().await.unwrap();
         self.visible_names(&library).await;
