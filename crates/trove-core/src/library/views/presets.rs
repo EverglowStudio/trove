@@ -19,12 +19,17 @@ pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
 pub const MAX_MANIFEST_DIAGNOSTIC_RULES: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeViewLayout {
     CreatorWorks,
     SourceTree,
+    #[default]
     FlatWorks,
+}
+
+fn flat_works(layout: &NativeViewLayout) -> bool {
+    *layout == NativeViewLayout::FlatWorks
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +51,7 @@ pub struct ProviderViewSpec {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_code: Option<String>,
+    #[serde(default, skip_serializing_if = "flat_works")]
     pub layout: NativeViewLayout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_role: Option<String>,

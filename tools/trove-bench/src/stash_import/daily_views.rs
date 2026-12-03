@@ -228,11 +228,10 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let daily = save(
-            &library, &providers, "snapshot", "fixture", "rated", "stash",
-        )
-        .await
-        .unwrap();
+        let snapshot = "a".repeat(64);
+        let daily = save(&library, &providers, &snapshot, &snapshot, "rated", "stash")
+            .await
+            .unwrap();
         let date = daily.iter().find(|view| view.name == "date-type").unwrap();
         assert!(date.path.is_empty());
         let plan = library
