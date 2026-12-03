@@ -32,13 +32,12 @@ pub(super) async fn references(
         .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
     let mut files = BTreeMap::new();
     for entry in page.entries {
-        if let Some(file) = entry.item.file {
-            if files
+        if let Some(file) = entry.item.file
+            && files
                 .insert(file.hash, file.size)
                 .is_some_and(|size| size != file.size)
-            {
-                return Err(Error::Evidence("conflicting sizes for one content hash"));
-            }
+        {
+            return Err(Error::Evidence("conflicting sizes for one content hash"));
         }
     }
     Ok((

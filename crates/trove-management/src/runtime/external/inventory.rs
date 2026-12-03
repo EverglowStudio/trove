@@ -218,25 +218,25 @@ impl Worker {
             } => self
                 .review_cancellation(id, account_id, key, route)
                 .await
-                .map(R::Cancellation),
+                .map(|receipt| R::Cancellation(Box::new(receipt))),
             Action::ConfirmCancellation {
                 preview_id,
                 digest,
                 reason,
             } => Box::pin(self.confirm_cancellation(id, fingerprint, preview_id, &digest, reason))
                 .await
-                .map(R::Cancellation),
+                .map(|receipt| R::Cancellation(Box::new(receipt))),
             Action::VerifyCancellation { preview_id, route } => {
                 let review = self.store.billing_review(preview_id).await?;
                 Box::pin(self.verify_cancellation(review, &route))
                     .await
-                    .map(R::Cancellation)
+                    .map(|receipt| R::Cancellation(Box::new(receipt)))
             }
             Action::GetCancellation { preview_id } => self
                 .store
                 .billing_review(preview_id)
                 .await
-                .map(|value| R::Cancellation(value.receipt)),
+                .map(|value| R::Cancellation(Box::new(value.receipt))),
         }
     }
 

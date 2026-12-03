@@ -247,7 +247,7 @@ pub enum Reply {
     Observations(Observations),
     ReadCredential(reader::ReadCredential),
     ReadRevoked,
-    Cancellation(CancellationReceipt),
+    Cancellation(Box<CancellationReceipt>),
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {

@@ -63,8 +63,7 @@ pub(super) async fn list_inventory_in(
         next,
         rows: super::attributes::observations(tx, raw)
             .await?
-            .into_iter()
-            .map(|(_, value)| value)
+            .into_values()
             .collect(),
     })
 }
