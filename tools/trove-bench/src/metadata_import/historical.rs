@@ -1,9 +1,13 @@
 //! Exact date-type placements witnessed by the frozen source transaction.
 use super::{Failure, Result, source::Row};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     ItemProperties,
-    catalog::facts::{FactOrigin, SOURCE_PROVIDER},
+    catalog::{
+        facts::{FactOrigin, SOURCE_PROVIDER, TimeFact, TimeField, TimeInput, TimeValue},
+        normalize::normalize_time,
+    },
     views::date_layout::{self, HistoricalVideoPath},
 };
 use weft_storage::sea_orm::{
@@ -31,6 +35,48 @@ pub(super) const MANAGED_TABLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
 ];
+
+pub(super) fn effective_artifact_import(source_key: &str, row: &Row) -> TimeFact {
+    let normalize = |pointer, input| {
+        normalize_time(
+            TimeField::LatestImport,
+            input,
+            FactOrigin {
+                source_key: source_key.into(),
+                field: format!("metadata_json#{pointer}"),
+            },
+            None,
+        )
+    };
+    for pointer in [
+        "/local_import/imported_at",
+        "/local_import/last_imported_at",
+        "/external_media/download/imported_at",
+        "/download/imported_at",
+    ] {
+        let Some(raw) = row.metadata(pointer).and_then(Value::as_str) else {
+            continue;
+        };
+        let input = TimeInput::Text(raw.into());
+        let fact = normalize(pointer, Some(input.clone()));
+        if matches!(
+            fact.value,
+            TimeValue::Instant { .. } | TimeValue::CivilDate { .. }
+        ) {
+            return fact;
+        }
+        // The source date view used a valid civil prefix when the value had no
+        // usable UTC offset. Preserve that source date and its original text.
+        if let Some(prefix) = raw.trim().get(..10) {
+            let mut fact = normalize(pointer, Some(TimeInput::Text(prefix.into())));
+            if matches!(fact.value, TimeValue::CivilDate { .. }) {
+                fact.raw = Some(input);
+                return fact;
+            }
+        }
+    }
+    normalize("/local_import/last_imported_at", None)
+}
 
 pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result<()> {
     let Some(first) = rows.first() else {
@@ -237,13 +283,7 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
                         && candidate.day_source.as_deref() == Some("imported_at")
                 })
             {
-                let date = super::mapping::effective_artifact_import(
-                    &trove_core::library::catalog::facts::SourceFacts {
-                        provider: None,
-                        key: row.key.clone(),
-                    },
-                    row,
-                );
+                let date = effective_artifact_import(&row.key, row);
                 let origin = FactOrigin {
                     source_key: format!("view_edges/{}", placement.edge_id),
                     field: "metadata_json#/date".into(),

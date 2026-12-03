@@ -5,6 +5,8 @@
 #[path = "metadata_import/frozen.rs"]
 #[allow(dead_code)]
 mod frozen;
+#[path = "metadata_import/historical.rs"]
+mod historical;
 #[path = "metadata_import/journal.rs"]
 #[allow(dead_code)]
 mod journal;

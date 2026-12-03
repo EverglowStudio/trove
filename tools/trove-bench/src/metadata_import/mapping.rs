@@ -1,6 +1,7 @@
 //! Content records and source assertions, independent of local file availability.
 use super::{
     Failure, Result, digest,
+    historical::effective_artifact_import,
     source::{Row, Source, reference_key},
     source_records::{Anchor, properties},
 };
@@ -126,46 +127,6 @@ fn origin(source: &SourceFacts, field: &str) -> FactOrigin {
     }
 }
 
-pub(super) fn effective_artifact_import(source: &SourceFacts, row: &Row) -> TimeFact {
-    let field = TimeField::LatestImport;
-    let normalize = |pointer, input| {
-        normalize_time(
-            field,
-            input,
-            origin(source, &format!("metadata_json#{pointer}")),
-            None,
-        )
-    };
-    for pointer in [
-        "/local_import/imported_at",
-        "/local_import/last_imported_at",
-        "/external_media/download/imported_at",
-        "/download/imported_at",
-    ] {
-        let Some(raw) = row.metadata(pointer).and_then(Value::as_str) else {
-            continue;
-        };
-        let input = TimeInput::Text(raw.into());
-        let fact = normalize(pointer, Some(input.clone()));
-        if matches!(
-            fact.value,
-            TimeValue::Instant { .. } | TimeValue::CivilDate { .. }
-        ) {
-            return fact;
-        }
-        // The source date view used a valid civil prefix when the value had no
-        // usable UTC offset. Preserve that source date and its original text.
-        if let Some(prefix) = raw.trim().get(..10) {
-            let mut fact = normalize(pointer, Some(TimeInput::Text(prefix.into())));
-            if matches!(fact.value, TimeValue::CivilDate { .. }) {
-                fact.raw = Some(input);
-                return fact;
-            }
-        }
-    }
-    normalize("/local_import/last_imported_at", None)
-}
-
 fn row_facts(source_id: &str, row: &Row) -> Result<Facts> {
     let source = source_facts(source_id, row)?;
     let mut facts = Facts {
@@ -222,7 +183,9 @@ fn row_facts(source_id: &str, row: &Row) -> Result<Facts> {
             ),
         ] {
             if field == TimeField::LatestImport && row.table.name == "artifacts" {
-                facts.times.push(effective_artifact_import(&source, row));
+                facts
+                    .times
+                    .push(effective_artifact_import(&source.key, row));
                 continue;
             }
             let raw = match row.metadata(pointer) {
