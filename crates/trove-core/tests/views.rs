@@ -1069,34 +1069,70 @@ async fn adaptive_boundaries(threshold: u32, result_unit: ResultUnit) {
 
 #[test]
 fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
-    for threshold in [500, 800] {
-        assert!(!split_group(u64::from(threshold - 1), threshold));
-        assert!(!split_group(u64::from(threshold), threshold));
-        assert!(split_group(u64::from(threshold + 1), threshold));
-        assert!(!split_group(u64::from(threshold), threshold));
-    }
-    let Operation::Group { next, .. } = presets::date_type_with_providers(&test_providers())
-        .tree
-        .operation
+    let mut providers = test_providers();
+    providers
+        .iter_mut()
+        .find(|provider| provider.id == "stream")
+        .unwrap()
+        .date_fold_historical_video = true;
+    let definition = presets::date_type_with_providers(&providers);
+    let Operation::Group {
+        key: Grouping::Calendar {
+            granularity: DateGranularity::Day,
+        },
+        next,
+        ..
+    } = &definition.tree.operation
     else {
-        panic!()
+        panic!("date view must list daily directories");
     };
-    let Operation::Branch { branches, .. } = next.operation else {
-        panic!()
+    let Operation::Branch {
+        branches,
+        directories: true,
+    } = &next.operation
+    else {
+        panic!("each date must have fixed video and other directories");
     };
-    assert_eq!(branches[0].id, "video");
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch.id.as_str())
+            .collect::<Vec<_>>(),
+        ["video", "other"]
+    );
+    let Operation::Branch {
+        branches: video,
+        directories: false,
+    } = &branches[0].next.operation
+    else {
+        panic!("video policy branches must share the same directory");
+    };
+    assert_eq!(
+        video
+            .iter()
+            .map(|branch| branch.id.as_str())
+            .collect::<Vec<_>>(),
+        ["historical-folded", "historical-flat", "files"]
+    );
     assert!(matches!(
-        branches[0].next.operation,
+        video[0].next.operation,
+        Operation::Group {
+            key: Grouping::Property { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        video[1].next.operation,
         Operation::Representations { .. }
     ));
     let Operation::Branch {
-        branches,
+        branches: other,
         directories: false,
     } = &branches[1].next.operation
     else {
         panic!()
     };
-    let work = branches.iter().find(|branch| branch.id == "work").unwrap();
+    let work = other.iter().find(|branch| branch.id == "work").unwrap();
     let Operation::Branch {
         branches: layouts,
         directories: false,
@@ -1119,11 +1155,20 @@ fn explicit_thresholds_and_builtin_fixed_lists_are_separate_policies() {
             ..
         }
     ));
-    let files = branches.iter().find(|branch| branch.id == "files").unwrap();
-    assert!(matches!(
-        files.next.operation,
-        Operation::Representations { .. }
-    ));
+    for group in [video, other] {
+        let files = group.last().unwrap();
+        assert_eq!(files.id, "files");
+        assert_eq!(files.predicate, ItemPredicate::default());
+        assert!(matches!(
+            files.next.operation,
+            Operation::Representations { .. }
+        ));
+    }
+    for threshold in [500, 800] {
+        assert!(!split_group(u64::from(threshold - 1), threshold));
+        assert!(!split_group(u64::from(threshold), threshold));
+        assert!(split_group(u64::from(threshold + 1), threshold));
+    }
 }
 
 #[tokio::test]

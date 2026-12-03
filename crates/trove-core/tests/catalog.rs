@@ -1,6 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use trove_core::library::{Library, catalog::*};
+use trove_core::library::{
+    Library,
+    catalog::*,
+    views::date_layout::{HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN},
+};
 use weft_core::{
     ErrorCode,
     client::Client,
@@ -86,8 +90,10 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
     let library = Library::new(client.clone(), "catalog-test");
     let catalog = library.catalog();
     let initialized = catalog.initialize().await.unwrap();
+    // The receipt preserves the base Catalog schema IDs. Its state also
+    // includes the directory, subscription and date schema declarations.
     assert_eq!(initialized.created_items.len(), 52);
-    assert_eq!(initialized.state.item_count, 56);
+    assert_eq!(initialized.state.item_count, 65);
     let registered_types = library
         .query(
             query(ItemQueryScope::All, TYPE_SCHEMA_TYPE),
@@ -129,6 +135,18 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
         )
         .await
         .unwrap();
+    assert!(!registered_properties.has_more);
+    let date_properties = [
+        ("trove:date_name_claim", ItemSchemaValueType::String),
+        ("trove:date_assigned_leaf", ItemSchemaValueType::String),
+        ("trove:date_work_folder_claim", ItemSchemaValueType::String),
+        ("trove:date_work_owner", ItemSchemaValueType::String),
+        ("trove:date_work_folder", ItemSchemaValueType::String),
+        ("trove:date_flat_alias_claim", ItemSchemaValueType::String),
+        ("trove:date_flat_alias_leaf", ItemSchemaValueType::String),
+        (HISTORICAL_IMPORT_DAY, ItemSchemaValueType::Integer),
+        (HISTORICAL_IMPORT_ORIGIN, ItemSchemaValueType::Object),
+    ];
     let mut property_names = std::collections::BTreeSet::new();
     for entry in registered_properties.entries {
         let item = library.get(entry.item.id).await.unwrap();
@@ -138,9 +156,16 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
             definition.value_index,
             !matches!(
                 definition.name.as_str(),
-                facts::DATE_FACTS | SUBSCRIPTION_CONFIG_PROPERTY
+                facts::DATE_FACTS | SUBSCRIPTION_CONFIG_PROPERTY | HISTORICAL_IMPORT_ORIGIN
             )
         );
+        if let Some((_, value_type)) = date_properties
+            .iter()
+            .find(|(name, _)| *name == definition.name)
+        {
+            assert_eq!(&definition.value_type, value_type);
+            assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
+        }
         if definition.name == SUBSCRIPTION_CONFIG_PROPERTY {
             assert_eq!(definition.value_type, ItemSchemaValueType::Object);
             assert_eq!(definition.cardinality, ItemSchemaCardinality::One);
@@ -180,6 +205,7 @@ async fn catalog_round_trip_keeps_sources_roles_and_directory_views_separate() {
                 .into_iter()
                 .flat_map(|field| [field.property(), field.civil_property()])
         )
+        .chain(date_properties.into_iter().map(|(name, _)| name))
         .map(str::to_owned)
         .collect()
     );
