@@ -1,9 +1,16 @@
 use super::*;
 use crate::library::views::date_layout::{
-    FOLDER_CLAIM, HISTORICAL_IMPORT_DAY, WORK_FOLDER, WORK_OWNER,
+    FOLDER_CLAIM, HISTORICAL_DATE_EXCLUDED, HISTORICAL_IMPORT_DAY, WORK_FOLDER, WORK_OWNER,
 };
 use facts::{MediaFacts, PresentationFacts};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
+
+struct BindingPublication<'a> {
+    name: &'a str,
+    assertion: Assertion,
+    facts: Facts,
+    reimport_is_new: bool,
+}
 
 impl Catalog<'_> {
     pub(super) async fn publication_member(
@@ -51,7 +58,8 @@ impl Catalog<'_> {
             observed_time(&existing, TimeField::FirstImport).or(publication.first_published_at_ms);
         let previous_import = observed_time(&existing, TimeField::LatestImport).or(first_import);
         let latest_import = previous_import.max(publication.reimported_at_ms);
-        let retain_historical_placement = publication.reimported_at_ms <= previous_import
+        let reimport_is_new = latest_import > previous_import;
+        let retain_historical_placement = !reimport_is_new
             && existing
                 .as_ref()
                 .is_some_and(|item| item.properties.contains_key(HISTORICAL_IMPORT_DAY));
@@ -168,14 +176,17 @@ impl Catalog<'_> {
         self.bind_publication_member(
             artifact,
             file,
-            &public.media.name,
-            Assertion {
-                source: provider.into(),
-                confirmed: false,
-                role: None,
-                properties: binding_names,
+            BindingPublication {
+                name: &public.media.name,
+                assertion: Assertion {
+                    source: provider.into(),
+                    confirmed: false,
+                    role: None,
+                    properties: binding_names,
+                },
+                facts: binding,
+                reimport_is_new,
             },
-            &binding,
             mutations,
         )
         .await
@@ -185,11 +196,15 @@ impl Catalog<'_> {
         &self,
         artifact: ItemRef,
         file: &Item,
-        name: &str,
-        assertion: Assertion,
-        binding: &Facts,
+        publication: BindingPublication<'_>,
         mutations: &mut Vec<ItemMutation>,
     ) -> Result<(), ConnectError> {
+        let BindingPublication {
+            name,
+            assertion,
+            facts,
+            reimport_is_new,
+        } = publication;
         if let ItemRef::Id(parent) = &artifact {
             let existing = self
                 .library
@@ -231,8 +246,8 @@ impl Catalog<'_> {
                         });
                     }
                     let mut properties = assertion.properties;
-                    properties.extend(facts::fact_properties(binding)?);
-                    let changes: Vec<_> = properties
+                    properties.extend(facts::fact_properties(&facts)?);
+                    let mut changes: Vec<_> = properties
                         .into_iter()
                         .filter(|(key, value)| edge.properties.get(key) != Some(value))
                         .map(|(key, value)| ItemPropertyMutation::MapSet {
@@ -241,6 +256,15 @@ impl Catalog<'_> {
                             value: ItemPropertyValue::Atomic(value),
                         })
                         .collect();
+                    if reimport_is_new
+                        && edge.child == file.summary.id
+                        && edge.properties.contains_key(HISTORICAL_DATE_EXCLUDED)
+                    {
+                        changes.push(ItemPropertyMutation::MapDelete {
+                            path: Vec::new(),
+                            key: HISTORICAL_DATE_EXCLUDED.into(),
+                        });
+                    }
                     if !changes.is_empty() {
                         mutations.push(ItemMutation::EditEdgeProperties {
                             edge_id: edge.id.clone(),
@@ -262,7 +286,7 @@ impl Catalog<'_> {
             artifact,
             ItemRef::Id(file.summary.id.clone()),
             assertion,
-            binding,
+            &facts,
         )?;
         if let ItemMutation::Link { name: label, .. } = &mut assertion {
             *label = name.into();

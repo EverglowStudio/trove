@@ -1,25 +1,38 @@
 use super::*;
 use serde_json::json;
 use trove_core::library::{
-    ItemPredicate, ItemQuery, ItemQueryScope,
+    ItemEdge, ItemPredicate, ItemQuery, ItemQueryScope, ItemRef,
     catalog::{
-        ARTIFACT_FILE_RELATION,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CATALOG_TYPE, EXTERNAL_ID_PROPERTY,
         facts::{DATE_FACTS, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, PRESENTATION_FACTS, TimeField},
-        projection::{PublicationMetadata, PublishedFile},
+        projection::{PUBLICATION_MEMBER_NAMESPACE, PublicationMetadata, PublishedFile},
     },
     views::{
-        EntryIdentity, ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewTarget,
+        EntryIdentity, GroupValue, ProviderViewSpec, ViewLookupRequest, ViewPage, ViewPageRequest,
+        ViewTarget,
         date_layout::{HISTORICAL_DATE_EXCLUDED, HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN},
         presets,
         saved::CREATED_VIEW,
     },
 };
 
-#[tokio::test]
-async fn frozen_import_recovers_the_managed_date_paths_by_member() {
+#[test]
+fn frozen_import_recovers_the_managed_date_paths_by_member() {
     // The artifact and the exact historical binding use the same physical
     // destination even when multiple artifacts share the same file hash.
-    Box::pin(historical_date_fixture()).await;
+    // Poll the combined importer, Catalog and view fixture with its own test stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(historical_date_fixture()));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 async fn historical_date_fixture() {
@@ -689,49 +702,13 @@ async fn historical_date_fixture() {
     assert_eq!(artifacts.len(), members.len());
     assert_eq!(videos.len(), 1);
     let historical_file = videos.first().unwrap();
-    let unplaced = open
-        .journal
-        .get("entity", "artifacts", "[16]")
-        .await
-        .unwrap()
-        .unwrap();
-    let unplaced = open.library.get(unplaced.id).await.unwrap();
-    assert_eq!(unplaced.summary.title, "unplaced-at-freeze.mp4");
-    assert_eq!(
-        unplaced.properties[DATE_FACTS]["latest_import"]["raw"]["value"],
-        "2026-06-03T04:00:00Z"
-    );
-    let unplaced_bindings = open
-        .library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::Children {
-                    parent: unplaced.summary.id,
-                    relation: ARTIFACT_FILE_RELATION.into(),
-                },
-                predicate: ItemPredicate::default(),
-                order: Vec::new(),
-            },
-            String::new(),
-            2,
-        )
-        .await
-        .unwrap();
-    let [unplaced] = unplaced_bindings.entries.as_slice() else {
-        panic!("expected the frozen binding in the Catalog")
-    };
-    assert_eq!(&unplaced.item.id, historical_file);
-    assert_eq!(
-        unplaced.edge.as_ref().unwrap().properties[HISTORICAL_DATE_EXCLUDED],
-        true
-    );
-    live_content_keeps_both_historical_flat_names(
+    Box::pin(live_content_keeps_both_historical_flat_names(
         &open,
         &view,
         &providers[0],
         historical_file,
         shared,
-    )
+    ))
     .await;
     open.close().await;
 }
@@ -911,58 +888,354 @@ async fn live_content_keeps_both_historical_flat_names(
         assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
     }
 
-    let EntryIdentity::Representation { binding, .. } = &live.identity else {
-        panic!("expected published binding")
+    Box::pin(reimport_excluded_binding(
+        open,
+        saved_id,
+        provider,
+        publication,
+        bytes,
+    ))
+    .await;
+}
+
+async fn reimport_excluded_binding(
+    open: &Opened,
+    saved_id: &str,
+    provider: &ProviderViewSpec,
+    publication: PublishedFile<'_>,
+    bytes: &[u8],
+) {
+    let library = &open.library;
+    let catalog = library.catalog();
+    let artifact = imported_id(open, "artifacts", "[16]").await;
+    let sibling = imported_id(open, "artifacts", "[1]").await;
+    let work = imported_id(open, "resources", "[1]").await;
+    let original = library.get(artifact.clone()).await.unwrap();
+    assert_eq!(original.summary.title, "unplaced-at-freeze.mp4");
+    assert_eq!(
+        original.properties[DATE_FACTS]["latest_import"]["raw"]["value"],
+        "2026-06-03T04:00:00Z"
+    );
+    let first = original.properties[TimeField::LatestImport.property()]
+        .as_i64()
+        .unwrap();
+    let [before] = binding_edges(library, &artifact).await.try_into().unwrap();
+    assert_eq!(before.child, publication.item_id);
+    assert_eq!(before.properties[HISTORICAL_DATE_EXCLUDED], true);
+    let sibling_edges = binding_edges(library, &sibling).await;
+    assert_eq!(sibling_edges.len(), 2);
+    assert!(sibling_edges.iter().any(|edge| {
+        edge.child == publication.item_id
+            && edge.properties.get(HISTORICAL_DATE_EXCLUDED) == Some(&true.into())
+    }));
+    let old_entries = dated_video_page(library, saved_id, "2026-06-02")
+        .await
+        .unwrap()
+        .entries;
+    assert!(
+        dated_video_page(library, saved_id, "2026-06-03")
+            .await
+            .is_none()
+    );
+
+    let work_item = library.get(work.clone()).await.unwrap();
+    let (work_namespace, work_key): (String, String) =
+        serde_json::from_str(work_item.properties[EXTERNAL_ID_PROPERTY].as_str().unwrap()).unwrap();
+    assert_eq!(
+        work_namespace,
+        format!("{}/resources", open.source.source_id)
+    );
+    let public = PublicationMetadata::parse(&serde_json::to_vec(&json!({
+        "author": {"external_id": {"namespace": "fixture.stream", "value": "author"}},
+        "work": {"external_id": {"namespace": work_namespace, "value": work_key}, "title": work_item.summary.title},
+        "media": {"external_id": {"namespace": "fixture.stream", "value": "adopted-member"},
+                  "name": original.summary.title, "kind": "video", "mime": "video/mp4"}
+    })).unwrap()).unwrap();
+    let member = public.member_external_id("fixture.stream").unwrap();
+    assert_eq!(member.namespace, PUBLICATION_MEMBER_NAMESPACE);
+    assert!(!original.properties.contains_key(EXTERNAL_ID_PROPERTY));
+    assert!(
+        !original
+            .summary
+            .types
+            .iter()
+            .any(|kind| kind == CATALOG_TYPE)
+    );
+    assert!(
+        catalog
+            .lookup(Some(ARTIFACT_TYPE.into()), member.clone(), String::new(), 2)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    // Explicitly associate the existing Artifact with the public identity so
+    // the real publication lookup exercises the previously excluded binding.
+    let attached = library
+        .apply(
+            "attach-imported-public-identity".into(),
+            None,
+            vec![
+                ItemMutation::AddType {
+                    item: ItemRef::Id(artifact.clone()),
+                    type_id: CATALOG_TYPE.into(),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact.clone()),
+                    key: EXTERNAL_ID_PROPERTY.into(),
+                    value: Some(member.key().unwrap().into()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(attached.receipt.applied && attached.receipt.durable);
+    let hits = catalog
+        .lookup(Some(ARTIFACT_TYPE.into()), member, String::new(), 2)
+        .await
+        .unwrap();
+    let [hit] = hits.entries.as_slice() else {
+        panic!("expected the original imported artifact")
     };
-    let published_binding = binding.clone();
-    open.library
-        .catalog()
-        .project_metadata(
+    assert_eq!(hit.item.id, artifact);
+    let publication = PublishedFile {
+        first_published_at_ms: Some(first),
+        ..publication
+    };
+    let project = |reimported_at_ms| {
+        catalog.project_metadata(
             "fixture.stream",
             PublishedFile {
-                reimported_at_ms: publication.first_published_at_ms.map(|ms| ms + 86_400_000),
+                reimported_at_ms,
                 ..publication
             },
             &public,
         )
-        .await
-        .unwrap();
-    let plan = saved.open(saved_id.into()).await.unwrap();
-    let state = open.library.state().await.unwrap();
-    let compiler = trove_core::library::views::ViewCompiler::new(
-        open.owner.clone(),
-        state.key.clone(),
-        (&state).into(),
+    };
+    Box::pin(project(None)).await.unwrap();
+    let head = library.state().await.unwrap().change_head;
+    for reimported_at_ms in [None, Some(first - 1), Some(first)] {
+        Box::pin(project(reimported_at_ms)).await.unwrap();
+        assert_eq!(library.state().await.unwrap().change_head, head);
+    }
+    let [replayed] = binding_edges(library, &artifact).await.try_into().unwrap();
+    assert_eq!(replayed.id, before.id);
+    assert_eq!(replayed.properties[HISTORICAL_DATE_EXCLUDED], true);
+    assert!(
+        dated_video_page(library, saved_id, "2026-06-03")
+            .await
+            .is_none()
     );
-    let views = compiler.views(&plan).unwrap();
-    let mut directory = plan.root.clone();
-    for name in ["2026-06-03", "video"] {
-        let entry = views
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory,
-                generation: plan.generation.clone(),
-                name: name.into(),
-            })
+    let native_before = native_work_bindings(library, provider, &work).await;
+    assert!(native_before.contains(&before.id));
+
+    let reimported_at_ms = Some(first + 86_400_000);
+    Box::pin(project(reimported_at_ms)).await.unwrap();
+    let [after] = binding_edges(library, &artifact).await.try_into().unwrap();
+    assert_eq!(
+        (&after.id, &after.parent, &after.child),
+        (&before.id, &artifact, &before.child)
+    );
+    assert!(!after.properties.contains_key(HISTORICAL_DATE_EXCLUDED));
+    assert_eq!(
+        after.properties["file-store:row"],
+        before.properties["file-store:row"]
+    );
+    assert_eq!(binding_edges(library, &sibling).await, sibling_edges);
+    assert_eq!(
+        native_work_bindings(library, provider, &work).await,
+        native_before
+    );
+    assert_eq!(
+        dated_video_page(library, saved_id, "2026-06-02")
             .await
             .unwrap()
-            .entry
-            .unwrap();
+            .entries,
+        old_entries
+    );
+    assert!(
+        dated_video_page(library, saved_id, "2026-06-03")
+            .await
+            .is_none()
+    );
+    let date = "2026-06-04";
+    let day = dated_video_page(library, saved_id, date).await.unwrap();
+    let [entry] = day.entries.as_slice() else {
+        panic!("expected the one explicitly reimported historical member")
+    };
+    assert!(matches!(&entry.identity, EntryIdentity::Representation {
+        artifact: anchor, binding, file, alias: None, ..
+    } if anchor == &artifact && binding == &before.id && file == &before.child));
+    let saved = library.saved_views();
+    let located = saved
+        .lookup(
+            saved_id.into(),
+            ViewLookupRequest {
+                view: saved
+                    .get(saved_id.into())
+                    .await
+                    .unwrap()
+                    .definition
+                    .identity,
+                directory: day.directory,
+                generation: day.generation,
+                name: entry.name.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    assert_eq!(&located, entry);
+    let ViewTarget::File { item } = located.target else {
+        panic!("expected readable File")
+    };
+    let file = item.file.unwrap();
+    let files = open.owner.files().unwrap();
+    let mut reader = files.open_reader(&file.hash).await.unwrap();
+    assert_eq!(reader.read_at(0, file.size).unwrap().as_ref(), bytes);
+    let renewed_head = library.state().await.unwrap().change_head;
+    Box::pin(project(reimported_at_ms)).await.unwrap();
+    assert_eq!(library.state().await.unwrap().change_head, renewed_head);
+    println!(
+        "{}",
+        json!({
+            "original_edge_id": before.id, "ordinary_replay_edge_id": replayed.id,
+            "reimport_edge_id": after.id, "visible_day": date,
+            "ordinary_replay_head": head, "reimport_replay_head": renewed_head,
+        })
+    );
+}
+
+async fn imported_id(open: &Opened, table: &str, key: &str) -> String {
+    open.journal
+        .get("entity", table, key)
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+async fn binding_edges(library: &Library, artifact: &str) -> Vec<ItemEdge> {
+    let page = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: artifact.into(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: ItemPredicate::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap();
+    assert!(!page.has_more);
+    page.entries
+        .into_iter()
+        .map(|item| item.edge.unwrap())
+        .collect()
+}
+
+async fn dated_video_page(library: &Library, id: &str, day: &str) -> Option<ViewPage> {
+    let saved = library.saved_views();
+    let plan = saved.open(id.into()).await.unwrap();
+    let mut directory = plan.root;
+    for name in [day, "video"] {
+        let entry = saved
+            .lookup(
+                id.into(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory,
+                    generation: plan.generation.clone(),
+                    name: name.into(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry?;
         let ViewTarget::Directory { key } = entry.target else {
-            panic!("expected reimport destination directory")
+            panic!("expected date directory")
         };
         directory = key;
     }
-    let entries = views
-        .materialize_directory(&plan.definition.identity, &directory, &plan.generation, 4)
+    let page = saved
+        .page(
+            id.into(),
+            ViewPageRequest {
+                view: plan.definition.identity,
+                directory,
+                generation: Some(plan.generation),
+                after: String::new(),
+                limit: 32,
+            },
+        )
         .await
         .unwrap();
-    let [entry] = entries.as_slice() else {
-        panic!("expected only the explicitly reimported member")
+    assert!(!page.has_more);
+    Some(page)
+}
+
+async fn native_work_bindings(
+    library: &Library,
+    provider: &ProviderViewSpec,
+    work: &str,
+) -> BTreeSet<String> {
+    let views = library
+        .views_with_providers(std::slice::from_ref(provider))
+        .unwrap();
+    let view = presets::native().identity;
+    let plan = views.open(&view).await.unwrap();
+    let page_request = |directory| ViewPageRequest {
+        view: view.clone(),
+        directory,
+        generation: Some(plan.generation.clone()),
+        after: String::new(),
+        limit: 32,
     };
-    assert!(matches!(
-        &entry.identity,
-        EntryIdentity::Representation { binding, file, .. }
-            if *binding == published_binding && file == historical_file
-    ));
+    let provider_entry = views
+        .lookup(ViewLookupRequest {
+            view: view.clone(),
+            directory: plan.root.clone(),
+            generation: plan.generation.clone(),
+            name: provider.effective_label().into(),
+        })
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let ViewTarget::Directory { key } = provider_entry.target else {
+        panic!("expected native provider")
+    };
+    let works = views.page(page_request(key)).await.unwrap();
+    assert!(!works.has_more);
+    let work_dir = works
+        .entries
+        .into_iter()
+        .find_map(|entry| match entry.target {
+            ViewTarget::Directory { key }
+                if key
+                    .groups
+                    .iter()
+                    .any(|group| matches!(&group.value, GroupValue::Item { id } if id == work)) =>
+            {
+                Some(key)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let files = views.page(page_request(work_dir)).await.unwrap();
+    assert!(!files.has_more);
+    files
+        .entries
+        .into_iter()
+        .map(|file| match file.identity {
+            EntryIdentity::Representation { binding, .. } => binding,
+            _ => panic!("expected native binding identity"),
+        })
+        .collect()
 }
