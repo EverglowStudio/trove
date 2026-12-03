@@ -146,14 +146,7 @@ async fn publish(
         .await
         .unwrap();
     let file_id = receipt.created_items["file"].clone();
-    let external = |value: &str| json!({"namespace": PROVIDER, "value": value});
-    let payload = json!({
-        "author": {"external_id": external("channel"), "title": "Channel"},
-        "work": {"external_id": external("work"), "title": "Work"},
-        "media": {"external_id": external(id), "name": name, "kind": "video",
-                  "page_ordinal": ordinal, "collection": "channel"}
-    });
-    let public = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    let public = publication_metadata(id, name, ordinal);
     let receipt = PublishedFile {
         item_id: &file_id,
         file: Some(file),
@@ -173,6 +166,17 @@ async fn publish(
         .unwrap();
     assert_eq!(library.state().await.unwrap().applied_version, version);
     file_id
+}
+
+fn publication_metadata(id: &str, name: &str, ordinal: i64) -> PublicationMetadata {
+    let external = |value: &str| json!({"namespace": PROVIDER, "value": value});
+    let payload = json!({
+        "author": {"external_id": external("channel"), "title": "Channel"},
+        "work": {"external_id": external("work"), "title": "Work"},
+        "media": {"external_id": external(id), "name": name, "kind": "video",
+                  "page_ordinal": ordinal, "collection": "channel"}
+    });
+    PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap()
 }
 
 fn member_file(entry: &ViewEntry) -> &str {
@@ -239,6 +243,156 @@ async fn listing(library: &Library, id: &str) -> Vec<ViewEntry> {
         after = page.through;
     }
     entries
+}
+
+#[tokio::test]
+async fn historical_directory_day_survives_replay_and_yields_to_explicit_reimport() {
+    boxed_fixture(historical_reimport).await;
+}
+
+async fn historical_reimport() {
+    use trove_core::library::views::date_layout::{
+        HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN, historical_import_properties,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        temp.path().join("historical-reimport.sqlite").display()
+    );
+    let owner = Owner::open(&url).await.unwrap();
+    let library = Library::local(owner.clone(), "historical-reimport");
+    library.catalog().initialize().await.unwrap();
+    let spec = test_providers()
+        .into_iter()
+        .find(|spec| spec.id == "stream")
+        .unwrap();
+    let file = ItemFile {
+        hash: "a0".repeat(32),
+        size: 1,
+        media_type: "video/mp4".into(),
+    };
+    let file_id = publish(&library, &spec, &file, "media", "clip.mp4", 1).await;
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let definition = presets::date_type_with_providers(std::slice::from_ref(&spec));
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let view = saved
+        .create("date".into(), None, definition, matching, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+    let original = listing(&library, &view).await;
+    let EntryIdentity::Representation { artifact, .. } = &original[0].identity else {
+        panic!()
+    };
+    let actual = library.get(artifact.clone()).await.unwrap();
+    let import = actual.properties[TimeField::LatestImport.property()]
+        .as_i64()
+        .unwrap();
+    let override_properties = historical_import_properties(
+        "2026-09-23",
+        FactOrigin {
+            source_key: "view_edges/8".into(),
+            field: "metadata_json#/date".into(),
+        },
+        &TimeValue::Instant { utc_ms: import },
+    )
+    .unwrap();
+    library
+        .apply(
+            "historical-directory-day".into(),
+            None,
+            override_properties
+                .into_iter()
+                .map(|(key, value)| ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact.clone()),
+                    key,
+                    value: Some(value),
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(only_date(&library, &view).await, "2026-09-23");
+    let metadata = publication_metadata("media", "clip.mp4", 1);
+    let received = PublishedFile {
+        item_id: &file_id,
+        file: Some(&file),
+        first_published_at_ms: Some(import),
+        view: Some(&spec),
+        ..Default::default()
+    };
+    let catalog = library.catalog();
+    for reimported_at_ms in [None, Some(import - 1_000)] {
+        catalog
+            .project_metadata(
+                PROVIDER,
+                PublishedFile {
+                    reimported_at_ms,
+                    ..received
+                },
+                &metadata,
+            )
+            .await
+            .unwrap();
+        assert_eq!(only_date(&library, &view).await, "2026-09-23");
+        let member = library.get(artifact.clone()).await.unwrap();
+        assert_eq!(
+            member.properties[TimeField::LatestImport.property()],
+            import
+        );
+        assert!(member.properties.contains_key(HISTORICAL_IMPORT_DAY));
+    }
+    let replacement = import + 86_400_000;
+    catalog
+        .project_metadata(
+            PROVIDER,
+            PublishedFile {
+                reimported_at_ms: Some(replacement),
+                ..received
+            },
+            &metadata,
+        )
+        .await
+        .unwrap();
+    let member = library.get(artifact.clone()).await.unwrap();
+    assert!(!member.properties.contains_key(HISTORICAL_IMPORT_DAY));
+    assert_eq!(
+        member.properties[HISTORICAL_IMPORT_ORIGIN]["source_key"],
+        "view_edges/8"
+    );
+    assert_eq!(
+        member.properties[TimeField::LatestImport.property()],
+        replacement
+    );
+    assert_eq!(only_date(&library, &view).await, "2026-12-04");
+    owner.close().await.unwrap();
+}
+
+async fn only_date(library: &Library, id: &str) -> String {
+    let saved = library.saved_views();
+    let plan = saved.open(id.into()).await.unwrap();
+    let read = saved
+        .page(
+            id.into(),
+            ViewPageRequest {
+                view: plan.definition.identity,
+                generation: Some(plan.generation),
+                directory: plan.root,
+                after: String::new(),
+                limit: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!read.has_more && read.entries.len() == 1);
+    read.entries[0].name.clone()
 }
 
 #[tokio::test]

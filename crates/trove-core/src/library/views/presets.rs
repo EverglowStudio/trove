@@ -13,7 +13,7 @@ use weft_core::items::DateSourceOwner;
 pub const NATIVE_VIEW: &str = "trove:native";
 pub const DATE_TYPE_VIEW: &str = "trove:date_type";
 pub const VIEW_VERSION: u32 = 1;
-const DATE_TYPE_VIEW_VERSION: u32 = 6;
+const DATE_TYPE_VIEW_VERSION: u32 = 7;
 pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
@@ -458,7 +458,7 @@ pub fn date_type() -> ViewDefinition {
 fn date_type_query_ref() -> QueryRef {
     QueryRef {
         id: "trove:visible_date_members".into(),
-        version: 1,
+        version: 2,
     }
 }
 
@@ -480,9 +480,48 @@ pub fn date_type_query(
     Ok(QuerySpec {
         identity,
         scope: ItemQueryScope::All,
-        predicate: plan::predicate_and(exists(work), exists(binding)).into(),
+        predicate: plan::predicate_and(
+            plan::predicate_and(exists(work), exists(binding)),
+            date_type_minimum(),
+        )
+        .into(),
         result_unit: ResultUnit::Artifact,
     })
+}
+
+fn date_type_minimum() -> ItemPredicate {
+    let cutoff = crate::library::catalog::normalize::civil_day(2026, 6, 1).expect("date cutoff");
+    let imported = TimeField::LatestImport;
+    let at_least = |property: &str, value| {
+        ItemFilter {
+            types: Vec::new(),
+            properties: vec![ItemPropertyFilter {
+                path: vec![property.into()],
+                operator: ItemPropertyOperator::Gte,
+                value: ItemScalar::Integer(value),
+            }],
+        }
+        .into()
+    };
+    let missing = |property: &str| ItemPredicate::Not {
+        predicate: Box::new(date_layout::present(property)),
+    };
+    // Match the browse field's precedence before grouping. The Shanghai
+    // boundary is midnight UTC+08:00 on the supported cut-off date.
+    let minimum_ms = cutoff * 86_400_000 - 8 * 3_600_000;
+    plan::predicate_or(vec![
+        at_least(date_layout::HISTORICAL_IMPORT_DAY, cutoff),
+        plan::predicate_and(
+            missing(date_layout::HISTORICAL_IMPORT_DAY),
+            plan::predicate_or(vec![
+                at_least(imported.property(), minimum_ms),
+                plan::predicate_and(
+                    missing(imported.property()),
+                    at_least(imported.civil_property(), cutoff),
+                ),
+            ]),
+        ),
+    ])
 }
 
 pub(super) fn date_type_work(predicate: ItemPredicate) -> DateRelationStep {
@@ -855,19 +894,17 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
             },
         ),
     );
-    let imported = field(TimeField::LatestImport, DateSourceSelector::Unit);
     view.identity.version = DATE_TYPE_VIEW_VERSION;
     view.query = date_type_query_ref();
-    view.dates.fields = vec![imported.clone()];
-    view.minimum_date = Some(MinimumDate {
-        field: imported,
-        day: DateGroupKey::Day {
-            year: 2026,
-            month: 6,
-            day: 1,
+    view.dates.fields = vec![
+        DateField {
+            name: "historical_import_day".into(),
+            source: DateSourceSelector::Unit,
+            instant_path: None,
+            civil_path: Some(vec![date_layout::HISTORICAL_IMPORT_DAY.into()]),
         },
-        reduce: DateSourceReduce::Earliest,
-    });
+        field(TimeField::LatestImport, DateSourceSelector::Unit),
+    ];
     view
 }
 

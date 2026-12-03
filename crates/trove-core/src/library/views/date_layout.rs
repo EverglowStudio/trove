@@ -4,13 +4,19 @@ use super::{
     names::{NameFacts, NameTemplate, NameToken},
     plan, readable_names,
 };
-use crate::library::{ItemPredicate, ItemProperties, ItemPropertyState};
+use crate::library::{
+    ItemPredicate, ItemProperties, ItemPropertyState,
+    catalog::facts::{FactOrigin, TimeValue},
+};
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use weft_core::ConnectError;
 use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet};
 
 pub(crate) const GROUP_TZ: &str = "Asia/Shanghai";
+pub const HISTORICAL_IMPORT_DAY: &str = "trove:date:historical_import_day";
+pub const HISTORICAL_IMPORT_ORIGIN: &str = "trove:historical_import_origin";
 pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
 pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
 pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";
@@ -107,6 +113,66 @@ pub(crate) fn flat_alias_schema() -> SchemaSet {
         );
     }
     set
+}
+
+pub(crate) fn historical_import_schema() -> SchemaSet {
+    let mut set = SchemaSet::new("trove:date_layout:historical_import:v1");
+    set.property(
+        HISTORICAL_IMPORT_DAY,
+        ItemSchemaValueType::Integer,
+        ItemSchemaCardinality::One,
+        true,
+    );
+    set.property(
+        HISTORICAL_IMPORT_ORIGIN,
+        ItemSchemaValueType::Object,
+        ItemSchemaCardinality::One,
+        false,
+    );
+    set
+}
+
+/// Preserve an observed date-view day when its original imported-at field
+/// no longer produces that day. The import observation keeps its own precision.
+pub fn historical_import_properties(
+    day: &str,
+    origin: FactOrigin,
+    raw_import: &TimeValue,
+) -> Result<ItemProperties, ConnectError> {
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .filter(|date| date.to_string() == day)
+        .ok_or_else(|| plan::invalid("invalid historical import day"))?;
+    let civil = crate::library::catalog::normalize::civil_day;
+    let day = civil(date.year(), date.month(), date.day()).expect("valid date");
+    let current = match raw_import {
+        TimeValue::Instant { utc_ms } => {
+            use jiff::{Timestamp, tz::TimeZoneDatabase};
+            let zoned = Timestamp::from_millisecond(*utc_ms)
+                .map_err(|_| plan::invalid("invalid historical import instant"))?
+                .to_zoned(
+                    TimeZoneDatabase::bundled()
+                        .get(GROUP_TZ)
+                        .map_err(|_| plan::invalid("date view time zone missing"))?,
+                );
+            civil(
+                i32::from(zoned.year()),
+                u32::try_from(zoned.month()).expect("valid month"),
+                u32::try_from(zoned.day()).expect("valid day"),
+            )
+        }
+        TimeValue::CivilDate { year, month, day } => civil(*year, *month, *day),
+        TimeValue::LocalDateTime { .. } | TimeValue::Unknown { .. } => None,
+    };
+    if current == Some(day) {
+        return Ok(ItemProperties::new());
+    }
+    let origin = serde_json::to_value(origin).map_err(|_| plan::invalid("invalid date origin"))?;
+    Ok([
+        (HISTORICAL_IMPORT_DAY.into(), day.into()),
+        (HISTORICAL_IMPORT_ORIGIN.into(), origin),
+    ]
+    .into())
 }
 
 pub(crate) fn name_schema() -> SchemaSet {

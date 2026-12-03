@@ -46,9 +46,8 @@ impl Catalog<'_> {
         };
         let first_import =
             observed_time(&existing, TimeField::FirstImport).or(publication.first_published_at_ms);
-        let latest_import = observed_time(&existing, TimeField::LatestImport)
-            .or(first_import)
-            .max(publication.reimported_at_ms);
+        let previous_import = observed_time(&existing, TimeField::LatestImport).or(first_import);
+        let latest_import = previous_import.max(publication.reimported_at_ms);
         let media = MediaFacts {
             kind: public.media.kind,
             mime: public.media.mime.clone(),
@@ -101,7 +100,18 @@ impl Catalog<'_> {
             .await?;
         let artifact = match existing {
             Some(existing) => {
-                use crate::library::views::date_layout::{FOLDER_CLAIM, WORK_FOLDER, WORK_OWNER};
+                use crate::library::views::date_layout::{
+                    FOLDER_CLAIM, HISTORICAL_IMPORT_DAY, WORK_FOLDER, WORK_OWNER,
+                };
+                if publication.reimported_at_ms > previous_import
+                    && existing.properties.contains_key(HISTORICAL_IMPORT_DAY)
+                {
+                    mutations.push(ItemMutation::SetProperty {
+                        item: ItemRef::Id(existing.summary.id.clone()),
+                        key: HISTORICAL_IMPORT_DAY.into(),
+                        value: None,
+                    });
+                }
                 for property in [FOLDER_CLAIM, WORK_FOLDER, WORK_OWNER] {
                     if existing.properties.contains_key(property)
                         && !date_names.contains_key(property)

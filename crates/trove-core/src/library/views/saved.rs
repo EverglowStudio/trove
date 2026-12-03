@@ -65,6 +65,7 @@ impl<'a> SavedViews<'a> {
             .item_apply(date_layout::name_schema().command(self.library.space())?)
             .await?;
         self.initialize_historical_flat_aliases().await?;
+        self.initialize_historical_import_days().await?;
         self.library
             .client
             .item_apply(schema().command(self.library.space())?)
@@ -78,6 +79,15 @@ impl<'a> SavedViews<'a> {
         self.library
             .client
             .item_apply(date_layout::flat_alias_schema().command(self.library.space())?)
+            .await
+    }
+
+    pub async fn initialize_historical_import_days(
+        &self,
+    ) -> Result<ItemMutationResult, ConnectError> {
+        self.library
+            .client
+            .item_apply(date_layout::historical_import_schema().command(self.library.space())?)
             .await
     }
 

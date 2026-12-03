@@ -3,7 +3,7 @@ use super::{Failure, Result, source::Row};
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     ItemProperties,
-    catalog::facts::SOURCE_PROVIDER,
+    catalog::facts::{FactOrigin, SOURCE_PROVIDER},
     views::date_layout::{self, HistoricalVideoPath},
 };
 use weft_storage::sea_orm::{
@@ -156,6 +156,7 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
                 .add(json_text("$.rule").eq("date_type")),
         )
         .expr_as(col("p", "artifact_id"), Alias::new("artifact_id"))
+        .expr_as(col("e", "id"), Alias::new("edge_id"))
         .expr_as(col("p", "rel_path"), Alias::new("logical"))
         .expr_as(col("e", "name"), Alias::new("edge_name"))
         .expr_as(col("b", "id"), Alias::new("binding_id"))
@@ -171,6 +172,7 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
         )
         .expr_as(col("o", "destination_rel_path"), Alias::new("destination"))
         .expr_as(json_text("$.date"), Alias::new("day"))
+        .expr_as(json_text("$.date_source_used"), Alias::new("day_source"))
         .expr_as(json_text("$.type"), Alias::new("type_group"))
         .expr_as(
             json_text("$.adaptive_group_path"),
@@ -222,13 +224,35 @@ pub(super) async fn attach(tx: &DatabaseTransaction, rows: &mut [Row]) -> Result
                 coordinates.push((placement, properties));
             }
         }
-        let (artifact, binding) = match coordinates.as_slice() {
+        let (mut artifact, binding) = match coordinates.as_slice() {
             [] => continue,
             [(_, properties)] => properties.clone(),
             [(first, _), (second, _)] => registered_aliases(first, second)?,
             _ => return Err(Failure("source_date_path_ambiguous")),
         };
         row.date_properties = if key == "artifact_id" {
+            if let Some((placement, _)) = coordinates.first()
+                && coordinates.iter().all(|(candidate, _)| {
+                    candidate.day == placement.day
+                        && candidate.day_source.as_deref() == Some("imported_at")
+                })
+            {
+                let date = super::mapping::effective_artifact_import(
+                    &trove_core::library::catalog::facts::SourceFacts {
+                        provider: None,
+                        key: row.key.clone(),
+                    },
+                    row,
+                );
+                let origin = FactOrigin {
+                    source_key: format!("view_edges/{}", placement.edge_id),
+                    field: "metadata_json#/date".into(),
+                };
+                artifact.extend(
+                    date_layout::historical_import_properties(&placement.day, origin, &date.value)
+                        .map_err(|_| Failure("source_date_value"))?,
+                );
+            }
             artifact
         } else {
             binding
@@ -266,10 +290,12 @@ fn registered_aliases(
 }
 
 struct Placement {
+    edge_id: i64,
     logical: String,
     edge_name: String,
     provider: String,
     day: String,
+    day_source: Option<String>,
     type_group: String,
     destination: Option<String>,
     parent_path: Option<String>,
@@ -287,10 +313,14 @@ impl Placement {
         };
         let required = |name| text(name)?.ok_or(Failure("source_date_value"));
         Ok(Self {
+            edge_id: row
+                .try_get("", "edge_id")
+                .map_err(|_| Failure("source_date_value"))?,
             logical: required("logical")?,
             edge_name: required("edge_name")?,
             provider: required("provider")?,
             day: required("day")?,
+            day_source: text("day_source")?,
             type_group: required("type_group")?,
             destination: text("destination")?,
             parent_path: text("parent_path")?,

@@ -126,7 +126,7 @@ fn origin(source: &SourceFacts, field: &str) -> FactOrigin {
     }
 }
 
-fn effective_artifact_import(source: &SourceFacts, row: &Row) -> TimeFact {
+pub(super) fn effective_artifact_import(source: &SourceFacts, row: &Row) -> TimeFact {
     let field = TimeField::LatestImport;
     let normalize = |pointer, input| {
         normalize_time(

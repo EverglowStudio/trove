@@ -4,11 +4,13 @@ use trove_core::library::{
     ItemPredicate, ItemQuery, ItemQueryScope,
     catalog::{
         ARTIFACT_FILE_RELATION,
-        facts::PRESENTATION_FACTS,
+        facts::{DATE_FACTS, PRESENTATION_FACTS, TimeField},
         projection::{PublicationMetadata, PublishedFile},
     },
     views::{
-        EntryIdentity, ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewTarget, presets,
+        EntryIdentity, ProviderViewSpec, ViewLookupRequest, ViewPageRequest, ViewTarget,
+        date_layout::{HISTORICAL_IMPORT_DAY, HISTORICAL_IMPORT_ORIGIN},
+        presets,
         saved::CREATED_VIEW,
     },
 };
@@ -111,6 +113,15 @@ async fn historical_date_fixture() {
             "source-original-seven.jpg",
             Some("2026-06-02/other"),
         ),
+        (
+            8,
+            "stream",
+            "video",
+            "2026-09-23/video/initial-import-name.mp4",
+            "2026-09-23/video/retained-import-name.mp4",
+            "original-retained-import.mp4",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(
@@ -161,7 +172,12 @@ async fn historical_date_fixture() {
             ],
         )
         .await;
-        let metadata = json!({"local_import":{"imported_at":"2026-06-02T04:00:00Z"}, "external_media":{"provider":provider}});
+        let imported_at = if id == 8 {
+            "2026-05-28T04:00:00Z"
+        } else {
+            "2026-06-02T04:00:00Z"
+        };
+        let metadata = json!({"local_import":{"imported_at":imported_at}, "external_media":{"provider":provider}});
         insert(
             &connection,
             "artifacts",
@@ -198,7 +214,8 @@ async fn historical_date_fixture() {
             ],
         )
         .await;
-        let metadata = json!({"rule":"date_type","date":"2026-06-02","type":folder,"adaptive_group_path":creator_group,"adaptive_layout":creator_group.map(|_| "small"),"private_field":"excluded"});
+        let day = logical.split('/').next().unwrap();
+        let metadata = json!({"rule":"date_type","date":day,"date_source_used":"imported_at","type":folder,"adaptive_group_path":creator_group,"adaptive_layout":creator_group.map(|_| "small"),"private_field":"excluded"});
         insert(
             &connection,
             "view_edges",
@@ -469,6 +486,26 @@ async fn historical_date_fixture() {
         assert!(artifacts.insert(artifact.clone()));
         if kind == "video" {
             videos.insert(file.clone());
+        }
+        if *leaf == "retained-import-name.mp4" {
+            let item = open.library.get(artifact.clone()).await.unwrap();
+            assert_eq!(
+                item.properties[DATE_FACTS]["latest_import"]["raw"]["value"],
+                "2026-05-28T04:00:00Z"
+            );
+            assert_eq!(
+                item.properties[TimeField::LatestImport.property()],
+                1_779_940_800_000_i64
+            );
+            assert_eq!(item.properties[HISTORICAL_IMPORT_DAY], 20_719);
+            assert_eq!(
+                item.properties[HISTORICAL_IMPORT_ORIGIN]["source_key"],
+                "view_edges/8"
+            );
+            assert_eq!(
+                item.properties[HISTORICAL_IMPORT_ORIGIN]["field"],
+                "metadata_json#/date"
+            );
         }
         let page = open
             .library

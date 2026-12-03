@@ -282,6 +282,10 @@ impl<'a> Catalog<'a> {
             .saved_views()
             .initialize_historical_flat_aliases()
             .await?;
+        self.library
+            .saved_views()
+            .initialize_historical_import_days()
+            .await?;
         let installed = self
             .library
             .client
