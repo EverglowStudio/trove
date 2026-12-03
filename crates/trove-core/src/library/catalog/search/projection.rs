@@ -9,7 +9,7 @@ use crate::library::catalog::{
     facts::{PRESENTATION_FACTS, SOURCE_REL_PATH},
     projection::SUMMARY_PROPERTY,
 };
-use crate::library::views::date_layout::ASSIGNED_LEAF;
+use crate::library::views::date_layout::{self, ASSIGNED_LEAF, FLAT_ALIAS_LEAF};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -662,13 +662,19 @@ impl Occurrences {
                     .or_default()
                     .insert(&work.item.id);
                 doc.push(SearchField::FileName, &binding.edge.name, &evidence);
-                if let Some(name) = binding
-                    .edge
-                    .properties
-                    .get(ASSIGNED_LEAF)
-                    .and_then(Value::as_str)
-                {
-                    doc.push(SearchField::FileName, name, &evidence);
+                for property in [ASSIGNED_LEAF, FLAT_ALIAS_LEAF] {
+                    if let Some(key) = binding
+                        .edge
+                        .properties
+                        .get(property)
+                        .and_then(Value::as_str)
+                    {
+                        doc.push(
+                            SearchField::FileName,
+                            &date_layout::display_name(key),
+                            &evidence,
+                        );
+                    }
                 }
                 push_presentation(doc, &binding.edge.properties, &evidence, true);
             }

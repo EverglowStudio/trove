@@ -1,3 +1,5 @@
+mod date_alias;
+
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -852,6 +854,8 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
     let rebuild_ms = elapsed(started);
     assert_eq!(catalog.search(request("隐去目击")).await.unwrap(), before);
 
+    let alias = date_alias::Fixture::create(&owner).await;
+    alias.hide_and_verify(&owner).await;
     library
         .apply(
             "search-before-restart".into(),
@@ -889,6 +893,7 @@ pub async fn run(database: &str, synthetic_works: u32) -> Report {
     let scoped = Library::local(reopened.clone(), scoped_paths::SPACE);
     scoped_paths::verify_current(&scoped, &placements).await;
     let (indexed_documents, index_payload_bytes) = index_metrics(&reopened).await;
+    alias.restore_and_verify(&reopened).await;
     let ranked = Library::local(reopened.clone(), "catalog-search-ranked-literals");
     verify_ranked_literals(&ranked).await;
     reopened.close().await.unwrap();

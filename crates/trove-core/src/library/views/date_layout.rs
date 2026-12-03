@@ -10,7 +10,7 @@ use crate::library::{
 };
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 use weft_core::ConnectError;
 use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet};
 
@@ -21,7 +21,7 @@ pub(crate) const NAME_CLAIM: &str = "trove:date_name_claim";
 pub(crate) const NAME_REQUEST: &str = "trove:date_name_request";
 pub(crate) const ASSIGNED_LEAF: &str = "trove:date_assigned_leaf";
 pub(crate) const FLAT_ALIAS_CLAIM: &str = "trove:date_flat_alias_claim";
-pub(super) const FLAT_ALIAS_LEAF: &str = "trove:date_flat_alias_leaf";
+pub(crate) const FLAT_ALIAS_LEAF: &str = "trove:date_flat_alias_leaf";
 pub(crate) const FOLDER_CLAIM: &str = "trove:date_work_folder_claim";
 pub(crate) const WORK_OWNER: &str = "trove:date_work_owner";
 pub(crate) const WORK_FOLDER: &str = "trove:date_work_folder";
@@ -446,6 +446,26 @@ pub fn historical_other_coordinates(
 
 pub(crate) fn assigned_leaf(leaf: String) -> ItemProperties {
     [(ASSIGNED_LEAF.into(), leaf.into())].into()
+}
+
+/// Return the filesystem spelling of a reversible date name key.
+pub(crate) fn display_name(key: &str) -> String {
+    if !key.contains('%') && is_nfc(key) {
+        return key.into();
+    }
+    let decoded = readable_names::unescape(key)
+        .unwrap_or_else(|_| key.to_owned())
+        .nfc()
+        .collect::<String>();
+    if decoded.is_empty()
+        || matches!(decoded.as_str(), "." | "..")
+        || decoded.starts_with(".weft-publish-")
+        || decoded.contains(['/', '\0'])
+    {
+        key.into()
+    } else {
+        decoded
+    }
 }
 
 pub(super) fn present(property: &str) -> ItemPredicate {
