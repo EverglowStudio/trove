@@ -465,6 +465,7 @@ async fn index_metrics(owner: &Owner) -> (i64, i64) {
                         .expr_as(Func::count(Expr::val(1)), "count")
                         .expr_as(Func::sum(len), "bytes")
                         .from(table)
+                        .and_where(Expr::col("workspace").eq(SPACE))
                         .to_owned();
                     let row = db!(conn.query_one(&stmt)).unwrap().unwrap();
                     if table == "trove_search_document" {
