@@ -13,6 +13,7 @@ const OUTPUT_LIMIT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Output {
     pub(super) status: ExitStatus,
+    #[cfg(test)]
     pub(super) stdout: Vec<u8>,
     busy: bool,
     overflow: bool,
@@ -80,7 +81,7 @@ pub(super) fn run(
         let (waited, out, err) = tokio::join!(wait, capture(stdout), capture(stderr));
         // Join both pipes and the actual child even after cancellation/read failure.
         let (status, cancelled) = waited?;
-        let (stdout, out_overflow) = out?;
+        let out = out?;
         let (stderr, err_overflow) = err?;
         // Darwin umount includes the private mount identity in stderr. Keep
         // only the LC_ALL=C errno classification after draining the child.
@@ -91,9 +92,10 @@ pub(super) fn run(
         });
         Ok(Output {
             status,
-            stdout,
+            #[cfg(test)]
+            stdout: out.0,
             busy,
-            overflow: out_overflow || err_overflow,
+            overflow: out.1 || err_overflow,
             cancelled,
         })
     });
