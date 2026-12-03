@@ -404,14 +404,14 @@ pub fn historical_flat_name(
     ))
 }
 
-/// Preserve a source-owned, registered attachment path under its original
-/// collection and optional work. The importer verifies the exact file binding
-/// before supplying the logical edge and the managed destination.
+/// Preserve a source-owned attachment path under its original collection and
+/// optional work. A managed output supplies the visible components when one
+/// exists. The importer verifies the file binding for either position.
 pub fn historical_other_coordinates(
     day: &str,
     source: &str,
     logical: &str,
-    registered: &str,
+    registered: Option<&str>,
 ) -> Result<Option<(ItemProperties, ItemProperties)>, ConnectError> {
     let logical = path_components(logical)?;
     if !matches!(logical.len(), 5 | 6)
@@ -421,16 +421,23 @@ pub fn historical_other_coordinates(
     {
         return Ok(None);
     }
-    let destination = path_components(registered)?;
-    if destination.len() != logical.len() + 1
-        || destination[0] != "date-type"
-        || destination[1..4] != logical[..3]
-    {
-        return Err(plan::invalid(
-            "historical attachment output has a different source",
-        ));
-    }
-    let collection = group_component(&destination[4])?;
+    let registered = registered.map(path_components).transpose()?;
+    let path = match registered.as_deref() {
+        None => logical.as_slice(),
+        Some(path)
+            if path.len() == logical.len() + 1
+                && path[0] == "date-type"
+                && path[1..4] == logical[..3] =>
+        {
+            &path[1..]
+        }
+        Some(_) => {
+            return Err(plan::invalid(
+                "historical attachment output has a different source",
+            ));
+        }
+    };
+    let collection = group_component(&path[3])?;
     let mut parent = format!(
         "{day}/other/{}/{}",
         readable_names::component(source)?,
@@ -438,7 +445,7 @@ pub fn historical_other_coordinates(
     );
     let mut artifact =
         ItemProperties::from([(HISTORICAL_OTHER_COLLECTION.into(), collection.into())]);
-    let leaf = match &destination[5..] {
+    let leaf = match &path[4..] {
         [leaf] => leaf,
         [work, leaf] => {
             let work = group_component(work)?;
@@ -448,9 +455,7 @@ pub fn historical_other_coordinates(
             leaf
         }
         _ => {
-            return Err(plan::invalid(
-                "invalid registered historical attachment depth",
-            ));
+            return Err(plan::invalid("invalid historical attachment depth"));
         }
     };
     let leaf = indexed_leaf(leaf)?;

@@ -401,14 +401,12 @@ impl Placement {
             .map_err(|_| Failure("source_date_path"))?
         {
             Ok(Some(placement))
-        } else if self.type_group == "other"
-            && let Some(registered) = destination
-        {
+        } else if self.type_group == "other" {
             date_layout::historical_other_coordinates(
                 &self.day,
                 &self.provider,
                 &self.logical,
-                registered,
+                destination,
             )
         } else if self.type_group == "video"
             && components.get(2) == Some(&self.provider.as_str())

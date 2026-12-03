@@ -158,6 +158,24 @@ async fn historical_date_fixture() {
             "source-original-eleven.mp4",
             None,
         ),
+        (
+            12,
+            "stream",
+            "other",
+            "2026-06-02/other/stream/Collection/unmaterialized.jpg",
+            "2026-06-02/other/stream/Collection/unmaterialized.jpg",
+            "source-original-twelve.jpg",
+            None,
+        ),
+        (
+            13,
+            "stream",
+            "other",
+            "2026-06-02/other/stream/Collection/Work/unmaterialized.jpg",
+            "2026-06-02/other/stream/Collection/Work/unmaterialized.jpg",
+            "source-original-thirteen.jpg",
+            None,
+        ),
     ];
     for (id, provider, folder, logical, destination, original, creator_group) in members {
         insert(
@@ -282,7 +300,7 @@ async fn historical_date_fixture() {
             ],
         )
         .await;
-        if id == 11 {
+        if matches!(id, 11..=13) {
             continue;
         }
         insert(
