@@ -187,6 +187,10 @@ fn member_file(entry: &ViewEntry) -> &str {
 }
 
 async fn listing(library: &Library, id: &str) -> Vec<ViewEntry> {
+    listing_on_day(library, id, "2026-12-03").await
+}
+
+async fn listing_on_day(library: &Library, id: &str, date: &str) -> Vec<ViewEntry> {
     let saved = library.saved_views();
     let plan = saved.open(id.into()).await.unwrap();
     let lookup = |directory, name: String| {
@@ -200,7 +204,7 @@ async fn listing(library: &Library, id: &str) -> Vec<ViewEntry> {
             },
         )
     };
-    let day = lookup(plan.root.clone(), "2026-12-03".into())
+    let day = lookup(plan.root.clone(), date.into())
         .await
         .unwrap()
         .entry
@@ -320,7 +324,7 @@ async fn historical_reimport() {
         .unwrap();
 
     assert_eq!(only_date(&library, &view).await, "2026-09-23");
-    let metadata = publication_metadata("media", "clip.mp4", 1);
+    let metadata = publication_metadata("media", "renamed.mp4", 1);
     let received = PublishedFile {
         item_id: &file_id,
         file: Some(&file),
@@ -342,6 +346,10 @@ async fn historical_reimport() {
             .await
             .unwrap();
         assert_eq!(only_date(&library, &view).await, "2026-09-23");
+        assert_eq!(
+            listing_on_day(&library, &view, "2026-09-23").await[0].name,
+            original[0].name
+        );
         let member = library.get(artifact.clone()).await.unwrap();
         assert_eq!(
             member.properties[TimeField::LatestImport.property()],
@@ -372,6 +380,10 @@ async fn historical_reimport() {
         replacement
     );
     assert_eq!(only_date(&library, &view).await, "2026-12-04");
+    assert_eq!(
+        listing_on_day(&library, &view, "2026-12-04").await[0].name,
+        "st.channel renamed.mp4"
+    );
     owner.close().await.unwrap();
 }
 
