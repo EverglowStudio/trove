@@ -184,7 +184,7 @@ impl Fixture {
         owner
             .storage(move |store| {
                 Box::pin(async move {
-                    let tx = store.connection().begin().await.unwrap();
+                    let tx = db!(store.connection().begin()).unwrap();
                     let receipt = store
                         .item_mutate_in_transaction(
                             &tx,
@@ -212,7 +212,7 @@ impl Fixture {
                         .unwrap()
                         .receipt;
                     assert!(receipt.applied && receipt.durable);
-                    tx.commit().await.unwrap();
+                    db!(tx.commit()).unwrap();
                     Ok(())
                 })
             })
