@@ -417,6 +417,91 @@ async fn selected_occurrence() {
         session: session.clone(),
         handle_id: opened.handle_id,
     };
+    // Advance the authority but leave the first recovery directory installed.
+    // Its enumeration is stale, while the selected recovery key is still valid.
+    let other_operation = id();
+    let other = mount
+        .remove(wire::RemoveRequest {
+            session: session.clone(),
+            operation_id: other_operation.clone(),
+            expected: wire::EntryStamp {
+                occurrence_id: second.occurrence_id.0,
+                revision: second.revision,
+            },
+        })
+        .await
+        .unwrap()
+        .item;
+    mount
+        .reclaim(wire::ReclaimRequest {
+            target: target(&session, &other),
+            retain_id: other.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        mount.page(listing.clone()).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::InvalidDirectoryCookie,
+            ..
+        })
+    ));
+    let recovery_lookup = wire::LookupRequest {
+        target: target(&session, &directory),
+        name: first.name.clone(),
+    };
+    let held = mount.lookup(recovery_lookup.clone()).await.unwrap();
+    assert_eq!(held.entry.identity(), recovered.entry.identity());
+    assert!(matches!(
+        mount
+            .remove(wire::RemoveRequest {
+                session: session.clone(),
+                operation_id: id(),
+                expected: wire::EntryStamp {
+                    occurrence_id: held.entry.occurrence_id,
+                    revision: held.entry.revision,
+                },
+            })
+            .await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::PermissionDenied,
+            ..
+        })
+    ));
+    mount
+        .reclaim(wire::ReclaimRequest {
+            target: target(&session, &held),
+            retain_id: held.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    let other = management
+        .list_recently_deleted(
+            &scope,
+            RecentlyDeletedPage {
+                workspace_id: config.workspace_id.clone(),
+                limit: 16,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|record| record.deletion.into_option())
+        .find(|record| record.command_id == other_operation)
+        .unwrap();
+    management
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                key: other.key,
+                command_id: id(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     assert!(
         lookup_member(&library, &view, &parent, &first.name)
             .await
@@ -459,6 +544,13 @@ async fn selected_occurrence() {
     );
     // The old directory and file are still natively retained after restoration.
     assert!(mount.page(listing).await.is_err());
+    assert!(matches!(
+        mount.lookup(recovery_lookup).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::NotFound,
+            ..
+        })
+    ));
     assert!(matches!(
         mount
             .open(wire::OpenRequest {
