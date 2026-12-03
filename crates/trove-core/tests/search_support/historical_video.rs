@@ -14,7 +14,7 @@ use trove_core::library::{
         presets,
     },
 };
-use weft_storage::sea_orm::sea_query::Alias;
+use weft_storage::sea_orm::sea_query::{Alias, ExprTrait};
 
 const SPACE: &str = "catalog-search-historical-video";
 const DAY: &str = "2026-09-23";
@@ -172,6 +172,7 @@ impl Fixture {
                     .unwrap();
                 assert_eq!(row.name, component);
                 if let ViewTarget::Directory { key } = row.target {
+                    assert!(component != name, "the date leaf must be a file");
                     directory = key;
                 } else {
                     assert!(component == name);
