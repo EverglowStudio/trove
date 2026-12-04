@@ -207,7 +207,8 @@ async fn paged_import_days() {
         JULY_03,
     )
     .await;
-    let (definition, matching) = daily_definition();
+    let (mut definition, matching) = daily_definition();
+    definition.identity.id = DATE_TYPE_VIEW.into();
     let plan = ViewPlan::from_compiled(
         definition,
         matching,
