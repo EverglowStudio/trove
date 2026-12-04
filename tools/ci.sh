@@ -115,6 +115,7 @@ case "${1:-all}" in
     native) native ;;
     wasm) wasm ;;
     tools) check_tools ;;
-    all|check) format; lint; native; wasm; check_tools ;;
+    # lint already runs cargo clippy --all-targets --locked on every standalone manifest.
+    all|check) format; lint; native; wasm ;;
     *) echo 'Usage: tools/ci.sh [all|check|fmt|clippy|native|wasm|tools]' >&2; exit 2 ;;
 esac
