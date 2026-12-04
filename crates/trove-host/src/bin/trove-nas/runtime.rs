@@ -207,7 +207,7 @@ impl Services {
                         trove_management::rpc::MAX_CONTROL_BYTES as u64,
                         true,
                     )?;
-                    trove_host::startup_plugins::Manifest::from_nas_bytes(&bytes)
+                    trove_host::startup_plugins::Manifest::from_nas_bytes_at(&path, &bytes)
                         .map_err(Error::from)
                 })
                 .await??,

@@ -490,10 +490,72 @@ def list_cli(release, *args):
                               "/volume/library/management.sock", *args))
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_companion_file(plugin_root, rel_path, expected_sha256):
+    root_resolved = plugin_root.resolve()
+    check(not rel_path.is_absolute() and ".." not in rel_path.parts and "." not in rel_path.parts and bool(rel_path.parts),
+          "invalid_companion_path")
+    cur = root_resolved
+    for idx, part in enumerate(rel_path.parts):
+        cur = cur / part
+        try:
+            info = cur.lstat()
+        except FileNotFoundError:
+            raise Refused("missing_companion_asset")
+        check(not stat.S_ISLNK(info.st_mode), "invalid_companion_path")
+        if idx + 1 == len(rel_path.parts):
+            check(stat.S_ISREG(info.st_mode) and info.st_size > 0, "missing_companion_asset")
+        else:
+            check(stat.S_ISDIR(info.st_mode), "missing_companion_asset")
+    resolved = cur.resolve()
+    check(resolved == cur and root_resolved in resolved.parents, "invalid_companion_path")
+    check(bool(info.st_mode & 0o111) and os.access(cur, os.X_OK), "companion_not_executable")
+    check(sha256_file(cur) == expected_sha256, "companion_sha256_mismatch")
+
+
+def verify_plugins_tree(plugin_root):
+    manifest_path = plugin_root / "plugins.json"
+    if not manifest_path.exists():
+        return {}
+    check(not manifest_path.is_symlink() and manifest_path.is_file(), "invalid_plugin_manifest")
+    data = json.loads(manifest_path.read_text())
+    check(isinstance(data, dict) and isinstance(data.get("plugins"), list), "invalid_plugin_manifest")
+    companions_map = {}
+    for item in data["plugins"]:
+        check(isinstance(item, dict), "invalid_plugin_manifest")
+        env = item.get("env")
+        check(isinstance(env, dict) and "WEFT_MEDIA_REMUX_WORKER" not in env, "reserved_companion_env")
+        companions = item.get("companions")
+        if companions is None:
+            continue
+        check(isinstance(companions, dict) and set(companions) <= {"remux_worker"}, "invalid_companion_manifest")
+        rw = companions.get("remux_worker")
+        if rw is None:
+            continue
+        check(isinstance(rw, dict) and set(rw) == {"path", "sha256"}
+              and isinstance(rw["path"], str) and isinstance(rw["sha256"], str)
+              and re.fullmatch(r"[0-9a-f]{64}", rw["sha256"]), "invalid_companion_manifest")
+        rel_path = Path(rw["path"])
+        check(rel_path.is_absolute() and ".." not in rel_path.parts and Path("/plugins") in rel_path.parents,
+              "invalid_companion_path")
+        verify_companion_file(plugin_root, rel_path.relative_to("/plugins"), rw["sha256"])
+        companions_map[item["plugin_id"]] = rw["sha256"]
+    return companions_map
+
+
 def start(release):
     if session and "drained_stop" in session:
         del session["drained_stop"]
         save_session()
+    values = read_env(env_path(release))
+    active_companions = verify_plugins_tree(Path(values["PLUGIN_ROOT"]))
     valid_images(release)
     compose(release, "up", "--wait", "--wait-timeout", "90")
     config = json.loads(compose(release, "config", "--format", "json"))
@@ -502,7 +564,6 @@ def start(release):
         actual = docker("inspect", "--type", "container", "--format", "{{.State.Running}} {{.Image}}",
                         container).decode().strip()
         check(actual == "true " + config["services"][service]["image"], "service_image_mismatch")
-    values = read_env(env_path(release))
     verify = values.get("VERIFY_PLUGINS_MANIFEST", os.environ.get("VERIFY_PLUGINS_MANIFEST", ""))
     if verify and verify not in ("false", "0"):
         path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
@@ -510,6 +571,7 @@ def start(release):
         found = [(p.get("pluginId", p.get("plugin_id")), p["artifact"])
                  for p in list_cli(release, "plugin", "list").get("plugins", [])]
         check(sorted(expect) == sorted(found), "plugin_handshake_mismatch")
+    return active_companions
 
 
 def activate(release, rollback=False):
@@ -520,7 +582,7 @@ def activate(release, rollback=False):
         check((old or "") == base, "current_release_changed")
     started = time.monotonic()
     try:
-        start(release)
+        active_companions = start(release)
         if old and old != release:
             write(root / "previous", old + "\n", replace=True)
         write(root / "current", release + "\n", replace=True)
@@ -536,7 +598,8 @@ def activate(release, rollback=False):
                     (root / "previous").unlink()
             facts["rolled_back"] = True
         raise
-    facts.update(release=release, handshake_elapsed_s=round(time.monotonic() - started, 3), rolled_back=False)
+    facts.update(release=release, handshake_elapsed_s=round(time.monotonic() - started, 3),
+                 rolled_back=False, companions=active_companions)
 
 
 def image_ids():
@@ -810,12 +873,41 @@ def init_config(request):
     write(root / "plugins" / "plugins.json", '{"plugins":[]}')
 
 
+def managed_assets(items):
+    assets = set()
+    for item in items:
+        for key in ("executable", "browser_credentials"):
+            if item.get(key) and Path("/plugins") in Path(item[key]).parents and ".." not in Path(item[key]).parts:
+                assets.add(Path(item[key]).relative_to("/plugins").as_posix())
+        rw = (item.get("companions") or {}).get("remux_worker")
+        if rw and rw.get("path") and Path("/plugins") in Path(rw["path"]).parents and ".." not in Path(rw["path"]).parts:
+            assets.add(Path(rw["path"]).relative_to("/plugins").as_posix())
+    return assets
+
+
 def copy_plugins(src, dst):
     check(src.resolve() == src and (src == root / "plugins" or src.parent.parent == root / "releases"),
           "foreign_plugin_root")
     for path in src.rglob("*"):
         check(not path.is_symlink() and (path.is_dir() or path.is_file()), "invalid_plugin_tree")
-    shutil.copytree(src, dst, copy_function=os.link)
+    companion_rels = set()
+    manifest_path = src / "plugins.json"
+    if manifest_path.is_file():
+        for item in json.loads(manifest_path.read_text()).get("plugins", []):
+            rw = (item.get("companions") or {}).get("remux_worker")
+            if rw and isinstance(rw.get("path"), str) and Path("/plugins") in Path(rw["path"]).parents:
+                companion_rels.add(Path(rw["path"]).relative_to("/plugins").as_posix())
+
+    def copy_item(src_file, dst_file):
+        rel = Path(src_file).relative_to(src).as_posix()
+        if rel in companion_rels or Path(src_file).name.startswith("remux_worker-"):
+            # Isolate companion workers from cross-release inode sharing with read-only execute mode.
+            shutil.copy2(src_file, dst_file)
+            os.chmod(dst_file, 0o500)
+        else:
+            os.link(src_file, dst_file)
+
+    shutil.copytree(src, dst, copy_function=copy_item)
     os.chmod(dst, 0o700)
     for path in dst.rglob("*"):
         if path.is_dir():
@@ -867,9 +959,11 @@ def stage(release, bundle):
         for change in changes:
             name = change["plugin_id"]
             digest = hashlib.sha256(name.encode()).hexdigest()
-            entry = dict(existing.get(name, {"plugin_id": name, "env": {}}), artifact=change["artifact"])
+            base_entry = {"plugin_id": name, "env": {}} if request["replace_manifest"] else dict(existing.get(name, {"plugin_id": name, "env": {}}))
+            entry = dict(base_entry, artifact=change["artifact"], env=dict(base_entry.get("env", {})))
             if "env" in change:
-                entry["env"] = change["env"] if request["replace_manifest"] else dict(entry["env"], **change["env"])
+                entry["env"] = dict(change["env"]) if request["replace_manifest"] else dict(entry["env"], **change["env"])
+            check("WEFT_MEDIA_REMUX_WORKER" not in entry["env"], "reserved_companion_env")
             for field, mode in (("executable", 0o700), ("browser_credentials", 0o600)):
                 if "existing_" + field in change:
                     original = Path(change["existing_" + field])
@@ -884,15 +978,52 @@ def stage(release, bundle):
                 os.chmod(data, mode)
                 os.replace(data, destination)  # Replacing a hard link leaves the previous release immutable.
                 entry[field] = "/plugins/" + destination.name
+            if "companions" in change:
+                companions = change["companions"]
+                if companions is None:
+                    entry.pop("companions", None)
+                else:
+                    check(isinstance(companions, dict) and set(companions) <= {"remux_worker"}, "invalid_companion_manifest")
+                    rw = companions.get("remux_worker")
+                    if rw is None:
+                        entry.pop("companions", None)
+                    else:
+                        check(isinstance(rw, dict) and isinstance(rw.get("sha256"), str)
+                              and re.fullmatch(r"[0-9a-f]{64}", rw["sha256"]), "invalid_companion_manifest")
+                        if "existing_path" in rw:
+                            check(set(rw) == {"existing_path", "sha256"}, "invalid_companion_manifest")
+                            original = Path(rw["existing_path"])
+                            check(Path("/plugins") in original.parents and ".." not in original.parts, "invalid_companion_path")
+                            verify_companion_file(plugins, original.relative_to("/plugins"), rw["sha256"])
+                            entry["companions"] = {"remux_worker": {"path": str(original), "sha256": rw["sha256"]}}
+                        else:
+                            check(set(rw) == {"asset", "sha256"}, "invalid_companion_manifest")
+                            data = bundle / rw["asset"]
+                            check(data.parent == bundle and not data.is_symlink() and data.is_file()
+                                  and data.stat().st_size > 0, "missing_companion_asset")
+                            check(sha256_file(data) == rw["sha256"], "companion_sha256_mismatch")
+                            destination = plugins / ("remux_worker-" + digest)
+                            os.chmod(data, 0o500)
+                            os.replace(data, destination)
+                            entry["companions"] = {"remux_worker": {"path": "/plugins/" + destination.name, "sha256": rw["sha256"]}}
+            elif "executable" in change:
+                entry.pop("companions", None)
             check("executable" in entry, "missing_plugin_binary")
             entries[name] = entry
+        obsolete_managed = managed_assets(existing.values()) - managed_assets(entries.values())
+        for rel in sorted(obsolete_managed):
+            obsolete_path = plugins / rel
+            if obsolete_path.is_file() and not obsolete_path.is_symlink():
+                obsolete_path.unlink()
         write(plugins / "plugins.json", json.dumps({"plugins": list(entries.values())}), replace=True)
+        staged_companions = verify_plugins_tree(plugins)
         env.update(PLUGIN_ROOT=str(plugins), BASE_RELEASE=current or "", VERIFY_PLUGINS_MANIFEST="true")
         write(env_path(release), "".join(k + "=" + v + "\n" for k, v in env.items()), mode=0o400)
     except Exception:
         shutil.rmtree(target)
         raise
-    facts.update(release=release, preserved_plugins=preserved, nas_image=env["NAS_IMAGE"])
+    facts.update(release=release, preserved_plugins=preserved, nas_image=env["NAS_IMAGE"],
+                 companions=staged_companions)
 
 
 def read_bundle(release):

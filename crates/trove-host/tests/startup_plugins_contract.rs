@@ -1,5 +1,6 @@
 #![cfg(all(unix, not(target_os = "ios")))]
 //! Real daemon/SDK startup contracts; no provider jobs or external services.
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -57,7 +58,11 @@ async fn startup_sdk_fixture() {
     let mut witness = UnixStream::connect(std::env::var_os("TROVE_STARTUP_WITNESS").unwrap())
         .await
         .unwrap();
-    let ready = serde_json::json!({"pid": std::process::id(), "socket": socket});
+    let ready = serde_json::json!({
+        "pid": std::process::id(),
+        "socket": socket,
+        "remux_worker": std::env::var("WEFT_MEDIA_REMUX_WORKER").ok(),
+    });
     witness
         .write_all(format!("{ready}\n").as_bytes())
         .await
@@ -80,6 +85,7 @@ struct Observed {
     stream: BufReader<UnixStream>,
     pid: u32,
     socket: PathBuf,
+    remux_worker: Option<PathBuf>,
 }
 impl Fixture {
     fn new(directory: &Path, executable: &Path, id: &str, artifact: &str) -> Self {
@@ -121,6 +127,7 @@ impl Fixture {
             stream,
             pid: u32::try_from(ready["pid"].as_u64().unwrap()).unwrap(),
             socket: PathBuf::from(ready["socket"].as_str().unwrap()),
+            remux_worker: ready["remux_worker"].as_str().map(PathBuf::from),
         }
     }
     async fn assert_stopped(&self, mut observed: Observed, graceful: bool) {
@@ -363,6 +370,97 @@ async fn daemon_closes_first_registration_after_second_handshake_fails_then_reop
     let corrected = manifest(directory.path(), "corrected.json", &[&first]);
     let reopened = Running::start(&root, &corrected).await;
     let observed = first.observe().await;
+    assert_eq!(observed.remux_worker, None);
     reopened.stop().await;
     first.assert_stopped(observed, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_verifies_companion_injects_env_isolates_releases_and_rejects_invalid() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let root = directory.path().join("host");
+    initialize(&root).await;
+
+    let stage_release = |name: &str, body: &[u8]| {
+        let dir = directory.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let executable = launcher(&dir);
+        let worker = dir.join("remux-worker");
+        std::fs::write(&worker, body).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sha = format!("{:x}", Sha256::digest(body));
+        let mut fixture = Fixture::new(&dir, &executable, FIRST, ARTIFACT);
+        fixture.entry["companions"] = serde_json::json!({
+            "remux_worker": {"path": worker, "sha256": sha}
+        });
+        let manifest_path = manifest(&dir, "plugins.json", &[&fixture]);
+        (dir, worker, fixture, manifest_path)
+    };
+
+    let (_r1_dir, r1_worker, r1_fixture, r1_manifest) =
+        stage_release("r1", b"#!/bin/sh\necho worker-v1\n");
+    let (_r2_dir, r2_worker, r2_fixture, r2_manifest) =
+        stage_release("r2", b"#!/bin/sh\necho worker-v2\n");
+    let r1_canonical = std::fs::canonicalize(&r1_worker).unwrap();
+    let r2_canonical = std::fs::canonicalize(&r2_worker).unwrap();
+    assert_ne!(r1_canonical, r2_canonical);
+
+    // Release 1 starts and injects its canonical release-isolated WEFT_MEDIA_REMUX_WORKER.
+    let running_r1 = Running::start(&root, &r1_manifest).await;
+    let observed_r1 = r1_fixture.observe().await;
+    assert_eq!(
+        observed_r1.remux_worker.as_deref(),
+        Some(r1_canonical.as_path())
+    );
+    running_r1.stop().await;
+    r1_fixture.assert_stopped(observed_r1, true).await;
+
+    // Cutover to release 2 switches the injected companion path atomically.
+    let running_r2 = Running::start(&root, &r2_manifest).await;
+    let observed_r2 = r2_fixture.observe().await;
+    assert_eq!(
+        observed_r2.remux_worker.as_deref(),
+        Some(r2_canonical.as_path())
+    );
+    running_r2.stop().await;
+    r2_fixture.assert_stopped(observed_r2, true).await;
+
+    // Rollback to release 1 restores the original companion path.
+    let rolled_back = Running::start(&root, &r1_manifest).await;
+    let observed_rb = r1_fixture.observe().await;
+    assert_eq!(
+        observed_rb.remux_worker.as_deref(),
+        Some(r1_canonical.as_path())
+    );
+    rolled_back.stop().await;
+    r1_fixture.assert_stopped(observed_rb, true).await;
+
+    // Corrupt digest, non-executable permissions, and missing companion each fail closed.
+    std::fs::write(&r2_worker, b"#!/bin/sh\necho tampered\n").unwrap();
+    let bad_digest = exited(run(&root, &r2_manifest)).await;
+    assert_eq!(bad_digest.status.code(), Some(1));
+    assert!(bad_digest.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&bad_digest.stderr)
+            .contains("companion executable digest mismatch")
+    );
+
+    std::fs::write(&r2_worker, b"#!/bin/sh\necho worker-v2\n").unwrap();
+    std::fs::set_permissions(&r2_worker, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let non_exec = exited(run(&root, &r2_manifest)).await;
+    assert_eq!(non_exec.status.code(), Some(1));
+    assert!(non_exec.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&non_exec.stderr)
+            .contains("companion executable is not executable")
+    );
+
+    std::fs::remove_file(&r2_worker).unwrap();
+    let missing = exited(run(&root, &r2_manifest)).await;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("companion executable missing or not a regular file")
+    );
 }
