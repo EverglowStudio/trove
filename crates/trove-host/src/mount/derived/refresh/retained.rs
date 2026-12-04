@@ -6,7 +6,7 @@ use trove_core::library::catalog::{
 };
 use weft_storage::{
     items::publication::{publication_edges_from, publication_edges_to, publication_item},
-    sea_orm::{AccessMode, DatabaseTransaction, DbBackend, IsolationLevel, TransactionTrait},
+    sea_orm::DatabaseTransaction,
 };
 
 pub(super) struct MemberChanges {
@@ -104,17 +104,7 @@ pub(super) async fn read(
     input: &DerivedInputVersion,
     changes: MemberChanges,
 ) -> ItemResult<Option<Vec<ItemProperties>>> {
-    // Snapshot readers keep their only connection assigned to the pinned
-    // transaction. Borrow the regular Owner's connection for one read
-    // transaction and require the exact head used by the pinned compiler.
-    let connection = store.connection();
-    let postgres = connection.get_database_backend() == DbBackend::Postgres;
-    let tx = connection
-        .begin_with_config(
-            postgres.then_some(IsolationLevel::RepeatableRead),
-            postgres.then_some(AccessMode::ReadOnly),
-        )
-        .await?;
+    let tx = store.item_query_snapshot().await?;
     let result = read_at(&tx, input, changes).await;
     tx.rollback().await?;
     result
@@ -127,12 +117,7 @@ async fn read_at(
 ) -> ItemResult<Option<Vec<ItemProperties>>> {
     let space = &input.space;
     let state = Store::item_state_in_transaction(tx, space).await?;
-    let live = ItemReadVersion::from(&state);
-    // A later strictly additive snapshot retains all earlier evidence. Its
-    // extra candidates can only widen the partial plan of the pinned input.
-    if live != input.version
-        && !Store::item_can_publish_pinned(tx, space, &input.version, &live).await?
-    {
+    if ItemReadVersion::from(&state) != input.version {
         return Err(ItemError::StaleVersion);
     }
     for id in changes.existing_works {

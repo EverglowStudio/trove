@@ -6,6 +6,7 @@ use trove_core::library::views::{
     DateGroupKey, GroupValue, ImportDayPartitions, SourceTree, ViewFootprint, ViewLookupRequest,
     read::HYDRATION_PATHS,
 };
+use weft_core::service::StorageFuture;
 use weft_mount_catalog::DerivedRootAppend;
 use weft_storage::{Store, items::*};
 
@@ -31,108 +32,42 @@ impl Namespace {
         let key = target.space.clone();
         let expected = target.version.clone();
         let from = current.input.version.clone();
-        let footprint = ViewFootprint::of(&plan, &root).map_err(catalog_error)?;
-        let candidate = plan.clone();
-        let boundary = root.clone();
-        let read = async move |store: &Store| {
-            let delta = store.item_change_summary(&key, &from, &expected).await?;
-            match delta {
-                ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
-                ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => Ok(Scope::Full),
-                ItemChangeDelta::Summary(summary) => {
-                    scope(
-                        store, &key, &expected, &candidate, &boundary, &footprint, &summary,
-                    )
-                    .await
-                }
-            }
-        };
-        let result = if let Some(snapshot) = snapshot {
-            snapshot.read(read).await
+        let footprint = Arc::new(ViewFootprint::of(&plan, &root).map_err(catalog_error)?);
+        let paths = if from != expected && plan.has_partitioned_import_days(&root) {
+            self.import_day_changes(&plan, &root, footprint, target, snapshot, from)
+                .await?
         } else {
-            self.owner
-                .storage(move |store| Box::pin(async move { Ok(read(store).await) }))
-                .await
-                .map_err(catalog_error)?
+            let candidate = plan.clone();
+            let boundary = root.clone();
+            let scope = self
+                .read_refresh(snapshot, move |store| {
+                    Box::pin(async move {
+                        match store.item_change_summary(&key, &from, &expected).await? {
+                            ItemChangeDelta::Unchanged => Ok(Scope::Unchanged),
+                            ItemChangeDelta::EpochChanged | ItemChangeDelta::Overflow => {
+                                Ok(Scope::Full)
+                            }
+                            ItemChangeDelta::Summary(summary) => {
+                                scope(
+                                    store, &key, &expected, &candidate, &boundary, &footprint,
+                                    &summary,
+                                )
+                                .await
+                            }
+                        }
+                    })
+                })
+                .await?;
+            match scope {
+                Scope::Unchanged => Some((Vec::new(), Vec::new(), None)),
+                Scope::Directories(keys) => Some((keys, Vec::new(), None)),
+                _ => None,
+            }
         };
-        let scope = result.map_err(|e| {
-            if e == ItemError::StaleVersion {
-                CatalogError::StaleDirectory
-            } else {
-                CatalogError::Item(e)
-            }
-        })?;
-        let (keys, subtrees, root_append) = match scope {
-            Scope::Unchanged => (Vec::new(), Vec::new(), None),
-            Scope::Directories(keys) => (keys, Vec::new(), None),
-            Scope::ImportDays(artifacts) => {
-                let rebound = plan
-                    .with_input_version(&target.space, &target.version)
-                    .map_err(catalog_error)?;
-                let partitions = self
-                    .compiler(target, snapshot)
-                    .views(&rebound)
-                    .map_err(catalog_error)?
-                    .import_day_partitions(&rebound.definition.identity, artifacts)
-                    .await
-                    .map_err(catalog_error)?;
-                import_day_refresh(&root, partitions, true)?
-            }
-            Scope::RetainedImportDays(changes) => {
-                let retained = {
-                    let target = target.clone();
-                    self.owner
-                        .storage(move |store| {
-                            Box::pin(
-                                async move { Ok(retained::read(store, &target, changes).await) },
-                            )
-                        })
-                        .await
-                        .map_err(catalog_error)?
-                        .map_err(|error| match error {
-                            ItemError::StaleVersion => CatalogError::StaleDirectory,
-                            other => CatalogError::Item(other),
-                        })?
-                };
-                let Some(partitions) = retained
-                    .as_deref()
-                    .and_then(|members| plan.retained_import_day_partitions(members))
-                    .filter(|partitions| !partitions.days.is_empty())
-                else {
-                    return Ok(DerivedRefresh::Full(
-                        self.prepare_view(&current.plan, target, snapshot).await?,
-                    ));
-                };
-                let rebound = plan
-                    .with_input_version(&target.space, &target.version)
-                    .map_err(catalog_error)?;
-                let compiler = self.compiler(target, snapshot);
-                let views = compiler.views(&rebound).map_err(catalog_error)?;
-                let mut days_remain = true;
-                for day in &partitions.days {
-                    // The regular calendar lookup only asks whether this day
-                    // has a member. An empty day needs a fresh calendar listing.
-                    let current = views
-                        .lookup(ViewLookupRequest {
-                            view: rebound.definition.identity.clone(),
-                            directory: root.clone(),
-                            generation: rebound.generation.clone(),
-                            name: day.name.clone(),
-                        })
-                        .await
-                        .map_err(catalog_error)?;
-                    if current.entry.as_ref() != Some(day) {
-                        days_remain = false;
-                        break;
-                    }
-                }
-                import_day_refresh(&root, partitions, days_remain)?
-            }
-            Scope::Full => {
-                return Ok(DerivedRefresh::Full(
-                    self.prepare_view(&current.plan, target, snapshot).await?,
-                ));
-            }
+        let Some((keys, subtrees, root_append)) = paths else {
+            return Ok(DerivedRefresh::Full(
+                self.prepare_view(&current.plan, target, snapshot).await?,
+            ));
         };
         if keys.is_empty() {
             let rebound = plan
@@ -157,6 +92,176 @@ impl Namespace {
             dirty_subtrees,
             root_append,
         })
+    }
+
+    async fn read_refresh<T, F>(
+        &self,
+        snapshot: Option<&ItemReadSnapshot>,
+        read: F,
+    ) -> CatalogResult<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a Store) -> StorageFuture<'a, ItemResult<T>> + Send + 'static,
+    {
+        let result = if let Some(snapshot) = snapshot {
+            snapshot.read(async move |store| read(store).await).await
+        } else {
+            self.owner
+                .storage(move |store| Box::pin(async move { Ok(read(store).await) }))
+                .await
+                .map_err(catalog_error)?
+        };
+        result.map_err(|error| {
+            if error == ItemError::StaleVersion {
+                CatalogError::StaleDirectory
+            } else {
+                CatalogError::Item(error)
+            }
+        })
+    }
+
+    async fn import_day_changes(
+        &self,
+        plan: &ViewPlan,
+        root: &DirectoryKey,
+        footprint: Arc<ViewFootprint>,
+        target: &DerivedInputVersion,
+        snapshot: Option<&ItemReadSnapshot>,
+        mut from: ItemReadVersion,
+    ) -> CatalogResult<Option<ImportDayRefresh>> {
+        let rebound = plan
+            .with_input_version(&target.space, &target.version)
+            .map_err(catalog_error)?;
+        let compiler = self.compiler(target, snapshot);
+        let views = compiler.views(&rebound).map_err(catalog_error)?;
+        let identity = &rebound.definition.identity;
+        let mut days = BTreeMap::<String, ViewEntry>::new();
+        let mut subtrees = BTreeMap::new();
+        let mut direction = ItemSortDirection::Asc;
+        let mut check_calendar = false;
+
+        while from != target.version {
+            let candidate = plan.clone();
+            let boundary = root.clone();
+            let footprint = footprint.clone();
+            let input = target.clone();
+            let Some((through, scope)) = self
+                .read_refresh(snapshot, move |store| {
+                    Box::pin(async move {
+                        import_day_page(store, &input, &from, &candidate, &boundary, &footprint)
+                            .await
+                    })
+                })
+                .await?
+            else {
+                return Ok(None);
+            };
+            from = through;
+            let partitions = match scope {
+                Scope::Unchanged => continue,
+                Scope::ImportDays(artifacts) => views
+                    .import_day_partitions(identity, artifacts)
+                    .await
+                    .map_err(catalog_error)?,
+                Scope::RetainedImportDays(changes) => {
+                    let input = target.clone();
+                    let retained = self
+                        .read_refresh(snapshot, move |store| {
+                            Box::pin(async move { retained::read(store, &input, changes).await })
+                        })
+                        .await?;
+                    let Some(partitions) = retained
+                        .as_deref()
+                        .and_then(|members| plan.retained_import_day_partitions(members))
+                        .filter(|partitions| !partitions.days.is_empty())
+                    else {
+                        return Ok(None);
+                    };
+                    check_calendar = true;
+                    partitions
+                }
+                Scope::Directories(_) | Scope::Full => return Ok(None),
+            };
+            direction = partitions.direction;
+            days.extend(
+                partitions
+                    .days
+                    .into_iter()
+                    .map(|day| (day.name.clone(), day)),
+            );
+            for subtree in partitions.subtrees {
+                subtrees.insert(encode(&subtree, MAX_DERIVED_KEY_BYTES)?, subtree);
+            }
+        }
+
+        let mut days_remain = true;
+        if check_calendar {
+            for day in days.values() {
+                // An emptied day requires enumerating the calendar again.
+                let current = views
+                    .lookup(ViewLookupRequest {
+                        view: identity.clone(),
+                        directory: root.clone(),
+                        generation: rebound.generation.clone(),
+                        name: day.name.clone(),
+                    })
+                    .await
+                    .map_err(catalog_error)?;
+                if current.entry.as_ref() != Some(day) {
+                    days_remain = false;
+                    break;
+                }
+            }
+        }
+        import_day_refresh(
+            root,
+            ImportDayPartitions {
+                direction,
+                days: days.into_values().collect(),
+                subtrees: subtrees.into_values().collect(),
+            },
+            days_remain,
+        )
+        .map(Some)
+    }
+}
+
+async fn import_day_page(
+    store: &Store,
+    target: &DerivedInputVersion,
+    from: &ItemReadVersion,
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    footprint: &ViewFootprint,
+) -> ItemResult<Option<(ItemReadVersion, Scope)>> {
+    let mut end = target.version.change_head;
+    loop {
+        let Some(page) = store
+            .item_change_summary_page_through(&target.space, from, &target.version, end)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if page.through == *from {
+            return Ok(None);
+        }
+        let scope = scope(
+            store,
+            &target.space,
+            &target.version,
+            plan,
+            root,
+            footprint,
+            &page.summary,
+        )
+        .await?;
+        let count = page.through.change_head - from.change_head;
+        if !matches!(scope, Scope::Full) || count <= 1 {
+            return Ok(Some((page.through, scope)));
+        }
+        // A summary that merges visibility changes with additions cannot prove
+        // the old placement. Retry a shorter prefix against the same snapshot.
+        end = from.change_head + count / 2;
     }
 }
 
@@ -311,7 +416,11 @@ async fn scope(
     }
     if plan.has_partitioned_import_days(root) {
         if let Some(artifacts) = added_date_artifacts(f, s) {
-            return Ok(Scope::ImportDays(artifacts));
+            return Ok(if artifacts.is_empty() {
+                Scope::Unchanged
+            } else {
+                Scope::ImportDays(artifacts)
+            });
         }
         if let Some(changes) =
             retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
@@ -429,12 +538,12 @@ fn added_date_artifacts(
             relation if !footprint.relations.contains(relation) => continue,
             _ => return None,
         };
-        if !summary.created_item_ids.contains(artifact) {
-            return None;
-        }
+        // A publication may create the Artifact in a preceding page. An
+        // added binding can change its names, but its day and category are
+        // still read from the same Artifact at the pinned version.
         artifacts.insert(artifact.clone());
     }
-    (!artifacts.is_empty()).then(|| artifacts.into_iter().collect())
+    Some(artifacts.into_iter().collect())
 }
 
 /// Only wholly new Source and Path owners qualify. All their witnesses are
