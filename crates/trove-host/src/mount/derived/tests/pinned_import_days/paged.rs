@@ -60,7 +60,7 @@ async fn assert_many_change_pages(
         .unwrap();
 }
 
-async fn partial_plan(
+pub(super) async fn partial_plan(
     snapshot: &DerivedSnapshot<'_>,
     previous: &DerivedBinding,
     expected: &[(u8, &str)],
@@ -78,7 +78,12 @@ async fn partial_plan(
         ..
     } = &refresh
     else {
-        panic!("expected a partial refresh for {expected:?}");
+        let decision = match refresh {
+            DerivedRefresh::Unchanged(_) => "Unchanged",
+            DerivedRefresh::Full(_) => "Full",
+            DerivedRefresh::Partial { .. } => unreachable!(),
+        };
+        panic!("expected a partial refresh for {expected:?}, got {decision}");
     };
     let date_count = expected
         .iter()
@@ -124,7 +129,7 @@ async fn partial_plan(
     refresh
 }
 
-async fn complete(
+pub(super) async fn complete(
     catalog: &CatalogStore,
     mount: &str,
     request: &DerivedMount,
@@ -163,7 +168,7 @@ async fn complete(
     (candidate, result)
 }
 
-async fn lookup_path(
+pub(super) async fn lookup_path(
     catalog: &CatalogStore,
     mount: &str,
     root: &Entry,

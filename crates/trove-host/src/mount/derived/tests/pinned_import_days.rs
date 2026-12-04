@@ -12,6 +12,7 @@ use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::Schem
 use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, GenerationRootRef};
 
 mod paged;
+mod relevance;
 
 const JULY_01: i64 = 1_782_835_200_000;
 const DAY_MS: i64 = 86_400_000;

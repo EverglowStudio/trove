@@ -1,0 +1,473 @@
+use super::{
+    paged::{complete, lookup_path, partial_plan},
+    *,
+};
+use std::collections::BTreeSet;
+use trove_core::library::{
+    ItemOrderTarget,
+    catalog::{
+        ARTIFACT_FILE_RELATION, ExternalId, Record, SUBSCRIPTION_CONFIG_PROPERTY,
+        SubscriptionConfig, SubscriptionDraft, SubscriptionKind, TAG_TYPE, facts::SOURCE_PROVIDER,
+    },
+};
+use weft_core::items::{DIRECTORY_RELATION, ItemPropertyMutation, ItemPropertyValue};
+use weft_file_host::mount::MountHost;
+
+const PROVIDER: &str = "fixture";
+const TAG: &str = "archive-tag";
+const CONTROL: &str = "2026-07-01/video/fixture old.mp4";
+const RENAMED: &str = "2026-07-01/video/renamed.mp4";
+
+struct DateFixture {
+    host: Arc<crate::TroveHost>,
+    mount: Arc<MountHost>,
+    config: crate::mount::Config,
+    catalog: CatalogStore,
+    namespace: Arc<Namespace>,
+    request: DerivedMount,
+    root: Entry,
+    library: Library,
+    space: ItemSpaceKey,
+    subscription: String,
+    old_file: String,
+    directory: tempfile::TempDir,
+}
+
+impl DateFixture {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let host =
+            crate::TroveHost::initialize(mount_tests::library(&directory.path().join("library")))
+                .await
+                .unwrap();
+        let config = mount_tests::config(&host, directory.path().join("unused")).await;
+        let owner = host.files().owner();
+        let library = Library::local(owner.clone(), &config.workspace_id);
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+        library.saved_views().initialize().await.unwrap();
+        initialize_snapshot_filter(&library).await;
+        let subscription = library
+            .catalog()
+            .ensure_subscription(
+                id(),
+                SubscriptionDraft {
+                    kind: SubscriptionKind::Collection,
+                    title: "Archive".into(),
+                    external_id: ExternalId {
+                        namespace: PROVIDER.into(),
+                        value: "archive".into(),
+                    },
+                    source_provider: PROVIDER.into(),
+                    config: SubscriptionConfig {
+                        enabled: false,
+                        interval_secs: 3600,
+                        filters: Default::default(),
+                        route_policy: Default::default(),
+                        execution_node_id: "fixture-node".into(),
+                        parent_item_id: None,
+                        account_ref: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .item_id;
+        library
+            .catalog()
+            .create(
+                id(),
+                Record {
+                    type_id: TAG_TYPE.into(),
+                    title: TAG.into(),
+                    external_id: Some(ExternalId {
+                        namespace: PROVIDER.into(),
+                        value: TAG.into(),
+                    }),
+                    properties: [(SOURCE_PROVIDER.into(), PROVIDER.into())].into(),
+                },
+            )
+            .await
+            .unwrap();
+        let old_file = publish(
+            &library,
+            &owner,
+            &directory.path().join("publication"),
+            "old.mp4",
+            b"old",
+            JULY_01,
+        )
+        .await;
+        let (mut definition, matching) = daily_definition();
+        definition.identity.id = DATE_TYPE_VIEW.into();
+        let plan = ViewPlan::from_compiled(
+            definition,
+            matching,
+            &read::ViewReadState {
+                space: space.clone(),
+                version: (&library.state().await.unwrap()).into(),
+            },
+        )
+        .unwrap();
+        assert!(plan.has_partitioned_import_days(&plan.root));
+        let namespace = Arc::new(Namespace::for_mount(owner, host.management(), None));
+        let mut options = config.options();
+        options.derived_namespace = Some(namespace.clone());
+        let mount = host.files().initialize_mount(options).await.unwrap();
+        let catalog = CatalogStore::open(&host.files().platform())
+            .await
+            .unwrap()
+            .with_derived_namespace(Some(namespace.clone()));
+        let request = DerivedMount {
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: "date-type".into(),
+            plan: saved_plan(&plan, &plan.root).unwrap(),
+        };
+        let root = generation::install_generation(
+            &catalog,
+            mount.prepare_derived(request.clone()).await.unwrap(),
+            None,
+        )
+        .await;
+        Self {
+            host,
+            mount,
+            config,
+            catalog,
+            namespace,
+            request,
+            root,
+            library,
+            space,
+            subscription,
+            old_file,
+            directory,
+        }
+    }
+
+    async fn publish_file(&self, name: &str, instant: i64) -> String {
+        let input = self.directory.path().join("publication");
+        std::fs::write(&input, name.as_bytes()).unwrap();
+        let owner = self.host.files().owner();
+        let manifest = owner.files().unwrap().import_file(&input).await.unwrap();
+        let file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+        let item_id = self
+            .library
+            .apply(
+                id(),
+                None,
+                vec![
+                    ItemMutation::Create {
+                        temp_id: "body".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![],
+                        title: name.into(),
+                        properties: [(
+                            "weft:publication:first_published_at_ms".into(),
+                            instant.into(),
+                        )]
+                        .into(),
+                        file: Some(file.clone()),
+                    },
+                    ItemMutation::Link {
+                        temp_id: "placement".into(),
+                        parent: ItemRef::Id(self.config.root_item_id.clone()),
+                        child: ItemRef::Temp("body".into()),
+                        relation: DIRECTORY_RELATION.into(),
+                        types: vec![],
+                        name: name.into(),
+                        properties: [(
+                            "weft:publication:source_member".into(),
+                            "fixture-member".into(),
+                        )]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap()
+            .created_items["body"]
+            .clone();
+        let metadata = serde_json::json!({
+            "author": { "external_id": { "namespace": PROVIDER, "value": format!("author-{name}") } },
+            "work": { "external_id": { "namespace": PROVIDER, "value": format!("work-{name}") }, "title": name },
+            "media": { "external_id": { "namespace": PROVIDER, "value": format!("media-{name}") }, "name": name, "kind": "video" },
+            "tags": [TAG],
+        });
+        let public = PublicationMetadata::parse(&serde_json::to_vec(&metadata).unwrap()).unwrap();
+        self.library
+            .catalog()
+            .project_metadata(
+                PROVIDER,
+                PublishedFile {
+                    item_id: &item_id,
+                    file: Some(&file),
+                    first_published_at_ms: Some(instant),
+                    ..Default::default()
+                },
+                &public,
+            )
+            .await
+            .unwrap();
+        item_id
+    }
+
+    async fn edit_subscription(&self, enabled: bool) {
+        self.library
+            .catalog()
+            .set_subscription_enabled(id(), self.subscription.clone(), enabled)
+            .await
+            .unwrap();
+    }
+
+    async fn pin(&self) -> DerivedSnapshot<'_> {
+        self.namespace
+            .pin(&self.request.plan, &self.space)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn close(&self) {
+        self.mount.close().await.unwrap();
+        self.host.close().await.unwrap();
+    }
+}
+
+async fn assert_publication_and_config_batches(
+    fixture: &DateFixture,
+    previous: &DerivedInputVersion,
+    snapshot: &DerivedSnapshot<'_>,
+    published: String,
+) {
+    let mut after = previous.version.clone();
+    let through = snapshot.input.version.clone();
+    let space = previous.space.clone();
+    let subscription = fixture.subscription.clone();
+    fixture
+        .host
+        .files()
+        .owner()
+        .storage(move |store| {
+            Box::pin(async move {
+                assert_eq!(through.change_head - after.change_head, 3);
+                for (items, edges) in [(1, 1), (3, 5), (0, 0)] {
+                    let end = after.change_head + 1;
+                    let page = store
+                        .item_change_summary_page_through(&space, &after, &through, end)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(page.through.change_head, end);
+                    let summary = page.summary;
+                    assert!(
+                        !summary.items_overflow
+                            && !summary.edges_overflow
+                            && !summary.sets_overflow
+                    );
+                    assert!(!summary.definitions_changed && !summary.existing_edges_changed);
+                    assert_eq!(summary.created_item_ids.len(), items);
+                    assert_eq!(summary.added_edges.len(), edges);
+                    if items == 1 {
+                        assert_eq!(
+                            summary.created_item_ids,
+                            BTreeSet::from([published.clone()])
+                        );
+                        assert_eq!(
+                            summary.relations,
+                            BTreeSet::from([DIRECTORY_RELATION.into()])
+                        );
+                        assert_eq!(summary.properties.len(), 2);
+                    }
+                    if items == 0 {
+                        assert_eq!(
+                            summary.touched_item_ids,
+                            BTreeSet::from([subscription.clone()])
+                        );
+                        assert_eq!(
+                            summary.properties,
+                            BTreeSet::from([SUBSCRIPTION_CONFIG_PROPERTY.into()])
+                        );
+                        assert!(
+                            summary.title_item_ids.is_empty()
+                                && summary.membership_item_ids.is_empty()
+                        );
+                    }
+                    after = page.through;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_keeps_publication_incremental_next_to_subscription_edit() {
+    Box::pin(publication_then_subscription_edit()).await;
+}
+
+async fn publication_then_subscription_edit() {
+    let fixture = DateFixture::new().await;
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    let previous = current(catalog, mount).await;
+    let control = lookup_path(catalog, mount, &fixture.root, CONTROL)
+        .await
+        .unwrap();
+    let published = fixture.publish_file("new.mp4", JULY_02).await;
+    let partial = &[(2, "video")];
+    {
+        let snapshot = fixture.pin().await;
+        let refresh = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap();
+        assert!(
+            matches!(refresh, DerivedRefresh::Partial { .. }),
+            "the two publication batches alone must admit an incremental refresh"
+        );
+    }
+    fixture.edit_subscription(true).await;
+    let snapshot = fixture.pin().await;
+    assert_publication_and_config_batches(&fixture, &previous.input, &snapshot, published).await;
+    let refresh = partial_plan(&snapshot, &previous, partial, true).await;
+    let (_, result) = complete(
+        catalog,
+        mount,
+        &fixture.request,
+        &snapshot,
+        &previous,
+        &refresh,
+    )
+    .await;
+    let next =
+        generation::install_generation(catalog, result.unwrap(), Some(fixture.root.stamp())).await;
+    let unchanged = lookup_path(catalog, mount, &next, CONTROL).await.unwrap();
+    assert_eq!(unchanged.file_id, control.file_id);
+    assert_eq!(unchanged.native_incarnation, control.native_incarnation);
+    let changed = all_files(catalog, mount, next.occurrence_id).await;
+    assert_eq!(changed.len(), 2);
+    assert!(changed.contains_key("2026-07-02/video/fixture new.mp4"));
+    let (_, full) = complete_full(catalog, mount, &fixture.request, &snapshot).await;
+    let rebuilt = generation::install_generation(catalog, full.unwrap(), Some(next.stamp())).await;
+    assert_eq!(
+        all_files(catalog, mount, rebuilt.occurrence_id).await,
+        changed
+    );
+    drop(snapshot);
+    fixture.close().await;
+}
+
+async fn install_full_for_unproved_change(fixture: &DateFixture, root: &Entry) -> Entry {
+    let mount = &fixture.config.mount_id;
+    let snapshot = fixture.pin().await;
+    let previous = current(&fixture.catalog, mount).await;
+    let refresh = snapshot
+        .reader
+        .plan_refresh(&previous, &snapshot.input)
+        .await
+        .unwrap();
+    assert!(matches!(refresh, DerivedRefresh::Full(_)));
+    let (_, full) = complete_full(&fixture.catalog, mount, &fixture.request, &snapshot).await;
+    generation::install_generation(&fixture.catalog, full.unwrap(), Some(root.stamp())).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn date_refresh_does_not_reuse_unproved_existing_placements() {
+    Box::pin(existing_placement_changes()).await;
+}
+
+async fn existing_placement_changes() {
+    let fixture = DateFixture::new().await;
+    let mount = &fixture.config.mount_id;
+    let catalog = &fixture.catalog;
+    let old = lookup_path(catalog, mount, &fixture.root, CONTROL)
+        .await
+        .unwrap();
+    fixture.publish_file("peer.mp4", JULY_02).await;
+    let bindings = fixture
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    child: fixture.old_file.clone(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    let [binding] = bindings.entries.as_slice() else {
+        panic!("expected exactly one original media binding");
+    };
+    let (artifact, edge) =
+        date_layout::historical_flat_name("2026-07-01", "video", "renamed.mp4").unwrap();
+    let mut mutations: Vec<_> = artifact
+        .into_iter()
+        .map(|(key, value)| ItemMutation::SetProperty {
+            item: ItemRef::Id(binding.item.id.clone()),
+            key,
+            value: Some(value),
+        })
+        .collect();
+    mutations.push(ItemMutation::EditEdgeProperties {
+        edge_id: binding.edge.as_ref().unwrap().id.clone(),
+        mutations: edge
+            .into_iter()
+            .map(|(key, value)| ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key,
+                value: ItemPropertyValue::Atomic(value),
+            })
+            .collect(),
+    });
+    fixture.library.apply(id(), None, mutations).await.unwrap();
+    fixture.edit_subscription(true).await;
+    let renamed = install_full_for_unproved_change(&fixture, &fixture.root).await;
+    let files = all_files(catalog, mount, renamed.occurrence_id).await;
+    assert!(!files.contains_key(CONTROL));
+    assert_eq!(files[RENAMED], old.file.unwrap());
+    assert!(files.contains_key("2026-07-02/video/fixture peer.mp4"));
+
+    // A File without a date facet can still be a visible representation. The
+    // File's old placement cannot be established from its current Item alone.
+    let added = fixture.publish_file("later.mp4", JULY_02 + DAY_MS).await;
+    let new_body = fixture
+        .library
+        .get(added)
+        .await
+        .unwrap()
+        .summary
+        .file
+        .unwrap();
+    fixture
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::SetFile {
+                item: ItemRef::Id(fixture.old_file.clone()),
+                file: new_body.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+    fixture.edit_subscription(false).await;
+    let replaced = install_full_for_unproved_change(&fixture, &renamed).await;
+    let files = all_files(catalog, mount, replaced.occurrence_id).await;
+    assert_eq!(files[RENAMED], new_body);
+    assert!(files.contains_key("2026-07-03/video/fixture later.mp4"));
+    fixture.close().await;
+}
