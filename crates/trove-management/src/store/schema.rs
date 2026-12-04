@@ -169,6 +169,10 @@ pub(super) async fn check_offline(connection: &impl ConnectionTrait) -> Result<(
         }
         for row in batch {
             after = row.id.clone();
+            if records::is_internal_kind(&row.kind) {
+                records::validate_offline_row(connection, &row).await?;
+                continue;
+            }
             let value = from_row(row)?;
             if let Some(record::Value::Account(account)) = &value.value {
                 let metadata =

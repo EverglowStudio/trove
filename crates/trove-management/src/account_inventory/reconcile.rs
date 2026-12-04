@@ -259,7 +259,25 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn inventory_batch_provider(&self, id: Uuid) -> Result<String> {
+        let row = batch::Entity::find_by_id(id.to_string())
+            .one(&self.connection)
+            .await?
+            .ok_or(Error::NotFound)?;
+        Ok(row.provider_id)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn apply_inventory(&self, id: Uuid, base: u64) -> Result<BatchReceipt> {
+        self.apply_inventory_with_metadata(id, base, None).await
+    }
+
+    pub(crate) async fn apply_inventory_with_metadata(
+        &self,
+        id: Uuid,
+        base: u64,
+        metadata: Option<&trove_core::library::views::ProviderManifestMetadata>,
+    ) -> Result<BatchReceipt> {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -300,6 +318,7 @@ impl ManagementStore {
                 &tx,
                 &receipt,
                 &row.provider_id,
+                metadata,
                 staged.values(),
             ))
             .await?;

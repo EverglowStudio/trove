@@ -178,6 +178,14 @@ impl Worker {
                 .await
                 .map(Box::new)
                 .map(R::Rule),
+            Action::ListAssociations {
+                account_id,
+                collection,
+            } => self
+                .store
+                .list_inventory_association_meta(&account_id.to_string(), Some(&collection))
+                .await
+                .map(R::Associations),
             Action::Apply {
                 batch_id,
                 base_revision,
@@ -261,6 +269,59 @@ impl Worker {
         }) {
             return Err(Error::Invalid("unknown inventory rule collection"));
         }
+        let metadata = self
+            .plugins
+            .lock()
+            .await
+            .get(&session.access.provider.provider_id)
+            .map(|plugin| plugin.metadata.clone());
+        if rule.subscription.initial_window.is_some()
+            || rule.subscription.filters.video_quality.is_some()
+        {
+            let Some(metadata) = metadata.as_ref() else {
+                return Err(Error::Invalid(
+                    "provider plugin does not declare support for requested subscription options",
+                ));
+            };
+            if !rule.include_targets.is_empty() {
+                for target in &rule.include_targets {
+                    metadata
+                        .validate_subscription_config(rule.kind, target, &rule.subscription)
+                        .map_err(|error| Error::Catalog(Arc::new(error)))?;
+                }
+            } else {
+                // Validate against concrete target rules declared for this kind; per-target
+                // prefix validation is enforced again when publishing each concrete observation.
+                if let Some(window) = &rule.subscription.initial_window {
+                    window
+                        .validate()
+                        .map_err(|error| Error::Catalog(Arc::new(error)))?;
+                }
+                let matching_kind: Vec<_> = metadata
+                    .subscriptions
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|subs| subs.targets.iter())
+                    .filter(|caps| caps.kind == rule.kind)
+                    .collect();
+                let supported = matching_kind.iter().any(|caps| {
+                    rule.subscription
+                        .initial_window
+                        .as_ref()
+                        .is_none_or(|window| caps.supports_initial_window(window))
+                        && rule
+                            .subscription
+                            .filters
+                            .video_quality
+                            .is_none_or(|quality| caps.supports_video_quality(quality))
+                });
+                if !supported {
+                    return Err(Error::Invalid(
+                        "provider target does not support requested subscription options",
+                    ));
+                }
+            }
+        }
         let _gate = self.store.subscription_gate.lock().await;
         self.store
             .set_inventory_rule(&session.access, collection, expected_revision, rule)
@@ -273,7 +334,19 @@ impl Worker {
         base_revision: u64,
     ) -> Result<inventory::BatchReceipt> {
         let _gate = self.store.subscription_gate.lock().await;
-        let receipt = Box::pin(self.store.apply_inventory(batch_id, base_revision)).await?;
+        let provider_id = self.store.inventory_batch_provider(batch_id).await?;
+        let metadata = self
+            .plugins
+            .lock()
+            .await
+            .get(&provider_id)
+            .map(|plugin| plugin.metadata.clone());
+        let receipt = Box::pin(self.store.apply_inventory_with_metadata(
+            batch_id,
+            base_revision,
+            metadata.as_ref(),
+        ))
+        .await?;
         Box::pin(self.store.publish_inventory(batch_id, &self.cancel)).await?;
         Ok(receipt)
     }

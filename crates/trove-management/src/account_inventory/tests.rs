@@ -69,6 +69,8 @@ fn membership(plan: &str, paid: Option<bool>) -> p::InventoryObservation {
                 plan: reference("fixture.package", plan),
             },
             label: plan.into(),
+            target_display_name: None,
+            target_handle: None,
             paid,
             renews: Some(true),
             renews_at_ms: Some(2_100_000_000_000),

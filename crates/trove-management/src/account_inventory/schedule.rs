@@ -46,6 +46,20 @@ impl ManagementStore {
             let pull = rule.pull.filter(|_| rule.enabled).ok_or(Error::Schema)?;
             let account_id = Uuid::parse_str(&row.account_id).map_err(|_| Error::Schema)?;
             let collection = row.collection.clone();
+            if crate::store::records::has_association_conflict_for_rule_in(
+                &tx,
+                &row.account_id,
+                &collection,
+            )
+            .await?
+            {
+                let mut update = row.into_active_model();
+                update.next_pull_at_ms = Set(None);
+                update.pull_command = Set(None);
+                update.last_pull = Set(Some("association_conflict".into()));
+                update.update(&tx).await?;
+                return Ok(None);
+            }
             let command_id = if let Some(id) = &row.pull_command {
                 Uuid::parse_str(id).map_err(|_| Error::Schema)?
             } else {

@@ -48,12 +48,20 @@ pub(super) enum SubscriptionCommand {
         item: ItemArgs,
         #[arg(long)]
         command_id: String,
+        #[arg(long)]
+        expected_revision: u64,
     },
     Pause(ToggleArgs),
     Resume(ToggleArgs),
     Summary {
         #[arg(long)]
         workspace: Option<String>,
+    },
+    Capabilities {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, default_value = "")]
+        provider: String,
     },
     Get(ItemArgs),
     List {
@@ -147,12 +155,17 @@ where
                 .await?
                 .into_owned(),
         ),
-        SubscriptionCommand::Update { item, command_id } => output(
+        SubscriptionCommand::Update {
+            item,
+            command_id,
+            expected_revision,
+        } => output(
             &client
                 .update_subscription(UpdateSubscriptionRequest {
                     command_id,
                     key: Some(item.key(default_workspace)?).into(),
                     config_json: stdin_bytes(MAX_ITEM_PROPERTIES_BYTES)?,
+                    expected_revision,
                     ..Default::default()
                 })
                 .await?
@@ -182,6 +195,19 @@ where
         SubscriptionCommand::Summary { workspace } => {
             summary(client, super::workspace(workspace, default_workspace)?).await
         }
+        SubscriptionCommand::Capabilities {
+            workspace,
+            provider,
+        } => output(
+            &client
+                .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+                    workspace_id: workspace.or(default_workspace).unwrap_or_default(),
+                    provider_id: provider,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned(),
+        ),
         SubscriptionCommand::Get(item) => output(
             &client
                 .get_subscription(item.key(default_workspace)?)
@@ -323,7 +349,7 @@ where
                 .filter(|w| !w.completed && !w.archived)
                 .count();
             entries.push(serde_json::json!({
-                "item_id": item_id, "provider_id": draft.source_provider, "enabled": draft.config.enabled,
+                "item_id": item_id, "revision": entry.revision, "provider_id": draft.source_provider, "enabled": draft.config.enabled,
                 "paused_reason": runtime.paused_reason, "next_check_at_ms": runtime.next_check_at_ms,
                 "last_state": last.as_ref().map(|r| &r.state), "last_error": last.as_ref().and_then(|r| r.error),
                 "last_diagnostic_label": last.as_ref().and_then(|r| r.diagnostic_label.as_deref()),

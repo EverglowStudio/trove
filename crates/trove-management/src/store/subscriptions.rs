@@ -1,11 +1,19 @@
 //! Node-local progress and immutable command assignments. Catalog owns configuration.
 use super::{
     entities::{binding, subscription_run as runs, subscription_runtime as states},
+    records::{self, PendingFilterRebind, SubscriptionRuntimeExt},
     *,
 };
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use std::collections::BTreeSet;
-use trove_core::library::catalog::{SubscriptionItem, SubscriptionRoute};
+use trove_core::library::{
+    catalog::{
+        ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionFilters,
+        SubscriptionInitialWindow, SubscriptionItem, SubscriptionRoute, SubscriptionRunContext,
+        canonical_rfc3339_utc, subscription_revision_counter,
+    },
+    views::SubscriptionTargetCapabilities,
+};
 use weft_ingest::jobs::{IncrementalDiscovery, JobState, JobStore, SubmitJob};
 
 const MAX_STATE_BYTES: usize = 128 * 1024;
@@ -91,6 +99,44 @@ fn checked_keys(mut keys: Vec<String>) -> Result<Vec<String>> {
     keys.sort();
     keys.dedup();
     Ok(keys)
+}
+
+fn same_initial_window(
+    a: Option<&SubscriptionInitialWindow>,
+    b: Option<&SubscriptionInitialWindow>,
+) -> bool {
+    match (a, b) {
+        (
+            Some(SubscriptionInitialWindow::Since(left)),
+            Some(SubscriptionInitialWindow::Since(right)),
+        ) => {
+            canonical_rfc3339_utc(left).ok().is_some()
+                && canonical_rfc3339_utc(left).ok() == canonical_rfc3339_utc(right).ok()
+        }
+        _ => a == b,
+    }
+}
+
+fn frozen_window_mismatch(
+    ext: &SubscriptionRuntimeExt,
+    configured: Option<&SubscriptionInitialWindow>,
+) -> bool {
+    if !ext.initial_window_frozen {
+        return false;
+    }
+    match &ext.frozen_initial_window {
+        Some(frozen) => !same_initial_window(Some(frozen), configured),
+        None => {
+            ext.head_only != matches!(configured, Some(SubscriptionInitialWindow::HeadOnly))
+                || (ext.initial_after.is_some()
+                    && matches!(
+                        configured,
+                        None | Some(
+                            SubscriptionInitialWindow::HeadOnly | SubscriptionInitialWindow::All
+                        )
+                    ))
+        }
+    }
 }
 
 pub(crate) fn validate_key(key: &SubscriptionKey) -> Result<()> {
@@ -186,6 +232,7 @@ impl ManagementStore {
     pub(crate) async fn seed_subscription(
         &self,
         key: &SubscriptionKey,
+        filters: &SubscriptionFilters,
         input: SeedSubscriptionRuntimeRequest,
     ) -> Result<()> {
         if input.checkpoint.len() > 16 * 1024 {
@@ -226,12 +273,262 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
+            let workspace_id = row.workspace_id.clone();
+            let provider_id = row.provider_id.clone();
+            let item_id = row.subscription_item_id.clone();
             let mut model = row.into_active_model();
             model.checkpoint_bytes = Set(input.checkpoint.to_vec());
             model.retry_keys = Set(retry);
             model.skip_keys = Set(skip);
             model.seeded = Set(true);
             model.update(&tx).await?;
+            if !input.checkpoint.is_empty() {
+                let mut ext =
+                    records::read_subscription_ext_in(&tx, &workspace_id, &provider_id, &item_id)
+                        .await?
+                        .unwrap_or_else(|| {
+                            SubscriptionRuntimeExt::empty(&workspace_id, &provider_id, &item_id)
+                        });
+                ext.committed_filters = Some(filters.clone());
+                records::upsert_subscription_ext_in(&tx, &ext).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn read_subscription_ext(
+        &self,
+        workspace: &str,
+        provider: &str,
+        item_id: &str,
+    ) -> Result<Option<SubscriptionRuntimeExt>> {
+        records::read_subscription_ext_in(&self.connection, workspace, provider, item_id).await
+    }
+
+    pub(crate) async fn reconcile_filter_rebind(
+        &self,
+        workspace: &str,
+        item: &SubscriptionItem,
+    ) -> Result<Option<SubscriptionRuntimeExt>> {
+        let provider = &item.subscription.source_provider;
+        let Some(current) =
+            records::read_subscription_ext_in(&self.connection, workspace, provider, &item.item_id)
+                .await?
+        else {
+            return Ok(None);
+        };
+        if current
+            .pending_filter_rebind
+            .as_ref()
+            .is_none_or(|pending| pending.catalog_committed)
+        {
+            return Ok(Some(current));
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(mut ext) =
+                records::read_subscription_ext_in(&tx, workspace, provider, &item.item_id).await?
+            else {
+                return Ok(None);
+            };
+            let mut dirty = false;
+            if let Some(pending) = ext.pending_filter_rebind.as_mut()
+                && !pending.catalog_committed
+            {
+                if subscription_revision_counter(item.revision)
+                    >= subscription_revision_counter(pending.target_revision)
+                    && item.subscription.config.filters.normalized()
+                        == pending.next_filters.normalized()
+                {
+                    pending.catalog_committed = true;
+                    dirty = true;
+                } else {
+                    ext.pending_filter_rebind = None;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                records::upsert_subscription_ext_in(&tx, &ext).await?;
+            }
+            Ok(Some(ext))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn ensure_initial_filters_drained(
+        &self,
+        key: &SubscriptionKey,
+        provider: &str,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let state = state_in(&tx, key).await?;
+            if state.provider_id != provider || !state.checkpoint_bytes.is_empty() {
+                return Err(Error::Conflict);
+            }
+            let has_open_window = windows(&state)?.iter().any(|window| {
+                !window.archived && !window.completed && (!window.dry_run || !window.previewed)
+            });
+            if state.active_command_id.is_some()
+                || state.paused_reason.is_some()
+                || !retry_queue(&state)?.is_empty()
+                || has_open_window
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn prepare_filter_rebind(
+        &self,
+        key: &SubscriptionKey,
+        provider: &str,
+        command_id: &str,
+        target_revision: u64,
+        previous_filters: &SubscriptionFilters,
+        next_filters: &SubscriptionFilters,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let state = state_in(&tx, key).await?;
+            if state.provider_id != provider || state.checkpoint_bytes.is_empty() {
+                return Err(Error::Conflict);
+            }
+            let has_open_window = windows(&state)?.iter().any(|window| {
+                !window.archived && !window.completed && (!window.dry_run || !window.previewed)
+            });
+            if state.active_command_id.is_some()
+                || state.paused_reason.is_some()
+                || !retry_queue(&state)?.is_empty()
+                || has_open_window
+            {
+                return Err(Error::Conflict);
+            }
+            let mut ext =
+                records::read_subscription_ext_in(&tx, &key.workspace_id, provider, &key.item_id)
+                    .await?
+                    .unwrap_or_else(|| {
+                        SubscriptionRuntimeExt::empty(&key.workspace_id, provider, &key.item_id)
+                    });
+            if let Some(existing) = &ext.pending_filter_rebind {
+                if existing.command_id != command_id
+                    || existing.target_revision != target_revision
+                    || existing.next_filters.normalized() != next_filters.normalized()
+                {
+                    return Err(Error::Conflict);
+                }
+                return Ok(());
+            }
+            let committed = ext
+                .committed_filters
+                .clone()
+                .unwrap_or_else(|| previous_filters.clone());
+            ext.committed_filters = Some(committed.clone());
+            ext.pending_filter_rebind = Some(PendingFilterRebind {
+                command_id: command_id.into(),
+                target_revision,
+                previous_filters: committed,
+                next_filters: next_filters.clone(),
+                catalog_committed: false,
+            });
+            records::upsert_subscription_ext_in(&tx, &ext).await?;
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn confirm_filter_rebind(
+        &self,
+        key: &SubscriptionKey,
+        provider: &str,
+        command_id: &str,
+        committed_revision: u64,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(mut ext) =
+                records::read_subscription_ext_in(&tx, &key.workspace_id, provider, &key.item_id)
+                    .await?
+            else {
+                return Ok(());
+            };
+            if let Some(pending) = ext.pending_filter_rebind.as_mut()
+                && pending.command_id == command_id
+            {
+                pending.catalog_committed = true;
+                pending.target_revision = committed_revision;
+                records::upsert_subscription_ext_in(&tx, &ext).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn abort_filter_rebind(
+        &self,
+        key: &SubscriptionKey,
+        provider: &str,
+        command_id: &str,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(mut ext) =
+                records::read_subscription_ext_in(&tx, &key.workspace_id, provider, &key.item_id)
+                    .await?
+            else {
+                return Ok(());
+            };
+            if ext.pending_filter_rebind.as_ref().is_some_and(|pending| {
+                pending.command_id == command_id && !pending.catalog_committed
+            }) {
+                ext.pending_filter_rebind = None;
+                records::upsert_subscription_ext_in(&tx, &ext).await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn reconcile_initial_window(
+        &self,
+        key: &SubscriptionKey,
+        provider: &str,
+        configured_window: Option<&SubscriptionInitialWindow>,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let state = state_in(&tx, key).await?;
+            if !state.checkpoint_bytes.is_empty() || state.active_command_id.is_some() {
+                return Ok(());
+            }
+            let Some(mut ext) =
+                records::read_subscription_ext_in(&tx, &key.workspace_id, provider, &key.item_id)
+                    .await?
+            else {
+                return Ok(());
+            };
+            if frozen_window_mismatch(&ext, configured_window) {
+                ext.initial_window_frozen = false;
+                ext.frozen_initial_window = None;
+                ext.initial_after = None;
+                ext.head_only = false;
+                records::upsert_subscription_ext_in(&tx, &ext).await?;
+            }
             Ok(())
         }
         .await;
@@ -272,6 +569,19 @@ impl ManagementStore {
         let result = async {
             Self::lock(&tx).await?;
             let row = state_in(&tx, key).await?;
+            if !archive
+                && records::read_subscription_ext_in(
+                    &tx,
+                    &row.workspace_id,
+                    &row.provider_id,
+                    &row.subscription_item_id,
+                )
+                .await?
+                .and_then(|ext| ext.pending_filter_rebind)
+                .is_some()
+            {
+                return Err(Error::Conflict);
+            }
             let mut queue = windows(&row)?;
             if let Some(window) = queue.iter_mut().find(|w| w.window_id == next.window_id) {
                 let same_range = window.after == next.after
@@ -517,6 +827,35 @@ fn offered_retries(run: &runs::Model) -> Result<BTreeSet<String>> {
     Ok(take_retry_keys(&mut context)?.into_iter().collect())
 }
 
+fn offered_filters(run: &runs::Model) -> Result<SubscriptionFilters> {
+    let bytes = selectors(run)?.context_json;
+    if bytes.is_empty() {
+        return Ok(SubscriptionFilters::default());
+    }
+    let mut context: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(|_| Error::Schema)?;
+    Ok(context
+        .remove("filters")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::Schema)?
+        .unwrap_or_default())
+}
+
+fn filters_for_plugin(
+    filters: &SubscriptionFilters,
+    caps: Option<&SubscriptionTargetCapabilities>,
+) -> Result<SubscriptionFilters> {
+    if let Some(quality) = filters.video_quality
+        && !caps.is_some_and(|rule| rule.supports_video_quality(quality))
+    {
+        return Err(Error::Invalid(
+            "provider target does not support video_quality",
+        ));
+    }
+    Ok(filters.clone())
+}
+
 fn context_with_retries(
     mut context: serde_json::Map<String, serde_json::Value>,
     keys: &[String],
@@ -554,9 +893,10 @@ fn context_with_retries(
 }
 
 fn run_context(
-    filters: &trove_core::library::catalog::SubscriptionFilters,
+    filters: &SubscriptionFilters,
     state: &states::Model,
     retry: &[String],
+    subscription_run: Option<&SubscriptionRunContext>,
 ) -> Result<Vec<u8>> {
     let mut context = serde_json::Map::new();
     let filters = serde_json::to_value(filters).map_err(|_| Error::Schema)?;
@@ -566,6 +906,12 @@ fn run_context(
     let skip: Vec<String> = unpack(&state.skip_keys)?;
     if !skip.is_empty() {
         context.insert("skip_keys".into(), serde_json::json!(skip));
+    }
+    if let Some(run_ctx) = subscription_run.filter(|ctx| !ctx.is_empty()) {
+        context.insert(
+            SUBSCRIPTION_RUN_CONTEXT_KEY.into(),
+            serde_json::to_value(run_ctx).map_err(|_| Error::Schema)?,
+        );
     }
 
     if context.is_empty() && retry.is_empty() {
@@ -594,6 +940,7 @@ impl ManagementStore {
         item: &SubscriptionItem,
         artifact: &str,
         view: Option<&trove_core::library::views::ProviderViewSpec>,
+        target_caps: Option<&SubscriptionTargetCapabilities>,
         now: i64,
     ) -> Result<Option<runs::Model>> {
         let key = SubscriptionKey {
@@ -677,6 +1024,126 @@ impl ManagementStore {
                 None if state.checkpoint_bytes.is_empty() => IncrementalDiscovery::Initial,
                 None => IncrementalDiscovery::Checkpoint(state.checkpoint_bytes.clone()),
             };
+            let mut ext = records::read_subscription_ext_in(
+                &tx,
+                workspace,
+                &draft.source_provider,
+                &item.item_id,
+            )
+            .await?;
+            let mut ext_dirty = false;
+            if let Some(ext_ref) = ext.as_mut()
+                && let Some(pending) = ext_ref.pending_filter_rebind.as_mut()
+                && !pending.catalog_committed
+            {
+                if subscription_revision_counter(item.revision)
+                    >= subscription_revision_counter(pending.target_revision)
+                    && config.filters.normalized() == pending.next_filters.normalized()
+                {
+                    pending.catalog_committed = true;
+                    ext_dirty = true;
+                } else {
+                    ext_ref.pending_filter_rebind = None;
+                    ext_dirty = true;
+                }
+            }
+            let mut run_ctx = SubscriptionRunContext::default();
+            if matches!(mode, IncrementalDiscovery::Initial) {
+                match target_caps.filter(|caps| !caps.initial_windows.is_empty()) {
+                    None => {
+                        if config.initial_window.is_some() {
+                            return Err(Error::Invalid(
+                                "provider target does not support initial_window",
+                            ));
+                        }
+                    }
+                    Some(caps) => {
+                        let ext_ref = ext.get_or_insert_with(|| {
+                            SubscriptionRuntimeExt::empty(
+                                workspace,
+                                &draft.source_provider,
+                                &item.item_id,
+                            )
+                        });
+                        let effective_window = config
+                            .initial_window
+                            .clone()
+                            .or_else(|| caps.effective_default_initial_window());
+                        let window_edited_before_checkpoint =
+                            frozen_window_mismatch(ext_ref, effective_window.as_ref());
+                        if !ext_ref.initial_window_frozen || window_edited_before_checkpoint {
+                            if let Some(selected) = effective_window {
+                                if !caps.supports_initial_window(&selected) {
+                                    return Err(Error::Invalid(
+                                        "provider target does not support initial_window",
+                                    ));
+                                }
+                                match selected
+                                    .resolve_utc(now)
+                                    .map_err(|_| Error::Invalid("invalid initial_window"))?
+                                {
+                                    ResolvedInitialWindow::After(after) => {
+                                        ext_ref.initial_after = Some(after);
+                                        ext_ref.head_only = false;
+                                        ext_ref.frozen_initial_window = Some(selected);
+                                        ext_ref.initial_window_frozen = true;
+                                        ext_dirty = true;
+                                    }
+                                    ResolvedInitialWindow::HeadOnly => {
+                                        ext_ref.initial_after = None;
+                                        ext_ref.head_only = true;
+                                        ext_ref.frozen_initial_window = Some(selected);
+                                        ext_ref.initial_window_frozen = true;
+                                        ext_dirty = true;
+                                    }
+                                    ResolvedInitialWindow::All => {
+                                        ext_ref.initial_after = None;
+                                        ext_ref.head_only = false;
+                                        ext_ref.frozen_initial_window = Some(selected);
+                                        ext_ref.initial_window_frozen = true;
+                                        ext_dirty = true;
+                                    }
+                                }
+                            } else if ext_ref.initial_window_frozen {
+                                ext_ref.initial_window_frozen = false;
+                                ext_ref.frozen_initial_window = None;
+                                ext_ref.initial_after = None;
+                                ext_ref.head_only = false;
+                                ext_dirty = true;
+                            }
+                        }
+                        if ext_ref.head_only {
+                            run_ctx.head_only = true;
+                        } else if let Some(after) = &ext_ref.initial_after {
+                            run_ctx.initial_after = Some(after.clone());
+                        }
+                    }
+                }
+            }
+            if target_caps.is_some_and(|caps| caps.author_username)
+                && let Some(account_id) = &config.account_ref
+                && let Some(username) = records::find_verified_author_username_in(
+                    &tx,
+                    workspace,
+                    &draft.source_provider,
+                    &item.item_id,
+                    account_id,
+                )
+                .await?
+            {
+                run_ctx.author_username = Some(username);
+            }
+            if matches!(mode, IncrementalDiscovery::Checkpoint(_))
+                && target_caps.is_some_and(|caps| caps.filter_rebind)
+                && let Some(pending) = ext
+                    .as_ref()
+                    .and_then(|ext| ext.pending_filter_rebind.as_ref())
+                    .filter(|pending| pending.catalog_committed)
+            {
+                run_ctx.previous_filters =
+                    Some(filters_for_plugin(&pending.previous_filters, target_caps)?);
+            }
+            let effective_filters = filters_for_plugin(&config.filters, target_caps)?;
             let command = ::uuid::Uuid::now_v7().to_string();
             let request = SubmitJob {
                 key: job_key(&command)?,
@@ -706,7 +1173,12 @@ impl ManagementStore {
             };
             request.validate()?;
             let mut retry = retry_queue(&state)?;
-            let context = run_context(&config.filters, &state, &retry)?;
+            let context = run_context(
+                &effective_filters,
+                &state,
+                &retry,
+                (!run_ctx.is_empty()).then_some(&run_ctx),
+            )?;
             let start = Start {
                 command_id: command.clone(),
                 account_id: config.account_ref.clone(),
@@ -741,6 +1213,9 @@ impl ManagementStore {
                 // Even the last live projection may be acknowledged before history is settled.
                 JobStore::retain_details_in_transaction(&tx, &request.key).await?;
                 weft_storage::notify_changed(&tx).await?;
+            }
+            if ext_dirty && let Some(ext) = &ext {
+                records::upsert_subscription_ext_in(&tx, ext).await?;
             }
             let row = runs::ActiveModel {
                 command_id: Set(command.clone()),
@@ -871,6 +1346,7 @@ impl ManagementStore {
             let completed = outcome.state == "completed";
             let mut queue = windows(&state)?;
             let mut checkpoint = state.checkpoint_bytes.clone();
+            let mut checkpoint_settled = false;
             if let Some(window) = &run.window_id {
                 if completed {
                     queue
@@ -887,6 +1363,7 @@ impl ManagementStore {
                 }
             } else if let Some(candidate) = outcome.files.checkpoint {
                 checkpoint = candidate;
+                checkpoint_settled = !checkpoint.is_empty();
             }
             let auth_failed = outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
             let retry_job = auth_failed && run.dry_request.is_none();
@@ -927,6 +1404,14 @@ impl ManagementStore {
                 .paused_credential_revision
                 .or(state.paused_credential_revision)
                 .unwrap_or(0);
+            let workspace_id = state.workspace_id.clone();
+            let provider_id = state.provider_id.clone();
+            let item_id = state.subscription_item_id.clone();
+            let run_filters = if checkpoint_settled {
+                Some(offered_filters(&current)?)
+            } else {
+                None
+            };
             let mut model = state.into_active_model();
             model.retry_keys = Set(pack_queue(&retry)?);
             model.checkpoint_bytes = Set(checkpoint.clone());
@@ -936,6 +1421,21 @@ impl ManagementStore {
             model.paused_reason = Set(auth_failed.then(|| "credentials".into()));
             model.paused_credential_revision = Set(auth_failed.then_some(failed_revision));
             model.update(&tx).await?;
+            if let Some(run_filters) = run_filters {
+                let mut ext =
+                    records::read_subscription_ext_in(&tx, &workspace_id, &provider_id, &item_id)
+                        .await?
+                        .unwrap_or_else(|| {
+                            SubscriptionRuntimeExt::empty(&workspace_id, &provider_id, &item_id)
+                        });
+                ext.committed_filters = Some(run_filters.clone());
+                if ext.pending_filter_rebind.as_ref().is_some_and(|pending| {
+                    pending.next_filters.normalized() == run_filters.normalized()
+                }) {
+                    ext.pending_filter_rebind = None;
+                }
+                records::upsert_subscription_ext_in(&tx, &ext).await?;
+            }
             let previous_label = current.diagnostic_label.clone();
             let mut history = current.into_active_model();
             history.state = Set(outcome.state.into());

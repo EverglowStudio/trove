@@ -67,6 +67,7 @@ impl DateFixture {
                         execution_node_id: "fixture-node".into(),
                         parent_item_id: None,
                         account_ref: None,
+                        initial_window: None,
                     },
                 },
             )

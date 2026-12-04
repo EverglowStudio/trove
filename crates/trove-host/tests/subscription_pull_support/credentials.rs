@@ -54,6 +54,7 @@ async fn enabled(manager: &Management, key: &SubscriptionKey, value: bool) {
             command_id: id(),
             key: Some(key.clone()).into(),
             config_json: serde_json::to_vec(&draft.config).unwrap(),
+            expected_revision: entry.revision,
             ..Default::default()
         })
         .await

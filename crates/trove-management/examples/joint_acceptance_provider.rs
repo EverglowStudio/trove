@@ -149,6 +149,7 @@ impl Integration for Fixture {
                 rows: vec![p::InventoryObservation::Follow {
                     target: reference(row),
                     label: row.into(),
+                    target_handle: None,
                 }],
                 next,
                 snapshot: Some(p::digest_bytes(b"joint-inventory-v1")),

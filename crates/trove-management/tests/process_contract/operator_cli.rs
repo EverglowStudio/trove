@@ -393,13 +393,17 @@ async fn subscription_toggles_replay_without_losing_concurrent_edits_and_summary
             .status
             .success()
     );
+    let read_entry = async || h.management.get_subscription(key.clone()).await.unwrap();
     let read = async || {
-        let entry = h.management.get_subscription(key.clone()).await.unwrap();
+        let entry = read_entry().await;
         serde_json::from_slice::<SubscriptionDraft>(&entry.draft_json)
             .unwrap()
             .config
     };
-    let mut edited = read().await;
+    let entry = read_entry().await;
+    let mut edited = serde_json::from_slice::<SubscriptionDraft>(&entry.draft_json)
+        .unwrap()
+        .config;
     assert!(edited.enabled);
     edited.interval_secs = 742;
     let pause_args = ["pause", &key.item_id];
@@ -408,12 +412,31 @@ async fn subscription_toggles_replay_without_losing_concurrent_edits_and_summary
             command_id: id(),
             key: Some(key.clone()).into(),
             config_json: serde_json::to_vec(&edited).unwrap(),
+            expected_revision: entry.revision,
             ..Default::default()
         }),
         cli(&pause_args, &[])
     );
-    changed.unwrap();
     json_output(paused);
+    if let Err(error) = changed {
+        assert_eq!(error.code(), connectrpc::ErrorCode::Aborted);
+        let refreshed = read_entry().await;
+        let mut latest = serde_json::from_slice::<SubscriptionDraft>(&refreshed.draft_json)
+            .unwrap()
+            .config;
+        assert!(!latest.enabled);
+        latest.interval_secs = 742;
+        h.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&latest).unwrap(),
+                expected_revision: refreshed.revision,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
     assert_eq!(read().await.interval_secs, 742);
     json_output(cli(&["pause", &key.item_id], &[]).await);
     assert!(!read().await.enabled);

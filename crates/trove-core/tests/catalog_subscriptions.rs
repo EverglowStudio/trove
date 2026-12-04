@@ -28,6 +28,7 @@ fn draft(kind: SubscriptionKind, remote: &str) -> SubscriptionDraft {
             execution_node_id: "node-a".into(),
             parent_item_id: None,
             account_ref: None,
+            initial_window: None,
         },
     }
 }
@@ -143,6 +144,7 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
             ),
             (SOURCE_PROVIDER.into(), json!("fixture")),
             (SUBSCRIPTION_CONFIG_PROPERTY.into(), json!(author.config)),
+            (SUBSCRIPTION_REVISION_PROPERTY.into(), json!(1)),
         ]
         .into()
     );
@@ -181,14 +183,28 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     updated.route_policy = SubscriptionRoute::Pool("public:pool".into());
     updated.filters.media_kinds.push(MediaKind::Video);
     let updated_item = catalog
-        .update_subscription("update".into(), identity.clone(), updated.clone(), false)
+        .update_subscription(
+            "update".into(),
+            identity.clone(),
+            bound.revision,
+            updated.clone(),
+            false,
+        )
         .await
         .unwrap();
+    assert_eq!(subscription_revision_counter(updated_item.revision), 2);
+    assert_ne!(updated_item.revision, bound.revision);
     assert_eq!(updated_item.subscription.config, updated);
     let state = library.state().await.unwrap();
     assert_eq!(
         catalog
-            .update_subscription("update".into(), identity.clone(), updated.clone(), false)
+            .update_subscription(
+                "update".into(),
+                identity.clone(),
+                bound.revision,
+                updated.clone(),
+                false
+            )
             .await
             .unwrap(),
         updated_item
@@ -206,7 +222,13 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     changed.interval_secs += 1;
     assert_eq!(
         catalog
-            .update_subscription("update".into(), identity.clone(), changed, false)
+            .update_subscription(
+                "update".into(),
+                identity.clone(),
+                bound.revision,
+                changed,
+                false
+            )
             .await
             .unwrap_err()
             .code,
@@ -220,6 +242,7 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
             .update_subscription(
                 "premature-move".into(),
                 identity.clone(),
+                updated_item.revision,
                 moved.clone(),
                 true
             )
@@ -230,12 +253,24 @@ async fn author_binding_preserves_existing_item_edges_and_round_trips_after_reop
     );
     assert_eq!(library.state().await.unwrap(), state);
     updated.enabled = false;
-    catalog
-        .update_subscription("pause".into(), identity.clone(), updated, false)
+    let paused = catalog
+        .update_subscription(
+            "pause".into(),
+            identity.clone(),
+            updated_item.revision,
+            updated,
+            false,
+        )
         .await
         .unwrap();
     let moved = catalog
-        .update_subscription("reassign".into(), identity.clone(), moved, true)
+        .update_subscription(
+            "reassign".into(),
+            identity.clone(),
+            paused.revision,
+            moved,
+            true,
+        )
         .await
         .unwrap();
     drop(library);
@@ -510,6 +545,7 @@ async fn public_configuration_rejects_unknown_fields_and_invalid_values_before_w
             .update_subscription(
                 "invalid-update".into(),
                 actual.item_id.clone(),
+                actual.revision,
                 invalid,
                 false
             )
@@ -594,8 +630,14 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
         .await
         .unwrap();
     config.interval_secs = 10000;
-    catalog
-        .update_subscription("exact-limit".into(), id.clone(), config.clone(), false)
+    let exact = catalog
+        .update_subscription(
+            "exact-limit".into(),
+            id.clone(),
+            bound.revision,
+            config.clone(),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -608,13 +650,25 @@ async fn checks_the_full_synchronized_property_map_including_existing_identity_p
     config.execution_node_id.push_str("-b");
     config.interval_secs = 100;
     let at_limit = catalog
-        .update_subscription("swap-at-limit".into(), id.clone(), config.clone(), true)
+        .update_subscription(
+            "swap-at-limit".into(),
+            id.clone(),
+            exact.revision,
+            config.clone(),
+            true,
+        )
         .await
         .unwrap();
     config.interval_secs = 1000;
     assert_eq!(
         catalog
-            .update_subscription("over-limit".into(), id.clone(), config, false)
+            .update_subscription(
+                "over-limit".into(),
+                id.clone(),
+                at_limit.revision,
+                config,
+                false
+            )
             .await
             .unwrap_err()
             .code,
@@ -633,7 +687,7 @@ async fn new_and_bound_subscriptions_accept_full_size_field_maps() {
         ("packed-b", SubscriptionKind::Collection),
     ] {
         let mut packed = draft(kind, remote);
-        packed.config.filters.include_tags = vec!["t".repeat(248); 64];
+        packed.config.filters.include_tags = vec!["t".repeat(247); 64];
         packed.validate().unwrap();
         if kind == SubscriptionKind::PublicIdentity {
             record(&library, PUBLIC_IDENTITY_TYPE, packed.external_id.clone()).await;
@@ -667,7 +721,12 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     let before = library.state().await.unwrap();
     assert!(
         catalog
-            .subscription_update_receipt("enable-a", &first.item_id, &initial.config)
+            .subscription_update_receipt(
+                "enable-a",
+                &first.item_id,
+                first.revision,
+                &initial.config
+            )
             .await
             .unwrap()
             .is_none()
@@ -678,6 +737,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
         .update_subscription(
             "enable-a".into(),
             first.item_id.clone(),
+            first.revision,
             initial.config.clone(),
             false,
         )
@@ -685,10 +745,11 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
         .unwrap();
     let mut paused = initial.config.clone();
     paused.enabled = false;
-    catalog
+    let paused_item = catalog
         .update_subscription(
             "pause-a".into(),
             first.item_id.clone(),
+            ack.revision,
             paused.clone(),
             false,
         )
@@ -700,6 +761,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "enable-a".into(),
                 first.item_id.clone(),
+                first.revision,
                 initial.config.clone(),
                 false
             )
@@ -721,7 +783,13 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     moved.execution_node_id = "node-b".into();
     moved.enabled = true;
     catalog
-        .update_subscription("move".into(), first.item_id.clone(), moved.clone(), true)
+        .update_subscription(
+            "move".into(),
+            first.item_id.clone(),
+            paused_item.revision,
+            moved.clone(),
+            true,
+        )
         .await
         .unwrap();
     drop(library);
@@ -731,14 +799,19 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     let catalog = library.catalog();
     assert_eq!(
         catalog
-            .subscription_update_receipt("enable-a", &first.item_id, &initial.config)
+            .subscription_update_receipt(
+                "enable-a",
+                &first.item_id,
+                first.revision,
+                &initial.config
+            )
             .await
             .unwrap(),
         Some(ack.clone())
     );
     assert_eq!(
         catalog
-            .subscription_update_receipt("enable-a", &first.item_id, &paused)
+            .subscription_update_receipt("enable-a", &first.item_id, first.revision, &paused)
             .await
             .unwrap_err()
             .code,
@@ -750,6 +823,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "enable-a".into(),
                 first.item_id.clone(),
+                first.revision,
                 initial.config.clone(),
                 false
             )
@@ -762,6 +836,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "pause-a".into(),
                 first.item_id.clone(),
+                ack.revision,
                 paused.clone(),
                 false
             )
@@ -782,7 +857,13 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
     );
     assert_eq!(
         catalog
-            .update_subscription("enable-a".into(), first.item_id.clone(), moved, false)
+            .update_subscription(
+                "enable-a".into(),
+                first.item_id.clone(),
+                first.revision,
+                moved,
+                false
+            )
             .await
             .unwrap_err()
             .code,
@@ -798,6 +879,7 @@ async fn delayed_noop_replay_preserves_the_new_assignment_and_checks_the_origina
             .update_subscription(
                 "enable-a".into(),
                 other.item_id.clone(),
+                other.revision,
                 other.subscription.config.clone(),
                 false
             )
@@ -852,6 +934,7 @@ async fn a_field_edit_on_an_atomic_config_leaves_the_original_item_and_receipt_i
             .update_subscription(
                 "field-edit".into(),
                 bound.item_id.clone(),
+                bound.revision,
                 changed.clone(),
                 false
             )
@@ -873,7 +956,7 @@ async fn a_field_edit_on_an_atomic_config_leaves_the_original_item_and_receipt_i
     );
     assert!(
         catalog
-            .subscription_update_receipt("field-edit", &bound.item_id, &changed)
+            .subscription_update_receipt("field-edit", &bound.item_id, bound.revision, &changed)
             .await
             .unwrap()
             .is_none()
@@ -957,19 +1040,27 @@ async fn existing_display_titles_and_literal_filters_are_not_reclassified_as_cre
     assert_eq!(bound.subscription.title, display);
     let mut paused = bound.subscription.config;
     paused.enabled = false;
-    assert!(
-        !catalog
-            .update_subscription("pause-display".into(), id.clone(), paused.clone(), false)
-            .await
-            .unwrap()
-            .subscription
-            .config
-            .enabled
-    );
+    let paused_item = catalog
+        .update_subscription(
+            "pause-display".into(),
+            id.clone(),
+            bound.revision,
+            paused.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!paused_item.subscription.config.enabled);
     paused.filters.title_include = Some("dir=/Users/example/private".into());
     assert_eq!(
         catalog
-            .update_subscription("embedded-path".into(), id, paused, false)
+            .update_subscription(
+                "embedded-path".into(),
+                id,
+                paused_item.revision,
+                paused,
+                false,
+            )
             .await
             .unwrap_err()
             .code,
@@ -1000,8 +1091,20 @@ async fn racing_commands_bind_one_intent_and_replay_the_original_existing_item()
     let mut changed = original.config.clone();
     changed.interval_secs += 11;
     let (left, right) = tokio::join!(
-        catalog.update_subscription("shared".into(), id.clone(), original.config.clone(), false),
-        second.update_subscription("shared".into(), id.clone(), changed.clone(), false),
+        catalog.update_subscription(
+            "shared".into(),
+            id.clone(),
+            bound.revision,
+            original.config.clone(),
+            false
+        ),
+        second.update_subscription(
+            "shared".into(),
+            id.clone(),
+            bound.revision,
+            changed.clone(),
+            false
+        ),
     );
     let (accepted, conflict) = match (left, right) {
         (Ok(ok), Err(error)) | (Err(error), Ok(ok)) => (ok, error),
@@ -1039,6 +1142,7 @@ async fn racing_commands_bind_one_intent_and_replay_the_original_existing_item()
             .update_subscription(
                 "shared".into(),
                 id,
+                bound.revision,
                 accepted.subscription.config.clone(),
                 false
             )
@@ -1049,6 +1153,621 @@ async fn racing_commands_bind_one_intent_and_replay_the_original_existing_item()
     assert_eq!(library.state().await.unwrap(), state);
     drop(other);
     other_owner.close().await.unwrap();
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[test]
+fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities() {
+    use chrono::DateTime;
+    use trove_core::library::views::{
+        ProviderManifestMetadata, ProviderSubscriptionCapabilities, SubscriptionTargetCapabilities,
+    };
+
+    let ms = |rfc3339: &str| {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .timestamp_millis()
+    };
+
+    // UTC month boundary: 2026-12-31T23:59:59.999Z vs 2027-01-01T00:00:00.000Z
+    assert_eq!(
+        SubscriptionInitialWindow::CurrentMonth
+            .resolve_utc(ms("2026-12-31T23:59:59.999Z"))
+            .unwrap(),
+        ResolvedInitialWindow::After("2026-12-01T00:00:00Z".into())
+    );
+    assert_eq!(
+        SubscriptionInitialWindow::CurrentMonth
+            .resolve_utc(ms("2027-01-01T00:00:00.000Z"))
+            .unwrap(),
+        ResolvedInitialWindow::After("2027-01-01T00:00:00Z".into())
+    );
+    assert_eq!(
+        SubscriptionInitialWindow::CurrentMonth
+            .resolve_utc(ms("2028-02-29T18:30:00.123Z"))
+            .unwrap(),
+        ResolvedInitialWindow::After("2028-02-01T00:00:00Z".into())
+    );
+
+    // UTC year boundary
+    assert_eq!(
+        SubscriptionInitialWindow::CurrentYear
+            .resolve_utc(ms("2026-12-31T23:59:59.999Z"))
+            .unwrap(),
+        ResolvedInitialWindow::After("2026-01-01T00:00:00Z".into())
+    );
+    assert_eq!(
+        SubscriptionInitialWindow::CurrentYear
+            .resolve_utc(ms("2027-01-01T00:00:00.000Z"))
+            .unwrap(),
+        ResolvedInitialWindow::After("2027-01-01T00:00:00Z".into())
+    );
+
+    // Since with offset normalizes to canonical UTC; invalid RFC3339 rejected
+    assert_eq!(
+        SubscriptionInitialWindow::Since("2026-06-01T08:00:00+08:00".into())
+            .resolve_utc(ms("2026-12-05T00:00:00Z"))
+            .unwrap(),
+        ResolvedInitialWindow::After("2026-06-01T00:00:00Z".into())
+    );
+    assert!(
+        SubscriptionInitialWindow::Since("not-a-timestamp".into())
+            .validate()
+            .is_err()
+    );
+    assert_eq!(
+        SubscriptionInitialWindow::HeadOnly
+            .resolve_utc(ms("2026-12-05T00:00:00Z"))
+            .unwrap(),
+        ResolvedInitialWindow::HeadOnly
+    );
+    assert_eq!(
+        SubscriptionInitialWindow::All
+            .resolve_utc(ms("2026-12-05T00:00:00Z"))
+            .unwrap(),
+        ResolvedInitialWindow::All
+    );
+
+    // Filter normalization & dedup
+    let a = SubscriptionFilters {
+        include_tags: vec![" Beta ".into(), "ALPHA".into(), "alpha".into()],
+        exclude_tags: vec!["Z".into(), "a".into(), "z".into()],
+        media_kinds: vec![MediaKind::Video, MediaKind::Image, MediaKind::Video],
+        video_quality: Some(SubscriptionVideoQuality::Best),
+        ..Default::default()
+    };
+    let b = SubscriptionFilters {
+        include_tags: vec!["alpha".into(), "beta".into()],
+        exclude_tags: vec!["a".into(), "z".into()],
+        media_kinds: vec![MediaKind::Image, MediaKind::Video],
+        video_quality: Some(SubscriptionVideoQuality::Best),
+        ..Default::default()
+    };
+    assert_eq!(a.normalized(), b.normalized());
+    assert_ne!(
+        a.normalized(),
+        SubscriptionFilters {
+            video_quality: Some(SubscriptionVideoQuality::All),
+            ..b
+        }
+        .normalized()
+    );
+
+    // Manifest subscription capabilities validation & longest-prefix matching
+    let meta = ProviderManifestMetadata {
+        view: None,
+        diagnostics: Vec::new(),
+        subscriptions: Some(ProviderSubscriptionCapabilities {
+            targets: vec![
+                SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::PublicIdentity,
+                    target_prefix: Some("creator/".into()),
+                    initial_windows: vec![
+                        SubscriptionInitialWindowKind::CurrentMonth,
+                        SubscriptionInitialWindowKind::CurrentYear,
+                        SubscriptionInitialWindowKind::Since,
+                        SubscriptionInitialWindowKind::All,
+                        SubscriptionInitialWindowKind::HeadOnly,
+                    ],
+                    default_initial_window: None,
+                    video_qualities: vec![
+                        SubscriptionVideoQuality::Best,
+                        SubscriptionVideoQuality::All,
+                    ],
+                    filter_rebind: true,
+                    author_username: true,
+                },
+                SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::PublicIdentity,
+                    target_prefix: Some("creator/special/".into()),
+                    initial_windows: vec![SubscriptionInitialWindowKind::HeadOnly],
+                    default_initial_window: Some(SubscriptionInitialWindowKind::HeadOnly),
+                    video_qualities: Vec::new(),
+                    filter_rebind: false,
+                    author_username: false,
+                },
+            ],
+        }),
+    };
+    meta.validate().unwrap();
+    let general = meta
+        .subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/42")
+        .unwrap();
+    assert_eq!(
+        general.effective_default_initial_window(),
+        Some(SubscriptionInitialWindow::CurrentMonth)
+    );
+    let special = meta
+        .subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/special/7")
+        .unwrap();
+    assert_eq!(
+        special.effective_default_initial_window(),
+        Some(SubscriptionInitialWindow::HeadOnly)
+    );
+    assert!(
+        meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "board/1")
+            .is_none()
+    );
+
+    // Reject explicit unsupported options on mismatched/restricted target
+    let mut cfg = draft(SubscriptionKind::PublicIdentity, "creator/special/7").config;
+    cfg.initial_window = Some(SubscriptionInitialWindow::CurrentMonth);
+    assert!(
+        meta.validate_subscription_config(
+            SubscriptionKind::PublicIdentity,
+            "creator/special/7",
+            &cfg
+        )
+        .is_err()
+    );
+    cfg.initial_window = Some(SubscriptionInitialWindow::HeadOnly);
+    cfg.filters.video_quality = Some(SubscriptionVideoQuality::Best);
+    assert!(
+        meta.validate_subscription_config(
+            SubscriptionKind::PublicIdentity,
+            "creator/special/7",
+            &cfg
+        )
+        .is_err()
+    );
+    meta.validate_subscription_config(SubscriptionKind::PublicIdentity, "creator/42", &cfg)
+        .unwrap();
+
+    // Reject invalid manifest: default_initial_window not in initial_windows, or duplicate target
+    let bad_default = ProviderManifestMetadata {
+        view: None,
+        diagnostics: Vec::new(),
+        subscriptions: Some(ProviderSubscriptionCapabilities {
+            targets: vec![SubscriptionTargetCapabilities {
+                kind: SubscriptionKind::Collection,
+                target_prefix: None,
+                initial_windows: vec![SubscriptionInitialWindowKind::All],
+                default_initial_window: Some(SubscriptionInitialWindowKind::CurrentMonth),
+                video_qualities: Vec::new(),
+                filter_rebind: false,
+                author_username: false,
+            }],
+        }),
+    };
+    assert!(bad_default.validate().is_err());
+
+    let dup_target = ProviderManifestMetadata {
+        view: None,
+        diagnostics: Vec::new(),
+        subscriptions: Some(ProviderSubscriptionCapabilities {
+            targets: vec![
+                SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::Collection,
+                    target_prefix: Some("feed/".into()),
+                    initial_windows: vec![SubscriptionInitialWindowKind::All],
+                    default_initial_window: None,
+                    video_qualities: Vec::new(),
+                    filter_rebind: false,
+                    author_username: false,
+                },
+                SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::Collection,
+                    target_prefix: Some("feed/".into()),
+                    initial_windows: vec![SubscriptionInitialWindowKind::HeadOnly],
+                    default_initial_window: None,
+                    video_qualities: Vec::new(),
+                    filter_rebind: false,
+                    author_username: false,
+                },
+            ],
+        }),
+    };
+    assert!(dup_target.validate().is_err());
+}
+
+#[tokio::test]
+async fn subscription_revision_cas_concurrent_updates_replay_and_legacy_missing_property() {
+    let (_dir, url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let initial = draft(SubscriptionKind::Collection, "rev-cas");
+    let (created, was_created) = catalog
+        .ensure_subscription_outcome("ensure-rev".into(), initial.clone())
+        .await
+        .unwrap();
+    assert!(was_created);
+    assert_eq!(subscription_revision_counter(created.revision), 1);
+
+    // Ensure on existing item returns created == false
+    let (reused, was_created_again) = catalog
+        .ensure_subscription_outcome("ensure-rev-2".into(), initial.clone())
+        .await
+        .unwrap();
+    assert!(!was_created_again);
+    assert_eq!(reused, created);
+
+    // Simulate pre-W2-S DB item lacking trove:subscription_revision property: decodes with counter 1
+    library
+        .apply(
+            "drop-rev-prop".into(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(created.item_id.clone()),
+                key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+                value: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .subscription(created.item_id.clone())
+            .await
+            .unwrap()
+            .revision,
+        created.revision
+    );
+
+    // Stale expected_revision fails with Aborted
+    let mut cfg2 = created.subscription.config.clone();
+    cfg2.interval_secs = 1800;
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "stale-0".into(),
+                created.item_id.clone(),
+                0,
+                cfg2.clone(),
+                false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "stale-wrong".into(),
+                created.item_id.clone(),
+                created.revision ^ 1,
+                cfg2.clone(),
+                false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+
+    // Valid expected_revision bumps counter 1 -> 2 (and writes trove:subscription_revision = 2)
+    let updated = catalog
+        .update_subscription(
+            "edit-1".into(),
+            created.item_id.clone(),
+            created.revision,
+            cfg2.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(updated.revision), 2);
+    assert_ne!(updated.revision, created.revision);
+
+    // Concurrent updates with distinct command_ids and same expected_revision: exactly one wins
+    let second_owner = Owner::open(&url).await.unwrap();
+    let second_lib = Library::local(second_owner.clone(), "subscriptions");
+    let second_catalog = second_lib.catalog();
+    let mut cfg_a = cfg2.clone();
+    cfg_a.interval_secs = 900;
+    let mut cfg_b = cfg2.clone();
+    cfg_b.interval_secs = 1200;
+    let (res_a, res_b) = tokio::join!(
+        catalog.update_subscription(
+            "race-a".into(),
+            created.item_id.clone(),
+            updated.revision,
+            cfg_a,
+            false
+        ),
+        second_catalog.update_subscription(
+            "race-b".into(),
+            created.item_id.clone(),
+            updated.revision,
+            cfg_b,
+            false
+        ),
+    );
+    let (winner, loser) = match (res_a, res_b) {
+        (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+        other => panic!("expected exactly one CAS winner, got {other:?}"),
+    };
+    assert_eq!(subscription_revision_counter(winner.revision), 3);
+    assert_eq!(loser.code, ErrorCode::Aborted);
+
+    // Idempotent replay of "edit-1" returns original revision receipt even though current is counter 3
+    let replayed = catalog
+        .update_subscription(
+            "edit-1".into(),
+            created.item_id.clone(),
+            created.revision,
+            cfg2.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed, updated);
+    assert_eq!(
+        catalog.subscription(created.item_id.clone()).await.unwrap(),
+        winner
+    );
+
+    // Reusing command_id "edit-1" with different expected_revision fails with Aborted
+    assert_eq!(
+        catalog
+            .update_subscription(
+                "edit-1".into(),
+                created.item_id.clone(),
+                updated.revision,
+                cfg2,
+                false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+
+    drop(second_lib);
+    second_owner.close().await.unwrap();
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_crdt_merge_changes_cas_revision_and_blocks_pre_merge_writes() {
+    use weft_core::{
+        CancellationToken, lan,
+        proto::weft::items::v1::{ItemSpaceKey, PairRequest},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let url_a = format!("sqlite:{}", dir.path().join("a.db").display());
+    let url_b = format!("sqlite:{}", dir.path().join("b.db").display());
+    let owner_a = Owner::open(&url_a).await.unwrap();
+    let owner_b = Owner::open(&url_b).await.unwrap();
+    let lib_a = Library::local(owner_a.clone(), "subscriptions");
+    let lib_b = Library::local(owner_b.clone(), "subscriptions");
+    lib_a.catalog().initialize().await.unwrap();
+
+    let created = lib_a
+        .catalog()
+        .ensure_subscription(
+            "create-merge".into(),
+            draft(SubscriptionKind::Collection, "crdt-cas"),
+        )
+        .await
+        .unwrap();
+    let item_id = created.item_id.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let token = uuid::Uuid::now_v7().to_string();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(lan::serve_ssh_loopback(
+        listener,
+        owner_a.clone(),
+        stop.clone(),
+        lan::AccessConfig::new(&token).unwrap(),
+    ));
+    let mut pair = PairRequest {
+        pairing_id: "cas-merge".into(),
+        scope: Some(ItemSpaceKey {
+            app_id: lib_a.space().app_id,
+            workspace_id: "subscriptions".into(),
+            ..Default::default()
+        })
+        .into(),
+        base_url: endpoint,
+        bearer_token: token,
+        ssh_loopback: true,
+        enabled: true,
+        ..Default::default()
+    };
+    owner_b.item_pair(pair.clone()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            let sa = lib_a.state().await.unwrap();
+            let sb = lib_b.state().await.unwrap();
+            if sa.pending == 0 && sb.pending == 0 && sa.applied_version == sb.applied_version {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    pair.enabled = false;
+    owner_b.item_pair(pair.clone()).await.unwrap();
+
+    // Disconnected edits from counter=1 -> both write counter=2 with different fields.
+    let mut cfg_a = created.subscription.config.clone();
+    cfg_a.interval_secs = 900;
+    let edited_a = lib_a
+        .catalog()
+        .update_subscription(
+            "offline-a".into(),
+            item_id.clone(),
+            created.revision,
+            cfg_a,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(edited_a.revision), 2);
+
+    let mut cfg_b = created.subscription.config.clone();
+    cfg_b.filters.title_include = Some("merged-field".into());
+    let edited_b = lib_b
+        .catalog()
+        .update_subscription(
+            "offline-b".into(),
+            item_id.clone(),
+            created.revision,
+            cfg_b,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(edited_b.revision), 2);
+    assert_ne!(edited_a.revision, edited_b.revision);
+
+    // Reconnect and merge CRDT state.
+    pair.enabled = true;
+    owner_b.item_pair(pair).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            let sa = lib_a.state().await.unwrap();
+            let sb = lib_b.state().await.unwrap();
+            if sa.pending == 0 && sb.pending == 0 && sa.applied_version == sb.applied_version {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let merged_a = lib_a.catalog().subscription(item_id.clone()).await.unwrap();
+    let merged_b = lib_b.catalog().subscription(item_id.clone()).await.unwrap();
+    assert_eq!(merged_a, merged_b);
+    assert_eq!(merged_a.subscription.config.interval_secs, 900);
+    assert_eq!(
+        merged_a
+            .subscription
+            .config
+            .filters
+            .title_include
+            .as_deref(),
+        Some("merged-field")
+    );
+    // Merged revision MUST differ from both pre-merge counter=2 revisions!
+    assert_eq!(subscription_revision_counter(merged_a.revision), 2);
+    assert_ne!(merged_a.revision, edited_a.revision);
+    assert_ne!(merged_a.revision, edited_b.revision);
+
+    // Pre-merge revisions MUST be rejected with Aborted, preventing silent overwrite!
+    let mut overwrite = edited_a.subscription.config.clone();
+    overwrite.interval_secs = 1234;
+    for stale_rev in [edited_a.revision, edited_b.revision] {
+        assert_eq!(
+            lib_a
+                .catalog()
+                .update_subscription(
+                    uuid::Uuid::now_v7().to_string(),
+                    item_id.clone(),
+                    stale_rev,
+                    overwrite.clone(),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Aborted
+        );
+    }
+    // Using the post-merge revision succeeds and bumps counter to 3.
+    let mut next_cfg = merged_a.subscription.config.clone();
+    next_cfg.interval_secs = 1234;
+    let committed = lib_a
+        .catalog()
+        .update_subscription(
+            "post-merge-edit".into(),
+            item_id,
+            merged_a.revision,
+            next_cfg,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(committed.revision), 3);
+
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    drop((lib_a, lib_b));
+    owner_b.close().await.unwrap();
+    owner_a.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_v17_item_near_16kib_without_revision_property_remains_readable() {
+    let (_dir, _url, owner, library) = database().await;
+    let catalog = library.catalog();
+    let mut packed = draft(SubscriptionKind::Collection, "legacy-16k");
+    packed.config.filters.include_tags = vec!["t".repeat(247); 64];
+    let created = catalog
+        .ensure_subscription("create-legacy-16k".into(), packed)
+        .await
+        .unwrap();
+
+    // Remove trove:subscription_revision (simulating pre-W2-S v17 item) and pad
+    // stored properties right up to MAX_ITEM_PROPERTIES_BYTES (16 KiB).
+    library
+        .apply(
+            "drop-rev-legacy".into(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(created.item_id.clone()),
+                key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+                value: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut raw = library.get(created.item_id.clone()).await.unwrap();
+    assert!(!raw.properties.contains_key(SUBSCRIPTION_REVISION_PROPERTY));
+    raw.properties.insert("fixture:pad".into(), json!(""));
+    let pad = MAX_ITEM_PROPERTIES_BYTES - serde_json::to_vec(&raw.properties).unwrap().len();
+    library
+        .apply(
+            "pad-legacy-to-16k".into(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(created.item_id.clone()),
+                key: "fixture:pad".into(),
+                value: Some(json!("p".repeat(pad))),
+            }],
+        )
+        .await
+        .unwrap();
+    let stored = library.get(created.item_id.clone()).await.unwrap();
+    assert_eq!(
+        serde_json::to_vec(&stored.properties).unwrap().len(),
+        MAX_ITEM_PROPERTIES_BYTES
+    );
+
+    // Must decode cleanly against its actual stored property map without synthesizing
+    // an extra trove:subscription_revision property that would exceed 16 KiB!
+    let decoded = catalog.subscription(created.item_id).await.unwrap();
+    assert_eq!(subscription_revision_counter(decoded.revision), 1);
+
     drop(library);
     owner.close().await.unwrap();
 }

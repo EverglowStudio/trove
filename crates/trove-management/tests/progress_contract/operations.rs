@@ -354,6 +354,7 @@ async fn subscription_digest_pages_durable_backfill_state_without_private_materi
                 execution_node_id: h.platform.identity().await.unwrap(),
                 parent_item_id: None,
                 account_ref: None,
+                initial_window: None,
             },
         };
         let entry = client

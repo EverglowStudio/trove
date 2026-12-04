@@ -8,11 +8,16 @@ use trove_management::{
     rpc::{self, UnixClient},
 };
 
-fn update(key: &SubscriptionKey, config: &SubscriptionConfig) -> UpdateSubscriptionRequest {
+fn update(
+    key: &SubscriptionKey,
+    expected_revision: u64,
+    config: &SubscriptionConfig,
+) -> UpdateSubscriptionRequest {
     UpdateSubscriptionRequest {
         key: Some(key.clone()).into(),
         command_id: uuid::Uuid::now_v7().to_string(),
         config_json: serde_json::to_vec(config).unwrap(),
+        expected_revision,
         ..Default::default()
     }
 }
@@ -21,7 +26,7 @@ async fn config_when(
     client: &UnixClient,
     key: &SubscriptionKey,
     matches: impl Fn(&SubscriptionConfig) -> bool,
-) -> (SubscriptionConfig, SubscriptionRuntimeState) {
+) -> (SubscriptionConfig, SubscriptionRuntimeState, u64) {
     tokio::time::timeout(WAIT, async {
         let mut tick = tokio::time::interval(Duration::from_millis(40));
         loop {
@@ -32,7 +37,11 @@ async fn config_when(
                     let draft: SubscriptionDraft =
                         serde_json::from_slice(&entry.draft_json).unwrap();
                     if matches(&draft.config) {
-                        return (draft.config, entry.runtime.into_option().unwrap());
+                        return (
+                            draft.config,
+                            entry.runtime.into_option().unwrap(),
+                            entry.revision,
+                        );
                     }
                 }
                 Err(error) if error.code == ErrorCode::NotFound => {}
@@ -192,15 +201,15 @@ async fn paired_updates_and_reassignment_drain_a_file_only_mac_pull() {
     };
     assert_eq!(active.attempt, 2);
 
-    let (mut config, local) = config_when(&mac_client, &key, |c| c.enabled).await;
+    let (mut config, local, rev) = config_when(&mac_client, &key, |c| c.enabled).await;
     assert!(local.active_command_id.is_none());
     config.enabled = false;
     config.interval_secs += 1;
     mac_client
-        .update_subscription(update(&key, &config))
+        .update_subscription(update(&key, rev, &config))
         .await
         .unwrap();
-    let (_, active) = config_when(&nas_client, &key, |c| c == &config).await;
+    let (_, active, rev) = config_when(&nas_client, &key, |c| c == &config).await;
     assert_eq!(
         active.active_command_id.as_ref(),
         Some(&first.proof.key.command_id)
@@ -209,7 +218,7 @@ async fn paired_updates_and_reassignment_drain_a_file_only_mac_pull() {
     reassigned.execution_node_id = nas.identity().into();
     for client in [&mac_client, &nas_client] {
         let error = client
-            .update_subscription(update(&key, &reassigned))
+            .update_subscription(update(&key, rev, &reassigned))
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Aborted);
@@ -224,11 +233,13 @@ async fn paired_updates_and_reassignment_drain_a_file_only_mac_pull() {
         .into_owned();
     assert!(local_history.runs.is_empty());
     config.interval_secs += 1;
-    nas_client
-        .update_subscription(update(&key, &config))
+    let rev = nas_client
+        .update_subscription(update(&key, rev, &config))
         .await
-        .unwrap();
-    let (_, local) = config_when(&mac_client, &key, |c| c == &config).await;
+        .unwrap()
+        .into_owned()
+        .revision;
+    let (_, local, _) = config_when(&mac_client, &key, |c| c == &config).await;
     assert!(local.active_command_id.is_none());
     release.write_all(&[1]).await.unwrap();
     drop(release);
@@ -259,7 +270,7 @@ async fn paired_updates_and_reassignment_drain_a_file_only_mac_pull() {
     assert!(run.error.is_none());
     assert_eq!((run.discovered, run.published, run.failed), (2, 2, 0));
     assert_eq!(run.committed_checkpoint, b"finished");
-    let (_, drained) = config_when(&nas_client, &key, |c| c == &config).await;
+    let (_, drained, _) = config_when(&nas_client, &key, |c| c == &config).await;
     assert!(drained.active_command_id.is_none());
     assert_eq!(drained.checkpoint, run.committed_checkpoint);
     let mut items = std::collections::BTreeSet::new();
@@ -295,17 +306,17 @@ async fn paired_updates_and_reassignment_drain_a_file_only_mac_pull() {
     reassigned.interval_secs = config.interval_secs;
     assert_eq!(
         mac_client
-            .update_subscription(update(&key, &reassigned))
+            .update_subscription(update(&key, rev, &reassigned))
             .await
             .unwrap_err()
             .code,
         ErrorCode::Aborted
     );
     nas_client
-        .update_subscription(update(&key, &reassigned))
+        .update_subscription(update(&key, rev, &reassigned))
         .await
         .unwrap();
-    let (_, local) = config_when(&mac_client, &key, |c| c == &reassigned).await;
+    let (_, local, _) = config_when(&mac_client, &key, |c| c == &reassigned).await;
     assert!(local.active_command_id.is_none());
     invalid_envelope_keeps_the_checkpoint(&manager, mac_owner.identity()).await;
     drop((mac_client, nas_client, client));

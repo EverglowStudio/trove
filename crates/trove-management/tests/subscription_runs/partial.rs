@@ -95,7 +95,7 @@ async fn start_subscription(h: &Harness) -> (SubscriptionKey, SubscriptionDraft)
     let (account, _) = fixture_account(h, "valid").await;
     draft.config.account_ref = Some(account);
     draft.external_id.value = ROOT.into();
-    let key = h
+    let entry = h
         .management
         .ensure_subscription(EnsureSubscriptionRequest {
             workspace_id: SPACE.into(),
@@ -104,10 +104,9 @@ async fn start_subscription(h: &Harness) -> (SubscriptionKey, SubscriptionDraft)
             ..Default::default()
         })
         .await
-        .unwrap()
-        .key
-        .into_option()
         .unwrap();
+    let rev = entry.revision;
+    let key = entry.key.into_option().unwrap();
     h.management
         .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
             key: Some(key.clone()).into(),
@@ -121,7 +120,7 @@ async fn start_subscription(h: &Harness) -> (SubscriptionKey, SubscriptionDraft)
     h.management.start_scheduler(SPACE);
     draft.config.enabled = true;
     h.management
-        .update_subscription(update(&key, &draft.config))
+        .update_subscription(update(&key, rev, &draft.config))
         .await
         .unwrap();
     (key, draft)
@@ -549,12 +548,20 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
     tokio::fs::write(&path, CONTENT).await.unwrap();
     h.files.import_file(path).await.unwrap();
     h.management.start_scheduler(SPACE);
+    let mut rev = h
+        .management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .revision;
     for enabled in [false, true] {
         draft.config.enabled = enabled;
-        h.management
-            .update_subscription(update(&key, &draft.config))
+        rev = h
+            .management
+            .update_subscription(update(&key, rev, &draft.config))
             .await
-            .unwrap();
+            .unwrap()
+            .revision;
     }
     let (marker, mut middle) = read_gate(&h).await;
     assert_eq!(marker, b'm');

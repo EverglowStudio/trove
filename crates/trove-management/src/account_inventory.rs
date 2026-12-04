@@ -61,6 +61,10 @@ pub enum Action {
         account_id: Uuid,
         collection: String,
     },
+    ListAssociations {
+        account_id: Uuid,
+        collection: String,
+    },
     List {
         account_id: Uuid,
         collection: String,
@@ -244,6 +248,7 @@ pub enum Reply {
     Batch(BatchReceipt),
     Preview(InventoryPreview),
     Rule(Box<RuleReceipt>),
+    Associations(Vec<crate::InventoryAssociationMeta>),
     Observations(Observations),
     ReadCredential(reader::ReadCredential),
     ReadRevoked,
@@ -274,7 +279,7 @@ pub(crate) fn decode_command(bytes: &[u8]) -> Result<Command> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BillingReview {
+pub(crate) struct BillingReview {
     pub access: p::AccountAccess,
     pub route: RouteChoice,
     pub receipt: CancellationReceipt,

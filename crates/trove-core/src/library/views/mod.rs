@@ -25,7 +25,7 @@ pub use executor::{ImportDayPartitions, Views, validate_components};
 pub use plan::{ViewPlan, split_group};
 pub use presets::{
     DateSourceLabel, NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata,
-    ProviderViewSpec,
+    ProviderSubscriptionCapabilities, ProviderViewSpec, SubscriptionTargetCapabilities,
 };
 pub use query::{CompiledQuery, Match, OccurrenceMatch, QueryRef, QueryRegistry, QuerySpec};
 pub use saved::{SavedView, SavedViewList, SavedViews};

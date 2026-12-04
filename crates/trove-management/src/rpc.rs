@@ -302,6 +302,12 @@ impl ManagementService for Rpc {
         |m: Arc<Management>, r| async move { m.list_subscriptions(r).await }
     );
     unary!(
+        get_subscription_capabilities,
+        SubscriptionCapabilitiesRequest,
+        SubscriptionCapabilities,
+        |m: Arc<Management>, r| async move { m.subscription_capabilities(r).await }
+    );
+    unary!(
         put_subscription_backfill,
         PutSubscriptionBackfillRequest,
         SubscriptionEntry,

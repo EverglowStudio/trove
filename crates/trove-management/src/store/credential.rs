@@ -79,7 +79,7 @@ impl ManagementStore {
         | PrivateIntent::Resolve(bytes)
         | PrivateIntent::Restore(bytes) = &intent
         {
-            json_context(bytes)?;
+            credential_context(bytes)?;
         }
         let tx = self.begin().await?;
         let result = async {
@@ -253,6 +253,6 @@ impl ManagementStore {
 fn credential_payload(view: &LocalPrivateView) -> Result<Vec<u8>> {
     require_ready(view.phase)?;
     let payload = view.ready_payload().ok_or(Error::Schema)?;
-    json_context(payload)?;
+    credential_context(payload)?;
     Ok(payload.to_vec())
 }

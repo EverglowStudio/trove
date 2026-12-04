@@ -30,7 +30,7 @@ pub(super) mod rule {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod association {
+pub(crate) mod association {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_inventory_association")]

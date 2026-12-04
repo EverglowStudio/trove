@@ -70,7 +70,7 @@ async fn prepare(
     rpc: &rpc::UnixClient,
     node: &str,
     workspace: &str,
-) -> (SubscriptionKey, SubscriptionConfig) {
+) -> (SubscriptionKey, u64, SubscriptionConfig) {
     let account = id();
     rpc.mutate(Mutation {
         command_id: id(),
@@ -117,9 +117,10 @@ async fn prepare(
             account_ref: Some(account),
             route_policy: SubscriptionRoute::Direct,
             filters: Default::default(),
+            initial_window: None,
         },
     };
-    let key = rpc
+    let entry = rpc
         .ensure_subscription(EnsureSubscriptionRequest {
             workspace_id: workspace.into(),
             command_id: id(),
@@ -128,10 +129,9 @@ async fn prepare(
         })
         .await
         .unwrap()
-        .into_owned()
-        .key
-        .into_option()
-        .unwrap();
+        .into_owned();
+    let rev = entry.revision;
+    let key = entry.key.into_option().unwrap();
     rpc.seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
         key: Some(key.clone()).into(),
         checkpoint: b"previous".to_vec(),
@@ -140,7 +140,7 @@ async fn prepare(
     .await
     .unwrap();
     draft.config.enabled = true;
-    (key, draft.config)
+    (key, rev, draft.config)
 }
 
 pub(super) async fn observe(
@@ -158,7 +158,7 @@ pub(super) async fn observe(
     let rpc = rpc::connect(&nas.endpoints().unwrap().management_socket)
         .await
         .unwrap();
-    let (key, config) = prepare(&rpc, nas.owner().identity(), &workspace).await;
+    let (key, rev, config) = prepare(&rpc, nas.owner().identity(), &workspace).await;
     let mut finder = match finder_folder {
         Some((folder, volume)) => Some(
             super::finder::Observer::open(root, folder, volume, nas, &key)
@@ -172,6 +172,7 @@ pub(super) async fn observe(
         key: Some(key.clone()).into(),
         command_id: id(),
         config_json: serde_json::to_vec(&config).unwrap(),
+        expected_revision: rev,
         ..Default::default()
     })
     .await

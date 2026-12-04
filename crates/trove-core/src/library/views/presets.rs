@@ -3,7 +3,11 @@ use super::*;
 use crate::library::{
     ItemEdgePredicate, ItemFilter, ItemPredicate, ItemPropertyFilter, ItemPropertyOperator,
     ItemQueryOrder, ItemQueryScope, ItemRelationDirection, ItemScalar, ItemSortDirection,
-    catalog::{AUTHORED_RELATION, ROLE_PROPERTY, WORK_TYPE, facts::*},
+    catalog::{
+        AUTHORED_RELATION, ROLE_PROPERTY, SubscriptionConfig, SubscriptionInitialWindow,
+        SubscriptionInitialWindowKind, SubscriptionKind, SubscriptionVideoQuality, WORK_TYPE,
+        facts::*,
+    },
 };
 use names::{NameTemplate, NameToken};
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,7 @@ pub const ARTIFACT_RELATION: &str = "file-store:artifact";
 pub const FILE_RELATION: &str = "file-store:blob";
 pub const MAX_MANIFEST_PROVIDERS: usize = 64;
 pub const MAX_MANIFEST_DIAGNOSTIC_RULES: usize = 64;
+pub const MAX_MANIFEST_SUBSCRIPTION_TARGETS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,13 +198,142 @@ impl ProviderDiagnosticRule {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionTargetCapabilities {
+    pub kind: SubscriptionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_windows: Vec<SubscriptionInitialWindowKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_initial_window: Option<SubscriptionInitialWindowKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_qualities: Vec<SubscriptionVideoQuality>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filter_rebind: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub author_username: bool,
+}
+
+impl SubscriptionTargetCapabilities {
+    pub fn validate(&self) -> Result<(), weft_core::ConnectError> {
+        if let Some(prefix) = &self.target_prefix
+            && (prefix.is_empty()
+                || prefix.len() > 128
+                || prefix.contains('\0')
+                || prefix.chars().any(char::is_control))
+        {
+            return Err(plan::invalid("invalid provider subscription target prefix"));
+        }
+        let mut windows = BTreeSet::new();
+        for &window in &self.initial_windows {
+            if !windows.insert(window) {
+                return Err(plan::invalid(
+                    "duplicate provider subscription initial window capability",
+                ));
+            }
+        }
+        if let Some(default) = self.default_initial_window {
+            if default == SubscriptionInitialWindowKind::Since || !windows.contains(&default) {
+                return Err(plan::invalid(
+                    "invalid provider subscription default initial window",
+                ));
+            }
+        }
+        let mut qualities = BTreeSet::new();
+        for &quality in &self.video_qualities {
+            if !qualities.insert(quality) {
+                return Err(plan::invalid(
+                    "duplicate provider subscription video quality capability",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn supports_initial_window(&self, window: &SubscriptionInitialWindow) -> bool {
+        self.initial_windows.contains(&window.kind())
+    }
+
+    pub fn effective_default_initial_window(&self) -> Option<SubscriptionInitialWindow> {
+        let kind = self.default_initial_window.or_else(|| {
+            self.initial_windows
+                .contains(&SubscriptionInitialWindowKind::CurrentMonth)
+                .then_some(SubscriptionInitialWindowKind::CurrentMonth)
+        })?;
+        match kind {
+            SubscriptionInitialWindowKind::CurrentMonth => {
+                Some(SubscriptionInitialWindow::CurrentMonth)
+            }
+            SubscriptionInitialWindowKind::CurrentYear => {
+                Some(SubscriptionInitialWindow::CurrentYear)
+            }
+            SubscriptionInitialWindowKind::All => Some(SubscriptionInitialWindow::All),
+            SubscriptionInitialWindowKind::HeadOnly => Some(SubscriptionInitialWindow::HeadOnly),
+            SubscriptionInitialWindowKind::Since => None,
+        }
+    }
+
+    pub fn supports_video_quality(&self, quality: SubscriptionVideoQuality) -> bool {
+        self.video_qualities.contains(&quality)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSubscriptionCapabilities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<SubscriptionTargetCapabilities>,
+}
+
+impl ProviderSubscriptionCapabilities {
+    pub fn validate(&self) -> Result<(), weft_core::ConnectError> {
+        if self.targets.len() > MAX_MANIFEST_SUBSCRIPTION_TARGETS {
+            return Err(plan::invalid(
+                "provider subscription capability target budget exceeded",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for target in &self.targets {
+            target.validate()?;
+            if !seen.insert((target.kind, target.target_prefix.as_deref())) {
+                return Err(plan::invalid(
+                    "duplicate provider subscription target capability rule",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Select the most specific target capability rule matching `(kind, target)`.
+    pub fn for_target(
+        &self,
+        kind: SubscriptionKind,
+        target: &str,
+    ) -> Option<&SubscriptionTargetCapabilities> {
+        self.targets
+            .iter()
+            .filter(|rule| {
+                rule.kind == kind
+                    && rule
+                        .target_prefix
+                        .as_deref()
+                        .is_none_or(|prefix| target.starts_with(prefix))
+            })
+            .max_by_key(|rule| rule.target_prefix.as_deref().map_or(0, str::len))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderManifestMetadata {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ProviderViewSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<ProviderDiagnosticRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriptions: Option<ProviderSubscriptionCapabilities>,
 }
 
 impl ProviderManifestMetadata {
@@ -222,6 +356,44 @@ impl ProviderManifestMetadata {
         }
         for rule in &self.diagnostics {
             rule.validate()?;
+        }
+        if let Some(subscriptions) = &self.subscriptions {
+            subscriptions.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn subscription_capabilities(
+        &self,
+        kind: SubscriptionKind,
+        target: &str,
+    ) -> Option<&SubscriptionTargetCapabilities> {
+        self.subscriptions
+            .as_ref()
+            .and_then(|caps| caps.for_target(kind, target))
+    }
+
+    pub fn validate_subscription_config(
+        &self,
+        kind: SubscriptionKind,
+        target: &str,
+        config: &SubscriptionConfig,
+    ) -> Result<(), weft_core::ConnectError> {
+        let caps = self.subscription_capabilities(kind, target);
+        if let Some(window) = &config.initial_window {
+            window.validate()?;
+            if !caps.is_some_and(|rule| rule.supports_initial_window(window)) {
+                return Err(plan::invalid(
+                    "provider target does not support requested initial_window",
+                ));
+            }
+        }
+        if let Some(quality) = config.filters.video_quality
+            && !caps.is_some_and(|rule| rule.supports_video_quality(quality))
+        {
+            return Err(plan::invalid(
+                "provider target does not support requested video_quality",
+            ));
         }
         Ok(())
     }

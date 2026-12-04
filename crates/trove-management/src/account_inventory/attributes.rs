@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use weft_storage::items::ItemScalar;
 
 const LABEL: &str = "label";
+const TARGET_DISPLAY_NAME: &str = "target_display_name";
+const TARGET_HANDLE: &str = "target_handle";
 const PAID: &str = "paid";
 const RENEWS: &str = "renews";
 const RENEWAL: &str = "renews_at_ms";
@@ -26,7 +28,16 @@ type Attributes = BTreeMap<&'static str, ItemScalar>;
 pub(super) fn write(value: &p::InventoryObservation) -> (Subject, Attributes) {
     let mut fields = Attributes::new();
     let (plan, label) = match value {
-        p::InventoryObservation::Follow { label, .. } => (None, label),
+        p::InventoryObservation::Follow {
+            label,
+            target_handle,
+            ..
+        } => {
+            if let Some(handle) = target_handle {
+                fields.insert(TARGET_HANDLE, ItemScalar::String(handle.clone()));
+            }
+            (None, label)
+        }
         p::InventoryObservation::Membership { membership: value } => {
             let state = match value.state {
                 p::MembershipState::Unknown => "unknown",
@@ -36,6 +47,14 @@ pub(super) fn write(value: &p::InventoryObservation) -> (Subject, Attributes) {
             fields.insert(STATE, ItemScalar::String(state.into()));
             fields.extend(
                 [
+                    (
+                        TARGET_DISPLAY_NAME,
+                        value.target_display_name.clone().map(ItemScalar::String),
+                    ),
+                    (
+                        TARGET_HANDLE,
+                        value.target_handle.clone().map(ItemScalar::String),
+                    ),
                     (PAID, value.paid.map(ItemScalar::Bool)),
                     (RENEWS, value.renews.map(ItemScalar::Bool)),
                     (RENEWAL, value.renews_at_ms.map(ItemScalar::Integer)),
@@ -98,7 +117,7 @@ pub(super) async fn replace(
 }
 
 pub(super) async fn observations(
-    tx: &DatabaseTransaction,
+    db: &impl sea_orm::ConnectionTrait,
     rows: Vec<observation::Model>,
 ) -> Result<BTreeMap<String, Observation>> {
     use attribute::Column::*;
@@ -109,7 +128,7 @@ pub(super) async fn observations(
             .filter(AccountId.eq(&first.account_id))
             .filter(Collection.eq(&first.collection))
             .filter(Identity.is_in(page.iter().map(|row| &row.identity)))
-            .all(tx)
+            .all(db)
             .await?;
         let mut fields: BTreeMap<String, Attributes> = BTreeMap::new();
         for row in raw {
@@ -120,6 +139,12 @@ pub(super) async fn observations(
                 row.integer_value,
             ) {
                 (LABEL, Some(text), None, None) => (LABEL, ItemScalar::String(text)),
+                (TARGET_DISPLAY_NAME, Some(text), None, None) => {
+                    (TARGET_DISPLAY_NAME, ItemScalar::String(text))
+                }
+                (TARGET_HANDLE, Some(text), None, None) => {
+                    (TARGET_HANDLE, ItemScalar::String(text))
+                }
                 (STATE, Some(text), None, None) => (STATE, ItemScalar::String(text)),
                 (PAID, None, Some(flag), None) => (PAID, ItemScalar::Bool(flag)),
                 (RENEWS, None, Some(flag), None) => (RENEWS, ItemScalar::Bool(flag)),
@@ -147,8 +172,18 @@ fn decode_observation(row: &observation::Model, mut fields: Attributes) -> Resul
     let Some(ItemScalar::String(label)) = fields.remove(LABEL) else {
         return Err(Error::Schema);
     };
+    let target_handle = match fields.remove(TARGET_HANDLE) {
+        Some(ItemScalar::String(value)) => Some(value),
+        None => None,
+        _ => return Err(Error::Schema),
+    };
     let value = match plan {
         Some(plan) => {
+            let target_display_name = match fields.remove(TARGET_DISPLAY_NAME) {
+                Some(ItemScalar::String(value)) => Some(value),
+                None => None,
+                _ => return Err(Error::Schema),
+            };
             let state = match fields.remove(STATE) {
                 Some(ItemScalar::String(state)) if state == "unknown" => {
                     p::MembershipState::Unknown
@@ -173,6 +208,8 @@ fn decode_observation(row: &observation::Model, mut fields: Attributes) -> Resul
                 membership: p::Membership {
                     key: p::MembershipKey { target, plan },
                     label,
+                    target_display_name,
+                    target_handle,
                     paid,
                     renews,
                     renews_at_ms: time(RENEWAL)?,
@@ -181,7 +218,11 @@ fn decode_observation(row: &observation::Model, mut fields: Attributes) -> Resul
                 },
             }
         }
-        None => p::InventoryObservation::Follow { target, label },
+        None => p::InventoryObservation::Follow {
+            target,
+            label,
+            target_handle,
+        },
     };
     if !fields.is_empty()
         || row.identity != value.identity()?.to_hex()

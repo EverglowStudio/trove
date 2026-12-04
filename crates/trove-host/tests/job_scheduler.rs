@@ -427,6 +427,7 @@ async fn subscription_incremental_check_and_idle_cpu() {
             account_ref: None,
             parent_item_id: None,
             filters: Default::default(),
+            initial_window: None,
         },
     };
     for i in 0..1000 {
@@ -438,7 +439,7 @@ async fn subscription_incremental_check_and_idle_cpu() {
             .unwrap();
     }
     draft.external_id.value = "root".into();
-    let active = m
+    let entry = m
         .ensure_subscription(EnsureSubscriptionRequest {
             command_id: id(),
             workspace_id: "scheduler".into(),
@@ -446,10 +447,9 @@ async fn subscription_incremental_check_and_idle_cpu() {
             ..Default::default()
         })
         .await
-        .unwrap()
-        .key
-        .into_option()
         .unwrap();
+    let rev = entry.revision;
+    let active = entry.key.into_option().unwrap();
     // The fixture has 257 source records. An up-to-date subscription reads only the frontier.
     m.seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
         key: Some(active.clone()).into(),
@@ -463,6 +463,7 @@ async fn subscription_incremental_check_and_idle_cpu() {
         command_id: id(),
         key: Some(active.clone()).into(),
         config_json: serde_json::to_vec(&draft.config).unwrap(),
+        expected_revision: rev,
         ..Default::default()
     })
     .await

@@ -76,14 +76,20 @@ async fn disconnected_pair(database: Option<String>) {
     );
 
     h.management.start_scheduler(SPACE);
+    let mut rev = entry.revision;
     let mut moved = original.config.clone();
     moved.execution_node_id = "assigned-peer".into();
     moved.filters.include_tags = vec!["from-nas".into()];
-    let reassign = update(&key, &moved);
-    rpc.update_subscription(reassign.clone()).await.unwrap();
+    let reassign = update(&key, rev, &moved);
+    rev = rpc
+        .update_subscription(reassign.clone())
+        .await
+        .unwrap()
+        .into_owned()
+        .revision;
     let mut enabled = moved.clone();
     enabled.enabled = true;
-    rpc.update_subscription(update(&key, &enabled))
+    rpc.update_subscription(update(&key, rev, &enabled))
         .await
         .unwrap();
     let active = until(async || {
@@ -102,22 +108,28 @@ async fn disconnected_pair(database: Option<String>) {
         .await
         .unwrap();
     assert_eq!(offline.subscription.config, original.config);
+    let mut offline_rev = offline.revision;
     let mut interval = offline.subscription.config;
     // More offline interval edits than NAS assignment edits exercise a stale writer
     // winning the old whole-object register, independently of the replica IDs.
     let mut interval_command = String::new();
+    let mut interval_expected_rev = 0;
     for seconds in [30, 20, 10, 1] {
         interval.interval_secs = seconds;
         interval_command = id();
-        mac.catalog()
+        interval_expected_rev = offline_rev;
+        let updated = mac
+            .catalog()
             .update_subscription(
                 interval_command.clone(),
                 key.item_id.clone(),
+                offline_rev,
                 interval.clone(),
                 false,
             )
             .await
             .unwrap();
+        offline_rev = updated.revision;
     }
     assert_eq!(
         nas.catalog()
@@ -143,7 +155,12 @@ async fn disconnected_pair(database: Option<String>) {
         assert_eq!(item.subscription.config, merged);
         let receipt = replica
             .catalog()
-            .subscription_update_receipt(&reassign.command_id, &key.item_id, &moved)
+            .subscription_update_receipt(
+                &reassign.command_id,
+                &key.item_id,
+                reassign.expected_revision,
+                &moved,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -152,7 +169,7 @@ async fn disconnected_pair(database: Option<String>) {
 
     let replay = UpdateSubscriptionRequest {
         command_id: interval_command,
-        ..update(&key, &interval)
+        ..update(&key, interval_expected_rev, &interval)
     };
     let receipt = rpc
         .update_subscription(replay.clone())
@@ -206,8 +223,14 @@ async fn disconnected_pair(database: Option<String>) {
             .unwrap()
             .is_empty()
     );
+    let current_rev = rpc
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned()
+        .revision;
     merged.enabled = false;
-    rpc.update_subscription(update(&key, &merged))
+    rpc.update_subscription(update(&key, current_rev, &merged))
         .await
         .unwrap();
     h.management

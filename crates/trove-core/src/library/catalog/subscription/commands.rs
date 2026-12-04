@@ -11,6 +11,10 @@ use weft_core::{
 #[serde(deny_unknown_fields)]
 struct Outcome {
     item: ItemRef,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    created: bool,
     subscription: SubscriptionDraft,
 }
 
@@ -22,21 +26,38 @@ pub(super) struct SubscriptionWrite {
 impl SubscriptionWrite {
     pub(super) fn new(
         item: ItemRef,
+        revision: u64,
+        created: bool,
         subscription: SubscriptionDraft,
         mutations: Vec<ItemMutation>,
     ) -> Self {
         Self {
-            outcome: Outcome { item, subscription },
+            outcome: Outcome {
+                item,
+                revision,
+                created,
+                subscription,
+            },
             mutations,
         }
     }
 
-    pub(super) fn existing(item: SubscriptionItem, mutations: Vec<ItemMutation>) -> Self {
-        Self::new(ItemRef::Id(item.item_id), item.subscription, mutations)
+    pub(super) fn existing(
+        item: SubscriptionItem,
+        created: bool,
+        mutations: Vec<ItemMutation>,
+    ) -> Self {
+        Self::new(
+            ItemRef::Id(item.item_id),
+            item.revision,
+            created,
+            item.subscription,
+            mutations,
+        )
     }
 }
 
-fn committed(result: ItemIntentResult) -> Result<SubscriptionItem, ConnectError> {
+fn committed(result: ItemIntentResult) -> Result<(SubscriptionItem, bool), ConnectError> {
     if !result.mutation.receipt.durable || !result.mutation.receipt.applied {
         return Err(ConnectError::failed_precondition(
             "subscription command is pending",
@@ -44,6 +65,14 @@ fn committed(result: ItemIntentResult) -> Result<SubscriptionItem, ConnectError>
     }
     let invalid = || ConnectError::failed_precondition("invalid subscription command outcome");
     let outcome: Outcome = serde_json::from_slice(&result.outcome).map_err(|_| invalid())?;
+    let revision = if outcome.revision == 0 {
+        subscription_cas_revision(default_revision_counter(), &outcome.subscription.config)
+            .map_err(|_| invalid())?
+    } else if subscription_revision_counter(outcome.revision) == 0 {
+        return Err(invalid());
+    } else {
+        outcome.revision
+    };
     let item_id = match outcome.item {
         ItemRef::Id(id) => id,
         ItemRef::Temp(temp) => result
@@ -53,10 +82,14 @@ fn committed(result: ItemIntentResult) -> Result<SubscriptionItem, ConnectError>
             .cloned()
             .ok_or_else(invalid)?,
     };
-    Ok(SubscriptionItem {
-        item_id,
-        subscription: outcome.subscription,
-    })
+    Ok((
+        SubscriptionItem {
+            item_id,
+            revision,
+            subscription: outcome.subscription,
+        },
+        outcome.created,
+    ))
 }
 
 impl Catalog<'_> {
@@ -85,15 +118,20 @@ impl Catalog<'_> {
         &self,
         command_id: &str,
         item_id: &str,
+        expected_revision: u64,
         config: &SubscriptionConfig,
     ) -> Result<QueryItemIntent, ConnectError> {
-        self.subscription_intent(command_id, "trove:subscription:update", &(item_id, config))
+        self.subscription_intent(
+            command_id,
+            "trove:subscription:update",
+            &(item_id, expected_revision, config),
+        )
     }
 
-    async fn subscription_receipt(
+    pub(super) async fn subscription_receipt_outcome(
         &self,
         lookup: &QueryItemIntent,
-    ) -> Result<Option<SubscriptionItem>, ConnectError> {
+    ) -> Result<Option<(SubscriptionItem, bool)>, ConnectError> {
         self.library
             .client
             .item_replay_intent(lookup.clone())
@@ -108,21 +146,29 @@ impl Catalog<'_> {
         &self,
         command_id: &str,
         item_id: &str,
+        expected_revision: u64,
         config: &SubscriptionConfig,
     ) -> Result<Option<SubscriptionItem>, ConnectError> {
-        self.subscription_receipt(&self.update_intent(command_id, item_id, config)?)
-            .await
+        Ok(self
+            .subscription_receipt_outcome(&self.update_intent(
+                command_id,
+                item_id,
+                expected_revision,
+                config,
+            )?)
+            .await?
+            .map(|(item, _)| item))
     }
 
-    pub(super) async fn subscription_command<F>(
+    pub(super) async fn subscription_command_outcome<F>(
         &self,
         lookup: QueryItemIntent,
         prepare: impl Fn() -> F,
-    ) -> Result<SubscriptionItem, ConnectError>
+    ) -> Result<(SubscriptionItem, bool), ConnectError>
     where
         F: Future<Output = Result<SubscriptionWrite, ConnectError>>,
     {
-        if let Some(result) = self.subscription_receipt(&lookup).await? {
+        if let Some(result) = self.subscription_receipt_outcome(&lookup).await? {
             return Ok(result);
         }
         // Another Item in the same space can advance the frontier while preparing
@@ -156,7 +202,7 @@ impl Catalog<'_> {
                 Err(error) => {
                     // A concurrent request may have completed after the first lookup,
                     // including while a newer assignment invalidated the prepared state.
-                    if let Some(result) = self.subscription_receipt(&lookup).await? {
+                    if let Some(result) = self.subscription_receipt_outcome(&lookup).await? {
                         return Ok(result);
                     }
                     if error.code != ErrorCode::Aborted
@@ -169,6 +215,19 @@ impl Catalog<'_> {
                 }
             }
         }
+    }
+
+    pub(super) async fn subscription_command<F>(
+        &self,
+        lookup: QueryItemIntent,
+        prepare: impl Fn() -> F,
+    ) -> Result<SubscriptionItem, ConnectError>
+    where
+        F: Future<Output = Result<SubscriptionWrite, ConnectError>>,
+    {
+        self.subscription_command_outcome(lookup, prepare)
+            .await
+            .map(|(item, _)| item)
     }
 }
 
@@ -191,6 +250,7 @@ async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_fro
         .ensure_subscription("bind".into(), draft)
         .await
         .unwrap();
+    assert_eq!(subscription_revision_counter(bound.revision), 1);
     let other = catalog
         .create(
             "other".into(),
@@ -208,7 +268,7 @@ async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_fro
     let mut updated = bound.subscription.config;
     updated.interval_secs += 30;
     let lookup = catalog
-        .update_intent("update", &bound.item_id, &updated)
+        .update_intent("update", &bound.item_id, bound.revision, &updated)
         .unwrap();
     let result = catalog
         .subscription_command(lookup, || async {
@@ -225,11 +285,13 @@ async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_fro
                     .await?;
             }
             catalog
-                .prepare_config(&bound.item_id, &updated, false)
+                .prepare_config(&bound.item_id, bound.revision, &updated, false)
                 .await
         })
         .await
         .unwrap();
+    assert_eq!(subscription_revision_counter(result.revision), 2);
+    assert_ne!(result.revision, bound.revision);
     assert_eq!(result.subscription.config, updated);
     assert_eq!(
         catalog.subscription(bound.item_id.clone()).await.unwrap(),
@@ -237,7 +299,7 @@ async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_fro
     );
     let before = library.state().await.unwrap();
     let lookup = catalog
-        .update_intent("rejected", &bound.item_id, &updated)
+        .update_intent("rejected", &bound.item_id, result.revision, &updated)
         .unwrap();
     let error = catalog
         .subscription_command(lookup, || async {
@@ -251,7 +313,7 @@ async fn replans_after_an_unrelated_write_and_preserves_an_abort_at_the_same_fro
     );
     assert!(
         catalog
-            .subscription_update_receipt("rejected", &bound.item_id, &updated)
+            .subscription_update_receipt("rejected", &bound.item_id, result.revision, &updated)
             .await
             .unwrap()
             .is_none()

@@ -5,12 +5,12 @@ use weft_plugin_host::Attempt;
 use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SubscriptionExecution {
+pub(crate) enum SubscriptionExecution {
     Local,
     Pull,
 }
 
-pub(super) struct Preparation {
+pub(crate) struct Preparation {
     store: ManagementStore,
     routes: Option<Arc<RouteRuntime>>,
     plugin_id: String,
@@ -29,7 +29,7 @@ struct State {
 }
 
 impl Preparation {
-    pub(super) fn new(
+    pub(crate) fn new(
         store: ManagementStore,
         routes: Option<Arc<RouteRuntime>>,
         plugin_id: String,
@@ -72,7 +72,7 @@ impl Preparation {
         })
     }
 
-    pub(super) async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         attempt: &Attempt,
         stopped: &CancellationToken,
@@ -91,7 +91,7 @@ impl Preparation {
             &self.plugin_id,
             &self.request,
             stopped,
-            self.subscription == Some(SubscriptionExecution::Local),
+            self.subscription,
             &self.credential_revision,
         )
         .await?;
@@ -216,7 +216,7 @@ impl Preparation {
         )
     }
 
-    pub(super) async fn release(&self) -> Result<()> {
+    pub(crate) async fn release(&self) -> Result<()> {
         let permit = self.state.lock().expect("job context").permit.take();
         match permit {
             Some(permit) => permit.release().await.map_err(Error::from),
@@ -230,9 +230,10 @@ pub(super) async fn account_context(
     plugin_id: &str,
     request: &Start,
     stopped: &CancellationToken,
-    local_subscription: bool,
+    subscription: Option<SubscriptionExecution>,
     revision: &std::sync::OnceLock<u64>,
 ) -> Result<(serde_json::Map<String, serde_json::Value>, bool)> {
+    let local_subscription = subscription == Some(SubscriptionExecution::Local);
     let mut context = if let Some(account) = &request.account_id {
         let credentials = tokio::select! { biased;
             _ = stopped.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
@@ -240,13 +241,20 @@ pub(super) async fn account_context(
                 account, plugin_id, local_subscription.then_some(&*request.command_id), revision,
             ) => credentials?,
         };
-        store::json_context(&credentials)?
+        store::credential_context(&credentials)?
     } else {
         serde_json::Map::new()
     };
     let mut has_retry_selector = false;
     if !request.context_json.is_empty() {
         let selectors = store::json_context(&request.context_json)?;
+        if subscription.is_none()
+            && selectors.contains_key(trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY)
+        {
+            return Err(Error::Invalid(
+                "subscription_run is reserved for scheduled subscriptions",
+            ));
+        }
         has_retry_selector = selectors.contains_key("retry_keys");
         for (key, value) in selectors {
             if context.insert(key, value).is_some() {

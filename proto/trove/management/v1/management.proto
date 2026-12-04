@@ -24,7 +24,7 @@ message Source {
 // Both use UTF-8 JSON with the same 16 KiB public property limit as Catalog.
 message SubscriptionKey { string workspace_id = 1; string item_id = 2; }
 message EnsureSubscriptionRequest { string command_id = 1; string workspace_id = 2; bytes draft_json = 3; }
-message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key = 2; bytes config_json = 3; }
+message UpdateSubscriptionRequest { string command_id = 1; SubscriptionKey key = 2; bytes config_json = 3; uint64 expected_revision = 4; }
 message SetSubscriptionEnabledRequest { string command_id = 1; SubscriptionKey key = 2; bool enabled = 3; }
 // ItemService scopes edge reads by relation. Discover live outgoing names for a bounded page of sources.
 message CatalogRelationsRequest { string workspace = 1; string after = 2; repeated string source_item_ids = 3; }
@@ -85,8 +85,40 @@ message RecentlyDeletedEntries {
   int64 observed_at_ms = 5;
 }
 message ListSubscriptionsRequest { string workspace_id = 1; string after = 2; uint32 limit = 3; }
-message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; }
+message SubscriptionEntry { SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; uint64 revision = 4; }
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
+message SubscriptionCapabilitiesRequest {
+  string workspace_id = 1;
+  string provider_id = 2;
+}
+message SchedulingAccountStatus {
+  string account_id = 1;
+  string provider = 2;
+  string remote_id = 3;
+  string label = 4;
+  bool enabled = 5;
+  bool credential_ready = 6;
+  CredentialPhase credential_phase = 7;
+}
+message ProviderSchedulingCapability {
+  string provider_id = 1;
+  bool plugin_registered = 2;
+  string artifact = 3;
+  bytes manifest_metadata = 4;
+  bool provider_route_configured = 5;
+  bool route_ready = 6;
+  optional string route_unavailable_reason = 7;
+  repeated SchedulingAccountStatus accounts = 8;
+  uint32 ready_account_count = 9;
+  bool can_schedule = 10;
+}
+message SubscriptionCapabilities {
+  string node_id = 1;
+  bool scheduler_running = 2;
+  optional string scheduled_workspace_id = 3;
+  RouteDigest routes = 4;
+  repeated ProviderSchedulingCapability providers = 5;
+}
 message SubscriptionRuntimeState {
   bytes checkpoint = 1;
   repeated SubscriptionBackfillWindow backfills = 2;
@@ -787,6 +819,7 @@ service ManagementService {
   rpc GetRecentlyDeleted(RecentlyDeletedKey) returns (RecentlyDeletedEntry);
   rpc RestoreMember(RestoreMemberRequest) returns (MemberTrashReceipt);
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (SubscriptionEntries);
+  rpc GetSubscriptionCapabilities(SubscriptionCapabilitiesRequest) returns (SubscriptionCapabilities);
   rpc PutSubscriptionBackfill(PutSubscriptionBackfillRequest) returns (SubscriptionEntry);
   rpc SeedSubscriptionRuntime(SeedSubscriptionRuntimeRequest) returns (SubscriptionEntry);
   rpc ListSubscriptionRuns(SubscriptionHistoryRequest) returns (SubscriptionHistory);

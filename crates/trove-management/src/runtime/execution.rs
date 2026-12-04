@@ -1,6 +1,6 @@
 use super::scheduler::{ProjectionFailure, publications::Publications};
 use super::*;
-mod context;
+pub(crate) mod context;
 use context::{Preparation, SubscriptionExecution};
 use weft_route::RouteError;
 
@@ -69,7 +69,17 @@ impl Management {
         }
         let captured = super::capture::Input::take(&mut request)?;
         if !request.context_json.is_empty() {
-            store::json_context(&request.context_json)?;
+            let selectors = store::json_context(&request.context_json)?;
+            if binding
+                .as_ref()
+                .is_none_or(|b| b.request.incremental.is_none())
+                && selectors
+                    .contains_key(trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY)
+            {
+                return Err(Error::Invalid(
+                    "subscription_run is reserved for scheduled subscriptions",
+                ));
+            }
         }
         // The RPC owner chooses when to return. This flag is not an execution selector.
         request.return_on_admission = false;
@@ -667,7 +677,7 @@ mod tests {
         };
         let revision = Default::default();
         let mut pending = Box::pin(context::account_context(
-            &store, "fixture", &request, &stop, false, &revision,
+            &store, "fixture", &request, &stop, None, &revision,
         ));
         assert!(futures::poll!(pending.as_mut()).is_pending());
         stop.cancel();

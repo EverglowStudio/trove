@@ -90,9 +90,10 @@ async fn ensure_disabled(h: &Harness, source: &str) -> (SubscriptionKey, Subscri
             account_ref: None,
             route_policy: SubscriptionRoute::Direct,
             filters: Default::default(),
+            initial_window: None,
         },
     };
-    let key = h
+    let entry = h
         .management
         .ensure_subscription(EnsureSubscriptionRequest {
             workspace_id: SPACE.into(),
@@ -101,15 +102,19 @@ async fn ensure_disabled(h: &Harness, source: &str) -> (SubscriptionKey, Subscri
             ..Default::default()
         })
         .await
-        .unwrap()
-        .key
-        .into_option()
         .unwrap();
+    let key = entry.key.into_option().unwrap();
     (key, draft.config)
 }
 
 async fn subscribe_with_skip(h: &Harness, source: &str, skip_keys: Vec<String>) -> SubscriptionKey {
     let (key, mut config) = ensure_disabled(h, source).await;
+    let rev = h
+        .management
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .revision;
     h.management
         .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
             key: Some(key.clone()).into(),
@@ -125,6 +130,7 @@ async fn subscribe_with_skip(h: &Harness, source: &str, skip_keys: Vec<String>) 
             command_id: id(),
             key: Some(key.clone()).into(),
             config_json: serde_json::to_vec(&config).unwrap(),
+            expected_revision: rev,
             ..Default::default()
         })
         .await

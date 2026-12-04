@@ -1,0 +1,3872 @@
+//! Deterministic W2-S contracts: Schema v17 zero-DDL extensions, reserved
+//! `subscription_run` namespace, frozen initial windows, undeclared plugin
+//! isolation, inventory display names & cross-account conflicts, revisioned
+//! updates, controlled filter rebind, and remote scheduling capabilities.
+
+use crate::{
+    AutoCancelState, Error, InventoryAssociationOwnership, InventoryAutoCancelReservation,
+    KIND_INVENTORY_ASSOCIATION_META, KIND_INVENTORY_AUTO_CANCEL, KIND_SUBSCRIPTION_RUNTIME_EXT,
+    Management, ManagementStore,
+    account_inventory::{
+        BillingReview, CancellationReceipt, CancellationState, PublicationRule, ReconciliationMode,
+        ScheduledPull,
+    },
+    api::*,
+    rpc,
+    store::{
+        entities::record as record_rows,
+        subscriptions::{FileSettlement, RunOutcome},
+    },
+};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set, Statement};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::net::UnixListener;
+use tokio_util::sync::CancellationToken;
+use trove_core::library::{
+    ItemMutation, ItemRef, Library,
+    catalog::{
+        ExternalId, SUBSCRIPTION_REVISION_PROPERTY, SUBSCRIPTION_RUN_CONTEXT_KEY,
+        SubscriptionConfig, SubscriptionDraft, SubscriptionFilters, SubscriptionInitialWindow,
+        SubscriptionInitialWindowKind, SubscriptionKind, SubscriptionPrice, SubscriptionRating,
+        SubscriptionRoute, SubscriptionVideoQuality, facts::MediaKind,
+        subscription_revision_counter,
+    },
+    views::{
+        ProviderManifestMetadata, ProviderSubscriptionCapabilities, SubscriptionTargetCapabilities,
+    },
+};
+use trove_integration_protocol as p;
+use uuid::Uuid;
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+use weft_host_logging::Logging;
+use weft_ingest::{Config as IngestConfig, IngestRuntime};
+use weft_plugin_host::{Attempt, Endpoint, Host, Registration};
+use weft_plugin_sdk::{
+    Call, ConnectError, DiscoverRequest, DiscoveryStream, Manifest, PROTOCOL_VERSION, Plugin,
+    PluginStream, ReadRequest, Server as PluginServer,
+};
+use weft_route::RouteRuntime;
+use weft_storage::Store;
+
+const SPACE: &str = "w2s-contract";
+const CAPABLE_PROVIDER: &str = "fixture.capable";
+const LEGACY_PROVIDER: &str = "fixture.legacy";
+
+fn id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// Deterministic UTC calendar timestamp helper (`YYYY-MM-DDTHH:MM:SS[.mmm]Z` -> epoch ms).
+fn utc_ms(rfc3339: &str) -> i64 {
+    let s = rfc3339.strip_suffix('Z').expect("UTC RFC3339 ending in Z");
+    let (date, time) = s.split_once('T').expect("dateTtime");
+    let mut d = date.split('-');
+    let year: i64 = d.next().unwrap().parse().unwrap();
+    let month: i64 = d.next().unwrap().parse().unwrap();
+    let day: i64 = d.next().unwrap().parse().unwrap();
+    let (hms, ms_str) = match time.split_once('.') {
+        Some((hms, frac)) => (hms, frac),
+        None => (time, "0"),
+    };
+    let mut t = hms.split(':');
+    let hour: i64 = t.next().unwrap().parse().unwrap();
+    let min: i64 = t.next().unwrap().parse().unwrap();
+    let sec: i64 = t.next().unwrap().parse().unwrap();
+    let ms: i64 = ms_str.parse().unwrap();
+    // Howard Hinnant's civil-from-days inverse algorithm.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (((days * 24 + hour) * 60 + min) * 60 + sec) * 1000 + ms
+}
+
+struct StubPlugin {
+    plugin_id: String,
+    artifact: String,
+    metadata: Vec<u8>,
+}
+
+impl Plugin for StubPlugin {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: self.plugin_id.clone(),
+            artifact: self.artifact.clone(),
+            capabilities: vec!["discover".into(), "read".into()],
+            metadata: self.metadata.clone(),
+            incremental_discovery: true,
+            ..Default::default()
+        }
+    }
+
+    async fn discover_stream(
+        &self,
+        _call: Call,
+        _request: DiscoverRequest,
+    ) -> std::result::Result<DiscoveryStream, ConnectError> {
+        Err(ConnectError::unimplemented("stub plugin"))
+    }
+
+    async fn read(
+        &self,
+        _call: Call,
+        _request: ReadRequest,
+    ) -> std::result::Result<PluginStream, ConnectError> {
+        Err(ConnectError::unimplemented("stub plugin"))
+    }
+}
+
+struct TestHost {
+    _root: tempfile::TempDir,
+    url: String,
+    owner: Arc<Owner>,
+    platform: Arc<Store>,
+    _files: Arc<ManagedFiles>,
+    _ingest: Arc<IngestRuntime>,
+    host: Arc<Host>,
+    _routes: Arc<RouteRuntime>,
+    _logging: Arc<Logging>,
+    management: Arc<Management>,
+    plugin_stop: CancellationToken,
+    plugin_tasks: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl TestHost {
+    async fn open_in(root: tempfile::TempDir) -> Self {
+        let url = format!("sqlite:{}", root.path().join("management.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let logs = root.path().join("logs");
+        let cas = root.path().join("cas");
+        store.attach_host_operations(logs.clone(), cas.clone());
+        let host = Arc::new(Host::new());
+        let routes = weft_route::attach_routes(&owner, None, host.capacity())
+            .await
+            .unwrap();
+        let files = Arc::new(ManagedFiles::new(FileStore::open(&cas).unwrap()));
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.path().join("staging"),
+                IngestConfig {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(15),
+                    max_staging_bytes: 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(Logging::open(&logs, "info").unwrap());
+        let management = Management::new(
+            store,
+            platform.clone(),
+            ingest.clone(),
+            host.clone(),
+            Some(routes.clone()),
+            logging.clone(),
+        );
+        Self {
+            _root: root,
+            url,
+            owner,
+            platform,
+            _files: files,
+            _ingest: ingest,
+            host,
+            _routes: routes,
+            _logging: logging,
+            management,
+            plugin_stop: CancellationToken::new(),
+            plugin_tasks: Vec::new(),
+        }
+    }
+
+    async fn open() -> Self {
+        Self::open_in(tempfile::tempdir_in("/tmp").unwrap()).await
+    }
+
+    async fn attach_stub(
+        &mut self,
+        plugin_id: &str,
+        artifact: &str,
+        metadata: Option<&ProviderManifestMetadata>,
+    ) {
+        let socket = self
+            ._root
+            .path()
+            .join(format!("p{}.sock", self.plugin_tasks.len()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let bytes = metadata
+            .map(|value| serde_json::to_vec(value).unwrap())
+            .unwrap_or_default();
+        let server = PluginServer::new(StubPlugin {
+            plugin_id: plugin_id.into(),
+            artifact: artifact.into(),
+            metadata: bytes,
+        })
+        .unwrap();
+        let stop = self.plugin_stop.clone();
+        self.plugin_tasks.push(tokio::spawn(
+            async move { server.serve(listener, stop).await },
+        ));
+        let handle = self
+            .host
+            .register(Registration {
+                plugin_id: plugin_id.into(),
+                artifact: artifact.into(),
+                endpoint: Endpoint::DevelopmentSocket(socket),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(handle.manifest().protocol_version, PROTOCOL_VERSION);
+        assert_eq!(PROTOCOL_VERSION, 4);
+        self.management.attach_plugin(handle, None).await.unwrap();
+    }
+
+    async fn close(self) -> tempfile::TempDir {
+        let _ = self.management.close().await;
+        self.plugin_stop.cancel();
+        for task in self.plugin_tasks {
+            let _ = task.await;
+        }
+        let _ = self.host.close().await;
+        drop(self.management);
+        drop(self._ingest);
+        drop(self._routes);
+        if let Ok(platform) = Arc::try_unwrap(self.platform) {
+            let _ = platform.close().await;
+        }
+        let _ = self.owner.close().await;
+        self._root
+    }
+}
+
+fn capable_metadata() -> ProviderManifestMetadata {
+    ProviderManifestMetadata {
+        view: None,
+        diagnostics: Vec::new(),
+        subscriptions: Some(ProviderSubscriptionCapabilities {
+            targets: vec![SubscriptionTargetCapabilities {
+                kind: SubscriptionKind::PublicIdentity,
+                target_prefix: Some("creator/".into()),
+                initial_windows: vec![
+                    SubscriptionInitialWindowKind::CurrentMonth,
+                    SubscriptionInitialWindowKind::CurrentYear,
+                    SubscriptionInitialWindowKind::Since,
+                    SubscriptionInitialWindowKind::All,
+                    SubscriptionInitialWindowKind::HeadOnly,
+                ],
+                default_initial_window: None,
+                video_qualities: vec![
+                    SubscriptionVideoQuality::Best,
+                    SubscriptionVideoQuality::All,
+                ],
+                filter_rebind: true,
+                author_username: true,
+            }],
+        }),
+    }
+}
+
+fn base_draft(
+    node_id: &str,
+    provider: &str,
+    target: &str,
+    account_ref: Option<String>,
+) -> SubscriptionDraft {
+    SubscriptionDraft {
+        kind: SubscriptionKind::PublicIdentity,
+        title: "Creator".into(),
+        external_id: ExternalId {
+            namespace: format!("{provider}:creator"),
+            value: target.into(),
+        },
+        source_provider: provider.into(),
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            filters: SubscriptionFilters::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: node_id.into(),
+            parent_item_id: None,
+            account_ref,
+            initial_window: None,
+        },
+    }
+}
+
+async fn create_account(store: &ManagementStore, provider: &str, remote: &str) -> p::AccountAccess {
+    let account_id = Uuid::now_v7();
+    store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: account_id.to_string(),
+                        provider: provider.into(),
+                        remote_id: remote.into(),
+                        label: format!("Account {remote}"),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .put_credential(
+            &account_id.to_string(),
+            0,
+            br#"{"version":1,"cookie":"session=fixture"}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+    p::AccountAccess {
+        account: p::RecordRef {
+            id: account_id,
+            revision: 1,
+        },
+        remote_account: p::TypedRef {
+            format: p::Format {
+                name: "fixture.account".into(),
+                version: 1,
+            },
+            key: remote.into(),
+        },
+        provider: p::ProviderIdentity {
+            provider_id: provider.into(),
+            artifact: "v1".into(),
+        },
+        credential_revision: 1,
+    }
+}
+
+fn run_start_context(run: &crate::store::entities::subscription_run::Model) -> serde_json::Value {
+    let start: Start = serde_json::from_slice(&run.start_selectors).unwrap();
+    if start.context_json.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&start.context_json).unwrap()
+    }
+}
+
+fn empty_outcome(
+    state: &'static str,
+    error: Option<connectrpc::ErrorCode>,
+    checkpoint: Option<Vec<u8>>,
+) -> RunOutcome {
+    RunOutcome {
+        state,
+        discovered: 0,
+        skipped: 0,
+        published: 0,
+        error,
+        diagnostic_label: None,
+        paused_credential_revision: None,
+        files: FileSettlement {
+            checkpoint,
+            ..Default::default()
+        },
+    }
+}
+
+async fn sqlite_tables_and_columns(
+    conn: &sea_orm::DatabaseConnection,
+) -> BTreeMap<String, Vec<String>> {
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'trove_management%' ORDER BY name",
+        ))
+        .await
+        .unwrap();
+    let mut map = BTreeMap::new();
+    for row in rows {
+        let name: String = row.try_get("", "name").unwrap();
+        let cols = conn
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!("PRAGMA table_info(\"{name}\")"),
+            ))
+            .await
+            .unwrap();
+        let col_names = cols
+            .into_iter()
+            .map(|c| c.try_get::<String>("", "name").unwrap())
+            .collect();
+        map.insert(name, col_names);
+    }
+    map
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+
+    // 1. Verify schema version is strictly 17 and capture baseline table/column set.
+    let version_row = host
+        .platform
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT schema_version FROM trove_management_metadata WHERE id = 1",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let schema_version: i64 = version_row.try_get("", "schema_version").unwrap();
+    assert_eq!(schema_version, 17);
+    let schema_before = sqlite_tables_and_columns(host.platform.connection()).await;
+    assert!(schema_before.contains_key("trove_management_record"));
+
+    // 2. Persist all 3 zero-DDL extension record kinds into trove_management_record.
+    let node = host.management.store.node_id.clone();
+    let account = create_account(&host.management.store, CAPABLE_PROVIDER, "acct-v17").await;
+    let entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&base_draft(
+                &node,
+                CAPABLE_PROVIDER,
+                "creator/10",
+                Some(account.account.id.to_string()),
+            ))
+            .unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = entry.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let caps = meta
+        .subscription_capabilities(item.subscription.kind, &item.subscription.external_id.value);
+    let _run = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T10:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Persist inventory-auto-cancel reservation (W3-A ready)
+    let reservation = InventoryAutoCancelReservation {
+        version: 1,
+        account_id: account.account.id.to_string(),
+        provider_id: CAPABLE_PROVIDER.into(),
+        remote_account_key: "acct-v17".into(),
+        target_key: "creator/10".into(),
+        plan_key: "monthly".into(),
+        billing_cycle_at_ms: utc_ms("2027-01-01T00:00:00Z"),
+        credential_revision: 1,
+        subscription_item_id: Some(key.item_id.clone()),
+        expected_config_revision: Some(1),
+        cancellation_effect: Some("keep_access_until_expiry".into()),
+        reason_id: Some("completed".into()),
+        confirm_command_id: None,
+        state: AutoCancelState::Scheduled,
+    };
+    host.management
+        .store
+        .upsert_inventory_auto_cancel(SPACE, &reservation)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.management
+            .store
+            .read_inventory_auto_cancel(
+                SPACE,
+                &reservation.provider_id,
+                &reservation.account_id,
+                &reservation.target_key,
+                &reservation.plan_key,
+                reservation.billing_cycle_at_ms,
+            )
+            .await
+            .unwrap(),
+        Some(reservation.clone())
+    );
+
+    // Persist inventory-association-meta via publish_inventory
+    let rule = PublicationRule {
+        workspace_id: SPACE.into(),
+        identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+        kind: SubscriptionKind::PublicIdentity,
+        mode: ReconciliationMode::Conservative,
+        enabled: true,
+        paid_only: false,
+        include_targets: BTreeSet::new(),
+        exclude_targets: BTreeSet::new(),
+        subscription: base_draft(
+            &node,
+            CAPABLE_PROVIDER,
+            "creator/11",
+            Some(account.account.id.to_string()),
+        )
+        .config,
+        pull: None,
+    };
+    host.management
+        .store
+        .set_inventory_rule(&account, "memberships", 0, rule)
+        .await
+        .unwrap();
+    let batch_id = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(
+            batch_id,
+            p::digest(&batch_id).unwrap(),
+            &account,
+            "memberships",
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(
+            batch_id,
+            &account,
+            vec![p::InventoryObservation::Follow {
+                target: p::TypedRef {
+                    format: p::Format {
+                        name: "fixture.creator".into(),
+                        version: 1,
+                    },
+                    key: "creator/11".into(),
+                },
+                label: "Creator Eleven".into(),
+                target_handle: Some("eleven_handle".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_id, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory(batch_id, 0)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch_id, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Verify all 3 extension kinds exist in trove_management_record and DDL is 100% untouched.
+    for kind in [
+        KIND_SUBSCRIPTION_RUNTIME_EXT,
+        KIND_INVENTORY_ASSOCIATION_META,
+        KIND_INVENTORY_AUTO_CANCEL,
+    ] {
+        let count = record_rows::Entity::find()
+            .filter(record_rows::Column::Kind.eq(kind))
+            .all(host.platform.connection())
+            .await
+            .unwrap()
+            .len();
+        assert!(count >= 1, "expected at least 1 row for kind {kind}");
+    }
+    assert_eq!(
+        sqlite_tables_and_columns(host.platform.connection()).await,
+        schema_before
+    );
+
+    // 3. Simulate a pre-W2-S subscription (no trove:subscription_revision prop, seeded checkpoint,
+    // no subscription-runtime-ext row) and reopen the DB without migration!
+    let mut legacy_draft = base_draft(&node, CAPABLE_PROVIDER, "creator/legacy-99", None);
+    legacy_draft.config.enabled = false;
+    let legacy_entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&legacy_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let legacy_key = legacy_entry.key.into_option().unwrap();
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(legacy_key.clone()).into(),
+            checkpoint: b"cp-old".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    host.management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(legacy_key.clone()).into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    library
+        .apply(
+            "simulate-pre-w2s".into(),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(legacy_key.item_id.clone()),
+                key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+                value: None,
+            }],
+        )
+        .await
+        .unwrap();
+    record_rows::Entity::delete_many()
+        .filter(record_rows::Column::Kind.eq(KIND_SUBSCRIPTION_RUNTIME_EXT))
+        .filter(record_rows::Column::RemoteKey.eq(legacy_key.item_id.clone()))
+        .exec(host.platform.connection())
+        .await
+        .unwrap();
+
+    // Check offline BEFORE reopening
+    let url = host.url.clone();
+    let root = host.close().await;
+    let offline_store = Store::open(&url).await.unwrap();
+    ManagementStore::check_offline(offline_store.connection())
+        .await
+        .unwrap();
+    offline_store.close().await.unwrap();
+
+    // Reopen cleanly without migration and verify pre-W2-S subscription resumes from checkpoint at revision 1.
+    let reopened = TestHost::open_in(root).await;
+    let fetched = reopened
+        .management
+        .get_subscription(legacy_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(fetched.revision), 1);
+    let reopened_lib = Library::local(reopened.owner.clone(), SPACE);
+    let legacy_item = reopened_lib
+        .catalog()
+        .subscription(legacy_key.item_id.clone())
+        .await
+        .unwrap();
+    let legacy_run = reopened
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &legacy_item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2027-02-10T00:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy_ctx = run_start_context(&legacy_run);
+    assert!(
+        legacy_ctx.get(SUBSCRIPTION_RUN_CONTEXT_KEY).is_none(),
+        "checkpoint resume on pre-W2-S subscription must not inject initial_after/head_only"
+    );
+
+    // 4. Tamper a subscription-runtime-ext row and verify check_offline rejects it!
+    let ext_row = record_rows::Entity::find()
+        .filter(record_rows::Column::Kind.eq(KIND_SUBSCRIPTION_RUNTIME_EXT))
+        .one(reopened.platform.connection())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bad = sea_orm::IntoActiveModel::into_active_model(ext_row);
+    bad.payload = Set(serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "subscription_item_id": key.item_id,
+        "workspace_id": SPACE,
+        "provider_id": CAPABLE_PROVIDER,
+        "initial_window_frozen": true,
+        "initial_after": "2026-12-01T00:00:00Z",
+        "head_only": true
+    }))
+    .unwrap());
+    sea_orm::ActiveModelTrait::update(bad, reopened.platform.connection())
+        .await
+        .unwrap();
+    let _root = reopened.close().await;
+    let tampered = Store::open(&url).await.unwrap();
+    assert!(matches!(
+        ManagementStore::check_offline(tampered.connection()).await,
+        Err(Error::Schema)
+    ));
+    tampered.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_run_namespace_isolation_and_credential_keys_have_zero_collision() {
+    let mut host = TestHost::open().await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&capable_metadata()))
+        .await;
+
+    // 1. All standard browser-credential top-level keys must never collide with subscription_run.
+    let standard_credential_keys = [
+        "version",
+        "credentials",
+        "cookie",
+        "user_agent",
+        "site",
+        "api_origin",
+        "api_base",
+        "auth_base",
+        "rule_source",
+        "rules",
+        "browser",
+        "secret",
+    ];
+    for key in standard_credential_keys {
+        assert_ne!(key, SUBSCRIPTION_RUN_CONTEXT_KEY);
+    }
+
+    // 2. put_credential must reject top-level "subscription_run".
+    let acct_id = id();
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: acct_id.clone(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        remote_id: "ns-acct".into(),
+                        label: "NS Account".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let bad_cred = br#"{"cookie":"a=1","subscription_run":{"head_only":true}}"#.to_vec();
+    assert!(matches!(
+        host.management
+            .store
+            .put_credential(&acct_id, 0, bad_cred, &id())
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Storing a valid credential with all standard keys succeeds.
+    let mut all_cred = serde_json::Map::new();
+    for key in standard_credential_keys {
+        all_cred.insert(key.into(), serde_json::json!("fixture-val"));
+    }
+    let cred_bytes = serde_json::to_vec(&all_cred).unwrap();
+    host.management
+        .store
+        .put_credential(&acct_id, 0, cred_bytes, &id())
+        .await
+        .unwrap();
+
+    // 3. Non-subscription StartJob must reject top-level "subscription_run" in context_json.
+    let source_id = id();
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(
+                    Source {
+                        id: source_id.clone(),
+                        workspace_id: SPACE.into(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        execution_node_id: host.management.store.node_id.clone(),
+                        remote_id: "creator/1".into(),
+                        label: "One".into(),
+                        entry_name: "one".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd = id();
+    host.management
+        .submit(Submit {
+            command_id: cmd.clone(),
+            source_id,
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let bad_start = Start {
+        command_id: cmd,
+        account_id: Some(acct_id.clone()),
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        context_json: br#"{"subscription_run":{"initial_after":"2026-12-01T00:00:00Z"}}"#.to_vec(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        host.management.start(bad_start).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // 4. Subscription execution merges credential keys + subscription_run + route cleanly without collision!
+    let prep = crate::runtime::execution::context::Preparation::new(
+        host.management.store.clone(),
+        Some(host._routes.clone()),
+        CAPABLE_PROVIDER.into(),
+        Start {
+            command_id: id(),
+            account_id: Some(acct_id.clone()),
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            context_json: br#"{"filters":{"video_quality":"best"},"subscription_run":{"initial_after":"2026-12-01T00:00:00Z"}}"#.to_vec(),
+            ..Default::default()
+        },
+        Some(crate::runtime::execution::context::SubscriptionExecution::Pull),
+    );
+    let attempt = Attempt::new(id(), 1).unwrap();
+    let merged = prep
+        .prepare(&attempt, &CancellationToken::new())
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&merged).unwrap();
+    for key in standard_credential_keys {
+        assert_eq!(parsed[key], serde_json::json!("fixture-val"));
+    }
+    assert_eq!(
+        parsed[SUBSCRIPTION_RUN_CONTEXT_KEY]["initial_after"],
+        serde_json::json!("2026-12-01T00:00:00Z")
+    );
+    assert_eq!(
+        parsed["filters"]["video_quality"],
+        serde_json::json!("best")
+    );
+    assert!(parsed.get("route").is_some());
+    assert!(parsed.get("initial_after").is_none());
+    assert!(parsed.get("head_only").is_none());
+    prep.release().await.unwrap();
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_window_five_modes_utc_freezing_cross_month_retry_and_backfill_isolation() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    // 1. Default initial_window = CurrentMonth applied on new subscription (including when video_quality is set).
+    let mut default_draft = base_draft(&node, CAPABLE_PROVIDER, "creator/default", None);
+    default_draft.config.filters.video_quality = Some(SubscriptionVideoQuality::Best);
+    let default_entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&default_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let saved_default: SubscriptionDraft =
+        serde_json::from_slice(&default_entry.draft_json).unwrap();
+    assert_eq!(
+        saved_default.config.initial_window,
+        Some(SubscriptionInitialWindow::CurrentMonth)
+    );
+    let default_key = default_entry.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let default_item = library
+        .catalog()
+        .subscription(default_key.item_id.clone())
+        .await
+        .unwrap();
+    let caps = meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/default");
+
+    // Admit on 2026-12-31T23:59:59.999Z -> freezes 2026-12-01T00:00:00Z!
+    let run_dec = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &default_item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-31T23:59:59.999Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ctx_dec = run_start_context(&run_dec);
+    assert_eq!(
+        ctx_dec[SUBSCRIPTION_RUN_CONTEXT_KEY],
+        serde_json::json!({ "initial_after": "2026-12-01T00:00:00Z" })
+    );
+    assert_eq!(
+        ctx_dec["filters"]["video_quality"],
+        serde_json::json!("best")
+    );
+
+    // Fail the run before checkpoint, reopen DB in NEXT month (2027-01-15), and retry!
+    host.management
+        .store
+        .finish_subscription(
+            &default_item,
+            &run_dec,
+            empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
+            utc_ms("2027-01-01T00:00:01Z"),
+        )
+        .await
+        .unwrap();
+
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    let library = Library::local(host.owner.clone(), SPACE);
+    let default_item = library
+        .catalog()
+        .subscription(default_key.item_id.clone())
+        .await
+        .unwrap();
+    let run_jan_retry = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &default_item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2027-01-15T12:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ctx_jan_retry = run_start_context(&run_jan_retry);
+    assert_eq!(
+        ctx_jan_retry[SUBSCRIPTION_RUN_CONTEXT_KEY],
+        serde_json::json!({ "initial_after": "2026-12-01T00:00:00Z" }),
+        "cross-month retry after restart MUST reuse frozen initial_after"
+    );
+
+    // Complete initial run and commit checkpoint -> next run is Checkpoint and omits initial_after!
+    host.management
+        .store
+        .finish_subscription(
+            &default_item,
+            &run_jan_retry,
+            empty_outcome("completed", None, Some(b"cp-head-1".to_vec())),
+            utc_ms("2027-01-15T12:01:00Z"),
+        )
+        .await
+        .unwrap();
+
+    // Schedule a backfill window -> omits initial_after/head_only and NEVER advances head checkpoint!
+    let backfill_id = id();
+    host.management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(default_key.clone()).into(),
+            window_id: backfill_id.clone(),
+            after: b"old-lo".to_vec(),
+            through: b"old-hi".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let backfill_run = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &default_item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2027-01-15T12:02:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backfill_run.window_id.as_deref(),
+        Some(backfill_id.as_str())
+    );
+    assert!(
+        run_start_context(&backfill_run)
+            .get(SUBSCRIPTION_RUN_CONTEXT_KEY)
+            .is_none()
+    );
+    host.management
+        .store
+        .finish_subscription(
+            &default_item,
+            &backfill_run,
+            empty_outcome(
+                "completed",
+                None,
+                Some(b"backfill-must-not-replace-head".to_vec()),
+            ),
+            utc_ms("2027-01-15T12:03:00Z"),
+        )
+        .await
+        .unwrap();
+    let after_backfill = host
+        .management
+        .get_subscription(default_key.clone())
+        .await
+        .unwrap();
+    let rt = after_backfill.runtime.into_option().unwrap();
+    assert_eq!(rt.checkpoint, b"cp-head-1");
+    assert!(rt.backfills.iter().all(|w| w.completed));
+
+    // Next normal run resumes from checkpoint without initial_after/head_only
+    let next_cp_run = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &default_item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2027-01-15T14:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next_cp_run.window_id.is_none());
+    assert!(
+        run_start_context(&next_cp_run)
+            .get(SUBSCRIPTION_RUN_CONTEXT_KEY)
+            .is_none()
+    );
+
+    // 2. Test remaining 4 explicit modes + Jan 1 UTC boundary
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let cases = [
+        (
+            "creator/m-jan",
+            SubscriptionInitialWindow::CurrentMonth,
+            utc_ms("2027-01-01T00:00:00.000Z"),
+            Some(serde_json::json!({ "initial_after": "2027-01-01T00:00:00Z" })),
+        ),
+        (
+            "creator/y-dec",
+            SubscriptionInitialWindow::CurrentYear,
+            utc_ms("2026-12-31T23:59:59.999Z"),
+            Some(serde_json::json!({ "initial_after": "2026-01-01T00:00:00Z" })),
+        ),
+        (
+            "creator/since",
+            SubscriptionInitialWindow::Since("2026-05-01T08:00:00+08:00".into()),
+            utc_ms("2026-12-15T00:00:00Z"),
+            Some(serde_json::json!({ "initial_after": "2026-05-01T00:00:00Z" })),
+        ),
+        (
+            "creator/head",
+            SubscriptionInitialWindow::HeadOnly,
+            utc_ms("2026-12-15T00:00:00Z"),
+            Some(serde_json::json!({ "head_only": true })),
+        ),
+        (
+            "creator/all",
+            SubscriptionInitialWindow::All,
+            utc_ms("2026-12-15T00:00:00Z"),
+            None,
+        ),
+    ];
+    for (target, window, now_ms, expected_run_ctx) in cases {
+        let mut draft = base_draft(&node, CAPABLE_PROVIDER, target, None);
+        draft.config.initial_window = Some(window);
+        let entry = host
+            .management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let item = library
+            .catalog()
+            .subscription(entry.key.into_option().unwrap().item_id)
+            .await
+            .unwrap();
+        let run = host
+            .management
+            .store
+            .admit_subscription(SPACE, &item, "v1", None, caps, now_ms)
+            .await
+            .unwrap()
+            .unwrap();
+        let ctx = run_start_context(&run);
+        assert_eq!(
+            ctx.get(SUBSCRIPTION_RUN_CONTEXT_KEY).cloned(),
+            expected_run_ctx,
+            "mismatch for target {target}"
+        );
+    }
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undeclared_plugin_omits_new_fields_and_rejects_explicit_options() {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictLegacyContext {
+        #[serde(default)]
+        filters: Option<StrictLegacyFilters>,
+        #[serde(default)]
+        skip_keys: Vec<String>,
+        #[serde(default)]
+        retry_keys: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictLegacyFilters {
+        #[serde(default)]
+        include_tags: Vec<String>,
+    }
+
+    let mut host = TestHost::open().await;
+    host.attach_stub(LEGACY_PROVIDER, "v1", None).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&capable_metadata()))
+        .await;
+    let node = host.management.store.node_id.clone();
+
+    // 1. Undeclared plugin accepts default draft (initial_window: None, video_quality: None)
+    //    and leaves initial_window == None + omits subscription_run & video_quality from context_json.
+    let mut legacy = base_draft(&node, LEGACY_PROVIDER, "creator/strict", None);
+    legacy.config.filters.include_tags = vec!["art".into()];
+    let entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&legacy).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let stored: SubscriptionDraft = serde_json::from_slice(&entry.draft_json).unwrap();
+    assert!(stored.config.initial_window.is_none());
+    let key = entry.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let run = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            None,
+            utc_ms("2026-12-15T00:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let start: Start = serde_json::from_slice(&run.start_selectors).unwrap();
+    let strict: StrictLegacyContext = serde_json::from_slice(&start.context_json)
+        .expect("legacy strict #[serde(deny_unknown_fields)] context must deserialize cleanly");
+    assert_eq!(strict.filters.unwrap().include_tags, vec!["art"]);
+    assert!(strict.skip_keys.is_empty() && strict.retry_keys.is_empty());
+
+    // 2. Explicit initial_window or video_quality rejected on undeclared plugin (create & update)
+    let mut with_window = base_draft(&node, LEGACY_PROVIDER, "creator/w", None);
+    with_window.config.initial_window = Some(SubscriptionInitialWindow::CurrentMonth);
+    assert!(matches!(
+        host.management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&with_window).unwrap(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Catalog(_) | Error::Invalid(_))
+    ));
+
+    let mut with_quality = base_draft(&node, LEGACY_PROVIDER, "creator/q", None);
+    with_quality.config.filters.video_quality = Some(SubscriptionVideoQuality::Best);
+    assert!(matches!(
+        host.management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&with_quality).unwrap(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Catalog(_) | Error::Invalid(_))
+    ));
+
+    let mut bad_update = stored.config.clone();
+    bad_update.initial_window = Some(SubscriptionInitialWindow::HeadOnly);
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&bad_update).unwrap(),
+                expected_revision: entry.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    let mut bad_quality_update = stored.config.clone();
+    bad_quality_update.filters.video_quality = Some(SubscriptionVideoQuality::Best);
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key).into(),
+                config_json: serde_json::to_vec(&bad_quality_update).unwrap(),
+                expected_revision: entry.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // 3. Target-prefix mismatch on capable plugin ("board/1" != "creator/") rejects explicit options
+    //    and does not apply default initial_window.
+    let mut non_matching = base_draft(&node, CAPABLE_PROVIDER, "board/1", None);
+    let non_matching_entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&non_matching).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let non_matching_draft: SubscriptionDraft =
+        serde_json::from_slice(&non_matching_entry.draft_json).unwrap();
+    assert!(non_matching_draft.config.initial_window.is_none());
+
+    non_matching.external_id.value = "board/2".into();
+    non_matching.config.initial_window = Some(SubscriptionInitialWindow::CurrentMonth);
+    assert!(matches!(
+        host.management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: SPACE.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&non_matching).unwrap(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Catalog(_) | Error::Invalid(_))
+    ));
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_display_name_author_username_ownership_and_cross_account_conflict_isolation() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    let alice = create_account(&host.management.store, CAPABLE_PROVIDER, "alice-remote").await;
+    let bob = create_account(&host.management.store, CAPABLE_PROVIDER, "bob-remote").await;
+
+    let make_membership = |target: &str, display_name: Option<&str>, handle: Option<&str>| {
+        p::InventoryObservation::Membership {
+            membership: p::Membership {
+                key: p::MembershipKey {
+                    target: p::TypedRef {
+                        format: p::Format {
+                            name: "fixture.creator".into(),
+                            version: 1,
+                        },
+                        key: target.into(),
+                    },
+                    plan: p::TypedRef {
+                        format: p::Format {
+                            name: "fixture.plan".into(),
+                            version: 1,
+                        },
+                        key: "vip".into(),
+                    },
+                },
+                label: "VIP Plan".into(),
+                target_display_name: display_name.map(str::to_owned),
+                target_handle: handle.map(str::to_owned),
+                paid: Some(true),
+                renews: Some(true),
+                renews_at_ms: Some(utc_ms("2027-02-01T00:00:00Z")),
+                expires_at_ms: None,
+                state: p::MembershipState::Active,
+            },
+        }
+    };
+
+    // 1. Alice configures rule and publishes creator/101 (display name + handle) and creator/102 (handle only).
+    let mut alice_cfg = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/101",
+        Some(alice.account.id.to_string()),
+    )
+    .config;
+    alice_cfg.interval_secs = 1800;
+    alice_cfg.initial_window = Some(SubscriptionInitialWindow::CurrentMonth);
+    host.management
+        .store
+        .set_inventory_rule(
+            &alice,
+            "memberships",
+            0,
+            PublicationRule {
+                workspace_id: SPACE.into(),
+                identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+                kind: SubscriptionKind::PublicIdentity,
+                mode: ReconciliationMode::Conservative,
+                enabled: true,
+                paid_only: false,
+                include_targets: BTreeSet::new(),
+                exclude_targets: BTreeSet::new(),
+                subscription: alice_cfg.clone(),
+                pull: None,
+            },
+        )
+        .await
+        .unwrap();
+    let batch_a = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch_a, p::digest(&batch_a).unwrap(), &alice, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(
+            batch_a,
+            &alice,
+            vec![
+                make_membership("creator/101", Some("Studio Aurora"), Some("aurora_art")),
+                make_membership("creator/102", None, Some("only_handle_name")),
+            ],
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_a, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory_with_metadata(batch_a, 0, Some(&meta))
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch_a, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Verify display_name & handle survive DB reopen in trove_management_inventory_attribute!
+    let root = host.close().await;
+    let host = TestHost::open_in(root).await;
+    let listed_a = host
+        .management
+        .store
+        .list_inventory(alice.account.id, "memberships", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed_a.rows.len(), 2);
+    let row101 = listed_a
+        .rows
+        .iter()
+        .find(|row| row.value.target().key == "creator/101")
+        .unwrap();
+    let row102 = listed_a
+        .rows
+        .iter()
+        .find(|row| row.value.target().key == "creator/102")
+        .unwrap();
+    assert_eq!(row101.value.display_name(), Some("Studio Aurora"));
+    assert_eq!(row101.value.target_handle(), Some("aurora_art"));
+    assert_eq!(row102.value.target_handle(), Some("only_handle_name"));
+
+    // Verify Catalog titles and InventoryAssociationMeta ownership for Alice
+    let alice_meta = host
+        .management
+        .store
+        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    assert_eq!(alice_meta.len(), 2);
+    let m101 = alice_meta
+        .iter()
+        .find(|m| m.target_key == "creator/101")
+        .unwrap();
+    assert_eq!(m101.ownership, InventoryAssociationOwnership::RuleCreated);
+    assert!(!m101.conflict);
+    assert_eq!(
+        subscription_revision_counter(m101.created_config_revision),
+        1
+    );
+    assert_eq!(m101.display_name.as_deref(), Some("Studio Aurora"));
+    assert_eq!(m101.author_username.as_deref(), Some("aurora_art"));
+
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item101 = library
+        .catalog()
+        .subscription(m101.item_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(item101.subscription.title, "Studio Aurora");
+    let m102 = alice_meta
+        .iter()
+        .find(|m| m.target_key == "creator/102")
+        .unwrap();
+    let item102 = library
+        .catalog()
+        .subscription(m102.item_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(item102.subscription.title, "only_handle_name");
+
+    // 2. Bob configures a DIFFERENT rule with scheduled pull and observes the SAME canonical creator/101!
+    let mut bob_cfg = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/101",
+        Some(bob.account.id.to_string()),
+    )
+    .config;
+    bob_cfg.interval_secs = 7200;
+    host.management
+        .store
+        .set_inventory_rule(
+            &bob,
+            "memberships",
+            0,
+            PublicationRule {
+                workspace_id: SPACE.into(),
+                identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+                kind: SubscriptionKind::PublicIdentity,
+                mode: ReconciliationMode::Mirror,
+                enabled: true,
+                paid_only: false,
+                include_targets: BTreeSet::new(),
+                exclude_targets: BTreeSet::new(),
+                subscription: bob_cfg,
+                pull: Some(ScheduledPull {
+                    interval_secs: 600,
+                    page_size: 50,
+                    route: RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    },
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let batch_b = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch_b, p::digest(&batch_b).unwrap(), &bob, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(
+            batch_b,
+            &bob,
+            vec![make_membership(
+                "creator/101",
+                Some("Impostor Name"),
+                Some("impostor_handle"),
+            )],
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_b, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory(batch_b, 0)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch_b, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Alice's Catalog config MUST remain completely untouched!
+    let item101_after = library
+        .catalog()
+        .subscription(m101.item_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(item101_after.subscription.config, alice_cfg);
+    assert_eq!(item101_after.subscription.title, "Studio Aurora");
+
+    // Bob's InventoryAssociationMeta records AccountConflict with conflicting_account_id == Alice!
+    let bob_meta = host
+        .management
+        .store
+        .list_inventory_association_meta(&bob.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    assert_eq!(bob_meta.len(), 1);
+    assert_eq!(
+        bob_meta[0].ownership,
+        InventoryAssociationOwnership::AccountConflict
+    );
+    assert!(bob_meta[0].conflict);
+    assert_eq!(
+        bob_meta[0].conflicting_account_id.as_deref(),
+        Some(alice.account.id.to_string().as_str())
+    );
+
+    // Bob's scheduled auto-pull MUST be blocked!
+    let claimed = host
+        .management
+        .store
+        .claim_inventory_pull(utc_ms("2030-01-01T00:00:00Z"))
+        .await
+        .unwrap();
+    assert!(claimed.is_none());
+    let bob_rule = host
+        .management
+        .store
+        .inventory_rule(bob.account.id, "memberships")
+        .await
+        .unwrap();
+    assert_eq!(bob_rule.last_pull.as_deref(), Some("association_conflict"));
+    assert!(bob_rule.next_pull_at_ms.is_none());
+
+    // Bob's billing review/cancellation on conflicting target MUST be rejected with Conflict!
+    let bob_terms = p::CancellationTerms {
+        membership: match make_membership("creator/101", Some("Impostor Name"), None) {
+            p::InventoryObservation::Membership { membership } => membership,
+            _ => unreachable!(),
+        },
+        effect: p::CancellationEffect::KeepAccessUntilExpiry,
+        reasons: Vec::new(),
+        provider_revision: p::digest(&"rev-1").unwrap(),
+    };
+    let preview_id = Uuid::now_v7();
+    let bob_route = RouteChoice {
+        selection: Some(route_choice::Selection::Direct(true)),
+        ..Default::default()
+    };
+    let mut bob_review = BillingReview {
+        access: bob.clone(),
+        route: bob_route,
+        receipt: CancellationReceipt {
+            preview_id,
+            account_id: bob.account.id,
+            digest: String::new(),
+            terms: bob_terms,
+            confirmed_at_ms: None,
+            state: CancellationState::Reviewed,
+            verified: None,
+        },
+        confirm: None,
+    };
+    bob_review.receipt.digest = bob_review.terms_digest().unwrap();
+    assert!(matches!(
+        host.management.store.save_billing_review(bob_review).await,
+        Err(Error::Conflict)
+    ));
+
+    // Alice's admission gets ONLY Alice's verified author_username ("aurora_art"), NEVER Bob's!
+    let caps = meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/101");
+    host.management
+        .store
+        .observe_subscription(SPACE, &item101_after, utc_ms("2026-12-15T00:00:00Z"))
+        .await
+        .unwrap();
+    let run_a = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item101_after,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T00:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ctx_a = run_start_context(&run_a);
+    assert_eq!(
+        ctx_a[SUBSCRIPTION_RUN_CONTEXT_KEY]["author_username"],
+        serde_json::json!("aurora_art")
+    );
+    assert_eq!(
+        ctx_a[SUBSCRIPTION_RUN_CONTEXT_KEY]["initial_after"],
+        serde_json::json!("2026-12-01T00:00:00Z")
+    );
+
+    // Bob removes creator/101 in Mirror mode (authoritative empty page): Bob's meta is deleted,
+    // Alice's subscription stays enabled!
+    let batch_b2 = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch_b2, p::digest(&batch_b2).unwrap(), &bob, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(batch_b2, &bob, Vec::new())
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_b2, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory(batch_b2, 1)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch_b2, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        host.management
+            .store
+            .list_inventory_association_meta(&bob.account.id.to_string(), Some("memberships"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        library
+            .catalog()
+            .subscription(m101.item_id.clone())
+            .await
+            .unwrap()
+            .subscription
+            .config
+            .enabled
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn versioned_updates_cas_replay_and_controlled_filter_rebind() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    host.attach_stub(LEGACY_PROVIDER, "v1", None).await;
+    host.management.start_scheduler(SPACE);
+    let node = host.management.store.node_id.clone();
+
+    // Create subscription (paused for seeding) with initial tags & media_kinds and seed checkpoint "cp-1"
+    let mut draft = base_draft(&node, CAPABLE_PROVIDER, "creator/rebind", None);
+    draft.config.enabled = false;
+    draft.config.filters.include_tags = vec!["Alpha".into(), "beta".into()];
+    draft.config.filters.media_kinds = vec![MediaKind::Video, MediaKind::Image];
+    let created = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(created.revision), 1);
+    let key = created.key.into_option().unwrap();
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(key.clone()).into(),
+            checkpoint: b"cp-1".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. Stale expected_revision fails with Conflict
+    let mut cfg = serde_json::from_slice::<SubscriptionDraft>(&created.draft_json)
+        .unwrap()
+        .config;
+    cfg.interval_secs = 1800;
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&cfg).unwrap(),
+                expected_revision: created.revision.wrapping_add(99),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // 2. Normalized-equivalent filters (["beta", "alpha", "ALPHA"], [Image, Video, Video]) is NOT
+    //    a filter change -> no rebind AND Catalog preserves the committed selector representation!
+    cfg.filters.include_tags = vec!["beta".into(), "alpha".into(), "ALPHA".into()];
+    cfg.filters.media_kinds = vec![MediaKind::Image, MediaKind::Video, MediaKind::Video];
+    let eq_cmd = id();
+    let rev2 = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: eq_cmd.clone(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&cfg).unwrap(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(rev2.revision), 2);
+    let rev2_draft: SubscriptionDraft = serde_json::from_slice(&rev2.draft_json).unwrap();
+    assert_eq!(rev2_draft.config.interval_secs, 1800);
+    assert_eq!(
+        rev2_draft.config.filters.include_tags,
+        vec!["Alpha".to_string(), "beta".to_string()],
+        "normalized no-op filter edit must preserve exact committed tag representation"
+    );
+    assert_eq!(
+        rev2_draft.config.filters.media_kinds,
+        vec![MediaKind::Video, MediaKind::Image],
+        "normalized no-op filter edit must preserve exact committed media_kinds order"
+    );
+    assert!(
+        host.management
+            .store
+            .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+            .await
+            .unwrap()
+            .and_then(|ext| ext.pending_filter_rebind)
+            .is_none()
+    );
+
+    // 3. Reject filter change on plugin without filter_rebind: true
+    let mut legacy_draft = base_draft(&node, LEGACY_PROVIDER, "creator/no-rebind", None);
+    legacy_draft.config.enabled = false;
+    let legacy_created = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&legacy_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let legacy_key = legacy_created.key.into_option().unwrap();
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(legacy_key.clone()).into(),
+            checkpoint: b"cp-legacy".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut legacy_changed =
+        serde_json::from_slice::<SubscriptionDraft>(&legacy_created.draft_json)
+            .unwrap()
+            .config;
+    legacy_changed.filters.include_tags = vec!["new-tag".into()];
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(legacy_key).into(),
+                config_json: serde_json::to_vec(&legacy_changed).unwrap(),
+                expected_revision: legacy_created.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // 4. Reject filter change when subscription is NOT drained (retry_keys or open backfill window)
+    let mut retry_draft = base_draft(&node, CAPABLE_PROVIDER, "creator/rebind-retry", None);
+    retry_draft.config.enabled = false;
+    retry_draft.config.filters.include_tags = vec!["alpha".into()];
+    let retry_created = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&retry_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let retry_key = retry_created.key.into_option().unwrap();
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(retry_key.clone()).into(),
+            checkpoint: b"cp-r".to_vec(),
+            retry_keys: vec!["pending-item".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut retry_changed = serde_json::from_slice::<SubscriptionDraft>(&retry_created.draft_json)
+        .unwrap()
+        .config;
+    retry_changed.filters.include_tags = vec!["gamma".into()];
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(retry_key).into(),
+                config_json: serde_json::to_vec(&retry_changed).unwrap(),
+                expected_revision: retry_created.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // Open backfill window blocks filter rebind until archived!
+    let mut rebind_cfg = rev2_draft.config.clone();
+    rebind_cfg.enabled = false;
+    rebind_cfg.filters.include_tags = vec!["alpha".into(), "gamma".into()];
+    let open_win = id();
+    host.management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: open_win.clone(),
+            after: b"a".to_vec(),
+            through: b"b".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&rebind_cfg).unwrap(),
+                expected_revision: rev2.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+    // Archive the open backfill window -> now drained!
+    host.management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: open_win,
+            after: b"a".to_vec(),
+            through: b"b".to_vec(),
+            archive: true,
+            expected_revision: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 5. Drained filter rebind succeeds, persists intent, serializes edits, blocks non-archive backfill!
+    let rebind_cmd = id();
+    let rev3 = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: rebind_cmd.clone(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&rebind_cfg).unwrap(),
+            expected_revision: rev2.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(rev3.revision), 3);
+
+    // Idempotent replay of earlier command `eq_cmd` (with caller's original reordered `cfg`)
+    // returns original rev2 receipt even after rev3!
+    let replayed_rev2 = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: eq_cmd.clone(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&cfg).unwrap(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed_rev2.revision, rev2.revision);
+    // Same command_id with different expected_revision fails with Aborted!
+    assert_eq!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: eq_cmd,
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&cfg).unwrap(),
+                expected_revision: rev2.revision,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        connectrpc::ErrorCode::Aborted
+    );
+
+    let ext = host
+        .management
+        .store
+        .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = ext.pending_filter_rebind.as_ref().unwrap();
+    assert!(pending.catalog_committed);
+    assert_eq!(pending.command_id, rebind_cmd);
+    assert_eq!(
+        pending.previous_filters.normalized(),
+        cfg.filters.normalized()
+    );
+    assert_eq!(
+        pending.next_filters.normalized(),
+        rebind_cfg.filters.normalized()
+    );
+
+    // Subsequent edits & non-archive backfills blocked until rebind settles!
+    let mut blocked_edit = rebind_cfg.clone();
+    blocked_edit.interval_secs = 900;
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&blocked_edit).unwrap(),
+                expected_revision: rev3.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        host.management
+            .put_subscription_backfill(PutSubscriptionBackfillRequest {
+                key: Some(key.clone()).into(),
+                window_id: id(),
+                after: b"x".to_vec(),
+                through: b"y".to_vec(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // Reopen without background scheduler so manual admit_subscription runs deterministically,
+    // and enable the subscription via set_subscription_enabled (preserving pending_filter_rebind).
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let enabled_entry = host
+        .management
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    blocked_edit.enabled = true;
+
+    // 6. Next Checkpoint discovery run injects previous_filters in subscription_run!
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let caps = meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/rebind");
+    let run1 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T10:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ctx1 = run_start_context(&run1);
+    assert_eq!(
+        ctx1[SUBSCRIPTION_RUN_CONTEXT_KEY]["previous_filters"]["include_tags"],
+        serde_json::json!(["Alpha", "beta"])
+    );
+    assert_eq!(
+        ctx1["filters"]["include_tags"],
+        serde_json::json!(["alpha", "gamma"])
+    );
+
+    // If run1 FAILS without settling a new checkpoint, rebind intent survives failure & DB reopen!
+    host.management
+        .store
+        .finish_subscription(
+            &item,
+            &run1,
+            empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
+            utc_ms("2026-12-15T10:01:00Z"),
+        )
+        .await
+        .unwrap();
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+
+    let run2 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T12:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        run_start_context(&run2)[SUBSCRIPTION_RUN_CONTEXT_KEY]
+            .get("previous_filters")
+            .is_some()
+    );
+
+    // 7. When run2 settles new checkpoint "cp-2", pending_filter_rebind clears and edits unblock!
+    host.management
+        .store
+        .finish_subscription(
+            &item,
+            &run2,
+            empty_outcome("completed", None, Some(b"cp-2".to_vec())),
+            utc_ms("2026-12-15T12:01:00Z"),
+        )
+        .await
+        .unwrap();
+    let settled_ext = host
+        .management
+        .store
+        .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled_ext.pending_filter_rebind.is_none());
+    assert_eq!(
+        settled_ext.committed_filters.as_ref().unwrap().normalized(),
+        rebind_cfg.filters.normalized()
+    );
+
+    // Subsequent edit succeeds now and next Checkpoint run omits previous_filters!
+    let rev_next = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&blocked_edit).unwrap(),
+            expected_revision: enabled_entry.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        subscription_revision_counter(rev_next.revision),
+        subscription_revision_counter(enabled_entry.revision) + 1
+    );
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let run3 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T14:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        run_start_context(&run3)
+            .get(SUBSCRIPTION_RUN_CONTEXT_KEY)
+            .is_none()
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_scheduling_capabilities_rpc_tracks_scheduler_route_and_ready_accounts() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+
+    let socket = host._root.path().join("mgmt.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rpc_stop = CancellationToken::new();
+    let server = tokio::spawn(rpc::serve_local(
+        host.management.clone(),
+        listener,
+        rpc_stop.clone(),
+    ));
+    let client = rpc::connect(&socket).await.unwrap();
+
+    // 1. Scheduler off -> scheduler_running == false, can_schedule == false
+    let cap0 = client
+        .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+            workspace_id: SPACE.into(),
+            provider_id: CAPABLE_PROVIDER.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!cap0.scheduler_running);
+    assert!(cap0.scheduled_workspace_id.is_none());
+    let [p0] = cap0.providers.as_slice() else {
+        panic!("expected 1 provider")
+    };
+    assert!(p0.plugin_registered);
+    assert!(!p0.provider_route_configured);
+    assert!(!p0.route_ready);
+    assert_eq!(
+        p0.route_unavailable_reason.as_deref(),
+        Some("provider_route_not_configured")
+    );
+    assert_eq!(p0.ready_account_count, 0);
+    assert!(!p0.can_schedule);
+    let parsed_meta = ProviderManifestMetadata::parse(&p0.manifest_metadata).unwrap();
+    assert_eq!(parsed_meta, meta);
+
+    // 2. Start scheduler on SPACE + configure Direct provider route + add account without credential
+    host.management.start_scheduler(SPACE);
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::SubscriptionProviderRoute(
+                    SubscriptionProviderRoute {
+                        id: id(),
+                        workspace_id: SPACE.into(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        route: Some(RouteChoice {
+                            selection: Some(route_choice::Selection::Direct(true)),
+                            ..Default::default()
+                        })
+                        .into(),
+                        inherit: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let acct_id = id();
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: acct_id.clone(),
+                        provider: CAPABLE_PROVIDER.into(),
+                        remote_id: "sched-user".into(),
+                        label: "Sched User".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let cap1 = client
+        .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+            workspace_id: SPACE.into(),
+            provider_id: CAPABLE_PROVIDER.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(cap1.scheduler_running);
+    assert_eq!(cap1.scheduled_workspace_id.as_deref(), Some(SPACE));
+    let [p1] = cap1.providers.as_slice() else {
+        panic!("expected 1 provider")
+    };
+    assert!(p1.provider_route_configured && p1.route_ready);
+    assert!(p1.route_unavailable_reason.is_none());
+    assert_eq!(p1.accounts.len(), 1);
+    assert!(!p1.accounts[0].credential_ready);
+    assert_eq!(p1.ready_account_count, 0);
+    assert!(!p1.can_schedule);
+
+    // 3. Add credential -> ready_account_count == 1, can_schedule == true!
+    host.management
+        .store
+        .put_credential(&acct_id, 0, br#"{"version":1}"#.to_vec(), &id())
+        .await
+        .unwrap();
+    let cap2 = client
+        .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+            workspace_id: SPACE.into(),
+            provider_id: CAPABLE_PROVIDER.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let [p2] = cap2.providers.as_slice() else {
+        panic!("expected 1 provider")
+    };
+    assert!(p2.accounts[0].credential_ready);
+    assert_eq!(
+        p2.accounts[0].credential_phase.as_known(),
+        Some(CredentialPhase::Ready)
+    );
+    assert_eq!(p2.ready_account_count, 1);
+    assert!(p2.can_schedule);
+
+    // 4. Querying another workspace sees scheduler_running == true for SPACE, can_schedule == false!
+    let cap_other = client
+        .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+            workspace_id: "other-workspace".into(),
+            provider_id: CAPABLE_PROVIDER.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(cap_other.scheduler_running);
+    assert_eq!(cap_other.scheduled_workspace_id.as_deref(), Some(SPACE));
+    assert!(!cap_other.providers[0].can_schedule);
+
+    drop(client);
+    rpc_stop.cancel();
+    server.await.unwrap().unwrap();
+    host.close().await;
+}
+
+fn make_membership_obs(
+    target: &str,
+    display_name: Option<&str>,
+    handle: Option<&str>,
+) -> p::InventoryObservation {
+    p::InventoryObservation::Membership {
+        membership: p::Membership {
+            key: p::MembershipKey {
+                target: p::TypedRef {
+                    format: p::Format {
+                        name: "fixture.creator".into(),
+                        version: 1,
+                    },
+                    key: target.into(),
+                },
+                plan: p::TypedRef {
+                    format: p::Format {
+                        name: "fixture.plan".into(),
+                        version: 1,
+                    },
+                    key: "vip".into(),
+                },
+            },
+            label: "VIP Plan".into(),
+            target_display_name: display_name.map(str::to_owned),
+            target_handle: handle.map(str::to_owned),
+            paid: Some(true),
+            renews: Some(true),
+            renews_at_ms: Some(utc_ms("2027-02-01T00:00:00Z")),
+            expires_at_ms: None,
+            state: p::MembershipState::Active,
+        },
+    }
+}
+
+fn make_billing_review(access: &p::AccountAccess, target: &str) -> BillingReview {
+    let terms = p::CancellationTerms {
+        membership: match make_membership_obs(target, Some("Name"), None) {
+            p::InventoryObservation::Membership { membership } => membership,
+            _ => unreachable!(),
+        },
+        effect: p::CancellationEffect::KeepAccessUntilExpiry,
+        reasons: Vec::new(),
+        provider_revision: p::digest(&("rev", target)).unwrap(),
+    };
+    let mut review = BillingReview {
+        access: access.clone(),
+        route: RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        },
+        receipt: CancellationReceipt {
+            preview_id: Uuid::now_v7(),
+            account_id: access.account.id,
+            digest: String::new(),
+            terms,
+            confirmed_at_ms: None,
+            state: CancellationState::Reviewed,
+            verified: None,
+        },
+        confirm: None,
+    };
+    review.receipt.digest = review.terms_digest().unwrap();
+    review
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_refresh_rechecks_existing_and_legacy_v17_associations_against_live_catalog() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    let alice = create_account(&host.management.store, CAPABLE_PROVIDER, "alice-move").await;
+    let bob = create_account(&host.management.store, CAPABLE_PROVIDER, "bob-move").await;
+
+    let alice_cfg = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/201",
+        Some(alice.account.id.to_string()),
+    )
+    .config;
+    host.management
+        .store
+        .set_inventory_rule(
+            &alice,
+            "memberships",
+            0,
+            PublicationRule {
+                workspace_id: SPACE.into(),
+                identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+                kind: SubscriptionKind::PublicIdentity,
+                mode: ReconciliationMode::Conservative,
+                enabled: true,
+                paid_only: false,
+                include_targets: BTreeSet::new(),
+                exclude_targets: BTreeSet::new(),
+                subscription: alice_cfg,
+                pull: Some(ScheduledPull {
+                    interval_secs: 600,
+                    page_size: 50,
+                    route: RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    },
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Publish 8 targets in a single batch (also verifying single-pass observed_target_identities).
+    let batch1 = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch1, p::digest(&batch1).unwrap(), &alice, "memberships")
+        .await
+        .unwrap();
+    let observations: Vec<_> = (201..=208)
+        .map(|n| {
+            make_membership_obs(
+                &format!("creator/{n}"),
+                Some(&format!("Creator {n}")),
+                Some(&format!("handle_{n}")),
+            )
+        })
+        .collect();
+    host.management
+        .store
+        .stage_inventory_page(batch1, &alice, observations.clone())
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch1, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory_with_metadata(batch1, 0, Some(&meta))
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch1, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let metas1 = host
+        .management
+        .store
+        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    assert_eq!(metas1.len(), 8);
+    assert!(metas1.iter().all(|m| !m.conflict));
+    let m201 = metas1
+        .iter()
+        .find(|m| m.target_key == "creator/201")
+        .unwrap();
+    assert_eq!(m201.display_name.as_deref(), Some("Creator 201"));
+    assert_eq!(m201.author_username.as_deref(), Some("handle_201"));
+
+    // Live Catalog moves creator/201 from Alice to Bob!
+    let library = Library::local(host.owner.clone(), SPACE);
+    let live201 = library
+        .catalog()
+        .subscription(m201.item_id.clone())
+        .await
+        .unwrap();
+    let mut moved_cfg = live201.subscription.config.clone();
+    moved_cfg.account_ref = Some(bob.account.id.to_string());
+    host.management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: id(),
+            key: Some(SubscriptionKey {
+                workspace_id: SPACE.into(),
+                item_id: m201.item_id.clone(),
+                ..Default::default()
+            })
+            .into(),
+            config_json: serde_json::to_vec(&moved_cfg).unwrap(),
+            expected_revision: live201.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Alice refreshes inventory (same 8 targets -> zero new pending publication rows!).
+    let batch2 = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch2, p::digest(&batch2).unwrap(), &alice, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(batch2, &alice, observations.clone())
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch2, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory_with_metadata(batch2, 1, Some(&meta))
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch2, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Existing association MUST be rechecked and marked AccountConflict with Bob!
+    let metas2 = host
+        .management
+        .store
+        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    let m201_after = metas2
+        .iter()
+        .find(|m| m.target_key == "creator/201")
+        .unwrap();
+    assert_eq!(
+        m201_after.ownership,
+        InventoryAssociationOwnership::AccountConflict
+    );
+    assert!(m201_after.conflict);
+    assert_eq!(
+        m201_after.conflicting_account_id.as_deref(),
+        Some(bob.account.id.to_string().as_str())
+    );
+    let alice_rule = host
+        .management
+        .store
+        .inventory_rule(alice.account.id, "memberships")
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_rule.last_pull.as_deref(),
+        Some("association_conflict")
+    );
+    assert!(alice_rule.next_pull_at_ms.is_none());
+    assert!(matches!(
+        host.management
+            .store
+            .save_billing_review(make_billing_review(&alice, "creator/201"))
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // Simulate a legacy v17 association lacking inventory-association-meta by deleting all meta rows.
+    record_rows::Entity::delete_many()
+        .filter(record_rows::Column::Kind.eq(KIND_INVENTORY_ASSOCIATION_META))
+        .exec(host.platform.connection())
+        .await
+        .unwrap();
+    assert!(
+        host.management
+            .store
+            .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let batch3 = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch3, p::digest(&batch3).unwrap(), &alice, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(batch3, &alice, observations)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch3, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory_with_metadata(batch3, 2, Some(&meta))
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch3, &CancellationToken::new())
+        .await
+        .unwrap();
+    let metas3 = host
+        .management
+        .store
+        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    assert_eq!(metas3.len(), 8);
+    let m201_legacy = metas3
+        .iter()
+        .find(|m| m.target_key == "creator/201")
+        .unwrap();
+    assert_eq!(
+        m201_legacy.ownership,
+        InventoryAssociationOwnership::AccountConflict
+    );
+    assert!(m201_legacy.conflict);
+    assert_eq!(
+        m201_legacy.conflicting_account_id.as_deref(),
+        Some(bob.account.id.to_string().as_str())
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_anonymous_existing_subscription_triggers_account_conflict() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    // Pre-existing anonymous Catalog subscription (account_ref = None)
+    let anon_draft = base_draft(&node, CAPABLE_PROVIDER, "creator/anon", None);
+    host.management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&anon_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let alice = create_account(&host.management.store, CAPABLE_PROVIDER, "alice-anon").await;
+    let alice_cfg = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/anon",
+        Some(alice.account.id.to_string()),
+    )
+    .config;
+    host.management
+        .store
+        .set_inventory_rule(
+            &alice,
+            "memberships",
+            0,
+            PublicationRule {
+                workspace_id: SPACE.into(),
+                identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+                kind: SubscriptionKind::PublicIdentity,
+                mode: ReconciliationMode::Conservative,
+                enabled: true,
+                paid_only: false,
+                include_targets: BTreeSet::new(),
+                exclude_targets: BTreeSet::new(),
+                subscription: alice_cfg,
+                pull: Some(ScheduledPull {
+                    interval_secs: 600,
+                    page_size: 50,
+                    route: RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    },
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let batch = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch, p::digest(&batch).unwrap(), &alice, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(
+            batch,
+            &alice,
+            vec![make_membership_obs("creator/anon", Some("Anon"), None)],
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory_with_metadata(batch, 0, Some(&meta))
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let metas = host
+        .management
+        .store
+        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    assert_eq!(metas.len(), 1);
+    assert_eq!(
+        metas[0].ownership,
+        InventoryAssociationOwnership::AccountConflict
+    );
+    assert!(metas[0].conflict);
+    assert!(metas[0].conflicting_account_id.is_none());
+    let rule = host
+        .management
+        .store
+        .inventory_rule(alice.account.id, "memberships")
+        .await
+        .unwrap();
+    assert_eq!(rule.last_pull.as_deref(), Some("association_conflict"));
+    assert!(rule.next_pull_at_ms.is_none());
+    assert!(matches!(
+        host.management
+            .store
+            .save_billing_review(make_billing_review(&alice, "creator/anon"))
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_run_filter_edits_require_scheduler_ownership_and_drained_runtime() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    let mut draft = base_draft(&node, CAPABLE_PROVIDER, "creator/first-run", None);
+    draft.config.enabled = false;
+    draft.config.filters.include_tags = vec!["alpha".into()];
+    let created = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = created.key.into_option().unwrap();
+    let mut edited = serde_json::from_slice::<SubscriptionDraft>(&created.draft_json)
+        .unwrap()
+        .config;
+    edited.filters.include_tags = vec!["beta".into()];
+
+    // 1. Non-scheduler node (scheduled_workspace == None) rejects even empty-checkpoint filter edits!
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&edited).unwrap(),
+                expected_revision: created.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // 2. Active in-flight first run on empty checkpoint rejects filter edits!
+    let mut inflight_draft = base_draft(&node, CAPABLE_PROVIDER, "creator/inflight", None);
+    inflight_draft.config.enabled = true;
+    inflight_draft.config.filters.include_tags = vec!["alpha".into()];
+    let inflight = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&inflight_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let inflight_key = inflight.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let inflight_item = library
+        .catalog()
+        .subscription(inflight_key.item_id.clone())
+        .await
+        .unwrap();
+    let caps = meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/inflight");
+    let _active_run = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &inflight_item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T10:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Start scheduler on SPACE: active run prevents re-admission while we test drain checks!
+    host.management.start_scheduler(SPACE);
+    let mut inflight_edit = serde_json::from_slice::<SubscriptionDraft>(&inflight.draft_json)
+        .unwrap()
+        .config;
+    inflight_edit.filters.include_tags = vec!["beta".into()];
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(inflight_key).into(),
+                config_json: serde_json::to_vec(&inflight_edit).unwrap(),
+                expected_revision: inflight.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // 3. Pending retry_keys on empty checkpoint rejects filter edits!
+    let mut retry_draft = base_draft(&node, CAPABLE_PROVIDER, "creator/init-retry", None);
+    retry_draft.config.enabled = false;
+    retry_draft.config.filters.include_tags = vec!["alpha".into()];
+    let retry_entry = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&retry_draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let retry_key = retry_entry.key.into_option().unwrap();
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(retry_key.clone()).into(),
+            retry_keys: vec!["k-1".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut retry_edit = serde_json::from_slice::<SubscriptionDraft>(&retry_entry.draft_json)
+        .unwrap()
+        .config;
+    retry_edit.filters.include_tags = vec!["beta".into()];
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(retry_key).into(),
+                config_json: serde_json::to_vec(&retry_edit).unwrap(),
+                expected_revision: retry_entry.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // 4. Open backfill window on empty checkpoint rejects filter edits until archived!
+    let win_id = id();
+    host.management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: win_id.clone(),
+            after: b"a".to_vec(),
+            through: b"b".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&edited).unwrap(),
+                expected_revision: created.revision,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+    host.management
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: win_id,
+            after: b"a".to_vec(),
+            through: b"b".to_vec(),
+            archive: true,
+            expected_revision: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 5. Drained empty-checkpoint subscription on authoritative scheduler node succeeds!
+    let updated = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&edited).unwrap(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(updated.revision), 2);
+    assert!(
+        host.management
+            .store
+            .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+            .await
+            .unwrap()
+            .and_then(|ext| ext.pending_filter_rebind)
+            .is_none()
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_filter_rebind_rejects_account_node_parent_and_non_tag_edits() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    host.management.start_scheduler(SPACE);
+    let node = host.management.store.node_id.clone();
+
+    let alice = create_account(&host.management.store, CAPABLE_PROVIDER, "rebind-a").await;
+    let bob = create_account(&host.management.store, CAPABLE_PROVIDER, "rebind-b").await;
+
+    let mut draft = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/scope-guard",
+        Some(alice.account.id.to_string()),
+    );
+    draft.config.enabled = false;
+    draft.config.filters.include_tags = vec!["alpha".into()];
+    let created = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = created.key.into_option().unwrap();
+    host.management
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(key.clone()).into(),
+            checkpoint: b"cp-guard".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let base_cfg = serde_json::from_slice::<SubscriptionDraft>(&created.draft_json)
+        .unwrap()
+        .config;
+
+    let mut rejected_cases: Vec<(&str, SubscriptionConfig)> = Vec::new();
+    let mut change_account = base_cfg.clone();
+    change_account.account_ref = Some(bob.account.id.to_string());
+    change_account.filters.include_tags = vec!["beta".into()];
+    rejected_cases.push(("account_ref+tag", change_account));
+
+    let mut change_node = base_cfg.clone();
+    change_node.execution_node_id = "other-node".into();
+    change_node.filters.include_tags = vec!["beta".into()];
+    rejected_cases.push(("execution_node_id+tag", change_node));
+
+    let mut change_parent = base_cfg.clone();
+    change_parent.parent_item_id = Some(id());
+    change_parent.filters.include_tags = vec!["beta".into()];
+    rejected_cases.push(("parent_item_id+tag", change_parent));
+
+    let mut change_media = base_cfg.clone();
+    change_media.filters.media_kinds = vec![MediaKind::Video];
+    rejected_cases.push(("media_kinds", change_media));
+
+    let mut change_quality = base_cfg.clone();
+    change_quality.filters.video_quality = Some(SubscriptionVideoQuality::Best);
+    rejected_cases.push(("video_quality", change_quality));
+
+    let mut change_title = base_cfg.clone();
+    change_title.filters.title_include = Some("sketch".into());
+    rejected_cases.push(("title_include", change_title));
+
+    let mut change_r18 = base_cfg.clone();
+    change_r18.filters.r18 = Some(SubscriptionRating::Only);
+    rejected_cases.push(("r18", change_r18));
+
+    let mut change_paid = base_cfg.clone();
+    change_paid.filters.paid = Some(SubscriptionPrice::PaidOnly);
+    rejected_cases.push(("paid", change_paid));
+
+    for (label, cfg) in rejected_cases {
+        let res = host
+            .management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&cfg).unwrap(),
+                expected_revision: created.revision,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(res, Err(Error::Invalid(_))),
+            "expected Error::Invalid for disallowed filter_rebind case {label}, got {res:?}"
+        );
+        assert!(
+            host.management
+                .store
+                .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+                .await
+                .unwrap()
+                .and_then(|ext| ext.pending_filter_rebind)
+                .is_none(),
+            "rejected case {label} must not persist pending_filter_rebind"
+        );
+    }
+
+    // Same-account, same-target tag-only edit succeeds!
+    let mut tag_only = base_cfg;
+    tag_only.filters.include_tags = vec!["alpha".into(), "gamma".into()];
+    tag_only.filters.exclude_tags = vec!["wip".into()];
+    let ok = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&tag_only).unwrap(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(subscription_revision_counter(ok.revision), 2);
+    assert!(
+        host.management
+            .store
+            .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+            .await
+            .unwrap()
+            .and_then(|ext| ext.pending_filter_rebind)
+            .is_some()
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let node = host.management.store.node_id.clone();
+
+    // 1. Create with HeadOnly, admit (freezing head_only = true), fail before checkpoint.
+    let mut draft = base_draft(&node, CAPABLE_PROVIDER, "creator/window-recover", None);
+    draft.config.initial_window = Some(SubscriptionInitialWindow::HeadOnly);
+    let created = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let key = created.key.into_option().unwrap();
+    let library = Library::local(host.owner.clone(), SPACE);
+    let item = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let caps =
+        meta.subscription_capabilities(SubscriptionKind::PublicIdentity, "creator/window-recover");
+    let run1 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-15T10:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run_start_context(&run1)[SUBSCRIPTION_RUN_CONTEXT_KEY],
+        serde_json::json!({ "head_only": true })
+    );
+    host.management
+        .store
+        .finish_subscription(
+            &item,
+            &run1,
+            empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
+            utc_ms("2026-12-15T10:01:00Z"),
+        )
+        .await
+        .unwrap();
+
+    // 2. Edit initial_window from HeadOnly -> CurrentMonth.
+    let mut next_cfg = item.subscription.config.clone();
+    next_cfg.initial_window = Some(SubscriptionInitialWindow::CurrentMonth);
+    let edit_cmd = id();
+    let updated = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: edit_cmd.clone(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&next_cfg).unwrap(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cleared = host
+        .management
+        .store
+        .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!cleared.initial_window_frozen && !cleared.head_only);
+
+    // Helper to simulate a crash between Catalog commit and subscription-runtime-ext update.
+    let stale_head_only = crate::store::records::SubscriptionRuntimeExt {
+        version: 1,
+        subscription_item_id: key.item_id.clone(),
+        workspace_id: SPACE.into(),
+        provider_id: CAPABLE_PROVIDER.into(),
+        initial_window_frozen: true,
+        frozen_initial_window: Some(SubscriptionInitialWindow::HeadOnly),
+        initial_after: None,
+        head_only: true,
+        committed_filters: None,
+        pending_filter_rebind: None,
+    };
+
+    // 3a. Replaying the exact update_subscription command clears the stale head_only ext!
+    let tx = host.management.store.begin().await.unwrap();
+    crate::store::records::upsert_subscription_ext_in(&tx, &stale_head_only)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let replayed = host
+        .management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: edit_cmd,
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&next_cfg).unwrap(),
+            expected_revision: created.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision, updated.revision);
+    let healed_replay = host
+        .management
+        .store
+        .read_subscription_ext(SPACE, CAPABLE_PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!healed_replay.initial_window_frozen && !healed_replay.head_only);
+
+    // 3b. Even WITHOUT replay, admit_subscription detects stale head_only vs CurrentMonth and re-resolves!
+    let tx = host.management.store.begin().await.unwrap();
+    crate::store::records::upsert_subscription_ext_in(&tx, &stale_head_only)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let item_after = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let run2 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item_after,
+            "v1",
+            None,
+            caps,
+            utc_ms("2026-12-20T12:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run_start_context(&run2)[SUBSCRIPTION_RUN_CONTEXT_KEY],
+        serde_json::json!({ "initial_after": "2026-12-01T00:00:00Z" })
+    );
+    host.management
+        .store
+        .finish_subscription(
+            &item_after,
+            &run2,
+            empty_outcome("failed", Some(connectrpc::ErrorCode::Unavailable), None),
+            utc_ms("2026-12-20T12:01:00Z"),
+        )
+        .await
+        .unwrap();
+
+    // 4. Unrelated interval_secs edit must NOT clear the frozen 2026-12-01 timestamp!
+    let mut interval_cfg = item_after.subscription.config.clone();
+    interval_cfg.interval_secs = 7200;
+    host.management
+        .update_subscription(UpdateSubscriptionRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            config_json: serde_json::to_vec(&interval_cfg).unwrap(),
+            expected_revision: item_after.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let item_jan = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .unwrap();
+    let run3 = host
+        .management
+        .store
+        .admit_subscription(
+            SPACE,
+            &item_jan,
+            "v1",
+            None,
+            caps,
+            utc_ms("2027-01-10T00:00:00Z"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run_start_context(&run3)[SUBSCRIPTION_RUN_CONTEXT_KEY],
+        serde_json::json!({ "initial_after": "2026-12-01T00:00:00Z" }),
+        "unrelated edit must preserve frozen initial_after across months"
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
+    let mut host = TestHost::open().await;
+    let multi_meta = ProviderManifestMetadata {
+        view: None,
+        diagnostics: Vec::new(),
+        subscriptions: Some(ProviderSubscriptionCapabilities {
+            targets: vec![
+                SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::PublicIdentity,
+                    target_prefix: Some("creator/".into()),
+                    initial_windows: vec![
+                        SubscriptionInitialWindowKind::CurrentMonth,
+                        SubscriptionInitialWindowKind::All,
+                    ],
+                    default_initial_window: Some(SubscriptionInitialWindowKind::CurrentMonth),
+                    video_qualities: vec![SubscriptionVideoQuality::Best],
+                    filter_rebind: false,
+                    author_username: true,
+                },
+                SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::PublicIdentity,
+                    target_prefix: Some("creator/live/".into()),
+                    initial_windows: vec![SubscriptionInitialWindowKind::HeadOnly],
+                    default_initial_window: Some(SubscriptionInitialWindowKind::HeadOnly),
+                    video_qualities: Vec::new(),
+                    filter_rebind: false,
+                    author_username: false,
+                },
+            ],
+        }),
+    };
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&multi_meta))
+        .await;
+    let node = host.management.store.node_id.clone();
+
+    let alice = create_account(&host.management.store, CAPABLE_PROVIDER, "prefix-a").await;
+    let alice_cfg = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/42",
+        Some(alice.account.id.to_string()),
+    )
+    .config;
+    host.management
+        .store
+        .set_inventory_rule(
+            &alice,
+            "memberships",
+            0,
+            PublicationRule {
+                workspace_id: SPACE.into(),
+                identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+                kind: SubscriptionKind::PublicIdentity,
+                mode: ReconciliationMode::Conservative,
+                enabled: true,
+                paid_only: false,
+                include_targets: BTreeSet::new(),
+                exclude_targets: BTreeSet::new(),
+                subscription: alice_cfg.clone(),
+                pull: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Default window resolves per concrete target prefix: creator/42 -> CurrentMonth,
+    //    creator/live/7 -> HeadOnly, board/9 -> None!
+    let batch = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch, p::digest(&batch).unwrap(), &alice, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(
+            batch,
+            &alice,
+            vec![
+                make_membership_obs("creator/42", Some("Creator 42"), None),
+                make_membership_obs("creator/live/7", Some("Live 7"), None),
+                make_membership_obs("board/9", Some("Board 9"), None),
+            ],
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch, true, None)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .apply_inventory_with_metadata(batch, 0, Some(&multi_meta))
+        .await
+        .unwrap();
+    host.management
+        .store
+        .publish_inventory(batch, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let metas = host
+        .management
+        .store
+        .list_inventory_association_meta(&alice.account.id.to_string(), Some("memberships"))
+        .await
+        .unwrap();
+    let window_for = |target: &str| {
+        let id = metas
+            .iter()
+            .find(|m| m.target_key == target)
+            .unwrap()
+            .item_id
+            .clone();
+        let owner = host.owner.clone();
+        async move {
+            Library::local(owner, SPACE)
+                .catalog()
+                .subscription(id)
+                .await
+                .unwrap()
+                .subscription
+                .config
+                .initial_window
+        }
+    };
+    assert_eq!(
+        window_for("creator/42").await,
+        Some(SubscriptionInitialWindow::CurrentMonth)
+    );
+    assert_eq!(
+        window_for("creator/live/7").await,
+        Some(SubscriptionInitialWindow::HeadOnly)
+    );
+    assert_eq!(window_for("board/9").await, None);
+
+    // 2. Explicit initial_window = CurrentMonth is rejected when a concrete target matches
+    //    creator/live/ (which only supports HeadOnly)!
+    let bob = create_account(&host.management.store, CAPABLE_PROVIDER, "prefix-b").await;
+    let mut bob_cfg = base_draft(
+        &node,
+        CAPABLE_PROVIDER,
+        "creator/live/99",
+        Some(bob.account.id.to_string()),
+    )
+    .config;
+    bob_cfg.initial_window = Some(SubscriptionInitialWindow::CurrentMonth);
+    host.management
+        .store
+        .set_inventory_rule(
+            &bob,
+            "memberships",
+            0,
+            PublicationRule {
+                workspace_id: SPACE.into(),
+                identity_namespace: format!("{CAPABLE_PROVIDER}:creator"),
+                kind: SubscriptionKind::PublicIdentity,
+                mode: ReconciliationMode::Conservative,
+                enabled: true,
+                paid_only: false,
+                include_targets: BTreeSet::new(),
+                exclude_targets: BTreeSet::new(),
+                subscription: bob_cfg,
+                pull: None,
+            },
+        )
+        .await
+        .unwrap();
+    let batch_b = Uuid::now_v7();
+    host.management
+        .store
+        .begin_inventory(batch_b, p::digest(&batch_b).unwrap(), &bob, "memberships")
+        .await
+        .unwrap();
+    host.management
+        .store
+        .stage_inventory_page(
+            batch_b,
+            &bob,
+            vec![make_membership_obs(
+                "creator/live/99",
+                Some("Live 99"),
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+    host.management
+        .store
+        .seal_inventory(batch_b, true, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.management
+            .store
+            .apply_inventory_with_metadata(batch_b, 0, Some(&multi_meta))
+            .await,
+        Err(Error::Catalog(_) | Error::Invalid(_))
+    ));
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_credential_refresh_rejects_reserved_subscription_run_before_commit() {
+    use serde_json::json;
+    use trove_browser_contract::{CredentialRefresh, rules::Declaration};
+
+    let host = TestHost::open().await;
+    let provider = "trove.reserved-fixture";
+    let account_id = id();
+    host.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            record: Some(Record {
+                value: Some(record::Value::Account(
+                    Account {
+                        id: account_id.clone(),
+                        provider: provider.into(),
+                        remote_id: "browser-reserved".into(),
+                        label: "Browser Reserved".into(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let declaration: Declaration = serde_json::from_value(json!({
+        "version": 1,
+        "provider": provider,
+        "collection": {
+            "page_scopes": [
+                {"origin": "https://reserved.example", "include_subdomains": false}
+            ],
+            "collector": {
+                "capability": "cookies_v1",
+                "parameters": {"root": "reserved.example", "names": ["session"]}
+            },
+            "fields": [
+                {
+                    "id": "cookie",
+                    "source": {"kind": "cookie_header"},
+                    "required": true,
+                    "validation": {
+                        "kind": "cookie",
+                        "required": ["session"],
+                        "allowed": ["session"],
+                        "token_values": true
+                    }
+                }
+            ]
+        },
+        "context": {
+            "initial": {"version": 1},
+            "guards": [
+                {"kind": "equals", "path": ["version"], "value": 1}
+            ],
+            "replace": [
+                {
+                    "path": [SUBSCRIPTION_RUN_CONTEXT_KEY],
+                    "value": {
+                        "kind": "object",
+                        "fields": {
+                            "cookie": {"kind": "field", "id": "cookie"}
+                        }
+                    },
+                    "if_absent": false
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    let rule_ref = declaration.rule_ref("fixture-v1").unwrap();
+    let validated = declaration.validate().unwrap();
+    let now = trove_browser_contract::unix_ms().unwrap();
+    let envelope = json!({
+        "version": 1,
+        "request_id": id(),
+        "session_id": id(),
+        "provider": provider,
+        "origin": "https://reserved.example",
+        "captured_at_ms": now,
+        "expires_at_ms": now + 60_000,
+        "rule_ref": rule_ref,
+        "materials": [
+            {"id": "cookie", "value": {"kind": "text", "value": "session=fixture-token"}}
+        ]
+    });
+    let refresh_bytes = serde_json::to_vec(&envelope).unwrap();
+    let refresh = CredentialRefresh::parse(&refresh_bytes, now).unwrap();
+    let req = RefreshBrowserCredentialRequest {
+        account_id: account_id.clone(),
+        expected_node_id: host.management.store.node_id.clone(),
+        expected_account_revision: 1,
+        expected_credential_revision: 0,
+        refresh_json: refresh_bytes,
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        host.management
+            .store
+            .refresh_browser_credential(&req, &validated, &refresh)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let binding = host
+        .management
+        .store
+        .prepare_browser_credential(&account_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        binding.credential.into_option().unwrap().phase.as_known(),
+        Some(CredentialPhase::Missing),
+        "rejected browser credential must never commit to account_private"
+    );
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_subscription_idempotent_replay_independent_of_plugin_registration() {
+    let mut host = TestHost::open().await;
+    let meta = capable_metadata();
+    let node = host.management.store.node_id.clone();
+
+    // Case A: Created WITH capable plugin attached (applies default CurrentMonth),
+    //         replayed AFTER plugin is absent (reopen without attach_stub).
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let draft_a = base_draft(&node, CAPABLE_PROVIDER, "creator/replay-a", None);
+    let cmd_a = id();
+    let created_a = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: cmd_a.clone(),
+            draft_json: serde_json::to_vec(&draft_a).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let saved_a: SubscriptionDraft = serde_json::from_slice(&created_a.draft_json).unwrap();
+    assert_eq!(
+        saved_a.config.initial_window,
+        Some(SubscriptionInitialWindow::CurrentMonth)
+    );
+
+    // Reopen WITHOUT attaching CAPABLE_PROVIDER!
+    let root = host.close().await;
+    let mut host = TestHost::open_in(root).await;
+    let replayed_a = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: cmd_a,
+            draft_json: serde_json::to_vec(&draft_a).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed_a.revision, created_a.revision);
+    assert_eq!(replayed_a.draft_json, created_a.draft_json);
+
+    // Case B: Created WITHOUT plugin attached (initial_window remains None),
+    //         replayed AFTER capable plugin declaring CurrentMonth default is attached!
+    let draft_b = base_draft(&node, CAPABLE_PROVIDER, "creator/replay-b", None);
+    let cmd_b = id();
+    let created_b = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: cmd_b.clone(),
+            draft_json: serde_json::to_vec(&draft_b).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let saved_b: SubscriptionDraft = serde_json::from_slice(&created_b.draft_json).unwrap();
+    assert_eq!(saved_b.config.initial_window, None);
+
+    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let replayed_b = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: cmd_b,
+            draft_json: serde_json::to_vec(&draft_b).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed_b.revision, created_b.revision);
+    assert_eq!(replayed_b.draft_json, created_b.draft_json);
+
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
+    let host = TestHost::open().await;
+    let account = create_account(&host.management.store, CAPABLE_PROVIDER, "acct-cancel").await;
+    let cycle = utc_ms("2027-03-01T00:00:00Z");
+
+    let r1 = InventoryAutoCancelReservation {
+        version: 1,
+        account_id: account.account.id.to_string(),
+        provider_id: CAPABLE_PROVIDER.into(),
+        remote_account_key: "acct-cancel".into(),
+        target_key: "creator/10".into(),
+        plan_key: "monthly".into(),
+        billing_cycle_at_ms: cycle,
+        credential_revision: 1,
+        subscription_item_id: None,
+        expected_config_revision: None,
+        cancellation_effect: Some("keep_access_until_expiry".into()),
+        reason_id: Some("completed".into()),
+        confirm_command_id: None,
+        state: AutoCancelState::Scheduled,
+    };
+    let mut r2 = r1.clone();
+    r2.target_key = "creator/11".into();
+    r2.state = AutoCancelState::PendingVerification;
+
+    host.management
+        .store
+        .upsert_inventory_auto_cancel(SPACE, &r1)
+        .await
+        .unwrap();
+    host.management
+        .store
+        .upsert_inventory_auto_cancel(SPACE, &r2)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        host.management
+            .store
+            .read_inventory_auto_cancel(
+                SPACE,
+                CAPABLE_PROVIDER,
+                &r1.account_id,
+                "creator/10",
+                "monthly",
+                cycle,
+            )
+            .await
+            .unwrap(),
+        Some(r1.clone())
+    );
+    assert_eq!(
+        host.management
+            .store
+            .read_inventory_auto_cancel(
+                SPACE,
+                CAPABLE_PROVIDER,
+                &r2.account_id,
+                "creator/11",
+                "monthly",
+                cycle,
+            )
+            .await
+            .unwrap(),
+        Some(r2.clone())
+    );
+
+    // Offline schema validator accepts both target-scoped keys.
+    let url = host.url.clone();
+    let root = host.close().await;
+    let offline = Store::open(&url).await.unwrap();
+    ManagementStore::check_offline(offline.connection())
+        .await
+        .unwrap();
+    offline.close().await.unwrap();
+
+    // Deleting creator/10 leaves creator/11 intact.
+    let reopened = TestHost::open_in(root).await;
+    reopened
+        .management
+        .store
+        .delete_inventory_auto_cancel(
+            SPACE,
+            CAPABLE_PROVIDER,
+            &r1.account_id,
+            "creator/10",
+            "monthly",
+            cycle,
+        )
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .management
+            .store
+            .read_inventory_auto_cancel(
+                SPACE,
+                CAPABLE_PROVIDER,
+                &r1.account_id,
+                "creator/10",
+                "monthly",
+                cycle,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .management
+            .store
+            .read_inventory_auto_cancel(
+                SPACE,
+                CAPABLE_PROVIDER,
+                &r2.account_id,
+                "creator/11",
+                "monthly",
+                cycle,
+            )
+            .await
+            .unwrap(),
+        Some(r2)
+    );
+    reopened.close().await;
+}

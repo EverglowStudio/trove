@@ -1,9 +1,16 @@
 use super::*;
 use weft_ingest::jobs::JobState;
 
-async fn seeded(h: &Harness, namespace: &str) -> (SubscriptionKey, SubscriptionConfig) {
+async fn seeded(
+    h: &Harness,
+    namespace: &str,
+    include_attachments: bool,
+) -> (SubscriptionKey, u64, SubscriptionConfig) {
     let mut draft = draft(&h.platform.identity().await.unwrap());
     draft.external_id.namespace = namespace.into();
+    if include_attachments {
+        draft.config.filters.include_attachments = Some(true);
+    }
     let entry = h
         .management
         .ensure_subscription(EnsureSubscriptionRequest {
@@ -14,6 +21,7 @@ async fn seeded(h: &Harness, namespace: &str) -> (SubscriptionKey, SubscriptionC
         })
         .await
         .unwrap();
+    let rev = entry.revision;
     let key = entry.key.into_option().unwrap();
     h.management
         .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
@@ -25,7 +33,7 @@ async fn seeded(h: &Harness, namespace: &str) -> (SubscriptionKey, SubscriptionC
         .await
         .unwrap();
     h.management.start_scheduler(SPACE);
-    (key, draft.config)
+    (key, rev, draft.config)
 }
 
 async fn preview_reassignment(h: &Harness) {
@@ -34,13 +42,15 @@ async fn preview_reassignment(h: &Harness) {
         .remove_plugin("management-fixture")
         .await
         .unwrap();
-    let (key, mut config) = seeded(h, "preview").await;
+    let (key, mut rev, mut config) = seeded(h, "preview", false).await;
     let client = rpc::connect(&h.socket).await.unwrap();
-    let set_config = async |config: &SubscriptionConfig| {
-        client
-            .update_subscription(update(&key, config))
+    let set_config = async |rev: &mut u64, config: &SubscriptionConfig| {
+        let entry = client
+            .update_subscription(update(&key, *rev, config))
             .await
-            .map(|entry| entry.into_owned())
+            .map(|entry| entry.into_owned())?;
+        *rev = entry.revision;
+        Ok::<_, connectrpc::ConnectError>(entry)
     };
     for dry_run in [false, true] {
         client
@@ -56,11 +66,11 @@ async fn preview_reassignment(h: &Harness) {
             .unwrap();
     }
     config.enabled = true;
-    set_config(&config).await.unwrap();
+    set_config(&mut rev, &config).await.unwrap();
     config.interval_secs += 1;
-    set_config(&config).await.unwrap();
+    set_config(&mut rev, &config).await.unwrap();
     config.enabled = false;
-    let paused = set_config(&config).await.unwrap();
+    let paused = set_config(&mut rev, &config).await.unwrap();
     assert!(paused.runtime.active_command_id.is_none());
     assert!(
         paused
@@ -71,7 +81,10 @@ async fn preview_reassignment(h: &Harness) {
     );
     config.execution_node_id = "peer-mac".into();
     assert_eq!(
-        set_config(&config).await.err().map(|error| error.code),
+        set_config(&mut rev, &config)
+            .await
+            .err()
+            .map(|error| error.code),
         Some(connectrpc::ErrorCode::Aborted)
     );
     assert_eq!(
@@ -104,7 +117,7 @@ async fn preview_reassignment(h: &Harness) {
         entry.runtime.backfills[1].previewed.then_some(())
     })
     .await;
-    let moved = set_config(&config).await.unwrap();
+    let moved = set_config(&mut rev, &config).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<SubscriptionDraft>(&moved.draft_json)
             .unwrap()
@@ -120,12 +133,11 @@ async fn partial_publication(
     h: &Harness,
     namespace: &str,
 ) -> (SubscriptionKey, tokio::net::UnixStream, weft_ingest::JobKey) {
-    let (key, mut config) = seeded(h, namespace).await;
+    let (key, rev, mut config) = seeded(h, namespace, true).await;
     let client = rpc::connect(&h.socket).await.unwrap();
-    config.filters.include_attachments = Some(true);
     config.enabled = true;
     client
-        .update_subscription(update(&key, &config))
+        .update_subscription(update(&key, rev, &config))
         .await
         .unwrap();
 

@@ -78,6 +78,16 @@ impl ManagementStore {
                 return Err(Error::Capacity);
             }
             verify_access(self, &tx, &review.access).await?;
+            if crate::store::records::has_association_conflict_for_target_in(
+                &tx,
+                &review.access.account.id.to_string(),
+                &review.access.provider.provider_id,
+                &review.receipt.terms.membership.key.target.key,
+            )
+            .await?
+            {
+                return Err(Error::Conflict);
+            }
             cancellation::Entity::insert(cancellation::ActiveModel {
                 id: Set(id),
                 member: Set(member),
@@ -137,6 +147,16 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             verify_access(self, &tx, &review.access).await?;
+            if crate::store::records::has_association_conflict_for_target_in(
+                &tx,
+                &review.access.account.id.to_string(),
+                &review.access.provider.provider_id,
+                &review.receipt.terms.membership.key.target.key,
+            )
+            .await?
+            {
+                return Err(Error::Conflict);
+            }
             review.confirm = Some((command_id, fingerprint));
             review.receipt.state = CancellationState::PendingVerification;
             review.receipt.confirmed_at_ms = Some(crate::external::facts::now_ms()?);

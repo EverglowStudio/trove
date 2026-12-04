@@ -1,16 +1,25 @@
 //! Account-owned rules enqueue public collection intents alongside private reconciliation.
 use super::{
-    schema::{association, publication, rule},
+    schema::{association, batch, observation, publication, rule},
     *,
 };
-use crate::{ManagementStore, store::finish};
+use crate::{
+    ManagementStore,
+    store::{
+        finish,
+        records::{self, InventoryAssociationMeta, InventoryAssociationOwnership},
+    },
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
     IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, sea_query::OnConflict,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
-use trove_core::library::catalog::{ExternalId, SubscriptionDraft};
+use trove_core::library::{
+    catalog::{ExternalId, SubscriptionDraft},
+    views::ProviderManifestMetadata,
+};
 
 pub(super) async fn read_rule(
     db: &impl ConnectionTrait,
@@ -77,9 +86,19 @@ impl ManagementStore {
             &rule,
             &access.provider.provider_id,
             "inventory-rule-validation",
+            None,
+            None,
+            None,
         )?;
         for target in rule.include_targets.iter().chain(&rule.exclude_targets) {
-            make_draft(&rule, &access.provider.provider_id, target)?;
+            make_draft(
+                &rule,
+                &access.provider.provider_id,
+                target,
+                None,
+                None,
+                None,
+            )?;
         }
         let tx = self.begin().await?;
         let result = async {
@@ -143,7 +162,24 @@ impl ManagementStore {
         cancelled: &CancellationToken,
     ) -> Result<()> {
         let batch = batch_id.to_string();
-        let mut initialized = std::collections::BTreeSet::new();
+        let batch_row = batch::Entity::find_by_id(&batch)
+            .one(&self.connection)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let batch_receipt: BatchReceipt = decode(&batch_row.receipt)?;
+        let account_id = batch_receipt.account_id.to_string();
+        let collection = batch_receipt.collection.clone();
+        let provider_id = batch_row.provider_id;
+        let rule_revision = batch_receipt.rule_revision;
+        let current_rule = read_rule(&self.connection, batch_receipt.account_id, &collection)
+            .await?
+            .map(|r| r.rule);
+        // Load all present observations for this (account, collection) ONCE per batch
+        // to avoid O(N^2) per-target database scans.
+        let observed_identities =
+            observed_target_identities(&self.connection, &account_id, &collection).await?;
+        let mut initialized = BTreeSet::new();
+        let mut verified_targets = BTreeSet::new();
         loop {
             let pending = publication::Entity::find()
                 .filter(publication::Column::BatchId.eq(&batch))
@@ -153,32 +189,75 @@ impl ManagementStore {
                 .all(&self.connection)
                 .await?;
             if pending.is_empty() {
-                return Ok(());
+                break;
             }
             for row in pending {
                 if cancelled.is_cancelled() {
                     return Err(Error::Closed);
                 }
                 let draft: SubscriptionDraft = decode(&row.draft)?;
+                let (display_name, author_username) = observed_identities
+                    .get(&draft.external_id.value)
+                    .cloned()
+                    .unwrap_or((None, None));
                 let library = self.library(&row.workspace_id)?;
                 let initialize = initialized.insert(row.workspace_id.clone());
                 // The intent and its draft are pinned by the private transaction.
                 let command =
                     p::digest(&("trove.inventory.ensure.v1", &batch, &row.target))?.to_hex();
+                let ensured_draft = draft.clone();
                 // Keep the nested Catalog command off the reconciliation task's
                 // polling stack, and join it before acknowledging this row.
-                let item = tokio::spawn(async move {
+                let (item, created) = tokio::spawn(async move {
                     let catalog = library.catalog();
                     if initialize {
                         Box::pin(catalog.initialize())
                             .await
                             .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
                     }
-                    Box::pin(catalog.ensure_subscription(command, draft))
+                    Box::pin(catalog.ensure_subscription_outcome(command, ensured_draft))
                         .await
                         .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))
                 })
                 .await??;
+                let item_account = item.subscription.config.account_ref.as_deref();
+                // Require an exact match on Some(row.account_id); anonymous (None) or
+                // another account's binding is a conflict.
+                let account_conflict = item_account != Some(row.account_id.as_str());
+                let binding_conflict = item.subscription.source_provider != provider_id
+                    || item.subscription.external_id != draft.external_id
+                    || item.subscription.config.execution_node_id != self.node_id;
+                let (ownership, conflict, conflicting_account_id) = if account_conflict {
+                    (
+                        InventoryAssociationOwnership::AccountConflict,
+                        true,
+                        item_account.map(str::to_owned),
+                    )
+                } else if binding_conflict {
+                    (InventoryAssociationOwnership::Reused, true, None)
+                } else if created {
+                    (InventoryAssociationOwnership::RuleCreated, false, None)
+                } else {
+                    (InventoryAssociationOwnership::Reused, false, None)
+                };
+                let meta = InventoryAssociationMeta {
+                    version: 1,
+                    workspace_id: row.workspace_id.clone(),
+                    provider_id: provider_id.clone(),
+                    account_id: row.account_id.clone(),
+                    collection: row.collection.clone(),
+                    rule_revision,
+                    target: row.target.clone(),
+                    target_key: draft.external_id.value.clone(),
+                    item_id: item.item_id.clone(),
+                    created_config_revision: item.revision,
+                    ownership,
+                    conflict,
+                    conflicting_account_id,
+                    display_name,
+                    author_username,
+                };
+                verified_targets.insert(row.target.clone());
                 let tx = self.begin().await?;
                 let result = async {
                     Self::lock(&tx).await?;
@@ -203,6 +282,10 @@ impl ManagementStore {
                     )
                     .exec_without_returning(&tx)
                     .await?;
+                    records::upsert_inventory_association_meta_in(&tx, &meta).await?;
+                    if conflict {
+                        stop_rule_on_conflict_in(&tx, &row.account_id, &row.collection).await?;
+                    }
                     let mut current = row.into_active_model();
                     current.finished = Set(true);
                     current.update(&tx).await?;
@@ -210,16 +293,211 @@ impl ManagementStore {
                 }
                 .await;
                 finish(tx, result).await?;
-                self.schedule_changed.notify_one();
+                if !conflict {
+                    self.schedule_changed.notify_one();
+                }
             }
         }
+
+        // Recheck every pre-existing association (including legacy v17 links without
+        // inventory-association-meta) against the live Catalog binding so account moves,
+        // anonymous bindings, node moves, or deleted items mark conflict and block pulls/cancel.
+        let existing_associations = association::Entity::find()
+            .filter(association::Column::AccountId.eq(&account_id))
+            .filter(association::Column::Collection.eq(&collection))
+            .order_by_asc(association::Column::Target)
+            .limit(MAX_INVENTORY_ROWS as u64 + 1)
+            .all(&self.connection)
+            .await?;
+        if existing_associations.len() > MAX_INVENTORY_ROWS {
+            return Err(Error::Capacity);
+        }
+        for assoc in existing_associations {
+            if verified_targets.contains(&assoc.target) {
+                continue;
+            }
+            if cancelled.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let library = self.library(&assoc.workspace_id)?;
+            let initialize = initialized.insert(assoc.workspace_id.clone());
+            let item_id = assoc.item_id.clone();
+            let live = tokio::spawn(async move {
+                let catalog = library.catalog();
+                if initialize {
+                    Box::pin(catalog.initialize())
+                        .await
+                        .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
+                }
+                match Box::pin(catalog.subscription(item_id)).await {
+                    Ok(item) => Ok(Some(item)),
+                    Err(error) if error.code == connectrpc::ErrorCode::NotFound => Ok(None),
+                    Err(error) => Err(Error::Catalog(std::sync::Arc::new(error))),
+                }
+            })
+            .await??;
+            let prior = records::read_inventory_association_meta_in(
+                &self.connection,
+                &assoc.workspace_id,
+                &provider_id,
+                &account_id,
+                &collection,
+                &assoc.target,
+            )
+            .await?;
+            let (meta_opt, conflict) = match live {
+                Some(item) => {
+                    let item_account = item.subscription.config.account_ref.as_deref();
+                    let account_conflict = item_account != Some(account_id.as_str());
+                    let binding_conflict = item.subscription.source_provider != provider_id
+                        || item.subscription.config.execution_node_id != self.node_id
+                        || current_rule.as_ref().is_some_and(|rule| {
+                            rule.workspace_id == assoc.workspace_id
+                                && (item.subscription.kind != rule.kind
+                                    || item.subscription.external_id.namespace
+                                        != rule.identity_namespace)
+                        });
+                    let target_key = item.subscription.external_id.value.clone();
+                    let (obs_name, obs_handle) = observed_identities
+                        .get(&target_key)
+                        .cloned()
+                        .unwrap_or((None, None));
+                    let (ownership, conflict, conflicting_account_id) = if account_conflict {
+                        (
+                            InventoryAssociationOwnership::AccountConflict,
+                            true,
+                            item_account.map(str::to_owned),
+                        )
+                    } else if binding_conflict {
+                        (InventoryAssociationOwnership::Reused, true, None)
+                    } else {
+                        let preserved = prior
+                            .as_ref()
+                            .map(|m| match m.ownership {
+                                InventoryAssociationOwnership::RuleCreated => {
+                                    InventoryAssociationOwnership::RuleCreated
+                                }
+                                _ => InventoryAssociationOwnership::Reused,
+                            })
+                            .unwrap_or(InventoryAssociationOwnership::Reused);
+                        (preserved, false, None)
+                    };
+                    let meta = InventoryAssociationMeta {
+                        version: 1,
+                        workspace_id: assoc.workspace_id.clone(),
+                        provider_id: provider_id.clone(),
+                        account_id: account_id.clone(),
+                        collection: collection.clone(),
+                        rule_revision: prior
+                            .as_ref()
+                            .map(|m| m.rule_revision)
+                            .unwrap_or(rule_revision),
+                        target: assoc.target.clone(),
+                        target_key,
+                        item_id: assoc.item_id.clone(),
+                        created_config_revision: prior
+                            .as_ref()
+                            .map(|m| m.created_config_revision)
+                            .unwrap_or(item.revision),
+                        ownership,
+                        conflict,
+                        conflicting_account_id,
+                        display_name: obs_name
+                            .or_else(|| prior.as_ref().and_then(|m| m.display_name.clone())),
+                        author_username: obs_handle
+                            .or_else(|| prior.as_ref().and_then(|m| m.author_username.clone())),
+                    };
+                    (Some(meta), conflict)
+                }
+                None => {
+                    let meta = prior.map(|mut existing| {
+                        existing.ownership = InventoryAssociationOwnership::Reused;
+                        existing.conflict = true;
+                        existing.conflicting_account_id = None;
+                        existing
+                    });
+                    (meta, true)
+                }
+            };
+            let tx = self.begin().await?;
+            let result = async {
+                Self::lock(&tx).await?;
+                if let Some(meta) = &meta_opt {
+                    records::upsert_inventory_association_meta_in(&tx, meta).await?;
+                }
+                if conflict {
+                    stop_rule_on_conflict_in(&tx, &account_id, &collection).await?;
+                }
+                Ok(())
+            }
+            .await;
+            finish(tx, result).await?;
+        }
+        Ok(())
     }
+}
+
+async fn stop_rule_on_conflict_in(
+    tx: &DatabaseTransaction,
+    account_id: &str,
+    collection: &str,
+) -> Result<()> {
+    if let Some(rule_row) = rule::Entity::find_by_id((account_id.to_owned(), collection.to_owned()))
+        .one(tx)
+        .await?
+    {
+        let mut rule_update = rule_row.into_active_model();
+        rule_update.next_pull_at_ms = Set(None);
+        rule_update.pull_command = Set(None);
+        rule_update.last_pull = Set(Some("association_conflict".into()));
+        rule_update.update(tx).await?;
+    }
+    Ok(())
+}
+
+struct DesiredTarget {
+    target_key: String,
+    display_name: Option<String>,
+    target_handle: Option<String>,
+}
+
+async fn observed_target_identities(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+    collection: &str,
+) -> Result<BTreeMap<String, (Option<String>, Option<String>)>> {
+    let rows = observation::Entity::find()
+        .filter(observation::Column::AccountId.eq(account_id))
+        .filter(observation::Column::Collection.eq(collection))
+        .filter(observation::Column::Present.eq(true))
+        .order_by_asc(observation::Column::Identity)
+        .limit(MAX_INVENTORY_ROWS as u64 + 1)
+        .all(db)
+        .await?;
+    if rows.len() > MAX_INVENTORY_ROWS {
+        return Err(Error::Capacity);
+    }
+    let decoded = super::attributes::observations(db, rows).await?;
+    let mut map: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    for observation in decoded.into_values() {
+        let entry = map
+            .entry(observation.value.target().key.clone())
+            .or_insert((None, None));
+        if entry.0.is_none() {
+            entry.0 = observation.value.display_name().map(str::to_owned);
+        }
+        if entry.1.is_none() {
+            entry.1 = observation.value.target_handle().map(str::to_owned);
+        }
+    }
+    Ok(map)
 }
 
 pub(super) async fn prepare_publication<'a>(
     tx: &DatabaseTransaction,
     batch: &BatchReceipt,
     provider: &str,
+    metadata: Option<&ProviderManifestMetadata>,
     observed: impl Iterator<Item = &'a p::InventoryObservation>,
 ) -> Result<()> {
     let rule = read_rule(tx, batch.account_id, &batch.collection).await?;
@@ -230,7 +508,7 @@ pub(super) async fn prepare_publication<'a>(
         return Ok(());
     };
     let owner = batch.account_id.to_string();
-    let mut desired = BTreeMap::new();
+    let mut desired: BTreeMap<String, DesiredTarget> = BTreeMap::new();
     for observation in observed {
         let target = observation.target();
         let selected = (rule.include_targets.is_empty()
@@ -245,7 +523,17 @@ pub(super) async fn prepare_publication<'a>(
                 target,
             ))?
             .to_hex();
-            desired.entry(key).or_insert(&target.key);
+            let entry = desired.entry(key).or_insert_with(|| DesiredTarget {
+                target_key: target.key.clone(),
+                display_name: None,
+                target_handle: None,
+            });
+            if entry.display_name.is_none() {
+                entry.display_name = observation.display_name().map(str::to_owned);
+            }
+            if entry.target_handle.is_none() {
+                entry.target_handle = observation.target_handle().map(str::to_owned);
+            }
         }
     }
     let previous = association::Entity::find()
@@ -259,16 +547,52 @@ pub(super) async fn prepare_publication<'a>(
     }
     let mirror = batch.complete && rule.mode == ReconciliationMode::Mirror;
     for row in previous {
-        if desired.remove(&row.target).is_none() && mirror && rule.workspace_id == row.workspace_id
-        {
+        if let Some(existing) = desired.remove(&row.target) {
+            if let Some(mut meta) = records::read_inventory_association_meta_in(
+                tx,
+                &row.workspace_id,
+                provider,
+                &owner,
+                &batch.collection,
+                &row.target,
+            )
+            .await?
+            {
+                let mut changed = false;
+                if let Some(name) = existing.display_name
+                    && meta.display_name.as_deref() != Some(name.as_str())
+                {
+                    meta.display_name = Some(name);
+                    changed = true;
+                }
+                if let Some(handle) = existing.target_handle
+                    && meta.author_username.as_deref() != Some(handle.as_str())
+                {
+                    meta.author_username = Some(handle);
+                    changed = true;
+                }
+                if changed {
+                    records::upsert_inventory_association_meta_in(tx, &meta).await?;
+                }
+            }
+        } else if mirror && rule.workspace_id == row.workspace_id {
             // Remove only the link owned by this rule. Content, the Catalog
             // intent, and other accounts' links have independent lifecycles.
             association::Entity::delete_by_id((
                 owner.clone(),
                 batch.collection.clone(),
-                row.target,
+                row.target.clone(),
             ))
             .exec(tx)
+            .await?;
+            records::delete_inventory_association_meta_in(
+                tx,
+                &row.workspace_id,
+                provider,
+                &owner,
+                &batch.collection,
+                &row.target,
+            )
             .await?;
         }
     }
@@ -288,8 +612,32 @@ pub(super) async fn prepare_publication<'a>(
             }
         }
     }
-    for (target, key) in desired {
-        let draft = make_draft(&rule, provider, key)?;
+    for (target, entry) in desired {
+        if let Some(meta) = metadata {
+            meta.validate_subscription_config(rule.kind, &entry.target_key, &rule.subscription)
+                .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;
+        } else if rule.subscription.initial_window.is_some()
+            || rule.subscription.filters.video_quality.is_some()
+        {
+            return Err(Error::Invalid(
+                "provider plugin does not declare support for requested subscription options",
+            ));
+        }
+        let default_window = if rule.subscription.initial_window.is_none() {
+            metadata
+                .and_then(|meta| meta.subscription_capabilities(rule.kind, &entry.target_key))
+                .and_then(|caps| caps.effective_default_initial_window())
+        } else {
+            None
+        };
+        let draft = make_draft(
+            &rule,
+            provider,
+            &entry.target_key,
+            entry.display_name.as_deref(),
+            entry.target_handle.as_deref(),
+            default_window,
+        )?;
         publication::Entity::insert(publication::ActiveModel {
             batch_id: Set(batch.batch_id.to_string()),
             target: Set(target),
@@ -305,17 +653,38 @@ pub(super) async fn prepare_publication<'a>(
     Ok(())
 }
 
-fn make_draft(rule: &PublicationRule, provider: &str, target: &str) -> Result<SubscriptionDraft> {
-    let draft = SubscriptionDraft {
+fn make_draft(
+    rule: &PublicationRule,
+    provider: &str,
+    target: &str,
+    display_name: Option<&str>,
+    target_handle: Option<&str>,
+    default_initial_window: Option<trove_core::library::catalog::SubscriptionInitialWindow>,
+) -> Result<SubscriptionDraft> {
+    let mut config = rule.subscription.clone();
+    if config.initial_window.is_none() {
+        config.initial_window = default_initial_window;
+    }
+    let build = |title: String| SubscriptionDraft {
         kind: rule.kind,
-        title: target.replace('/', " "),
+        title,
         external_id: ExternalId {
             namespace: rule.identity_namespace.clone(),
             value: target.into(),
         },
         source_provider: provider.into(),
-        config: rule.subscription.clone(),
+        config: config.clone(),
     };
+    for candidate in [display_name, target_handle].into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            let draft = build(trimmed.to_owned());
+            if draft.validate().is_ok() {
+                return Ok(draft);
+            }
+        }
+    }
+    let draft = build(target.replace('/', " "));
     draft
         .validate()
         .map_err(|error| Error::Catalog(std::sync::Arc::new(error)))?;

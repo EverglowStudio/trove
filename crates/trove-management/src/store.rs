@@ -12,6 +12,7 @@ mod named_uuid;
 mod operations;
 mod private_admin;
 mod private_pull;
+pub(crate) mod records;
 mod schema;
 mod session;
 pub(crate) mod subscriptions;
@@ -25,7 +26,9 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
-pub(crate) use validate::{decode, encode, json_context, known_fields, node_id, text, uuid};
+pub(crate) use validate::{
+    credential_context, decode, encode, json_context, known_fields, node_id, text, uuid,
+};
 use weft_account_private::*;
 use weft_ingest::jobs::JobBudget;
 use weft_storage::ledger;

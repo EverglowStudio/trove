@@ -82,7 +82,7 @@ impl ManagementStore {
             }
             let payload =
                 declaration.apply_context(previous, refresh, trove_browser_contract::unix_ms()?)?;
-            json_context(&payload)?;
+            credential_context(&payload)?;
             let receipt = private_write_in(
                 &tx,
                 &PrivateWrite {

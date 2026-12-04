@@ -126,18 +126,20 @@ async fn settle(
 }
 
 async fn due(h: &Harness, sub: &SubscriptionKey) {
-    let entry = h.management.get_subscription(sub.clone()).await.unwrap();
+    let mut entry = h.management.get_subscription(sub.clone()).await.unwrap();
     let mut config: SubscriptionConfig =
         serde_json::from_slice::<SubscriptionDraft>(&entry.draft_json)
             .unwrap()
             .config;
     for enabled in [false, true] {
         config.enabled = enabled;
-        h.management
+        entry = h
+            .management
             .update_subscription(UpdateSubscriptionRequest {
                 key: Some(sub.clone()).into(),
                 command_id: id(),
                 config_json: serde_json::to_vec(&config).unwrap(),
+                expected_revision: entry.revision,
                 ..Default::default()
             })
             .await

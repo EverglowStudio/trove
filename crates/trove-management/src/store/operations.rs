@@ -128,6 +128,70 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn scheduling_accounts_and_routes(
+        &self,
+        workspace: Option<&str>,
+        provider_filter: Option<&str>,
+    ) -> Result<(
+        Vec<SchedulingAccountStatus>,
+        std::collections::BTreeMap<String, Option<RouteChoice>>,
+    )> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let mut account_query = rows::Entity::find()
+                .filter(rows::Column::Kind.eq("account"))
+                .order_by_asc(rows::Column::Id);
+            if let Some(provider) = provider_filter {
+                account_query = account_query.filter(rows::Column::Provider.eq(provider));
+            }
+            let account_rows = account_query.all(&tx).await?;
+            let mut accounts = Vec::with_capacity(account_rows.len());
+            for row in account_rows {
+                let record = from_row(row)?;
+                let Some(record::Value::Account(account)) = record.value else {
+                    return Err(Error::Schema);
+                };
+                let status = self.credential_state_in(&tx, &account.id).await?;
+                accounts.push(SchedulingAccountStatus {
+                    account_id: account.id,
+                    provider: account.provider,
+                    remote_id: account.remote_id,
+                    label: account.label,
+                    enabled: account.enabled,
+                    credential_ready: status.present,
+                    credential_phase: status.phase,
+                    ..Default::default()
+                });
+            }
+            let mut routes = std::collections::BTreeMap::new();
+            if let Some(workspace) = workspace {
+                let mut route_query = rows::Entity::find()
+                    .filter(rows::Column::Kind.eq("subscription-provider-route"))
+                    .filter(rows::Column::Workspace.eq(workspace))
+                    .order_by_asc(rows::Column::Provider);
+                if let Some(provider) = provider_filter {
+                    route_query = route_query.filter(rows::Column::Provider.eq(provider));
+                }
+                for row in route_query.all(&tx).await? {
+                    let record = from_row(row)?;
+                    let Some(record::Value::SubscriptionProviderRoute(route)) = record.value else {
+                        return Err(Error::Schema);
+                    };
+                    let choice = if route.inherit {
+                        None
+                    } else {
+                        route.route.into_option()
+                    };
+                    routes.insert(route.provider, choice);
+                }
+            }
+            Ok((accounts, routes))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn log_provider_ids(&self, ids: Vec<String>) -> Result<Vec<String>> {
         let query = Query::select()
             .distinct()

@@ -45,6 +45,10 @@ pub enum MembershipState {
 pub struct Membership {
     pub key: MembershipKey,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_handle: Option<String>,
     pub paid: Option<bool>,
     pub renews: Option<bool>,
     pub renews_at_ms: Option<i64>,
@@ -55,8 +59,15 @@ pub struct Membership {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InventoryObservation {
-    Follow { target: TypedRef, label: String },
-    Membership { membership: Membership },
+    Follow {
+        target: TypedRef,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_handle: Option<String>,
+    },
+    Membership {
+        membership: Membership,
+    },
 }
 
 impl InventoryObservation {
@@ -71,6 +82,28 @@ impl InventoryObservation {
         match self {
             Self::Follow { target, .. } => target,
             Self::Membership { membership } => &membership.key.target,
+        }
+    }
+
+    pub fn display_name(&self) -> Option<&str> {
+        match self {
+            Self::Follow { label, .. } => (!label.is_empty()).then_some(label.as_str()),
+            Self::Membership { membership } => membership
+                .target_display_name
+                .as_deref()
+                .filter(|value| !value.is_empty()),
+        }
+    }
+
+    pub fn target_handle(&self) -> Option<&str> {
+        match self {
+            Self::Follow { target_handle, .. } => {
+                target_handle.as_deref().filter(|value| !value.is_empty())
+            }
+            Self::Membership { membership } => membership
+                .target_handle
+                .as_deref()
+                .filter(|value| !value.is_empty()),
         }
     }
 }
@@ -195,6 +228,12 @@ fn membership_key(key: &MembershipKey, spec: &CapabilitySpec) -> Result<()> {
 fn membership(value: &Membership, spec: &CapabilitySpec) -> Result<()> {
     membership_key(&value.key, spec)?;
     validate::text(&value.label, 512, "membership label")?;
+    if let Some(name) = &value.target_display_name {
+        validate::text(name, 512, "target display name")?;
+    }
+    if let Some(handle) = &value.target_handle {
+        validate::text(handle, 256, "target handle")?;
+    }
     if value.renews_at_ms.is_some_and(|time| time <= 0)
         || value.expires_at_ms.is_some_and(|time| time <= 0)
     {
@@ -208,10 +247,18 @@ pub fn validate_inventory_observation(
     spec: &CapabilitySpec,
 ) -> Result<()> {
     match value {
-        InventoryObservation::Follow { target, label } => {
+        InventoryObservation::Follow {
+            target,
+            label,
+            target_handle,
+        } => {
             validate::reference(target)?;
             validate::declared(&target.format, spec)?;
-            validate::text(label, 512, "target label")
+            validate::text(label, 512, "target label")?;
+            if let Some(handle) = target_handle {
+                validate::text(handle, 256, "target handle")?;
+            }
+            Ok(())
         }
         InventoryObservation::Membership { membership: value } => membership(value, spec),
     }
@@ -364,4 +411,106 @@ pub(crate) fn response(
         _ => return Err(Error::Mismatch("inventory response method")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Format, TypedRef};
+
+    fn test_spec() -> CapabilitySpec {
+        CapabilitySpec::AccountInventory {
+            version: 1,
+            collections: vec![InventoryCollection {
+                id: "memberships".into(),
+                mode: InventoryMode::Remote,
+            }],
+            formats: vec![
+                Format {
+                    name: "fixture.creator".into(),
+                    version: 1,
+                },
+                Format {
+                    name: "fixture.plan".into(),
+                    version: 1,
+                },
+            ],
+            cancellation: false,
+        }
+    }
+
+    fn typed_ref(format: &str, key: &str) -> TypedRef {
+        TypedRef {
+            format: Format {
+                name: format.into(),
+                version: 1,
+            },
+            key: key.into(),
+        }
+    }
+
+    #[test]
+    fn observation_display_name_and_handle_round_trip_and_validate() {
+        let spec = test_spec();
+        let membership_obs = InventoryObservation::Membership {
+            membership: Membership {
+                key: MembershipKey {
+                    target: typed_ref("fixture.creator", "creator/42"),
+                    plan: typed_ref("fixture.plan", "tier-a"),
+                },
+                label: "Tier A".into(),
+                target_display_name: Some("Studio Aurora".into()),
+                target_handle: Some("aurora_art".into()),
+                paid: Some(true),
+                renews: Some(true),
+                renews_at_ms: Some(2_000_000_000_000),
+                expires_at_ms: None,
+                state: MembershipState::Active,
+            },
+        };
+        validate_inventory_observation(&membership_obs, &spec).unwrap();
+        assert_eq!(membership_obs.display_name(), Some("Studio Aurora"));
+        assert_eq!(membership_obs.target_handle(), Some("aurora_art"));
+        let json = serde_json::to_string(&membership_obs).unwrap();
+        assert!(json.contains("\"target_display_name\":\"Studio Aurora\""));
+        assert!(json.contains("\"target_handle\":\"aurora_art\""));
+        let decoded: InventoryObservation = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, membership_obs);
+
+        let minimal_follow = InventoryObservation::Follow {
+            target: typed_ref("fixture.creator", "creator/43"),
+            label: "Creator 43".into(),
+            target_handle: None,
+        };
+        validate_inventory_observation(&minimal_follow, &spec).unwrap();
+        assert_eq!(minimal_follow.display_name(), Some("Creator 43"));
+        assert_eq!(minimal_follow.target_handle(), None);
+        let follow_json = serde_json::to_string(&minimal_follow).unwrap();
+        assert!(!follow_json.contains("target_handle"));
+
+        let oversized_handle = InventoryObservation::Follow {
+            target: typed_ref("fixture.creator", "creator/44"),
+            label: "Creator 44".into(),
+            target_handle: Some("x".repeat(257)),
+        };
+        assert!(validate_inventory_observation(&oversized_handle, &spec).is_err());
+
+        let oversized_name = InventoryObservation::Membership {
+            membership: Membership {
+                key: MembershipKey {
+                    target: typed_ref("fixture.creator", "creator/45"),
+                    plan: typed_ref("fixture.plan", "tier-b"),
+                },
+                label: "Tier B".into(),
+                target_display_name: Some("n".repeat(513)),
+                target_handle: None,
+                paid: Some(false),
+                renews: Some(false),
+                renews_at_ms: None,
+                expires_at_ms: None,
+                state: MembershipState::Ended,
+            },
+        };
+        assert!(validate_inventory_observation(&oversized_name, &spec).is_err());
+    }
 }

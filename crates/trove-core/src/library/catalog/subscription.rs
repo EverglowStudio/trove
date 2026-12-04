@@ -2,8 +2,10 @@
 mod commands;
 mod config;
 pub use config::{
-    IncludeTagMode, SubscriptionConfig, SubscriptionFilters, SubscriptionPrice, SubscriptionRating,
-    SubscriptionRoute, TagMatch,
+    IncludeTagMode, ResolvedInitialWindow, SUBSCRIPTION_RUN_CONTEXT_KEY, SubscriptionConfig,
+    SubscriptionFilters, SubscriptionInitialWindow, SubscriptionInitialWindowKind,
+    SubscriptionPrice, SubscriptionRating, SubscriptionRoute, SubscriptionRunContext,
+    SubscriptionVideoQuality, TagMatch, canonical_rfc3339_utc,
 };
 
 use super::{facts::SOURCE_PROVIDER, *};
@@ -14,8 +16,43 @@ use weft_core::items::{ItemPropertyMutation, ItemPropertyPathSegment, ItemProper
 
 pub const SUBSCRIPTION_TYPE: &str = "trove:subscription";
 pub const SUBSCRIPTION_CONFIG_PROPERTY: &str = "trove:subscription_config";
+pub const SUBSCRIPTION_REVISION_PROPERTY: &str = "trove:subscription_revision";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+const REVISION_HASH_BITS: u32 = 40;
+const REVISION_HASH_MASK: u64 = (1u64 << REVISION_HASH_BITS) - 1;
+const MAX_SUBSCRIPTION_REVISION_COUNTER: u64 = (1u64 << (64 - REVISION_HASH_BITS)) - 1;
+
+pub(super) const fn default_revision_counter() -> u64 {
+    1
+}
+
+/// Extract the monotonic edit counter encoded in the high bits of a CAS revision.
+pub const fn subscription_revision_counter(revision: u64) -> u64 {
+    revision >> REVISION_HASH_BITS
+}
+
+/// Derive a deterministic CAS revision from `(monotonic_counter, merged_config)` so
+/// concurrent disconnected CRDT merges never collide with pre-merge revision tokens.
+pub fn subscription_cas_revision(
+    counter: u64,
+    config: &SubscriptionConfig,
+) -> Result<u64, ConnectError> {
+    if !(1..=MAX_SUBSCRIPTION_REVISION_COUNTER).contains(&counter) {
+        return Err(ConnectError::resource_exhausted(
+            "subscription revision overflow",
+        ));
+    }
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, &("trove:subscription:cas-v1", counter, config))
+        .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    let fingerprint = u64::from_le_bytes(bytes) & REVISION_HASH_MASK;
+    Ok((counter << REVISION_HASH_BITS) | fingerprint)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionKind {
     PublicIdentity,
@@ -39,17 +76,26 @@ impl SubscriptionDraft {
         self.properties().map(drop)
     }
 
-    fn properties(&self) -> Result<ItemProperties, ConnectError> {
+    fn validate_fields(&self) -> Result<(), ConnectError> {
         identifier(&self.external_id.namespace, 1024, "external ID namespace")?;
         identifier(&self.external_id.value, 2048, "external ID value")?;
+        let _ = self.external_id.key()?;
         component(&self.source_provider, b"-_.", "source provider")?;
-        self.config.validate()?;
+        self.config.validate()
+    }
+
+    fn properties(&self) -> Result<ItemProperties, ConnectError> {
+        self.validate_fields()?;
         let config = serde_json::to_value(&self.config)
             .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
         let properties = [
             (EXTERNAL_ID_PROPERTY.into(), self.external_id.key()?.into()),
             (SOURCE_PROVIDER.into(), self.source_provider.clone().into()),
             (SUBSCRIPTION_CONFIG_PROPERTY.into(), config),
+            (
+                SUBSCRIPTION_REVISION_PROPERTY.into(),
+                default_revision_counter().into(),
+            ),
         ]
         .into();
         check_size(&properties)?;
@@ -61,6 +107,8 @@ impl SubscriptionDraft {
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionItem {
     pub item_id: String,
+    #[serde(default)]
+    pub revision: u64,
     pub subscription: SubscriptionDraft,
 }
 
@@ -111,6 +159,13 @@ fn decode(item: &Item) -> Result<SubscriptionItem, ConnectError> {
         .properties
         .get(SUBSCRIPTION_CONFIG_PROPERTY)
         .ok_or_else(invalid)?;
+    let counter = match item.properties.get(SUBSCRIPTION_REVISION_PROPERTY) {
+        None => default_revision_counter(),
+        Some(value) => value
+            .as_u64()
+            .filter(|&revision| (1..=MAX_SUBSCRIPTION_REVISION_COUNTER).contains(&revision))
+            .ok_or_else(invalid)?,
+    };
     let subscription = SubscriptionDraft {
         kind: kind(item)?,
         title: item.summary.title.clone(),
@@ -118,9 +173,14 @@ fn decode(item: &Item) -> Result<SubscriptionItem, ConnectError> {
         source_provider: source_provider.to_owned(),
         config: serde_json::from_value(config.clone()).map_err(|_| invalid())?,
     };
-    subscription.properties().map_err(|_| invalid())?;
+    // Validate field invariants against the already-checked stored property map
+    // without synthesizing an extra revision property on legacy v17 items.
+    subscription.validate_fields().map_err(|_| invalid())?;
+    let revision =
+        subscription_cas_revision(counter, &subscription.config).map_err(|_| invalid())?;
     Ok(SubscriptionItem {
         item_id: item.summary.id.clone(),
+        revision,
         subscription,
     })
 }
@@ -133,11 +193,11 @@ fn config_fields(value: &Value) -> Result<&Map<String, Value>, ConnectError> {
 
 /// Each top-level field has its own register in the same mergeable map on every replica.
 /// Filters and route choices are each replaced as a complete public value.
-fn config_edits(
+fn config_edits_split(
     item: ItemRef,
     previous: Option<&Map<String, Value>>,
     fields: &Map<String, Value>,
-) -> Vec<ItemMutation> {
+) -> (Vec<ItemMutation>, Vec<ItemMutation>) {
     let path = vec![ItemPropertyPathSegment::Key(
         SUBSCRIPTION_CONFIG_PROPERTY.into(),
     )];
@@ -176,15 +236,26 @@ fn config_edits(
             growing.push(set);
         }
     }
+    let wrap = |list: Vec<ItemPropertyMutation>| {
+        list.into_iter()
+            .map(|edit| ItemMutation::EditProperties {
+                item: item.clone(),
+                mutations: vec![edit],
+            })
+            .collect()
+    };
     // Each edit has its own path/operand budget, all in the same Item command.
+    (wrap(edits), wrap(growing))
+}
+
+fn config_edits(
+    item: ItemRef,
+    previous: Option<&Map<String, Value>>,
+    fields: &Map<String, Value>,
+) -> Vec<ItemMutation> {
+    let (mut edits, growing) = config_edits_split(item, previous, fields);
+    edits.extend(growing);
     edits
-        .into_iter()
-        .chain(growing)
-        .map(|edit| ItemMutation::EditProperties {
-            item: item.clone(),
-            mutations: vec![edit],
-        })
-        .collect()
 }
 
 impl Catalog<'_> {
@@ -197,8 +268,49 @@ impl Catalog<'_> {
         command_id: String,
         draft: SubscriptionDraft,
     ) -> Result<SubscriptionItem, ConnectError> {
+        self.ensure_subscription_outcome(command_id, draft)
+            .await
+            .map(|(item, _)| item)
+    }
+
+    /// Same as `ensure_subscription`, additionally returning whether this command
+    /// created/bound the subscription (`true`) or reused an existing subscription (`false`).
+    pub async fn ensure_subscription_outcome(
+        &self,
+        command_id: String,
+        draft: SubscriptionDraft,
+    ) -> Result<(SubscriptionItem, bool), ConnectError> {
         let intent = self.subscription_intent(&command_id, "trove:subscription:ensure", &draft)?;
-        self.subscription_command(intent, || self.prepare_binding(&draft))
+        self.subscription_command_outcome(intent, || self.prepare_binding(&draft))
+            .await
+    }
+
+    /// Look up an already-committed `ensure_subscription` receipt by the caller's
+    /// raw request payload, independent of dynamic plugin defaults.
+    pub async fn subscription_ensure_receipt(
+        &self,
+        command_id: &str,
+        requested: &SubscriptionDraft,
+    ) -> Result<Option<SubscriptionItem>, ConnectError> {
+        let intent =
+            self.subscription_intent(command_id, "trove:subscription:ensure", requested)?;
+        Ok(self
+            .subscription_receipt_outcome(&intent)
+            .await?
+            .map(|(item, _)| item))
+    }
+
+    /// Ensure a subscription whose idempotency digest binds `requested` while a
+    /// fresh creation applies `resolved` (e.g., manifest default `initial_window`).
+    pub async fn ensure_subscription_with_defaults(
+        &self,
+        command_id: String,
+        requested: &SubscriptionDraft,
+        resolved: SubscriptionDraft,
+    ) -> Result<SubscriptionItem, ConnectError> {
+        let intent =
+            self.subscription_intent(&command_id, "trove:subscription:ensure", requested)?;
+        self.subscription_command(intent, || self.prepare_binding(&resolved))
             .await
     }
 
@@ -256,7 +368,13 @@ impl Catalog<'_> {
                     file: None,
                 }];
                 mutations.extend(fields);
-                Ok(SubscriptionWrite::new(item, draft.clone(), mutations))
+                Ok(SubscriptionWrite::new(
+                    item,
+                    subscription_cas_revision(default_revision_counter(), &draft.config)?,
+                    true,
+                    draft.clone(),
+                    mutations,
+                ))
             }
             [entry] => {
                 let mut item = self.get(entry.item.id.clone()).await?;
@@ -277,15 +395,22 @@ impl Catalog<'_> {
                     ));
                 }
                 if has_type(&item, SUBSCRIPTION_TYPE) {
-                    return Ok(SubscriptionWrite::existing(decode(&item)?, Vec::new()));
+                    return Ok(SubscriptionWrite::existing(
+                        decode(&item)?,
+                        false,
+                        Vec::new(),
+                    ));
                 }
                 let id = &item.summary.id;
                 let provider = properties[SOURCE_PROVIDER].clone();
                 let config = properties[SUBSCRIPTION_CONFIG_PROPERTY].clone();
+                let revision = Value::from(default_revision_counter());
                 item.properties
                     .insert(SOURCE_PROVIDER.into(), provider.clone());
                 item.properties
                     .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), config.clone());
+                item.properties
+                    .insert(SUBSCRIPTION_REVISION_PROPERTY.into(), revision.clone());
                 item.summary.types.push(SUBSCRIPTION_TYPE.into());
                 let item_ref = ItemRef::Id(id.clone());
                 let mut mutations = vec![
@@ -298,9 +423,14 @@ impl Catalog<'_> {
                         key: SOURCE_PROVIDER.into(),
                         value: Some(provider),
                     },
+                    ItemMutation::SetProperty {
+                        item: item_ref.clone(),
+                        key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+                        value: Some(revision),
+                    },
                 ];
                 mutations.extend(config_edits(item_ref, None, config_fields(&config)?));
-                Ok(SubscriptionWrite::existing(decode(&item)?, mutations))
+                Ok(SubscriptionWrite::existing(decode(&item)?, true, mutations))
             }
             _ => Err(ConnectError::failed_precondition(
                 "ambiguous external subscription identity",
@@ -312,18 +442,43 @@ impl Catalog<'_> {
         decode(&self.get(item_id).await?)
     }
 
-    /// Apply the fields that changed on this replica. Moving an assignment requires
-    /// a paused Item and permission from the workspace scheduler after its run drains.
+    /// Apply the fields that changed on this replica with atomic revision CAS.
+    /// Moving an assignment requires a paused Item and permission from the
+    /// workspace scheduler after its run drains.
     pub async fn update_subscription(
         &self,
         command_id: String,
         item_id: String,
+        expected_revision: u64,
         config: SubscriptionConfig,
         allow_reassignment: bool,
     ) -> Result<SubscriptionItem, ConnectError> {
-        let intent = self.update_intent(&command_id, &item_id, &config)?;
+        self.update_subscription_with_intent(
+            command_id,
+            item_id,
+            expected_revision,
+            &config,
+            config.clone(),
+            allow_reassignment,
+        )
+        .await
+    }
+
+    /// Apply `effective` config while binding the idempotency digest to `requested`
+    /// (for example, preserving canonical committed filter representation on no-op
+    /// filter reorderings).
+    pub async fn update_subscription_with_intent(
+        &self,
+        command_id: String,
+        item_id: String,
+        expected_revision: u64,
+        requested: &SubscriptionConfig,
+        effective: SubscriptionConfig,
+        allow_reassignment: bool,
+    ) -> Result<SubscriptionItem, ConnectError> {
+        let intent = self.update_intent(&command_id, &item_id, expected_revision, requested)?;
         self.subscription_command(intent, || {
-            self.prepare_config(&item_id, &config, allow_reassignment)
+            self.prepare_config(&item_id, expected_revision, &effective, allow_reassignment)
         })
         .await
     }
@@ -341,11 +496,27 @@ impl Catalog<'_> {
             &(&item_id, enabled),
         )?;
         self.subscription_command(intent, || async {
-            let mut item = self.subscription(item_id.clone()).await?;
+            let mut raw = self.get(item_id.clone()).await?;
+            let mut item = decode(&raw)?;
             let mut mutations = Vec::new();
             if item.subscription.config.enabled != enabled {
+                let next_counter = subscription_revision_counter(item.revision)
+                    .checked_add(1)
+                    .filter(|&c| c <= MAX_SUBSCRIPTION_REVISION_COUNTER)
+                    .ok_or_else(|| {
+                        ConnectError::resource_exhausted("subscription revision overflow")
+                    })?;
                 item.subscription.config.enabled = enabled;
-                item.subscription.validate()?;
+                item.revision = subscription_cas_revision(next_counter, &item.subscription.config)?;
+                item.subscription.validate_fields()?;
+                let value = serde_json::to_value(&item.subscription.config).map_err(|_| {
+                    ConnectError::invalid_argument("invalid subscription configuration")
+                })?;
+                raw.properties
+                    .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), value);
+                raw.properties
+                    .insert(SUBSCRIPTION_REVISION_PROPERTY.into(), next_counter.into());
+                check_size(&raw.properties)?;
                 mutations.push(ItemMutation::EditProperties {
                     item: ItemRef::Id(item_id.clone()),
                     mutations: vec![ItemPropertyMutation::MapSet {
@@ -356,8 +527,13 @@ impl Catalog<'_> {
                         value: ItemPropertyValue::Atomic(enabled.into()),
                     }],
                 });
+                mutations.push(ItemMutation::SetProperty {
+                    item: ItemRef::Id(item_id.clone()),
+                    key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+                    value: Some(next_counter.into()),
+                });
             }
-            Ok(SubscriptionWrite::existing(item, mutations))
+            Ok(SubscriptionWrite::existing(item, false, mutations))
         })
         .await
     }
@@ -365,15 +541,21 @@ impl Catalog<'_> {
     async fn prepare_config(
         &self,
         item_id: &str,
+        expected_revision: u64,
         config: &SubscriptionConfig,
         allow_reassignment: bool,
     ) -> Result<SubscriptionWrite, ConnectError> {
         config.validate()?;
         let mut item = self.get(item_id.to_owned()).await?;
         let mut current = decode(&item)?;
+        if current.revision != expected_revision {
+            return Err(ConnectError::aborted(
+                "subscription config revision conflict",
+            ));
+        }
         let previous = &current.subscription.config;
         if previous == config {
-            return Ok(SubscriptionWrite::existing(current, Vec::new()));
+            return Ok(SubscriptionWrite::existing(current, false, Vec::new()));
         }
         if previous.execution_node_id != config.execution_node_id {
             if !allow_reassignment {
@@ -387,20 +569,34 @@ impl Catalog<'_> {
                 ));
             }
         }
+        let next_counter = subscription_revision_counter(current.revision)
+            .checked_add(1)
+            .filter(|&c| c <= MAX_SUBSCRIPTION_REVISION_COUNTER)
+            .ok_or_else(|| ConnectError::resource_exhausted("subscription revision overflow"))?;
+        let next_revision = subscription_cas_revision(next_counter, config)?;
         let before = serde_json::to_value(previous)
             .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
         let value = serde_json::to_value(config)
             .map_err(|_| ConnectError::invalid_argument("invalid subscription configuration"))?;
-        let changes = config_edits(
+        let (mut changes, growing) = config_edits_split(
             ItemRef::Id(item_id.into()),
             Some(config_fields(&before)?),
             config_fields(&value)?,
         );
+        changes.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(item_id.into()),
+            key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+            value: Some(next_counter.into()),
+        });
+        changes.extend(growing);
         item.properties
             .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), value);
+        item.properties
+            .insert(SUBSCRIPTION_REVISION_PROPERTY.into(), next_counter.into());
         check_size(&item.properties)?;
+        current.revision = next_revision;
         current.subscription.config = config.clone();
-        Ok(SubscriptionWrite::existing(current, changes))
+        Ok(SubscriptionWrite::existing(current, false, changes))
     }
 
     pub async fn subscriptions(&self, after: String, limit: u32) -> Result<ItemList, ConnectError> {

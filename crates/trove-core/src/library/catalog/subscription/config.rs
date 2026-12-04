@@ -1,6 +1,12 @@
 use super::super::{facts::MediaKind, nonempty};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 use weft_core::{ConnectError, items::MAX_ITEM_PROPERTIES_BYTES};
+
+/// Reserved top-level key in provider `context_json` for host-injected
+/// subscription run selectors. Account credentials must never use this key.
+pub const SUBSCRIPTION_RUN_CONTEXT_KEY: &str = "subscription_run";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +40,13 @@ pub enum SubscriptionPrice {
     PaidOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionVideoQuality {
+    All,
+    Best,
+}
+
 /// Public discovery criteria. Provider contexts, headers and local paths stay
 /// with the executor. An omitted criterion keeps the provider's discovery default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +74,156 @@ pub struct SubscriptionFilters {
     pub paid: Option<SubscriptionPrice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_attachments: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_quality: Option<SubscriptionVideoQuality>,
+}
+
+impl SubscriptionFilters {
+    /// Normalize and deduplicate tag lists and media kinds for semantic comparison.
+    pub fn normalized(&self) -> Self {
+        let mut normalized = self.clone();
+        for tags in [&mut normalized.include_tags, &mut normalized.exclude_tags] {
+            for tag in tags.iter_mut() {
+                let mut canonical: String = tag.trim().nfc().collect();
+                canonical.make_ascii_lowercase();
+                *tag = canonical;
+            }
+            tags.sort_unstable();
+            tags.dedup();
+        }
+        normalized.media_kinds.sort_unstable();
+        normalized.media_kinds.dedup();
+        normalized
+    }
+
+    /// Whether all normalized differences between `self` and `other` are confined
+    /// to tag criteria (`include_tags`, `exclude_tags`, `include_tag_mode`, `tag_match`).
+    pub fn same_non_tag_criteria(&self, other: &Self) -> bool {
+        let a = self.normalized();
+        let b = other.normalized();
+        a.title_include == b.title_include
+            && a.title_exclude == b.title_exclude
+            && a.media_kinds == b.media_kinds
+            && a.r18 == b.r18
+            && a.accessible_only == b.accessible_only
+            && a.paid == b.paid
+            && a.include_attachments == b.include_attachments
+            && a.video_quality == b.video_quality
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionInitialWindowKind {
+    CurrentMonth,
+    CurrentYear,
+    Since,
+    All,
+    HeadOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionInitialWindow {
+    CurrentMonth,
+    CurrentYear,
+    Since(String),
+    All,
+    HeadOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedInitialWindow {
+    After(String),
+    HeadOnly,
+    All,
+}
+
+impl SubscriptionInitialWindow {
+    pub fn kind(&self) -> SubscriptionInitialWindowKind {
+        match self {
+            Self::CurrentMonth => SubscriptionInitialWindowKind::CurrentMonth,
+            Self::CurrentYear => SubscriptionInitialWindowKind::CurrentYear,
+            Self::Since(_) => SubscriptionInitialWindowKind::Since,
+            Self::All => SubscriptionInitialWindowKind::All,
+            Self::HeadOnly => SubscriptionInitialWindowKind::HeadOnly,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConnectError> {
+        if let Self::Since(value) = self {
+            canonical_rfc3339_utc(value)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the window against a UTC epoch-millisecond timestamp.
+    pub fn resolve_utc(&self, now_ms: i64) -> Result<ResolvedInitialWindow, ConnectError> {
+        match self {
+            Self::CurrentMonth => {
+                let dt = DateTime::<Utc>::from_timestamp_millis(now_ms)
+                    .ok_or_else(|| ConnectError::invalid_argument("invalid admission timestamp"))?;
+                let start = NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)
+                    .and_then(|date| date.and_hms_opt(0, 0, 0))
+                    .ok_or_else(|| ConnectError::invalid_argument("invalid UTC month start"))?;
+                Ok(ResolvedInitialWindow::After(format_utc(start.and_utc())?))
+            }
+            Self::CurrentYear => {
+                let dt = DateTime::<Utc>::from_timestamp_millis(now_ms)
+                    .ok_or_else(|| ConnectError::invalid_argument("invalid admission timestamp"))?;
+                let start = NaiveDate::from_ymd_opt(dt.year(), 1, 1)
+                    .and_then(|date| date.and_hms_opt(0, 0, 0))
+                    .ok_or_else(|| ConnectError::invalid_argument("invalid UTC year start"))?;
+                Ok(ResolvedInitialWindow::After(format_utc(start.and_utc())?))
+            }
+            Self::Since(value) => Ok(ResolvedInitialWindow::After(canonical_rfc3339_utc(value)?)),
+            Self::All => Ok(ResolvedInitialWindow::All),
+            Self::HeadOnly => Ok(ResolvedInitialWindow::HeadOnly),
+        }
+    }
+}
+
+pub fn canonical_rfc3339_utc(value: &str) -> Result<String, ConnectError> {
+    if value.is_empty() || value.len() > 64 || value.chars().any(char::is_control) {
+        return Err(ConnectError::invalid_argument(
+            "invalid initial_window RFC3339 timestamp",
+        ));
+    }
+    let parsed = DateTime::parse_from_rfc3339(value)
+        .map_err(|_| ConnectError::invalid_argument("invalid initial_window RFC3339 timestamp"))?;
+    format_utc(parsed.with_timezone(&Utc))
+}
+
+fn format_utc(dt: DateTime<Utc>) -> Result<String, ConnectError> {
+    if !(0..=9999).contains(&dt.year()) {
+        return Err(ConnectError::invalid_argument(
+            "initial_window timestamp year out of range",
+        ));
+    }
+    Ok(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+}
+
+/// Host-injected subscription run selectors nested under `context_json["subscription_run"]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionRunContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_after: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_filters: Option<SubscriptionFilters>,
+}
+
+impl SubscriptionRunContext {
+    pub fn is_empty(&self) -> bool {
+        self.initial_after.is_none()
+            && !self.head_only
+            && self.author_username.is_none()
+            && self.previous_filters.is_none()
+    }
 }
 
 /// References the same route choices as ingest. Endpoints and credentials are local.
@@ -93,6 +256,8 @@ pub struct SubscriptionConfig {
     pub execution_node_id: String,
     pub parent_item_id: Option<String>,
     pub account_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_window: Option<SubscriptionInitialWindow>,
 }
 
 impl SubscriptionConfig {
@@ -114,6 +279,9 @@ impl SubscriptionConfig {
                     "subscription references require canonical nonnil UUIDs",
                 ));
             }
+        }
+        if let Some(window) = &self.initial_window {
+            window.validate()?;
         }
         for tag in self
             .filters

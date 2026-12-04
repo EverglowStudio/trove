@@ -30,15 +30,21 @@ fn draft(node: &str) -> SubscriptionDraft {
             account_ref: None,
             route_policy: SubscriptionRoute::Direct,
             filters: Default::default(),
+            initial_window: None,
         },
     }
 }
 
-fn update(key: &SubscriptionKey, config: &SubscriptionConfig) -> UpdateSubscriptionRequest {
+fn update(
+    key: &SubscriptionKey,
+    expected_revision: u64,
+    config: &SubscriptionConfig,
+) -> UpdateSubscriptionRequest {
     UpdateSubscriptionRequest {
         command_id: id(),
         key: Some(key.clone()).into(),
         config_json: serde_json::to_vec(config).unwrap(),
+        expected_revision,
         ..Default::default()
     }
 }
@@ -76,6 +82,8 @@ async fn contract(database: Option<String>) {
         .await
         .unwrap()
         .into_owned();
+    let initial_rev = entry.revision;
+    let mut rev = entry.revision;
     let key = entry.key.into_option().unwrap();
     let seed = SeedSubscriptionRuntimeRequest {
         key: Some(key.clone()).into(),
@@ -160,10 +168,12 @@ async fn contract(database: Option<String>) {
         .await
         .unwrap();
     draft.config.enabled = true;
-    client
-        .update_subscription(update(&key, &draft.config))
+    rev = client
+        .update_subscription(update(&key, rev, &draft.config))
         .await
-        .unwrap();
+        .unwrap()
+        .into_owned()
+        .revision;
     let mut gate = match tokio::time::timeout(Duration::from_secs(10), h.events.accept()).await {
         Ok(gate) => gate.unwrap().0,
         Err(_) => {
@@ -193,10 +203,11 @@ async fn contract(database: Option<String>) {
     assert_eq!(gate.read_u8().await.unwrap(), b's');
     draft.config.enabled = false;
     let paused = client
-        .update_subscription(update(&key, &draft.config))
+        .update_subscription(update(&key, rev, &draft.config))
         .await
         .unwrap()
         .into_owned();
+    rev = paused.revision;
     let local_command = paused
         .runtime
         .active_command_id
@@ -225,7 +236,7 @@ async fn contract(database: Option<String>) {
     remote.execution_node_id = "peer-mac".into();
     assert_eq!(
         client
-            .update_subscription(update(&key, &remote))
+            .update_subscription(update(&key, rev, &remote))
             .await
             .unwrap_err()
             .code,
@@ -341,34 +352,40 @@ async fn contract(database: Option<String>) {
         .await
         .unwrap()
         .into_owned();
-    assert_eq!(
-        client
-            .ensure_subscription(ensure.clone())
-            .await
-            .unwrap()
-            .into_owned(),
-        before
-    );
+    let replayed = client
+        .ensure_subscription(ensure.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(replayed.key, before.key);
+    assert_eq!(replayed.draft_json, before.draft_json);
+    assert_eq!(replayed.runtime, before.runtime);
+    assert_eq!(replayed.revision, initial_rev);
+    assert_eq!(before.revision, rev);
     let mut move_and_enable = remote.clone();
     move_and_enable.enabled = true;
     assert_eq!(
         client
-            .update_subscription(update(&key, &move_and_enable))
+            .update_subscription(update(&key, rev, &move_and_enable))
             .await
             .unwrap_err()
             .code,
         connectrpc::ErrorCode::Aborted
     );
-    let move_to_mac = update(&key, &remote);
-    client
+    let move_to_mac = update(&key, rev, &remote);
+    rev = client
         .update_subscription(move_to_mac.clone())
         .await
-        .unwrap();
+        .unwrap()
+        .into_owned()
+        .revision;
     remote.enabled = true;
-    client
-        .update_subscription(update(&key, &remote))
+    rev = client
+        .update_subscription(update(&key, rev, &remote))
         .await
-        .unwrap();
+        .unwrap()
+        .into_owned()
+        .revision;
     let assignment = until(async || {
         h.management
             .store
@@ -452,10 +469,12 @@ async fn contract(database: Option<String>) {
         connectrpc::ErrorCode::Aborted
     );
     remote.enabled = false;
-    client
-        .update_subscription(update(&key, &remote))
+    rev = client
+        .update_subscription(update(&key, rev, &remote))
         .await
-        .unwrap();
+        .unwrap()
+        .into_owned()
+        .revision;
     h.management.cancel(&cmd).await.unwrap();
     until(async || {
         client
@@ -470,7 +489,7 @@ async fn contract(database: Option<String>) {
     })
     .await;
     client
-        .update_subscription(update(&key, &draft.config))
+        .update_subscription(update(&key, rev, &draft.config))
         .await
         .unwrap();
     assert_eq!(
@@ -522,7 +541,7 @@ async fn scheduler_can_only_reassign_in_its_configured_workspace() {
     h.management.start_scheduler("another-workspace");
     let client = rpc::connect(&h.socket).await.unwrap();
     let mut draft = draft(&h.platform.identity().await.unwrap());
-    let key = client
+    let created = client
         .ensure_subscription(EnsureSubscriptionRequest {
             workspace_id: SPACE.into(),
             command_id: id(),
@@ -531,13 +550,11 @@ async fn scheduler_can_only_reassign_in_its_configured_workspace() {
         })
         .await
         .unwrap()
-        .into_owned()
-        .key
-        .into_option()
-        .unwrap();
+        .into_owned();
+    let key = created.key.into_option().unwrap();
     draft.config.interval_secs += 1;
     let unchanged_node = client
-        .update_subscription(update(&key, &draft.config))
+        .update_subscription(update(&key, created.revision, &draft.config))
         .await
         .unwrap()
         .into_owned();
@@ -545,7 +562,7 @@ async fn scheduler_can_only_reassign_in_its_configured_workspace() {
     draft.config.execution_node_id = "another-node".into();
     assert_eq!(
         client
-            .update_subscription(update(&key, &draft.config))
+            .update_subscription(update(&key, unchanged_node.revision, &draft.config))
             .await
             .unwrap_err()
             .code,

@@ -694,6 +694,7 @@ async fn independent_sqlite_owners_bind_the_same_author_during_projection() {
             execution_node_id: "node-a".into(),
             parent_item_id: None,
             account_ref: None,
+            initial_window: None,
         },
     };
     let collection = SubscriptionDraft {

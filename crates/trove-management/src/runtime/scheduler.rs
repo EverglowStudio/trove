@@ -403,6 +403,10 @@ impl Management {
                 let Some(plugin) = plugin else {
                     return Ok(None);
                 };
+                let target_caps = plugin.metadata.subscription_capabilities(
+                    item.subscription.kind,
+                    &item.subscription.external_id.value,
+                );
                 let Some(run) = self
                     .store
                     .admit_subscription(
@@ -410,6 +414,7 @@ impl Management {
                         &item,
                         &plugin.handle.manifest().artifact,
                         plugin.metadata.view.as_ref(),
+                        target_caps,
                         now,
                     )
                     .await?
