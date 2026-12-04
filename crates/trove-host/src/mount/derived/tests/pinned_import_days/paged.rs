@@ -191,6 +191,7 @@ async fn paged_import_days() {
     let library = Library::local(owner.clone(), &config.workspace_id);
     let space = library.space();
     library.catalog().initialize().await.unwrap();
+    library.saved_views().initialize().await.unwrap();
     initialize_snapshot_filter(&library).await;
 
     let input = directory.path().join("publication");
