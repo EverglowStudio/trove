@@ -16,7 +16,7 @@ enum Scope {
     Unchanged,
     Directories(Vec<DirectoryKey>),
     ImportDays(Vec<String>),
-    RetainedImportDays(retained::MemberChanges),
+    RetainedImportDays(ImportDayPartitions),
     Full,
 }
 
@@ -163,20 +163,7 @@ impl Namespace {
                     .import_day_partitions(identity, artifacts)
                     .await
                     .map_err(catalog_error)?,
-                Scope::RetainedImportDays(changes) => {
-                    let input = target.clone();
-                    let retained = self
-                        .read_refresh(snapshot, move |store| {
-                            Box::pin(async move { retained::read(store, &input, changes).await })
-                        })
-                        .await?;
-                    let Some(partitions) = retained
-                        .as_deref()
-                        .and_then(|members| plan.retained_import_day_partitions(members))
-                        .filter(|partitions| !partitions.days.is_empty())
-                    else {
-                        return Ok(None);
-                    };
+                Scope::RetainedImportDays(partitions) => {
                     check_calendar = true;
                     partitions
                 }
@@ -259,8 +246,8 @@ async fn import_day_page(
         if !matches!(scope, Scope::Full) || count <= 1 {
             return Ok(Some((page.through, scope)));
         }
-        // A summary that merges visibility changes with additions cannot prove
-        // the old placement. Retry a shorter prefix against the same snapshot.
+        // Coalescing batches can hide the evidence needed to scope a page.
+        // Retry a shorter prefix against the same snapshot.
         end = from.change_head + count / 2;
     }
 }
@@ -425,7 +412,12 @@ async fn scope(
         if let Some(changes) =
             retained::visibility_changes(f, s).or_else(|| retained::publication_changes(f, s))
         {
-            return Ok(Scope::RetainedImportDays(changes));
+            let members = retained::read(store, key, version, changes).await?;
+            let partitions = members
+                .as_deref()
+                .and_then(|members| plan.retained_import_day_partitions(members))
+                .filter(|partitions| !partitions.days.is_empty());
+            return Ok(partitions.map_or(Scope::Full, Scope::RetainedImportDays));
         }
     }
     if f.has_adaptive || !plan.has_local_anchors() {

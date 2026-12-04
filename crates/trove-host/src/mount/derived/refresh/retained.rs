@@ -101,23 +101,24 @@ pub(super) fn publication_changes(
 
 pub(super) async fn read(
     store: &Store,
-    input: &DerivedInputVersion,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
     changes: MemberChanges,
 ) -> ItemResult<Option<Vec<ItemProperties>>> {
     let tx = store.item_query_snapshot().await?;
-    let result = read_at(&tx, input, changes).await;
+    let result = read_at(&tx, space, version, changes).await;
     tx.rollback().await?;
     result
 }
 
 async fn read_at(
     tx: &DatabaseTransaction,
-    input: &DerivedInputVersion,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
     changes: MemberChanges,
 ) -> ItemResult<Option<Vec<ItemProperties>>> {
-    let space = &input.space;
     let state = Store::item_state_in_transaction(tx, space).await?;
-    if ItemReadVersion::from(&state) != input.version {
+    if ItemReadVersion::from(&state) != *version {
         return Err(ItemError::StaleVersion);
     }
     for id in changes.existing_works {
