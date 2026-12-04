@@ -10,8 +10,9 @@ use weft_storage::items::{ItemChangeDelta, MAX_CHANGE_SUMMARY_IDS};
 const MEDIA_COUNT: usize = 134;
 const JULY_03: i64 = JULY_02 + DAY_MS;
 const JULY_04: i64 = JULY_03 + DAY_MS;
-const ADDITIONS: &[(u8, &str)] = &[(2, "video"), (4, "other")];
-const WITH_VISIBILITY_CHANGE: &[(u8, &str)] = &[(2, "video"), (3, "video"), (4, "other")];
+const ADDITIONS: &[(u8, &str)] = &[(2, "video"), (2, "other"), (4, "other")];
+const WITH_VISIBILITY_CHANGE: &[(u8, &str)] =
+    &[(2, "video"), (2, "other"), (3, "video"), (4, "other")];
 
 async fn assert_many_change_pages(
     owner: &Owner,
@@ -265,8 +266,10 @@ async fn paged_import_days() {
     for index in 0..MEDIA_COUNT {
         let (extension, date) = if index % 2 == 0 {
             ("mp4", JULY_02)
-        } else {
+        } else if index == MEDIA_COUNT - 1 {
             ("jpg", JULY_04)
+        } else {
+            ("jpg", JULY_02)
         };
         let name = format!("member-{index:03}.{extension}");
         publish(&library, &owner, &input, &name, name.as_bytes(), date).await;
@@ -365,6 +368,7 @@ async fn paged_import_days() {
     let actual = all_files(&catalog, mount_id, after_restore.occurrence_id).await;
     assert_eq!(actual.len(), MEDIA_COUNT + 3);
     assert!(actual.contains_key("2026-07-02/video/fixture member-000.mp4"));
+    assert!(actual.contains_key("2026-07-02/other/fixture member-001.jpg"));
     assert!(actual.contains_key("2026-07-04/other/fixture member-133.jpg"));
 
     let (_, result) = complete_full(&catalog, mount_id, &request, &snapshot).await;
