@@ -11,6 +11,8 @@ use trove_core::library::{
 use weft_core::items::{ItemSchemaCardinality, ItemSchemaValueType, schema::SchemaSet};
 use weft_mount_catalog::{CatalogStore, DerivedPhase, DerivedReuse, Entry, GenerationRootRef};
 
+mod paged;
+
 const JULY_01: i64 = 1_782_835_200_000;
 const DAY_MS: i64 = 86_400_000;
 const JULY_02: i64 = JULY_01 + DAY_MS;
@@ -37,7 +39,12 @@ async fn publish(
     let file = ItemFile {
         hash: manifest.hash,
         size: manifest.size,
-        media_type: "video/mp4".into(),
+        media_type: if name.ends_with(".jpg") {
+            "image/jpeg"
+        } else {
+            "video/mp4"
+        }
+        .into(),
     };
     let item_id = library
         .apply(
