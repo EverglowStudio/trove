@@ -69,6 +69,7 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 async fn execute(args: Args) -> Result<()> {
+    trove_host::ensure_default_nofile_soft_limit();
     let mut signals = weft_host::Signals::install()
         .map_err(|error| Error::io("install shutdown signals", error))?;
     let config = tokio::task::spawn_blocking(move || config::Config::read(&args.config)).await??;

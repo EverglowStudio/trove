@@ -7,6 +7,7 @@ pub mod execution_placement;
 pub mod image_preview;
 #[cfg(target_os = "macos")]
 pub mod mount;
+pub mod nofile;
 #[cfg(not(target_os = "ios"))]
 pub mod processing_worker;
 pub mod product_runtime;
@@ -15,6 +16,10 @@ pub mod startup;
 pub mod subscription_pull;
 mod transport;
 pub use error::{Error, Result};
+pub use nofile::{
+    DEFAULT_NOFILE_TARGET, NofileLimit, compute_nofile_target, ensure_default_nofile_soft_limit,
+    raise_nofile_soft_limit,
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},

@@ -79,7 +79,7 @@ serde = { version = "1", features = ["derive"] }
 connectrpc = { workspace = true, features = ["client", "server"] }
 filedescriptor = "=0.8.3"
 sha2 = "=0.10.9"
-nix = { version = "0.31", features = ["fs", "user"] }
+nix = { version = "0.31", features = ["fs", "resource", "user"] }
 url = "2"
 tracing = "0.1"
 clap = { version = "4.6", features = ["derive"] }
