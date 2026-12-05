@@ -215,11 +215,7 @@ impl ScratchAdmission {
             .as_ref()
             .and_then(|root| root.size)
             .unwrap_or(request.max_file_bytes);
-        if hint == 0 {
-            cap
-        } else {
-            hint.min(cap)
-        }
+        if hint == 0 { cap } else { hint.min(cap) }
     }
 
     /// Current sum of active host-tracked uncommitted scratch reservations.
@@ -402,9 +398,9 @@ fn probe_scratch_dir(path: &Path, allow_parent_fallback: bool) -> io::Result<Vol
             })
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound && allow_parent_fallback => {
-            let parent = path.parent().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "scratch parent missing")
-            })?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "scratch parent missing"))?;
             let meta = fs::symlink_metadata(parent)?;
             if !meta.file_type().is_dir() {
                 return Err(io::Error::new(
@@ -524,7 +520,10 @@ mod tests {
             let shutdown = shutdown.clone();
             let acquired = Arc::clone(&acquired);
             tokio::spawn(async move {
-                let guard = admission.acquire(2 * GIB, &cancel, &shutdown).await.unwrap();
+                let guard = admission
+                    .acquire(2 * GIB, &cancel, &shutdown)
+                    .await
+                    .unwrap();
                 acquired.store(true, Ordering::SeqCst);
                 guard
             })
@@ -671,11 +670,8 @@ mod tests {
         assert_eq!(container_space.used_bytes, 4096);
 
         // Explicit env override takes precedence even when container default exists.
-        let missing_env = resolve_scratch_location_with(
-            Some(env_dir.clone()),
-            &container_dir,
-            &fallback_parent,
-        );
+        let missing_env =
+            resolve_scratch_location_with(Some(env_dir.clone()), &container_dir, &fallback_parent);
         assert_eq!(missing_env.path(), env_dir);
         assert!(
             missing_env.probe_space().is_err(),

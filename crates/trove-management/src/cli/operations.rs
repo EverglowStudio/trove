@@ -15,7 +15,11 @@ pub(super) struct DigestArgs {
     limit: u32,
     #[arg(long, help = "聚合在跑/排队作业、活跃目标、插件健康与三卷水位紧凑总览")]
     pub(super) active: bool,
-    #[arg(long, requires = "active", help = "可选工作区 ID，用于补充订阅活跃命令状态")]
+    #[arg(
+        long,
+        requires = "active",
+        help = "可选工作区 ID，用于补充订阅活跃命令状态"
+    )]
     workspace: Option<String>,
 }
 
@@ -211,7 +215,10 @@ fn format_plugin(plugin: &Plugin) -> serde_json::Value {
 
 fn format_storage(storage: &HostStorageDigest) -> serde_json::Value {
     let mut cas_extra = serde_json::Map::new();
-    cas_extra.insert("ready_bytes".into(), serde_json::json!(storage.cas_ready_bytes));
+    cas_extra.insert(
+        "ready_bytes".into(),
+        serde_json::json!(storage.cas_ready_bytes),
+    );
 
     let mut scratch_extra = serde_json::Map::new();
     if let Some(used_bytes) = storage.scratch_volume_used_bytes {
@@ -219,7 +226,10 @@ fn format_storage(storage: &HostStorageDigest) -> serde_json::Value {
     }
 
     let mut db_extra = serde_json::Map::new();
-    db_extra.insert("database_bytes".into(), serde_json::json!(storage.database_bytes));
+    db_extra.insert(
+        "database_bytes".into(),
+        serde_json::json!(storage.database_bytes),
+    );
 
     serde_json::json!({
         "cas": volume_json(
@@ -241,31 +251,66 @@ fn format_storage(storage: &HostStorageDigest) -> serde_json::Value {
     })
 }
 
+fn stage_state_label(state: buffa::EnumValue<TaskStageState>) -> Option<&'static str> {
+    match state.as_known() {
+        Some(TaskStageState::Running) => Some("active"),
+        Some(TaskStageState::Finished) => Some("completed"),
+        Some(TaskStageState::Reused) => Some("reused"),
+        Some(TaskStageState::Unspecified) | None => None,
+    }
+}
+
 fn format_active_job(
     job: &Job,
     progress: Option<&JobProgress>,
     targets: &[JobTarget],
 ) -> serde_json::Value {
-    let mut phase_by_target = BTreeMap::<&str, &'static str>::new();
+    struct LiveTarget {
+        phase: &'static str,
+        stage_state: Option<&'static str>,
+        duration_ms: Option<u64>,
+        received_bytes: Option<u64>,
+    }
+    let mut live_by_target = BTreeMap::<&str, LiveTarget>::new();
     if let Some(progress) = progress {
         if let Some(key) = progress.target_key.as_deref()
             && let Some(stage) = progress.stage.as_option()
         {
-            phase_by_target.insert(key, phase_label(stage.phase));
+            live_by_target.insert(
+                key,
+                LiveTarget {
+                    phase: phase_label(stage.phase),
+                    stage_state: stage_state_label(stage.stage_state),
+                    duration_ms: None,
+                    received_bytes: Some(progress.received_bytes),
+                },
+            );
         }
         for active in &progress.active_targets {
             if let Some(stage) = active.stage.as_option() {
-                phase_by_target.insert(active.target_key.as_str(), phase_label(stage.phase));
+                live_by_target.insert(
+                    active.target_key.as_str(),
+                    LiveTarget {
+                        phase: phase_label(stage.phase),
+                        stage_state: stage_state_label(stage.stage_state),
+                        duration_ms: Some(active.duration_ms),
+                        received_bytes: Some(active.received_bytes),
+                    },
+                );
             }
         }
     }
-    let active_targets: Vec<_> = targets
+    let mut seen_keys = std::collections::BTreeSet::<&str>::new();
+    let mut active_targets: Vec<_> = targets
         .iter()
         .map(|target| {
-            let phase = phase_by_target
-                .get(target.target_key.as_str())
-                .copied()
-                .unwrap_or(if target.sealed { "publish" } else { "active" });
+            seen_keys.insert(target.target_key.as_str());
+            let live = live_by_target.get(target.target_key.as_str());
+            let phase = live.map(|entry| entry.phase).unwrap_or(if target.sealed {
+                "publish"
+            } else {
+                "active"
+            });
             serde_json::json!({
                 "target_key": target.target_key,
                 "name": target.name,
@@ -275,9 +320,23 @@ fn format_active_job(
                 "sealed": target.sealed,
                 "projected": target.projected,
                 "phase": phase,
+                "stage_state": live.and_then(|entry| entry.stage_state),
+                "duration_ms": live.and_then(|entry| entry.duration_ms),
             })
         })
         .collect();
+    for (key, live) in &live_by_target {
+        if seen_keys.contains(key) {
+            continue;
+        }
+        active_targets.push(serde_json::json!({
+            "target_key": key,
+            "phase": live.phase,
+            "stage_state": live.stage_state,
+            "duration_ms": live.duration_ms,
+            "received_bytes": live.received_bytes,
+        }));
+    }
     let effective_publish_ratio = (job.bytes_done_total > 0)
         .then(|| job.published_bytes as f64 / job.bytes_done_total as f64);
     let total_files = if job.files_known > 0 {

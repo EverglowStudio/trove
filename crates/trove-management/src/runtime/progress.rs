@@ -1,5 +1,7 @@
 //! Latest-value projection attached to the original Management execution.
 use super::*;
+use buffa::Enumeration;
+use std::collections::BTreeMap;
 use tokio::sync::watch;
 use weft_ingest::jobs::JobTransfer;
 use weft_ingest::{ProgressOutcome, ProgressSnapshot};
@@ -9,31 +11,38 @@ struct Projection {
     value: JobProgress,
     ingest_sequence: Option<u64>,
     stage_started_at: Option<std::time::Instant>,
+    seen_active_stages: BTreeMap<String, (Option<TaskPhase>, Option<TaskStageState>)>,
+    seen_summary_stages: BTreeMap<i32, (Option<String>, Option<TaskStageState>)>,
 }
 
-/// W2-0 SEAM: Mirrors per-slot active target progress coming from `weft-ingest`
-/// W1-A (`ProgressSnapshot::active_targets`).
-#[derive(Clone, Debug)]
-pub(crate) struct ActiveTargetSnapshot {
-    pub(crate) target_key: String,
-    pub(crate) stage: Option<weft_plugin_sdk::Progress>,
-    pub(crate) provider: Option<weft_plugin_host::ProgressUpdate>,
-    pub(crate) received_bytes: u64,
-    pub(crate) received_total: Option<u64>,
+pub(crate) fn extract_active_targets(input: &ProgressSnapshot) -> Vec<ActiveTargetProgress> {
+    input
+        .active_targets
+        .iter()
+        .map(active_target_wire)
+        .collect()
 }
 
-/// W2-0 SEAM: Switch to mapping `input.active_targets` once W1-A lands in `Cargo.lock`.
-pub(crate) fn extract_active_targets(_input: &ProgressSnapshot) -> Vec<ActiveTargetSnapshot> {
-    Vec::new()
-}
-
-pub(crate) fn active_target_wire(value: &ActiveTargetSnapshot) -> ActiveTargetProgress {
+pub(crate) fn active_target_wire(
+    value: &weft_ingest::ActiveTargetProgress,
+) -> ActiveTargetProgress {
+    let stage = TaskStage {
+        completed: value.completed,
+        total: value.total,
+        phase: value.phase.to_i32().into(),
+        unit: value.unit.to_i32().into(),
+        total_kind: value.total_kind.to_i32().into(),
+        stage_state: value.stage_state.to_i32().into(),
+        stage_instance: 0,
+        ..Default::default()
+    };
     ActiveTargetProgress {
         target_key: value.target_key.clone(),
-        stage: value.stage.as_ref().map(stage).into(),
-        provider: value.provider.as_ref().map(provider).into(),
+        stage: Some(stage).into(),
+        provider: None.into(),
         received_bytes: value.received_bytes,
         received_total: value.received_total,
+        duration_ms: value.duration_ms,
         ..Default::default()
     }
 }
@@ -80,6 +89,8 @@ impl ProgressState {
                 },
                 ingest_sequence: None,
                 stage_started_at: None,
+                seen_active_stages: BTreeMap::new(),
+                seen_summary_stages: BTreeMap::new(),
             })
             .0,
         )
@@ -97,9 +108,13 @@ impl ProgressState {
             // The next RunHandle owns a fresh sequence. The underlying job still
             // has its previous durable state, attempt and transfer counters.
             projection.ingest_sequence = None;
+            projection.stage_started_at = None;
+            projection.seen_active_stages.clear();
+            projection.seen_summary_stages.clear();
             projection.value.state = TaskState::Running.into();
             projection.value.p12_state = IngestState::Unobserved.into();
             projection.value.stage = Default::default();
+            projection.value.active_targets.clear();
             projection.value.sequence += 1;
         });
     }
@@ -139,7 +154,60 @@ impl ProgressState {
                 .and_then(|s| s.stage_state.as_known());
             current.target_key.clone_from(&input.target_key);
             current.stage = input.stage.as_ref().map(stage).into();
-            if let Some(current_stage) = current.stage.as_option()
+            current.active_targets = extract_active_targets(&input);
+
+            // Emit correlated Management stage logs for per-target active slots and
+            // summary stages (Discover/Publish/Cleanup) using weft-ingest's duration_ms.
+            let mut logged_transition = false;
+            let mut next_active = BTreeMap::new();
+            for active in &input.active_targets {
+                let phase = TaskPhase::from_i32(active.phase.to_i32());
+                let stage_state = TaskStageState::from_i32(active.stage_state.to_i32());
+                let key = (phase, stage_state);
+                if projection.seen_active_stages.get(&active.target_key) != Some(&key)
+                    && let Some(known_phase) = phase
+                {
+                    super::operations::JobLog::target_phase(
+                        known_phase,
+                        Some(active.target_key.as_str()),
+                        stage_state.and_then(stage_state_name),
+                        Some(active.received_bytes),
+                        Some(active.duration_ms),
+                    );
+                    logged_transition = true;
+                }
+                next_active.insert(active.target_key.clone(), key);
+            }
+            projection.seen_active_stages = next_active;
+
+            for summary in [
+                input.discover_stage.as_ref(),
+                input.publish_stage.as_ref(),
+                input.cleanup_stage.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let phase_i32 = summary.phase.to_i32();
+                let stage_state = TaskStageState::from_i32(summary.stage_state.to_i32());
+                let key = (summary.target_key.clone(), stage_state);
+                if projection.seen_summary_stages.get(&phase_i32) != Some(&key) {
+                    if let Some(known_phase) = TaskPhase::from_i32(phase_i32) {
+                        super::operations::JobLog::target_phase(
+                            known_phase,
+                            summary.target_key.as_deref(),
+                            stage_state.and_then(stage_state_name),
+                            None,
+                            Some(summary.duration_ms),
+                        );
+                        logged_transition = true;
+                    }
+                    projection.seen_summary_stages.insert(phase_i32, key);
+                }
+            }
+
+            if !logged_transition
+                && let Some(current_stage) = current.stage.as_option()
                 && let Some(phase) = current_stage.phase.as_known()
             {
                 let current_stage_state = current_stage.stage_state.as_known();
@@ -162,10 +230,6 @@ impl ProgressState {
                     );
                 }
             }
-            current.active_targets = extract_active_targets(&input)
-                .iter()
-                .map(active_target_wire)
-                .collect();
             current.provider = input.provider.as_ref().map(provider).into();
             current.received_bytes = input.received_bytes;
             current.received_total = input.received_total;

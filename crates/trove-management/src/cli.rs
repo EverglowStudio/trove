@@ -501,7 +501,10 @@ enum LogCommand {
         filters: operations::LogArgs,
         #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(0..=128))]
         limit: u32,
-        #[arg(long, help = "返回最近 limit 条匹配日志（时间升序）；不可与 --after 同时使用")]
+        #[arg(
+            long,
+            help = "返回最近 limit 条匹配日志（时间升序）；不可与 --after 同时使用"
+        )]
         tail: bool,
     },
     #[command(about = "跟随符合条件的宿主日志，每行输出一个 JSON 事件，Ctrl-C 结束")]

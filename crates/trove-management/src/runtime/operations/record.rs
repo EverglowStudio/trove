@@ -72,6 +72,7 @@ pub(super) fn project(
         "trove::nas" => "nas",
         "trove::host" => "host",
         "weft.file_io" => "file_io",
+        "weft.ingest" => "ingest",
         "weft_core::diagnostics" => "platform",
         _ => "other",
     };
@@ -82,6 +83,7 @@ pub(super) fn project(
         component: component.to_owned(),
         ..Default::default()
     };
+    let number = |field: &str| i32::try_from(fields.get(field)?.as_i64()?).ok();
     // Only the host's typed Management events own these identifiers. Unknown
     // targets (including dependencies), messages, error chains and stderr never
     // contribute string values to the remote projection.
@@ -134,13 +136,36 @@ pub(super) fn project(
                 )
             })
             .map(str::to_owned);
-        let number = |field: &str| i32::try_from(fields.get(field)?.as_i64()?).ok();
         entry.error_code = number("error_code")
             .and_then(TaskErrorCode::from_i32)
             .map(Into::into);
         entry.phase = number("phase")
             .and_then(TaskPhase::from_i32)
             .map(Into::into);
+    } else if component == "ingest"
+        && fields.get("event").and_then(Value::as_str) == Some("ingest.stage")
+    {
+        // Structured `weft.ingest` stage transitions carry only a 64-hex target digest,
+        // numeric enum phase/stage_state, duration_ms, and received_bytes — never names/URLs.
+        entry.target_key = fields
+            .get("target_key")
+            .and_then(Value::as_str)
+            .filter(|value| crate::runtime::valid_target_key(value))
+            .map(str::to_owned);
+        entry.phase = number("phase")
+            .and_then(TaskPhase::from_i32)
+            .map(Into::into);
+        entry.stage_state = number("stage_state")
+            .and_then(TaskStageState::from_i32)
+            .and_then(|state| match state {
+                TaskStageState::Running => Some("active"),
+                TaskStageState::Finished => Some("completed"),
+                TaskStageState::Reused => Some("reused"),
+                TaskStageState::Unspecified => None,
+            })
+            .map(str::to_owned);
+        entry.received_bytes = fields.get("received_bytes").and_then(Value::as_u64);
+        entry.duration_ms = fields.get("duration_ms").and_then(Value::as_u64);
     }
     if component == "management" || component == "file_io" {
         entry.received_bytes = fields.get("received_bytes").and_then(Value::as_u64);
@@ -182,5 +207,61 @@ mod tests {
             project_label("trove::management", "plugin.rpc/unavailable").as_deref(),
             Some("plugin.rpc/unavailable")
         );
+    }
+
+    #[test]
+    fn weft_ingest_stage_events_project_safe_fields_and_strip_unsafe_keys() {
+        let valid_key = "b".repeat(64);
+        let ok = project(
+            &serde_json::to_vec(&serde_json::json!({
+                "timestamp_ms": 42,
+                "level": "INFO",
+                "target": "weft.ingest",
+                "fields": {
+                    "event": "ingest.stage",
+                    "job_id": "c".repeat(64),
+                    "attempt": 1,
+                    "target_key": valid_key,
+                    "phase": TaskPhase::Remux as i32,
+                    "stage_state": TaskStageState::Reused as i32,
+                    "duration_ms": 125,
+                    "received_bytes": 4096,
+                    "message": "https://private.invalid/must-never-appear"
+                }
+            }))
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.component, "ingest");
+        assert_eq!(ok.job_id, None);
+        assert_eq!(ok.target_key.as_deref(), Some(valid_key.as_str()));
+        assert_eq!(ok.phase.and_then(|p| p.as_known()), Some(TaskPhase::Remux));
+        assert_eq!(ok.stage_state.as_deref(), Some("reused"));
+        assert_eq!(ok.duration_ms, Some(125));
+        assert_eq!(ok.received_bytes, Some(4096));
+
+        let bad_key = project(
+            &serde_json::to_vec(&serde_json::json!({
+                "timestamp_ms": 43,
+                "level": "INFO",
+                "target": "weft.ingest",
+                "fields": {
+                    "event": "ingest.stage",
+                    "target_key": "https://private.invalid/secret.mp4",
+                    "phase": TaskPhase::Transfer as i32,
+                    "stage_state": TaskStageState::Running as i32,
+                    "duration_ms": 10,
+                    "received_bytes": 128
+                }
+            }))
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad_key.component, "ingest");
+        assert_eq!(bad_key.target_key, None);
+        assert_eq!(bad_key.stage_state.as_deref(), Some("active"));
+        assert_eq!(bad_key.duration_ms, Some(10));
     }
 }

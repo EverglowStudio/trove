@@ -177,8 +177,8 @@ fn storage_exhausted(error: &Error) -> bool {
         if reason.code == weft_core::ErrorCode::ResourceExhausted)
 }
 
-use plugins::{PluginRegistry, RegisteredPlugin, RegisteredPlugins, RestartSpec};
 use crate::scratch::{ScratchAdmission, ScratchWaitError};
+use plugins::{PluginRegistry, RegisteredPlugin, RegisteredPlugins, RestartSpec};
 
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; host then closes Host/routes/files/DB
@@ -272,8 +272,12 @@ impl Management {
     ) -> Arc<Self> {
         let stop = CancellationToken::new();
         let diagnostics = crate::error::ProviderDiagnostics::default();
-        let registry =
-            PluginRegistry::new(host.clone(), logging.clone(), diagnostics.clone(), stop.clone());
+        let registry = PluginRegistry::new(
+            host.clone(),
+            logging.clone(),
+            diagnostics.clone(),
+            stop.clone(),
+        );
         Self::build(
             store,
             platform,

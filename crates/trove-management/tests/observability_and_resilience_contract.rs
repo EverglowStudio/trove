@@ -25,8 +25,10 @@ use weft_host_logging::Logging;
 use weft_ingest::{Config as IngestConfig, IngestRuntime};
 use weft_plugin_host::{Endpoint, Executable, Host, PluginHandle, Registration};
 use weft_plugin_sdk::{
-    Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
-    PROTOCOL_VERSION, Plugin as SdkPlugin, PluginStream, ReadFrame, ReadRequest, Server, Target,
+    CacheStats as SdkCacheStats, Call, ConnectError, DiscoverRequest, DiscoveryFrame,
+    DiscoveryStream, Manifest, PROTOCOL_VERSION, Plugin as SdkPlugin, PluginStream, Progress,
+    ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit, ReadFrame, ReadRequest,
+    Server, Target,
 };
 use weft_route::RouteRuntime;
 use weft_storage::Store;
@@ -34,7 +36,7 @@ use weft_storage::Store;
 use api::{
     Empty, HostLogFilter, JobPage, JobTargetFilter, ListJobTargetsRequest, LogLevel, Mutation,
     QueryLogsRequest, Record, RouteChoice, RouteEnable, Source, Start, StatusDigestRequest, Submit,
-    TaskPhase, record, route_choice,
+    TaskPhase, TaskStageState, record, route_choice,
 };
 
 const CONTENT: &[u8] = b"deterministic observability fixture payload bytes";
@@ -65,9 +67,9 @@ impl SdkPlugin for ObsFixtureProvider {
         req: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
         let entry = match req.target.as_str() {
-            "single-file" | "single-file-2" => Target {
+            "single-file" | "single-file-2" | "crash-once" | "protocol-violation" => Target {
                 id: req.target.clone(),
-                display_name: "private-single-file.bin".into(),
+                display_name: format!("private-{}.bin", req.target),
                 version: "v1".into(),
                 size: Some(CONTENT.len() as u64),
                 directory: false,
@@ -173,7 +175,38 @@ impl SdkPlugin for ObsFixtureProvider {
         })])))
     }
 
+    fn cache_stats(&self) -> Option<SdkCacheStats> {
+        std::env::var_os("OBS_REPORT_CACHE_STATS").map(|_| SdkCacheStats {
+            cache_hits: 11,
+            cache_misses: 3,
+            cache_evictions: 1,
+            cold_rebuilds: 2,
+            cache_entries: 5,
+            cache_bytes: 16384,
+            ..Default::default()
+        })
+    }
+
     async fn read(&self, call: Call, req: ReadRequest) -> Result<PluginStream, ConnectError> {
+        if req.target.id == "crash-once"
+            && let Some(marker) = std::env::var_os("OBS_CRASH_ONCE_FILE")
+            && !Path::new(&marker).exists()
+        {
+            fs::write(&marker, b"crashed").unwrap();
+            std::process::exit(42);
+        }
+        if req.target.id == "protocol-violation" {
+            // Invalid ReadFrame sequence (99 != 1) causes SDK validator to emit an unmarked
+            // wire DataLoss error, which weft-plugin-host classifies as a protocol violation.
+            return Ok(Box::pin(futures::stream::iter([Ok(ReadFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 99,
+                offset: 0,
+                data: CONTENT.to_vec(),
+                complete: true,
+                ..Default::default()
+            })])));
+        }
         if req.target.id == "fail-file" || req.target.id == "multi-dir/fail-c" {
             return Err(ConnectError::not_found("synthetic missing remote media"));
         }
@@ -181,6 +214,19 @@ impl SdkPlugin for ObsFixtureProvider {
             && let Some(path) = std::env::var_os("OBS_GATE_SOCKET")
         {
             use tokio::io::AsyncReadExt;
+            let stage_gate = std::env::var_os("OBS_STAGE_GATE").is_some();
+            if stage_gate {
+                call.progress.report(Progress {
+                    stage_instance: 1,
+                    phase: ProgressPhase::SourceDownload.into(),
+                    unit: ProgressUnit::Bytes.into(),
+                    completed: CONTENT.len() as u64,
+                    total: Some(CONTENT.len() as u64),
+                    total_kind: ProgressTotalKind::Exact.into(),
+                    stage_state: ProgressStageState::Reused.into(),
+                    ..Default::default()
+                })?;
+            }
             let mut stream = tokio::net::UnixStream::connect(path)
                 .await
                 .map_err(|_| ConnectError::internal("gate connect"))?;
@@ -193,6 +239,25 @@ impl SdkPlugin for ObsFixtureProvider {
                 _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("cancelled")),
                 res = stream.read_exact(&mut ack) => {
                     res.map_err(|_| ConnectError::internal("gate read"))?;
+                }
+            }
+            if stage_gate {
+                call.progress.begin(
+                    ProgressPhase::Remux,
+                    ProgressUnit::Bytes,
+                    Some(CONTENT.len() as u64),
+                    ProgressTotalKind::Exact,
+                )?;
+                stream
+                    .write_all(b"m")
+                    .await
+                    .map_err(|_| ConnectError::internal("gate write remux"))?;
+                let mut ack2 = [0u8; 1];
+                tokio::select! {
+                    _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("cancelled")),
+                    res = stream.read_exact(&mut ack2) => {
+                        res.map_err(|_| ConnectError::internal("gate read remux"))?;
+                    }
                 }
             }
         }
@@ -540,10 +605,14 @@ impl TestHost {
     }
 
     async fn close(self) {
+        self.close_returning_host_result().await.unwrap();
+    }
+
+    async fn close_returning_host_result(self) -> Result<(), weft_plugin_host::Error> {
         self.transport_stop.cancel();
         self.server.await.unwrap().unwrap();
         let _ = self.management.close().await;
-        self.host.close().await.unwrap();
+        let host_result = self.host.close().await;
         self.routes.close().await.unwrap();
         self.owner.close().await.unwrap();
         self.files.close().await.unwrap();
@@ -557,6 +626,7 @@ impl TestHost {
             .await
             .unwrap();
         self.root.close().unwrap();
+        host_result
     }
 }
 
@@ -661,7 +731,11 @@ async fn r7_plugin_health_bounded_auto_respawn_and_protocol_quarantine() {
             cache_bytes: 4096,
         }),
     );
-    let listed = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    let listed = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
     assert_eq!(listed.plugins.len(), 1);
     let stats = listed.plugins[0].cache_stats.as_option().unwrap();
     assert_eq!(
@@ -684,7 +758,11 @@ async fn r7_plugin_health_bounded_auto_respawn_and_protocol_quarantine() {
             failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
         },
     );
-    let unhealthy = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    let unhealthy = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
     assert!(!unhealthy.plugins[0].healthy);
     assert!(unhealthy.plugins[0].quarantined);
     assert_eq!(
@@ -701,7 +779,11 @@ async fn r7_plugin_health_bounded_auto_respawn_and_protocol_quarantine() {
     assert_eq!(inst2, h_b.unwrap().manifest().instance_id);
     assert_ne!(inst2, inst1);
 
-    let after_1 = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    let after_1 = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
     assert!(after_1.plugins[0].healthy);
     assert!(!after_1.plugins[0].quarantined);
     assert_eq!(after_1.plugins[0].restart_count, 1);
@@ -757,8 +839,17 @@ async fn r7_plugin_health_bounded_auto_respawn_and_protocol_quarantine() {
             failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
         },
     );
-    assert!(h.management.ensure_healthy_plugin("obs-fixture").await.is_err());
-    let exhausted = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert!(
+        h.management
+            .ensure_healthy_plugin("obs-fixture")
+            .await
+            .is_err()
+    );
+    let exhausted = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
     assert!(!exhausted.plugins[0].healthy);
     assert!(exhausted.plugins[0].quarantined);
     assert_eq!(exhausted.plugins[0].restart_count, 3);
@@ -786,8 +877,17 @@ async fn r7_plugin_health_bounded_auto_respawn_and_protocol_quarantine() {
             ))),
         },
     );
-    assert!(h.management.ensure_healthy_plugin("obs-fixture").await.is_err());
-    let proto_quarantined = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert!(
+        h.management
+            .ensure_healthy_plugin("obs-fixture")
+            .await
+            .is_err()
+    );
+    let proto_quarantined = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
     assert!(!proto_quarantined.plugins[0].healthy);
     assert!(proto_quarantined.plugins[0].quarantined);
     assert_eq!(proto_quarantined.plugins[0].restart_count, 4);
@@ -965,11 +1065,31 @@ async fn list_job_targets_binding_validation_pagination_and_filters() {
         cursor = page.next_target_key;
     }
     assert_eq!(collected.len(), 5);
-    assert!(collected.iter().any(|t| t.directory && t.name.contains("entry-")));
-    assert!(collected.iter().any(|t| t.name == "private-ok-a.bin" && t.sealed && t.projected));
-    assert!(collected.iter().any(|t| t.name == "private-ok-b.bin" && t.sealed && t.projected));
-    assert!(collected.iter().any(|t| t.name == "private-gated-d.bin" && t.sealed && t.projected));
-    assert!(collected.iter().any(|t| t.name == "private-fail-c.bin" && t.failure.is_set()));
+    assert!(
+        collected
+            .iter()
+            .any(|t| t.directory && t.name.contains("entry-"))
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|t| t.name == "private-ok-a.bin" && t.sealed && t.projected)
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|t| t.name == "private-ok-b.bin" && t.sealed && t.projected)
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|t| t.name == "private-gated-d.bin" && t.sealed && t.projected)
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|t| t.name == "private-fail-c.bin" && t.failure.is_set())
+    );
 
     // 5. Filter = FAILED returns only the failed target; filter = ACTIVE returns 0 for finished job.
     let failed = client
@@ -1143,7 +1263,11 @@ async fn list_jobs_filters_transfer_wire_storage_digest_logs_tail_and_active_cli
     assert_eq!(active_json["volumes"]["scratch"]["state"], "observed");
     assert_eq!(active_json["volumes"]["scratch"]["used_bytes"], 8192);
     assert_eq!(active_json["volumes"]["database"]["state"], "unobserved");
-    assert!(active_json["volumes"]["database"].get("available_bytes").is_none());
+    assert!(
+        active_json["volumes"]["database"]
+            .get("available_bytes")
+            .is_none()
+    );
     assert_eq!(active_json["queued_jobs"].as_array().unwrap().len(), 1);
     assert_eq!(active_json["queued_jobs"][0]["command_id"], cmd_pending);
     assert_eq!(active_json["plugins"].as_array().unwrap().len(), 2);
@@ -1168,7 +1292,9 @@ async fn list_jobs_filters_transfer_wire_storage_digest_logs_tail_and_active_cli
     assert_eq!(job_list_json["jobs"][0]["commandId"], cmd_done);
 
     let targets_out = h
-        .cli(&["job", "targets", &cmd_done, "--filter", "all", "--limit", "10"])
+        .cli(&[
+            "job", "targets", &cmd_done, "--filter", "all", "--limit", "10",
+        ])
         .await;
     assert!(targets_out.status.success());
     let targets_json: serde_json::Value = serde_json::from_slice(&targets_out.stdout).unwrap();
@@ -1239,13 +1365,7 @@ async fn list_jobs_filters_transfer_wire_storage_digest_logs_tail_and_active_cli
     // Fetch last 3 matching entries via CLI `--tail --limit 3` across rotated segments.
     let tail_out = h
         .cli(&[
-            "logs",
-            "query",
-            "--job-id",
-            &log_job,
-            "--tail",
-            "--limit",
-            "3",
+            "logs", "query", "--job-id", &log_job, "--tail", "--limit", "3",
         ])
         .await;
     assert!(
@@ -1334,4 +1454,387 @@ async fn list_jobs_filters_transfer_wire_storage_digest_logs_tail_and_active_cli
     assert_eq!(digest_missing.storage.database_volume_total_bytes, None);
     assert_eq!(digest_missing.storage.scratch_volume_available_bytes, None);
     h_missing.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_weft_plugin_handle_auto_respawn_and_unmarked_protocol_quarantine() {
+    // Uses real DefaultPluginObserver wired directly to weft_plugin_host::PluginHandle.
+    let h = TestHost::open(None, None, None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    // 1. Real child crash -> quarantined via handle.is_stopped()/failure() -> auto-respawn restores service.
+    let crash_marker = h.root.path().join("crash-once.marker");
+    let mut crash_reg = fixture_registration("obs-crash");
+    if let Endpoint::Executable(exe) = &mut crash_reg.endpoint {
+        exe.env.insert(
+            "OBS_CRASH_ONCE_FILE".into(),
+            crash_marker.clone().into_os_string(),
+        );
+    }
+    let crash_registered = h.management.register(crash_reg, None).await.unwrap();
+    let crash_inst1 = crash_registered.instance_id.clone();
+    assert!(crash_registered.healthy);
+    assert!(!crash_registered.quarantined);
+    assert_eq!(crash_registered.restart_count, 0);
+
+    let crash_src = h.create_source("obs-crash", "crash-once").await;
+    let cmd_crash = h.submit_job(&crash_src, false).await;
+    let _ = h
+        .management
+        .start(TestHost::direct_start(&cmd_crash))
+        .await
+        .unwrap()
+        .wait()
+        .await;
+    assert!(
+        crash_marker.exists(),
+        "fixture child must have crashed once"
+    );
+
+    let after_crash = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let crashed_plugin = after_crash
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-crash")
+        .unwrap();
+    assert!(!crashed_plugin.healthy);
+    assert!(crashed_plugin.quarantined);
+    assert_eq!(crashed_plugin.restart_count, 0);
+    assert_eq!(crashed_plugin.instance_id, crash_inst1);
+    assert!(crashed_plugin.last_failure_label.is_some());
+
+    // Next job triggers automatic bounded respawn through DefaultPluginObserver -> new instance succeeds!
+    let cmd_recover = h.submit_job(&crash_src, false).await;
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(15),
+        h.management
+            .start(TestHost::direct_start(&cmd_recover))
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .expect("auto-respawned plugin must finish recovery job")
+    .unwrap();
+    assert_eq!(recovered.state, "completed");
+    assert_eq!(recovered.published_files, 1);
+
+    let after_respawn = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let respawned_plugin = after_respawn
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-crash")
+        .unwrap();
+    assert!(respawned_plugin.healthy);
+    assert!(!respawned_plugin.quarantined);
+    assert_eq!(respawned_plugin.restart_count, 1);
+    assert_ne!(respawned_plugin.instance_id, crash_inst1);
+
+    // 2. Real unmarked wire DataLoss protocol violation -> handle.failure().is_protocol() == true -> NEVER auto-respawns.
+    let proto_registered = h
+        .management
+        .register(fixture_registration("obs-proto"), None)
+        .await
+        .unwrap();
+    let proto_inst1 = proto_registered.instance_id.clone();
+    let proto_src = h.create_source("obs-proto", "protocol-violation").await;
+    let cmd_proto = h.submit_job(&proto_src, false).await;
+    let _ = h
+        .management
+        .start(TestHost::direct_start(&cmd_proto))
+        .await
+        .unwrap()
+        .wait()
+        .await;
+
+    let after_proto = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let proto_plugin = after_proto
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-proto")
+        .unwrap();
+    assert!(!proto_plugin.healthy);
+    assert!(proto_plugin.quarantined);
+    assert_eq!(proto_plugin.restart_count, 0);
+    assert_eq!(proto_plugin.instance_id, proto_inst1);
+
+    // Subsequent lookup must refuse to respawn protocol-violating plugin.
+    assert!(
+        h.management
+            .ensure_healthy_plugin("obs-proto")
+            .await
+            .is_err()
+    );
+    let still_quarantined = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let proto_after = still_quarantined
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-proto")
+        .unwrap();
+    assert!(!proto_after.healthy);
+    assert!(proto_after.quarantined);
+    assert_eq!(proto_after.restart_count, 0);
+    assert_eq!(proto_after.instance_id, proto_inst1);
+
+    // Host::close surfaces the sticky unmarked wire DataLoss protocol violation from obs-proto.
+    let close_err = h.close_returning_host_result().await.unwrap_err();
+    assert!(
+        close_err.is_protocol(),
+        "expected protocol error on host close, got {close_err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_weft_active_targets_cache_stats_and_ingest_stage_logs() {
+    use tokio::io::AsyncReadExt;
+
+    // Uses real DefaultPluginObserver + real weft-ingest ProgressSnapshot::active_targets + ingest.stage logs.
+    let h = TestHost::open(None, None, None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    let gate_path = h.root.path().join("stage-gate.sock");
+    let gate_listener = tokio::net::UnixListener::bind(&gate_path).unwrap();
+
+    let mut cached_reg = fixture_registration("obs-cached");
+    if let Endpoint::Executable(exe) = &mut cached_reg.endpoint {
+        exe.env.insert("OBS_REPORT_CACHE_STATS".into(), "1".into());
+        exe.env
+            .insert("OBS_GATE_SOCKET".into(), gate_path.clone().into_os_string());
+        exe.env.insert("OBS_STAGE_GATE".into(), "1".into());
+    }
+    h.management.register(cached_reg, None).await.unwrap();
+    h.management
+        .register(fixture_registration("obs-uncached"), None)
+        .await
+        .unwrap();
+
+    // Run a normal job on obs-uncached: cache_stats must remain strictly None (never fake 0).
+    let uncached_src = h.create_source("obs-uncached", "single-file").await;
+    let uncached_cmd = h.submit_job(&uncached_src, false).await;
+    let uncached_done = h
+        .management
+        .start(TestHost::direct_start(&uncached_cmd))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(uncached_done.state, "completed");
+
+    // Start gated multi-dir job on obs-cached to inspect live active_targets and cache_stats.
+    let cached_src = h.create_source("obs-cached", "multi-dir").await;
+    let cached_cmd = h.submit_job(&cached_src, false).await;
+    let exec = h
+        .management
+        .start(TestHost::direct_start(&cached_cmd))
+        .await
+        .unwrap();
+    let mut progress_stream = exec.progress();
+
+    let mut gate_stream = tokio::select! {
+        accepted = tokio::time::timeout(Duration::from_secs(15), gate_listener.accept()) => {
+            accepted.expect("gated target must reach Read").unwrap().0
+        }
+        early = exec.wait() => {
+            panic!("job finished before reaching gated target: {:?}", early);
+        }
+    };
+    let mut marker = [0u8; 1];
+    gate_stream.read_exact(&mut marker).await.unwrap();
+    assert_eq!(marker, *b"g");
+
+    // Deterministically observe Reused stage in ProgressSnapshot::active_targets.
+    let reused_snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = progress_stream
+                .message()
+                .await
+                .expect("progress stream open");
+            if snap.active_targets.iter().any(|target| {
+                target.stage.as_option().is_some_and(|stage| {
+                    stage.phase.as_known() == Some(TaskPhase::SourceDownload)
+                        && stage.stage_state.as_known() == Some(TaskStageState::Reused)
+                })
+            }) {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("must observe active_targets Reused stage");
+    assert!(
+        reused_snapshot
+            .active_targets
+            .iter()
+            .all(|target| target.target_key.len() == 64)
+    );
+
+    // Advance target to Remux stage and observe live Remux active_targets + status-digest --active + cache_stats.
+    gate_stream.write_all(b"2").await.unwrap();
+    gate_stream.read_exact(&mut marker).await.unwrap();
+    assert_eq!(marker, *b"m");
+
+    let remux_snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = progress_stream
+                .message()
+                .await
+                .expect("progress stream open");
+            if snap.active_targets.iter().any(|target| {
+                target.stage.as_option().is_some_and(|stage| {
+                    stage.phase.as_known() == Some(TaskPhase::Remux)
+                        && stage.stage_state.as_known() == Some(TaskStageState::Running)
+                })
+            }) {
+                return snap;
+            }
+        }
+    })
+    .await
+    .expect("must observe active_targets Remux stage");
+    assert!(!remux_snapshot.active_targets.is_empty());
+
+    // Real PluginHandle::cache_stats() surfaces exact counters for obs-cached and None for obs-uncached.
+    let listed = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let cached_plugin = listed
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-cached")
+        .unwrap();
+    let stats = cached_plugin
+        .cache_stats
+        .as_option()
+        .expect("obs-cached must report real cache_stats via PluginHandle");
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_evictions,
+            stats.cold_rebuilds,
+            stats.cache_entries,
+            stats.cache_bytes,
+        ),
+        (11, 3, 1, 2, 5, 16384)
+    );
+    let uncached_plugin = listed
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-uncached")
+        .unwrap();
+    assert!(
+        uncached_plugin.cache_stats.is_unset(),
+        "unobserved cache_stats must remain None, never fake 0"
+    );
+
+    // CLI `trove status-digest --active` shows Remux phase, stage_state, duration_ms, and observed vs unobserved cache_stats.
+    let digest_out = h.cli(&["status-digest", "--active"]).await;
+    assert!(
+        digest_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&digest_out.stderr)
+    );
+    let digest_json: serde_json::Value = serde_json::from_slice(&digest_out.stdout).unwrap();
+    let active_targets_json = digest_json["running_jobs"][0]["active_targets"]
+        .as_array()
+        .unwrap();
+    let gated_json = active_targets_json
+        .iter()
+        .find(|t| t["name"] == "private-gated-d.bin")
+        .expect("gated target must appear in status-digest --active");
+    assert_eq!(gated_json["phase"], "remux");
+    assert_eq!(gated_json["stage_state"], "active");
+    assert!(gated_json["duration_ms"].is_u64());
+
+    let plugins_json = digest_json["plugins"].as_array().unwrap();
+    let cached_json = plugins_json
+        .iter()
+        .find(|p| p["plugin_id"] == "obs-cached")
+        .unwrap();
+    assert_eq!(cached_json["cache_stats"]["cache_hits"], 11);
+    assert_eq!(cached_json["cache_stats"]["cache_bytes"], 16384);
+    let uncached_json = plugins_json
+        .iter()
+        .find(|p| p["plugin_id"] == "obs-uncached")
+        .unwrap();
+    assert_eq!(uncached_json["cache_stats"], "unobserved");
+
+    // Release gate, finish job, flush logs, and verify both weft.ingest and trove::management stage logs.
+    gate_stream.write_all(b"r").await.unwrap();
+    let _ = exec.wait().await;
+    h.logging.close().await.unwrap();
+
+    let all_logs = client
+        .query_logs(QueryLogsRequest {
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        all_logs.entries.iter().any(|entry| {
+            entry.component == "ingest"
+                && entry.target_key.as_deref().is_some_and(|k| k.len() == 64)
+                && entry.stage_state.as_deref() == Some("reused")
+                && entry.duration_ms.is_some()
+        }),
+        "real weft.ingest ingest.stage Reused event must project with target_key, stage_state, duration_ms"
+    );
+
+    let job_logs = client
+        .query_logs(QueryLogsRequest {
+            filter: Some(HostLogFilter {
+                job_id: Some(cached_cmd),
+                ..Default::default()
+            })
+            .into(),
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        job_logs.entries.iter().any(|entry| {
+            entry.component == "management"
+                && entry.target_key.as_deref().is_some_and(|k| k.len() == 64)
+                && entry.stage_state.as_deref() == Some("reused")
+                && entry.duration_ms.is_some()
+        }),
+        "correlated management log must project target_key, reused stage_state, and duration_ms"
+    );
+
+    let raw_log = fs::read_to_string(h.root.path().join("logs").join("host.jsonl")).unwrap();
+    for private_name in [
+        "private-ok-a.bin",
+        "private-ok-b.bin",
+        "private-fail-c.bin",
+        "private-gated-d.bin",
+        "private-single-file.bin",
+    ] {
+        assert!(!raw_log.contains(private_name));
+    }
+
+    drop(gate_listener);
+    h.close().await;
 }

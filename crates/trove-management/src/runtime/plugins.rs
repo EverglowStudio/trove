@@ -1,5 +1,5 @@
-//! Plugin health visibility, bounded auto-respawn (R7), and W2-0 seams for
-//! `weft-plugin-host` health & cache statistics.
+//! Plugin health visibility, bounded auto-respawn (R7), and `weft-plugin-host`
+//! health & cache statistics integration.
 
 use super::*;
 use std::{
@@ -48,19 +48,25 @@ impl From<PluginCacheSnapshot> for CacheStats {
     }
 }
 
-/// W2-0 SEAM: Switch this helper to `handle.is_stopped()` and `handle.failure()`
-/// once `weft` W1-A lands in `Cargo.lock`.
-pub(crate) fn plugin_health(_handle: &PluginHandle) -> PluginHealth {
+/// Read live liveness and sticky terminal failure from `weft-plugin-host`.
+pub(crate) fn plugin_health(handle: &PluginHandle) -> PluginHealth {
     PluginHealth {
-        stopped: false,
-        failure: None,
+        stopped: handle.is_stopped(),
+        failure: handle.failure(),
     }
 }
 
-/// W2-0 SEAM: Switch this helper to `handle.cache_stats()` once `weft` W1-A
-/// lands in `Cargo.lock`. Must stay `None` when unobserved; never fake `0`.
-pub(crate) fn plugin_cache_stats(_handle: &PluginHandle) -> Option<PluginCacheSnapshot> {
-    None
+/// Read latest validated cache statistics from `weft-plugin-host`.
+/// Stays `None` when unobserved; never fakes `0`.
+pub(crate) fn plugin_cache_stats(handle: &PluginHandle) -> Option<PluginCacheSnapshot> {
+    handle.cache_stats().map(|stats| PluginCacheSnapshot {
+        cache_hits: stats.cache_hits,
+        cache_misses: stats.cache_misses,
+        cache_evictions: stats.cache_evictions,
+        cold_rebuilds: stats.cold_rebuilds,
+        cache_entries: stats.cache_entries,
+        cache_bytes: stats.cache_bytes,
+    })
 }
 
 /// Injectable inspector so R7 respawn & O2-2 cache-stats plumbing are 100%
@@ -159,20 +165,23 @@ pub(crate) struct RegisteredPlugin {
 
 pub(crate) type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugin>>>;
 
-/// Protocol violations must never trigger automatic respawn.
-pub(crate) fn is_protocol_error(error: &weft_plugin_host::Error) -> bool {
+fn is_identity_error(error: &weft_plugin_host::Error) -> bool {
     use weft_plugin_host::Error as E;
     match error {
-        E::Protocol(_) | E::Identity => true,
-        E::Cleanup(inner) => is_protocol_error(inner),
-        E::CallCleanup { cause, cleanup } => {
-            is_protocol_error(cause) || is_protocol_error(cleanup)
-        }
+        E::Identity => true,
+        E::Cleanup(inner) => is_identity_error(inner),
+        E::CallCleanup { cause, cleanup } => is_identity_error(cause) || is_identity_error(cleanup),
         E::CallObservation { cause, observation } => {
-            is_protocol_error(cause) || is_protocol_error(observation)
+            is_identity_error(cause) || is_identity_error(observation)
         }
         _ => false,
     }
+}
+
+/// Protocol violations (including unmarked wire `DataLoss`/`ResourceExhausted`,
+/// even inside `CallCleanup`) and identity mismatches must never auto-respawn.
+pub(crate) fn is_protocol_error(error: &weft_plugin_host::Error) -> bool {
+    error.is_protocol() || is_identity_error(error)
 }
 
 /// Only non-protocol process crashes or cleanup timeouts may auto-respawn.
@@ -374,8 +383,7 @@ impl PluginRegistry {
         };
 
         let new_instance_id = new_manifest.instance_id.clone();
-        self.diagnostics
-            .register(id, metadata.diagnostics.clone());
+        self.diagnostics.register(id, metadata.diagnostics.clone());
         registered.handle = new_handle.clone();
         registered.detached_from_host = false;
         registered.metadata = metadata;
