@@ -7,7 +7,8 @@ use trove_core::library::{
     ItemOrderTarget,
     catalog::{
         ARTIFACT_FILE_RELATION, ExternalId, Record, SUBSCRIPTION_CONFIG_PROPERTY,
-        SubscriptionConfig, SubscriptionDraft, SubscriptionKind, TAG_TYPE, facts::SOURCE_PROVIDER,
+        SUBSCRIPTION_REVISION_PROPERTY, SubscriptionConfig, SubscriptionDraft, SubscriptionKind,
+        TAG_TYPE, facts::SOURCE_PROVIDER,
     },
 };
 use weft_core::items::{DIRECTORY_RELATION, ItemPropertyMutation, ItemPropertyValue};
@@ -293,7 +294,10 @@ async fn assert_publication_and_config_batches(
                         );
                         assert_eq!(
                             summary.properties,
-                            BTreeSet::from([SUBSCRIPTION_CONFIG_PROPERTY.into()])
+                            BTreeSet::from([
+                                SUBSCRIPTION_CONFIG_PROPERTY.into(),
+                                SUBSCRIPTION_REVISION_PROPERTY.into(),
+                            ])
                         );
                         assert!(
                             summary.title_item_ids.is_empty()
