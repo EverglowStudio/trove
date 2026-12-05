@@ -14,13 +14,19 @@ use trove_browser_helper::native::{
     BridgeSubscriptionEntry, CatalogDedupResult, InitialWindow, SubscriptionState, TagMatchMode,
     evaluate_subscription_eligibility,
 };
+use trove_core::library::catalog::{
+    ExternalId, IncludeTagMode, SubscriptionConfig, SubscriptionDraft, SubscriptionFilters,
+    SubscriptionInitialWindow, SubscriptionKind, SubscriptionRoute, SubscriptionVideoQuality,
+};
 use trove_management::{
     Management,
     api::{
         self, AccountKey, CapturedFileInput, Empty, EnsureSubscriptionRequest, Job, JobKey,
-        JobPage, ListSubscriptionsRequest, ManagementServiceClient, Mutation, Page, Plugin, Record,
-        RemoteKey, RouteChoice, RouteList, SetSubscriptionEnabledRequest, Source, Start, Submit,
-        SubscriptionKey, UpdateSubscriptionRequest, record, route_choice,
+        JobPage, ListSubscriptionsRequest, ManagementServiceClient, Mutation, Page, Plugin,
+        ProviderSchedulingCapability, Record, RemoteKey, RouteChoice, RouteList,
+        SetSubscriptionEnabledRequest, Source, Start, Submit, SubscriptionCapabilities,
+        SubscriptionCapabilitiesRequest, SubscriptionKey, UpdateSubscriptionRequest, record,
+        route_choice,
     },
 };
 use weft_core::transport::Transport;
@@ -201,23 +207,42 @@ impl BridgeRuntime {
             }
         }
 
-        // Paired remote node projections over live ManagementServiceClient RPCs.
+        // Paired remote node projections over live ManagementServiceClient RPCs
+        // (including W2-S `GetSubscriptionCapabilities` for authoritative scheduling readiness).
         for remote in &self.remotes {
-            let (online, plugins, routes, accounts, remote_jobs) = self.poll_remote(remote).await;
-            let (route_modes, default_route_mode) = project_routes(routes.as_ref());
+            let polled = self.poll_remote(remote).await;
+            let (route_modes, default_route_mode) = project_routes(polled.routes.as_ref());
+            let (has_scheduler, scheduled_workspace_id, projected_plugins, projected_accounts) =
+                if let Some(caps) = polled.capabilities.as_ref() {
+                    let (plugins, accounts) =
+                        project_subscription_capabilities(&polled.plugins, caps);
+                    (
+                        caps.scheduler_running,
+                        caps.scheduled_workspace_id.clone(),
+                        plugins,
+                        accounts,
+                    )
+                } else {
+                    (
+                        remote.has_scheduler,
+                        remote.has_scheduler.then(|| remote.workspace_id.clone()),
+                        project_plugins(&polled.plugins, remote.has_scheduler),
+                        polled.accounts,
+                    )
+                };
             nodes.push(BridgeNode {
                 node_id: remote.node_id.clone(),
                 label: remote.label.clone(),
                 kind: BridgeNodeKind::Remote,
-                online,
-                has_scheduler: remote.has_scheduler,
-                scheduled_workspace_id: remote.has_scheduler.then(|| remote.workspace_id.clone()),
+                online: polled.online,
+                has_scheduler,
+                scheduled_workspace_id,
                 route_modes,
                 default_route_mode,
-                plugins: project_plugins(&plugins, remote.has_scheduler),
-                ready_accounts: accounts,
+                plugins: projected_plugins,
+                ready_accounts: projected_accounts,
             });
-            for job in remote_jobs {
+            for job in polled.jobs {
                 jobs.push(project_job(&remote.node_id, &job, now_ms));
             }
         }
@@ -267,20 +292,11 @@ impl BridgeRuntime {
         out
     }
 
-    async fn poll_remote(
-        &self,
-        remote: &RemoteBridgePeer,
-    ) -> (
-        bool,
-        Vec<Plugin>,
-        Option<RouteList>,
-        Vec<BridgeReadyAccount>,
-        Vec<Job>,
-    ) {
+    async fn poll_remote(&self, remote: &RemoteBridgePeer) -> PolledRemote {
         let plugins_res =
             tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_plugins(Empty::default())).await;
         let Ok(Ok(plugins_msg)) = plugins_res else {
-            return (false, Vec::new(), None, Vec::new(), Vec::new());
+            return PolledRemote::offline();
         };
         let plugins = plugins_msg.into_owned().plugins;
         let routes = tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_routes(Empty::default()))
@@ -288,7 +304,21 @@ impl BridgeRuntime {
             .ok()
             .and_then(|r| r.ok())
             .map(|r| r.into_owned());
-        let remote_jobs = tokio::time::timeout(
+        let capabilities = tokio::time::timeout(
+            RPC_TIMEOUT,
+            remote
+                .rpc
+                .get_subscription_capabilities(SubscriptionCapabilitiesRequest {
+                    workspace_id: remote.workspace_id.clone(),
+                    provider_id: String::new(),
+                    ..Default::default()
+                }),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|c| c.into_owned());
+        let jobs = tokio::time::timeout(
             RPC_TIMEOUT,
             remote.rpc.list_jobs(JobPage {
                 limit: 32,
@@ -301,16 +331,19 @@ impl BridgeRuntime {
         .map(|j| j.into_owned().jobs)
         .unwrap_or_default();
 
+        // When `GetSubscriptionCapabilities` succeeded, accounts come directly from its
+        // authoritative `SchedulingAccountStatus` entries; fall back only if unavailable.
         let mut accounts = Vec::new();
-        if let Ok(Ok(records)) = tokio::time::timeout(
-            RPC_TIMEOUT,
-            remote.rpc.list(Page {
-                kind: "account".into(),
-                limit: 64,
-                ..Default::default()
-            }),
-        )
-        .await
+        if capabilities.is_none()
+            && let Ok(Ok(records)) = tokio::time::timeout(
+                RPC_TIMEOUT,
+                remote.rpc.list(Page {
+                    kind: "account".into(),
+                    limit: 64,
+                    ..Default::default()
+                }),
+            )
+            .await
         {
             for rec in records.into_owned().records {
                 let Some(record::Value::Account(acc)) = rec.value else {
@@ -342,7 +375,14 @@ impl BridgeRuntime {
                 });
             }
         }
-        (true, plugins, routes, accounts, remote_jobs)
+        PolledRemote {
+            online: true,
+            plugins,
+            routes,
+            capabilities,
+            accounts,
+            jobs,
+        }
     }
 
     async fn handle_request(&self, request: BridgeRequestFrame) -> BridgeResponseFrame {
@@ -880,21 +920,26 @@ impl BridgeRuntime {
                 block_reason: None,
             };
         };
-        let draft = serde_json::json!({
-            "provider": provider,
-            "creator_id": canonical_creator_id,
-            "display_name": display_name.unwrap_or(canonical_creator_id),
-            "account_id": account_id,
-            "enabled": true,
-            "config": {
-                "initial_window": initial_window,
-                "filters": {
-                    "include_tags": include_tags,
-                    "include_tag_mode": include_tag_mode,
-                    "video_quality": video_quality,
-                }
+        let draft = match build_subscription_draft(
+            target_node_id,
+            provider,
+            canonical_creator_id,
+            display_name,
+            account_id,
+            remote.parent_item_id.clone(),
+            &initial_window,
+            include_tags,
+            include_tag_mode,
+            video_quality.as_deref(),
+        ) {
+            Ok(draft) => draft,
+            Err(_) => {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
             }
-        });
+        };
         let Ok(draft_json) = serde_json::to_vec(&draft) else {
             return BridgeResult::Error {
                 code: BridgeErrorCode::InvalidRequest,
@@ -914,25 +959,26 @@ impl BridgeRuntime {
         {
             Ok(Ok(entry)) => {
                 let entry = entry.into_owned();
-                let item_id = entry
-                    .key
-                    .as_option()
-                    .map(|k| k.item_id.clone())
-                    .filter(|s| !s.is_empty());
-                BridgeResult::SubscriptionUpdated {
-                    subscription: BridgeSubscriptionEntry {
-                        status: SubscriptionState::Active,
-                        node_id: target_node_id.to_owned(),
-                        subscription_id: item_id,
-                        revision: Some("1".into()),
-                        account_id: account_id.map(str::to_owned),
-                        include_tags,
-                        include_tag_mode,
-                        initial_window: Some(initial_window),
-                        video_quality,
-                        last_run_state: None,
-                        last_run_at_ms: None,
-                    },
+                if let Some(projected) = project_subscription_entry(target_node_id, &entry) {
+                    BridgeResult::SubscriptionUpdated {
+                        subscription: projected,
+                    }
+                } else {
+                    BridgeResult::Error {
+                        code: BridgeErrorCode::Failed,
+                        block_reason: None,
+                    }
+                }
+            }
+            Ok(Err(err))
+                if matches!(
+                    err.code,
+                    connectrpc::ErrorCode::FailedPrecondition | connectrpc::ErrorCode::Aborted
+                ) =>
+            {
+                BridgeResult::Error {
+                    code: BridgeErrorCode::Conflict,
+                    block_reason: None,
                 }
             }
             _ => BridgeResult::Error {
@@ -959,80 +1005,132 @@ impl BridgeRuntime {
                 block_reason: None,
             };
         };
+        let Ok(expected_rev) = expected_revision.parse::<u64>() else {
+            return BridgeResult::Error {
+                code: BridgeErrorCode::InvalidRequest,
+                block_reason: None,
+            };
+        };
         let key = SubscriptionKey {
             workspace_id: remote.workspace_id.clone(),
             item_id: subscription_id.to_owned(),
             ..Default::default()
         };
-        let config_json = match serde_json::to_vec(&serde_json::json!({
-            "filters": {
-                "include_tags": include_tags,
-                "include_tag_mode": include_tag_mode,
-                "video_quality": video_quality,
-            }
-        })) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return BridgeResult::Error {
-                    code: BridgeErrorCode::InvalidRequest,
-                    block_reason: None,
-                };
-            }
+        // Load existing SubscriptionConfig so non-tag criteria, interval, route_policy,
+        // parent_item_id, account_ref, and initial_window are preserved across edits.
+        let Ok(Ok(existing_page)) = tokio::time::timeout(
+            RPC_TIMEOUT,
+            remote.rpc.list_subscriptions(ListSubscriptionsRequest {
+                workspace_id: remote.workspace_id.clone(),
+                limit: 128,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            return BridgeResult::Error {
+                code: BridgeErrorCode::NodeOffline,
+                block_reason: None,
+            };
         };
-        if !matches!(
-            tokio::time::timeout(
-                RPC_TIMEOUT,
-                remote.rpc.update_subscription(UpdateSubscriptionRequest {
-                    command_id: uuid::Uuid::now_v7().to_string(),
-                    key: Some(key.clone()).into(),
-                    config_json,
-                    ..Default::default()
-                })
-            )
-            .await,
-            Ok(Ok(_))
-        ) {
+        let Some(existing_entry) = existing_page.into_owned().entries.into_iter().find(|e| {
+            e.key
+                .as_option()
+                .is_some_and(|k| k.item_id == subscription_id)
+        }) else {
+            return BridgeResult::Error {
+                code: BridgeErrorCode::NotFound,
+                block_reason: None,
+            };
+        };
+        let Ok(existing_draft) =
+            serde_json::from_slice::<SubscriptionDraft>(&existing_entry.draft_json)
+        else {
             return BridgeResult::Error {
                 code: BridgeErrorCode::Failed,
                 block_reason: None,
             };
+        };
+        let mut updated_config = existing_draft.config;
+        updated_config.filters.include_tags = include_tags;
+        updated_config.filters.include_tag_mode = if updated_config.filters.include_tags.is_empty()
+        {
+            None
+        } else {
+            Some(to_core_tag_mode(include_tag_mode))
+        };
+        if let Some(vq) = video_quality.as_deref() {
+            let Ok(parsed_vq) = to_core_video_quality(vq) else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
+            updated_config.filters.video_quality = Some(parsed_vq);
         }
-        if let Some(enabled) = enabled {
-            let _ = tokio::time::timeout(
+        if let Some(en) = enabled {
+            updated_config.enabled = en;
+        }
+        let Ok(config_json) = serde_json::to_vec(&updated_config) else {
+            return BridgeResult::Error {
+                code: BridgeErrorCode::InvalidRequest,
+                block_reason: None,
+            };
+        };
+        let updated_entry = match tokio::time::timeout(
+            RPC_TIMEOUT,
+            remote.rpc.update_subscription(UpdateSubscriptionRequest {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                key: Some(key.clone()).into(),
+                config_json,
+                expected_revision: expected_rev,
+                ..Default::default()
+            }),
+        )
+        .await
+        {
+            Ok(Ok(entry)) => entry.into_owned(),
+            Ok(Err(err))
+                if matches!(
+                    err.code,
+                    connectrpc::ErrorCode::FailedPrecondition | connectrpc::ErrorCode::Aborted
+                ) =>
+            {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::Conflict,
+                    block_reason: None,
+                };
+            }
+            _ => {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::Failed,
+                    block_reason: None,
+                };
+            }
+        };
+        let final_entry = if let Some(en) = enabled
+            && let Ok(Ok(toggled)) = tokio::time::timeout(
                 RPC_TIMEOUT,
                 remote
                     .rpc
                     .set_subscription_enabled(SetSubscriptionEnabledRequest {
                         command_id: uuid::Uuid::now_v7().to_string(),
                         key: Some(key).into(),
-                        enabled,
+                        enabled: en,
                         ..Default::default()
                     }),
             )
-            .await;
-        }
-        let next_rev = expected_revision
-            .parse::<u64>()
-            .ok()
-            .and_then(|r| r.checked_add(1))
-            .map(|r| r.to_string());
-        BridgeResult::SubscriptionUpdated {
-            subscription: BridgeSubscriptionEntry {
-                status: if enabled == Some(false) {
-                    SubscriptionState::Paused
-                } else {
-                    SubscriptionState::Active
-                },
-                node_id: target_node_id.to_owned(),
-                subscription_id: Some(subscription_id.to_owned()),
-                revision: next_rev,
-                account_id: None,
-                include_tags,
-                include_tag_mode,
-                initial_window: None,
-                video_quality,
-                last_run_state: None,
-                last_run_at_ms: None,
+            .await
+        {
+            toggled.into_owned()
+        } else {
+            updated_entry
+        };
+        match project_subscription_entry(target_node_id, &final_entry) {
+            Some(subscription) => BridgeResult::SubscriptionUpdated { subscription },
+            None => BridgeResult::Error {
+                code: BridgeErrorCode::Failed,
+                block_reason: None,
             },
         }
     }
@@ -1254,71 +1352,268 @@ fn project_job(node_id: &str, job: &Job, now_ms: u64) -> BridgeJobStatus {
     }
 }
 
-fn match_subscription_entry(
-    node_id: &str,
+struct PolledRemote {
+    online: bool,
+    plugins: Vec<Plugin>,
+    routes: Option<RouteList>,
+    capabilities: Option<SubscriptionCapabilities>,
+    accounts: Vec<BridgeReadyAccount>,
+    jobs: Vec<Job>,
+}
+
+impl PolledRemote {
+    fn offline() -> Self {
+        Self {
+            online: false,
+            plugins: Vec::new(),
+            routes: None,
+            capabilities: None,
+            accounts: Vec::new(),
+            jobs: Vec::new(),
+        }
+    }
+}
+
+fn project_subscription_capabilities(
+    raw_plugins: &[Plugin],
+    caps: &SubscriptionCapabilities,
+) -> (Vec<BridgePluginCapability>, Vec<BridgeReadyAccount>) {
+    let by_provider: HashMap<&str, &ProviderSchedulingCapability> = caps
+        .providers
+        .iter()
+        .map(|cap| (cap.provider_id.as_str(), cap))
+        .collect();
+    let mut plugins = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in raw_plugins {
+        seen.insert(p.plugin_id.clone());
+        let can_read = p.capabilities.iter().any(|c| c == "discover")
+            && p.capabilities.iter().any(|c| c == "read");
+        if let Some(cap) = by_provider.get(p.plugin_id.as_str()) {
+            let is_site = p.plugin_id != "trove.browser" && cap.plugin_registered;
+            plugins.push(BridgePluginCapability {
+                plugin_id: p.plugin_id.clone(),
+                supports_capture: can_read,
+                supports_subscription: is_site,
+                supports_initial_window: is_site,
+                supports_tags: is_site,
+                supports_partial_selection: can_read,
+                route_ready: Some(cap.route_ready),
+                route_unavailable_reason: cap.route_unavailable_reason.clone(),
+                can_schedule: Some(cap.can_schedule),
+            });
+        } else {
+            let is_site = p.plugin_id != "trove.browser" && can_read;
+            plugins.push(BridgePluginCapability {
+                plugin_id: p.plugin_id.clone(),
+                supports_capture: can_read,
+                supports_subscription: is_site && caps.scheduler_running,
+                supports_initial_window: is_site && caps.scheduler_running,
+                supports_tags: is_site && caps.scheduler_running,
+                supports_partial_selection: can_read,
+                route_ready: None,
+                route_unavailable_reason: None,
+                can_schedule: None,
+            });
+        }
+    }
+    // Include any provider reported by GetSubscriptionCapabilities even if absent from list_plugins.
+    for cap in &caps.providers {
+        if seen.insert(cap.provider_id.clone()) {
+            let is_site = cap.provider_id != "trove.browser" && cap.plugin_registered;
+            plugins.push(BridgePluginCapability {
+                plugin_id: cap.provider_id.clone(),
+                supports_capture: cap.plugin_registered,
+                supports_subscription: is_site,
+                supports_initial_window: is_site,
+                supports_tags: is_site,
+                supports_partial_selection: cap.plugin_registered,
+                route_ready: Some(cap.route_ready),
+                route_unavailable_reason: cap.route_unavailable_reason.clone(),
+                can_schedule: Some(cap.can_schedule),
+            });
+        }
+    }
+
+    let mut accounts = Vec::new();
+    let mut seen_accounts = std::collections::HashSet::new();
+    for cap in &caps.providers {
+        for acc in &cap.accounts {
+            if seen_accounts.insert(acc.account_id.clone()) {
+                accounts.push(BridgeReadyAccount {
+                    account_id: acc.account_id.clone(),
+                    provider: acc.provider.clone(),
+                    label: acc.label.clone(),
+                    remote_id: acc.remote_id.clone(),
+                    ready: acc.credential_ready,
+                    enabled: acc.enabled,
+                    credential_phase: Some(format!("{:?}", acc.credential_phase).to_lowercase()),
+                });
+            }
+        }
+    }
+    (plugins, accounts)
+}
+
+fn to_core_tag_mode(mode: TagMatchMode) -> IncludeTagMode {
+    match mode {
+        TagMatchMode::All => IncludeTagMode::All,
+        TagMatchMode::Any => IncludeTagMode::Any,
+    }
+}
+
+fn from_core_tag_mode(mode: Option<IncludeTagMode>) -> TagMatchMode {
+    match mode {
+        Some(IncludeTagMode::Any) => TagMatchMode::Any,
+        None | Some(IncludeTagMode::All) => TagMatchMode::All,
+    }
+}
+
+fn to_core_initial_window(window: &InitialWindow) -> SubscriptionInitialWindow {
+    match window {
+        InitialWindow::CurrentMonth => SubscriptionInitialWindow::CurrentMonth,
+        InitialWindow::CurrentYear => SubscriptionInitialWindow::CurrentYear,
+        InitialWindow::All => SubscriptionInitialWindow::All,
+        InitialWindow::HeadOnly => SubscriptionInitialWindow::HeadOnly,
+        InitialWindow::Since(ts) => SubscriptionInitialWindow::Since(ts.clone()),
+    }
+}
+
+fn from_core_initial_window(window: &SubscriptionInitialWindow) -> InitialWindow {
+    match window {
+        SubscriptionInitialWindow::CurrentMonth => InitialWindow::CurrentMonth,
+        SubscriptionInitialWindow::CurrentYear => InitialWindow::CurrentYear,
+        SubscriptionInitialWindow::All => InitialWindow::All,
+        SubscriptionInitialWindow::HeadOnly => InitialWindow::HeadOnly,
+        SubscriptionInitialWindow::Since(ts) => InitialWindow::Since(ts.clone()),
+    }
+}
+
+fn to_core_video_quality(value: &str) -> std::result::Result<SubscriptionVideoQuality, ()> {
+    match value {
+        "all" => Ok(SubscriptionVideoQuality::All),
+        "best" => Ok(SubscriptionVideoQuality::Best),
+        _ => Err(()),
+    }
+}
+
+fn from_core_video_quality(value: SubscriptionVideoQuality) -> String {
+    match value {
+        SubscriptionVideoQuality::All => "all".into(),
+        SubscriptionVideoQuality::Best => "best".into(),
+    }
+}
+
+fn creator_external_id(provider: &str, canonical_creator_id: &str) -> ExternalId {
+    let default_ns = provider.strip_prefix("trove.").unwrap_or(provider);
+    let (namespace, value) = match canonical_creator_id.split_once(':') {
+        Some((ns, val)) if !ns.is_empty() && !val.is_empty() => (ns.to_owned(), val.to_owned()),
+        _ => (default_ns.to_owned(), canonical_creator_id.to_owned()),
+    };
+    ExternalId { namespace, value }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_subscription_draft(
+    target_node_id: &str,
     provider: &str,
     canonical_creator_id: &str,
+    display_name: Option<&str>,
+    account_id: Option<&str>,
+    parent_item_id: Option<String>,
+    initial_window: &InitialWindow,
+    include_tags: Vec<String>,
+    include_tag_mode: TagMatchMode,
+    video_quality: Option<&str>,
+) -> std::result::Result<SubscriptionDraft, ()> {
+    let external_id = creator_external_id(provider, canonical_creator_id);
+    let parsed_vq = match video_quality {
+        Some(vq) => Some(to_core_video_quality(vq)?),
+        None => None,
+    };
+    let draft = SubscriptionDraft {
+        kind: SubscriptionKind::PublicIdentity,
+        title: display_name.unwrap_or(canonical_creator_id).to_owned(),
+        external_id,
+        source_provider: provider.to_owned(),
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            filters: SubscriptionFilters {
+                include_tag_mode: (!include_tags.is_empty())
+                    .then(|| to_core_tag_mode(include_tag_mode)),
+                include_tags,
+                video_quality: parsed_vq,
+                ..Default::default()
+            },
+            route_policy: SubscriptionRoute::Inherit,
+            execution_node_id: target_node_id.to_owned(),
+            parent_item_id,
+            account_ref: account_id.map(str::to_owned),
+            initial_window: Some(to_core_initial_window(initial_window)),
+        },
+    };
+    draft.validate().map_err(|_| ())?;
+    Ok(draft)
+}
+
+fn project_subscription_entry(
+    node_id: &str,
     entry: &api::SubscriptionEntry,
 ) -> Option<BridgeSubscriptionEntry> {
-    let draft: serde_json::Value = serde_json::from_slice(&entry.draft_json).ok()?;
-    let entry_provider = draft.get("provider")?.as_str()?;
-    let entry_creator = draft
-        .get("creator_id")
-        .or_else(|| draft.get("canonical_creator_id"))
-        .and_then(|v| v.as_str())?;
-    if entry_provider != provider || entry_creator != canonical_creator_id {
-        return None;
-    }
-    let enabled = draft
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let include_tags = draft
-        .pointer("/config/filters/include_tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let include_tag_mode = match draft
-        .pointer("/config/filters/include_tag_mode")
-        .and_then(|v| v.as_str())
-    {
-        Some("any") => TagMatchMode::Any,
-        _ => TagMatchMode::All,
-    };
-    let initial_window = draft
-        .pointer("/config/initial_window")
-        .and_then(|v| serde_json::from_value::<InitialWindow>(v.clone()).ok());
-    let video_quality = draft
-        .pointer("/config/filters/video_quality")
-        .and_then(|v| v.as_str().map(str::to_owned));
+    let draft: SubscriptionDraft = serde_json::from_slice(&entry.draft_json).ok()?;
     let subscription_id = entry
         .key
         .as_option()
         .map(|k| k.item_id.clone())
         .filter(|s| !s.is_empty());
+    let revision = (entry.revision > 0).then(|| entry.revision.to_string());
     Some(BridgeSubscriptionEntry {
-        status: if enabled {
+        status: if draft.config.enabled {
             SubscriptionState::Active
         } else {
             SubscriptionState::Paused
         },
         node_id: node_id.to_owned(),
         subscription_id,
-        revision: Some("1".into()),
-        account_id: draft
-            .get("account_id")
-            .and_then(|v| v.as_str().map(str::to_owned)),
-        include_tags,
-        include_tag_mode,
-        initial_window,
-        video_quality,
+        revision,
+        account_id: draft.config.account_ref,
+        include_tags: draft.config.filters.include_tags,
+        include_tag_mode: from_core_tag_mode(draft.config.filters.include_tag_mode),
+        initial_window: draft
+            .config
+            .initial_window
+            .as_ref()
+            .map(from_core_initial_window),
+        video_quality: draft
+            .config
+            .filters
+            .video_quality
+            .map(from_core_video_quality),
         last_run_state: None,
         last_run_at_ms: None,
     })
+}
+
+fn match_subscription_entry(
+    node_id: &str,
+    provider: &str,
+    canonical_creator_id: &str,
+    entry: &api::SubscriptionEntry,
+) -> Option<BridgeSubscriptionEntry> {
+    let draft: SubscriptionDraft = serde_json::from_slice(&entry.draft_json).ok()?;
+    if draft.source_provider != provider {
+        return None;
+    }
+    let expected = creator_external_id(provider, canonical_creator_id);
+    let key = draft.external_id.key().ok()?;
+    if draft.external_id != expected
+        && key != canonical_creator_id
+        && draft.external_id.value != canonical_creator_id
+    {
+        return None;
+    }
+    project_subscription_entry(node_id, entry)
 }
 
 #[cfg(test)]
@@ -1468,5 +1763,82 @@ mod tests {
         drop(browser_write);
         drop(browser_read);
         native_host.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn w2s_subscription_capabilities_and_draft_revision_roundtrip_align_exactly() {
+        let caps = SubscriptionCapabilities {
+            node_id: "nas-remote-1".into(),
+            scheduler_running: true,
+            scheduled_workspace_id: Some("ws-main".into()),
+            providers: vec![ProviderSchedulingCapability {
+                provider_id: "trove.site-alpha".into(),
+                plugin_registered: true,
+                artifact: "site-alpha-v1".into(),
+                route_ready: true,
+                route_unavailable_reason: None,
+                accounts: vec![api::SchedulingAccountStatus {
+                    account_id: uuid::Uuid::now_v7().to_string(),
+                    provider: "trove.site-alpha".into(),
+                    remote_id: "uid-1".into(),
+                    label: "Main".into(),
+                    enabled: true,
+                    credential_ready: true,
+                    credential_phase: api::CredentialPhase::Ready.into(),
+                    ..Default::default()
+                }],
+                ready_account_count: 1,
+                can_schedule: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (plugins, accounts) = project_subscription_capabilities(&[], &caps);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].route_ready, Some(true));
+        assert_eq!(plugins[0].can_schedule, Some(true));
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].ready && accounts[0].enabled);
+
+        let acc_id = accounts[0].account_id.clone();
+        let draft = build_subscription_draft(
+            "nas-remote-1",
+            "trove.site-alpha",
+            "site-alpha:creator-42",
+            Some("Creator 42"),
+            Some(&acc_id),
+            None,
+            &InitialWindow::Since("2026-01-01T00:00:00Z".into()),
+            vec!["tag-a".into()],
+            TagMatchMode::Any,
+            Some("best"),
+        )
+        .unwrap();
+        let entry = api::SubscriptionEntry {
+            key: Some(SubscriptionKey {
+                workspace_id: "ws-main".into(),
+                item_id: "sub-item-1".into(),
+                ..Default::default()
+            })
+            .into(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            revision: 42_000_001,
+            ..Default::default()
+        };
+        let matched = match_subscription_entry(
+            "nas-remote-1",
+            "trove.site-alpha",
+            "site-alpha:creator-42",
+            &entry,
+        )
+        .unwrap();
+        assert_eq!(matched.subscription_id.as_deref(), Some("sub-item-1"));
+        assert_eq!(matched.revision.as_deref(), Some("42000001"));
+        assert_eq!(
+            matched.initial_window,
+            Some(InitialWindow::Since("2026-01-01T00:00:00Z".into()))
+        );
+        assert_eq!(matched.video_quality.as_deref(), Some("best"));
+        assert_eq!(matched.include_tag_mode, TagMatchMode::Any);
     }
 }

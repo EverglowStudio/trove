@@ -86,6 +86,9 @@ pub fn capture(origin: &str) -> Capture {
                 }],
             },
         }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
     }
 }
 

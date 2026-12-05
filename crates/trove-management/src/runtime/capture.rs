@@ -2,7 +2,7 @@
 use super::{execution, *};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
-use trove_browser_contract::{Capture, encode_ingest_context, media_id, unix_ms};
+use trove_browser_contract::{Capture, encode_ingest_context, media_id, page_id, unix_ms};
 use weft_plugin_host::Attempt;
 use weft_route::{AcquireRoute, RouteError, RoutePermit, RouteSelection};
 
@@ -12,7 +12,7 @@ pub use writeback::CaptureWritebackPage;
 // No Debug and no serialized product record: these fields contain upstream
 // authorization material, not node Account credentials or durable job input.
 pub(super) struct Input {
-    capture: Capture,
+    capture: Box<Capture>,
     media_id: String,
     selection: RouteSelection,
 }
@@ -41,13 +41,24 @@ impl Input {
             return Err(Error::Capacity);
         }
         let capture = Capture::parse(&input.capture_v1_json, now()?).map_err(contract_error)?;
-        if capture.media.len() != 1
-            || media_id(&capture, &capture.media[0]).map_err(contract_error)? != input.media_id
-        {
-            return Err(Error::Invalid("captured file requires one media identity"));
+        let matches_single_media = capture.media.len() == 1
+            && media_id(&capture, &capture.media[0]).map_err(contract_error)? == input.media_id;
+        let matches_observed_snapshot = capture.provider != "browser"
+            && capture.observed_snapshot.as_ref().is_some_and(|snapshot| {
+                let page_match = page_id(&capture)
+                    .map(|pid| pid == input.media_id)
+                    .unwrap_or(false);
+                let work_match = input.media_id == snapshot.work_id
+                    || input.media_id == format!("{}:work:{}", capture.provider, snapshot.work_id);
+                page_match || work_match
+            });
+        if !matches_single_media && !matches_observed_snapshot {
+            return Err(Error::Invalid(
+                "captured file requires one media or observed snapshot identity",
+            ));
         }
         Ok(Some(Self {
-            capture,
+            capture: Box::new(capture),
             media_id: input.media_id,
             selection,
         }))
@@ -302,6 +313,21 @@ async fn stopping(
 }
 
 pub(super) async fn execute(
+    store: ManagementStore,
+    ingest: &IngestRuntime,
+    routes: Option<Arc<RouteRuntime>>,
+    plugin: PluginHandle,
+    binding: &Binding,
+    input: Input,
+    control: &execution::Control,
+) -> Result<Job> {
+    Box::pin(execute_inner(
+        store, ingest, routes, plugin, binding, input, control,
+    ))
+    .await
+}
+
+async fn execute_inner(
     store: ManagementStore,
     ingest: &IngestRuntime,
     routes: Option<Arc<RouteRuntime>>,

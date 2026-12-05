@@ -31,6 +31,9 @@ fn capture(provider: &str) -> Capture {
                 values: vec![],
             },
         }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
     }
 }
 
@@ -627,4 +630,88 @@ async fn current_source_revision_and_enabled_state_are_rechecked() {
     ));
     drop(store);
     platform.close().await.unwrap();
+}
+
+#[test]
+fn whole_snapshot_and_partial_selection_site_captures_admit_cleanly() {
+    use trove_browser_contract::{ObservedAsset, ObservedAssetKind, ObservedSnapshot};
+    let mut cap = capture("site-variants");
+    cap.media.clear();
+    cap.selected_asset_ids = vec!["p0".into()];
+    cap.observed_snapshot = Some(ObservedSnapshot {
+        schema: "work_snapshot_v1".into(),
+        work_id: "work-42".into(),
+        canonical_url: "https://capture.invalid/work/42".into(),
+        author: None,
+        title: Some("Multi-page work".into()),
+        body: None,
+        published_at: None,
+        tags: vec!["tag-a".into()],
+        assets: vec![
+            ObservedAsset {
+                asset_id: "p0".into(),
+                url: "https://capture.invalid/p0.jpg".into(),
+                kind: ObservedAssetKind::Image,
+                display_name: Some("p0.jpg".into()),
+                mime_type: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                bitrate_bps: None,
+                size_bytes: None,
+                index: Some(0),
+            },
+            ObservedAsset {
+                asset_id: "p1".into(),
+                url: "https://capture.invalid/p1.jpg".into(),
+                kind: ObservedAssetKind::Image,
+                display_name: Some("p1.jpg".into()),
+                mime_type: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                bitrate_bps: None,
+                size_bytes: None,
+                index: Some(1),
+            },
+        ],
+    });
+    let mut req = Start {
+        command_id: id(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        captured_file: Some(CapturedFileInput {
+            capture_v1_json: serde_json::to_vec(&cap).unwrap(),
+            media_id: "site-variants:work:work-42".into(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let admitted = Input::take(&mut req).unwrap().unwrap();
+    assert_eq!(admitted.media_id, "site-variants:work:work-42");
+    assert_eq!(admitted.capture.selected_asset_ids, vec!["p0"]);
+
+    // Mismatched identity is still rejected fail-closed.
+    let mut bad_req = Start {
+        command_id: id(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        captured_file: Some(CapturedFileInput {
+            capture_v1_json: serde_json::to_vec(&cap).unwrap(),
+            media_id: "site-variants:work:other".into(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    assert!(matches!(Input::take(&mut bad_req), Err(Error::Invalid(_))));
 }
