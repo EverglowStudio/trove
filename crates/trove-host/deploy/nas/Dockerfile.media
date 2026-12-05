@@ -11,12 +11,13 @@ LABEL org.opencontainers.image.revision=$TROVE_REVISION \
       io.frain.trove.nas.variant="nas-media"
 
 RUN set -eu; \
-    sed -i 's/^Components: main$/Components: main contrib non-free/' /etc/apt/sources.list.d/debian.sources; \
+    sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
       ffmpeg \
       intel-media-va-driver-non-free \
+      libmfx-gen1.2 \
       libvpl2 \
       vainfo; \
     rm -rf /var/lib/apt/lists/*; \

@@ -169,7 +169,7 @@ and `compose.yaml` stays unchanged for nodes that do not perform host video
 derivation. On NAS hardware with Intel Quick Sync / VA-API (for example 13th
 Gen Raptor Lake `i3-1315U`), build the optional `Dockerfile.media` image
 (`debian:trixie-slim` with `intel-media-va-driver-non-free`, `libvpl2`,
-`vainfo`, and VA-API/QSV-capable `ffmpeg`/`ffprobe`, running as non-root user
+`libmfx-gen1.2`, `vainfo`, and VA-API/QSV-capable `ffmpeg`/`ffprobe`, running as non-root user
 `trove` compatible with `--group-add render`):
 
 ```sh
