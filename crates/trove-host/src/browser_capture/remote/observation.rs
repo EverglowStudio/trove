@@ -4,8 +4,59 @@ use weft_core::items::{GetItem, ItemChildrenAnchor, ItemContentKind, LocalFileSt
 impl Remote {
     pub(super) async fn observe(&self, id: &str) -> Result<()> {
         let transfer = self.transfer(id)?;
+        let targets: Vec<(usize, String, String)> = if !transfer.items.is_empty() {
+            transfer
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let plugin_id = if item.plugin_id.is_empty() {
+                        "trove.browser".to_owned()
+                    } else {
+                        item.plugin_id.clone()
+                    };
+                    (index, item.command_id.clone(), plugin_id)
+                })
+                .collect()
+        } else {
+            vec![(0, transfer.command_id.clone(), "trove.browser".to_owned())]
+        };
+
+        let mut jobs = Vec::with_capacity(targets.len());
+        let mut ready_files = Vec::new();
+        for (index, command_id, plugin_id) in targets {
+            let (job, ready) = self
+                .observe_item(id, index, &command_id, &plugin_id)
+                .await?;
+            jobs.push(job);
+            if let Some(file) = ready {
+                ready_files.push(file);
+            }
+        }
+        let summary = aggregate_jobs(jobs)?;
+        let first_ready = ready_files.first().cloned();
+        let first_mapping = first_ready.as_ref().map(|file| file.mapping.clone());
+        self.update(id, |t| {
+            let remote = t.remote.as_mut().expect("remote transfer");
+            remote.stage = RemoteStage::Settled;
+            remote.mapping = first_mapping;
+            remote.ready = first_ready;
+            remote.ready_files = ready_files;
+            t.job = Some(summary.clone());
+            t.outcome = Some(Outcome::Job(Box::new(summary)));
+        });
+        Ok(())
+    }
+
+    pub(super) async fn observe_item(
+        &self,
+        id: &str,
+        index: usize,
+        command_id: &str,
+        plugin_id: &str,
+    ) -> Result<(Job, Option<ReadyFile>)> {
         let key = api::JobKey {
-            command_id: transfer.command_id.clone(),
+            command_id: command_id.to_owned(),
             workspace_id: Some(self.destination.workspace_id.clone()),
             ..Default::default()
         };
@@ -21,7 +72,7 @@ impl Remote {
                 update = stream.message() => update?,
             };
             let Some(update) = update else { break };
-            if update.command_id != transfer.command_id
+            if update.command_id != command_id
                 || update.execution_node_id != self.node
                 || settled.is_some()
             {
@@ -34,13 +85,13 @@ impl Remote {
                 Some(api::job_progress::Result::Failure(code)) => {
                     let code = connectrpc::ErrorCode::from_grpc_code(code.to_i32() as u32)
                         .ok_or(Error::Invalid("NAS returned an invalid capture error code"))?;
-                    let id = update
+                    let error_id = update
                         .error_id
                         .as_deref()
                         .ok_or(Error::Invalid("NAS omitted the capture error identity"))?;
                     return Err(connectrpc::ConnectError::new(
                         code,
-                        format!("operation failed; error_id={id}"),
+                        format!("operation failed; error_id={error_id}"),
                     )
                     .into());
                 }
@@ -65,26 +116,32 @@ impl Remote {
             });
         }
         let job = settled.ok_or(Error::Invalid("capture progress ended before settlement"))?;
-        self.record_job(id, job.clone())?;
+        self.record_item_job(id, index, job.clone())?;
         let ready = if job.state == "completed" {
-            Some(self.ready(id, &job).await?)
+            Some(
+                self.ready_item(id, index, command_id, plugin_id, &job)
+                    .await?,
+            )
         } else {
             None
         };
         self.update(id, |t| {
-            let remote = t.remote.as_mut().expect("remote transfer");
-            remote.stage = RemoteStage::Settled;
-            remote.ready = ready;
-            t.outcome = Some(Outcome::Job(Box::new(job)));
+            if let Some(entry) = t.items.get_mut(index) {
+                entry.ready = ready.clone();
+                entry.outcome = Some(Outcome::Job(Box::new(job.clone())));
+            }
         });
-        Ok(())
+        Ok((job, ready))
     }
 
-    pub(super) fn record_job(&self, id: &str, job: Job) -> Result<()> {
+    pub(super) fn record_item_job(&self, id: &str, index: usize, job: Job) -> Result<()> {
         let transfer = self.transfer(id)?;
-        if transfer.command_id != job.command_id
-            || transfer.source_id.as_deref() != Some(job.source_id.as_str())
-        {
+        let (expected_command, expected_source) = if let Some(item) = transfer.items.get(index) {
+            (item.command_id.as_str(), item.source_id.as_deref())
+        } else {
+            (transfer.command_id.as_str(), transfer.source_id.as_deref())
+        };
+        if expected_command != job.command_id || expected_source != Some(job.source_id.as_str()) {
             return Err(Error::Invalid("NAS returned a different capture job"));
         }
         if !matches!(
@@ -98,59 +155,116 @@ impl Remote {
             ));
         }
         self.update(id, |t| {
-            // A concurrent explicit cancel may already have a newer final result.
-            if t.remote
-                .as_ref()
-                .is_some_and(|r| r.stage == RemoteStage::Settled)
-                && !matches!(
-                    job.state.as_str(),
-                    "completed" | "cancelled" | "paused" | "failed"
-                )
+            let terminal = matches!(
+                job.state.as_str(),
+                "completed" | "cancelled" | "paused" | "failed"
+            );
+            if let Some(entry) = t.items.get_mut(index)
+                && !(entry.outcome.is_some() && !terminal)
             {
-                return;
+                entry.job = Some(job.clone());
             }
-            t.job = Some(job);
+            if index == 0 {
+                // A concurrent explicit cancel may already have a newer final result.
+                if t.remote
+                    .as_ref()
+                    .is_some_and(|r| r.stage == RemoteStage::Settled)
+                    && !terminal
+                {
+                    return;
+                }
+                t.job = Some(job);
+            }
         });
         Ok(())
     }
 
     pub(super) async fn cancel(&self, id: &str) -> Result<Job> {
         let transfer = self.transfer(id)?;
-        if transfer.source_id.is_none() {
+        let commands: Vec<(usize, String)> = if !transfer.items.is_empty() {
+            transfer
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.source_id.is_some())
+                .map(|(index, item)| (index, item.command_id.clone()))
+                .collect()
+        } else if transfer.source_id.is_some() {
+            vec![(0, transfer.command_id.clone())]
+        } else {
+            Vec::new()
+        };
+        if commands.is_empty() {
             return Err(Error::Invalid("capture has no submitted command"));
         }
         // An accepted explicit cancellation owns its bounded RPC even when the
         // local close signal follows it. The borrowed Client lifetime still wins.
-        let job = bounded(
-            &self.client,
-            &CancellationToken::new(),
-            self.rpc.cancel_job(api::JobKey {
-                command_id: transfer.command_id,
-                ..Default::default()
-            }),
-        )
-        .await?
-        .into_owned();
-        self.record_job(id, job.clone())?;
+        let mut cancelled_jobs = Vec::with_capacity(commands.len());
+        for (index, command_id) in commands {
+            let job = bounded(
+                &self.client,
+                &CancellationToken::new(),
+                self.rpc.cancel_job(api::JobKey {
+                    command_id,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_owned();
+            self.record_item_job(id, index, job.clone())?;
+            self.update(id, |t| {
+                if let Some(entry) = t.items.get_mut(index) {
+                    entry.ready = None;
+                    entry.outcome = Some(Outcome::Job(Box::new(job.clone())));
+                }
+            });
+            cancelled_jobs.push(job);
+        }
+        let summary = aggregate_jobs(cancelled_jobs)?;
         self.update(id, |t| {
-            t.remote.as_mut().expect("remote transfer").stage = RemoteStage::Settled;
+            let remote = t.remote.as_mut().expect("remote transfer");
+            remote.stage = RemoteStage::Settled;
             // A cancel racing completion is a Job observation, not Ready proof.
-            t.remote.as_mut().expect("remote transfer").ready = None;
-            t.outcome = Some(Outcome::Job(Box::new(job.clone())));
+            remote.ready = None;
+            remote.ready_files.clear();
+            t.job = Some(summary.clone());
+            t.outcome = Some(Outcome::Job(Box::new(summary.clone())));
         });
-        Ok(job)
+        Ok(summary)
     }
 
-    async fn ready(&self, id: &str, job: &Job) -> Result<ReadyFile> {
+    async fn ready_item(
+        &self,
+        id: &str,
+        index: usize,
+        command_id: &str,
+        plugin_id: &str,
+        job: &Job,
+    ) -> Result<ReadyFile> {
         if job.targets != 1 || job.published_files != 1 || job.compacted_result.is_some() {
             return Err(Error::Invalid(
                 "capture completion is not one published file",
             ));
         }
         let transfer = self.transfer(id)?;
+        let (expected_source, expected_remote_id, previous_mapping) =
+            if let Some(item) = transfer.items.get(index) {
+                (
+                    item.source_id.clone(),
+                    Some(item.media_id.clone()),
+                    item.ready.as_ref().map(|r| r.mapping.clone()),
+                )
+            } else {
+                let observed = transfer.remote.as_ref().expect("remote transfer");
+                (
+                    transfer.source_id.clone(),
+                    observed.remote_id.clone(),
+                    observed.mapping.clone(),
+                )
+            };
         let mappings = self
             .call(self.rpc.list_mappings(api::MappingPage {
-                command_id: transfer.command_id.clone(),
+                command_id: command_id.to_owned(),
                 limit: 2,
                 ..Default::default()
             }))
@@ -160,26 +274,26 @@ impl Remote {
             return Err(Error::Invalid("capture mapping is not exactly one file"));
         }
         let mapping = mappings.mappings.into_iter().next().expect("one mapping");
-        let observed = transfer.remote.as_ref().expect("remote transfer");
         if mapping.directory
-            || mapping.provider != "trove.browser"
-            || Some(&mapping.source_id) != transfer.source_id.as_ref()
-            || Some(&mapping.remote_id) != observed.remote_id.as_ref()
+            || mapping.provider != plugin_id
+            || Some(&mapping.source_id) != expected_source.as_ref()
+            || Some(&mapping.remote_id) != expected_remote_id.as_ref()
             || mapping.parent_item_id != self.destination.parent_item_id
             || mapping.item_id.is_empty()
             || mapping.version.is_empty()
             || mapping.target_key.is_empty()
             || mapping.entry_id.is_some() != mapping.parent_item_id.is_some()
-            || observed
-                .mapping
+            || previous_mapping
                 .as_ref()
                 .is_some_and(|previous| previous != &mapping)
         {
             return Err(Error::Invalid("capture mapping identity changed"));
         }
-        self.update(id, |t| {
-            t.remote.as_mut().expect("remote transfer").mapping = Some(mapping.clone());
-        });
+        if index == 0 {
+            self.update(id, |t| {
+                t.remote.as_mut().expect("remote transfer").mapping = Some(mapping.clone());
+            });
+        }
         let key = GetItem {
             space: space(&self.destination),
             item_id: mapping.item_id.clone(),

@@ -122,6 +122,9 @@ pub fn capture(origin: &str) -> Capture {
                 values: vec![],
             },
         }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
     }
 }
 

@@ -453,9 +453,7 @@ async fn remote_window_never_evicts_the_original_receipts(client: &Client) {
     let mut original = Vec::new();
     for _ in 0..trove_host::browser_capture::MAX_TRANSFERS {
         let mut envelope = capture(&media.origin);
-        let mut second = envelope.media[0].clone();
-        second.url.push_str("?second");
-        envelope.media.push(second);
+        envelope.provider = "unregistered-fixture".into();
         original.push(envelope.capture_id.clone());
         assert_eq!(post(&connection, &envelope).await.0, 202);
     }

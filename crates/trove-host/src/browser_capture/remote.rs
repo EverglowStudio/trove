@@ -108,6 +108,8 @@ pub struct RemoteObservation {
     pub remote_id: Option<String>,
     pub mapping: Option<Mapping>,
     pub ready: Option<ReadyFile>,
+    /// All verified ReadyFile results for single- or multi-file remote captures.
+    pub ready_files: Vec<ReadyFile>,
     pub progress: Option<api::JobProgress>,
     /// Retains the first typed failure, including any embedded cleanup branch.
     pub failure: Option<Error>,
@@ -180,7 +182,7 @@ struct Remote {
     destination: Destination,
     node: String,
     generation: String,
-    artifact: String,
+    plugins: HashMap<String, String>,
     stop: CancellationToken,
     state: watch::Sender<Snapshot>,
 }
@@ -241,26 +243,29 @@ impl Remote {
             .await?
             .into_owned();
         super::dispatch::validate_routes(&destination, &routes)?;
-        let plugin = plugins
+        let registered: HashMap<String, String> = plugins
             .plugins
             .into_iter()
-            .find(|p| {
-                p.plugin_id == "trove.browser"
-                    && !p.artifact.is_empty()
+            .filter(|p| {
+                !p.artifact.is_empty()
                     && ["discover", "read"]
                         .iter()
                         .all(|capability| p.capabilities.iter().any(|c| c == capability))
             })
-            .ok_or(Error::Invalid(
+            .map(|p| (p.plugin_id, p.artifact))
+            .collect();
+        if !registered.contains_key("trove.browser") {
+            return Err(Error::Invalid(
                 "browser provider is not registered with resolve/read",
-            ))?;
+            ));
+        }
         Ok(Self {
             client,
             rpc,
             destination,
             node: peer.node_id,
             generation: peer.service_generation,
-            artifact: plugin.artifact,
+            plugins: registered,
             stop,
             state,
         })
@@ -310,6 +315,7 @@ impl Remote {
                 return;
             }
             remote.ready = None;
+            remote.ready_files.clear();
             if detached {
                 remote.stage = RemoteStage::Detached;
                 transfer.outcome = Some(Outcome::Detached);

@@ -182,41 +182,48 @@ async fn host_close_joins_an_active_capture_after_the_close_observer_is_dropped(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central supplies the production browser executable, SHA256 and artifact; no nested build"]
-async fn unsupported_multi_capture_is_visible_and_creates_no_job() {
+async fn multi_media_capture_dispatches_each_file_and_unregistered_provider_creates_no_job() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let host = open(&root.path().join("library")).await;
     let peer = Peer::open(false).await;
     let service = host.enable_browser_capture(capture_config()).await.unwrap();
     let connection = service.connection().await.unwrap();
-    let mut capture = capture(&peer.origin);
-    let mut second = capture.media[0].clone();
+
+    let mut multi = capture(&peer.origin);
+    let mut second = multi.media[0].clone();
     second.url.push_str("?second");
-    capture.media.push(second);
-    assert_eq!(post(&connection, &capture).await.0, 202);
-    let rejected = observe(&service, |state| {
+    second.display_name = "capture-2.bin".into();
+    multi.media.push(second);
+    assert_eq!(post(&connection, &multi).await.0, 202);
+    let settled = observe(&service, |state| {
         state
             .transfers
             .first()
             .is_some_and(|transfer| transfer.outcome.is_some())
     })
     .await;
+    let Some(Outcome::Job(job)) = &settled.transfers[0].outcome else {
+        panic!("multi-media capture did not settle successfully");
+    };
+    assert_eq!(job.state, "completed");
+    assert_eq!(job.published_files, 2);
+    assert_eq!(settled.transfers[0].items.len(), 2);
+
+    let mut invalid = capture(&peer.origin);
+    invalid.provider = "unregistered-provider".into();
+    assert_eq!(post(&connection, &invalid).await.0, 202);
+    let rejected = observe(&service, |state| {
+        state
+            .transfers
+            .get(1)
+            .is_some_and(|transfer| transfer.outcome.is_some())
+    })
+    .await;
     assert!(matches!(
-        rejected.transfers[0].outcome,
+        rejected.transfers[1].outcome,
         Some(Outcome::Failed(_))
     ));
-    assert!(rejected.transfers[0].job.is_none());
-    assert!(
-        host.management()
-            .jobs(JobPage {
-                limit: 128,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .jobs
-            .is_empty()
-    );
-    assert_eq!(peer.gets(), 0);
+    assert!(rejected.transfers[1].job.is_none());
     host.close().await.unwrap();
     peer.close().await;
 }

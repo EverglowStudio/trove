@@ -1,57 +1,153 @@
 use super::*;
-use trove_browser_contract::{Capture, media_id};
+use crate::browser_capture::dispatch::{DispatchItem, plan_capture};
+use tokio::sync::Semaphore;
+use trove_browser_contract::Capture;
 use trove_management::api::*;
 
+const MAX_REMOTE_ITEM_CONCURRENCY: usize = 4;
+
 impl Remote {
-    pub(super) async fn dispatch(&self, capture: Capture, id: &str) -> Result<()> {
-        let bytes = capture
-            .encode(unix_ms().map_err(contract)?)
-            .map_err(contract)?;
-        if bytes.len() > 64 * 1024 {
-            return Err(Error::Invalid("capture exceeds Management input budget"));
+    pub(super) async fn dispatch(self: &Arc<Self>, capture: Capture, id: &str) -> Result<()> {
+        let now = unix_ms().map_err(contract)?;
+        let planned = plan_capture(&capture, &self.plugins, now)?;
+        let primary_command = self.transfer(id)?.command_id;
+
+        let mut items = Vec::with_capacity(planned.len());
+        let mut transfer_items = Vec::with_capacity(planned.len());
+        for (index, item) in planned.into_iter().enumerate() {
+            let command_id = if index == 0 {
+                primary_command.clone()
+            } else {
+                uuid::Uuid::now_v7().to_string()
+            };
+            transfer_items.push(TransferItem {
+                plugin_id: item.plugin_id.clone(),
+                media_id: item.remote_id.clone(),
+                command_id: command_id.clone(),
+                source_id: None,
+                job: None,
+                outcome: None,
+                ready: None,
+            });
+            items.push((index, command_id, item));
         }
-        if capture.provider != "browser"
-            || capture.media.len() != 1
-            || capture.page.source_key.is_some()
-            || capture.media[0].source_key.is_some()
-        {
-            return Err(Error::Invalid(
-                "this destination requires one generic browser file",
-            ));
-        }
-        let remote_id = media_id(&capture, &capture.media[0]).map_err(contract)?;
+
+        let first_remote_id = items[0].2.remote_id.clone();
         self.update(id, |t| {
-            t.remote.as_mut().expect("remote transfer").remote_id = Some(remote_id.clone());
+            t.remote.as_mut().expect("remote transfer").remote_id = Some(first_remote_id);
+            t.items = transfer_items;
         });
-        let source = self
-            .source(&remote_id, &capture.media[0].display_name)
-            .await?;
-        self.update(id, |t| t.source_id = Some(source.id.clone()));
-        let command = self.transfer(id)?.command_id;
+
+        if items.len() == 1 {
+            let (index, command_id, item) = items.into_iter().next().expect("single item");
+            self.submit_and_start_item(id, index, &command_id, &item)
+                .await?;
+            self.stage(id, RemoteStage::Observing);
+            return self.observe(id).await;
+        }
+
+        let semaphore = Arc::new(Semaphore::new(MAX_REMOTE_ITEM_CONCURRENCY));
+        let mut tasks = FuturesUnordered::new();
         self.stage(id, RemoteStage::Submitting);
+        for (index, command_id, item) in items {
+            let remote = self.clone();
+            let capture_id = id.to_owned();
+            let permit_pool = semaphore.clone();
+            tasks.push(async move {
+                let _permit = permit_pool
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Invalid("remote capture semaphore closed"))?;
+                remote
+                    .submit_and_start_item(&capture_id, index, &command_id, &item)
+                    .await?;
+                remote
+                    .observe_item(&capture_id, index, &command_id, &item.plugin_id)
+                    .await
+            });
+        }
+
+        let mut jobs = Vec::new();
+        let mut ready_files = Vec::new();
+        let mut first_error = None;
+        while let Some(result) = tasks.next().await {
+            match result {
+                Ok((job, ready)) => {
+                    jobs.push(job);
+                    if let Some(file) = ready {
+                        ready_files.push(file);
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+
+        let summary = aggregate_jobs(jobs)?;
+        let first_ready = ready_files.first().cloned();
+        let first_mapping = first_ready.as_ref().map(|file| file.mapping.clone());
+        self.update(id, |t| {
+            let remote = t.remote.as_mut().expect("remote transfer");
+            remote.stage = RemoteStage::Settled;
+            remote.mapping = first_mapping;
+            remote.ready = first_ready;
+            remote.ready_files = ready_files;
+            t.job = Some(summary.clone());
+            t.outcome = Some(Outcome::Job(Box::new(summary)));
+        });
+        Ok(())
+    }
+
+    async fn submit_and_start_item(
+        &self,
+        id: &str,
+        index: usize,
+        command_id: &str,
+        item: &DispatchItem,
+    ) -> Result<()> {
+        let source = self
+            .source(&item.plugin_id, &item.remote_id, &item.display_name)
+            .await?;
+        self.update(id, |t| {
+            if index == 0 {
+                t.source_id = Some(source.id.clone());
+            }
+            if let Some(entry) = t.items.get_mut(index) {
+                entry.source_id = Some(source.id.clone());
+            }
+        });
+        if index == 0 {
+            self.stage(id, RemoteStage::Submitting);
+        }
         let job = self
             .call(self.rpc.submit_job(Submit {
                 start: Some(false),
-                command_id: command.clone(),
+                command_id: command_id.to_owned(),
                 source_id: source.id,
-                artifact: self.artifact.clone(),
+                artifact: item.artifact.clone(),
                 max_file_bytes: self.destination.max_file_bytes,
                 ..Default::default()
             }))
             .await?
             .into_owned();
-        self.record_job(id, job)?;
-        self.stage(id, RemoteStage::Starting);
+        self.record_item_job(id, index, job)?;
+        if index == 0 {
+            self.stage(id, RemoteStage::Starting);
+        }
         let admitted = self
             .call(
                 self.rpc.start_job(Start {
-                    command_id: command,
+                    command_id: command_id.to_owned(),
                     anonymous: true,
                     return_on_admission: true,
                     route: Some(self.destination.route.clone()).into(),
                     captured_file: Some(CapturedFileInput {
-                        capture_v1_json: bytes,
-                        media_id: remote_id,
+                        capture_v1_json: item.capture_bytes.clone(),
+                        media_id: item.remote_id.clone(),
                         ..Default::default()
                     })
                     .into(),
@@ -60,26 +156,25 @@ impl Remote {
             )
             .await?
             .into_owned();
-        self.record_job(id, admitted)?;
-        self.stage(id, RemoteStage::Observing);
-        self.observe(id).await
+        self.record_item_job(id, index, admitted)?;
+        Ok(())
     }
 
-    async fn source(&self, remote_id: &str, title: &str) -> Result<Source> {
+    async fn source(&self, plugin_id: &str, remote_id: &str, title: &str) -> Result<Source> {
         let key = RemoteKey {
             kind: "source".into(),
-            provider: "trove.browser".into(),
+            provider: plugin_id.into(),
             workspace_id: self.destination.workspace_id.clone(),
             remote_id: remote_id.into(),
             ..Default::default()
         };
         match self.call(self.rpc.lookup_remote(key)).await {
-            Ok(record) => self.check_source(record.into_owned(), remote_id),
+            Ok(record) => self.check_source(record.into_owned(), plugin_id, remote_id),
             Err(Error::Core(error)) if error.code == weft_core::ErrorCode::NotFound => {
                 let source = Source {
                     id: uuid::Uuid::now_v7().to_string(),
                     workspace_id: self.destination.workspace_id.clone(),
-                    provider: "trove.browser".into(),
+                    provider: plugin_id.into(),
                     remote_id: remote_id.into(),
                     label: "Browser capture".into(),
                     entry_name: super::super::dispatch::entry_name(title),
@@ -107,6 +202,7 @@ impl Remote {
                         .record
                         .into_option()
                         .ok_or(Error::Invalid("source mutation returned no record"))?,
+                    plugin_id,
                     remote_id,
                 )?;
                 if actual != source {
@@ -118,13 +214,13 @@ impl Remote {
         }
     }
 
-    fn check_source(&self, record: Record, remote_id: &str) -> Result<Source> {
+    fn check_source(&self, record: Record, plugin_id: &str, remote_id: &str) -> Result<Source> {
         let Some(record::Value::Source(source)) = record.value else {
             return Err(trove_management::Error::Schema.into());
         };
         if source.id.is_empty()
             || !source.enabled
-            || source.provider != "trove.browser"
+            || source.provider != plugin_id
             || source.remote_id != remote_id
             || source.workspace_id != self.destination.workspace_id
             || source.execution_node_id != self.node

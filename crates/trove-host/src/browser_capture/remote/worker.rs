@@ -107,7 +107,7 @@ async fn serve(
                         remote.update(&id, |t| t.remote = Some(RemoteObservation {
                             stage: RemoteStage::Preparing, node_id: remote.node.clone(),
                             service_generation: remote.generation.clone(), remote_id: None,
-                            mapping: None, ready: None, progress: None, failure: None,
+                            mapping: None, ready: None, ready_files: Vec::new(), progress: None, failure: None,
                         }));
                         automatic.insert(id.clone());
                         let task = remote.clone();
@@ -236,7 +236,9 @@ fn accept_control(
                     task.stage(&id, RemoteStage::Observing);
                     // A stale Ready is invalid while a fresh observation is in flight.
                     task.update(&id, |t| {
-                        t.remote.as_mut().expect("remote transfer").ready = None;
+                        let remote = t.remote.as_mut().expect("remote transfer");
+                        remote.ready = None;
+                        remote.ready_files.clear();
                     });
                     let result = task.observe(&id).await;
                     if let Err(error) = &result {
