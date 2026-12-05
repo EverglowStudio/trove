@@ -58,7 +58,9 @@ enum Command {
     },
     BridgeControllerAttached {
         owner: Uuid,
+        host_instance_id: Option<String>,
         forward: mpsc::Sender<super::BridgeRequestFrame>,
+        reply: oneshot::Sender<Result<(), Error>>,
     },
     BridgeControllerDetached {
         owner: Uuid,
@@ -431,8 +433,13 @@ where
                             bridge_hub.accept_state(owner, frame, reply, &outgoing)?;
                         },
                         Command::BridgeStateEnded { owner } => bridge_hub.state_ended(owner, &outgoing)?,
-                        Command::BridgeControllerAttached { owner, forward } => {
-                            bridge_hub.attach_controller(owner, forward);
+                        Command::BridgeControllerAttached {
+                            owner,
+                            host_instance_id,
+                            forward,
+                            reply,
+                        } => {
+                            bridge_hub.attach_controller(owner, host_instance_id, forward, reply);
                         },
                         Command::BridgeControllerDetached { owner } => {
                             bridge_hub.detach_controller(owner, &outgoing)?;

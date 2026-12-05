@@ -8,12 +8,12 @@ use uuid::Uuid;
 
 use super::*;
 use crate::native::{
-    BridgeAction, BridgeAttachFrame, BridgeErrorCode, BridgeNodeKind, BridgePreferencesStore,
-    BridgeRequestFrame, BridgeResponseFrame, BridgeResponseKind, BridgeResult, BridgeStateFrame,
-    BridgeStateSnapshot, SubscriptionBlockReason,
+    BridgeAction, BridgeAttachFrame, BridgeErrorCode, BridgeJobState, BridgeNodeKind,
+    BridgePreferencesStore, BridgeRequestFrame, BridgeResponseFrame, BridgeResponseKind,
+    BridgeResult, BridgeStateFrame, BridgeStateSnapshot, SubscriptionBlockReason,
     bridge::{
-        BRIDGE_STATE_FRESHNESS_MS, BridgeStateAck, evaluate_subscription_eligibility,
-        load_configured_nodes, reveal_in_finder,
+        BRIDGE_STATE_FRESHNESS_MS, BridgeAttachAck, BridgeStateAck,
+        evaluate_subscription_eligibility, load_configured_nodes, reveal_in_finder,
     },
 };
 
@@ -82,35 +82,64 @@ pub(super) async fn controller_connection(
         return Err(Error::Protocol);
     }
     wire::uuid(&attach.controller_id)?;
+    if let Some(instance) = &attach.host_instance_id {
+        wire::uuid(instance)?;
+    }
     let owner = Uuid::now_v7();
     let (forward_tx, mut forward_rx) = mpsc::channel::<BridgeRequestFrame>(16);
+    let (reply_tx, reply_rx) = oneshot::channel();
     commands
         .send(Command::BridgeControllerAttached {
             owner,
+            host_instance_id: attach.host_instance_id.clone(),
             forward: forward_tx,
+            reply: reply_tx,
         })
         .await
         .map_err(|_| Error::Disconnected)?;
+    let attach_err = reply_rx.await.map_err(|_| Error::Disconnected)?.err();
+    let ack = BridgeAttachAck {
+        controller_id: attach.controller_id,
+        error: attach_err,
+    };
+    framing::write(&mut writer, &ack, MAX_CONTROL_BYTES).await?;
+    if let Some(error) = attach_err {
+        return Err(error);
+    }
 
-    let result = async {
+    // Use a dedicated reader task so framing::read is never cancelled mid-frame across select!.
+    let reader_commands = commands.clone();
+    let mut reader_task = tokio::spawn(async move {
         loop {
-            tokio::select! {
-                biased;
-                request = forward_rx.recv() => {
-                    let Some(request) = request else { return Ok(()); };
-                    framing::write(&mut writer, &request, MAX_FRAME_BYTES).await?;
-                }
-                response = framing::read::<_, BridgeResponseFrame>(&mut reader, MAX_FRAME_BYTES) => {
-                    let Some(response) = response? else { return Ok(()); };
-                    commands
+            match framing::read::<_, BridgeResponseFrame>(&mut reader, MAX_FRAME_BYTES).await {
+                Ok(Some(response)) => {
+                    if reader_commands
                         .send(Command::BridgeResponse { owner, response })
                         .await
-                        .map_err(|_| Error::Disconnected)?;
+                        .is_err()
+                    {
+                        return Err(Error::Disconnected);
+                    }
                 }
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(error),
             }
         }
-    }
-    .await;
+    });
+    let writer_loop = async {
+        while let Some(request) = forward_rx.recv().await {
+            framing::write(&mut writer, &request, MAX_FRAME_BYTES).await?;
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::pin!(writer_loop);
+    let result = tokio::select! {
+        r = &mut reader_task => r.map_err(|_| Error::Protocol)?,
+        w = &mut writer_loop => {
+            reader_task.abort();
+            w
+        }
+    };
     let cleanup = commands
         .send(Command::BridgeControllerDetached { owner })
         .await
@@ -123,7 +152,7 @@ pub(super) struct BridgeHub {
     prefs_store: BridgePreferencesStore,
     configured_nodes: Vec<crate::native::BridgeNode>,
     active_state: Option<(Uuid, BridgeStateFrame)>,
-    controller: Option<(Uuid, mpsc::Sender<BridgeRequestFrame>)>,
+    controller: Option<(Uuid, Option<String>, mpsc::Sender<BridgeRequestFrame>)>,
     inflight_requests: HashMap<String, Uuid>,
 }
 
@@ -170,6 +199,11 @@ impl BridgeHub {
         let checked = frame
             .validate(&self.browser_id, wire::now()?)
             .and_then(|()| {
+                if let Some((_, Some(ctrl_instance), _)) = &self.controller
+                    && ctrl_instance != &frame.host_instance_id
+                {
+                    return Err(Error::Busy);
+                }
                 if let Some((current, previous)) = &self.active_state {
                     if *current != owner {
                         return Err(Error::Busy);
@@ -239,8 +273,26 @@ impl BridgeHub {
             .map_err(|_| Error::Disconnected)
     }
 
-    pub fn attach_controller(&mut self, owner: Uuid, forward: mpsc::Sender<BridgeRequestFrame>) {
-        self.controller = Some((owner, forward));
+    pub fn attach_controller(
+        &mut self,
+        owner: Uuid,
+        host_instance_id: Option<String>,
+        forward: mpsc::Sender<BridgeRequestFrame>,
+        reply: oneshot::Sender<Result<(), Error>>,
+    ) {
+        if self.controller.is_some() {
+            let _ = reply.send(Err(Error::Busy));
+            return;
+        }
+        if let Some(instance) = &host_instance_id
+            && let Some((_, active)) = &self.active_state
+            && &active.host_instance_id != instance
+        {
+            let _ = reply.send(Err(Error::Busy));
+            return;
+        }
+        self.controller = Some((owner, host_instance_id, forward));
+        let _ = reply.send(Ok(()));
     }
 
     pub fn detach_controller(
@@ -251,7 +303,7 @@ impl BridgeHub {
         if self
             .controller
             .as_ref()
-            .is_some_and(|(current, _)| *current == owner)
+            .is_some_and(|(current, _, _)| *current == owner)
         {
             self.controller = None;
             let orphaned: Vec<String> = self
@@ -333,22 +385,45 @@ impl BridgeHub {
                 capture_target_node_id,
                 subscription_target_node_id,
             } => {
-                if let Some(sub_id) = subscription_target_node_id
-                    && snapshot
-                        .nodes
-                        .iter()
-                        .find(|n| &n.node_id == sub_id)
-                        .is_some_and(|n| n.kind == BridgeNodeKind::Local)
+                if let Some(cap_id) = capture_target_node_id
+                    && !snapshot.nodes.iter().any(|n| &n.node_id == cap_id)
                 {
                     self.send_response(
                         outgoing,
                         BridgeResponseFrame::error(
                             &request.request_id,
-                            BridgeErrorCode::LocalOnly,
-                            Some(SubscriptionBlockReason::LocalOnly),
+                            BridgeErrorCode::NotFound,
+                            Some(SubscriptionBlockReason::UnknownNode),
                         ),
                     )?;
                     return Ok(());
+                }
+                if let Some(sub_id) = subscription_target_node_id {
+                    match snapshot.nodes.iter().find(|n| &n.node_id == sub_id) {
+                        None => {
+                            self.send_response(
+                                outgoing,
+                                BridgeResponseFrame::error(
+                                    &request.request_id,
+                                    BridgeErrorCode::NotFound,
+                                    Some(SubscriptionBlockReason::UnknownNode),
+                                ),
+                            )?;
+                            return Ok(());
+                        }
+                        Some(node) if node.kind == BridgeNodeKind::Local => {
+                            self.send_response(
+                                outgoing,
+                                BridgeResponseFrame::error(
+                                    &request.request_id,
+                                    BridgeErrorCode::LocalOnly,
+                                    Some(SubscriptionBlockReason::LocalOnly),
+                                ),
+                            )?;
+                            return Ok(());
+                        }
+                        Some(_) => {}
+                    }
                 }
                 let mut prefs = self.prefs_store.load();
                 if let Some(id) = capture_target_node_id {
@@ -383,12 +458,37 @@ impl BridgeHub {
                 Ok(())
             }
             BridgeAction::LocateLocalItem { path } => {
-                let response = match reveal_in_finder(path) {
+                // Authorize strictly against a verified completed local job record in live state.
+                let authorized_path = snapshot
+                    .jobs
+                    .iter()
+                    .find(|job| {
+                        job.state == BridgeJobState::Completed
+                            && job.local_date_type_path.as_deref() == Some(path.as_str())
+                            && snapshot.nodes.iter().any(|n| {
+                                n.node_id == job.node_id && n.kind == BridgeNodeKind::Local
+                            })
+                    })
+                    .and_then(|job| job.local_date_type_path.clone());
+                let Some(verified_path) = authorized_path else {
+                    self.send_response(
+                        outgoing,
+                        BridgeResponseFrame::error(
+                            &request.request_id,
+                            BridgeErrorCode::NotFound,
+                            None,
+                        ),
+                    )?;
+                    return Ok(());
+                };
+                let response = match reveal_in_finder(&verified_path) {
                     Ok(()) => BridgeResponseFrame {
                         version: 1,
                         kind: BridgeResponseKind::BridgeResponse,
                         request_id: request.request_id,
-                        result: BridgeResult::Located { path: path.clone() },
+                        result: BridgeResult::Located {
+                            path: verified_path,
+                        },
                     },
                     Err(code) => BridgeResponseFrame::error(&request.request_id, code, None),
                 };
@@ -400,11 +500,30 @@ impl BridgeHub {
                 provider,
                 ..
             } => {
-                let preferred = target_node_id
-                    .as_deref()
-                    .or(snapshot.preferences.subscription_target_node_id.as_deref());
+                // Explicit target must match a known node; remembered preference falls back only if absent.
+                let preferred = match target_node_id.as_deref() {
+                    Some(explicit) => Some(explicit),
+                    None => snapshot
+                        .preferences
+                        .subscription_target_node_id
+                        .as_deref()
+                        .filter(|saved| snapshot.nodes.iter().any(|n| n.node_id == *saved)),
+                };
                 let eligibility =
                     evaluate_subscription_eligibility(&snapshot.nodes, preferred, provider, None);
+                if target_node_id.is_some()
+                    && eligibility.block_reason == Some(SubscriptionBlockReason::UnknownNode)
+                {
+                    self.send_response(
+                        outgoing,
+                        BridgeResponseFrame::error(
+                            &request.request_id,
+                            BridgeErrorCode::NotFound,
+                            Some(SubscriptionBlockReason::UnknownNode),
+                        ),
+                    )?;
+                    return Ok(());
+                }
                 let target_online = eligibility.target_node_id.as_deref().is_some_and(|id| {
                     snapshot
                         .nodes
@@ -456,25 +575,93 @@ impl BridgeHub {
                 }
                 self.forward_to_controller(request, outgoing)
             }
-            BridgeAction::SubmitCapture { target_node_id, .. } => {
-                if let Some(node) = snapshot.nodes.iter().find(|n| &n.node_id == target_node_id)
-                    && !node.online
-                {
+            BridgeAction::UpdateSubscription {
+                target_node_id,
+                provider,
+                ..
+            } => {
+                let block_reason = if let Some(provider_id) = provider {
+                    let elig = evaluate_subscription_eligibility(
+                        &snapshot.nodes,
+                        Some(target_node_id.as_str()),
+                        provider_id,
+                        None,
+                    );
+                    // Existing subscription already owns its bound account, so multiple ready
+                    // accounts are allowed on update; all other capability denials fail closed.
+                    match elig.block_reason {
+                        None | Some(SubscriptionBlockReason::AmbiguousAccount) => None,
+                        other => other,
+                    }
+                } else {
+                    match snapshot.nodes.iter().find(|n| &n.node_id == target_node_id) {
+                        None => Some(SubscriptionBlockReason::UnknownNode),
+                        Some(n) if n.kind == BridgeNodeKind::Local => {
+                            Some(SubscriptionBlockReason::LocalOnly)
+                        }
+                        Some(n) if !n.online => Some(SubscriptionBlockReason::Offline),
+                        Some(n) if !n.has_scheduler => {
+                            Some(SubscriptionBlockReason::MissingScheduler)
+                        }
+                        Some(n) if n.route_modes.is_empty() => {
+                            Some(SubscriptionBlockReason::MissingRoute)
+                        }
+                        Some(n)
+                            if !n.plugins.iter().any(|p| {
+                                p.supports_subscription
+                                    && p.route_ready != Some(false)
+                                    && p.can_schedule != Some(false)
+                            }) =>
+                        {
+                            Some(SubscriptionBlockReason::MissingPlugin)
+                        }
+                        Some(_) => None,
+                    }
+                };
+                if let Some(reason) = block_reason {
                     self.send_response(
                         outgoing,
                         BridgeResponseFrame::error(
                             &request.request_id,
-                            BridgeErrorCode::NodeOffline,
-                            None,
+                            BridgeErrorCode::from_block_reason(reason),
+                            Some(reason),
                         ),
                     )?;
                     return Ok(());
                 }
                 self.forward_to_controller(request, outgoing)
             }
-            BridgeAction::CheckCatalogDedup { .. }
-            | BridgeAction::JobAction { .. }
-            | BridgeAction::UpdateSubscription { .. } => {
+            BridgeAction::SubmitCapture { target_node_id, .. }
+            | BridgeAction::CheckCatalogDedup { target_node_id, .. }
+            | BridgeAction::JobAction {
+                node_id: target_node_id,
+                ..
+            } => {
+                match snapshot.nodes.iter().find(|n| &n.node_id == target_node_id) {
+                    None => {
+                        self.send_response(
+                            outgoing,
+                            BridgeResponseFrame::error(
+                                &request.request_id,
+                                BridgeErrorCode::NotFound,
+                                Some(SubscriptionBlockReason::UnknownNode),
+                            ),
+                        )?;
+                        return Ok(());
+                    }
+                    Some(node) if !node.online => {
+                        self.send_response(
+                            outgoing,
+                            BridgeResponseFrame::error(
+                                &request.request_id,
+                                BridgeErrorCode::NodeOffline,
+                                Some(SubscriptionBlockReason::Offline),
+                            ),
+                        )?;
+                        return Ok(());
+                    }
+                    Some(_) => {}
+                }
                 self.forward_to_controller(request, outgoing)
             }
         }
@@ -485,7 +672,7 @@ impl BridgeHub {
         request: BridgeRequestFrame,
         outgoing: &mpsc::Sender<Outgoing>,
     ) -> Result<(), Error> {
-        let Some((owner, forward)) = &self.controller else {
+        let Some((owner, _, forward)) = &self.controller else {
             return self.send_response(
                 outgoing,
                 BridgeResponseFrame::error(

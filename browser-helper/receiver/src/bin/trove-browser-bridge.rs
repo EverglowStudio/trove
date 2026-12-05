@@ -15,8 +15,9 @@ mod unix {
     use trove_browser_helper::{
         CancellationToken,
         native::{
-            CaptureOptions, Client, Config, Error, MAX_CONTROL_BYTES, MediaSelection, Pipe,
-            Selection, default_directory,
+            BridgeErrorCode, BridgeResponseFrame, BridgeStateSnapshot, CaptureOptions, Client,
+            Config, Error, MAX_CONTROL_BYTES, MediaSelection, Pipe, Selection, default_directory,
+            load_configured_nodes,
         },
     };
     use uuid::Uuid;
@@ -79,6 +80,11 @@ mod unix {
             request_id: Option<String>,
             #[arg(long)]
             expires_at_ms: Option<u64>,
+        },
+        /// Attach a live multi-node state publisher & bridge session to a Chrome profile socket.
+        ServeBridge {
+            #[arg(long)]
+            browser_id: String,
         },
     }
 
@@ -196,11 +202,12 @@ mod unix {
     }
 
     pub async fn run(args: Args) -> Result<(), Error> {
+        let directory = match args.directory {
+            Some(path) => path,
+            None => default_directory()?,
+        };
         let client = Client::new(Config {
-            directory: match args.directory {
-                Some(path) => path,
-                None => default_directory()?,
-            },
+            directory: directory.clone(),
             extension_origin: args.extension_origin,
         })?;
         match args.command {
@@ -280,6 +287,40 @@ mod unix {
                     "{}",
                     serde_json::to_string(&receipt).map_err(|_| Error::Protocol)?
                 );
+            }
+            Command::ServeBridge { browser_id } => {
+                let stop = CancellationToken::new();
+                let cancel = stop.clone();
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .map_err(|_| Error::Disconnected)?;
+                let signal = tokio::spawn(async move {
+                    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+                    cancel.cancel();
+                });
+                let initial = BridgeStateSnapshot {
+                    host_connected: true,
+                    nodes: load_configured_nodes(&directory),
+                    ..Default::default()
+                };
+                let (_tx, mut rx) = tokio::sync::watch::channel(initial);
+                let result = client
+                    .run_bridge_session(
+                        &browser_id,
+                        &mut rx,
+                        |request| async move {
+                            BridgeResponseFrame::error(
+                                &request.request_id,
+                                BridgeErrorCode::HostUnavailable,
+                                None,
+                            )
+                        },
+                        &stop,
+                    )
+                    .await;
+                signal.abort();
+                let _ = signal.await;
+                result?;
             }
         }
         Ok(())
@@ -397,6 +438,7 @@ mod unix {
                         page_url_file,
                         ..
                     } => (page_url, page_url_file),
+                    Command::ServeBridge { .. } => unreachable!("list/capture fixture"),
                 };
                 assert!(url.is_none());
                 assert_eq!(file, Some(PathBuf::from("/private/page.json")));

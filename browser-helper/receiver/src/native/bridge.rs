@@ -96,9 +96,11 @@ pub struct BridgeNode {
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionBlockReason {
     NoRemoteNode,
+    UnknownNode,
     LocalOnly,
     Offline,
     MissingScheduler,
+    ProviderCannotSchedule,
     MissingPlugin,
     MissingRoute,
     NoReadyAccount,
@@ -348,6 +350,8 @@ pub enum BridgeAction {
     },
     UpdateSubscription {
         target_node_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
         subscription_id: String,
         expected_revision: String,
         #[serde(default)]
@@ -437,12 +441,21 @@ pub struct BridgeAttachFrame {
     #[serde(rename = "type")]
     pub kind: BridgeAttachKind,
     pub controller_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_instance_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeAttachKind {
     #[serde(rename = "bridge_attach")]
     BridgeAttach,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BridgeAttachAck {
+    pub controller_id: String,
+    pub error: Option<Error>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,10 +480,18 @@ pub fn evaluate_subscription_eligibility(
         .filter(|node| node.kind == BridgeNodeKind::Remote)
         .collect();
 
-    if let Some(target_id) = preferred_target_node_id
-        && let Some(node) = nodes.iter().find(|n| n.node_id == target_id)
-    {
-        return evaluate_node_for_subscription(node, provider, explicit_account_id);
+    if let Some(target_id) = preferred_target_node_id {
+        if let Some(node) = nodes.iter().find(|n| n.node_id == target_id) {
+            return evaluate_node_for_subscription(node, provider, explicit_account_id);
+        }
+        return SubscriptionEligibility {
+            eligible: false,
+            target_node_id: Some(target_id.to_owned()),
+            target_node_label: None,
+            block_reason: Some(SubscriptionBlockReason::UnknownNode),
+            resolved_account_id: None,
+            candidate_accounts: Vec::new(),
+        };
     }
 
     if remotes.is_empty() {
@@ -484,7 +505,7 @@ pub fn evaluate_subscription_eligibility(
         };
     }
 
-    // Prefer an already-eligible online remote when no remembered preference exists.
+    // Prefer an already-eligible online remote when no explicit target was supplied.
     for remote in &remotes {
         let candidate = evaluate_node_for_subscription(remote, provider, explicit_account_id);
         if candidate.eligible {
@@ -537,6 +558,10 @@ fn evaluate_node_for_subscription(
     if ready.is_empty() {
         return blocked(SubscriptionBlockReason::NoReadyAccount, Vec::new());
     }
+    // Honor explicit provider capability denial (`can_schedule == false`) as authoritative.
+    if plugin.can_schedule == Some(false) {
+        return blocked(SubscriptionBlockReason::ProviderCannotSchedule, ready);
+    }
     if let Some(requested) = explicit_account_id {
         if ready.iter().any(|account| account.account_id == requested) {
             return SubscriptionEligibility {
@@ -570,8 +595,10 @@ impl BridgeErrorCode {
             SubscriptionBlockReason::NoRemoteNode | SubscriptionBlockReason::LocalOnly => {
                 Self::LocalOnly
             }
+            SubscriptionBlockReason::UnknownNode => Self::NotFound,
             SubscriptionBlockReason::Offline => Self::NodeOffline,
-            SubscriptionBlockReason::MissingScheduler => Self::MissingScheduler,
+            SubscriptionBlockReason::MissingScheduler
+            | SubscriptionBlockReason::ProviderCannotSchedule => Self::MissingScheduler,
             SubscriptionBlockReason::MissingPlugin => Self::MissingPlugin,
             SubscriptionBlockReason::MissingRoute => Self::MissingRoute,
             SubscriptionBlockReason::NoReadyAccount => Self::NoReadyAccount,
@@ -818,6 +845,7 @@ impl BridgeRequestFrame {
             }
             BridgeAction::UpdateSubscription {
                 target_node_id,
+                provider,
                 subscription_id,
                 expected_revision,
                 include_tags,
@@ -825,6 +853,9 @@ impl BridgeRequestFrame {
                 ..
             } => {
                 validate_id(target_node_id)?;
+                if let Some(p) = provider {
+                    validate_provider(p)?;
+                }
                 validate_id(subscription_id)?;
                 validate_positive_revision(expected_revision)?;
                 validate_video_quality(video_quality.as_deref())?;

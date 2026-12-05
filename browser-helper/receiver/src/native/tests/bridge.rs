@@ -173,6 +173,31 @@ fn subscription_eligibility_reports_exact_blocking_reasons_and_isolates_local_no
         Some(SubscriptionBlockReason::NoReadyAccount)
     );
 
+    // Explicit provider `can_schedule == Some(false)` authoritatively denies subscription.
+    let mut cannot_sched = remote_node(true, true, 1);
+    cannot_sched.plugins[1].can_schedule = Some(false);
+    let res = evaluate_subscription_eligibility(
+        &[local_node(), cannot_sched],
+        Some("nas-remote-1"),
+        "trove.site-alpha",
+        None,
+    );
+    assert!(!res.eligible);
+    assert_eq!(
+        res.block_reason,
+        Some(SubscriptionBlockReason::ProviderCannotSchedule)
+    );
+
+    // Explicit unknown node_id never silently falls back to another remote.
+    let res = evaluate_subscription_eligibility(
+        &ok_nodes,
+        Some("missing-remote-node"),
+        "trove.site-alpha",
+        None,
+    );
+    assert!(!res.eligible);
+    assert_eq!(res.block_reason, Some(SubscriptionBlockReason::UnknownNode));
+
     // Zero ready accounts reports NoReadyAccount.
     let no_acc = vec![local_node(), remote_node(true, true, 0)];
     let res =
@@ -600,6 +625,7 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
             request_id: update_id.clone(),
             action: BridgeAction::UpdateSubscription {
                 target_node_id: "nas-remote-1".into(),
+                provider: Some("trove.site-alpha".into()),
                 subscription_id: "sub-1".into(),
                 expected_revision: "1".into(),
                 include_tags: vec!["tag_a".into(), "tag_c".into()],
@@ -656,6 +682,236 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
     drop(state_tx);
     publisher.await.unwrap().unwrap();
     controller.await.unwrap().unwrap();
+    drop(browser_write);
+    drop(browser_read);
+    host.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and_local_subscription_updates()
+ {
+    let dir = Directory::new();
+    let config = dir.config();
+    let browser_id = Uuid::now_v7().to_string();
+    let (mut browser_read, host_write) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut browser_write) = tokio::io::duplex(64 * 1024);
+    let host_config = config.clone();
+    let host = tokio::spawn(async move { run_host(host_config, host_read, host_write).await });
+
+    framing::write(
+        &mut browser_write,
+        &Hello {
+            version: 1,
+            kind: HelloKind::Hello,
+            browser_id: browser_id.clone(),
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let _initial_status: Value = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let socket = dir.0.join(format!("{browser_id}.sock"));
+    tokio::time::timeout(WAIT, async {
+        while !socket.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Create a verified local completed file and an unverified sibling file.
+    let verified_file = dir.0.join("verified-item.jpg");
+    let unverified_file = dir.0.join("secret-unlisted.jpg");
+    std::fs::write(&verified_file, b"ok").unwrap();
+    std::fs::write(&unverified_file, b"secret").unwrap();
+
+    let snapshot = BridgeStateSnapshot {
+        host_connected: true,
+        nodes: vec![local_node(), remote_node(true, true, 1)],
+        preferences: BridgeTargetPreferences::default(),
+        jobs: vec![
+            BridgeJobStatus {
+                command_id: "job-local-done".into(),
+                node_id: "mac-local".into(),
+                provider: "trove.browser".into(),
+                title: "Verified local".into(),
+                state: BridgeJobState::Completed,
+                phase: "ready".into(),
+                percent: Some(100),
+                bytes_done: 2,
+                bytes_total: Some(2),
+                speed_bps: None,
+                items_done: 1,
+                items_total: 1,
+                error_code: None,
+                can_retry: false,
+                can_cancel: false,
+                local_date_type_path: Some(verified_file.to_string_lossy().into_owned()),
+                updated_at_ms: wire::now().unwrap(),
+            },
+            BridgeJobStatus {
+                command_id: "job-remote-done".into(),
+                node_id: "nas-remote-1".into(),
+                provider: "trove.browser".into(),
+                title: "Remote job cannot reveal locally".into(),
+                state: BridgeJobState::Completed,
+                phase: "ready".into(),
+                percent: Some(100),
+                bytes_done: 2,
+                bytes_total: Some(2),
+                speed_bps: None,
+                items_done: 1,
+                items_total: 1,
+                error_code: None,
+                can_retry: false,
+                can_cancel: false,
+                local_date_type_path: Some(unverified_file.to_string_lossy().into_owned()),
+                updated_at_ms: wire::now().unwrap(),
+            },
+        ],
+    };
+
+    // Start unified session #1 (binds state + controller to one host_instance_id).
+    let (state_tx, mut state_rx) = watch::channel(snapshot);
+    let session_stop = CancellationToken::new();
+    let session_client = Client::new(config.clone()).unwrap();
+    let session_bid = browser_id.clone();
+    let session_stop_task = session_stop.clone();
+    let session = tokio::spawn(async move {
+        session_client
+            .run_bridge_session(
+                &session_bid,
+                &mut state_rx,
+                |req| async move {
+                    BridgeResponseFrame::error(&req.request_id, BridgeErrorCode::Failed, None)
+                },
+                &session_stop_task,
+            )
+            .await
+    });
+    let _pushed: BridgeStateFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1) Competing second controller is rejected with Error::Busy without hijacking session #1.
+    let rival = Client::new(config.clone()).unwrap();
+    let rival_stop = CancellationToken::new();
+    let rival_res = rival
+        .serve_bridge_requests(
+            &browser_id,
+            |req| async move {
+                BridgeResponseFrame::error(&req.request_id, BridgeErrorCode::Failed, None)
+            },
+            &rival_stop,
+        )
+        .await;
+    assert_eq!(rival_res, Err(Error::Busy));
+
+    // 2) Unknown explicit node_id is rejected on SetTargetPreferences & UpdateSubscription.
+    let unknown_pref_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: unknown_pref_id,
+            action: BridgeAction::SetTargetPreferences {
+                capture_target_node_id: Some("ghost-node".into()),
+                subscription_target_node_id: None,
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::NotFound,
+            block_reason: Some(SubscriptionBlockReason::UnknownNode),
+        }
+    );
+
+    // 3) UpdateSubscription targeting local node is blocked with LocalOnly before controller.
+    let bad_upd_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: bad_upd_id,
+            action: BridgeAction::UpdateSubscription {
+                target_node_id: "mac-local".into(),
+                provider: Some("trove.site-alpha".into()),
+                subscription_id: "sub-1".into(),
+                expected_revision: "1".into(),
+                include_tags: Vec::new(),
+                include_tag_mode: TagMatchMode::All,
+                enabled: Some(false),
+                video_quality: None,
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::LocalOnly,
+            block_reason: Some(SubscriptionBlockReason::LocalOnly),
+        }
+    );
+
+    // 4) LocateLocalItem rejects arbitrary or remote-node paths with NotFound!
+    for forbidden_path in [
+        "/etc/hosts".to_owned(),
+        unverified_file.to_string_lossy().into_owned(),
+    ] {
+        let loc_id = Uuid::now_v7().to_string();
+        framing::write(
+            &mut browser_write,
+            &BridgeRequestFrame {
+                version: 1,
+                kind: BridgeRequestKind::BridgeRequest,
+                request_id: loc_id,
+                action: BridgeAction::LocateLocalItem {
+                    path: forbidden_path,
+                },
+            },
+            MAX_CONTROL_BYTES,
+        )
+        .await
+        .unwrap();
+        let resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resp.result,
+            BridgeResult::Error {
+                code: BridgeErrorCode::NotFound,
+                block_reason: None,
+            }
+        );
+    }
+
+    session_stop.cancel();
+    drop(state_tx);
+    session.await.unwrap().unwrap();
     drop(browser_write);
     drop(browser_read);
     host.await.unwrap().unwrap();
