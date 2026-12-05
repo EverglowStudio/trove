@@ -46,12 +46,20 @@ services:
     ports:
       - "${LAN_IP:?LAN IPv4 required}:${LAN_PORT:?LAN port required}:8787"
     read_only: true
+    environment:
+      TROVE_NAS_SCRATCH_DIR: /scratch
+      TROVE_NAS_DB_VOLUME_SHARED_PATH: "${TROVE_NAS_DB_VOLUME_SHARED_PATH:-}"
     tmpfs:
       - /tmp:rw,nosuid,nodev,mode=1777
     volumes:
       - type: bind
         source: ${VOLUME_ROOT:?dedicated store directory required}
         target: /volume
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SCRATCH_ROOT:?dedicated scratch directory required}
+        target: /scratch
         bind:
           create_host_path: false
       - type: bind

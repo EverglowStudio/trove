@@ -18,8 +18,9 @@ Create one private store directory on the intended volume. Run
 expected filesystem UUID and write it to `$VOLUME_ROOT/.trove-volume-id`.
 Use that UUID in the private [NAS configuration](../../src/bin/trove-nas/README.md).
 The Compose paths inside the container are `/volume/library` (data root),
-`/config` (secrets and role configuration), `/plugins` and `/input`. The target
-PG data directory resides on the SSD. Give the volume root, PostgreSQL 18
+`/scratch` (dedicated remux scratch root), `/config` (secrets and role
+configuration), `/plugins` and `/input`. `PG_ROOT` is mounted only into `pg`
+and never into `nas`. The target PG data directory resides on the SSD. Give the volume root, PostgreSQL 18
 parent directory and the password file to the postgres UID from the pinned image. Provision a dedicated empty PG directory, a
 `0600` `pg-password` file and a corresponding `0600` database URL file with host
 `pg`, user `trove` and database `trove`. Place the private TLS key and both
@@ -47,6 +48,8 @@ CONFIG_ROOT=/volume2/ssd/trove-isolated/releases/r1/config
 PLUGIN_ROOT=/volume2/ssd/trove-isolated/releases/r1/plugins
 INPUT_ROOT=/volume1/store/trove-isolated-input
 VOLUME_ROOT=/volume1/store/trove-isolated
+SCRATCH_ROOT=/volume2/ssd/trove-isolated/remux-scratch
+TROVE_NAS_DB_VOLUME_SHARED_PATH=/scratch
 LAN_IP=192.0.2.10
 LAN_PORT=8787
 TROVE_EPHEMERAL=false
@@ -85,10 +88,38 @@ directories, credentials and immutable releases. Its `plugin-update` copies
 the active manifest and hard-links existing binaries and browser declarations
 into a new release before replacing the requested plugin.
 Pass `--volume-root` during `--init` to place `VOLUME_ROOT` on a disjoint data
-volume while keeping PostgreSQL and release state on SSD. Use
-`just trove-nas export-profile` to atomically merge a formal profile into
+volume while keeping PostgreSQL and release state on SSD, and optionally pass
+`--scratch-root` (default `${ROOT}/remux-scratch`) to bind a dedicated `0700`
+scratch directory at `/scratch` (`TROVE_NAS_SCRATCH_DIR=/scratch`). `./deploy`
+verifies `SCRATCH_ROOT` identity, non-overlap with `VOLUME_ROOT`/`PG_ROOT`/control
+and protected directories, private `0700` ownership for the NAS UID/GID, and at
+least `64 GiB` available on the actual `SCRATCH_ROOT` filesystem, and removes it
+during `--ephemeral` teardown even across volumes. `TROVE_NAS_DB_VOLUME_SHARED_PATH`
+is set only when `deploy` verifies `PG_ROOT` shares the same device and filesystem
+UUID as `SCRATCH_ROOT` (`/scratch`) or `VOLUME_ROOT` (`/volume`), and is otherwise
+omitted. Use `just trove-nas export-profile` to atomically merge a formal profile into
 `~/.config/trove/remotes.toml` and optionally write a read-peer directory with
 `ca.pem`, `library.token` and `peer.json`.
+
+### Layout upgrades for initialized stacks
+
+Existing registered stacks created before `SCRATCH_ROOT` can upgrade their
+`compose.yaml`, `deploy` script, directory identity metadata, and retained
+release `.env` files atomically via `upgrade-layout` (`--dry-run` by default;
+pass `--apply` to commit):
+
+```sh
+"$candidate_deploy" upgrade-layout --project "$project" \
+  --scratch-root /volume2/ssd/"$project"/remux-scratch \
+  --to-deploy-sha256 "$candidate_deploy_sha" \
+  --to-compose-sha256 "$candidate_compose_sha" --dry-run
+```
+
+`upgrade-layout --apply` provisions and preflight-checks the actual `SCRATCH_ROOT`,
+backfills `SCRATCH_ROOT` and verified `TROVE_NAS_DB_VOLUME_SHARED_PATH` atomically
+into existing release `.env` files before replacing `compose.yaml`, and updates
+the session manifest and project registry so that a failed subsequent activation
+can roll back to the previous release cleanly.
 
 `prune` previews changes by default. It protects the current and previous
 releases plus the newest `--keep` release files, ordered by modification time.
@@ -206,7 +237,7 @@ docker compose --env-file releases/r1.env \
 
 Because `Dockerfile.media` runs `trove-nas` as non-root (`TROVE_UID:TROVE_GID`)
 while keeping private modes (`0700` directories, `0600` config/secret files,
-`0500` companion workers), bind-mounted NAS trees (`$VOLUME_ROOT`,
+`0500` companion workers), bind-mounted NAS trees (`$VOLUME_ROOT`, `$SCRATCH_ROOT`,
 `$CONFIG_ROOT` excluding `pg-password`, `$PLUGIN_ROOT`, `$INPUT_ROOT`, and
 `$VIDEO_TOOLS_CONFIG`) must be owned by `TROVE_UID:TROVE_GID`, while `$PG_ROOT`
 and `$CONFIG_ROOT/pg-password` remain exclusively owned by PostgreSQL's
@@ -217,10 +248,10 @@ When invoking `docker compose` manually, provision ownership explicitly before
 starting:
 
 ```sh
-chown -R "$TROVE_UID:$TROVE_GID" "$VOLUME_ROOT" "$PLUGIN_ROOT" "$INPUT_ROOT"
+chown -R "$TROVE_UID:$TROVE_GID" "$VOLUME_ROOT" "$SCRATCH_ROOT" "$PLUGIN_ROOT" "$INPUT_ROOT"
 chown "$TROVE_UID:$TROVE_GID" "$CONFIG_ROOT" "$VIDEO_TOOLS_CONFIG" \
   "$CONFIG_ROOT"/{nas.json,database-url,library.token,management.token,tls.crt,tls.key}
-chmod 0700 "$VOLUME_ROOT" "$CONFIG_ROOT" "$PLUGIN_ROOT" "$INPUT_ROOT"
+chmod 0700 "$VOLUME_ROOT" "$SCRATCH_ROOT" "$CONFIG_ROOT" "$PLUGIN_ROOT" "$INPUT_ROOT"
 chmod 0600 "$VIDEO_TOOLS_CONFIG" \
   "$CONFIG_ROOT"/{nas.json,database-url,library.token,management.token,tls.crt,tls.key}
 # Keep PostgreSQL data and password file owned exclusively by the postgres UID:
