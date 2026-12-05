@@ -246,9 +246,17 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
                 Err(Error::MountCancelled)
             },
             unmount: async move |path: &Path, resource: &transport::Resource| {
-                filesystem::unmount_owned(path, resource).await?;
-                unmounted.send(resource.address).unwrap();
-                Ok(())
+                let result = filesystem::unmount_owned(path, resource).await;
+                if result.is_ok() {
+                    unmounted.send(resource.address).unwrap();
+                }
+                filesystem::UnmountOutcome {
+                    result,
+                    still_busy_owned: false,
+                }
+            },
+            retry_unmount: async move |_: &Path, _: &transport::Resource, _: CancellationToken| {
+                panic!("unexpected busy retry on unmounted route-exit contract");
             },
         };
         let route_failure = async move {
@@ -291,6 +299,233 @@ async fn standalone_route_exit_cancels_unmounts_and_drains_the_mount() {
     })
     .await
     .expect("route failure must drain a standalone mount");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_shutdown_unmount_retries_concurrently_during_close_drain_and_preserves_error() {
+    use std::sync::Mutex;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone, Debug)]
+    struct CapturedEvent {
+        target: String,
+        level: tracing::Level,
+        fields: Vec<(String, String)>,
+    }
+
+    #[derive(Default)]
+    struct FieldVisitor {
+        fields: Vec<(String, String)>,
+    }
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields
+                .push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields
+                .push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+
+    struct CaptureLayer {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = FieldVisitor::default();
+            event.record(&mut visitor);
+            let metadata = event.metadata();
+            if metadata.target() == "trove::mount" {
+                self.events.lock().unwrap().push(CapturedEvent {
+                    target: metadata.target().to_owned(),
+                    level: *metadata.level(),
+                    fields: visitor.fields,
+                });
+            }
+        }
+    }
+
+    fn contains_error(error: &Error, predicate: &impl Fn(&Error) -> bool) -> bool {
+        if predicate(error) {
+            return true;
+        }
+        match error {
+            Error::Cleanup { cause, cleanup } => {
+                contains_error(cause, predicate) || contains_error(cleanup, predicate)
+            }
+            _ => false,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let path = base.join("busy-mount-secret-path");
+    std::fs::create_dir(&path).unwrap();
+    let host = TroveHost::initialize(library(&base.join("library")))
+        .await
+        .unwrap();
+    let config = config(&host, path.clone()).await;
+    let mount_id = config.mount_id.clone();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::Registry::default().with(CaptureLayer {
+        events: Arc::clone(&events),
+    });
+
+    let (bootstrapped_tx, bootstrapped_rx) = oneshot::channel();
+    let (retry_started_tx, retry_started_rx) = oneshot::channel();
+    let (retry_cancelled_tx, mut retry_cancelled_rx) = oneshot::channel();
+    let (allow_retry_exit_tx, allow_retry_exit_rx) = oneshot::channel();
+    let files = host.files();
+    let management = host.management();
+    let lifetime = Lifetime::spawn(move |signals| {
+        async move {
+            let commands = MountCommands {
+                mount: async move |_: &Path,
+                                   resource: &transport::Resource,
+                                   _: CancellationToken| {
+                    // Bootstrap a real probe-only native session so MountHost::close
+                    // genuinely stays pending until Detach arrives over mount HTTP.
+                    let client = weft_mount_bridge::MountClient::authenticated_loopback(
+                        &format!("http://{}", resource.address),
+                        &resource.token,
+                    )
+                    .unwrap();
+                    let process = weft_file_host::mount::extension_process_identity(
+                        std::process::id(),
+                        uuid::Uuid::now_v7().to_string(),
+                    )
+                    .unwrap();
+                    let info = client
+                        .bootstrap(weft_mount_bridge::BootstrapRequest { mount_id, process })
+                        .await
+                        .unwrap();
+                    bootstrapped_tx
+                        .send((
+                            client,
+                            info.session,
+                            resource.address,
+                            resource.token.clone(),
+                            resource.url.clone(),
+                        ))
+                        .ok()
+                        .unwrap();
+                    Err(Error::MountCancelled)
+                },
+                unmount: async move |_: &Path, _: &transport::Resource| {
+                    filesystem::UnmountOutcome {
+                        result: Error::combine(
+                            Err(Error::MountCommand {
+                                operation: "unmount",
+                                code: Some(1),
+                            }),
+                            Err(Error::Invalid("owned OS mount remains after unmount")),
+                        ),
+                        still_busy_owned: true,
+                    }
+                },
+                retry_unmount:
+                    async move |_: &Path, _: &transport::Resource, retry_stop: CancellationToken| {
+                        retry_started_tx.send(()).unwrap();
+                        retry_stop.cancelled().await;
+                        retry_cancelled_tx.send(()).unwrap();
+                        allow_retry_exit_rx.await.unwrap();
+                    },
+            };
+            run(
+                &files,
+                management,
+                config,
+                true,
+                signals,
+                commands,
+                std::future::pending(),
+            )
+            .await
+        }
+        .with_subscriber(subscriber)
+    });
+    host.admission.lock().unwrap().mount = Some(lifetime.clone());
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (client, session, address, token, url) = bootstrapped_rx.await.unwrap();
+        retry_started_rx.await.unwrap();
+        assert!(lifetime.done.completed().is_none());
+        assert!(retry_cancelled_rx.try_recv().is_err());
+
+        // Deliver real Detach over the still-live loopback HTTP listener while
+        // retry_unmount runs concurrently with mounted.close().
+        client.detach(session).await.unwrap();
+        retry_cancelled_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            lifetime.done.completed().is_none(),
+            "mount::run must join retry_unmount before completing"
+        );
+
+        allow_retry_exit_tx.send(()).unwrap();
+        let error = lifetime.done.await.unwrap_err();
+        assert!(
+            contains_error(&error, &|e| matches!(
+                e,
+                Error::MountCommand {
+                    operation: "unmount",
+                    code: Some(1)
+                }
+            )),
+            "missing MountCommand in error chain: {error:?}"
+        );
+        assert!(
+            contains_error(&error, &|e| matches!(
+                e,
+                Error::Invalid("owned OS mount remains after unmount")
+            )),
+            "missing remaining-mount error in chain: {error:?}"
+        );
+
+        client.close_transport().await;
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        host.close().await.unwrap_err();
+
+        let captured = events.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1, "expected one warning, got {captured:?}");
+        let warn = &captured[0];
+        assert_eq!(warn.target, "trove::mount");
+        assert_eq!(warn.level, tracing::Level::WARN);
+        assert!(warn
+            .fields
+            .iter()
+            .any(|(k, v)| k == "operation" && v == "unmount"));
+        assert!(warn.fields.iter().any(|(k, v)| {
+            k == "message"
+                && v == "ordinary unmount remained busy; continuing non-destructive retries during close drain"
+        }));
+        assert_eq!(warn.fields.len(), 2, "unexpected warning fields: {warn:?}");
+
+        let rendered = format!("{error:?} {error} {captured:?}");
+        for forbidden in [
+            path.to_str().unwrap(),
+            &url,
+            &token,
+            &address.to_string(),
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "leaked private identity {forbidden:?} in {rendered}"
+            );
+        }
+    })
+    .await
+    .expect("busy close drain must cancel and join concurrent unmount retry");
 }
 
 #[tokio::test]

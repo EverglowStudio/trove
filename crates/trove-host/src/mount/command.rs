@@ -21,6 +21,44 @@ pub(super) struct Output {
 }
 
 impl Output {
+    #[cfg(test)]
+    pub(super) fn ok() -> Self {
+        Self::from_code(0, false, false, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn busy(code: i32) -> Self {
+        Self::from_code(code, true, false, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn failed(code: i32) -> Self {
+        Self::from_code(code, false, false, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn overflow(code: i32, busy: bool) -> Self {
+        Self::from_code(code, busy, true, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancelled() -> Self {
+        Self::from_code(1, false, false, true)
+    }
+
+    #[cfg(test)]
+    fn from_code(code: i32, busy: bool, overflow: bool, cancelled: bool) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        debug_assert!((0..=255).contains(&code));
+        Self {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            busy,
+            overflow,
+            cancelled,
+        }
+    }
+
     pub(super) fn resource_busy(&self) -> bool {
         self.busy && !self.status.success() && !self.cancelled && !self.overflow
     }

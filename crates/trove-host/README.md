@@ -521,7 +521,7 @@ error while attempting cleanup of any actual volume it installed. Preparation
 errors are retained in the same error chain and still lead to the exact owned
 OS unmount attempt and the remaining drain steps.
 
-An ordinary unmount reporting a busy FSKit volume retries for up to five seconds, checking ownership each time. A still-busy volume returns the unmount error and keeps HTTP available for native drainage. If Bootstrap
+An ordinary unmount reporting a busy FSKit volume retries for up to five seconds, checking ownership each time. A still-busy owned volume retains the unmount error, keeps HTTP available for native drainage, and continues non-destructive ordinary `/sbin/umount` retries (rechecking exact ownership each time, with no forced unmount) until close drains or ownership clears. If Bootstrap
 occurred without an OS mount, or native quiescence cannot yet be established,
 close remains pending until the original native session reports Detach or its
 registered OS exit is observed. Socket loss, elapsed time and an absent mount

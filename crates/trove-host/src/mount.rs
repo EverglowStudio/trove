@@ -172,9 +172,10 @@ pub(crate) struct Lifetime {
     mounted: watch::Receiver<Option<Arc<MountHost>>>,
 }
 
-struct MountCommands<M, U> {
+struct MountCommands<M, U, R> {
     mount: M,
     unmount: U,
+    retry_unmount: R,
 }
 
 struct Signals {
@@ -200,7 +201,8 @@ impl Lifetime {
                 signals,
                 MountCommands {
                     mount: filesystem::mount,
-                    unmount: filesystem::unmount_owned,
+                    unmount: filesystem::unmount_owned_outcome,
+                    retry_unmount: filesystem::retry_ordinary_unmount_until_stopped,
                 },
                 crate::transport::file_services_failure(&files),
             )
@@ -351,18 +353,19 @@ fn cancelled(stop: &CancellationToken) -> Result<()> {
     }
 }
 
-async fn run<M, U>(
+async fn run<M, U, R>(
     files: &FileHost,
     management: Arc<trove_management::Management>,
     config: Config,
     initialize: bool,
     signals: Signals,
-    commands: MountCommands<M, U>,
+    commands: MountCommands<M, U, R>,
     service_failure: impl Future<Output = Error>,
 ) -> Result<()>
 where
     M: AsyncFnOnce(&Path, &transport::Resource, CancellationToken) -> Result<()>,
-    U: AsyncFnOnce(&Path, &transport::Resource) -> Result<()>,
+    U: AsyncFnOnce(&Path, &transport::Resource) -> filesystem::UnmountOutcome,
+    R: AsyncFnOnce(&Path, &transport::Resource, CancellationToken),
 {
     tokio::pin!(service_failure);
     let Signals {
@@ -489,20 +492,40 @@ where
         result = Error::combine(result, mounted.prepare_unmount().await.map_err(Error::from));
         retain_failure(&failure, &result);
     }
+    let mut still_busy_owned = false;
     if attempted {
         let connection = listener.as_ref().expect("attempted mount listener");
         // A failed command can still have installed a volume. The exact private
         // resource in the actual table is the authority for our cleanup scope.
-        result = Error::combine(
-            result,
-            (commands.unmount)(&config.path, &connection.resource).await,
-        );
+        let outcome = (commands.unmount)(&config.path, &connection.resource).await;
+        still_busy_owned = outcome.still_busy_owned;
+        result = Error::combine(result, outcome.result);
         retain_failure(&failure, &result);
     }
     if let Some(mounted) = host {
         // No timeout, socket event or failed command can discharge native reply
         // ownership. A probe-only session may await real Detach/NOTE_EXIT here.
-        result = Error::combine(result, mounted.close().await.map_err(Error::from));
+        let close_result = if still_busy_owned {
+            let connection = listener.as_ref().expect("attempted mount listener");
+            tracing::warn!(
+                target: "trove::mount",
+                operation = "unmount",
+                "ordinary unmount remained busy; continuing non-destructive retries during close drain"
+            );
+            let retry_stop = CancellationToken::new();
+            let stop_on_close = retry_stop.clone();
+            let close = async {
+                let close_result = mounted.close().await.map_err(Error::from);
+                stop_on_close.cancel();
+                close_result
+            };
+            let retry = (commands.retry_unmount)(&config.path, &connection.resource, retry_stop);
+            let (close_result, ()) = tokio::join!(close, retry);
+            close_result
+        } else {
+            mounted.close().await.map_err(Error::from)
+        };
+        result = Error::combine(result, close_result);
         retain_failure(&failure, &result);
     }
     if let Some(connection) = listener {
