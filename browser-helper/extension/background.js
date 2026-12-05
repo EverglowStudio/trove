@@ -1,14 +1,25 @@
 import { uuidv7 } from "./uuidv7.js";
+import { networkUrl } from "./protocol.js";
 import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
 import { CredentialStatusView } from "./account-status.js";
 import { registerDevReload } from "./dev-reload.js";
-import { DEFAULT_MIN_IMAGE_DIMENSION, MediaSniffer, updateTabBadge } from "./sniffer.js";
-import { collectPassiveObserverConfigs, matchSiteAdapter } from "./adapters/registry.js";
+import {
+  DEFAULT_MIN_IMAGE_DIMENSION,
+  MAX_HLS_PLAYLIST_BYTES,
+  MediaSniffer,
+  isAllowedHlsProbeUrl,
+  parseHlsPlaylist,
+  updateTabBadge
+} from "./sniffer.js";
+import { collectPassiveObserverConfigs, matchSiteAdapter, selectDefaultQuality } from "./adapters/registry.js";
 import { registerInstalledAdapters } from "./adapters/installed.js";
 
 const RECONNECT = "trove-native-reconnect";
 const UI_PREFS_KEY = "troveUiPrefsV1";
+const UNCONFIRMED_OPS_SESSION_KEY = "troveUnconfirmedOpsV1";
 const BRIDGE_RPC_TIMEOUT_MS = 30_000;
+const HLS_PROBE_TIMEOUT_MS = 10_000;
+const MAX_HLS_REDIRECT_HOPS = 5;
 const MAX_UNCONFIRMED_OPS = 64;
 const MUTATING_BRIDGE_ACTIONS = new Set([
   "submit_capture",
@@ -16,6 +27,20 @@ const MUTATING_BRIDGE_ACTIONS = new Set([
   "update_subscription",
   "job_action"
 ]);
+const MUTATING_EXTERNAL_OPS = new Set([
+  "confirm",
+  "dispatch",
+  "publish"
+]);
+
+function isMutatingBridgeAction(action) {
+  if (!action || typeof action !== "object") return false;
+  if (MUTATING_BRIDGE_ACTIONS.has(action.kind)) return true;
+  if (action.kind === "external_operation") {
+    return MUTATING_EXTERNAL_OPS.has(action.operation?.op);
+  }
+  return false;
+}
 
 let opening;
 let connection;
@@ -56,10 +81,61 @@ function broadcastBridgeState() {
   } catch { /* No popup or SidePanel currently listening. */ }
 }
 
+function persistUnconfirmedOps() {
+  if (typeof chrome?.storage?.session?.set !== "function") return;
+  try {
+    void Promise.resolve(
+      chrome.storage.session.set({
+        [UNCONFIRMED_OPS_SESSION_KEY]: [...unconfirmedOps.values()].slice(-MAX_UNCONFIRMED_OPS)
+      })
+    ).catch(() => {});
+  } catch { /* Best-effort session persistence. */ }
+}
+
+let unconfirmedHydrationPromise = null;
+function hydrateUnconfirmedOps() {
+  if (unconfirmedHydrationPromise) return unconfirmedHydrationPromise;
+  unconfirmedHydrationPromise = (async () => {
+    if (typeof chrome?.storage?.session?.get !== "function") return;
+    try {
+      const stored = await chrome.storage.session.get(UNCONFIRMED_OPS_SESSION_KEY);
+      const list = stored?.[UNCONFIRMED_OPS_SESSION_KEY];
+      if (!Array.isArray(list)) return;
+      for (const raw of list.slice(-MAX_UNCONFIRMED_OPS)) {
+        if (!raw || typeof raw !== "object" || typeof raw.request_id !== "string" || typeof raw.action_kind !== "string") {
+          continue;
+        }
+        if (unconfirmedOps.has(raw.request_id)) continue;
+        unconfirmedOps.set(raw.request_id, {
+          request_id: raw.request_id,
+          action_kind: raw.action_kind,
+          external_op: typeof raw.external_op === "string" ? raw.external_op : null,
+          provider: typeof raw.provider === "string" ? raw.provider : null,
+          operation_id: typeof raw.operation_id === "string" ? raw.operation_id : null,
+          command_id: typeof raw.command_id === "string" ? raw.command_id : null,
+          target_node_id: typeof raw.target_node_id === "string" ? raw.target_node_id : null,
+          capture_id: typeof raw.capture_id === "string" ? raw.capture_id : null,
+          subscription_id: typeof raw.subscription_id === "string" ? raw.subscription_id : null,
+          timed_out_at_ms: Number.isFinite(raw.timed_out_at_ms) ? raw.timed_out_at_ms : Date.now()
+        });
+      }
+      while (unconfirmedOps.size > MAX_UNCONFIRMED_OPS) {
+        const oldest = unconfirmedOps.keys().next().value;
+        unconfirmedOps.delete(oldest);
+      }
+    } catch { /* Ignore unavailable session storage. */ }
+  })();
+  return unconfirmedHydrationPromise;
+}
+
 function recordUnconfirmedOp(requestId, action) {
   const entry = {
     request_id: requestId,
     action_kind: action.kind,
+    external_op: action.kind === "external_operation" ? (action.operation?.op ?? null) : null,
+    provider: action.provider ?? null,
+    operation_id: action.operation?.operation_id ?? null,
+    command_id: action.operation?.command_id ?? action.command_id ?? null,
     target_node_id: action.target_node_id ?? action.node_id ?? null,
     capture_id: action.capture?.capture_id ?? null,
     subscription_id: action.subscription_id ?? null,
@@ -70,8 +146,45 @@ function recordUnconfirmedOp(requestId, action) {
     const oldest = unconfirmedOps.keys().next().value;
     unconfirmedOps.delete(oldest);
   }
+  persistUnconfirmedOps();
   broadcastBridgeState();
   return entry;
+}
+
+function recordUncertainExternalOpResult(requestId, result) {
+  const entry = {
+    request_id: requestId,
+    action_kind: "external_operation",
+    external_op: typeof result.external_op === "string" ? result.external_op : null,
+    provider: typeof result.provider === "string" ? result.provider : null,
+    operation_id: typeof result.operation_id === "string" ? result.operation_id : null,
+    command_id: typeof result.command_id === "string" ? result.command_id : null,
+    target_node_id: typeof result.target_node_id === "string" ? result.target_node_id : null,
+    capture_id: null,
+    subscription_id: null,
+    timed_out_at_ms: Date.now()
+  };
+  unconfirmedOps.set(requestId, entry);
+  while (unconfirmedOps.size > MAX_UNCONFIRMED_OPS) {
+    const oldest = unconfirmedOps.keys().next().value;
+    unconfirmedOps.delete(oldest);
+  }
+  persistUnconfirmedOps();
+  return entry;
+}
+
+function unconfirmedResultFromEntry(op) {
+  return {
+    type: "unconfirmed",
+    code: "unconfirmed",
+    request_id: op.request_id,
+    capture_id: op.capture_id,
+    action_kind: op.action_kind,
+    external_op: op.external_op,
+    provider: op.provider,
+    operation_id: op.operation_id,
+    command_id: op.command_id
+  };
 }
 
 async function syncPassiveObservers() {
@@ -121,19 +234,13 @@ function rejectPendingBridgeRpcs(code = "host_unavailable") {
   for (const [id, pending] of [...pendingBridgeRpcs.entries()]) {
     pendingBridgeRpcs.delete(id);
     clearTimeout(pending.timer);
-    if (MUTATING_BRIDGE_ACTIONS.has(pending.action.kind)) {
+    if (isMutatingBridgeAction(pending.action)) {
       const op = recordUnconfirmedOp(id, pending.action);
       pending.resolve({
         version: 1,
         type: "bridge_response",
         request_id: id,
-        result: {
-          type: "unconfirmed",
-          code: "unconfirmed",
-          request_id: op.request_id,
-          capture_id: op.capture_id,
-          action_kind: op.action_kind
-        }
+        result: unconfirmedResultFromEntry(op)
       });
     } else {
       pending.resolve({ version: 1, type: "bridge_response", request_id: id, result: { type: "error", code } });
@@ -151,7 +258,7 @@ function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS) {
     });
   }
   const requestId = uuidv7();
-  const isMutation = MUTATING_BRIDGE_ACTIONS.has(action?.kind);
+  const isMutation = isMutatingBridgeAction(action);
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       pendingBridgeRpcs.delete(requestId);
@@ -161,13 +268,7 @@ function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS) {
           version: 1,
           type: "bridge_response",
           request_id: requestId,
-          result: {
-            type: "unconfirmed",
-            code: "unconfirmed",
-            request_id: op.request_id,
-            capture_id: op.capture_id,
-            action_kind: op.action_kind
-          }
+          result: unconfirmedResultFromEntry(op)
         });
       } else {
         resolve({
@@ -197,6 +298,117 @@ function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS) {
       });
     }
   });
+}
+
+async function checkHlsHopAllowed(rawUrl, { allowLoopback = false } = {}) {
+  let parsed;
+  try { parsed = networkUrl(rawUrl); } catch { return { ok: false, error: "invalid_url" }; }
+  if (!isAllowedHlsProbeUrl(parsed.href, { allowLoopback })) {
+    return { ok: false, error: "disallowed_destination" };
+  }
+  if (typeof chrome?.permissions?.contains === "function") {
+    try {
+      const allowed = await chrome.permissions.contains({ origins: [`${parsed.origin}/*`] });
+      if (!allowed) return { ok: false, error: "permission_required" };
+    } catch {
+      return { ok: false, error: "permission_required" };
+    }
+  }
+  return { ok: true, url: parsed };
+}
+
+async function fetchBoundedPlaylistText(initialHref, maxBytes = MAX_HLS_PLAYLIST_BYTES, { allowLoopback = false } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HLS_PROBE_TIMEOUT_MS);
+  try {
+    let currentHref = initialHref;
+    for (let hop = 0; hop <= MAX_HLS_REDIRECT_HOPS; hop++) {
+      const check = await checkHlsHopAllowed(currentHref, { allowLoopback });
+      if (!check.ok) return check;
+      const currentUrl = check.url;
+      const response = await fetch(currentUrl.href, {
+        method: "GET",
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "manual",
+        signal: controller.signal
+      });
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        const location = typeof response.headers?.get === "function" ? response.headers.get("location") : null;
+        if (!location) return { ok: false, error: "redirect_blocked" };
+        if (hop >= MAX_HLS_REDIRECT_HOPS) return { ok: false, error: "too_many_redirects" };
+        try {
+          currentHref = new URL(location, currentUrl.href).href;
+        } catch {
+          return { ok: false, error: "invalid_redirect_url" };
+        }
+        continue;
+      }
+      if (!response.ok) return { ok: false, error: `http_${response.status}` };
+      if (response.body && typeof response.body.getReader === "function") {
+        const reader = response.body.getReader();
+        let size = 0;
+        const chunks = [];
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > maxBytes) return { ok: false, error: "playlist_too_large" };
+            chunks.push(value);
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        return { ok: true, text: new TextDecoder().decode(bytes), finalUrl: currentUrl.href };
+      }
+      const text = await response.text();
+      if (new TextEncoder().encode(text).byteLength > maxBytes) {
+        return { ok: false, error: "playlist_too_large" };
+      }
+      return { ok: true, text, finalUrl: currentUrl.href };
+    }
+    return { ok: false, error: "too_many_redirects" };
+  } catch {
+    return { ok: false, error: "fetch_failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probeHlsPlaylist(rawUrl, bandwidthBps = null, { allowLoopback = false } = {}) {
+  const fetched = await fetchBoundedPlaylistText(rawUrl, MAX_HLS_PLAYLIST_BYTES, { allowLoopback });
+  if (!fetched.ok) return fetched;
+  const playlist = parseHlsPlaylist(fetched.text, fetched.finalUrl, bandwidthBps);
+  if (!playlist) return { ok: false, error: "invalid_playlist" };
+
+  // When master playlist has variants, probe the default selected variant's media playlist
+  // once (bounded <= 512 KiB, enforcing SSRF/origin/redirect policy at every hop) to populate
+  // duration, segment count, and estimated byte size.
+  if (playlist.type === "master" && playlist.variants.length > 0) {
+    const primary = selectDefaultQuality(playlist.variants);
+    if (primary?.url) {
+      try {
+        const sub = await fetchBoundedPlaylistText(primary.url, MAX_HLS_PLAYLIST_BYTES, { allowLoopback });
+        if (sub.ok) {
+          const mediaInfo = parseHlsPlaylist(sub.text, sub.finalUrl, primary.bitrate_bps);
+          if (mediaInfo?.type === "media") {
+            playlist.totalDurationSec = mediaInfo.totalDurationSec;
+            playlist.durationMs = mediaInfo.durationMs;
+            playlist.segmentCount = mediaInfo.segmentCount;
+            playlist.bandwidthBps = primary.bitrate_bps ?? mediaInfo.bandwidthBps;
+            playlist.estimatedSizeBytes = mediaInfo.estimatedSizeBytes;
+            playlist.targetDurationSec = mediaInfo.targetDurationSec;
+            playlist.isLive = mediaInfo.isLive;
+          }
+        }
+      } catch { /* Keep master variants without media stats. */ }
+    }
+  }
+  return { ok: true, playlist };
 }
 
 async function readUiPrefs() {
@@ -277,9 +489,18 @@ async function open() {
         return;
       }
       if (frame?.type === "bridge_response" && typeof frame.request_id === "string") {
-        const wasUnconfirmed = unconfirmedOps.delete(frame.request_id);
         const pending = pendingBridgeRpcs.get(frame.request_id);
-        let stateChanged = wasUnconfirmed;
+        let stateChanged = false;
+        if (frame.result?.type === "external_operation_uncertain") {
+          recordUncertainExternalOpResult(frame.request_id, frame.result);
+          stateChanged = true;
+        } else {
+          const wasUnconfirmed = unconfirmedOps.delete(frame.request_id);
+          if (wasUnconfirmed) {
+            persistUnconfirmedOps();
+            stateChanged = true;
+          }
+        }
         if (frame.result?.type === "bridge_state" && frame.result.state) {
           bridgeState = frame.result.state;
           stateChanged = true;
@@ -291,6 +512,17 @@ async function open() {
           const jobs = (bridgeState.jobs ?? []).filter((j) => j.command_id !== updated.command_id);
           bridgeState = { ...bridgeState, jobs: [updated, ...jobs] };
           stateChanged = true;
+        } else if (frame.result?.type === "external_operation" && frame.result.result?.operation_id
+            && pending?.action?.kind === "external_operation" && pending.action.operation?.op === "get") {
+          // A confirmed Get receipt reconciles any unconfirmed mutating entries for that exact operation_id.
+          const opId = frame.result.result.operation_id;
+          for (const [reqId, op] of [...unconfirmedOps.entries()]) {
+            if (op.action_kind === "external_operation" && op.operation_id === opId) {
+              unconfirmedOps.delete(reqId);
+              stateChanged = true;
+            }
+          }
+          if (stateChanged) persistUnconfirmedOps();
         }
         if (pending) {
           pendingBridgeRpcs.delete(frame.request_id);
@@ -360,7 +592,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return false;
   }
   if (message?.type === "bridge_snapshot" && Object.keys(message).length === 1) {
-    void readUiPrefs().then((prefs) => {
+    void Promise.all([readUiPrefs(), hydrateUnconfirmedOps()]).then(([prefs]) => {
       respond({
         connected: Boolean(connection && !connection.session.closed),
         state: bridgeState,
@@ -375,13 +607,26 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message?.type === "bridge_reconcile_unconfirmed") {
-    void sendBridgeRpc({ kind: "get_bridge_state" }).then((resp) => {
+    void hydrateUnconfirmedOps().then(() => sendBridgeRpc({ kind: "get_bridge_state" })).then((resp) => {
       if (resp?.result?.type === "bridge_state") {
         if (typeof message.requestId === "string") {
           unconfirmedOps.delete(message.requestId);
+        } else if (typeof message.operationId === "string") {
+          for (const [reqId, op] of [...unconfirmedOps.entries()]) {
+            if (op.action_kind === "external_operation" && op.operation_id === message.operationId) {
+              unconfirmedOps.delete(reqId);
+            }
+          }
         } else {
-          unconfirmedOps.clear();
+          // Generic get_bridge_state reconciles capture/subscription/job actions,
+          // while preserving unreconciled paid external operations until Get confirms them.
+          for (const [reqId, op] of [...unconfirmedOps.entries()]) {
+            if (op.action_kind !== "external_operation") {
+              unconfirmedOps.delete(reqId);
+            }
+          }
         }
+        persistUnconfirmedOps();
         broadcastBridgeState();
         respond({ ok: true, state: bridgeState, unconfirmed: [...unconfirmedOps.values()] });
       } else {
@@ -412,9 +657,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void writeUiPrefs(message.prefs).then(respond);
     return true;
   }
+  if (message?.type === "probe_hls_playlist" && typeof message.url === "string") {
+    void probeHlsPlaylist(message.url, message.bandwidthBps ?? null).then(respond);
+    return true;
+  }
   return false;
 });
 
 registerDevReload(chrome);
+void hydrateUnconfirmedOps();
 void open();
 void syncPassiveObservers();

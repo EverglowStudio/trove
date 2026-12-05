@@ -633,6 +633,7 @@ impl BridgeHub {
             }
             BridgeAction::SubmitCapture { target_node_id, .. }
             | BridgeAction::CheckCatalogDedup { target_node_id, .. }
+            | BridgeAction::ExternalOperation { target_node_id, .. }
             | BridgeAction::JobAction {
                 node_id: target_node_id,
                 ..

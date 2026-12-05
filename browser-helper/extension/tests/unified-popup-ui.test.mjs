@@ -410,9 +410,10 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
   assert.deepEqual(sidePanelOpens, [{ windowId: 9 }]);
   assert.equal(closed, true);
 
-  // 2) Default Capture tab shows both items checked by default + dedup badge on p0.
-  assert.equal(controller.getState().selectedIds.length, 2);
-  assert.equal(elements.get("ui-import-selected").textContent, "导入选中 (2)");
+  // 2) Default Capture tab auto-deselects p0 (already in catalog) while keeping p1 checked + renders dedup count summary!
+  assert.deepEqual(controller.getState().selectedIds, ["p1"]);
+  assert.equal(elements.get("ui-import-selected").textContent, "导入选中 (1)");
+  assert.equal(elements.get("capture-selection-summary").textContent, "已选 1 / 总计 2 · 1 项已在库");
   assert.equal(elements.get("ui-route-badge").textContent, "站点观测");
 
   // 3) Click-to-expand item 1 reveals inline detail, desensitized URL copy, and <video> preview.
@@ -428,8 +429,12 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
   await copyBtns[0].emit("click");
   assert.equal(copiedText.includes("topsecret"), false);
 
-  // 4) Uncheck first item -> partial import preserves page_metadata & selected_asset_ids: ["p1"].
+  // 4) User can still manually re-check in-catalog p0, then uncheck it -> partial import preserves page_metadata & selected_asset_ids: ["p1"].
   const checkboxes = listEl.findAll((el) => el.tagName === "INPUT" && el.type === "checkbox");
+  assert.equal(checkboxes[0].checked, false);
+  checkboxes[0].checked = true;
+  await checkboxes[0].emit("change");
+  assert.equal(elements.get("ui-import-selected").textContent, "导入选中 (2)");
   checkboxes[0].checked = false;
   await checkboxes[0].emit("change");
   assert.equal(elements.get("ui-import-selected").textContent, "导入选中 (1)");
@@ -614,4 +619,993 @@ test("SidePanel re-verifies active tab/document before submit, handles unconfirm
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(controller.getState().scannedContext.tabId, 71);
   assert.equal(controller.getState().scannedContext.url, "https://other.example/post/2");
+});
+
+test("Quality pills select default variant, update card metadata & capture payload on click", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  registerSiteAdapter({
+    id: "video-site",
+    provider: "trove.video-site",
+    matchesUrl: (url) => url.hostname === "video-site.example",
+    extractCapture() {
+      return {
+        provider: "video-site",
+        viewKind: "work_detail",
+        routeModeLabel: "视频站点",
+        work_external_id: "video-site:work:50",
+        page_metadata: { title: "Multi-Quality Clip" },
+        items: [
+          {
+            id: "clip-1",
+            url: "https://cdn.video-site.example/720p.mp4",
+            displayName: "demo-clip.mp4",
+            kind: "video",
+            sourceKind: "direct_file",
+            media_external_id: "video-site:media:50",
+            qualities: [
+              { id: "720p", label: "720p", url: "https://cdn.video-site.example/720p.mp4", width: 1280, height: 720, bitrate_bps: 2_000_000, source_key: "sk-720" },
+              { id: "1080p", label: "1080p", url: "https://cdn.video-site.example/1080p.mp4", width: 1920, height: 1080, bitrate_bps: 5_000_000, source_key: "sk-1080" },
+              { id: "orig", label: "原画", url: "https://cdn.video-site.example/original.mp4", width: 1920, height: 1080, bitrate_bps: 9_000_000, is_original: true, source_key: "sk-orig" }
+            ]
+          }
+        ]
+      };
+    }
+  });
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const submitted = [];
+  const fakeApi = {
+    tabs: {
+      async query() {
+        return [{ id: 88, windowId: 3, url: "https://video-site.example/watch/50", title: "Multi-Quality Clip" }];
+      }
+    },
+    scripting: {
+      async executeScript() { return [{ documentId: "doc-q1", result: "https://video-site.example/watch/50" }]; }
+    },
+    runtime: {
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false }, unconfirmed: [] };
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "bridge_rpc") {
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "check_catalog_dedup") {
+            return { result: { type: "catalog_dedup", dedup: { target_node_id: message.action.target_node_id, provider: message.action.provider, existing_work_ids: [], existing_media_ids: [] } } };
+          }
+          if (message.action.kind === "submit_capture") {
+            submitted.push(message.action.capture);
+            return { result: { type: "capture_submitted", target_node_id: message.action.target_node_id, command_id: "cmd-q1", capture_id: message.action.capture.capture_id } };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  // Default priority selects `is_original: true` ("orig").
+  assert.equal(controller.getState().currentItems[0].selected_quality_id, "orig");
+  assert.equal(controller.getState().currentItems[0].url, "https://cdn.video-site.example/original.mp4");
+
+  const listEl = elements.get("capture-items-list");
+  const pills = listEl.findAll((el) => el.tagName === "BUTTON" && el.className.includes("quality-pill"));
+  assert.equal(pills.length, 3);
+  assert.equal(pills[2].getAttribute("aria-pressed"), "true");
+
+  // Click the 720p pill -> updates url, sourceKey, resolution readout, does NOT expand accordion.
+  await pills[0].emit("click", { stopPropagation() {} });
+  assert.equal(controller.getState().expandedIds.length, 0);
+  assert.equal(controller.getState().currentItems[0].selected_quality_id, "720p");
+  assert.equal(controller.getState().currentItems[0].url, "https://cdn.video-site.example/720p.mp4");
+  assert.equal(controller.getState().currentItems[0].sourceKey, "sk-720");
+  assert.equal(controller.getState().currentItems[0].width, 1280);
+  assert.equal(controller.getState().currentItems[0].height, 720);
+
+  // Submitting capture uses the newly chosen 720p variant URL & source_key!
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].media[0].url, "https://cdn.video-site.example/720p.mp4");
+  assert.equal(submitted[0].media[0].source_key, "sk-720");
+});
+
+test("Inline Relay Card prioritizes reusable_links direct capture and enforces explicit two-step Quote -> Confirm & Dispatch -> Publish flow", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const futureMs = Date.now() + 30 * 60_000;
+  const pastMs = Date.now() - 60_000;
+  registerSiteAdapter({
+    id: "relay-site",
+    provider: "trove.relay-provider",
+    matchesUrl: (url) => url.hostname === "relay-site.example",
+    extractCapture() {
+      return {
+        provider: "relay-provider",
+        viewKind: "work_detail",
+        routeModeLabel: "中转页面",
+        work_external_id: "relay:work:900",
+        page_metadata: { title: "Relay Archive Item" },
+        items: [],
+        relay: {
+          provider: "trove.relay-provider",
+          label: "外部中转导入",
+          reusable_links: [
+            { id: "expired-link", label: "Expired Link", url: "https://cdn.relay.example/old.zip", expires_at_ms: pastMs, size_bytes: 1000 },
+            { id: "valid-link", label: "Fresh Direct Zip", url: "https://cdn.relay.example/fresh.zip?sig=secret", expires_at_ms: futureMs, size_bytes: 12_000_000 }
+          ],
+          requests: [
+            {
+              id: "req-1",
+              label: "Archive Bundle",
+              target: "relay:archive:900",
+              action_kind: "relay_download",
+              input_json: '{"mode":"original"}',
+              source_label: "Archive Bundle"
+            }
+          ]
+        }
+      };
+    }
+  });
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const rpcs = [];
+  const fakeApi = {
+    tabs: {
+      async query() {
+        return [{ id: 91, windowId: 2, url: "https://relay-site.example/item/900", title: "Relay Archive Item" }];
+      }
+    },
+    scripting: {
+      async executeScript() { return []; }
+    },
+    runtime: {
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false }, unconfirmed: [] };
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "bridge_rpc") {
+          rpcs.push(message.action);
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "check_catalog_dedup") {
+            return { result: { type: "catalog_dedup", dedup: { target_node_id: message.action.target_node_id, provider: message.action.provider, existing_work_ids: ["relay:work:900"], existing_media_ids: [] } } };
+          }
+          if (message.action.kind === "submit_capture") {
+            return { result: { type: "capture_submitted", target_node_id: message.action.target_node_id, command_id: "cmd-direct", capture_id: message.action.capture.capture_id } };
+          }
+          if (message.action.kind === "external_operation") {
+            const op = message.action.operation;
+            if (op.op === "list") {
+              return { result: { type: "external_operations", operations: [] } };
+            }
+            if (op.op === "select") {
+              return { result: { type: "external_operation", result: { target_node_id: message.action.target_node_id, provider: message.action.provider, operation_id: op.operation_id, command_id: op.command_id, revision: 1, state: "selected" } } };
+            }
+            if (op.op === "quote") {
+              return {
+                result: {
+                  type: "external_operation",
+                  result: {
+                    target_node_id: message.action.target_node_id,
+                    provider: message.action.provider,
+                    operation_id: op.operation_id,
+                    command_id: op.command_id,
+                    revision: 2,
+                    state: "quoted",
+                    quote: {
+                      quote_id: "q-1",
+                      quote_digest: "a".repeat(64),
+                      confirmation_digest: "b".repeat(64),
+                      display_name: "archive-900.zip",
+                      size_bytes: 52_428_800,
+                      cost: "50",
+                      rate: "1.0x",
+                      unit: "MB",
+                      expires_at_ms: futureMs,
+                      preview_complete: true
+                    }
+                  }
+                }
+              };
+            }
+            if (op.op === "confirm") {
+              assert.equal(op.accept_exact_request, true);
+              return {
+                result: {
+                  type: "external_operation",
+                  result: {
+                    target_node_id: message.action.target_node_id,
+                    provider: message.action.provider,
+                    operation_id: op.operation_id,
+                    command_id: op.command_id,
+                    revision: 3,
+                    state: "quoted",
+                    confirmation_id: op.command_id
+                  }
+                }
+              };
+            }
+            if (op.op === "dispatch") {
+              return {
+                result: {
+                  type: "external_operation",
+                  result: {
+                    target_node_id: message.action.target_node_id,
+                    provider: message.action.provider,
+                    operation_id: op.operation_id,
+                    command_id: op.command_id,
+                    revision: 4,
+                    state: "accepted",
+                    ready_digest: "c".repeat(64)
+                  }
+                }
+              };
+            }
+            if (op.op === "publish") {
+              return {
+                result: {
+                  type: "external_operation",
+                  result: {
+                    target_node_id: message.action.target_node_id,
+                    provider: message.action.provider,
+                    operation_id: op.operation_id,
+                    command_id: op.command_id,
+                    revision: 5,
+                    state: "accepted",
+                    published_work_id: "work-published-900",
+                    job_command_id: "job-pub-900"
+                  }
+                }
+              };
+            }
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  // Work-level `✓ 已在库` badge is visible on the work summary bar!
+  assert.equal(elements.get("capture-work-dedup-badge").hidden, false);
+  assert.equal(elements.get("capture-work-dedup-badge").textContent, "✓ 已在库");
+
+  // Relay Card is visible and prioritizes unexpired reusable link FIRST!
+  assert.equal(elements.get("relay-card").hidden, false);
+  const reusableSection = elements.get("relay-reusable-section");
+  const linkBtns = reusableSection.findAll((el) => el.tagName === "BUTTON");
+  assert.equal(linkBtns.length, 2);
+  assert.equal(linkBtns[0].dataset.relayLinkId, "valid-link");
+  assert.equal(linkBtns[0].textContent, "复用未过期直链导入");
+  assert.equal(linkBtns[1].disabled, true);
+
+  // Clicking reusable link dispatches `submit_capture` directly with only read-only initial `list` rehydration!
+  await linkBtns[0].emit("click");
+  assert.equal(rpcs.filter((r) => r.kind === "submit_capture").length, 1);
+  assert.deepEqual(
+    rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op),
+    ["list"]
+  );
+
+  // Step 1: Click "获取报价 (Quote)" -> ONLY Select + Quote called; NEVER auto-confirms!
+  const reqSection = elements.get("relay-requests-section");
+  const quoteBtn = reqSection.findAll((el) => el.dataset.relayQuoteReqId === "req-1")[0];
+  assert.ok(quoteBtn);
+  await quoteBtn.emit("click");
+  const extOpsAfterQuote = rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op);
+  assert.deepEqual(extOpsAfterQuote, ["list", "select", "quote"]);
+  const quoteBoxes = reqSection.findAll((el) => el.className === "relay-quote-box");
+  assert.equal(quoteBoxes.length, 1);
+  assert.ok(quoteBoxes[0].textContent.includes("archive-900.zip"));
+  assert.ok(quoteBoxes[0].textContent.includes("50 MB"));
+  assert.ok(quoteBoxes[0].textContent.includes("1.0x"));
+
+  // Step 2: Explicit click on "确认并派发 (Confirm & Dispatch)" -> calls confirm -> dispatch -> publish!
+  const confirmBtn = reqSection.findAll((el) => el.dataset.relayConfirmReqId === "req-1")[0];
+  assert.ok(confirmBtn);
+  assert.equal(confirmBtn.disabled, false);
+  assert.ok(confirmBtn.dataset.operationId);
+  await confirmBtn.emit("click");
+  const extOpsAfterConfirm = rpcs.filter((r) => r.kind === "external_operation").map((r) => r.operation.op);
+  assert.deepEqual(extOpsAfterConfirm, ["list", "select", "quote", "confirm", "dispatch", "publish"]);
+  assert.equal(controller.getState().relayRequestStates["req-1"].phase, "published");
+  assert.equal(controller.getState().relayRequestStates["req-1"].publishedWorkId, "work-published-900");
+});
+
+test("On-demand deepSearch never auto-runs, inline HLS probe populates variants/size, and dedup updates across node changes", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  let deepCollectCalls = 0;
+  let hlsProbeCalls = 0;
+  let dedupCalls = [];
+
+  const fakeApi = {
+    tabs: {
+      async query() {
+        return [{ id: 99, windowId: 4, url: "https://media.example/watch/1", title: "Stream Page" }];
+      }
+    },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{
+            documentId: "doc-stream-1",
+            result: {
+              url: "https://media.example/watch/1",
+              title: "Stream Page",
+              user_agent: "TroveUA/1",
+              page_metadata: { title: "Stream Page" },
+              items: [{
+                id: "dom-1",
+                url: "https://cdn.media.example/cover.jpg",
+                previewUrl: "https://cdn.media.example/cover.jpg",
+                displayName: "cover.jpg",
+                kind: "image",
+                mimeType: "image/jpeg",
+                width: 1200,
+                height: 800,
+                sourceKind: "dom",
+                sourceKey: "media-cover"
+              }]
+            }
+          }];
+        }
+        if (func.name === "collectDeepSearchSources") {
+          deepCollectCalls += 1;
+          return [{
+            result: {
+              pageUrl: "https://media.example/watch/1",
+              sources: [
+                '{"hls":"https://cdn.media.example/video/master.m3u8","mp4":"https://cdn.media.example/video/direct.mp4"}'
+              ]
+            }
+          }];
+        }
+        return [];
+      }
+    },
+    runtime: {
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false }, unconfirmed: [] };
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "probe_hls_playlist") {
+          hlsProbeCalls += 1;
+          return {
+            ok: true,
+            playlist: {
+              type: "master",
+              variants: [
+                { id: "hls-v1", label: "720p · 2.0Mbps", url: "https://cdn.media.example/video/720p.m3u8", width: 1280, height: 720, bitrate_bps: 2_000_000, kind: "video", format: "application/vnd.apple.mpegurl" },
+                { id: "hls-v2", label: "1080p · 5.0Mbps", url: "https://cdn.media.example/video/1080p.m3u8", width: 1920, height: 1080, bitrate_bps: 5_000_000, kind: "video", format: "application/vnd.apple.mpegurl" }
+              ],
+              totalDurationSec: 40,
+              durationMs: 40_000,
+              segmentCount: 8,
+              bandwidthBps: 5_000_000,
+              estimatedSizeBytes: Math.round((40 * 5_000_000) / 8)
+            }
+          };
+        }
+        if (message.type === "bridge_rpc") {
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "check_catalog_dedup") {
+            dedupCalls.push(message.action.target_node_id);
+            const existingMedia = message.action.target_node_id === "mac-local" ? ["media-cover"] : [];
+            return {
+              result: {
+                type: "catalog_dedup",
+                dedup: { target_node_id: message.action.target_node_id, provider: message.action.provider, existing_work_ids: [], existing_media_ids: existingMedia }
+              }
+            };
+          }
+          if (message.action.kind === "set_target_preferences") {
+            return { result: { type: "preferences", preferences: { ...state.preferences, capture_target_node_id: message.action.capture_target_node_id } } };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  // 1) Deep search MUST NOT auto-run on initial scan!
+  assert.equal(deepCollectCalls, 0);
+  assert.equal(controller.getState().currentItems.length, 1);
+  // Cover is in mac-local catalog -> auto-deselected!
+  assert.deepEqual(controller.getState().selectedIds, []);
+  assert.equal(elements.get("capture-selection-summary").textContent, "已选 0 / 总计 1 · 1 项已在库");
+
+  // 2) Switching target node to nas-remote-1 re-runs dedup and restores non-duplicate item selection!
+  elements.get("ui-capture-node").value = "nas-remote-1";
+  await elements.get("ui-capture-node").emit("change");
+  assert.deepEqual(dedupCalls, ["mac-local", "nas-remote-1"]);
+  assert.deepEqual(controller.getState().selectedIds, ["dom-1"]);
+  assert.equal(elements.get("capture-selection-summary").textContent, "已选 1 / 总计 1");
+
+  // 3) Clicking explicit "深度搜索" runs collectDeepSearchSources, merges .m3u8 + .mp4, and refreshes dedup!
+  await elements.get("ui-deep-search").emit("click");
+  assert.equal(deepCollectCalls, 1);
+  assert.equal(controller.getState().currentItems.length, 3);
+  assert.equal(dedupCalls.length, 3);
+
+  // 4) Expanding the .m3u8 item triggers inline HLS probe -> populates variants as quality pills & estimated size!
+  const listEl = elements.get("capture-items-list");
+  const hlsIdx = controller.getState().currentItems.findIndex((i) => i.sourceKind === "hls_manifest");
+  assert.ok(hlsIdx >= 0);
+  const expandBtns = listEl.findAll((el) => el.className === "expand-btn");
+  await expandBtns[hlsIdx].emit("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hlsProbeCalls, 1);
+  const hlsItem = controller.getState().currentItems[hlsIdx];
+  assert.equal(hlsItem.qualities.length, 2);
+  assert.equal(hlsItem.selected_quality_id, "hls-v2");
+  assert.equal(hlsItem.segmentCount, 8);
+  assert.equal(hlsItem.estimatedSizeBytes, Math.round((40 * 5_000_000) / 8));
+  const hlsPills = listEl.findAll((el) => el.tagName === "BUTTON" && el.className.includes("quality-pill") && el.dataset.itemId === hlsItem.id);
+  assert.equal(hlsPills.length, 2);
+});
+
+test("Relay paid safety: incomplete preview disables Confirm (#6), uncertain dispatch reconciles and updates quote (#8,#9), confirmed quote resumes directly at Dispatch (#10), popup reopen recovers via list (#11), need_confirm requotes same operation_id (#12), accepted stays inspectable & requires publication proof (#13,#14)", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const futureMs = Date.now() + 30 * 60_000;
+  registerSiteAdapter({
+    id: "relay-safe-site",
+    provider: "trove.relay-provider",
+    matchesUrl: (url) => url.hostname === "relay-safe.example",
+    extractCapture() {
+      return {
+        provider: "relay-provider",
+        viewKind: "work_detail",
+        routeModeLabel: "中转页面",
+        work_external_id: "relay:work:501",
+        page_metadata: { title: "Relay Safety Test" },
+        items: [],
+        relay: {
+          provider: "trove.relay-provider",
+          label: "外部中转安全测试",
+          requests: [
+            {
+              id: "req-safe",
+              label: "Archive Safe",
+              target: "relay:archive:501",
+              action_kind: "relay_download",
+              selection_json: '{"raw":true}'
+            }
+          ]
+        }
+      };
+    }
+  });
+
+  const state = sampleBridgeState();
+  const rpcs = [];
+  let persistedOps = [];
+  let quoteMode = "incomplete"; // "incomplete" | "complete_v1" | "complete_v2"
+  let dispatchMode = "need_confirm"; // "need_confirm" | "uncertain" | "accepted_pending"
+  let inspectReady = false;
+  let publishWithProof = false;
+  let getOverride = null;
+
+  const makeApi = (initialUnconfirmed = []) => ({
+    tabs: {
+      async query() {
+        return [{ id: 101, windowId: 5, url: "https://relay-safe.example/item/501", title: "Relay Safety Test" }];
+      }
+    },
+    scripting: { async executeScript() { return []; } },
+    runtime: {
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") {
+          return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false }, unconfirmed: initialUnconfirmed };
+        }
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "bridge_rpc") {
+          rpcs.push(message.action);
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "check_catalog_dedup") {
+            return { result: { type: "catalog_dedup", dedup: { target_node_id: message.action.target_node_id, provider: message.action.provider, existing_work_ids: [], existing_media_ids: [] } } };
+          }
+          if (message.action.kind === "external_operation") {
+            const op = message.action.operation;
+            if (op.op === "list") {
+              return { result: { type: "external_operations", operations: persistedOps } };
+            }
+            if (op.op === "select") {
+              const rec = {
+                target_node_id: message.action.target_node_id,
+                provider: message.action.provider,
+                operation_id: op.operation_id,
+                command_id: op.command_id,
+                revision: 1,
+                state: "selected",
+                target: op.target
+              };
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+            if (op.op === "quote") {
+              const quote = quoteMode === "incomplete"
+                ? { quote_id: "q-inc", preview_complete: false }
+                : quoteMode === "complete_v1"
+                  ? { quote_id: "q-v1", quote_digest: "1".repeat(64), confirmation_digest: "2".repeat(64), display_name: "safe.zip", cost: "10", unit: "MB", expires_at_ms: futureMs, preview_complete: true }
+                  : { quote_id: "q-v2", quote_digest: "3".repeat(64), confirmation_digest: "4".repeat(64), display_name: "safe.zip", cost: "20", unit: "MB", expires_at_ms: futureMs, preview_complete: true };
+              const rec = {
+                target_node_id: message.action.target_node_id,
+                provider: message.action.provider,
+                operation_id: op.operation_id,
+                command_id: op.command_id,
+                revision: op.expected_revision + 1,
+                state: "quoted",
+                target: "relay:archive:501",
+                quote
+              };
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+            if (op.op === "confirm") {
+              const rec = {
+                ...persistedOps[0],
+                revision: op.expected_revision + 1,
+                state: "quoted",
+                confirmation_id: op.command_id
+              };
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+            if (op.op === "dispatch") {
+              if (dispatchMode === "uncertain") {
+                return {
+                  request_id: "req-uncertain-dispatch",
+                  result: {
+                    type: "external_operation_uncertain",
+                    target_node_id: message.action.target_node_id,
+                    provider: message.action.provider,
+                    operation_id: op.operation_id,
+                    command_id: op.command_id,
+                    external_op: "dispatch",
+                    code: "unconfirmed"
+                  }
+                };
+              }
+              if (dispatchMode === "need_confirm") {
+                const rec = {
+                  ...persistedOps[0],
+                  revision: op.expected_revision + 1,
+                  state: "need_confirm",
+                  confirmation_id: null,
+                  error_message: "price changed upstream"
+                };
+                persistedOps = [rec];
+                return { result: { type: "external_operation", result: rec } };
+              }
+              const rec = {
+                ...persistedOps[0],
+                revision: op.expected_revision + 1,
+                state: "accepted",
+                ready_digest: null
+              };
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+            if (op.op === "get") {
+              const rec = getOverride ?? persistedOps[0];
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+            if (op.op === "inspect") {
+              const rec = {
+                ...persistedOps[0],
+                revision: op.expected_revision + 1,
+                state: "accepted",
+                ready_digest: inspectReady ? "d".repeat(64) : null
+              };
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+            if (op.op === "publish") {
+              const rec = {
+                ...persistedOps[0],
+                revision: op.expected_revision + 1,
+                state: "accepted",
+                published_work_id: publishWithProof ? "work-501-ok" : null,
+                job_command_id: "job-501"
+              };
+              persistedOps = [rec];
+              return { result: { type: "external_operation", result: rec } };
+            }
+          }
+        }
+        return {};
+      }
+    }
+  });
+
+  // 1) #6: Incomplete preview disables Confirm & blocks confirm RPC!
+  const dom1 = await createDomFromPopupHtml();
+  const c1 = initUnifiedUi({ doc: dom1.doc, api: makeApi(), win: { location: { search: "" } } });
+  await c1.ready;
+  const reqSec1 = dom1.elements.get("relay-requests-section");
+  await reqSec1.findAll((el) => el.dataset.relayQuoteReqId === "req-safe")[0].emit("click");
+  const disabledConfirm = reqSec1.findAll((el) => el.dataset.relayConfirmReqId === "req-safe")[0];
+  assert.equal(disabledConfirm.disabled, true);
+  await disabledConfirm.emit("click");
+  assert.equal(rpcs.filter((r) => r.operation?.op === "confirm").length, 0);
+  const originalOpId = c1.getState().relayRequestStates["req-safe"].operationId;
+
+  // 2) #9: Reconcile replaces quote & flags quoteChangedOnReconcile when quote changes!
+  quoteMode = "complete_v1";
+  // Simulate uncertain state followed by Get returning an updated quote v2 (digest changed, no confirmation_id).
+  getOverride = {
+    target_node_id: "mac-local",
+    provider: "trove.relay-provider",
+    operation_id: originalOpId,
+    command_id: "cmd-q-v2",
+    revision: 3,
+    state: "quoted",
+    confirmation_id: null,
+    quote: {
+      quote_id: "q-v2",
+      quote_digest: "3".repeat(64),
+      confirmation_digest: "4".repeat(64),
+      display_name: "safe.zip",
+      cost: "20",
+      unit: "MB",
+      expires_at_ms: futureMs,
+      preview_complete: true
+    }
+  };
+  // Reopen popup (#11) while persistedOps has the active operation + unconfirmed op -> recovers in `unconfirmed`!
+  const dom2 = await createDomFromPopupHtml();
+  const c2 = initUnifiedUi({
+    doc: dom2.doc,
+    api: makeApi([{
+      request_id: "unconf-1",
+      action_kind: "external_operation",
+      external_op: "confirm",
+      provider: "trove.relay-provider",
+      operation_id: originalOpId,
+      target_node_id: "mac-local"
+    }]),
+    win: { location: { search: "" } }
+  });
+  await c2.ready;
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "unconfirmed");
+  const reqSec2 = dom2.elements.get("relay-requests-section");
+  await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
+  const afterRec = c2.getState().relayRequestStates["req-safe"];
+  assert.equal(afterRec.phase, "quoted");
+  assert.equal(afterRec.quote.cost, "20");
+  assert.equal(afterRec.quoteChangedOnReconcile, true);
+  assert.equal(afterRec.revision, 3);
+  getOverride = null;
+
+  // 3) #12: Confirm + Dispatch returns `need_confirm` -> enters `needs_requote`, Re-Quote invokes ONLY `quote` on ORIGINAL `operation_id`!
+  dispatchMode = "need_confirm";
+  await reqSec2.findAll((el) => el.dataset.relayConfirmReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "needs_requote");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].operationId, originalOpId);
+
+  const selectCountBefore = rpcs.filter((r) => r.operation?.op === "select").length;
+  quoteMode = "complete_v2";
+  await reqSec2.findAll((el) => el.dataset.relayRequoteReqId === "req-safe")[0].emit("click");
+  assert.equal(rpcs.filter((r) => r.operation?.op === "select").length, selectCountBefore);
+  assert.equal(c2.getState().relayRequestStates["req-safe"].operationId, originalOpId);
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "quoted");
+
+  // 4) #8 & #10: Uncertain Dispatch transitions to `unconfirmed`; Get returns `quoted` with existing `confirmation_id` -> UI enters `confirmed` and resumes directly at `dispatch` WITHOUT re-confirming!
+  dispatchMode = "uncertain";
+  const confirmCountBefore = rpcs.filter((r) => r.operation?.op === "confirm").length;
+  await reqSec2.findAll((el) => el.dataset.relayConfirmReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "unconfirmed");
+  assert.equal(rpcs.filter((r) => r.operation?.op === "confirm").length, confirmCountBefore + 1);
+  const existingConfId = persistedOps[0].confirmation_id;
+  assert.ok(existingConfId);
+
+  // Reconcile via Get -> sees `state: "quoted"` + `confirmation_id` -> transitions to `confirmed`!
+  await reqSec2.findAll((el) => el.dataset.relayReconcileReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "confirmed");
+  const dispatchResumeBtn = reqSec2.findAll((el) => el.dataset.relayDispatchReqId === "req-safe")[0];
+  assert.ok(dispatchResumeBtn);
+  assert.equal(dispatchResumeBtn.dataset.confirmationId, existingConfId);
+
+  // 5) #13 & #14: Resumed Dispatch returns `accepted` (not yet ready) -> NEVER calls Confirm again, stays `accepted` with Inspect button; Inspect ready -> Publish without `published_work_id` does NOT report `published`; Publish WITH `published_work_id` reports `published`!
+  dispatchMode = "accepted_pending";
+  inspectReady = false;
+  await dispatchResumeBtn.emit("click");
+  assert.equal(rpcs.filter((r) => r.operation?.op === "confirm").length, confirmCountBefore + 1);
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "accepted");
+  assert.equal(reqSec2.findAll((el) => el.dataset.relayInspectReqId === "req-safe").length, 1);
+  assert.equal(reqSec2.findAll((el) => el.dataset.relayPublishReqId === "req-safe").length, 0);
+
+  inspectReady = true;
+  await reqSec2.findAll((el) => el.dataset.relayInspectReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "accepted");
+  const pubBtn = reqSec2.findAll((el) => el.dataset.relayPublishReqId === "req-safe")[0];
+  assert.ok(pubBtn);
+
+  // #14: Publish WITHOUT `published_work_id` MUST NOT transition to `published`!
+  publishWithProof = false;
+  await pubBtn.emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "accepted");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].publishedWorkId, null);
+
+  // Publish WITH `published_work_id` transitions cleanly to `published`!
+  publishWithProof = true;
+  await reqSec2.findAll((el) => el.dataset.relayPublishReqId === "req-safe")[0].emit("click");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].phase, "published");
+  assert.equal(c2.getState().relayRequestStates["req-safe"].publishedWorkId, "work-501-ok");
+});
+
+test("Reusable link guard (#15,#16), adapter HLS read-only probe (#17), registered-only dedup & stale node guard (#19,#20), stale deepSearch discard & observedSnapshot split (#21,#22)", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const futureMs = Date.now() + 600_000;
+  registerSiteAdapter({
+    id: "guard-site",
+    provider: "trove.guard-site",
+    matchesUrl: (url) => url.hostname === "guard-site.example",
+    extractCapture() {
+      return {
+        provider: "guard-site",
+        viewKind: "work_detail",
+        routeModeLabel: "站点观测",
+        work_external_id: "guard:work:7",
+        page_metadata: { title: "Guard Work 7" },
+        observedSnapshot: {
+          schema: "work_snapshot_v1",
+          work_id: "guard:work:7",
+          canonical_url: "https://guard-site.example/work/7",
+          author: { id: "u7", display_name: "Author 7" },
+          title: "Guard Work 7",
+          assets: [
+            { asset_id: "asset-hls-1", kind: "video", url: "https://cdn.guard-site.example/master.m3u8" },
+            { asset_id: "asset-img-2", kind: "image", url: "https://cdn.guard-site.example/img2.jpg" }
+          ]
+        },
+        items: [
+          {
+            id: "asset-hls-1",
+            url: "https://cdn.guard-site.example/master.m3u8",
+            displayName: "Adapter HLS",
+            kind: "video",
+            sourceKind: "hls_manifest",
+            sourceKey: "asset-hls-1",
+            media_external_id: "asset-hls-1",
+            qualities: [
+              { id: "adapter-orig", label: "Adapter Original", url: "https://cdn.guard-site.example/master.m3u8", is_original: true, source_key: "asset-hls-1" }
+            ]
+          },
+          {
+            id: "asset-img-2",
+            url: "https://cdn.guard-site.example/img2.jpg",
+            displayName: "Registered Only Image",
+            kind: "image",
+            sourceKind: "direct_file",
+            sourceKey: "asset-img-2",
+            media_external_id: "asset-img-2"
+          }
+        ],
+        relay: {
+          provider: "trove.relay-provider",
+          label: "Relay",
+          reusable_links: [
+            { id: "link-1", label: "Direct Zip", url: "https://cdn.relay.example/direct.zip", expires_at_ms: futureMs }
+          ]
+        }
+      };
+    }
+  });
+
+  const state = sampleBridgeState();
+  const submittedCaptures = [];
+  let reconcileCalls = 0;
+  let resolveSlowDedup = null;
+  let resolveSlowDeep = null;
+  let activeTab = { id: 201, windowId: 6, url: "https://guard-site.example/work/7", title: "Guard Work 7" };
+  let tabUpdatedListener = null;
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const fakeApi = {
+    tabs: {
+      async query() { return [activeTab]; },
+      onUpdated: { addListener: (fn) => { tabUpdatedListener = fn; }, removeListener: () => {} }
+    },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "collectDeepSearchSources") {
+          return await new Promise((resolve) => { resolveSlowDeep = resolve; });
+        }
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{ documentId: "doc-guard-7", result: { url: activeTab.url, items: [], page_metadata: {} } }];
+        }
+        return [{ documentId: "doc-guard-7", result: activeTab.url }];
+      }
+    },
+    runtime: {
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") {
+          return {
+            connected: true,
+            state,
+            prefs: { minImageDimension: 200, autoCollapseOnSubmit: false },
+            // #16: start with an unconfirmed submit_capture op!
+            unconfirmed: [{ request_id: "unconf-cap-1", action_kind: "submit_capture", capture_id: "cap-old" }]
+          };
+        }
+        if (message.type === "bridge_reconcile_unconfirmed") {
+          reconcileCalls += 1;
+          return { ok: true, state, unconfirmed: [] };
+        }
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "probe_hls_playlist") {
+          return {
+            ok: true,
+            playlist: {
+              type: "master",
+              variants: [
+                { id: "probed-720", label: "720p", url: "https://cdn.guard-site.example/720.m3u8", height: 720, bitrate_bps: 2_000_000 }
+              ],
+              totalDurationSec: 30,
+              durationMs: 30_000,
+              segmentCount: 6,
+              estimatedSizeBytes: 7_500_000
+            }
+          };
+        }
+        if (message.type === "bridge_rpc") {
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "set_target_preferences") {
+            return { result: { type: "preferences", preferences: { ...state.preferences, capture_target_node_id: message.action.capture_target_node_id } } };
+          }
+          if (message.action.kind === "check_catalog_dedup") {
+            if (message.action.target_node_id === "mac-local") {
+              // #19: work is registered-only (NOT confirmed published!), asset-img-2 is registered-only!
+              return {
+                result: {
+                  type: "catalog_dedup",
+                  dedup: {
+                    target_node_id: "mac-local",
+                    provider: message.action.provider,
+                    existing_work_ids: [],
+                    existing_media_ids: [],
+                    registered_work_ids: ["guard:work:7"],
+                    registered_media_ids: ["asset-img-2"]
+                  }
+                }
+              };
+            }
+            // #20: slow nas-remote-1 dedup reply that resolves AFTER user switches back to mac-local!
+            return await new Promise((resolve) => { resolveSlowDedup = resolve; });
+          }
+          if (message.action.kind === "submit_capture") {
+            submittedCaptures.push(message.action.capture);
+            return { result: { type: "capture_submitted", target_node_id: message.action.target_node_id, command_id: "cmd-ok", capture_id: message.action.capture.capture_id } };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  // #19: Registered-only work & asset show `"已登记"` and are NOT auto-deselected!
+  assert.equal(elements.get("capture-work-dedup-badge").textContent, "已登记");
+  assert.deepEqual(controller.getState().selectedIds.sort(), ["asset-hls-1", "asset-img-2"]);
+
+  // #16: Reusable link button respects unconfirmed submit_capture guard and reconciles instead of double-submitting!
+  const linkBtn = elements.get("relay-reusable-section").findAll((el) => el.dataset.relayLinkId === "link-1")[0];
+  assert.equal(linkBtn.textContent, "核对未确认提交");
+  await linkBtn.emit("click");
+  assert.equal(reconcileCalls, 1);
+  assert.equal(submittedCaptures.length, 0);
+
+  // #15: Inject a tampered capture on the link object and verify importReusableRelayLink fails closed without submitting!
+  controller.getState().currentDescriptor.relay.reusable_links[0].capture = {
+    version: 1,
+    provider: "browser",
+    expires_at_ms: futureMs,
+    page: { url: "https://guard-site.example/work/7" },
+    media: [{ url: "https://evil.example/wrong.zip" }]
+  };
+  await elements.get("relay-reusable-section").findAll((el) => el.dataset.relayLinkId === "link-1")[0].emit("click");
+  assert.equal(submittedCaptures.length, 0);
+  assert.ok(elements.get("relay-feedback").textContent.includes("media_url_mismatch"));
+
+  // #17: Expanding adapter-backed `.m3u8` probes read-only WITHOUT overwriting adapter `qualities`, `url`, `sourceKey`, or `selected_quality_id`!
+  const expandBtns = elements.get("capture-items-list").findAll((el) => el.className === "expand-btn");
+  await expandBtns[0].emit("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const adapterHls = controller.getState().currentItems[0];
+  assert.equal(adapterHls.qualities.length, 1);
+  assert.equal(adapterHls.qualities[0].id, "adapter-orig");
+  assert.equal(adapterHls.selected_quality_id, "adapter-orig");
+  assert.equal(adapterHls.sourceKey, "asset-hls-1");
+  assert.equal(controller.getState().hlsProbeStates["asset-hls-1"].readOnly, true);
+
+  // #20: Superseded dedup reply for nas-remote-1 is discarded after switching back to mac-local!
+  elements.get("ui-capture-node").value = "nas-remote-1";
+  const switchToNas = elements.get("ui-capture-node").emit("change");
+  await new Promise((r) => setTimeout(r, 5));
+  elements.get("ui-capture-node").value = "mac-local";
+  await elements.get("ui-capture-node").emit("change");
+  // Now resolve the stale nas-remote-1 dedup reply claiming asset-img-2 is in catalog!
+  resolveSlowDedup({
+    result: {
+      type: "catalog_dedup",
+      dedup: {
+        target_node_id: "nas-remote-1",
+        provider: "trove.guard-site",
+        existing_work_ids: ["guard:work:7"],
+        existing_media_ids: ["asset-img-2"]
+      }
+    }
+  });
+  await switchToNas;
+  assert.deepEqual(controller.getState().dedupExistingWorkIds, []);
+  assert.deepEqual(controller.getState().dedupExistingMediaIds, []);
+
+  // #22: Deep Search items on an observedSnapshot page are split into a separate generic `browser` capture
+  //      and NEVER mixed into `selected_asset_ids` of the observedSnapshot capture!
+  const deepRun = controller.runDeepSearch();
+  await new Promise((r) => setTimeout(r, 5));
+  resolveSlowDeep([{
+    documentId: "doc-guard-7",
+    result: {
+      pageUrl: "https://guard-site.example/work/7",
+      sources: ['{"extra":"https://cdn.guard-site.example/extra-deep.mp4"}']
+    }
+  }]);
+  await deepRun;
+  assert.equal(controller.getState().currentItems.length, 3);
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submittedCaptures.length, 2);
+  // Capture 1: structured observedSnapshot with ONLY adapter assets (no `deep-*` ID!).
+  assert.equal(submittedCaptures[0].provider, "guard-site");
+  assert.equal(submittedCaptures[0].observed_snapshot.schema, "work_snapshot_v1");
+  assert.deepEqual(submittedCaptures[0].selected_asset_ids.sort(), ["asset-hls-1", "asset-img-2"]);
+  assert.ok(submittedCaptures[0].selected_asset_ids.every((id) => !id.startsWith("deep-")));
+  // Capture 2: separate generic `browser` capture for the Deep Search item!
+  assert.equal(submittedCaptures[1].provider, "browser");
+  assert.equal(submittedCaptures[1].observed_snapshot, undefined);
+  assert.equal(submittedCaptures[1].media.length, 1);
+  assert.equal(submittedCaptures[1].media[0].url, "https://cdn.guard-site.example/extra-deep.mp4");
+
+  // #21: Stale runDeepSearch result after tab navigation is discarded!
+  const staleDeep = controller.runDeepSearch();
+  await new Promise((r) => setTimeout(r, 5));
+  activeTab = { id: 201, windowId: 6, url: "https://other-site.example/page/2", title: "Other Page" };
+  tabUpdatedListener(201, { status: "loading", url: activeTab.url });
+  await new Promise((r) => setTimeout(r, 10));
+  resolveSlowDeep([{
+    documentId: "doc-guard-7",
+    result: {
+      pageUrl: "https://guard-site.example/work/7",
+      sources: ['{"stale":"https://cdn.guard-site.example/stale-leak.mp4"}']
+    }
+  }]);
+  await staleDeep;
+  assert.ok(!controller.getState().currentItems.some((i) => i.url.includes("stale-leak.mp4")));
 });

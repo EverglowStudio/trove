@@ -20,11 +20,12 @@ pub use bridge::{
     BridgeNode, BridgeNodeKind, BridgePluginCapability, BridgePreferencesStore, BridgeReadyAccount,
     BridgeRequestFrame, BridgeRequestKind, BridgeResponseFrame, BridgeResponseKind, BridgeResult,
     BridgeStateFrame, BridgeStateKind, BridgeStateSnapshot, BridgeSubscriptionEntry,
-    BridgeTargetPreferences, CatalogDedupResult, InitialWindow, MAX_BRIDGE_ACCOUNTS,
-    MAX_BRIDGE_DEDUP_IDS, MAX_BRIDGE_JOBS, MAX_BRIDGE_NODES, MAX_BRIDGE_PLUGINS,
-    MAX_SUBSCRIPTION_TAGS, SubscriptionBlockReason, SubscriptionEligibility, SubscriptionState,
-    TagMatchMode, evaluate_subscription_eligibility, load_configured_nodes, reveal_in_finder,
-    validate_local_date_type_path,
+    BridgeTargetPreferences, CatalogDedupResult, ExternalOperationAction, ExternalOperationResult,
+    ExternalOperationState, ExternalQuoteField, ExternalQuoteSummary, InitialWindow,
+    MAX_BRIDGE_ACCOUNTS, MAX_BRIDGE_DEDUP_IDS, MAX_BRIDGE_JOBS, MAX_BRIDGE_NODES,
+    MAX_BRIDGE_PLUGINS, MAX_EXTERNAL_INPUT_BYTES, MAX_SUBSCRIPTION_TAGS, SubscriptionBlockReason,
+    SubscriptionEligibility, SubscriptionState, TagMatchMode, evaluate_subscription_eligibility,
+    load_configured_nodes, reveal_in_finder, validate_local_date_type_path,
 };
 pub use client::{CaptureOptions, Client, CredentialTab, Selection, TabMatch};
 pub use credential_status::{

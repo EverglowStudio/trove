@@ -76,16 +76,33 @@
 
       <div id="capture-meta-bar" class="meta-bar">
         <div class="meta-text">
-          <strong id="capture-meta-title" class="meta-title">正在检测当前页面…</strong>
+          <div class="meta-title-row">
+            <strong id="capture-meta-title" class="meta-title">正在检测当前页面…</strong>
+            <span id="capture-work-dedup-badge" class="mini-tag mini-tag-dedup" hidden>✓ 已在库</span>
+          </div>
           <span id="capture-meta-sub" class="detail"></span>
         </div>
-        <button id="ui-rescan-page" type="button" class="small-btn">刷新扫描</button>
+        <div class="meta-actions">
+          <button id="ui-deep-search" type="button" class="small-btn">深度搜索</button>
+          <button id="ui-rescan-page" type="button" class="small-btn">刷新扫描</button>
+        </div>
       </div>
+
+      <section id="relay-card" class="relay-card" hidden aria-label="外部中转导入">
+        <div class="relay-card-head">
+          <strong id="relay-card-title"></strong>
+          <span id="relay-card-provider" class="pill pill-neutral"></span>
+        </div>
+        <div id="relay-reusable-section" class="relay-section" hidden></div>
+        <div id="relay-requests-section" class="relay-section" hidden></div>
+        <p id="relay-feedback" class="detail" role="status" aria-live="polite"></p>
+      </section>
 
       <p id="capture-empty" class="detail empty-state" hidden>当前页面暂未发现可直接采集的媒体资源。</p>
       <ul id="capture-items-list" class="media-list" aria-label="可采集媒体列表"></ul>
 
       <footer id="capture-footer" class="sticky-footer">
+        <p id="capture-selection-summary" class="detail selection-summary"></p>
         <div class="footer-actions">
           <button id="ui-toggle-all" type="button" class="small-btn">清空</button>
           <button id="ui-import-selected" type="button" class="primary-btn" disabled>导入选中 (0)</button>

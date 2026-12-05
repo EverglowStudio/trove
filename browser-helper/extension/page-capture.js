@@ -61,3 +61,60 @@ export async function captureHeaders(api, snapshot, media, tabId, includeSession
   }
   return { page: headers[0], media: headers.slice(1), storeId };
 }
+
+/**
+ * Zero-closure on-demand DOM collector safe for `chrome.scripting.executeScript({ func })`.
+ * Strictly bounded to <= 2 MiB total UTF-8 across inline `<script>`, JSON blocks,
+ * `data-*` attributes, and media links. Never auto-runs; invoked only on explicit Deep Search click.
+ */
+export function collectDeepSearchSources() {
+  const MAX_BYTES = 2 * 1024 * 1024;
+  const encoder = new TextEncoder();
+  const sources = [];
+  let usedBytes = 0;
+
+  const pushText = (raw) => {
+    if (typeof raw !== "string" || usedBytes >= MAX_BYTES) return;
+    const remaining = MAX_BYTES - usedBytes;
+    if (remaining <= 0) return;
+    // Slice raw string BEFORE trim()/UTF-8 encoding so huge inline scripts never allocate multi-MiB buffers.
+    const prefix = raw.length > remaining ? raw.slice(0, remaining) : raw;
+    const trimmed = prefix.trim();
+    if (!trimmed) return;
+    const out = new Uint8Array(Math.min(remaining, trimmed.length * 3));
+    const { read, written } = encoder.encodeInto(trimmed, out);
+    if (written <= 0 || read <= 0) {
+      usedBytes = MAX_BYTES;
+      return;
+    }
+    const bounded = read < trimmed.length ? trimmed.slice(0, read) : trimmed;
+    sources.push(bounded);
+    usedBytes += written;
+    if (read < trimmed.length || raw.length > remaining) {
+      usedBytes = MAX_BYTES;
+    }
+  };
+
+  for (const script of document.querySelectorAll("script")) {
+    if (usedBytes >= MAX_BYTES) break;
+    if (script.textContent) pushText(script.textContent);
+  }
+
+  const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+  for (let count = 0; count < 4096 && usedBytes < MAX_BYTES; count++) {
+    const node = walker.nextNode();
+    if (!node) break;
+    const attrs = node.attributes;
+    if (!attrs) continue;
+    for (let i = 0; i < attrs.length && usedBytes < MAX_BYTES; i++) {
+      const attr = attrs[i];
+      if (!attr || !attr.value) continue;
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("data-") || name === "src" || name === "href" || name === "poster" || name === "srcset") {
+        pushText(attr.value);
+      }
+    }
+  }
+
+  return { pageUrl: location.href, sources };
+}

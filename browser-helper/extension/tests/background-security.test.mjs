@@ -4,7 +4,7 @@ import { registerSiteAdapter, resetSiteAdapters } from "../adapters/registry.js"
 
 let seq = 0;
 
-async function bootBackground(t) {
+async function bootBackground(t, { sessionStorage = {}, permittedOrigins = null } = {}) {
   const prevChrome = globalThis.chrome;
   const listeners = {
     onInstalled: [],
@@ -43,11 +43,18 @@ async function bootBackground(t) {
     management: {
       getSelf: async () => ({ id: extId, installType: "development" })
     },
+    permissions: permittedOrigins ? {
+      contains: async ({ origins }) => origins.every((o) => permittedOrigins.has(o))
+    } : undefined,
     storage: {
       local: {
         setAccessLevel: async () => {},
         get: async (k) => ({ [k]: storage[k] }),
         set: async (obj) => { Object.assign(storage, obj); }
+      },
+      session: {
+        get: async (k) => ({ [k]: sessionStorage[k] }),
+        set: async (obj) => { Object.assign(sessionStorage, obj); }
       }
     },
     alarms: {
@@ -67,7 +74,7 @@ async function bootBackground(t) {
   const mod = await import(`../background.js?sec=${++seq}`);
   // Let open() complete asynchronously.
   await new Promise((r) => setTimeout(r, 15));
-  return { mod, listeners, postedToNative, pushedToUi, extId };
+  return { mod, listeners, postedToNative, pushedToUi, extId, sessionStorage };
 }
 
 test("background rejects content scripts on privileged bridge/sniff messages while accepting sanitized main-frame passive_observation", async (t) => {
@@ -167,4 +174,314 @@ test("background marks disconnected in-flight mutating bridge write as unconfirm
   assert.equal(reply.result.capture_id, captureId);
   assert.equal(reply.result.request_id, sentFrame.request_id);
   assert.ok(pushedToUi.some((m) => m.type === "bridge_state_push" && m.unconfirmed.some((u) => u.capture_id === captureId)));
+});
+
+test("background records unconfirmed ops for mutating external_operation steps (confirm/dispatch/publish) and gates probe_hls_playlist", async (t) => {
+  const { listeners, postedToNative, pushedToUi, extId } = await bootBackground(t);
+  const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
+  const contentSender = { id: extId, tab: { id: 4, url: "https://video-site.example/v/1" }, frameId: 0 };
+
+  const dispatchMessage = (msg, sender) => new Promise((resolve) => {
+    let responded = false;
+    const isAsync = listeners.onMessage[0](msg, sender, (reply) => {
+      responded = true;
+      resolve({ handled: true, reply });
+    });
+    if (!isAsync && !responded) resolve({ handled: false, reply: undefined });
+  });
+
+  // 1) Content script cannot call probe_hls_playlist.
+  const blockedProbe = await dispatchMessage({
+    type: "probe_hls_playlist",
+    url: "https://cdn.video-site.example/master.m3u8"
+  }, contentSender);
+  assert.equal(blockedProbe.handled, false);
+
+  // 2) Trusted extension page can probe HLS playlist (bounded & parsed).
+  const prevFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prevFetch; });
+  globalThis.fetch = async (url) => {
+    const body = url.endsWith("master.m3u8")
+      ? "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n1080p.m3u8\n"
+      : "#EXTM3U\n#EXTINF:10.0,\nseg0.ts\n#EXTINF:10.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    return { ok: true, status: 200, async text() { return body; } };
+  };
+  const probeRes = await dispatchMessage({
+    type: "probe_hls_playlist",
+    url: "https://cdn.video-site.example/master.m3u8"
+  }, popupSender);
+  assert.equal(probeRes.handled, true);
+  assert.equal(probeRes.reply.ok, true);
+  assert.equal(probeRes.reply.playlist.type, "master");
+  assert.equal(probeRes.reply.playlist.variants.length, 1);
+  assert.equal(probeRes.reply.playlist.segmentCount, 2);
+  assert.equal(probeRes.reply.playlist.estimatedSizeBytes, Math.round((20 * 4_000_000) / 8));
+
+  // 3) In-flight mutating external_operation (`dispatch`) resolves as `unconfirmed` retaining operation_id & command_id,
+  //    while non-mutating `quote` resolves cleanly as `error: host_unavailable` without polluting unconfirmedOps.
+  const opId = "01941234-5678-7abc-8def-222222222222";
+  const cmdId = "01941234-5678-7abc-8def-333333333333";
+  const pendingQuote = new Promise((resolve) => {
+    listeners.onMessage[0]({
+      type: "bridge_rpc",
+      action: {
+        kind: "external_operation",
+        target_node_id: "nas-remote-1",
+        provider: "trove.relay-provider",
+        operation: { op: "quote", operation_id: opId, expected_revision: 1 }
+      }
+    }, popupSender, resolve);
+  });
+  const pendingDispatch = new Promise((resolve) => {
+    listeners.onMessage[0]({
+      type: "bridge_rpc",
+      action: {
+        kind: "external_operation",
+        target_node_id: "nas-remote-1",
+        provider: "trove.relay-provider",
+        operation: {
+          op: "dispatch",
+          command_id: cmdId,
+          operation_id: opId,
+          expected_revision: 3,
+          confirmation_id: "01941234-5678-7abc-8def-444444444444"
+        }
+      }
+    }, popupSender, resolve);
+  });
+  assert.ok(postedToNative.some((m) => m.action?.kind === "external_operation" && m.action.operation?.op === "dispatch"));
+  listeners.portDisconnect[0]();
+  const [quoteReply, dispatchReply] = await Promise.all([pendingQuote, pendingDispatch]);
+  assert.equal(quoteReply.result.type, "error");
+  assert.equal(dispatchReply.result.type, "unconfirmed");
+  assert.equal(dispatchReply.result.operation_id, opId);
+  assert.equal(dispatchReply.result.command_id, cmdId);
+  assert.equal(dispatchReply.result.external_op, "dispatch");
+  assert.ok(pushedToUi.some((m) => m.type === "bridge_state_push" && m.unconfirmed.some((u) => u.operation_id === opId && u.external_op === "dispatch")));
+});
+
+test("background HLS probe enforces SSRF destination policy, manual redirect hop-by-hop origin checks, and variant destination policy (#1)", async (t) => {
+  const permittedOrigins = new Set([
+    "https://cdn.video-site.example/*",
+    "https://edge.video-site.example/*"
+  ]);
+  const { listeners, extId } = await bootBackground(t, { permittedOrigins });
+  const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
+  const dispatchMessage = (msg) => new Promise((resolve) => {
+    listeners.onMessage[0](msg, popupSender, resolve);
+  });
+
+  const fetchedUrls = [];
+  const fetchOptions = [];
+  const prevFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prevFetch; });
+  globalThis.fetch = async (url, opts) => {
+    fetchedUrls.push(url);
+    fetchOptions.push(opts);
+    if (url === "https://cdn.video-site.example/redirect-to-metadata.m3u8") {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: "http://169.254.169.254/latest/meta-data/" })
+      };
+    }
+    if (url === "https://cdn.video-site.example/redirect-to-unpermitted.m3u8") {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: "https://other-ungranted.example/stream.m3u8" })
+      };
+    }
+    if (url.startsWith("https://cdn.video-site.example/loop-")) {
+      const n = Number(url.match(/loop-(\d+)/)[1]);
+      return {
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: `https://cdn.video-site.example/loop-${n + 1}.m3u8` })
+      };
+    }
+    if (url === "https://cdn.video-site.example/redirect-ok.m3u8") {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: "https://edge.video-site.example/master.m3u8" })
+      };
+    }
+    if (url === "https://edge.video-site.example/master.m3u8") {
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          // Variant points at private 127.0.0.1 — MUST NOT be fetched!
+          return "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nhttp://127.0.0.1:8080/internal.m3u8\n";
+        }
+      };
+    }
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  // 1) Initial loopback / private / metadata / HTTP URLs blocked BEFORE fetch().
+  for (const badUrl of [
+    "http://127.0.0.1:8080/master.m3u8",
+    "https://10.0.0.1/master.m3u8",
+    "https://169.254.169.254/latest/meta-data/master.m3u8",
+    "https://[::1]/master.m3u8",
+    "https://[fc00::1]/master.m3u8",
+    "http://cdn.video-site.example/master.m3u8"
+  ]) {
+    const res = await dispatchMessage({ type: "probe_hls_playlist", url: badUrl });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "disallowed_destination");
+  }
+  assert.equal(fetchedUrls.length, 0);
+
+  // 2) Redirect to metadata IP blocked at hop 2 before fetching 169.254.169.254.
+  const redirMeta = await dispatchMessage({
+    type: "probe_hls_playlist",
+    url: "https://cdn.video-site.example/redirect-to-metadata.m3u8"
+  });
+  assert.equal(redirMeta.ok, false);
+  assert.equal(redirMeta.error, "disallowed_destination");
+  assert.equal(fetchOptions[0].redirect, "manual");
+  assert.ok(!fetchedUrls.some((u) => u.includes("169.254.169.254")));
+
+  // 3) Redirect to ungranted public origin blocked by origin permission check at hop 2.
+  const redirUnperm = await dispatchMessage({
+    type: "probe_hls_playlist",
+    url: "https://cdn.video-site.example/redirect-to-unpermitted.m3u8"
+  });
+  assert.equal(redirUnperm.ok, false);
+  assert.equal(redirUnperm.error, "permission_required");
+  assert.ok(!fetchedUrls.some((u) => u.includes("other-ungranted.example")));
+
+  // 4) Redirect chains > 5 hops blocked cleanly.
+  const redirLoop = await dispatchMessage({
+    type: "probe_hls_playlist",
+    url: "https://cdn.video-site.example/loop-0.m3u8"
+  });
+  assert.equal(redirLoop.ok, false);
+  assert.equal(redirLoop.error, "too_many_redirects");
+
+  // 5) Allowed redirect succeeds, but child variant pointing at 127.0.0.1 is NOT fetched!
+  const okMaster = await dispatchMessage({
+    type: "probe_hls_playlist",
+    url: "https://cdn.video-site.example/redirect-ok.m3u8"
+  });
+  assert.equal(okMaster.ok, true);
+  assert.equal(okMaster.playlist.type, "master");
+  assert.equal(okMaster.playlist.segmentCount, 0);
+  assert.ok(!fetchedUrls.some((u) => u.includes("127.0.0.1")));
+});
+
+test("background records external_operation_uncertain in unconfirmedOps, persists across session restart, and reconciles only on Get (#8, #11)", async (t) => {
+  const sharedSessionStorage = {};
+  const { listeners, postedToNative, pushedToUi, extId } = await bootBackground(t, {
+    sessionStorage: sharedSessionStorage
+  });
+  const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
+  const dispatchMessage = (msg) => new Promise((resolve) => {
+    listeners.onMessage[0](msg, popupSender, resolve);
+  });
+
+  const opId = "01941234-5678-7abc-8def-777777777777";
+  const cmdId = "01941234-5678-7abc-8def-888888888888";
+
+  // Send Dispatch; native host replies with `external_operation_uncertain`!
+  const dispatchPending = dispatchMessage({
+    type: "bridge_rpc",
+    action: {
+      kind: "external_operation",
+      target_node_id: "nas-remote-1",
+      provider: "trove.relay-provider",
+      operation: {
+        op: "dispatch",
+        command_id: cmdId,
+        operation_id: opId,
+        expected_revision: 3,
+        confirmation_id: "01941234-5678-7abc-8def-999999999999"
+      }
+    }
+  });
+  const sentDispatch = postedToNative.find((m) => m.action?.operation?.op === "dispatch");
+  assert.ok(sentDispatch);
+
+  listeners.portMessage[0]({
+    version: 1,
+    type: "bridge_response",
+    request_id: sentDispatch.request_id,
+    result: {
+      type: "external_operation_uncertain",
+      target_node_id: "nas-remote-1",
+      provider: "trove.relay-provider",
+      operation_id: opId,
+      command_id: cmdId,
+      external_op: "dispatch",
+      code: "unconfirmed"
+    }
+  });
+  const uncertainReply = await dispatchPending;
+  assert.equal(uncertainReply.result.type, "external_operation_uncertain");
+  assert.ok(pushedToUi.some((m) => m.type === "bridge_state_push" && m.unconfirmed.some((u) => u.operation_id === opId && u.command_id === cmdId)));
+
+  // Verify persistence in chrome.storage.session survived into a freshly booted background SW (#11)!
+  const rebooted = await bootBackground(t, { sessionStorage: sharedSessionStorage });
+  const snap = await new Promise((resolve) => {
+    rebooted.listeners.onMessage[0]({ type: "bridge_snapshot" }, popupSender, resolve);
+  });
+  assert.equal(snap.unconfirmed.length, 1);
+  assert.equal(snap.unconfirmed[0].operation_id, opId);
+  assert.equal(snap.unconfirmed[0].command_id, cmdId);
+
+  // Generic get_bridge_state reconcile does NOT wipe unreconciled external_operation entries!
+  const genericRecPending = new Promise((resolve) => {
+    rebooted.listeners.onMessage[0]({ type: "bridge_reconcile_unconfirmed" }, popupSender, resolve);
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  const stateReq = rebooted.postedToNative.find((m) => m.action?.kind === "get_bridge_state");
+  assert.ok(stateReq);
+  rebooted.listeners.portMessage[0]({
+    version: 1,
+    type: "bridge_response",
+    request_id: stateReq.request_id,
+    result: { type: "bridge_state", state: { host_connected: true, nodes: [], preferences: {}, jobs: [] } }
+  });
+  const genericRec = await genericRecPending;
+  assert.equal(genericRec.ok, true);
+  assert.equal(genericRec.unconfirmed.length, 1);
+
+  // Confirmed `op: "get"` response reconciles and clears that exact operation_id!
+  const getPending = new Promise((resolve) => {
+    rebooted.listeners.onMessage[0]({
+      type: "bridge_rpc",
+      action: {
+        kind: "external_operation",
+        target_node_id: "nas-remote-1",
+        provider: "trove.relay-provider",
+        operation: { op: "get", operation_id: opId }
+      }
+    }, popupSender, resolve);
+  });
+  const getReq = rebooted.postedToNative.find((m) => m.action?.operation?.op === "get");
+  assert.ok(getReq);
+  rebooted.listeners.portMessage[0]({
+    version: 1,
+    type: "bridge_response",
+    request_id: getReq.request_id,
+    result: {
+      type: "external_operation",
+      result: {
+        target_node_id: "nas-remote-1",
+        provider: "trove.relay-provider",
+        operation_id: opId,
+        command_id: cmdId,
+        revision: 4,
+        state: "accepted"
+      }
+    }
+  });
+  await getPending;
+  const snapAfterGet = await new Promise((resolve) => {
+    rebooted.listeners.onMessage[0]({ type: "bridge_snapshot" }, popupSender, resolve);
+  });
+  assert.equal(snapAfterGet.unconfirmed.length, 0);
 });

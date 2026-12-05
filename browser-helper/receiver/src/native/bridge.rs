@@ -20,6 +20,7 @@ pub const MAX_BRIDGE_ACCOUNTS: usize = 64;
 pub const MAX_BRIDGE_JOBS: usize = 64;
 pub const MAX_BRIDGE_DEDUP_IDS: usize = 128;
 pub const MAX_SUBSCRIPTION_TAGS: usize = 64;
+pub const MAX_EXTERNAL_INPUT_BYTES: usize = 16 * 1024;
 pub const BRIDGE_STATE_FRESHNESS_MS: u64 = 30_000;
 pub const BRIDGE_STATE_HEARTBEAT_MS: u64 = 10_000;
 
@@ -273,6 +274,217 @@ pub struct CatalogDedupResult {
     pub existing_work_ids: Vec<String>,
     #[serde(default)]
     pub existing_media_ids: Vec<String>,
+    /// Source-only registrations whose Catalog publication is not yet confirmed (advisory only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registered_work_ids: Vec<String>,
+    /// Source-only media registrations whose Catalog publication is not yet confirmed (advisory only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registered_media_ids: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalOperationState {
+    Selected,
+    Quoted,
+    DispatchFenced,
+    Accepted,
+    NeedConfirm,
+    Rejected,
+    NotSent,
+    Unknown,
+    Withdrawn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalQuoteField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalQuoteSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ExternalQuoteField>,
+    /// True only when verified displayable paid/confirmation terms bound to this exact quote revision were extracted.
+    #[serde(default)]
+    pub preview_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalOperationResult {
+    pub target_node_id: String,
+    pub provider: String,
+    pub operation_id: String,
+    pub command_id: String,
+    pub revision: u64,
+    pub state: ExternalOperationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<ExternalQuoteSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub locally_drained: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalOperationAction {
+    Select {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_mode: Option<String>,
+        target: String,
+        action_kind: String,
+        /// Raw JSON bytes produced by the originating provider (forwarded verbatim, never re-wrapped).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_json: Option<String>,
+        /// Alias for raw selection JSON bytes (forwarded verbatim, never re-wrapped).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_json: Option<String>,
+        /// Producing provider identity when handing off selected material across providers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_provider: Option<String>,
+        /// Producing provider's account ID when handing off selected material across providers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_account_id: Option<String>,
+        /// Producing provider's source remote key when distinct from `target`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_source_target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_external_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_format_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_format_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_format_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_format_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_ref_format_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_ref_format_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_key: Option<String>,
+        /// Deprecated alias for `selection_format_name` (never used for identity/account/state formats).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format_version: Option<u32>,
+    },
+    Quote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        operation_id: String,
+        expected_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_mode: Option<String>,
+    },
+    Confirm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        operation_id: String,
+        expected_revision: u64,
+        accept_exact_request: bool,
+    },
+    Dispatch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        operation_id: String,
+        expected_revision: u64,
+        confirmation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_mode: Option<String>,
+    },
+    Get {
+        operation_id: String,
+    },
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    Inspect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        operation_id: String,
+        expected_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_mode: Option<String>,
+    },
+    Cancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        operation_id: String,
+        expected_revision: u64,
+    },
+    Publish {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        operation_id: String,
+        expected_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_mode: Option<String>,
+    },
+}
+
+impl ExternalOperationAction {
+    /// Returns `true` for steps that commit explicit user consent, dispatch an
+    /// external request, or publish a ready version into the library.
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirm { .. } | Self::Dispatch { .. } | Self::Publish { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +501,7 @@ pub enum BridgeErrorCode {
     AmbiguousAccount,
     Conflict,
     NotFound,
+    Unconfirmed,
     Failed,
 }
 
@@ -363,6 +576,11 @@ pub enum BridgeAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_quality: Option<String>,
     },
+    ExternalOperation {
+        target_node_id: String,
+        provider: String,
+        operation: ExternalOperationAction,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -410,6 +628,20 @@ pub enum BridgeResult {
     },
     SubscriptionUpdated {
         subscription: BridgeSubscriptionEntry,
+    },
+    ExternalOperation {
+        result: ExternalOperationResult,
+    },
+    ExternalOperations {
+        operations: Vec<ExternalOperationResult>,
+    },
+    ExternalOperationUncertain {
+        target_node_id: String,
+        provider: String,
+        operation_id: String,
+        command_id: String,
+        external_op: String,
+        code: BridgeErrorCode,
     },
     Error {
         code: BridgeErrorCode,
@@ -861,6 +1093,15 @@ impl BridgeRequestFrame {
                 validate_video_quality(video_quality.as_deref())?;
                 validate_tags(include_tags)
             }
+            BridgeAction::ExternalOperation {
+                target_node_id,
+                provider,
+                operation,
+            } => {
+                validate_id(target_node_id)?;
+                validate_provider(provider)?;
+                validate_external_operation_action(operation)
+            }
         }
     }
 }
@@ -1067,4 +1308,208 @@ fn validate_tags(tags: &[String]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+fn validate_positive_u64_revision(value: u64) -> Result<(), Error> {
+    if value == 0 || value > i64::MAX as u64 {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn validate_optional_uuid(value: Option<&str>) -> Result<(), Error> {
+    if let Some(id) = value {
+        wire::uuid(id)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_route_mode(value: Option<&str>) -> Result<(), Error> {
+    if let Some(mode) = value {
+        text(mode, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    Ok(())
+}
+
+fn validate_hex_digest(value: &str) -> Result<(), Error> {
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn validate_optional_format(name: Option<&str>, version: Option<u32>) -> Result<(), Error> {
+    if name.is_none() && version.is_some() {
+        return Err(Error::InvalidRequest);
+    }
+    if let Some(fmt) = name {
+        text(fmt, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(ver) = version
+        && ver == 0
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn validate_optional_json(raw: Option<&str>) -> Result<(), Error> {
+    if let Some(value) = raw {
+        if value.len() > MAX_EXTERNAL_INPUT_BYTES {
+            return Err(Error::ResourceExhausted);
+        }
+        if serde_json::from_str::<serde_json::Value>(value).is_err() {
+            return Err(Error::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+fn validate_external_operation_action(action: &ExternalOperationAction) -> Result<(), Error> {
+    match action {
+        ExternalOperationAction::Select {
+            command_id,
+            operation_id,
+            account_id,
+            route_mode,
+            target,
+            action_kind,
+            selection_json,
+            input_json,
+            origin_provider,
+            origin_account_id,
+            origin_source_target,
+            source_label,
+            work_external_id,
+            source_format_name,
+            source_format_version,
+            selection_format_name,
+            selection_format_version,
+            selected_ref_format_name,
+            selected_ref_format_version,
+            selected_key,
+            format_name,
+            format_version,
+        } => {
+            validate_optional_uuid(command_id.as_deref())?;
+            validate_optional_uuid(operation_id.as_deref())?;
+            if let Some(account) = account_id {
+                validate_id(account)?;
+            }
+            validate_optional_route_mode(route_mode.as_deref())?;
+            text(target, 4096).map_err(|_| Error::InvalidRequest)?;
+            validate_id(action_kind)?;
+            validate_optional_json(selection_json.as_deref())?;
+            validate_optional_json(input_json.as_deref())?;
+            if let Some(origin_prov) = origin_provider {
+                validate_provider(origin_prov)?;
+            }
+            if let Some(origin_acc) = origin_account_id {
+                validate_id(origin_acc)?;
+            }
+            if let Some(origin_src) = origin_source_target {
+                text(origin_src, 4096).map_err(|_| Error::InvalidRequest)?;
+            }
+            if let Some(label) = source_label {
+                text(label, 256).map_err(|_| Error::InvalidRequest)?;
+            }
+            if let Some(work_id) = work_external_id {
+                text(work_id, 512).map_err(|_| Error::InvalidRequest)?;
+            }
+            if let Some(key) = selected_key {
+                text(key, 4096).map_err(|_| Error::InvalidRequest)?;
+            }
+            validate_optional_format(source_format_name.as_deref(), *source_format_version)?;
+            validate_optional_format(selection_format_name.as_deref(), *selection_format_version)?;
+            validate_optional_format(
+                selected_ref_format_name.as_deref(),
+                *selected_ref_format_version,
+            )?;
+            validate_optional_format(format_name.as_deref(), *format_version)
+        }
+        ExternalOperationAction::Quote {
+            command_id,
+            operation_id,
+            expected_revision,
+            route_mode,
+        }
+        | ExternalOperationAction::Inspect {
+            command_id,
+            operation_id,
+            expected_revision,
+            route_mode,
+        } => {
+            validate_optional_uuid(command_id.as_deref())?;
+            wire::uuid(operation_id)?;
+            validate_positive_u64_revision(*expected_revision)?;
+            validate_optional_route_mode(route_mode.as_deref())
+        }
+        ExternalOperationAction::Confirm {
+            command_id,
+            operation_id,
+            expected_revision,
+            accept_exact_request,
+        } => {
+            validate_optional_uuid(command_id.as_deref())?;
+            wire::uuid(operation_id)?;
+            validate_positive_u64_revision(*expected_revision)?;
+            if !*accept_exact_request {
+                return Err(Error::InvalidRequest);
+            }
+            Ok(())
+        }
+        ExternalOperationAction::Dispatch {
+            command_id,
+            operation_id,
+            expected_revision,
+            confirmation_id,
+            route_mode,
+        } => {
+            validate_optional_uuid(command_id.as_deref())?;
+            wire::uuid(operation_id)?;
+            validate_positive_u64_revision(*expected_revision)?;
+            wire::uuid(confirmation_id)?;
+            validate_optional_route_mode(route_mode.as_deref())
+        }
+        ExternalOperationAction::Get { operation_id } => wire::uuid(operation_id),
+        ExternalOperationAction::List { target, limit } => {
+            if let Some(t) = target {
+                text(t, 4096).map_err(|_| Error::InvalidRequest)?;
+            }
+            if let Some(lim) = limit
+                && (*lim == 0 || *lim > 128)
+            {
+                return Err(Error::InvalidRequest);
+            }
+            Ok(())
+        }
+        ExternalOperationAction::Cancel {
+            command_id,
+            operation_id,
+            expected_revision,
+        } => {
+            validate_optional_uuid(command_id.as_deref())?;
+            wire::uuid(operation_id)?;
+            validate_positive_u64_revision(*expected_revision)
+        }
+        ExternalOperationAction::Publish {
+            command_id,
+            operation_id,
+            expected_revision,
+            ready_digest,
+            name,
+            route_mode,
+        } => {
+            validate_optional_uuid(command_id.as_deref())?;
+            wire::uuid(operation_id)?;
+            validate_positive_u64_revision(*expected_revision)?;
+            if let Some(digest) = ready_digest {
+                validate_hex_digest(digest)?;
+            }
+            if let Some(item_name) = name {
+                text(item_name, 256).map_err(|_| Error::InvalidRequest)?;
+            }
+            validate_optional_route_mode(route_mode.as_deref())
+        }
+    }
 }

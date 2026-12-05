@@ -3,8 +3,12 @@ import { networkUrl } from "./protocol.js";
 export const DEFAULT_MIN_IMAGE_DIMENSION = 200;
 export const MAX_OBSERVATION_ITEM_BYTES = 64 * 1024;
 export const MAX_TAB_OBSERVATION_BYTES = 512 * 1024;
+export const MAX_HLS_PLAYLIST_BYTES = 512 * 1024;
+export const MAX_DEEP_SEARCH_INPUT_BYTES = 2 * 1024 * 1024;
+export const MAX_DEEP_SEARCH_CANDIDATES = 128;
 const MAX_TAB_ITEMS = 128;
 const MAX_TAB_OBSERVATIONS = 32;
+const MAX_HLS_VARIANTS = 64;
 const ALLOWED_ASSET_KINDS = new Set(["image", "video", "audio", "file"]);
 
 /**
@@ -220,6 +224,13 @@ export function deduplicateMediaItems(items, { minImageDimension = DEFAULT_MIN_I
       if (!existing.previewUrl && item.previewUrl) existing.previewUrl = item.previewUrl;
       if (!existing.sourceKey && item.sourceKey) existing.sourceKey = item.sourceKey;
       if (!existing.mediaExternalId && item.mediaExternalId) existing.mediaExternalId = item.mediaExternalId;
+      if (!existing.media_external_id && item.media_external_id) existing.media_external_id = item.media_external_id;
+      if (!existing.qualities?.length && item.qualities?.length) {
+        existing.qualities = item.qualities;
+        if (item.selected_quality_id) existing.selected_quality_id = item.selected_quality_id;
+        if (item.selectedQualityId) existing.selectedQualityId = item.selectedQualityId;
+      }
+      if (!existing.displayUrl && item.displayUrl) existing.displayUrl = item.displayUrl;
       if (existing.sourceKind === "dom" && item.sourceKind && item.sourceKind !== "dom") {
         existing.sourceKind = item.sourceKind;
       }
@@ -449,4 +460,610 @@ export class MediaSniffer {
     this.#tabDocs.delete(tabId);
     updateTabBadge(this.#api, tabId, 0, "neutral");
   }
+}
+
+function parseHlsAttributes(raw) {
+  const attrs = {};
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && (raw[i] === "," || raw[i] === " " || raw[i] === "\t")) i += 1;
+    const eq = raw.indexOf("=", i);
+    if (eq < 0) break;
+    const key = raw.slice(i, eq).trim().toUpperCase();
+    i = eq + 1;
+    let value = "";
+    if (raw[i] === "\"") {
+      i += 1;
+      const start = i;
+      while (i < len && raw[i] !== "\"") i += 1;
+      value = raw.slice(start, i);
+      if (raw[i] === "\"") i += 1;
+      while (i < len && raw[i] !== ",") i += 1;
+    } else {
+      const comma = raw.indexOf(",", i);
+      if (comma < 0) {
+        value = raw.slice(i).trim();
+        i = len;
+      } else {
+        value = raw.slice(i, comma).trim();
+        i = comma + 1;
+      }
+    }
+    if (key) attrs[key] = value;
+  }
+  return attrs;
+}
+
+function formatHlsVariantLabel(width, height, bandwidthBps, videoRange, index) {
+  const parts = [];
+  if (height) parts.push(`${height}p`);
+  else if (width) parts.push(`${width}w`);
+  if (videoRange && videoRange.toUpperCase() !== "SDR") {
+    parts.push(videoRange.toUpperCase() === "PQ" || videoRange.toUpperCase() === "HLG" ? `HDR(${videoRange.toUpperCase()})` : videoRange.toUpperCase());
+  }
+  if (bandwidthBps > 0) {
+    parts.push(bandwidthBps >= 1_000_000
+      ? `${(bandwidthBps / 1_000_000).toFixed(1)}Mbps`
+      : `${Math.round(bandwidthBps / 1000)}kbps`);
+  }
+  return parts.length ? parts.join(" · ") : `Variant ${index + 1}`;
+}
+
+function resolvePlaylistUrl(rawUri, baseUrl) {
+  if (typeof rawUri !== "string" || !rawUri.trim()) return null;
+  try {
+    const resolved = baseUrl ? new URL(rawUri.trim(), baseUrl).href : rawUri.trim();
+    return networkUrl(resolved).href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure, deterministic HLS (.m3u8) playlist parser strictly bounded to <= 512 KiB.
+ * Supports Master playlists (`#EXT-X-STREAM-INF` with BANDWIDTH/RESOLUTION/CODECS/VIDEO-RANGE)
+ * and Media playlists (`#EXTINF` duration, segment count, and estimated byte size
+ * `Math.round(totalDurationSec * bandwidth / 8)`).
+ */
+export function parseHlsPlaylist(text, baseUrl, options = {}) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const byteLength = new TextEncoder().encode(text).length;
+  if (byteLength > MAX_HLS_PLAYLIST_BYTES) return null;
+
+  const cleaned = text.replace(/^\uFEFF/, "");
+  const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+  if (!lines.length || lines[0] !== "#EXTM3U") return null;
+
+  const explicitBandwidth = typeof options === "number"
+    ? options
+    : (Number.isFinite(options?.bandwidthBps) ? options.bandwidthBps : null);
+
+  const variants = [];
+  let pendingStreamInf = null;
+  let totalDurationSec = 0;
+  let segmentCount = 0;
+  let targetDurationSec = null;
+  let playlistBitrateBps = null;
+  let totalByteRangeBytes = 0;
+  let hasEndList = false;
+
+  for (const line of lines) {
+    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      pendingStreamInf = parseHlsAttributes(line.slice("#EXT-X-STREAM-INF:".length));
+      continue;
+    }
+    if (pendingStreamInf && !line.startsWith("#")) {
+      if (variants.length < MAX_HLS_VARIANTS) {
+        const href = resolvePlaylistUrl(line, baseUrl);
+        if (href) {
+          const bandwidth = Number.parseInt(pendingStreamInf.BANDWIDTH ?? "", 10);
+          const avgBandwidth = Number.parseInt(pendingStreamInf["AVERAGE-BANDWIDTH"] ?? "", 10);
+          const bitrateBps = Number.isSafeInteger(bandwidth) && bandwidth > 0
+            ? bandwidth
+            : (Number.isSafeInteger(avgBandwidth) && avgBandwidth > 0 ? avgBandwidth : undefined);
+          let width;
+          let height;
+          if (typeof pendingStreamInf.RESOLUTION === "string") {
+            const match = pendingStreamInf.RESOLUTION.match(/^(\d+)x(\d+)$/i);
+            if (match) {
+              const w = Number.parseInt(match[1], 10);
+              const h = Number.parseInt(match[2], 10);
+              if (Number.isSafeInteger(w) && w > 0 && Number.isSafeInteger(h) && h > 0) {
+                width = w;
+                height = h;
+              }
+            }
+          }
+          const codecs = cleanSingleLine(pendingStreamInf.CODECS, 128) ?? undefined;
+          const videoRange = cleanSingleLine(pendingStreamInf["VIDEO-RANGE"], 32) ?? undefined;
+          const frameRateRaw = Number.parseFloat(pendingStreamInf["FRAME-RATE"] ?? "");
+          const frameRate = Number.isFinite(frameRateRaw) && frameRateRaw > 0 ? frameRateRaw : undefined;
+          const idx = variants.length;
+          const variant = {
+            id: `hls-v${idx + 1}`,
+            label: formatHlsVariantLabel(width, height, bitrateBps ?? 0, videoRange, idx),
+            url: href,
+            kind: "video",
+            format: "application/vnd.apple.mpegurl"
+          };
+          if (bitrateBps !== undefined) variant.bitrate_bps = bitrateBps;
+          if (Number.isSafeInteger(avgBandwidth) && avgBandwidth > 0) variant.average_bitrate_bps = avgBandwidth;
+          if (width !== undefined) variant.width = width;
+          if (height !== undefined) variant.height = height;
+          if (codecs !== undefined) variant.codecs = codecs;
+          if (videoRange !== undefined) variant.video_range = videoRange;
+          if (frameRate !== undefined) variant.frame_rate = frameRate;
+          variants.push(variant);
+        }
+      }
+      pendingStreamInf = null;
+      continue;
+    }
+    if (line.startsWith("#EXTINF:")) {
+      const durStr = line.slice("#EXTINF:".length).split(",")[0].trim();
+      const dur = Number.parseFloat(durStr);
+      if (Number.isFinite(dur) && dur > 0) {
+        totalDurationSec += dur;
+        segmentCount += 1;
+      }
+      continue;
+    }
+    if (line.startsWith("#EXT-X-TARGETDURATION:")) {
+      const target = Number.parseFloat(line.slice("#EXT-X-TARGETDURATION:".length).trim());
+      if (Number.isFinite(target) && target > 0) targetDurationSec = target;
+      continue;
+    }
+    if (line.startsWith("#EXT-X-BITRATE:")) {
+      const kbps = Number.parseFloat(line.slice("#EXT-X-BITRATE:".length).trim());
+      if (Number.isFinite(kbps) && kbps > 0) playlistBitrateBps = Math.round(kbps * 1000);
+      continue;
+    }
+    if (line.startsWith("#EXT-X-BYTERANGE:")) {
+      const bytes = Number.parseInt(line.slice("#EXT-X-BYTERANGE:".length).split("@")[0].trim(), 10);
+      if (Number.isSafeInteger(bytes) && bytes > 0) totalByteRangeBytes += bytes;
+      continue;
+    }
+    if (line === "#EXT-X-ENDLIST") {
+      hasEndList = true;
+    }
+  }
+
+  if (variants.length > 0) {
+    return {
+      type: "master",
+      variants,
+      totalDurationSec: null,
+      durationMs: null,
+      segmentCount: 0,
+      bandwidthBps: null,
+      estimatedSizeBytes: null,
+      targetDurationSec,
+      isLive: false
+    };
+  }
+
+  if (segmentCount > 0) {
+    const roundedDuration = Math.round(totalDurationSec * 1000) / 1000;
+    const effectiveBandwidth = (Number.isFinite(explicitBandwidth) && explicitBandwidth > 0)
+      ? explicitBandwidth
+      : playlistBitrateBps;
+    const estimatedSizeBytes = (effectiveBandwidth && effectiveBandwidth > 0 && roundedDuration > 0)
+      ? Math.round((roundedDuration * effectiveBandwidth) / 8)
+      : (totalByteRangeBytes > 0 ? totalByteRangeBytes : null);
+    return {
+      type: "media",
+      variants: [],
+      totalDurationSec: roundedDuration,
+      durationMs: Math.round(roundedDuration * 1000),
+      segmentCount,
+      bandwidthBps: effectiveBandwidth ?? null,
+      estimatedSizeBytes,
+      targetDurationSec,
+      isLive: !hasEndList
+    };
+  }
+
+  return null;
+}
+
+const MAX_DEEP_SEARCH_TOKEN_CHARS = 4096;
+
+function parseIpv4Octets(hostname) {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return null;
+  const out = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function isPrivateOrReservedIpv4(octets) {
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local & cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  return false;
+}
+
+function parseIpv6Hextets(rawHost) {
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  if (!host.includes(":")) return null;
+  const zoneIdx = host.indexOf("%");
+  const clean = zoneIdx >= 0 ? host.slice(0, zoneIdx) : host;
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+
+  const parseSide = (side) => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const out = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part.includes(".")) {
+        if (i !== parts.length - 1) return null;
+        const ipv4 = parseIpv4Octets(part);
+        if (!ipv4) return null;
+        out.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+        out.push(Number.parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+function isLoopbackHostname(rawHostname) {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost") || host === "ip6-localhost" || host === "ip6-loopback") {
+    return true;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return v4[0] === 127;
+  const v6 = parseIpv6Hextets(host);
+  if (v6) {
+    if (v6.slice(0, 7).every((x) => x === 0) && v6[7] === 1) return true;
+    // IPv4-mapped ::ffff:127.0.0.0/104
+    if (v6.slice(0, 5).every((x) => x === 0) && v6[5] === 0xffff) {
+      return ((v6[6] >> 8) & 0xff) === 127;
+    }
+  }
+  return false;
+}
+
+function isPrivateOrReservedHostname(rawHostname) {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host) return true;
+  if (isLoopbackHostname(host)) return true;
+  if (
+    host === "metadata"
+    || host === "instance-data"
+    || host === "metadata.google.internal"
+    || host.endsWith(".local")
+    || host.endsWith(".internal")
+    || host.endsWith(".home.arpa")
+    || host.endsWith(".localdomain")
+  ) {
+    return true;
+  }
+  if (host.includes(":")) {
+    const v6 = parseIpv6Hextets(host);
+    if (!v6) return true;
+    // Unspecified ::
+    if (v6.every((x) => x === 0)) return true;
+    // IPv4-mapped ::ffff:0:0/96, IPv4-compatible ::/96, or NAT64 64:ff9b::/96
+    const isMapped = v6.slice(0, 5).every((x) => x === 0) && (v6[5] === 0xffff || v6[5] === 0);
+    const isNat64 = v6[0] === 0x0064 && v6[1] === 0xff9b && v6.slice(2, 6).every((x) => x === 0);
+    if (isMapped || isNat64) {
+      const embeddedV4 = [(v6[6] >> 8) & 0xff, v6[6] & 0xff, (v6[7] >> 8) & 0xff, v6[7] & 0xff];
+      return isPrivateOrReservedIpv4(embeddedV4);
+    }
+    if ((v6[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((v6[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((v6[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+    if ((v6[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (v6[0] === 0x2001 && v6[1] === 0x0db8) return true; // 2001:db8::/32 doc
+    return false;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isPrivateOrReservedIpv4(v4);
+  // Single-label bare hostnames (no dot) target local/intranet DNS and must be rejected.
+  if (!host.includes(".")) return true;
+  return false;
+}
+
+/**
+ * Validates whether an HLS playlist/variant/redirect destination URL is allowed
+ * for background probing. Rejects non-HTTPS, credentials-in-URL, loopback,
+ * RFC1918 private networks, link-local/metadata IPs, ULA IPv6, and internal
+ * hostnames unless `allowLoopback: true` is explicitly opted in for loopback test fixtures.
+ */
+export function isAllowedHlsProbeUrl(rawUrl, { allowLoopback = false } = {}) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  let url;
+  try {
+    url = networkUrl(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  const host = url.hostname;
+  if (!host) return false;
+  if (allowLoopback && isLoopbackHostname(host)) {
+    return url.protocol === "http:" || url.protocol === "https:";
+  }
+  if (url.protocol !== "https:") return false;
+  return !isPrivateOrReservedHostname(host);
+}
+
+const DEEP_SEARCH_MEDIA_EXTS = Object.freeze({
+  ".mp4": { kind: "video", mimeType: "video/mp4", sourceKind: "direct_file" },
+  ".webm": { kind: "video", mimeType: "video/webm", sourceKind: "direct_file" },
+  ".mkv": { kind: "video", mimeType: "video/x-matroska", sourceKind: "direct_file" },
+  ".mov": { kind: "video", mimeType: "video/quicktime", sourceKind: "direct_file" },
+  ".m3u8": { kind: "video", mimeType: "application/vnd.apple.mpegurl", sourceKind: "hls_manifest" },
+  ".m4a": { kind: "audio", mimeType: "audio/mp4", sourceKind: "direct_file" },
+  ".mp3": { kind: "audio", mimeType: "audio/mpeg", sourceKind: "direct_file" },
+  ".flac": { kind: "audio", mimeType: "audio/flac", sourceKind: "direct_file" },
+  ".jpg": { kind: "image", mimeType: "image/jpeg", sourceKind: "direct_file" },
+  ".jpeg": { kind: "image", mimeType: "image/jpeg", sourceKind: "direct_file" },
+  ".png": { kind: "image", mimeType: "image/png", sourceKind: "direct_file" },
+  ".webp": { kind: "image", mimeType: "image/webp", sourceKind: "direct_file" },
+  ".avif": { kind: "image", mimeType: "image/avif", sourceKind: "direct_file" }
+});
+
+const DEEP_SEARCH_EXT_NEEDLES = Object.freeze(Object.keys(DEEP_SEARCH_MEDIA_EXTS));
+
+function tokenMayHaveMediaExt(token) {
+  const lower = token.toLowerCase();
+  for (const ext of DEEP_SEARCH_EXT_NEEDLES) {
+    if (lower.includes(ext)) return true;
+  }
+  return false;
+}
+
+function classifyDeepSearchUrl(rawCandidate, pageUrl) {
+  if (typeof rawCandidate !== "string" || rawCandidate.length > MAX_DEEP_SEARCH_TOKEN_CHARS) return null;
+  if (!tokenMayHaveMediaExt(rawCandidate)) return null;
+  let cleaned = rawCandidate
+    .replace(/\\u002[fF]/g, "/")
+    .replace(/\\u0026/g, "&")
+    .replace(/\\u003[dD]/g, "=")
+    .replace(/\\\//g, "/")
+    .replace(/&amp;/g, "&")
+    .trim();
+  // Trim trailing punctuation/quotes accidentally matched in scripts.
+  cleaned = cleaned.replace(/['"`),;>\]}]+$/, "");
+  if (!cleaned || cleaned.length > MAX_DEEP_SEARCH_TOKEN_CHARS) return null;
+  let url;
+  try {
+    const resolved = pageUrl ? new URL(cleaned, pageUrl).href : cleaned;
+    url = networkUrl(resolved);
+  } catch {
+    return null;
+  }
+  const lowerPath = url.pathname.toLowerCase();
+  const dotIdx = lowerPath.lastIndexOf(".");
+  if (dotIdx < 0) return null;
+  const ext = lowerPath.slice(dotIdx);
+  const spec = DEEP_SEARCH_MEDIA_EXTS[ext];
+  if (!spec) return null;
+  const seg = url.pathname.split("/").filter(Boolean).pop();
+  let displayName = `${spec.kind}-file`;
+  if (seg) {
+    try { displayName = decodeURIComponent(seg).slice(0, 120); } catch { displayName = seg.slice(0, 120); }
+  }
+  return {
+    href: url.href,
+    displayUrl: desensitizeUrl(url.href),
+    previewUrl: spec.sourceKind === "hls_manifest" ? undefined : url.href,
+    displayName,
+    kind: spec.kind,
+    mimeType: spec.mimeType,
+    sourceKind: spec.sourceKind
+  };
+}
+
+function normalizeDeepSearchSources(sources) {
+  if (!sources) return [];
+  if (typeof sources === "string") return [sources];
+  if (Array.isArray(sources)) {
+    return sources
+      .map((entry) => (typeof entry === "string" ? entry : (typeof entry?.text === "string" ? entry.text : "")))
+      .filter(Boolean);
+  }
+  if (typeof sources === "object") {
+    const out = [];
+    for (const key of ["scripts", "jsonBlocks", "dataAttributes", "inlineTexts"]) {
+      if (Array.isArray(sources[key])) {
+        for (const item of sources[key]) {
+          if (typeof item === "string" && item) out.push(item);
+        }
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+function isUrlTokenDelimiter(ch) {
+  return (
+    ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f"
+    || ch === "\"" || ch === "'" || ch === "`" || ch === "<" || ch === ">"
+    || ch === "{" || ch === "}" || ch === "(" || ch === ")" || ch === "[" || ch === "]"
+    || ch === "," || ch === ";"
+  );
+}
+
+function matchHttpSchemePrefix(text, index) {
+  const c0 = text.charCodeAt(index);
+  if (c0 !== 104 && c0 !== 72) return null; // 'h' | 'H'
+  const head = text.slice(index, index + 22).toLowerCase();
+  if (head.startsWith("https://") || head.startsWith("http://")) return { escaped: false };
+  if (head.startsWith("https:\\/\\/") || head.startsWith("http:\\/\\/")) return { escaped: true };
+  if (head.startsWith("https:\\u002f\\u002f") || head.startsWith("http:\\u002f\\u002f")) return { escaped: true };
+  return null;
+}
+
+function scanTokenEnd(text, start, allowBackslash) {
+  const limit = Math.min(text.length, start + MAX_DEEP_SEARCH_TOKEN_CHARS);
+  let i = start;
+  while (i < limit) {
+    const ch = text[i];
+    if (isUrlTokenDelimiter(ch)) break;
+    if (ch === "\\") {
+      if (!allowBackslash) break;
+      const next = text[i + 1];
+      // Stop on escaped quotes or newlines inside JSON/JS strings.
+      if (next === "\"" || next === "'" || next === "n" || next === "r" || next === "t") break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Pure, strictly bounded, linear-time O(N) on-demand deep-search scanner (`<= 2 MiB` input,
+ * `<= 128` new candidates, `<= 4096` chars per token). Enforces byte budget BEFORE allocating
+ * UTF-8 buffers and uses a delimiter-bounded single-pass scanner with zero backtracking regexes.
+ */
+export function extractDeepSearchCandidates(sources, pageUrl, existingUrls = []) {
+  const seen = new Set();
+  for (const raw of existingUrls ?? []) {
+    if (typeof raw !== "string") continue;
+    try {
+      const normalized = pageUrl ? networkUrl(new URL(raw, pageUrl).href).href : networkUrl(raw).href;
+      seen.add(normalized);
+    } catch { /* ignore invalid existing URL */ }
+  }
+
+  const encoder = new TextEncoder();
+  const chunks = normalizeDeepSearchSources(sources);
+  let remainingBytes = MAX_DEEP_SEARCH_INPUT_BYTES;
+  const candidates = [];
+
+  const tryAdd = (raw) => {
+    if (candidates.length >= MAX_DEEP_SEARCH_CANDIDATES) return;
+    const item = classifyDeepSearchUrl(raw, pageUrl);
+    if (!item || seen.has(item.href)) return;
+    seen.add(item.href);
+    candidates.push({
+      id: `deep-${candidates.length + 1}-${item.href}`,
+      url: item.href,
+      displayUrl: item.displayUrl,
+      previewUrl: item.previewUrl,
+      displayName: item.displayName,
+      kind: item.kind,
+      mimeType: item.mimeType,
+      sourceKind: item.sourceKind,
+      sourceKey: null,
+      deepSearch: true
+    });
+  };
+
+  for (const chunk of chunks) {
+    if (remainingBytes <= 0 || candidates.length >= MAX_DEEP_SEARCH_CANDIDATES) break;
+    // Slice raw string BEFORE UTF-8 encoding so huge inline scripts never allocate multi-MiB buffers.
+    const prefix = chunk.length > remainingBytes ? chunk.slice(0, remainingBytes) : chunk;
+    const buf = new Uint8Array(Math.min(remainingBytes, Math.max(1, prefix.length * 3)));
+    const { read, written } = encoder.encodeInto(prefix, buf);
+    const text = read < prefix.length ? prefix.slice(0, read) : prefix;
+    remainingBytes = (read < prefix.length || chunk.length > remainingBytes)
+      ? 0
+      : Math.max(0, remainingBytes - written);
+
+    // Fast path: bare URL string (e.g. from a data-* attribute), never raw JSON/HTML blobs.
+    if (text.length <= MAX_DEEP_SEARCH_TOKEN_CHARS
+        && !/[\s"'{}<>]/.test(text)
+        && /^(?:https?:\/\/|\/\/|\/|\.\.?\/)/i.test(text)) {
+      tryAdd(text);
+    }
+
+    const len = text.length;
+    let i = 0;
+    while (i < len && candidates.length < MAX_DEEP_SEARCH_CANDIDATES) {
+      const ch = text[i];
+
+      // 1) Absolute http(s) URL (plain or JSON-escaped).
+      if (ch === "h" || ch === "H") {
+        const scheme = matchHttpSchemePrefix(text, i);
+        if (scheme) {
+          const end = scanTokenEnd(text, i, scheme.escaped);
+          if (end > i + 8) {
+            tryAdd(text.slice(i, end));
+          }
+          i = Math.max(i + 1, end);
+          continue;
+        }
+      }
+
+      // 2) Protocol-relative URL (`//cdn.example/video.mp4`), never preceded by scheme `:` or `\`.
+      if (ch === "/" && i + 1 < len && text[i + 1] === "/") {
+        const prev = i > 0 ? text[i - 1] : "";
+        if (prev !== ":" && prev !== "\\" && prev !== "/") {
+          const end = scanTokenEnd(text, i, false);
+          if (end > i + 4) {
+            tryAdd(text.slice(i, end));
+          }
+          i = Math.max(i + 2, end);
+          continue;
+        }
+      }
+
+      // 3) Quoted relative path (`"/media/clip.mp4"`, `"./a.m3u8"`, `"../b.webp"`) when `pageUrl` is set.
+      if (pageUrl && (ch === "\"" || ch === "'")) {
+        const next = text[i + 1];
+        const isRelStart = next === "/"
+          || (next === "." && (text[i + 2] === "/" || (text[i + 2] === "." && text[i + 3] === "/")));
+        if (isRelStart) {
+          const closeLimit = Math.min(len, i + 1 + MAX_DEEP_SEARCH_TOKEN_CHARS);
+          let j = i + 1;
+          let valid = true;
+          while (j < closeLimit && text[j] !== ch) {
+            const c = text[j];
+            if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "<" || c === ">" || c === "\\") {
+              valid = false;
+              break;
+            }
+            j += 1;
+          }
+          if (valid && j < closeLimit && text[j] === ch && j > i + 2) {
+            tryAdd(text.slice(i + 1, j));
+            i = j + 1;
+            continue;
+          }
+          // Skip past checked segment so repeated quoted prefixes cannot degrade runtime.
+          i = Math.max(i + 1, j);
+          continue;
+        }
+      }
+
+      i += 1;
+    }
+  }
+
+  return candidates;
 }

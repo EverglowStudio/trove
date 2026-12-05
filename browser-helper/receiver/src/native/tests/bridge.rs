@@ -4,7 +4,8 @@ use crate::native::{
     BridgeNodeKind, BridgePluginCapability, BridgeReadyAccount, BridgeRequestFrame,
     BridgeRequestKind, BridgeResponseFrame, BridgeResponseKind, BridgeResult, BridgeStateFrame,
     BridgeStateSnapshot, BridgeSubscriptionEntry, BridgeTargetPreferences, CatalogDedupResult,
-    InitialWindow, SubscriptionBlockReason, SubscriptionState, TagMatchMode,
+    ExternalOperationAction, ExternalOperationResult, ExternalOperationState, ExternalQuoteField,
+    ExternalQuoteSummary, InitialWindow, SubscriptionBlockReason, SubscriptionState, TagMatchMode,
     evaluate_subscription_eligibility, validate_local_date_type_path,
 };
 use tokio::sync::watch;
@@ -455,6 +456,8 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
                                 provider,
                                 existing_work_ids: work_external_ids.into_iter().take(1).collect(),
                                 existing_media_ids: Vec::new(),
+                                registered_work_ids: Vec::new(),
+                                registered_media_ids: Vec::new(),
                             },
                         },
                         BridgeAction::CreateSubscription {
@@ -910,6 +913,804 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
     }
 
     session_stop.cancel();
+    drop(state_tx);
+    session.await.unwrap().unwrap();
+    drop(browser_write);
+    drop(browser_read);
+    host.await.unwrap().unwrap();
+}
+
+#[test]
+fn external_operation_validation_enforces_uuids_revisions_explicit_consent_and_json_bounds() {
+    let now = wire::now().unwrap();
+    let op_id = Uuid::now_v7().to_string();
+    let cmd_id = Uuid::now_v7().to_string();
+    let conf_id = Uuid::now_v7().to_string();
+
+    let mk = |target_node_id: &str, provider: &str, operation: ExternalOperationAction| {
+        BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::ExternalOperation {
+                target_node_id: target_node_id.into(),
+                provider: provider.into(),
+                operation,
+            },
+        }
+    };
+
+    // Valid Select (with cross-provider origin fields) / Quote / Confirm / Dispatch / Get / List / Inspect / Cancel / Publish
+    let valid_select = ExternalOperationAction::Select {
+        command_id: Some(cmd_id.clone()),
+        operation_id: Some(op_id.clone()),
+        account_id: Some("acc-1".into()),
+        route_mode: Some("direct".into()),
+        target: "relay:item:42".into(),
+        action_kind: "relay_download".into(),
+        selection_json: Some(r#"{"quality":"original"}"#.into()),
+        input_json: None,
+        origin_provider: Some("trove.site-a".into()),
+        origin_account_id: Some("acc-origin-1".into()),
+        origin_source_target: Some("work:42".into()),
+        source_label: Some("Archive package".into()),
+        work_external_id: Some("work:42".into()),
+        source_format_name: Some("relay.state.v1".into()),
+        source_format_version: Some(1),
+        selection_format_name: Some("site-a.selection.v1".into()),
+        selection_format_version: Some(1),
+        selected_ref_format_name: Some("relay.identity.v1".into()),
+        selected_ref_format_version: Some(1),
+        selected_key: Some("relay:key:42".into()),
+        format_name: None,
+        format_version: None,
+    };
+    assert!(!valid_select.is_mutating());
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", valid_select)
+            .validate(now)
+            .is_ok()
+    );
+
+    let valid_list = ExternalOperationAction::List {
+        target: Some("relay:item:42".into()),
+        limit: Some(16),
+    };
+    assert!(!valid_list.is_mutating());
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", valid_list)
+            .validate(now)
+            .is_ok()
+    );
+
+    let valid_confirm = ExternalOperationAction::Confirm {
+        command_id: Some(conf_id.clone()),
+        operation_id: op_id.clone(),
+        expected_revision: 2,
+        accept_exact_request: true,
+    };
+    assert!(valid_confirm.is_mutating());
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", valid_confirm)
+            .validate(now)
+            .is_ok()
+    );
+
+    let valid_dispatch = ExternalOperationAction::Dispatch {
+        command_id: Some(cmd_id.clone()),
+        operation_id: op_id.clone(),
+        expected_revision: 3,
+        confirmation_id: conf_id.clone(),
+        route_mode: Some("direct".into()),
+    };
+    assert!(valid_dispatch.is_mutating());
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", valid_dispatch)
+            .validate(now)
+            .is_ok()
+    );
+
+    let valid_publish = ExternalOperationAction::Publish {
+        command_id: Some(cmd_id.clone()),
+        operation_id: op_id.clone(),
+        expected_revision: 4,
+        ready_digest: Some("a".repeat(64)),
+        name: Some("archive.zip".into()),
+        route_mode: Some("pool:default".into()),
+    };
+    assert!(valid_publish.is_mutating());
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", valid_publish)
+            .validate(now)
+            .is_ok()
+    );
+
+    // Reject confirm without explicit accept_exact_request: true
+    assert!(
+        mk(
+            "nas-remote-1",
+            "trove.relay-provider",
+            ExternalOperationAction::Confirm {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 2,
+                accept_exact_request: false,
+            }
+        )
+        .validate(now)
+        .is_err()
+    );
+
+    // Reject invalid List limits (0 or > 128)
+    for bad_limit in [0_u32, 129_u32] {
+        assert!(
+            mk(
+                "nas-remote-1",
+                "trove.relay-provider",
+                ExternalOperationAction::List {
+                    target: None,
+                    limit: Some(bad_limit),
+                }
+            )
+            .validate(now)
+            .is_err()
+        );
+    }
+
+    // Reject zero revision, non-UUID operation_id, invalid JSON, oversized selection_json, bad format version, bad origin_provider, bad hex digest, invalid provider
+    assert!(
+        mk(
+            "nas-remote-1",
+            "trove.relay-provider",
+            ExternalOperationAction::Quote {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 0,
+                route_mode: None,
+            }
+        )
+        .validate(now)
+        .is_err()
+    );
+    assert!(
+        mk(
+            "nas-remote-1",
+            "trove.relay-provider",
+            ExternalOperationAction::Get {
+                operation_id: "not-a-uuid".into(),
+            }
+        )
+        .validate(now)
+        .is_err()
+    );
+    let empty_select = || ExternalOperationAction::Select {
+        command_id: None,
+        operation_id: None,
+        account_id: None,
+        route_mode: None,
+        target: "relay:item:42".into(),
+        action_kind: "relay_download".into(),
+        selection_json: None,
+        input_json: None,
+        origin_provider: None,
+        origin_account_id: None,
+        origin_source_target: None,
+        source_label: None,
+        work_external_id: None,
+        source_format_name: None,
+        source_format_version: None,
+        selection_format_name: None,
+        selection_format_version: None,
+        selected_ref_format_name: None,
+        selected_ref_format_version: None,
+        selected_key: None,
+        format_name: None,
+        format_version: None,
+    };
+    let mut bad_json_select = empty_select();
+    if let ExternalOperationAction::Select { input_json, .. } = &mut bad_json_select {
+        *input_json = Some("{invalid json".into());
+    }
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", bad_json_select)
+            .validate(now)
+            .is_err()
+    );
+    let mut huge_select = empty_select();
+    if let ExternalOperationAction::Select { selection_json, .. } = &mut huge_select {
+        *selection_json = Some(format!("\"{}\"", "x".repeat(17 * 1024)));
+    }
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", huge_select)
+            .validate(now)
+            .is_err()
+    );
+    let mut bad_origin_select = empty_select();
+    if let ExternalOperationAction::Select {
+        origin_provider, ..
+    } = &mut bad_origin_select
+    {
+        *origin_provider = Some("bad/provider".into());
+    }
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", bad_origin_select)
+            .validate(now)
+            .is_err()
+    );
+    let mut orphan_ver_select = empty_select();
+    if let ExternalOperationAction::Select {
+        selection_format_version,
+        ..
+    } = &mut orphan_ver_select
+    {
+        *selection_format_version = Some(1);
+    }
+    assert!(
+        mk("nas-remote-1", "trove.relay-provider", orphan_ver_select)
+            .validate(now)
+            .is_err()
+    );
+    assert!(
+        mk(
+            "nas-remote-1",
+            "trove.relay-provider",
+            ExternalOperationAction::Publish {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 4,
+                ready_digest: Some("not-hex".into()),
+                name: None,
+                route_mode: None,
+            }
+        )
+        .validate(now)
+        .is_err()
+    );
+    assert!(
+        mk(
+            "bad node/id",
+            "trove.relay-provider",
+            ExternalOperationAction::Get {
+                operation_id: op_id.clone(),
+            }
+        )
+        .validate(now)
+        .is_err()
+    );
+    assert!(
+        mk(
+            "nas-remote-1",
+            "bad/provider",
+            ExternalOperationAction::Get {
+                operation_id: op_id,
+            }
+        )
+        .validate(now)
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn native_bridge_routes_external_operation_lifecycle_and_rejects_unknown_or_offline_nodes() {
+    let dir = Directory::new();
+    let config = dir.config();
+    let browser_id = Uuid::now_v7().to_string();
+    let (mut browser_read, host_write) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut browser_write) = tokio::io::duplex(64 * 1024);
+    let host_config = config.clone();
+    let host = tokio::spawn(async move { run_host(host_config, host_read, host_write).await });
+
+    framing::write(
+        &mut browser_write,
+        &Hello {
+            version: 1,
+            kind: HelloKind::Hello,
+            browser_id: browser_id.clone(),
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let _initial: Value = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let socket = dir.0.join(format!("{browser_id}.sock"));
+    tokio::time::timeout(WAIT, async {
+        while !socket.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut offline_remote = remote_node(false, true, 1);
+    offline_remote.node_id = "nas-offline".into();
+    let snapshot = BridgeStateSnapshot {
+        host_connected: true,
+        nodes: vec![local_node(), remote_node(true, true, 1), offline_remote],
+        preferences: BridgeTargetPreferences::default(),
+        jobs: Vec::new(),
+    };
+    let (state_tx, mut state_rx) = watch::channel(snapshot);
+    let stop = CancellationToken::new();
+    let client = Client::new(config.clone()).unwrap();
+    let bid = browser_id.clone();
+    let stop_task = stop.clone();
+    let session = tokio::spawn(async move {
+        client
+            .run_bridge_session(
+                &bid,
+                &mut state_rx,
+                |req| async move {
+                    let result = match req.action {
+                        BridgeAction::ExternalOperation {
+                            target_node_id,
+                            provider,
+                            operation,
+                        } => match operation {
+                            ExternalOperationAction::List { target, .. } => {
+                                BridgeResult::ExternalOperations {
+                                    operations: vec![ExternalOperationResult {
+                                        target_node_id,
+                                        provider,
+                                        operation_id: Uuid::now_v7().to_string(),
+                                        command_id: Uuid::now_v7().to_string(),
+                                        revision: 3,
+                                        state: ExternalOperationState::Quoted,
+                                        target,
+                                        confirmation_id: Some(Uuid::now_v7().to_string()),
+                                        quote: None,
+                                        ready_digest: None,
+                                        published_work_id: None,
+                                        job_command_id: None,
+                                        error_message: None,
+                                        cancel_requested: false,
+                                        locally_drained: true,
+                                    }],
+                                }
+                            }
+                            ExternalOperationAction::Dispatch {
+                                operation_id,
+                                command_id,
+                                route_mode: Some(ref mode),
+                                ..
+                            } if mode == "simulate-uncertain" => {
+                                BridgeResult::ExternalOperationUncertain {
+                                    target_node_id,
+                                    provider,
+                                    operation_id,
+                                    command_id: command_id
+                                        .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                    external_op: "dispatch".into(),
+                                    code: BridgeErrorCode::Unconfirmed,
+                                }
+                            }
+                            other => {
+                                let (op_id, cmd_id, rev, state, conf_id, quote, published) =
+                                    match other {
+                                        ExternalOperationAction::Select {
+                                            operation_id,
+                                            command_id,
+                                            ..
+                                        } => (
+                                            operation_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                            command_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                            1,
+                                            ExternalOperationState::Selected,
+                                            None,
+                                            None,
+                                            None,
+                                        ),
+                                        ExternalOperationAction::Quote {
+                                            operation_id,
+                                            command_id,
+                                            expected_revision,
+                                            ..
+                                        } => (
+                                            operation_id,
+                                            command_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                            expected_revision + 1,
+                                            ExternalOperationState::Quoted,
+                                            None,
+                                            Some(ExternalQuoteSummary {
+                                                quote_id: Some(Uuid::now_v7().to_string()),
+                                                quote_digest: Some("c".repeat(64)),
+                                                confirmation_digest: Some("d".repeat(64)),
+                                                display_name: Some("bundle.zip".into()),
+                                                size_bytes: Some(25_000_000),
+                                                size_label: Some("23.8 MB".into()),
+                                                cost: Some("25".into()),
+                                                rate: Some("1.0x".into()),
+                                                unit: Some("MB".into()),
+                                                expires_at_ms: Some(1_900_000_000_000),
+                                                fields: vec![ExternalQuoteField {
+                                                    label: "Tier".into(),
+                                                    value: "Standard".into(),
+                                                }],
+                                                preview_complete: true,
+                                            }),
+                                            None,
+                                        ),
+                                        ExternalOperationAction::Confirm {
+                                            operation_id,
+                                            command_id,
+                                            expected_revision,
+                                            ..
+                                        } => {
+                                            let cid = command_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string());
+                                            (
+                                                operation_id,
+                                                cid.clone(),
+                                                expected_revision + 1,
+                                                ExternalOperationState::Quoted,
+                                                Some(cid),
+                                                None,
+                                                None,
+                                            )
+                                        }
+                                        ExternalOperationAction::Dispatch {
+                                            operation_id,
+                                            command_id,
+                                            expected_revision,
+                                            confirmation_id,
+                                            ..
+                                        } => (
+                                            operation_id,
+                                            command_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                            expected_revision + 1,
+                                            ExternalOperationState::Accepted,
+                                            Some(confirmation_id),
+                                            None,
+                                            None,
+                                        ),
+                                        ExternalOperationAction::Publish {
+                                            operation_id,
+                                            command_id,
+                                            expected_revision,
+                                            ..
+                                        } => (
+                                            operation_id,
+                                            command_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                            expected_revision + 1,
+                                            ExternalOperationState::Accepted,
+                                            None,
+                                            None,
+                                            Some("work-item-99".into()),
+                                        ),
+                                        ExternalOperationAction::Cancel {
+                                            operation_id,
+                                            command_id,
+                                            expected_revision,
+                                        } => (
+                                            operation_id,
+                                            command_id
+                                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+                                            expected_revision + 1,
+                                            ExternalOperationState::Withdrawn,
+                                            None,
+                                            None,
+                                            None,
+                                        ),
+                                        ExternalOperationAction::Get { operation_id }
+                                        | ExternalOperationAction::Inspect {
+                                            operation_id, ..
+                                        } => (
+                                            operation_id,
+                                            Uuid::now_v7().to_string(),
+                                            4,
+                                            ExternalOperationState::Accepted,
+                                            None,
+                                            None,
+                                            None,
+                                        ),
+                                        ExternalOperationAction::List { .. } => unreachable!(),
+                                    };
+                                BridgeResult::ExternalOperation {
+                                    result: ExternalOperationResult {
+                                        target_node_id,
+                                        provider,
+                                        operation_id: op_id,
+                                        command_id: cmd_id,
+                                        revision: rev,
+                                        state,
+                                        target: Some("relay:file:99".into()),
+                                        confirmation_id: conf_id,
+                                        quote,
+                                        ready_digest: Some("b".repeat(64)),
+                                        published_work_id: published,
+                                        job_command_id: None,
+                                        error_message: None,
+                                        cancel_requested: state
+                                            == ExternalOperationState::Withdrawn,
+                                        locally_drained: true,
+                                    },
+                                }
+                            }
+                        },
+                        _ => BridgeResult::Error {
+                            code: BridgeErrorCode::InvalidRequest,
+                            block_reason: None,
+                        },
+                    };
+                    BridgeResponseFrame {
+                        version: 1,
+                        kind: BridgeResponseKind::BridgeResponse,
+                        request_id: req.request_id,
+                        result,
+                    }
+                },
+                &stop_task,
+            )
+            .await
+    });
+    let _pushed: BridgeStateFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let op_id = Uuid::now_v7().to_string();
+    let conf_id = Uuid::now_v7().to_string();
+
+    // Unknown node fails closed before reaching controller.
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::ExternalOperation {
+                target_node_id: "ghost-node".into(),
+                provider: "trove.relay-provider".into(),
+                operation: ExternalOperationAction::Get {
+                    operation_id: op_id.clone(),
+                },
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let unknown_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unknown_resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::NotFound,
+            block_reason: Some(SubscriptionBlockReason::UnknownNode),
+        }
+    );
+
+    // Offline node fails closed with NodeOffline.
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::ExternalOperation {
+                target_node_id: "nas-offline".into(),
+                provider: "trove.relay-provider".into(),
+                operation: ExternalOperationAction::Get {
+                    operation_id: op_id.clone(),
+                },
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let offline_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        offline_resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::NodeOffline,
+            block_reason: Some(SubscriptionBlockReason::Offline),
+        }
+    );
+
+    // Full Select -> Quote -> Confirm -> Dispatch -> Publish roundtrip over UDS.
+    for (step, expected_state, expected_rev) in [
+        (
+            ExternalOperationAction::Select {
+                command_id: None,
+                operation_id: Some(op_id.clone()),
+                account_id: Some("acc-0".into()),
+                route_mode: Some("direct".into()),
+                target: "relay:file:99".into(),
+                action_kind: "relay_download".into(),
+                selection_json: Some(r#"{"mode":"direct"}"#.into()),
+                input_json: None,
+                origin_provider: Some("trove.site-a".into()),
+                origin_account_id: Some("acc-origin".into()),
+                origin_source_target: Some("work:99".into()),
+                source_label: Some("bundle.zip".into()),
+                work_external_id: Some("work:99".into()),
+                source_format_name: None,
+                source_format_version: None,
+                selection_format_name: None,
+                selection_format_version: None,
+                selected_ref_format_name: None,
+                selected_ref_format_version: None,
+                selected_key: None,
+                format_name: None,
+                format_version: None,
+            },
+            ExternalOperationState::Selected,
+            1_u64,
+        ),
+        (
+            ExternalOperationAction::Quote {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 1,
+                route_mode: Some("pool:default".into()),
+            },
+            ExternalOperationState::Quoted,
+            2,
+        ),
+        (
+            ExternalOperationAction::Confirm {
+                command_id: Some(conf_id.clone()),
+                operation_id: op_id.clone(),
+                expected_revision: 2,
+                accept_exact_request: true,
+            },
+            ExternalOperationState::Quoted,
+            3,
+        ),
+        (
+            ExternalOperationAction::Dispatch {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 3,
+                confirmation_id: conf_id.clone(),
+                route_mode: Some("pool:default".into()),
+            },
+            ExternalOperationState::Accepted,
+            4,
+        ),
+        (
+            ExternalOperationAction::Publish {
+                command_id: None,
+                operation_id: op_id.clone(),
+                expected_revision: 4,
+                ready_digest: Some("b".repeat(64)),
+                name: Some("bundle.zip".into()),
+                route_mode: Some("pool:default".into()),
+            },
+            ExternalOperationState::Accepted,
+            5,
+        ),
+    ] {
+        framing::write(
+            &mut browser_write,
+            &BridgeRequestFrame {
+                version: 1,
+                kind: BridgeRequestKind::BridgeRequest,
+                request_id: Uuid::now_v7().to_string(),
+                action: BridgeAction::ExternalOperation {
+                    target_node_id: "nas-remote-1".into(),
+                    provider: "trove.relay-provider".into(),
+                    operation: step,
+                },
+            },
+            MAX_CONTROL_BYTES,
+        )
+        .await
+        .unwrap();
+        let resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        match resp.result {
+            BridgeResult::ExternalOperation { result } => {
+                assert_eq!(result.operation_id, op_id);
+                assert_eq!(result.state, expected_state);
+                assert_eq!(result.revision, expected_rev);
+                if expected_rev == 2 {
+                    let quote = result.quote.expect("quote summary");
+                    assert!(quote.preview_complete);
+                    assert_eq!(quote.display_name.as_deref(), Some("bundle.zip"));
+                    assert_eq!(quote.size_bytes, Some(25_000_000));
+                    assert_eq!(quote.size_label.as_deref(), Some("23.8 MB"));
+                    assert_eq!(quote.cost.as_deref(), Some("25"));
+                    assert_eq!(quote.unit.as_deref(), Some("MB"));
+                    assert_eq!(quote.fields.len(), 1);
+                }
+                if expected_rev == 5 {
+                    assert_eq!(result.published_work_id.as_deref(), Some("work-item-99"));
+                }
+            }
+            other => panic!("unexpected external operation result: {other:?}"),
+        }
+    }
+
+    // List roundtrip over UDS.
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::ExternalOperation {
+                target_node_id: "nas-remote-1".into(),
+                provider: "trove.relay-provider".into(),
+                operation: ExternalOperationAction::List {
+                    target: Some("relay:file:99".into()),
+                    limit: Some(16),
+                },
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let list_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    match list_resp.result {
+        BridgeResult::ExternalOperations { operations } => {
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].target.as_deref(), Some("relay:file:99"));
+        }
+        other => panic!("expected ExternalOperations, got {other:?}"),
+    }
+
+    // Uncertain mutating result framing over UDS.
+    let uncertain_cmd = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::ExternalOperation {
+                target_node_id: "nas-remote-1".into(),
+                provider: "trove.relay-provider".into(),
+                operation: ExternalOperationAction::Dispatch {
+                    command_id: Some(uncertain_cmd.clone()),
+                    operation_id: op_id.clone(),
+                    expected_revision: 3,
+                    confirmation_id: conf_id,
+                    route_mode: Some("simulate-uncertain".into()),
+                },
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let uncertain_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        uncertain_resp.result,
+        BridgeResult::ExternalOperationUncertain {
+            target_node_id: "nas-remote-1".into(),
+            provider: "trove.relay-provider".into(),
+            operation_id: op_id,
+            command_id: uncertain_cmd,
+            external_op: "dispatch".into(),
+            code: BridgeErrorCode::Unconfirmed,
+        }
+    );
+
+    stop.cancel();
     drop(state_tx);
     session.await.unwrap().unwrap();
     drop(browser_write);

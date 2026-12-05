@@ -1,10 +1,67 @@
 import { uuidv7 } from "./uuidv7.js";
 import { networkUrl, prepareCapture } from "./protocol.js";
-import { captureHeaders } from "./page-capture.js";
+import { captureHeaders, collectDeepSearchSources } from "./page-capture.js";
 import { extractGenericPageSnapshot } from "./page-metadata.js";
-import { DEFAULT_MIN_IMAGE_DIMENSION, deduplicateMediaItems, desensitizeUrl } from "./sniffer.js";
-import { matchSiteAdapter, resolveAuthorForUrl } from "./adapters/registry.js";
+import {
+  DEFAULT_MIN_IMAGE_DIMENSION,
+  deduplicateMediaItems,
+  desensitizeUrl,
+  extractDeepSearchCandidates
+} from "./sniffer.js";
+import {
+  matchSiteAdapter,
+  resolveAuthorForUrl,
+  selectDefaultQuality,
+  validateReusableLinkCapture
+} from "./adapters/registry.js";
 import { registerInstalledAdapters } from "./adapters/installed.js";
+
+export { selectDefaultQuality };
+
+export function applyQualitySelection(item, qualityId = null) {
+  if (!item || !Array.isArray(item.qualities) || !item.qualities.length) return item;
+  const chosen = selectDefaultQuality(item.qualities, qualityId);
+  if (!chosen) return item;
+  if (!item._baseSnapshot) {
+    const ownBaseSourceKey = "base_source_key" in item
+      ? (item.base_source_key ?? null)
+      : ("baseSourceKey" in item
+        ? (item.baseSourceKey ?? null)
+        : (item.sourceKey ?? null));
+    item._baseSnapshot = {
+      url: item.url,
+      previewUrl: item.previewUrl,
+      sourceKey: ownBaseSourceKey,
+      mimeType: item.mimeType,
+      width: item.width,
+      height: item.height,
+      bitrateBps: item.bitrateBps,
+      sizeBytes: item.sizeBytes,
+      kind: item.kind
+    };
+  }
+  const base = item._baseSnapshot;
+  item.selected_quality_id = chosen.id;
+  item.selectedQualityId = chosen.id;
+  item.url = chosen.url;
+  let isHls = item.sourceKind === "hls_manifest";
+  try {
+    if (new URL(chosen.url).pathname.toLowerCase().endsWith(".m3u8")) isHls = true;
+  } catch { /* ignore */ }
+  item.previewUrl = isHls ? undefined : (chosen.url || base.previewUrl);
+  item.sourceKey = chosen.source_key ?? base.sourceKey;
+  item.width = chosen.width ?? base.width;
+  item.height = chosen.height ?? base.height;
+  item.bitrateBps = chosen.bitrate_bps ?? base.bitrateBps;
+  item.sizeBytes = chosen.size_bytes ?? base.sizeBytes;
+  if (typeof chosen.format === "string" && chosen.format.includes("/")) {
+    item.mimeType = chosen.format;
+  } else {
+    item.mimeType = base.mimeType;
+  }
+  if (chosen.kind) item.kind = chosen.kind;
+  return item;
+}
 
 const SOURCE_KIND_LABELS = Object.freeze({
   api_spec: "API 规格",
@@ -167,9 +224,17 @@ export function initUnifiedUi({
   let currentDescriptor = null;
   let currentItems = [];
   let selectedIds = new Set();
+  let manuallyToggledIds = new Set();
+  let autoDeselectedIds = new Set();
   let expandedIds = new Set();
   let dedupExistingMediaIds = new Set();
   let dedupExistingWorkIds = new Set();
+  let dedupRegisteredMediaIds = new Set();
+  let dedupRegisteredWorkIds = new Set();
+  let hlsProbeStates = new Map();
+  let relayRequestStates = new Map();
+  let relayBusy = false;
+  let deepSearching = false;
 
   let authorDescriptor = null;
   let authorSubscription = null;
@@ -177,6 +242,47 @@ export function initUnifiedUi({
   let authorTags = [];
   let authorTagMode = "all";
   let submitting = false;
+
+  function isItemInCatalog(item) {
+    if (!item) return false;
+    const mediaExt = item.mediaExternalId || item.media_external_id;
+    if (mediaExt && dedupExistingMediaIds.has(mediaExt)) return true;
+    if (item.sourceKey && dedupExistingMediaIds.has(item.sourceKey)) return true;
+    if (item.id && dedupExistingMediaIds.has(item.id)) return true;
+    return false;
+  }
+
+  function isItemRegisteredOnly(item) {
+    if (!item || isItemInCatalog(item)) return false;
+    const mediaExt = item.mediaExternalId || item.media_external_id;
+    if (mediaExt && dedupRegisteredMediaIds.has(mediaExt)) return true;
+    if (item.sourceKey && dedupRegisteredMediaIds.has(item.sourceKey)) return true;
+    if (item.id && dedupRegisteredMediaIds.has(item.id)) return true;
+    return false;
+  }
+
+  function isHlsItem(item) {
+    if (!item) return false;
+    if (item.sourceKind === "hls_manifest") return true;
+    if (typeof item.url === "string") {
+      try {
+        return new URL(item.url).pathname.toLowerCase().endsWith(".m3u8");
+      } catch {
+        return item.url.toLowerCase().includes(".m3u8");
+      }
+    }
+    return false;
+  }
+
+  function formatExpiry(expiresAtMs) {
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) return "";
+    const diffMs = expiresAtMs - Date.now();
+    if (diffMs <= 0) return "已过期";
+    const mins = Math.ceil(diffMs / 60_000);
+    if (mins < 60) return `剩余约 ${mins} 分钟`;
+    const hours = Math.round(mins / 60);
+    return `剩余约 ${hours} 小时`;
+  }
 
   const isSidePanelContext = () => {
     try {
@@ -417,6 +523,1167 @@ export function initUnifiedUi({
     }
   }
 
+  async function probeHlsItem(item) {
+    if (!item || !isHlsItem(item)) return;
+    const prev = hlsProbeStates.get(item.id);
+    if (prev?.status === "loading") return;
+    const reqGen = scanGeneration;
+    hlsProbeStates.set(item.id, { status: "loading", playlist: null, readOnly: false, error: null });
+    renderCaptureList();
+    try {
+      const resp = await api.runtime.sendMessage({
+        type: "probe_hls_playlist",
+        url: item.url,
+        bandwidthBps: item.bitrateBps ?? null
+      });
+      if (scanGeneration !== reqGen) return;
+      if (resp?.ok && resp.playlist) {
+        const playlist = resp.playlist;
+        // Preserve adapter rendition identities: for adapter-backed items (non-generic view,
+        // existing adapter qualities, or explicit source/media key), keep HLS probe strictly read-only
+        // without overwriting item.qualities, item.url, item.sourceKey, or item.selected_quality_id.
+        const isAdapterBacked = Boolean(
+          (currentDescriptor?.viewKind && currentDescriptor.viewKind !== "generic")
+          || item.sourceKey
+          || item.base_source_key
+          || item.baseSourceKey
+          || item.mediaExternalId
+          || item.media_external_id
+          || (Array.isArray(item.qualities) && item.qualities.length > 0 && !item._hlsInjectedQualities)
+        );
+        hlsProbeStates.set(item.id, {
+          status: "ready",
+          playlist,
+          readOnly: isAdapterBacked,
+          error: null
+        });
+        if (!isAdapterBacked && Array.isArray(playlist.variants) && playlist.variants.length > 0) {
+          item.qualities = playlist.variants;
+          item._hlsInjectedQualities = true;
+          applyQualitySelection(item, item.selected_quality_id ?? item.selectedQualityId ?? null);
+        }
+        if (playlist.durationMs && !item.durationMs) item.durationMs = playlist.durationMs;
+        if (playlist.segmentCount) item.segmentCount = playlist.segmentCount;
+        if (playlist.bandwidthBps && !item.bitrateBps) item.bitrateBps = playlist.bandwidthBps;
+        if (playlist.estimatedSizeBytes && !item.sizeBytes) {
+          item.estimatedSizeBytes = playlist.estimatedSizeBytes;
+        } else if (playlist.totalDurationSec && item.bitrateBps && !item.sizeBytes) {
+          item.estimatedSizeBytes = Math.round((playlist.totalDurationSec * item.bitrateBps) / 8);
+        }
+      } else {
+        hlsProbeStates.set(item.id, {
+          status: "error",
+          playlist: null,
+          readOnly: false,
+          error: resp?.error ?? "probe_failed"
+        });
+      }
+    } catch {
+      if (scanGeneration !== reqGen) return;
+      hlsProbeStates.set(item.id, { status: "error", playlist: null, readOnly: false, error: "probe_failed" });
+    }
+    if (scanGeneration === reqGen) renderCaptureList();
+  }
+
+  function isUncertainExternalResult(result) {
+    return result?.type === "unconfirmed" || result?.type === "external_operation_uncertain";
+  }
+
+  function recordUncertainExternalOpInUi(requestId, result, fallback) {
+    const entry = {
+      request_id: result.request_id || requestId || uuidv7(),
+      action_kind: "external_operation",
+      external_op: result.external_op ?? fallback.external_op ?? null,
+      provider: result.provider ?? fallback.provider ?? null,
+      operation_id: result.operation_id ?? fallback.operation_id ?? null,
+      command_id: result.command_id ?? fallback.command_id ?? null,
+      target_node_id: result.target_node_id ?? fallback.target_node_id ?? null,
+      capture_id: null,
+      subscription_id: null,
+      timed_out_at_ms: Date.now()
+    };
+    unconfirmedOps = [
+      ...unconfirmedOps.filter((op) => op.request_id !== entry.request_id),
+      entry
+    ];
+    return entry;
+  }
+
+  function emptyRelayState() {
+    return {
+      phase: "idle",
+      operationId: null,
+      revision: null,
+      confirmationId: null,
+      quote: null,
+      quoteChangedOnReconcile: false,
+      readyDigest: null,
+      publishedWorkId: null,
+      jobCommandId: null,
+      errorMessage: null
+    };
+  }
+
+  function applyExternalReceiptToRelayState(prevState, receipt, { isReconcile = false } = {}) {
+    const prev = prevState ?? emptyRelayState();
+    const nextQuote = receipt.quote ?? null;
+    const prevQuoteDigest = prev.quote?.quote_digest ?? null;
+    const nextQuoteDigest = nextQuote?.quote_digest ?? null;
+    const prevQuoteKey = JSON.stringify(prev.quote ?? null);
+    const nextQuoteKey = JSON.stringify(nextQuote);
+    const quoteChanged = isReconcile && Boolean(prev.quote) && (
+      prevQuoteDigest !== nextQuoteDigest || prevQuoteKey !== nextQuoteKey
+    );
+
+    const next = {
+      phase: "error",
+      operationId: receipt.operation_id || prev.operationId || null,
+      revision: receipt.revision ?? prev.revision ?? null,
+      confirmationId: receipt.confirmation_id ?? null,
+      quote: nextQuote,
+      quoteChangedOnReconcile: false,
+      readyDigest: receipt.ready_digest ?? null,
+      publishedWorkId: receipt.published_work_id ?? null,
+      jobCommandId: receipt.job_command_id ?? null,
+      errorMessage: receipt.error_message ?? null
+    };
+
+    if (next.publishedWorkId) {
+      next.phase = "published";
+    } else if (receipt.state === "accepted") {
+      next.phase = "accepted";
+    } else if (receipt.state === "quoted") {
+      if (next.confirmationId) {
+        // Already confirmed durably: resume directly at Dispatch using existing confirmation_id.
+        next.phase = "confirmed";
+      } else {
+        next.phase = "quoted";
+        next.quoteChangedOnReconcile = quoteChanged;
+      }
+    } else if (receipt.state === "need_confirm" || receipt.state === "not_sent") {
+      // Keep original operation_id and updated revision so Re-Quote invokes `quote`, never a new `select`.
+      next.phase = "needs_requote";
+      if (!next.errorMessage) {
+        next.errorMessage = receipt.state === "need_confirm"
+          ? "上游条款或价格已变化，请对原操作重新报价确认。"
+          : "上游请求未发出 (not_sent)，可对原操作重新报价。";
+      }
+    } else if (receipt.state === "dispatch_fenced" || receipt.state === "unknown") {
+      next.phase = "unconfirmed";
+      if (!next.errorMessage) next.errorMessage = `派发结果待核对 (${receipt.state})，请刷新操作状态。`;
+    } else if (receipt.state === "withdrawn") {
+      next.phase = "cancelled";
+    } else if (receipt.state === "selected") {
+      next.phase = "needs_requote";
+    } else {
+      next.phase = "error";
+      if (!next.errorMessage) next.errorMessage = `操作状态：${receipt.state}`;
+    }
+    return next;
+  }
+
+  async function importReusableRelayLink(link) {
+    if (relayBusy || !link) return;
+    const feedback = el("relay-feedback");
+    // Enforce the same unconfirmed submit_capture guard as `#ui-import-selected`.
+    const pendingUnconfirmed = unconfirmedOps.find((op) => op.action_kind === "submit_capture");
+    if (pendingUnconfirmed) {
+      relayBusy = true;
+      renderRelayCard();
+      try {
+        const rec = await api.runtime.sendMessage({
+          type: "bridge_reconcile_unconfirmed",
+          requestId: pendingUnconfirmed.request_id
+        });
+        if (rec?.ok) {
+          applyBridgePush(true, rec.state, rec.unconfirmed);
+          if (feedback) feedback.textContent = "已同步节点任务状态，请在任务页核对后决定是否重新导入。";
+          setActiveTab("tasks");
+        } else if (feedback) {
+          feedback.textContent = "仍无法连接桥接节点，原提交状态仍未确认 (unconfirmed)。";
+        }
+      } finally {
+        relayBusy = false;
+        renderRelayCard();
+        renderFooter();
+      }
+      return;
+    }
+
+    if (link.expires_at_ms && link.expires_at_ms <= Date.now()) {
+      if (feedback) feedback.textContent = "该直链已过期，请重新获取报价。";
+      renderRelayCard();
+      return;
+    }
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) {
+      if (feedback) feedback.textContent = "请先选择在线目标节点。";
+      return;
+    }
+    relayBusy = true;
+    renderRelayCard();
+    try {
+      const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+      let capture = null;
+      if (link.capture !== undefined && link.capture !== null) {
+        // Strictly bind adapter prebuilt capture to ONLY the single approved link.url.
+        const checked = validateReusableLinkCapture(link.capture, link.url, {
+          expectedProvider: currentDescriptor?.relay?.provider ?? null,
+          now: Date.now(),
+          checkExpiry: true
+        });
+        if (!checked.ok) {
+          if (feedback) feedback.textContent = `直链捕获载荷校验失败 (${checked.reason})，已拒绝提交。`;
+          return;
+        }
+        capture = checked.capture;
+      } else {
+        const pageUrlStr = currentTab?.url || currentDescriptor?.pageMetadata?.canonical_url || link.url;
+        const ua = userAgent();
+        const snapshot = {
+          url: pageUrlStr,
+          title: currentDescriptor?.pageMetadata?.title || link.label || currentTab?.title || "Relay capture",
+          user_agent: ua,
+          source_key: link.work_external_id ?? currentDescriptor?.workExternalId ?? null,
+          page_metadata: currentDescriptor?.pageMetadata
+        };
+        const mediaItem = {
+          url: link.url,
+          display_name: link.label,
+          source_key: link.media_external_id ?? null
+        };
+        capture = prepareCapture(
+          snapshot,
+          [mediaItem],
+          [[{ name: "user-agent", value: ua }]],
+          uuidv7(),
+          Date.now(),
+          [{ name: "user-agent", value: ua }],
+          {
+            provider: "browser",
+            page_metadata: currentDescriptor?.pageMetadata
+          }
+        );
+      }
+      const resp = await api.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: {
+          kind: "submit_capture",
+          target_node_id: targetNodeId,
+          route_mode: node?.default_route_mode ?? null,
+          capture
+        }
+      });
+      if (resp?.result?.type === "capture_submitted") {
+        if (feedback) feedback.textContent = `已复用直链并提交到 ${node?.label ?? targetNodeId}。`;
+        await refreshBridgeState();
+      } else if (resp?.result?.type === "unconfirmed") {
+        unconfirmedOps = [
+          ...unconfirmedOps.filter((op) => op.request_id !== resp.result.request_id),
+          {
+            request_id: resp.result.request_id,
+            action_kind: "submit_capture",
+            capture_id: resp.result.capture_id ?? capture.capture_id,
+            target_node_id: targetNodeId
+          }
+        ];
+        if (feedback) feedback.textContent = "直链导入超时，状态未确认 (unconfirmed)，请在任务页核对。";
+      } else if (feedback) {
+        feedback.textContent = `直链导入失败 (${resp?.result?.code ?? "host_unavailable"})`;
+      }
+    } catch (error) {
+      if (feedback) feedback.textContent = error?.message || "直链导入失败。";
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+      renderFooter();
+    }
+  }
+
+  async function runQuoteOnOperation(relay, req, operationId, expectedRevision, targetNodeId, node) {
+    const feedback = el("relay-feedback");
+    const quoteOp = {
+      op: "quote",
+      command_id: uuidv7(),
+      operation_id: operationId,
+      expected_revision: expectedRevision
+    };
+    if (req.route_mode || node?.default_route_mode) {
+      quoteOp.route_mode = req.route_mode || node.default_route_mode;
+    }
+    const quoteResp = await api.runtime.sendMessage({
+      type: "bridge_rpc",
+      action: {
+        kind: "external_operation",
+        target_node_id: targetNodeId,
+        provider: relay.provider,
+        operation: quoteOp
+      }
+    });
+    if (quoteResp?.result?.type !== "external_operation") {
+      const code = quoteResp?.result?.code ?? "host_unavailable";
+      relayRequestStates.set(req.id, {
+        ...emptyRelayState(),
+        phase: "needs_requote",
+        operationId,
+        revision: expectedRevision,
+        errorMessage: `报价失败 (${code})`
+      });
+      if (feedback) feedback.textContent = `获取报价失败 (${code})`;
+      return;
+    }
+    const quoted = quoteResp.result.result;
+    const nextState = applyExternalReceiptToRelayState(relayRequestStates.get(req.id), quoted);
+    relayRequestStates.set(req.id, nextState);
+    if (feedback) {
+      feedback.textContent = nextState.quote?.preview_complete
+        ? "已获取报价，请核对详情后点击「确认并派发」。"
+        : "已获取报价，但报价确认详情不完整，暂不可启用付费确认。";
+    }
+  }
+
+  async function quoteRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const feedback = el("relay-feedback");
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) {
+      if (feedback) feedback.textContent = "请先选择在线目标节点。";
+      return;
+    }
+    const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+    relayBusy = true;
+    relayRequestStates.set(req.id, { ...emptyRelayState(), phase: "quoting" });
+    renderRelayCard();
+    try {
+      const selectOp = {
+        op: "select",
+        command_id: uuidv7(),
+        operation_id: uuidv7(),
+        target: req.target,
+        action_kind: req.action_kind
+      };
+      if (req.account_id) selectOp.account_id = req.account_id;
+      if (req.route_mode || node?.default_route_mode) selectOp.route_mode = req.route_mode || node.default_route_mode;
+      if (req.selection_json !== undefined) selectOp.selection_json = req.selection_json;
+      else if (req.input_json !== undefined) selectOp.input_json = req.input_json;
+      if (req.origin_provider) selectOp.origin_provider = req.origin_provider;
+      if (req.origin_account_id) selectOp.origin_account_id = req.origin_account_id;
+      if (req.origin_source_target) selectOp.origin_source_target = req.origin_source_target;
+      if (req.source_label || req.label) selectOp.source_label = req.source_label || req.label;
+      if (req.work_external_id || currentDescriptor?.workExternalId) {
+        selectOp.work_external_id = req.work_external_id || currentDescriptor.workExternalId;
+      }
+      if (req.source_format_name) selectOp.source_format_name = req.source_format_name;
+      if (req.source_format_version) selectOp.source_format_version = req.source_format_version;
+      if (req.selection_format_name) selectOp.selection_format_name = req.selection_format_name;
+      if (req.selection_format_version) selectOp.selection_format_version = req.selection_format_version;
+      if (req.selected_ref_format_name) selectOp.selected_ref_format_name = req.selected_ref_format_name;
+      if (req.selected_ref_format_version) selectOp.selected_ref_format_version = req.selected_ref_format_version;
+      if (req.selected_key) selectOp.selected_key = req.selected_key;
+      if (req.format_name) selectOp.format_name = req.format_name;
+      if (req.format_version) selectOp.format_version = req.format_version;
+
+      const selectResp = await api.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: {
+          kind: "external_operation",
+          target_node_id: targetNodeId,
+          provider: relay.provider,
+          operation: selectOp
+        }
+      });
+      if (selectResp?.result?.type !== "external_operation") {
+        const code = selectResp?.result?.code ?? "host_unavailable";
+        relayRequestStates.set(req.id, {
+          ...emptyRelayState(),
+          phase: "error",
+          errorMessage: `选择操作失败 (${code})`
+        });
+        if (feedback) feedback.textContent = `获取报价失败 (${code})`;
+        return;
+      }
+      const selected = selectResp.result.result;
+      await runQuoteOnOperation(relay, req, selected.operation_id, selected.revision, targetNodeId, node);
+    } catch (error) {
+      relayRequestStates.set(req.id, {
+        ...emptyRelayState(),
+        phase: "error",
+        errorMessage: error?.message || "报价请求异常"
+      });
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function requoteRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state?.operationId || !state?.revision) {
+      await quoteRelayRequest(relay, req);
+      return;
+    }
+    const feedback = el("relay-feedback");
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) {
+      if (feedback) feedback.textContent = "请先选择在线目标节点。";
+      return;
+    }
+    const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+    relayBusy = true;
+    state.phase = "quoting";
+    state.quoteChangedOnReconcile = false;
+    renderRelayCard();
+    try {
+      await runQuoteOnOperation(relay, req, state.operationId, state.revision, targetNodeId, node);
+    } catch (error) {
+      state.phase = "needs_requote";
+      state.errorMessage = error?.message || "重新报价异常";
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function runPublishForAcceptedState(relay, req, state, targetNodeId, node) {
+    const feedback = el("relay-feedback");
+    if (!state.readyDigest) return;
+    const publishCmdId = uuidv7();
+    const publishOp = {
+      op: "publish",
+      command_id: publishCmdId,
+      operation_id: state.operationId,
+      expected_revision: state.revision,
+      ready_digest: state.readyDigest,
+      name: state.quote?.display_name || req.label
+    };
+    if (req.route_mode || node?.default_route_mode) {
+      publishOp.route_mode = req.route_mode || node.default_route_mode;
+    }
+    const pubResp = await api.runtime.sendMessage({
+      type: "bridge_rpc",
+      action: {
+        kind: "external_operation",
+        target_node_id: targetNodeId,
+        provider: relay.provider,
+        operation: publishOp
+      }
+    });
+    if (isUncertainExternalResult(pubResp?.result)) {
+      state.phase = "unconfirmed";
+      state.errorMessage = "发布入库结果未确认 (unconfirmed)，请先核对操作状态。";
+      recordUncertainExternalOpInUi(pubResp.request_id, pubResp.result, {
+        external_op: "publish",
+        provider: relay.provider,
+        operation_id: state.operationId,
+        command_id: publishCmdId,
+        target_node_id: targetNodeId
+      });
+      if (feedback) feedback.textContent = state.errorMessage;
+      return;
+    }
+    if (pubResp?.result?.type !== "external_operation") {
+      state.phase = "accepted";
+      state.errorMessage = `入库失败 (${pubResp?.result?.code ?? "host_unavailable"})，可稍后重试入库。`;
+      if (feedback) feedback.textContent = state.errorMessage;
+      return;
+    }
+    const pubRes = pubResp.result.result;
+    state.revision = pubRes.revision;
+    state.readyDigest = pubRes.ready_digest ?? state.readyDigest;
+    state.jobCommandId = pubRes.job_command_id ?? state.jobCommandId;
+    state.errorMessage = pubRes.error_message ?? null;
+    // Only report "已入库" when Rust actually proves publication with `published_work_id`.
+    if (pubRes.published_work_id) {
+      state.publishedWorkId = pubRes.published_work_id;
+      state.phase = "published";
+      if (feedback) feedback.textContent = `已确认发布入库 (作品 ${pubRes.published_work_id})。`;
+    } else if (pubRes.state === "rejected" || pubRes.error_message) {
+      state.phase = "error";
+      state.errorMessage = pubRes.error_message || "发布入库失败，未生成作品记录。";
+      if (feedback) feedback.textContent = state.errorMessage;
+    } else {
+      state.phase = "accepted";
+      state.errorMessage = "入库尚未完成，请点击「刷新状态 (Inspect)」核对。";
+      if (feedback) feedback.textContent = state.errorMessage;
+    }
+    await refreshBridgeState();
+  }
+
+  async function runDispatchForConfirmedState(relay, req, state, targetNodeId, node) {
+    const feedback = el("relay-feedback");
+    const dispatchCmdId = uuidv7();
+    const dispatchOp = {
+      op: "dispatch",
+      command_id: dispatchCmdId,
+      operation_id: state.operationId,
+      expected_revision: state.revision,
+      confirmation_id: state.confirmationId
+    };
+    if (req.route_mode || node?.default_route_mode) {
+      dispatchOp.route_mode = req.route_mode || node.default_route_mode;
+    }
+    const dispatchResp = await api.runtime.sendMessage({
+      type: "bridge_rpc",
+      action: {
+        kind: "external_operation",
+        target_node_id: targetNodeId,
+        provider: relay.provider,
+        operation: dispatchOp
+      }
+    });
+    if (isUncertainExternalResult(dispatchResp?.result)) {
+      state.phase = "unconfirmed";
+      state.errorMessage = "派发结果未确认 (unconfirmed)，请先核对操作状态，切勿重复提交。";
+      recordUncertainExternalOpInUi(dispatchResp.request_id, dispatchResp.result, {
+        external_op: "dispatch",
+        provider: relay.provider,
+        operation_id: state.operationId,
+        command_id: dispatchCmdId,
+        target_node_id: targetNodeId
+      });
+      if (feedback) feedback.textContent = state.errorMessage;
+      return;
+    }
+    if (dispatchResp?.result?.type !== "external_operation") {
+      state.phase = "error";
+      state.errorMessage = `派发失败 (${dispatchResp?.result?.code ?? "host_unavailable"})`;
+      if (feedback) feedback.textContent = state.errorMessage;
+      return;
+    }
+
+    let latest = dispatchResp.result.result;
+    const mapped = applyExternalReceiptToRelayState(state, latest);
+    Object.assign(state, mapped);
+
+    if (latest.state === "accepted") {
+      // Optionally inspect once immediately if not yet ready, then publish only if ready.
+      if (!state.readyDigest && !state.publishedWorkId) {
+        const inspectOp = {
+          op: "inspect",
+          command_id: uuidv7(),
+          operation_id: state.operationId,
+          expected_revision: state.revision
+        };
+        if (req.route_mode || node?.default_route_mode) {
+          inspectOp.route_mode = req.route_mode || node.default_route_mode;
+        }
+        const inspectResp = await api.runtime.sendMessage({
+          type: "bridge_rpc",
+          action: {
+            kind: "external_operation",
+            target_node_id: targetNodeId,
+            provider: relay.provider,
+            operation: inspectOp
+          }
+        }).catch(() => null);
+        if (inspectResp?.result?.type === "external_operation") {
+          latest = inspectResp.result.result;
+          Object.assign(state, applyExternalReceiptToRelayState(state, latest));
+        }
+      }
+      if (state.readyDigest && !state.publishedWorkId) {
+        await runPublishForAcceptedState(relay, req, state, targetNodeId, node);
+        return;
+      }
+      if (feedback) {
+        feedback.textContent = state.publishedWorkId
+          ? `已确认发布入库 (作品 ${state.publishedWorkId})。`
+          : "上游已受理，尚未就绪。可点击「刷新状态 (Inspect)」检查进度并入库。";
+      }
+      await refreshBridgeState();
+    } else if (feedback) {
+      feedback.textContent = state.errorMessage || `操作状态：${latest.state}`;
+    }
+  }
+
+  async function confirmAndDispatchRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state || state.phase !== "quoted" || !state.operationId || !state.revision) return;
+    const feedback = el("relay-feedback");
+    // Require a verified complete price preview bound to this quote revision before enabling paid consent.
+    if (!state.quote?.preview_complete) {
+      state.errorMessage = "报价确认详情不完整，无法启用付费确认。";
+      if (feedback) feedback.textContent = state.errorMessage;
+      renderRelayCard();
+      return;
+    }
+    if (state.quote?.expires_at_ms && state.quote.expires_at_ms <= Date.now()) {
+      state.phase = "needs_requote";
+      state.errorMessage = "报价已过期，请对原操作重新报价。";
+      if (feedback) feedback.textContent = state.errorMessage;
+      renderRelayCard();
+      return;
+    }
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) {
+      if (feedback) feedback.textContent = "请先选择在线目标节点。";
+      return;
+    }
+    const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+    relayBusy = true;
+    state.phase = "dispatching";
+    state.quoteChangedOnReconcile = false;
+    renderRelayCard();
+    try {
+      const confirmCmdId = uuidv7();
+      const confirmResp = await api.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: {
+          kind: "external_operation",
+          target_node_id: targetNodeId,
+          provider: relay.provider,
+          operation: {
+            op: "confirm",
+            command_id: confirmCmdId,
+            operation_id: state.operationId,
+            expected_revision: state.revision,
+            accept_exact_request: true
+          }
+        }
+      });
+      if (isUncertainExternalResult(confirmResp?.result)) {
+        state.phase = "unconfirmed";
+        state.errorMessage = "确认请求结果未确认 (unconfirmed)，请先核对操作状态。";
+        recordUncertainExternalOpInUi(confirmResp.request_id, confirmResp.result, {
+          external_op: "confirm",
+          provider: relay.provider,
+          operation_id: state.operationId,
+          command_id: confirmCmdId,
+          target_node_id: targetNodeId
+        });
+        if (feedback) feedback.textContent = state.errorMessage;
+        return;
+      }
+      if (confirmResp?.result?.type !== "external_operation") {
+        state.phase = "error";
+        state.errorMessage = `确认失败 (${confirmResp?.result?.code ?? "host_unavailable"})`;
+        if (feedback) feedback.textContent = state.errorMessage;
+        return;
+      }
+      const confirmed = confirmResp.result.result;
+      state.revision = confirmed.revision;
+      state.confirmationId = confirmed.confirmation_id || confirmCmdId;
+      await runDispatchForConfirmedState(relay, req, state, targetNodeId, node);
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function dispatchConfirmedRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state || state.phase !== "confirmed" || !state.operationId || !state.revision || !state.confirmationId) return;
+    const feedback = el("relay-feedback");
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) {
+      if (feedback) feedback.textContent = "请先选择在线目标节点。";
+      return;
+    }
+    const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+    relayBusy = true;
+    state.phase = "dispatching";
+    renderRelayCard();
+    try {
+      // Resume directly at Dispatch using the existing durable confirmation_id (never re-confirming).
+      await runDispatchForConfirmedState(relay, req, state, targetNodeId, node);
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function inspectRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state?.operationId || !state?.revision) return;
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) return;
+    const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+    const feedback = el("relay-feedback");
+    relayBusy = true;
+    renderRelayCard();
+    try {
+      const inspectOp = {
+        op: "inspect",
+        command_id: uuidv7(),
+        operation_id: state.operationId,
+        expected_revision: state.revision
+      };
+      if (req.route_mode || node?.default_route_mode) {
+        inspectOp.route_mode = req.route_mode || node.default_route_mode;
+      }
+      const resp = await api.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: {
+          kind: "external_operation",
+          target_node_id: targetNodeId,
+          provider: relay.provider,
+          operation: inspectOp
+        }
+      });
+      if (resp?.result?.type === "external_operation") {
+        Object.assign(state, applyExternalReceiptToRelayState(state, resp.result.result));
+        if (feedback) {
+          feedback.textContent = state.publishedWorkId
+            ? `已确认发布入库 (作品 ${state.publishedWorkId})。`
+            : (state.readyDigest ? "文件已就绪，请点击「入库 (Publish)」。" : "上游处理中，请稍后再次刷新。");
+        }
+      } else if (feedback) {
+        feedback.textContent = `刷新状态失败 (${resp?.result?.code ?? "host_unavailable"})`;
+      }
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function publishRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state?.operationId || !state?.revision || !state?.readyDigest) return;
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) return;
+    const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
+    relayBusy = true;
+    renderRelayCard();
+    try {
+      await runPublishForAcceptedState(relay, req, state, targetNodeId, node);
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function cancelRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state?.operationId || !state?.revision) return;
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) return;
+    relayBusy = true;
+    renderRelayCard();
+    try {
+      await api.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: {
+          kind: "external_operation",
+          target_node_id: targetNodeId,
+          provider: relay.provider,
+          operation: {
+            op: "cancel",
+            command_id: uuidv7(),
+            operation_id: state.operationId,
+            expected_revision: state.revision
+          }
+        }
+      });
+      state.phase = "cancelled";
+      state.errorMessage = null;
+      const feedback = el("relay-feedback");
+      if (feedback) feedback.textContent = "已取消本次报价。";
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function reconcileRelayRequest(relay, req) {
+    if (relayBusy || !relay || !req) return;
+    const state = relayRequestStates.get(req.id);
+    if (!state?.operationId) return;
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!targetNodeId) return;
+    relayBusy = true;
+    renderRelayCard();
+    try {
+      const resp = await api.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: {
+          kind: "external_operation",
+          target_node_id: targetNodeId,
+          provider: relay.provider,
+          operation: {
+            op: "get",
+            operation_id: state.operationId
+          }
+        }
+      });
+      if (resp?.result?.type === "external_operation") {
+        const current = resp.result.result;
+        const nextState = applyExternalReceiptToRelayState(state, current, { isReconcile: true });
+        relayRequestStates.set(req.id, nextState);
+        // Clear reconciled unconfirmed entries for this exact operation_id.
+        unconfirmedOps = unconfirmedOps.filter(
+          (op) => !(op.action_kind === "external_operation" && op.operation_id === state.operationId)
+        );
+        const feedback = el("relay-feedback");
+        if (feedback) {
+          if (nextState.phase === "confirmed") {
+            feedback.textContent = "该报价已确认，可直接点击「继续派发 (Dispatch)」。";
+          } else if (nextState.quoteChangedOnReconcile) {
+            feedback.textContent = "报价条款已更新，请重新核对最新费用后再确认。";
+          } else {
+            feedback.textContent = `已同步操作状态：${current.state}`;
+          }
+        }
+        await refreshBridgeState();
+      }
+    } finally {
+      relayBusy = false;
+      renderRelayCard();
+    }
+  }
+
+  async function rehydrateRelayOperations() {
+    const relay = currentDescriptor?.relay ?? null;
+    const requests = Array.isArray(relay?.requests) ? relay.requests : [];
+    const targetNodeId = effectiveCaptureNodeId();
+    if (!bridgeConnected || !targetNodeId || !relay || !requests.length) return;
+    const reqGen = scanGeneration;
+    const reqNode = targetNodeId;
+
+    const pendingExternalByOpId = new Map();
+    const pendingExternalForProvider = [];
+    for (const op of unconfirmedOps) {
+      if (op.action_kind !== "external_operation") continue;
+      if (op.provider && op.provider !== relay.provider) continue;
+      if (op.target_node_id && op.target_node_id !== targetNodeId) continue;
+      if (op.operation_id) pendingExternalByOpId.set(op.operation_id, op);
+      pendingExternalForProvider.push(op);
+    }
+
+    for (const req of requests) {
+      if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
+      try {
+        const resp = await api.runtime.sendMessage({
+          type: "bridge_rpc",
+          action: {
+            kind: "external_operation",
+            target_node_id: targetNodeId,
+            provider: relay.provider,
+            operation: {
+              op: "list",
+              target: req.target,
+              limit: 16
+            }
+          }
+        });
+        if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
+        const ops = resp?.result?.type === "external_operations" && Array.isArray(resp.result.operations)
+          ? resp.result.operations : [];
+        if (!ops.length) continue;
+        // Prefer latest active/unconfirmed operation (non-withdrawn), ordered by operation_id (UUIDv7) then revision.
+        const sorted = [...ops].sort((a, b) => {
+          const aWithdrawn = a.state === "withdrawn" ? 1 : 0;
+          const bWithdrawn = b.state === "withdrawn" ? 1 : 0;
+          if (aWithdrawn !== bWithdrawn) return aWithdrawn - bWithdrawn;
+          if (a.operation_id !== b.operation_id) return String(b.operation_id).localeCompare(String(a.operation_id));
+          return (b.revision ?? 0) - (a.revision ?? 0);
+        });
+        const latest = sorted[0];
+        if (!latest || latest.state === "withdrawn") continue;
+        const hydrated = applyExternalReceiptToRelayState(relayRequestStates.get(req.id), latest);
+        if (pendingExternalByOpId.has(latest.operation_id)) {
+          hydrated.phase = "unconfirmed";
+          hydrated.errorMessage = "上次变更操作结果未确认 (unconfirmed)，请先核对状态。";
+          pendingExternalByOpId.delete(latest.operation_id);
+        }
+        relayRequestStates.set(req.id, hydrated);
+      } catch { /* Best-effort rehydration. */ }
+    }
+
+    // If any unconfirmed external op for this relay provider/node wasn't returned by `list`,
+    // keep it visible on the matching (or single) request so it can always be reconciled via `Get`.
+    if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
+    for (const op of pendingExternalForProvider) {
+      if (!op.operation_id) continue;
+      const alreadyTracked = [...relayRequestStates.values()].some((st) => st.operationId === op.operation_id);
+      if (alreadyTracked) continue;
+      if (requests.length === 1) {
+        const onlyReq = requests[0];
+        relayRequestStates.set(onlyReq.id, {
+          ...emptyRelayState(),
+          phase: "unconfirmed",
+          operationId: op.operation_id,
+          errorMessage: "上次变更操作结果未确认 (unconfirmed)，请先核对状态。"
+        });
+      }
+    }
+  }
+
+  function renderRelayCard() {
+    const card = el("relay-card");
+    if (!card) return;
+    const relay = currentDescriptor?.relay ?? null;
+    if (!relay) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    if (el("relay-card-title")) el("relay-card-title").textContent = relay.label;
+    if (el("relay-card-provider")) el("relay-card-provider").textContent = relay.provider;
+
+    const pendingSubmitUnconfirmed = unconfirmedOps.find((op) => op.action_kind === "submit_capture");
+
+    const reusableSection = el("relay-reusable-section");
+    if (reusableSection) {
+      reusableSection.replaceChildren();
+      const links = Array.isArray(relay.reusable_links) ? relay.reusable_links : [];
+      if (!links.length) {
+        reusableSection.hidden = true;
+      } else {
+        reusableSection.hidden = false;
+        const now = Date.now();
+        const unexpired = links.filter((l) => !l.expires_at_ms || l.expires_at_ms > now);
+        const expired = links.filter((l) => l.expires_at_ms && l.expires_at_ms <= now);
+        for (const link of [...unexpired, ...expired]) {
+          const isValid = !link.expires_at_ms || link.expires_at_ms > now;
+          const box = doc.createElement("div");
+          box.className = "relay-item";
+          const head = doc.createElement("div");
+          head.className = "relay-item-head";
+          const title = doc.createElement("strong");
+          title.textContent = link.label;
+          const badge = doc.createElement("span");
+          badge.className = "status-badge";
+          badge.dataset.tone = isValid ? "positive" : "neutral";
+          badge.textContent = isValid
+            ? (link.expires_at_ms ? formatExpiry(link.expires_at_ms) : "直链可用")
+            : "已过期";
+          head.append(title, badge);
+
+          const meta = doc.createElement("span");
+          meta.className = "detail";
+          const metaParts = [];
+          if (link.size_bytes) metaParts.push(formatBytes(link.size_bytes));
+          metaParts.push(desensitizeUrl(link.url));
+          meta.textContent = metaParts.filter(Boolean).join(" · ");
+
+          const actions = doc.createElement("div");
+          actions.className = "relay-actions";
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.className = isValid ? "primary-btn small-btn" : "small-btn";
+          btn.dataset.relayLinkId = link.id;
+          if (!isValid) {
+            btn.textContent = "直链已过期";
+            btn.disabled = true;
+          } else if (pendingSubmitUnconfirmed) {
+            btn.textContent = "核对未确认提交";
+            btn.disabled = relayBusy;
+            btn.addEventListener("click", async () => { await importReusableRelayLink(link); });
+          } else {
+            btn.textContent = "复用未过期直链导入";
+            btn.disabled = relayBusy || !effectiveCaptureNodeId();
+            btn.addEventListener("click", async () => { await importReusableRelayLink(link); });
+          }
+          actions.append(btn);
+          box.append(head, meta, actions);
+          reusableSection.append(box);
+        }
+      }
+    }
+
+    const reqSection = el("relay-requests-section");
+    if (reqSection) {
+      reqSection.replaceChildren();
+      const requests = Array.isArray(relay.requests) ? relay.requests : [];
+      if (!requests.length) {
+        reqSection.hidden = true;
+      } else {
+        reqSection.hidden = false;
+        const PHASE_BADGES = {
+          idle: ["未报价", "neutral"],
+          quoting: ["报价中…", "pending"],
+          quoted: ["待确认", "pending"],
+          confirmed: ["已确认待派发", "pending"],
+          needs_requote: ["需重新报价", "attention"],
+          dispatching: ["派发中…", "pending"],
+          accepted: ["已受理", "pending"],
+          published: ["已入库", "positive"],
+          unconfirmed: ["状态未确认", "attention"],
+          cancelled: ["已取消", "neutral"],
+          error: ["失败", "attention"]
+        };
+        for (const req of requests) {
+          const st = relayRequestStates.get(req.id) ?? emptyRelayState();
+          const box = doc.createElement("div");
+          box.className = "relay-item";
+          const head = doc.createElement("div");
+          head.className = "relay-item-head";
+          const title = doc.createElement("strong");
+          title.textContent = req.label;
+          const [badgeLabel, badgeTone] = PHASE_BADGES[st.phase] ?? [st.phase, "neutral"];
+          const badge = doc.createElement("span");
+          badge.className = "status-badge";
+          badge.dataset.tone = badgeTone;
+          badge.textContent = badgeLabel;
+          head.append(title, badge);
+          box.append(head);
+
+          if (st.quote && ["quoted", "confirmed", "dispatching", "accepted", "published"].includes(st.phase)) {
+            const qBox = doc.createElement("div");
+            qBox.className = "relay-quote-box";
+            const qParts = [];
+            if (st.quote.display_name) qParts.push(`文件: ${st.quote.display_name}`);
+            if (st.quote.size_label) qParts.push(`大小: ${st.quote.size_label}`);
+            else if (st.quote.size_bytes) qParts.push(`大小: ${formatBytes(st.quote.size_bytes)}`);
+            if (st.quote.cost) qParts.push(`消耗: ${st.quote.cost}${st.quote.unit ? ` ${st.quote.unit}` : ""}`);
+            if (st.quote.rate) qParts.push(`倍率: ${st.quote.rate}`);
+            if (st.quote.expires_at_ms) qParts.push(`有效期: ${formatExpiry(st.quote.expires_at_ms)}`);
+            if (Array.isArray(st.quote.fields)) {
+              for (const field of st.quote.fields) {
+                if (field?.label && field?.value) qParts.push(`${field.label}: ${field.value}`);
+              }
+            }
+            qBox.textContent = qParts.join(" · ") || "报价详情不可用";
+            box.append(qBox);
+          }
+
+          if (st.phase === "quoted" && !st.quote?.preview_complete) {
+            const incompleteWarn = doc.createElement("p");
+            incompleteWarn.className = "detail warn-text";
+            incompleteWarn.textContent = "报价确认详情不完整，无法启用付费确认。";
+            box.append(incompleteWarn);
+          }
+          if (st.phase === "quoted" && st.quoteChangedOnReconcile) {
+            const changedNote = doc.createElement("p");
+            changedNote.className = "detail warn-text";
+            changedNote.textContent = "报价条款已在核对后更新，请重新核对最新费用再确认。";
+            box.append(changedNote);
+          }
+
+          if (st.errorMessage) {
+            const err = doc.createElement("p");
+            err.className = "detail warn-text";
+            err.textContent = st.errorMessage;
+            box.append(err);
+          }
+
+          if (st.publishedWorkId) {
+            const pubNote = doc.createElement("p");
+            pubNote.className = "detail";
+            pubNote.textContent = `已入库作品 ID: ${st.publishedWorkId}`;
+            box.append(pubNote);
+          }
+
+          const actions = doc.createElement("div");
+          actions.className = "relay-actions";
+          if (st.phase === "idle" || st.phase === "error" || st.phase === "cancelled") {
+            const quoteBtn = doc.createElement("button");
+            quoteBtn.type = "button";
+            quoteBtn.className = "small-btn";
+            quoteBtn.dataset.relayQuoteReqId = req.id;
+            quoteBtn.textContent = "获取报价 (Quote)";
+            quoteBtn.disabled = relayBusy || !effectiveCaptureNodeId();
+            quoteBtn.addEventListener("click", async () => { await quoteRelayRequest(relay, req); });
+            actions.append(quoteBtn);
+          } else if (st.phase === "needs_requote") {
+            const requoteBtn = doc.createElement("button");
+            requoteBtn.type = "button";
+            requoteBtn.className = "primary-btn small-btn";
+            requoteBtn.dataset.relayRequoteReqId = req.id;
+            requoteBtn.dataset.operationId = st.operationId ?? "";
+            requoteBtn.textContent = "重新报价 (Re-Quote)";
+            requoteBtn.disabled = relayBusy || !effectiveCaptureNodeId();
+            requoteBtn.addEventListener("click", async () => { await requoteRelayRequest(relay, req); });
+            const cancelBtn = doc.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "small-btn";
+            cancelBtn.textContent = "取消操作";
+            cancelBtn.disabled = relayBusy;
+            cancelBtn.addEventListener("click", async () => { await cancelRelayRequest(relay, req); });
+            actions.append(requoteBtn, cancelBtn);
+          } else if (st.phase === "quoted") {
+            const confirmBtn = doc.createElement("button");
+            confirmBtn.type = "button";
+            confirmBtn.className = "primary-btn small-btn";
+            confirmBtn.dataset.relayConfirmReqId = req.id;
+            confirmBtn.dataset.operationId = st.operationId ?? "";
+            confirmBtn.textContent = "确认并派发 (Confirm & Dispatch)";
+            confirmBtn.disabled = relayBusy || !effectiveCaptureNodeId() || !st.quote?.preview_complete;
+            confirmBtn.addEventListener("click", async () => { await confirmAndDispatchRelayRequest(relay, req); });
+            const cancelBtn = doc.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "small-btn";
+            cancelBtn.textContent = "取消报价";
+            cancelBtn.disabled = relayBusy;
+            cancelBtn.addEventListener("click", async () => { await cancelRelayRequest(relay, req); });
+            actions.append(confirmBtn, cancelBtn);
+          } else if (st.phase === "confirmed") {
+            const dispatchBtn = doc.createElement("button");
+            dispatchBtn.type = "button";
+            dispatchBtn.className = "primary-btn small-btn";
+            dispatchBtn.dataset.relayDispatchReqId = req.id;
+            dispatchBtn.dataset.operationId = st.operationId ?? "";
+            dispatchBtn.dataset.confirmationId = st.confirmationId ?? "";
+            dispatchBtn.textContent = "继续派发 (Dispatch)";
+            dispatchBtn.disabled = relayBusy || !effectiveCaptureNodeId();
+            dispatchBtn.addEventListener("click", async () => { await dispatchConfirmedRelayRequest(relay, req); });
+            const cancelBtn = doc.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "small-btn";
+            cancelBtn.textContent = "取消报价";
+            cancelBtn.disabled = relayBusy;
+            cancelBtn.addEventListener("click", async () => { await cancelRelayRequest(relay, req); });
+            actions.append(dispatchBtn, cancelBtn);
+          } else if (st.phase === "unconfirmed") {
+            const recBtn = doc.createElement("button");
+            recBtn.type = "button";
+            recBtn.className = "primary-btn small-btn";
+            recBtn.dataset.relayReconcileReqId = req.id;
+            recBtn.dataset.operationId = st.operationId ?? "";
+            recBtn.textContent = "核对操作状态";
+            recBtn.disabled = relayBusy;
+            recBtn.addEventListener("click", async () => { await reconcileRelayRequest(relay, req); });
+            actions.append(recBtn);
+          } else if (st.phase === "accepted") {
+            const inspectBtn = doc.createElement("button");
+            inspectBtn.type = "button";
+            inspectBtn.className = "small-btn";
+            inspectBtn.dataset.relayInspectReqId = req.id;
+            inspectBtn.dataset.operationId = st.operationId ?? "";
+            inspectBtn.textContent = "刷新状态 (Inspect)";
+            inspectBtn.disabled = relayBusy || !effectiveCaptureNodeId();
+            inspectBtn.addEventListener("click", async () => { await inspectRelayRequest(relay, req); });
+            actions.append(inspectBtn);
+
+            if (st.readyDigest) {
+              const publishBtn = doc.createElement("button");
+              publishBtn.type = "button";
+              publishBtn.className = "primary-btn small-btn";
+              publishBtn.dataset.relayPublishReqId = req.id;
+              publishBtn.dataset.operationId = st.operationId ?? "";
+              publishBtn.textContent = "入库 (Publish)";
+              publishBtn.disabled = relayBusy || !effectiveCaptureNodeId();
+              publishBtn.addEventListener("click", async () => { await publishRelayRequest(relay, req); });
+              actions.append(publishBtn);
+            }
+
+            const tasksBtn = doc.createElement("button");
+            tasksBtn.type = "button";
+            tasksBtn.className = "small-btn";
+            tasksBtn.textContent = "查看任务";
+            tasksBtn.addEventListener("click", () => { setActiveTab("tasks"); });
+            actions.append(tasksBtn);
+          } else if (st.phase === "published") {
+            const tasksBtn = doc.createElement("button");
+            tasksBtn.type = "button";
+            tasksBtn.className = "small-btn";
+            tasksBtn.textContent = "查看任务";
+            tasksBtn.addEventListener("click", () => { setActiveTab("tasks"); });
+            actions.append(tasksBtn);
+          }
+          if (actions.children.length) box.append(actions);
+          reqSection.append(box);
+        }
+      }
+    }
+  }
+
   function renderCaptureList() {
     const list = el("capture-items-list");
     const empty = el("capture-empty");
@@ -443,19 +1710,34 @@ export function initUnifiedUi({
     }
 
     const meta = currentDescriptor?.pageMetadata ?? {};
+    const workId = currentDescriptor?.workExternalId || currentDescriptor?.work_external_id || null;
+    const workInCatalog = Boolean(workId && dedupExistingWorkIds.has(workId));
+    const workRegisteredOnly = Boolean(workId && !workInCatalog && dedupRegisteredWorkIds.has(workId));
     if (el("capture-meta-title")) {
       el("capture-meta-title").textContent = meta.title || currentTab?.title || "当前页面";
+    }
+    const workBadge = el("capture-work-dedup-badge");
+    if (workBadge) {
+      workBadge.hidden = !workInCatalog && !workRegisteredOnly;
+      workBadge.textContent = workInCatalog ? "✓ 已在库" : (workRegisteredOnly ? "已登记" : "");
     }
     if (el("capture-meta-sub")) {
       const parts = [];
       if (meta.author) parts.push(meta.author);
       if (meta.published_at) parts.push(meta.published_at.slice(0, 10));
       if (meta.tags?.length) parts.push(`${meta.tags.length} 标签`);
-      if (currentDescriptor?.workExternalId && dedupExistingWorkIds.has(currentDescriptor.workExternalId)) {
-        parts.push("✓ 作品已在库");
-      }
+      if (workInCatalog) parts.push("✓ 已在库");
+      else if (workRegisteredOnly) parts.push("已登记");
       el("capture-meta-sub").textContent = parts.join(" · ") || (currentTab?.url ? desensitizeUrl(currentTab.url) : "");
     }
+
+    const deepBtn = el("ui-deep-search");
+    if (deepBtn) {
+      deepBtn.disabled = deepSearching || !currentTab?.id || !/^https?:/.test(currentTab?.url ?? "");
+      deepBtn.textContent = deepSearching ? "搜索中…" : "深度搜索";
+    }
+
+    renderRelayCard();
 
     if (!currentItems.length) {
       if (empty) empty.hidden = false;
@@ -472,6 +1754,8 @@ export function initUnifiedUi({
         checkbox.checked = selectedIds.has(item.id);
         checkbox.disabled = item.sourceKind === "hls_manifest" && currentDescriptor?.viewKind === "generic";
         checkbox.addEventListener("change", () => {
+          manuallyToggledIds.add(item.id);
+          autoDeselectedIds.delete(item.id);
           if (checkbox.checked) selectedIds.add(item.id);
           else selectedIds.delete(item.id);
           renderFooter();
@@ -506,12 +1790,44 @@ export function initUnifiedUi({
         if (item.durationMs) pushBadge(formatDuration(item.durationMs));
         if (item.mimeType) pushBadge(item.mimeType.split("/")[1] ?? item.mimeType);
         if (item.sizeBytes) pushBadge(formatBytes(item.sizeBytes));
+        else if (item.estimatedSizeBytes) pushBadge(`~${formatBytes(item.estimatedSizeBytes)}`);
         pushBadge(SOURCE_KIND_LABELS[item.sourceKind] ?? item.sourceKind);
-        if ((item.mediaExternalId && dedupExistingMediaIds.has(item.mediaExternalId))
-            || dedupExistingMediaIds.has(item.id)) {
+        if (item.deepSearch) pushBadge("深度搜索");
+        if (isItemInCatalog(item)) {
           pushBadge("✓ 已在库", "mini-tag mini-tag-dedup");
+        } else if (isItemRegisteredOnly(item)) {
+          pushBadge("已登记", "mini-tag");
         }
         info.append(name, badges);
+
+        // Compact clickable Quality Pills directly on each media card
+        if (Array.isArray(item.qualities) && item.qualities.length > 0) {
+          const pillsRow = doc.createElement("div");
+          pillsRow.className = "quality-pills";
+          const activeQualityId = item.selected_quality_id ?? item.selectedQualityId
+            ?? selectDefaultQuality(item.qualities)?.id ?? null;
+          for (const variant of item.qualities) {
+            const pill = doc.createElement("button");
+            pill.type = "button";
+            const isSelected = variant.id === activeQualityId;
+            pill.className = isSelected ? "quality-pill is-active" : "quality-pill";
+            pill.textContent = variant.label;
+            pill.dataset.qualityId = variant.id;
+            pill.dataset.itemId = item.id;
+            pill.setAttribute?.("aria-pressed", isSelected ? "true" : "false");
+            pill.addEventListener("click", (event) => {
+              event?.stopPropagation?.();
+              applyQualitySelection(item, variant.id);
+              const probe = hlsProbeStates.get(item.id)?.playlist;
+              if (probe?.totalDurationSec && variant.bitrate_bps) {
+                item.estimatedSizeBytes = Math.round((probe.totalDurationSec * variant.bitrate_bps) / 8);
+              }
+              renderCaptureList();
+            });
+            pillsRow.append(pill);
+          }
+          info.append(pillsRow);
+        }
 
         const isExpanded = expandedIds.has(item.id);
         const expandBtn = doc.createElement("button");
@@ -520,9 +1836,13 @@ export function initUnifiedUi({
         expandBtn.textContent = isExpanded ? "▾" : "▸";
         expandBtn.setAttribute?.("aria-expanded", isExpanded ? "true" : "false");
         const toggleExpand = () => {
-          if (expandedIds.has(item.id)) expandedIds.delete(item.id);
-          else expandedIds.add(item.id);
+          const willExpand = !expandedIds.has(item.id);
+          if (willExpand) expandedIds.add(item.id);
+          else expandedIds.delete(item.id);
           renderCaptureList();
+          if (willExpand && isHlsItem(item) && !hlsProbeStates.has(item.id)) {
+            void probeHlsItem(item);
+          }
         };
         info.addEventListener("click", toggleExpand);
         expandBtn.addEventListener("click", toggleExpand);
@@ -549,9 +1869,62 @@ export function initUnifiedUi({
           addFact("分辨率", item.width && item.height ? `${item.width} × ${item.height}` : null);
           addFact("时长", formatDuration(item.durationMs));
           addFact("码率", formatBitrate(item.bitrateBps));
-          addFact("大小", formatBytes(item.sizeBytes));
+          addFact("大小", item.sizeBytes ? formatBytes(item.sizeBytes) : (item.estimatedSizeBytes ? `约 ${formatBytes(item.estimatedSizeBytes)}` : null));
+          addFact("分片数", item.segmentCount ? `${item.segmentCount} 片` : null);
           addFact("来源", SOURCE_KIND_LABELS[item.sourceKind] ?? item.sourceKind);
           detail.append(dl);
+
+          if (isHlsItem(item)) {
+            const probeState = hlsProbeStates.get(item.id);
+            const hlsBox = doc.createElement("div");
+            hlsBox.className = "hls-probe-box";
+            const hlsHead = doc.createElement("div");
+            hlsHead.className = "hls-probe-head";
+            const hlsTitle = doc.createElement("strong");
+            hlsTitle.textContent = "HLS 探针";
+            const probeBtn = doc.createElement("button");
+            probeBtn.type = "button";
+            probeBtn.className = "small-btn";
+            probeBtn.dataset.hlsProbeItemId = item.id;
+            probeBtn.textContent = probeState?.status === "loading" ? "探测中…" : "探测 HLS";
+            probeBtn.disabled = probeState?.status === "loading";
+            probeBtn.addEventListener("click", () => { void probeHlsItem(item); });
+            hlsHead.append(hlsTitle, probeBtn);
+            hlsBox.append(hlsHead);
+
+            const hlsStatus = doc.createElement("span");
+            hlsStatus.className = "detail";
+            if (probeState?.status === "loading") {
+              hlsStatus.textContent = "正在探测 HLS 清单…";
+            } else if (probeState?.status === "error") {
+              hlsStatus.textContent = probeState.error === "permission_required"
+                ? "需要授予该站点访问权限后方可探测 HLS 清单。"
+                : `HLS 探测失败 (${probeState.error})`;
+            } else if (probeState?.status === "ready" && probeState.playlist) {
+              const p = probeState.playlist;
+              const infoParts = [];
+              if (p.variants?.length) {
+                const labels = p.variants.slice(0, 4).map((v) => v.label).filter(Boolean);
+                infoParts.push(
+                  probeState.readOnly && labels.length
+                    ? `只读探测 ${p.variants.length} 个变体 (${labels.join("/")})`
+                    : `${p.variants.length} 个清晰度变体`
+                );
+              }
+              if (item.width && item.height) infoParts.push(`${item.width}×${item.height}`);
+              if (p.bandwidthBps || item.bitrateBps) infoParts.push(formatBitrate(item.bitrateBps || p.bandwidthBps));
+              if (p.durationMs || item.durationMs) infoParts.push(`时长 ${formatDuration(item.durationMs || p.durationMs)}`);
+              if (p.segmentCount || item.segmentCount) infoParts.push(`${item.segmentCount || p.segmentCount} 分片`);
+              if (p.estimatedSizeBytes || item.estimatedSizeBytes) {
+                infoParts.push(`预估 ${formatBytes(item.estimatedSizeBytes || p.estimatedSizeBytes)}`);
+              }
+              hlsStatus.textContent = infoParts.join(" · ") || "HLS 清单已解析";
+            } else {
+              hlsStatus.textContent = "点击探测解析清晰度变体、时长与预估大小。";
+            }
+            hlsBox.append(hlsStatus);
+            detail.append(hlsBox);
+          }
 
           const safeUrl = desensitizeUrl(item.url);
           const urlRow = doc.createElement("div");
@@ -611,6 +1984,18 @@ export function initUnifiedUi({
   function renderFooter() {
     const selectable = selectableItems();
     const chosenCount = selectable.filter((item) => selectedIds.has(item.id)).length;
+    const totalCount = currentItems.length;
+    const inCatalogCount = currentItems.filter((item) => isItemInCatalog(item)).length;
+    const summaryEl = el("capture-selection-summary");
+    if (summaryEl) {
+      if (totalCount === 0) {
+        summaryEl.textContent = "";
+      } else if (inCatalogCount > 0) {
+        summaryEl.textContent = `已选 ${chosenCount} / 总计 ${totalCount} · ${inCatalogCount} 项已在库`;
+      } else {
+        summaryEl.textContent = `已选 ${chosenCount} / 总计 ${totalCount}`;
+      }
+    }
     const toggleBtn = el("ui-toggle-all");
     if (toggleBtn) {
       toggleBtn.textContent = chosenCount > 0 && chosenCount === selectable.length ? "清空" : "全选";
@@ -733,6 +2118,7 @@ export function initUnifiedUi({
   }
 
   function applyBridgePush(connected, nextState, nextUnconfirmed) {
+    const wasConnected = bridgeConnected;
     bridgeConnected = Boolean(connected);
     if (nextState) bridgeState = nextState;
     if (Array.isArray(nextUnconfirmed)) unconfirmedOps = nextUnconfirmed;
@@ -740,7 +2126,11 @@ export function initUnifiedUi({
     renderNodesPanel();
     renderTasks();
     renderAuthorBar();
+    renderRelayCard();
     renderFooter();
+    if (!wasConnected && bridgeConnected && currentDescriptor) {
+      void Promise.all([queryCatalogDedup(), rehydrateRelayOperations()]).then(renderCaptureList);
+    }
   }
 
   async function refreshBridgeState() {
@@ -811,13 +2201,24 @@ export function initUnifiedUi({
   async function queryCatalogDedup() {
     dedupExistingMediaIds = new Set();
     dedupExistingWorkIds = new Set();
+    dedupRegisteredMediaIds = new Set();
+    dedupRegisteredWorkIds = new Set();
     const targetNodeId = effectiveCaptureNodeId();
     if (!bridgeConnected || !targetNodeId || !currentDescriptor) return;
+    const reqGen = scanGeneration;
+    const reqNode = targetNodeId;
     const provider = currentDescriptor.provider === "browser"
       ? "trove.browser"
       : currentDescriptor.provider.startsWith("trove.") ? currentDescriptor.provider : `trove.${currentDescriptor.provider}`;
-    const workIds = currentDescriptor.workExternalId ? [currentDescriptor.workExternalId] : [];
-    const mediaIds = currentItems.map((item) => item.mediaExternalId || item.sourceKey).filter(Boolean).slice(0, 128);
+    const workId = currentDescriptor.workExternalId || currentDescriptor.work_external_id || null;
+    const workIds = workId ? [workId] : [];
+    const mediaIdSet = new Set();
+    for (const item of currentItems) {
+      const candidate = item.mediaExternalId || item.media_external_id || item.sourceKey;
+      if (candidate) mediaIdSet.add(candidate);
+      if (mediaIdSet.size >= 128) break;
+    }
+    const mediaIds = [...mediaIdSet];
     if (!workIds.length && !mediaIds.length) return;
     try {
       const resp = await api.runtime.sendMessage({
@@ -830,25 +2231,129 @@ export function initUnifiedUi({
           media_external_ids: mediaIds
         }
       });
+      // Discard replies for superseded scans or target node changes.
+      if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
       if (resp?.result?.type === "catalog_dedup" && resp.result.dedup) {
         dedupExistingWorkIds = new Set(resp.result.dedup.existing_work_ids ?? []);
         dedupExistingMediaIds = new Set(resp.result.dedup.existing_media_ids ?? []);
+        dedupRegisteredWorkIds = new Set(resp.result.dedup.registered_work_ids ?? []);
+        dedupRegisteredMediaIds = new Set(resp.result.dedup.registered_media_ids ?? []);
+        // Reconcile auto-deselection strictly against confirmed published Catalog assets
+        // (`existing_*_ids`), never auto-deselecting source-only (`registered_*_ids`) matches.
+        for (const item of currentItems) {
+          if (manuallyToggledIds.has(item.id)) continue;
+          if (isItemInCatalog(item)) {
+            if (selectedIds.delete(item.id)) {
+              autoDeselectedIds.add(item.id);
+            }
+          } else if (autoDeselectedIds.has(item.id)) {
+            autoDeselectedIds.delete(item.id);
+            if (!(item.sourceKind === "hls_manifest" && currentDescriptor?.viewKind === "generic")) {
+              selectedIds.add(item.id);
+            }
+          }
+        }
       }
     } catch { /* Dedup is advisory display. */ }
   }
 
   function invalidateScanState() {
     scanGeneration += 1;
+    deepSearching = false;
     scannedContext = null;
     currentDescriptor = null;
     currentItems = [];
     selectedIds = new Set();
+    manuallyToggledIds = new Set();
+    autoDeselectedIds = new Set();
     expandedIds = new Set();
+    dedupExistingMediaIds = new Set();
+    dedupExistingWorkIds = new Set();
+    dedupRegisteredMediaIds = new Set();
+    dedupRegisteredWorkIds = new Set();
+    hlsProbeStates = new Map();
+    relayRequestStates = new Map();
     authorDescriptor = null;
     authorSubscription = null;
     authorEligibility = null;
     renderAuthorBar();
     renderCaptureList();
+  }
+
+  async function runDeepSearch() {
+    if (deepSearching || !currentTab?.id || !/^https?:/.test(currentTab?.url ?? "")) return;
+    const feedback = el("capture-feedback");
+    const reqGen = scanGeneration;
+    const reqTabId = currentTab.id;
+    const reqUrl = currentTab.url;
+    const reqDocId = scannedContext?.documentId ?? null;
+    deepSearching = true;
+    renderCaptureList();
+    try {
+      const [result] = await api.scripting.executeScript({
+        target: { tabId: reqTabId, frameIds: [0] },
+        func: collectDeepSearchSources
+      });
+      // Discard results if active scan, tab, URL, or document changed while executeScript was in flight.
+      if (scanGeneration !== reqGen || currentTab?.id !== reqTabId || currentTab?.url !== reqUrl) {
+        return;
+      }
+      if (reqDocId && typeof result?.documentId === "string" && result.documentId !== reqDocId) {
+        return;
+      }
+      const collected = result?.result;
+      if (!collected || !Array.isArray(collected.sources)) {
+        if (feedback) feedback.textContent = "深度搜索未能读取页面源码（可能缺少站点权限）。";
+        return;
+      }
+      if (typeof collected.pageUrl === "string" && collected.pageUrl && collected.pageUrl !== reqUrl) {
+        return;
+      }
+      const existingUrls = currentItems.flatMap((item) => [
+        item.url,
+        ...(Array.isArray(item.qualities) ? item.qualities.map((q) => q.url) : [])
+      ]);
+      const found = extractDeepSearchCandidates(
+        collected.sources,
+        collected.pageUrl || reqUrl,
+        existingUrls
+      );
+      if (!found.length) {
+        if (feedback) feedback.textContent = "深度搜索未发现更多媒体。";
+        return;
+      }
+      if (!currentDescriptor) {
+        currentDescriptor = {
+          provider: "browser",
+          viewKind: "generic",
+          routeModeLabel: "通用嗅探",
+          refreshHint: null,
+          pageMetadata: {},
+          observedSnapshot: null,
+          workExternalId: null,
+          items: []
+        };
+      }
+      const existingIds = new Set(currentItems.map((item) => item.id));
+      currentItems = deduplicateMediaItems(
+        [...currentItems, ...found],
+        { minImageDimension: uiPrefs.minImageDimension }
+      );
+      currentDescriptor.items = currentItems;
+      for (const item of selectableItems()) {
+        if (!existingIds.has(item.id)) selectedIds.add(item.id);
+      }
+      await queryCatalogDedup();
+      if (scanGeneration !== reqGen) return;
+      if (feedback) feedback.textContent = `深度搜索新增 ${found.length} 项候选媒体。`;
+    } catch {
+      if (scanGeneration === reqGen && feedback) {
+        feedback.textContent = "深度搜索失败（可能缺少页面访问权限）。";
+      }
+    } finally {
+      deepSearching = false;
+      if (scanGeneration === reqGen) renderCaptureList();
+    }
   }
 
   async function scanCurrentPage() {
@@ -932,10 +2437,21 @@ export function initUnifiedUi({
         documentId
       };
       currentDescriptor = descriptor;
-      currentItems = descriptor.items ?? [];
-      // Default all selectable items checked for partial import!
+      currentItems = (descriptor.items ?? []).map((item) => {
+        const copy = { ...item };
+        if (Array.isArray(copy.qualities) && copy.qualities.length) {
+          applyQualitySelection(copy, copy.selected_quality_id ?? copy.selectedQualityId ?? null);
+        }
+        return copy;
+      });
+      // Default all selectable items checked; initial dedup resolution below will
+      // automatically deselect items confirmed published in catalog unless manually toggled.
+      manuallyToggledIds = new Set();
+      autoDeselectedIds = new Set();
       selectedIds = new Set(selectableItems().map((item) => item.id));
       expandedIds = new Set();
+      hlsProbeStates = new Map();
+      relayRequestStates = new Map();
 
       void api.runtime.sendMessage({
         type: "tab_badge_update",
@@ -944,7 +2460,11 @@ export function initUnifiedUi({
         tone: descriptor.viewKind !== "generic" ? "site" : "media"
       }).catch(() => {});
 
-      await Promise.all([queryAuthorSubscription(), queryCatalogDedup()]);
+      await Promise.all([
+        queryAuthorSubscription(),
+        queryCatalogDedup(),
+        rehydrateRelayOperations()
+      ]);
       if (generation !== scanGeneration) return;
       renderCaptureList();
     } catch {
@@ -975,11 +2495,12 @@ export function initUnifiedUi({
       ...bridgeState,
       preferences: { ...(bridgeState.preferences ?? {}), capture_target_node_id: nodeId }
     };
+    relayRequestStates = new Map();
     await api.runtime.sendMessage({
       type: "bridge_rpc",
       action: { kind: "set_target_preferences", capture_target_node_id: nodeId }
     }).catch(() => {});
-    await queryCatalogDedup();
+    await Promise.all([queryCatalogDedup(), rehydrateRelayOperations()]);
     renderCaptureList();
   });
 
@@ -1069,11 +2590,14 @@ export function initUnifiedUi({
     }
   });
 
+  el("ui-deep-search")?.addEventListener("click", async () => { await runDeepSearch(); });
+
   el("ui-rescan-page")?.addEventListener("click", () => { void scanCurrentPage(); });
 
   el("ui-toggle-all")?.addEventListener("click", () => {
     const selectable = selectableItems();
     const allChecked = selectable.every((item) => selectedIds.has(item.id));
+    for (const item of selectable) manuallyToggledIds.add(item.id);
     selectedIds = allChecked ? new Set() : new Set(selectable.map((item) => item.id));
     renderCaptureList();
   });
@@ -1144,61 +2668,127 @@ export function initUnifiedUi({
         source_key: currentDescriptor.workExternalId ?? null,
         page_metadata: currentDescriptor.pageMetadata
       };
-      const mediaPayload = chosen.map((item) => ({
-        url: item.url,
-        display_name: item.displayName,
-        source_key: item.sourceKey ?? null
-      }));
-      let headers = { page: [{ name: "user-agent", value: snapshot.user_agent }], media: chosen.map(() => [{ name: "user-agent", value: snapshot.user_agent }]) };
-      try {
-        if (api?.permissions?.contains && api?.cookies?.getAllCookieStores) {
-          headers = await captureHeaders(api, snapshot, mediaPayload, liveTab.id, false);
+      const buildHeadersFor = async (snap, items) => {
+        const mediaPayload = items.map((item) => ({
+          url: item.url,
+          display_name: item.displayName,
+          source_key: item.sourceKey ?? null
+        }));
+        let headers = {
+          page: [{ name: "user-agent", value: snap.user_agent }],
+          media: items.map(() => [{ name: "user-agent", value: snap.user_agent }])
+        };
+        try {
+          if (api?.permissions?.contains && api?.cookies?.getAllCookieStores) {
+            headers = await captureHeaders(api, snap, mediaPayload, liveTab.id, false);
+          }
+        } catch { /* Fallback to UA-only headers. */ }
+        return { mediaPayload, headers };
+      };
+
+      const submissions = [];
+      if (currentDescriptor.observedSnapshot) {
+        // Keep generic Deep Search items strictly out of structured `observed_snapshot`
+        // (`work_snapshot_v1`) captures and `selected_asset_ids`.
+        const snapshotChosen = chosen.filter((item) => !item.deepSearch);
+        const deepChosen = chosen.filter((item) => Boolean(item.deepSearch));
+        if (snapshotChosen.length) {
+          const { mediaPayload, headers } = await buildHeadersFor(snapshot, snapshotChosen);
+          const selectedAssetIds = snapshotChosen.map((item) => item.sourceKey || item.id);
+          const capture = typeof currentDescriptor.buildCapture === "function"
+            ? currentDescriptor.buildCapture(snapshotChosen, { headers, selectedAssetIds, snapshot })
+            : prepareCapture(snapshot, mediaPayload, headers.media, uuidv7(), Date.now(), headers.page, {
+              provider: currentDescriptor.provider,
+              page_metadata: currentDescriptor.pageMetadata,
+              selected_asset_ids: selectedAssetIds,
+              observed_snapshot: currentDescriptor.observedSnapshot
+            });
+          submissions.push({ capture, count: snapshotChosen.length });
         }
-      } catch { /* Fallback to UA-only headers. */ }
-
-      const isPartial = chosen.length < selectableItems().length;
-      const allHaveSourceKey = chosen.every((item) => Boolean(item.sourceKey));
-      const selectedAssetIds = currentDescriptor.observedSnapshot || (isPartial && allHaveSourceKey)
-        ? chosen.map((item) => item.sourceKey || item.id) : [];
-
-      const capture = typeof currentDescriptor.buildCapture === "function"
-        ? currentDescriptor.buildCapture(chosen, { headers, selectedAssetIds, snapshot })
-        : prepareCapture(snapshot, mediaPayload, headers.media, uuidv7(), Date.now(), headers.page, {
-          provider: currentDescriptor.provider,
-          page_metadata: currentDescriptor.pageMetadata,
-          selected_asset_ids: selectedAssetIds,
-          observed_snapshot: currentDescriptor.observedSnapshot ?? undefined
-        });
+        if (deepChosen.length) {
+          const deepSnapshot = {
+            url: liveTab.url,
+            title: currentDescriptor.pageMetadata?.title || liveTab.title || "Captured page",
+            user_agent: userAgent(),
+            source_key: null,
+            page_metadata: currentDescriptor.pageMetadata
+          };
+          const { mediaPayload, headers } = await buildHeadersFor(deepSnapshot, deepChosen);
+          const deepCapture = prepareCapture(
+            deepSnapshot,
+            mediaPayload,
+            headers.media,
+            uuidv7(),
+            Date.now(),
+            headers.page,
+            {
+              provider: "browser",
+              page_metadata: currentDescriptor.pageMetadata,
+              selected_asset_ids: []
+            }
+          );
+          submissions.push({ capture: deepCapture, count: deepChosen.length });
+        }
+      } else {
+        const { mediaPayload, headers } = await buildHeadersFor(snapshot, chosen);
+        const isPartial = chosen.length < selectableItems().length;
+        const allHaveSourceKey = chosen.every((item) => Boolean(item.sourceKey) && !item.deepSearch);
+        const selectedAssetIds = isPartial && allHaveSourceKey
+          ? chosen.map((item) => item.sourceKey || item.id) : [];
+        const capture = typeof currentDescriptor.buildCapture === "function"
+          ? currentDescriptor.buildCapture(chosen, { headers, selectedAssetIds, snapshot })
+          : prepareCapture(snapshot, mediaPayload, headers.media, uuidv7(), Date.now(), headers.page, {
+            provider: currentDescriptor.provider,
+            page_metadata: currentDescriptor.pageMetadata,
+            selected_asset_ids: selectedAssetIds
+          });
+        submissions.push({ capture, count: chosen.length });
+      }
 
       const node = (bridgeState.nodes ?? []).find((n) => n.node_id === targetNodeId);
-      const resp = await api.runtime.sendMessage({
-        type: "bridge_rpc",
-        action: {
-          kind: "submit_capture",
-          target_node_id: targetNodeId,
-          route_mode: node?.default_route_mode ?? null,
-          capture
+      let submittedCount = 0;
+      let lastErrorCode = null;
+      let hitUnconfirmed = false;
+      for (const entry of submissions) {
+        const resp = await api.runtime.sendMessage({
+          type: "bridge_rpc",
+          action: {
+            kind: "submit_capture",
+            target_node_id: targetNodeId,
+            route_mode: node?.default_route_mode ?? null,
+            capture: entry.capture
+          }
+        });
+        if (resp?.result?.type === "capture_submitted") {
+          submittedCount += entry.count;
+        } else if (resp?.result?.type === "unconfirmed") {
+          hitUnconfirmed = true;
+          unconfirmedOps = [
+            ...unconfirmedOps.filter((op) => op.request_id !== resp.result.request_id),
+            {
+              request_id: resp.result.request_id,
+              action_kind: "submit_capture",
+              capture_id: resp.result.capture_id ?? entry.capture.capture_id,
+              target_node_id: targetNodeId
+            }
+          ];
+          if (feedback) {
+            feedback.textContent = `提交超时，状态未确认 (unconfirmed, capture=${entry.capture.capture_id.slice(0, 8)})：请点击核对任务状态。`;
+          }
+          break;
+        } else {
+          lastErrorCode = resp?.result?.code ?? "host_unavailable";
+          break;
         }
-      });
-      if (resp?.result?.type === "capture_submitted") {
-        if (feedback) feedback.textContent = `已提交 ${chosen.length} 项到 ${node?.label ?? targetNodeId}。`;
+      }
+      if (!hitUnconfirmed && submittedCount > 0 && !lastErrorCode) {
+        if (feedback) feedback.textContent = `已提交 ${submittedCount} 项到 ${node?.label ?? targetNodeId}。`;
         await refreshBridgeState();
         if (uiPrefs.autoCollapseOnSubmit && !isSidePanelContext() && typeof win?.close === "function") {
           win.close();
         }
-      } else if (resp?.result?.type === "unconfirmed") {
-        unconfirmedOps = [
-          ...unconfirmedOps.filter((op) => op.request_id !== resp.result.request_id),
-          {
-            request_id: resp.result.request_id,
-            action_kind: "submit_capture",
-            capture_id: resp.result.capture_id ?? capture.capture_id,
-            target_node_id: targetNodeId
-          }
-        ];
-        if (feedback) feedback.textContent = `提交超时，状态未确认 (unconfirmed, capture=${capture.capture_id.slice(0, 8)})：请点击核对任务状态。`;
-      } else if (feedback) {
-        feedback.textContent = `提交失败 (${resp?.result?.code ?? "host_unavailable"})`;
+      } else if (!hitUnconfirmed && lastErrorCode && feedback) {
+        feedback.textContent = `提交失败 (${lastErrorCode})`;
       }
     } catch (error) {
       if (feedback) feedback.textContent = error?.message || "提交失败。";
@@ -1266,6 +2856,7 @@ export function initUnifiedUi({
     setActiveTab,
     refreshBridgeState,
     scanCurrentPage,
+    runDeepSearch,
     getState: () => ({
       activeTabName,
       currentWindowId,
@@ -1274,9 +2865,16 @@ export function initUnifiedUi({
       bridgeState,
       unconfirmedOps: [...unconfirmedOps],
       uiPrefs,
+      currentDescriptor,
       currentItems,
       selectedIds: [...selectedIds],
       expandedIds: [...expandedIds],
+      dedupExistingWorkIds: [...dedupExistingWorkIds],
+      dedupExistingMediaIds: [...dedupExistingMediaIds],
+      dedupRegisteredWorkIds: [...dedupRegisteredWorkIds],
+      dedupRegisteredMediaIds: [...dedupRegisteredMediaIds],
+      relayRequestStates: Object.fromEntries(relayRequestStates.entries()),
+      hlsProbeStates: Object.fromEntries(hlsProbeStates.entries()),
       authorDescriptor,
       authorTags: [...authorTags],
       authorTagMode

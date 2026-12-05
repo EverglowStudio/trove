@@ -109,8 +109,44 @@ body { width: 410px; max-width: 100vw; min-height: 440px; display: flex; flex-di
 
 .meta-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .meta-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.meta-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .meta-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .empty-state { text-align: center; padding: 18px 8px; }
+
+.relay-card {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 6px;
+}
+.relay-card[hidden] { display: none; }
+.relay-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.relay-section { display: flex; flex-direction: column; gap: 6px; }
+.relay-section[hidden] { display: none; }
+.relay-item {
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+  background: var(--bg); display: flex; flex-direction: column; gap: 5px;
+}
+.relay-item-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.relay-quote-box {
+  border: 1px solid var(--ok-bd); border-radius: 6px; padding: 6px 8px;
+  background: var(--ok-bg); color: var(--ok-fg); font-size: 11px;
+}
+.relay-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.quality-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.quality-pill {
+  padding: 1px 7px; border-radius: 999px; font-size: 10px; line-height: 1.4;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer;
+}
+.quality-pill:hover { border-color: var(--accent); color: var(--text); }
+.quality-pill.is-active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+
+.hls-probe-box {
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg);
+}
+.hls-probe-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.selection-summary { margin: 0; font-size: 11px; }
 
 .media-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow: auto; }
 .media-card { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
