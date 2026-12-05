@@ -21,6 +21,7 @@ use super::{
     wire::{self, Connected, Hello, HelloKind, Outcome, Reply, ReplyKind, Request, Tab},
 };
 
+mod bridge;
 mod credential_status;
 mod credential_tabs;
 mod credential_watch;
@@ -115,6 +116,9 @@ impl Browser {
                         wire::now().unwrap(),
                     )
                     .unwrap(),
+                wire::NativeMessage::BridgeState(_)
+                | wire::NativeMessage::BridgeAttach(_)
+                | wire::NativeMessage::BridgeResponse(_) => {}
             }
         }
     }
@@ -198,6 +202,9 @@ fn capture(request: &Request) -> Capture {
                 values: vec![],
             },
         }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
     }
 }
 

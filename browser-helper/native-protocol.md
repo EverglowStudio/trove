@@ -281,3 +281,33 @@ an existing native error code. It acknowledges the actual native pipe flush, not
 browser acceptance, a credential write or a member receipt. It is never forwarded
 to the extension. Cancel and await the publishing future; display reconnect uses
 only the latest non-secret projection and never replays business payloads.
+
+## Multi-node bridge state and interactive extension RPCs
+
+Alongside the existing host-initiated operations and credential status stream,
+the native host supports a multi-node bridge channel that never occupies the
+legacy `pending` or `watch_credentials` slots:
+
+- **Host-to-extension state stream (`bridge_state`)**: Published over the same
+  profile UDS by `native::Client::publish_bridge_state(browser_id, updates, stop)`
+  (32 KiB ceiling, 30s freshness, 10s heartbeat). Carries paired nodes (local +
+  paired remotes with online status, scheduler capability, optional
+  `scheduled_workspace_id`, route modes, plugin capabilities including
+  per-provider `route_ready` / `route_unavailable_reason` / `can_schedule`,
+  ready accounts including `enabled` / `credential_phase`), active/recent jobs
+  (with progress/speed/retry/cancel and optional local `date-type` Finder path),
+  and independently remembered preferences (`capture_target_node_id` for
+  local/remote one-time captures; `subscription_target_node_id` for eligible
+  remote nodes only).
+- **Extension-to-host requests (`bridge_request` / `bridge_response`)**:
+  Bounded typed actions (`get_bridge_state`, `set_target_preferences`,
+  `submit_capture`, `check_catalog_dedup`, `job_action`, `locate_local_item`,
+  `query_subscription`, `create_subscription`, `update_subscription`).
+  Preferences are persisted locally in `0600` JSON (`bridge-preferences.json`);
+  subscription requests carry `initial_window` (`"current_month" |
+  "current_year" | {"since":"<rfc3339>"} | "all" | "head_only"`), optional
+  `video_quality` (`"all" | "best"`), and canonical decimal string
+  `expected_revision`, and evaluate strict remote eligibility (`no_remote_node`,
+  `local_only`, `offline`, `missing_scheduler`, `missing_plugin`,
+  `missing_route`, `no_ready_account`, `ambiguous_account`) before forwarding to
+  an attached UDS controller (`native::Client::serve_bridge_requests`).

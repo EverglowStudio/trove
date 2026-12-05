@@ -474,6 +474,7 @@ pub(super) enum WatchKind {
 pub(super) enum BrowserFrame {
     Result(Reply),
     Watch(WatchFrame),
+    BridgeRequest(super::BridgeRequestFrame),
 }
 
 /// The public status stream shares framing only; it is not a browser operation.
@@ -482,4 +483,7 @@ pub(super) enum BrowserFrame {
 pub(super) enum NativeMessage {
     Request(Request),
     Status(super::CredentialStatusFrame),
+    BridgeState(super::BridgeStateFrame),
+    BridgeAttach(super::BridgeAttachFrame),
+    BridgeResponse(super::BridgeResponseFrame),
 }

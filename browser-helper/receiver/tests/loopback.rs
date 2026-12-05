@@ -47,6 +47,9 @@ fn capture(now: u64) -> Capture {
                 values: vec![],
             },
         }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
     }
 }
 

@@ -1,6 +1,8 @@
 //! Unix-only Chrome Native Messaging handoff. No durable state or provider work.
 #![cfg(unix)]
 
+mod bridge;
+mod bridge_client;
 mod client;
 mod credential_status;
 mod credential_status_client;
@@ -12,6 +14,18 @@ mod local;
 mod media_selection;
 mod wire;
 
+pub use bridge::{
+    BRIDGE_STATE_FRESHNESS_MS, BRIDGE_STATE_HEARTBEAT_MS, BridgeAction, BridgeAttachFrame,
+    BridgeAttachKind, BridgeErrorCode, BridgeJobAction, BridgeJobState, BridgeJobStatus,
+    BridgeNode, BridgeNodeKind, BridgePluginCapability, BridgePreferencesStore, BridgeReadyAccount,
+    BridgeRequestFrame, BridgeRequestKind, BridgeResponseFrame, BridgeResponseKind, BridgeResult,
+    BridgeStateFrame, BridgeStateKind, BridgeStateSnapshot, BridgeSubscriptionEntry,
+    BridgeTargetPreferences, CatalogDedupResult, InitialWindow, MAX_BRIDGE_ACCOUNTS,
+    MAX_BRIDGE_DEDUP_IDS, MAX_BRIDGE_JOBS, MAX_BRIDGE_NODES, MAX_BRIDGE_PLUGINS,
+    MAX_SUBSCRIPTION_TAGS, SubscriptionBlockReason, SubscriptionEligibility, SubscriptionState,
+    TagMatchMode, evaluate_subscription_eligibility, load_configured_nodes, reveal_in_finder,
+    validate_local_date_type_path,
+};
 pub use client::{CaptureOptions, Client, CredentialTab, Selection, TabMatch};
 pub use credential_status::{
     CredentialAuthentication, CredentialBindingStatus, CredentialCollectionState,

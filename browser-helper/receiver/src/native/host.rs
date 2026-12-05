@@ -18,11 +18,13 @@ use super::{
     },
 };
 
+mod bridge;
 mod status;
 
 struct Outgoing {
     message: NativeMessage,
     delivered: Option<oneshot::Sender<Result<(), Error>>>,
+    limit: usize,
 }
 
 impl From<Request> for Outgoing {
@@ -30,6 +32,7 @@ impl From<Request> for Outgoing {
         Self {
             message: NativeMessage::Request(request),
             delivered: None,
+            limit: MAX_CONTROL_BYTES,
         }
     }
 }
@@ -44,6 +47,25 @@ enum Command {
     },
     StatusEnded {
         owner: Uuid,
+    },
+    BridgeState {
+        owner: Uuid,
+        frame: super::BridgeStateFrame,
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+    BridgeStateEnded {
+        owner: Uuid,
+    },
+    BridgeControllerAttached {
+        owner: Uuid,
+        forward: mpsc::Sender<super::BridgeRequestFrame>,
+    },
+    BridgeControllerDetached {
+        owner: Uuid,
+    },
+    BridgeResponse {
+        owner: Uuid,
+        response: super::BridgeResponseFrame,
     },
     Start {
         owner: Uuid,
@@ -113,6 +135,20 @@ async fn connection(
             return status::connection(reader, writer, &connected.browser_id, commands, frame)
                 .await;
         }
+        NativeMessage::BridgeState(frame) => {
+            return bridge::state_connection(
+                reader,
+                writer,
+                &connected.browser_id,
+                commands,
+                frame,
+            )
+            .await;
+        }
+        NativeMessage::BridgeAttach(attach) => {
+            return bridge::controller_connection(reader, writer, commands, attach).await;
+        }
+        NativeMessage::BridgeResponse(_) => return Err(Error::Protocol),
     };
     if matches!(request, Request::Cancel { .. }) {
         return Err(Error::Protocol);
@@ -247,8 +283,9 @@ where
     let mut endpoint = local::Endpoint::bind(&config, &hello.browser_id)?;
     let stop = CancellationToken::new();
     let (incoming_tx, mut incoming) = mpsc::channel(8);
-    let (outgoing, mut outgoing_rx) = mpsc::channel::<Outgoing>(8);
+    let (outgoing, mut outgoing_rx) = mpsc::channel::<Outgoing>(16);
     let mut publication = status::Publication::new(hello.browser_id.clone());
+    let mut bridge_hub = bridge::BridgeHub::new(hello.browser_id.clone(), &config.directory);
     // A newly connected extension must never retain a previous host's cards.
     outgoing
         .try_send(publication.initial()?)
@@ -284,7 +321,7 @@ where
             tokio::select! {
                 biased;
                 _ = write_stop.cancelled() => return Ok(()),
-                result = framing::write(&mut writer, &request.message, MAX_CONTROL_BYTES) => {
+                result = framing::write(&mut writer, &request.message, request.limit) => {
                     if let Some(delivered) = request.delivered { let _ = delivered.send(result); }
                     result?;
                 },
@@ -330,6 +367,10 @@ where
                             continue;
                         }
                         BrowserFrame::Result(reply) => reply,
+                        BrowserFrame::BridgeRequest(request) => {
+                            bridge_hub.handle_browser_request(request, &outgoing)?;
+                            continue;
+                        }
                     };
                     if watching.as_ref().is_some_and(|observer| observer.request.id() == reply.request_id) {
                         let observer = watching.take().ok_or(Error::Protocol)?;
@@ -386,6 +427,19 @@ where
                             publication.accept(owner, frame, reply, &outgoing)?;
                         },
                         Command::StatusEnded { owner } => publication.ended(owner, &outgoing)?,
+                        Command::BridgeState { owner, frame, reply } => {
+                            bridge_hub.accept_state(owner, frame, reply, &outgoing)?;
+                        },
+                        Command::BridgeStateEnded { owner } => bridge_hub.state_ended(owner, &outgoing)?,
+                        Command::BridgeControllerAttached { owner, forward } => {
+                            bridge_hub.attach_controller(owner, forward);
+                        },
+                        Command::BridgeControllerDetached { owner } => {
+                            bridge_hub.detach_controller(owner, &outgoing)?;
+                        },
+                        Command::BridgeResponse { owner, response } => {
+                            bridge_hub.forward_controller_response(owner, response, &outgoing)?;
+                        },
                         Command::Start { owner, request, reply, observation } => {
                             let time = wire::now()?;
                             recent.retain(|_, expiry| *expiry > time);

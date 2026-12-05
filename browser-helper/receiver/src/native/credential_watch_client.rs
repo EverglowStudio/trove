@@ -117,6 +117,7 @@ impl Client {
                     }
                     previous = Some(frame.snapshot);
                 }
+                BrowserFrame::BridgeRequest(_) => return Err(Error::Protocol),
             }
         }
     }

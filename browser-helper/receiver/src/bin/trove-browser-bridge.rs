@@ -687,6 +687,9 @@ mod unix {
                     headers: None,
                 },
                 media: vec![],
+                page_metadata: None,
+                selected_asset_ids: Vec::new(),
+                observed_snapshot: None,
             };
             save(&path, &capture).unwrap();
             let bytes = std::fs::read(&path).unwrap();

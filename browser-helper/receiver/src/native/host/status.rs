@@ -49,7 +49,7 @@ pub(super) async fn connection(
             {
                 Some(NativeMessage::Status(frame)) => Some(frame),
                 None => None,
-                Some(NativeMessage::Request(_)) => return Err(Error::Protocol),
+                Some(_) => return Err(Error::Protocol),
             };
         }
     }
@@ -85,6 +85,7 @@ impl Publication {
                 )?,
             ),
             delivered: None,
+            limit: MAX_CONTROL_BYTES,
         })
     }
 
@@ -122,6 +123,7 @@ impl Publication {
             .try_send(Outgoing {
                 message: NativeMessage::Status(frame),
                 delivered: Some(reply),
+                limit: MAX_CONTROL_BYTES,
             })
             .map_err(|_| Error::Disconnected)
     }
@@ -148,6 +150,7 @@ impl Publication {
             .try_send(Outgoing {
                 message: NativeMessage::Status(frame),
                 delivered: None,
+                limit: MAX_CONTROL_BYTES,
             })
             .map_err(|_| Error::Disconnected)
     }
