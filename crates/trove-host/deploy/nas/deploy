@@ -117,7 +117,7 @@ def image_id(value):
     return value
 
 
-def write(path, data, replace=False, mode=0o600):
+def write(path, data, replace=False, mode=0o600, times_ns=None):
     if not isinstance(data, bytes):
         data = data.encode()
     with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False) as temp:
@@ -127,6 +127,8 @@ def write(path, data, replace=False, mode=0o600):
             temp.flush()
             os.fchmod(temp.fileno(), mode)
             os.fsync(temp.fileno())
+            if times_ns is not None:
+                os.utime(scratch, ns=times_ns)
             if replace:
                 os.replace(scratch, path)
             else:
@@ -253,22 +255,31 @@ def verify_scratch_ownership(path, nas_uid=None, nas_gid=None):
         check(os.access(path, os.R_OK | os.W_OK | os.X_OK), "invalid_scratch_ownership")
 
 
-def check_scratch_non_overlap(target, mounts):
+def check_scratch_non_overlap(target, mounts, extra_binds=None):
     safe_root(str(target))
-    check(not paths_overlap(target, volume_root, mounts), "scratch_root_overlaps_volume")
+    vol_dirs = [volume_root]
+    other_dirs = [root / name for name in ("pg", "config", "plugins", "input", "releases")]
+    if volume_root != root / "volume":
+        other_dirs.append(root / "volume")
+    if extra_binds:
+        if extra_binds.get("VOLUME_ROOT"):
+            vol_dirs.append(safe_root(extra_binds["VOLUME_ROOT"]))
+        for key in ("PG_ROOT", "CONFIG_ROOT", "PLUGIN_ROOT", "INPUT_ROOT"):
+            if extra_binds.get(key):
+                other_dirs.append(safe_root(extra_binds[key]))
+    for vdir in vol_dirs:
+        check(not paths_overlap(target, vdir, mounts), "scratch_root_overlaps_volume")
     if target != default_scratch_root():
         check(not paths_overlap(root, target, mounts), "scratch_root_overlaps_root")
-    for name in ("pg", "config", "plugins", "input", "releases"):
-        check(not paths_overlap(root / name, target, mounts), "scratch_root_overlaps_root")
-    if volume_root != root / "volume":
-        check(not paths_overlap(root / "volume", target, mounts), "scratch_root_overlaps_root")
+    for odir in other_dirs:
+        check(not paths_overlap(odir, target, mounts), "scratch_root_overlaps_root")
     if root.is_dir() and (history := history_binding(root)):
         check(not paths_overlap(target, safe_root(history["ops"]), mounts), "scratch_root_overlaps_history")
 
 
-def verify_scratch_preflight(path, nas_uid=None, nas_gid=None, check_space=True, expected_identity=None):
+def verify_scratch_preflight(path, nas_uid=None, nas_gid=None, check_space=True, expected_identity=None, extra_binds=None):
     mounts = read_mounts()
-    check_scratch_non_overlap(path, mounts)
+    check_scratch_non_overlap(path, mounts, extra_binds=extra_binds)
     guard_tree(path)
     if expected_identity is not None:
         check(object_identity(path) == expected_identity, "directory_identity_mismatch")
@@ -277,6 +288,62 @@ def verify_scratch_preflight(path, nas_uid=None, nas_gid=None, check_space=True,
     if check_space:
         check(free >= SCRATCH_MIN_FREE_BYTES, "insufficient_scratch_space")
     return free
+
+
+def rmtree_same_dev(path, expected_identity=None):
+    guard_tree(path)
+    if expected_identity is not None:
+        check(object_identity(path) == expected_identity, "directory_identity_mismatch")
+    parent_fd = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root_fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            root_st = os.fstat(root_fd)
+            check(stat.S_ISDIR(root_st.st_mode), "directory_identity_mismatch")
+            if expected_identity is not None:
+                check(root_st.st_ino == expected_identity[1], "directory_identity_mismatch")
+            expected_dev = root_st.st_dev
+            if expected_identity is not None:
+                check(object_identity(path) == expected_identity, "directory_identity_mismatch")
+
+            def _scan_dir(dfd):
+                for name in os.listdir(dfd):
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    check(st.st_dev == expected_dev, "nested_mount")
+                    if stat.S_ISDIR(st.st_mode):
+                        sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                        try:
+                            sst = os.fstat(sfd)
+                            check(stat.S_ISDIR(sst.st_mode) and sst.st_dev == expected_dev
+                                  and sst.st_ino == st.st_ino, "nested_mount")
+                            _scan_dir(sfd)
+                        finally:
+                            os.close(sfd)
+
+            def _clear_dir(dfd):
+                for name in os.listdir(dfd):
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    check(st.st_dev == expected_dev, "nested_mount")
+                    if stat.S_ISDIR(st.st_mode):
+                        sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                        try:
+                            sst = os.fstat(sfd)
+                            check(stat.S_ISDIR(sst.st_mode) and sst.st_dev == expected_dev
+                                  and sst.st_ino == st.st_ino, "nested_mount")
+                            _clear_dir(sfd)
+                        finally:
+                            os.close(sfd)
+                        os.rmdir(name, dir_fd=dfd)
+                    else:
+                        os.unlink(name, dir_fd=dfd)
+
+            _scan_dir(root_fd)
+            _clear_dir(root_fd)
+        finally:
+            os.close(root_fd)
+        os.rmdir(path.name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def env_path(release):
@@ -298,8 +365,10 @@ def compose(release, *args):
     path = env_path(release)
     values = read_env(path)
     check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+    compose_bytes = (root / "compose.yaml").read_bytes()
+    needs_scratch = b"${SCRATCH_ROOT" in compose_bytes
     bind_keys = ("PG_ROOT", "CONFIG_ROOT", "INPUT_ROOT", "PLUGIN_ROOT", "VOLUME_ROOT")
-    if scratch_root is not None or "SCRATCH_ROOT" in values:
+    if scratch_root is not None or "SCRATCH_ROOT" in values or needs_scratch:
         bind_keys = (*bind_keys, "SCRATCH_ROOT")
     for key in bind_keys:
         check(key in values, "missing_release_bind")
@@ -315,15 +384,27 @@ def compose(release, *args):
             else:
                 check(bind == root / key.split("_")[0].lower(), "foreign_release_bind")
     shared_db = values.get("TROVE_NAS_DB_VOLUME_SHARED_PATH", "")
-    if session and scratch_root is not None:
-        expected_shared = resolve_db_volume_shared_path(root / "pg", scratch_root, volume_root) or ""
-        check(shared_db == expected_shared, "db_volume_shared_path_mismatch")
+    if session:
+        if scratch_root is not None:
+            expected_shared = resolve_db_volume_shared_path(root / "pg", scratch_root, volume_root) or ""
+            check(shared_db == expected_shared, "db_volume_shared_path_mismatch")
+        else:
+            check(shared_db == "", "db_volume_shared_path_mismatch")
     else:
-        check(shared_db in ("", "/scratch", "/volume"), "db_volume_shared_path_mismatch")
+        pg_dir = safe_root(values["PG_ROOT"])
+        vol_dir = safe_root(values["VOLUME_ROOT"])
+        scr_dir = safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None
+        if shared_db:
+            check(shared_db in ("/scratch", "/volume"), "db_volume_shared_path_mismatch")
+            if shared_db == "/scratch":
+                check(scr_dir is not None and device_identity(pg_dir) == device_identity(scr_dir),
+                      "db_volume_shared_path_mismatch")
+            else:
+                check(device_identity(pg_dir) == device_identity(vol_dir), "db_volume_shared_path_mismatch")
     if session:
         check(values.get("TROVE_SESSION_ID") == session["session"] and
               values.get("TROVE_EPHEMERAL") == str(session["ephemeral"]).lower(), "wrong_release_session")
-        check(hashlib.sha256((root / "compose.yaml").read_bytes()).hexdigest() == session["compose_sha256"],
+        check(hashlib.sha256(compose_bytes).hexdigest() == session["compose_sha256"],
               "compose_file_changed")
     files = ["-f", root / "compose.yaml"]
     if session and (history := history_binding(root)):
@@ -374,18 +455,6 @@ def upgrade_layout(args, reg):
               and candidate_deploy == args.to_deploy_sha256, "candidate_deploy_changed")
     if args.from_deploy_sha256 is not None:
         check(bool(re.fullmatch(r"[0-9a-f]{64}", args.from_deploy_sha256)), "invalid_deploy_checksum")
-    recorded_deploy = reg.get("deploy_sha256")
-    if args.from_deploy_sha256 is not None:
-        check(recorded_deploy in (args.from_deploy_sha256, candidate_deploy), "wrong_installed_deploy")
-    deploy_file = root / "deploy"
-    dinfo = deploy_file.lstat()
-    check(stat.S_ISREG(dinfo.st_mode) and dinfo.st_uid == os.getuid() and not dinfo.st_mode & 0o077,
-          "wrong_installed_deploy")
-    installed_deploy = hashlib.sha256(deploy_file.read_bytes()).hexdigest()
-    check(installed_deploy == recorded_deploy
-          or (installed_deploy == candidate_deploy
-              and (args.from_deploy_sha256 is None or recorded_deploy == args.from_deploy_sha256)),
-          "wrong_installed_deploy")
 
     compose_src = SCRIPT.with_name("compose.yaml")
     check(compose_src.is_file() and not compose_src.is_symlink(), "missing_candidate_compose")
@@ -395,19 +464,55 @@ def upgrade_layout(args, reg):
     if args.to_compose_sha256 is not None:
         check(bool(re.fullmatch(r"[0-9a-f]{64}", args.to_compose_sha256))
               and candidate_compose == args.to_compose_sha256, "candidate_compose_changed")
+
+    pending = reg.get("pending_layout_upgrade")
+    if pending is not None:
+        check(isinstance(pending, dict)
+              and set(pending) == {"target_scratch", "to_deploy_sha256", "to_compose_sha256",
+                                   "from_deploy_sha256", "from_compose_sha256", "scratch_identity"},
+              "layout_upgrade_conflict")
+        check(pending["to_deploy_sha256"] == candidate_deploy
+              and pending["to_compose_sha256"] == candidate_compose, "layout_upgrade_conflict")
+
+    recorded_deploy = reg.get("deploy_sha256")
+    valid_from = {recorded_deploy}
+    if pending is not None:
+        valid_from.add(pending["from_deploy_sha256"])
+    if args.from_deploy_sha256 is not None:
+        check(args.from_deploy_sha256 in (valid_from | {candidate_deploy}), "wrong_installed_deploy")
+    deploy_file = root / "deploy"
+    dinfo = deploy_file.lstat()
+    check(stat.S_ISREG(dinfo.st_mode) and dinfo.st_uid == os.getuid() and not dinfo.st_mode & 0o077,
+          "wrong_installed_deploy")
+    installed_deploy = hashlib.sha256(deploy_file.read_bytes()).hexdigest()
+    check(installed_deploy in valid_from
+          or (installed_deploy == candidate_deploy
+              and (args.from_deploy_sha256 is None or args.from_deploy_sha256 in valid_from)),
+          "wrong_installed_deploy")
+
     compose_file = root / "compose.yaml"
     cinfo = compose_file.lstat()
     check(stat.S_ISREG(cinfo.st_mode) and cinfo.st_uid == os.getuid() and not cinfo.st_mode & 0o077,
           "compose_file_changed")
     installed_compose = hashlib.sha256(compose_file.read_bytes()).hexdigest()
-    check(installed_compose in (session["compose_sha256"], candidate_compose), "compose_file_changed")
+    valid_compose = {session["compose_sha256"], candidate_compose}
+    if pending is not None:
+        valid_compose.add(pending["from_compose_sha256"])
+    check(installed_compose in valid_compose, "compose_file_changed")
 
     raw_scratch = args.scratch_root or env_scratch_root
     already_registered = scratch_root is not None
     if already_registered:
         if raw_scratch:
             check(safe_root(raw_scratch) == scratch_root, "scratch_root_already_registered")
+        if pending is not None:
+            check(safe_root(pending["target_scratch"]) == scratch_root, "layout_upgrade_conflict")
         target_scratch = scratch_root
+    elif pending is not None:
+        pending_target = safe_root(pending["target_scratch"])
+        if raw_scratch:
+            check(safe_root(raw_scratch) == pending_target, "layout_upgrade_conflict")
+        target_scratch = pending_target
     else:
         target_scratch = safe_root(raw_scratch) if raw_scratch else default_scratch_root()
     mounts = read_mounts()
@@ -461,11 +566,29 @@ def upgrade_layout(args, reg):
     if nas_uid is not None:
         check_nonroot_history_compatible()
 
+    resuming_scratch = False
     if already_registered:
         check(target_scratch.is_dir() and not target_scratch.is_symlink(), "directory_identity_mismatch")
+        expected_id = session["created_dirs"]["scratch"]
+        if pending is not None and pending["scratch_identity"] is not None:
+            check(pending["scratch_identity"] == expected_id, "directory_identity_mismatch")
         free_bytes = verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=True,
-                                              expected_identity=session["created_dirs"]["scratch"])
+                                              expected_identity=expected_id)
         shared_db = resolve_db_volume_shared_path(root / "pg", target_scratch, volume_root)
+        resuming_scratch = True
+    elif pending is not None and (pending["scratch_identity"] is not None or target_scratch.exists() or target_scratch.is_symlink()):
+        check(target_scratch.is_dir() and not target_scratch.is_symlink(), "directory_identity_mismatch")
+        if pending["scratch_identity"] is not None:
+            check(object_identity(target_scratch) == pending["scratch_identity"], "directory_identity_mismatch")
+        else:
+            # Interrupted right after mkdir_private before saving scratch_identity: accept only an empty 0700 dir.
+            st = target_scratch.lstat()
+            check(stat.S_IMODE(st.st_mode) == 0o700 and st.st_uid in ({os.geteuid()} | ({nas_uid} if nas_uid is not None else set()))
+                  and not any(target_scratch.iterdir()), "scratch_root_exists")
+        free_bytes = available_bytes(target_scratch)
+        check(free_bytes >= SCRATCH_MIN_FREE_BYTES, "insufficient_scratch_space")
+        shared_db = resolve_db_volume_shared_path(root / "pg", target_scratch, volume_root)
+        resuming_scratch = True
     else:
         check(not target_scratch.exists() and not target_scratch.is_symlink(), "scratch_root_exists")
         parent = target_scratch.parent
@@ -489,23 +612,40 @@ def upgrade_layout(args, reg):
                      db_volume_shared_path=shared_db, backfilled_releases=backfill,
                      previous_deploy=installed_deploy, candidate_deploy=candidate_deploy,
                      previous_compose=installed_compose, candidate_compose=candidate_compose,
-                     already_registered=already_registered)
+                     already_registered=already_registered, resuming_upgrade=pending is not None)
         return
 
     created_scratch = False
-    sroot_id = session["created_dirs"].get("scratch") if already_registered else None
+    mutated_stack = False
+    sroot_id = session["created_dirs"].get("scratch") if already_registered else (pending["scratch_identity"] if pending else None)
     sroot_stat = None
-    if not already_registered:
+    if pending is None and (not already_registered or reg.get("scratch_root") != str(target_scratch)
+                            or reg.get("deploy_sha256") != candidate_deploy):
+        pending = dict(target_scratch=str(target_scratch), to_deploy_sha256=candidate_deploy,
+                       to_compose_sha256=candidate_compose, from_deploy_sha256=recorded_deploy,
+                       from_compose_sha256=session["compose_sha256"], scratch_identity=sroot_id)
+        reg["pending_layout_upgrade"] = pending
+        write(marker, json.dumps(reg), replace=True)
+        with history_dir(registry) as reg_fd:
+            os.fsync(reg_fd)
+    if not resuming_scratch:
         mkdir_private(target_scratch)
         created_scratch = True
         sst = target_scratch.lstat()
         sroot_stat = (sst.st_dev, sst.st_ino)
     try:
         if not already_registered:
+            sroot_id = object_identity(target_scratch)
+            if pending is not None and pending.get("scratch_identity") != sroot_id:
+                pending["scratch_identity"] = sroot_id
+                reg["pending_layout_upgrade"] = pending
+                write(marker, json.dumps(reg), replace=True)
+                with history_dir(registry) as reg_fd:
+                    os.fsync(reg_fd)
+            guard_tree(target_scratch)
             if nas_uid is not None:
                 chown_private_tree(target_scratch, nas_uid, nas_gid)
                 os.chmod(target_scratch, 0o700)
-            sroot_id = object_identity(target_scratch)
             free_bytes = verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=True,
                                                   expected_identity=sroot_id)
             shared_db = resolve_db_volume_shared_path(root / "pg", target_scratch, volume_root)
@@ -513,14 +653,19 @@ def upgrade_layout(args, reg):
         for p, vals in parsed_envs:
             updated = planned_env(vals, shared_db)
             if updated != vals:
-                write(p, "".join(k + "=" + v + "\n" for k, v in updated.items()), replace=True, mode=0o400)
+                orig_st = p.lstat()
+                mutated_stack = True
+                write(p, "".join(k + "=" + v + "\n" for k, v in updated.items()),
+                      replace=True, mode=0o400, times_ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
                 backfilled.append(p.stem)
         if backfilled:
             with history_dir(root / "releases") as rfd:
                 os.fsync(rfd)
         if installed_compose != candidate_compose:
+            mutated_stack = True
             write(compose_file, compose_bytes, replace=True, mode=0o600)
         if installed_deploy != candidate_deploy:
+            mutated_stack = True
             write(deploy_file, deploy_bytes, replace=True, mode=0o700)
         with history_dir(root) as root_fd:
             os.fsync(root_fd)
@@ -528,24 +673,33 @@ def upgrade_layout(args, reg):
         session["scratch_root"] = str(target_scratch)
         session["created_dirs"]["scratch"] = sroot_id
         session["compose_sha256"] = candidate_compose
+        session.pop("pending_image", None)
+        mutated_stack = True
         save_session()
         with history_dir(root) as root_fd:
             os.fsync(root_fd)
         reg["scratch_root"] = str(target_scratch)
         reg["scratch_identity"] = sroot_id
         reg["deploy_sha256"] = candidate_deploy
+        reg.pop("pending_layout_upgrade", None)
         write(marker, json.dumps(reg), replace=True)
         with history_dir(registry) as reg_fd:
             os.fsync(reg_fd)
     except Exception:
-        if created_scratch and "scratch" not in session.get("created_dirs", {}):
-            facts["upgrade_cleanup"] = {"scratch_root": _cleanup_created(target_scratch, sroot_id, sroot_stat)}
+        if created_scratch and not mutated_stack and "scratch" not in session.get("created_dirs", {}):
+            cleaned = _cleanup_created(target_scratch, sroot_id, sroot_stat)
+            facts["upgrade_cleanup"] = {"scratch_root": cleaned}
+            if cleaned and "pending_layout_upgrade" in reg:
+                reg.pop("pending_layout_upgrade", None)
+                write(marker, json.dumps(reg), replace=True)
+                with history_dir(registry) as reg_fd:
+                    os.fsync(reg_fd)
         raise
     facts.update(dry_run=False, scratch_root=str(target_scratch), scratch_free_bytes=free_bytes,
                  db_volume_shared_path=shared_db, backfilled_releases=backfilled,
                  previous_deploy=installed_deploy, installed_deploy=candidate_deploy,
                  previous_compose=installed_compose, installed_compose=candidate_compose,
-                 already_registered=already_registered)
+                 already_registered=already_registered, resuming_upgrade=pending is not None and not created_scratch)
 
 
 def history_binding(project_root):
@@ -835,7 +989,7 @@ def verify_plugins_tree(plugin_root):
     return companions_map
 
 
-def start(release, check_scratch_space=True):
+def start(release, check_scratch_space=True, restore_ownership=False):
     values = read_env(env_path(release))
     if values.get("TROVE_UID"):
         check_nonroot_history_compatible()
@@ -846,9 +1000,39 @@ def start(release, check_scratch_space=True):
         check_nonroot_history_compatible()
     elif values.get("TROVE_UID") is not None and values.get("TROVE_GID") is not None:
         nas_uid, nas_gid = int(values["TROVE_UID"]), int(values["TROVE_GID"])
-    if session and scratch_root is not None:
-        verify_scratch_preflight(scratch_root, nas_uid, nas_gid, check_space=check_scratch_space,
-                                 expected_identity=session["created_dirs"]["scratch"])
+    needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
+    if session:
+        target_scratch = scratch_root
+    else:
+        target_scratch = safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None
+        if needs_scratch:
+            check(target_scratch is not None, "missing_release_bind")
+    if restore_ownership and session:
+        target_uid = nas_uid if nas_uid is not None else os.geteuid()
+        target_gid = nas_gid if nas_gid is not None else os.getegid()
+        plugin_dir = safe_root(values["PLUGIN_ROOT"])
+        need_restore = (
+            volume_root.lstat().st_uid != target_uid
+            or (root / "config").lstat().st_uid != target_uid
+            or (root / "input").lstat().st_uid != target_uid
+            or plugin_dir.lstat().st_uid != target_uid
+            or (target_scratch is not None and (
+                target_scratch.lstat().st_uid != target_uid
+                or (nas_gid is not None and target_scratch.lstat().st_gid != target_gid)))
+        )
+        if need_restore:
+            if target_scratch is not None:
+                mounts = read_mounts()
+                check_scratch_non_overlap(target_scratch, mounts, extra_binds=values)
+                guard_tree(target_scratch)
+                check(object_identity(target_scratch) == session["created_dirs"]["scratch"], "directory_identity_mismatch")
+                sinfo = target_scratch.lstat()
+                check(stat.S_ISDIR(sinfo.st_mode) and stat.S_IMODE(sinfo.st_mode) == 0o700, "invalid_scratch_ownership")
+            provision_nas_ownership(target_uid, target_gid, plugin_dirs=(plugin_dir,), allow_root=nas_uid is None)
+    if target_scratch is not None:
+        verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=check_scratch_space,
+                                 expected_identity=session["created_dirs"]["scratch"] if session else None,
+                                 extra_binds=values)
     if session and "drained_stop" in session:
         del session["drained_stop"]
         save_session()
@@ -877,7 +1061,7 @@ def activate(release, rollback=False):
         check((old or "") == base, "current_release_changed")
     started = time.monotonic()
     try:
-        active_companions = start(release, check_scratch_space=not rollback)
+        active_companions = start(release, check_scratch_space=not rollback, restore_ownership=rollback)
         if old and old != release:
             write(root / "previous", old + "\n", replace=True)
         write(root / "current", release + "\n", replace=True)
@@ -885,7 +1069,7 @@ def activate(release, rollback=False):
         facts["handshake_elapsed_s"] = round(time.monotonic() - started, 3)
         facts["rolled_back"] = False
         if old and old != release:
-            start(old, check_scratch_space=False)
+            start(old, check_scratch_space=False, restore_ownership=True)
             if pointer("previous") != previous:
                 if previous:
                     write(root / "previous", previous + "\n", replace=True)
@@ -1048,7 +1232,7 @@ def _cleanup_created(path, recorded_id, recorded_stat):
         if recorded_id is None:
             path.rmdir()
         else:
-            shutil.rmtree(path)
+            rmtree_same_dev(path, expected_identity=recorded_id)
         return True
     except Exception:
         return False
@@ -1175,20 +1359,61 @@ def resolve_nas_ugid(nas_image, request=None):
 
 
 def chown_private_tree(path, uid, gid, skip_names=()):
+    guard_tree(path)
     info = path.lstat()
     check(not stat.S_ISLNK(info.st_mode), "invalid_owned_path")
-    os.lchown(path, uid, gid)
+    root_dev = info.st_dev
     if stat.S_ISDIR(info.st_mode):
-        for current, dirs, files in os.walk(path, followlinks=False):
-            base = Path(current)
-            dirs[:] = [d for d in dirs if d not in skip_names]
-            for name in dirs + files:
+        def _validate_dir(dfd):
+            for name in os.listdir(dfd):
                 if name in skip_names:
                     continue
-                target = base / name
-                st = target.lstat()
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                 check(not stat.S_ISLNK(st.st_mode), "invalid_owned_path")
-                os.lchown(target, uid, gid)
+                check(st.st_dev == root_dev, "nested_mount")
+                if stat.S_ISDIR(st.st_mode):
+                    sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    try:
+                        sst = os.fstat(sfd)
+                        check(sst.st_dev == root_dev and sst.st_ino == st.st_ino, "nested_mount")
+                        _validate_dir(sfd)
+                    finally:
+                        os.close(sfd)
+
+        rfd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            rst = os.fstat(rfd)
+            check(rst.st_dev == root_dev and rst.st_ino == info.st_ino, "nested_mount")
+            _validate_dir(rfd)
+        finally:
+            os.close(rfd)
+
+    os.lchown(path, uid, gid)
+    if stat.S_ISDIR(info.st_mode):
+        def _chown_dir(dfd):
+            for name in os.listdir(dfd):
+                if name in skip_names:
+                    continue
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                check(not stat.S_ISLNK(st.st_mode), "invalid_owned_path")
+                check(st.st_dev == root_dev, "nested_mount")
+                os.chown(name, uid, gid, dir_fd=dfd, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    try:
+                        sst = os.fstat(sfd)
+                        check(sst.st_dev == root_dev and sst.st_ino == st.st_ino, "nested_mount")
+                        _chown_dir(sfd)
+                    finally:
+                        os.close(sfd)
+
+        rfd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            rst = os.fstat(rfd)
+            check(rst.st_dev == root_dev and rst.st_ino == info.st_ino, "nested_mount")
+            _chown_dir(rfd)
+        finally:
+            os.close(rfd)
 
 
 def check_nonroot_history_compatible():
@@ -1202,11 +1427,18 @@ def check_nonroot_history_compatible():
     )
 
 
-def provision_nas_ownership(uid, gid, plugin_dirs=()):
-    check_nonroot_history_compatible()
-    # Chown NAS-owned bind mounts to the non-root service UID/GID while strictly
-    # keeping private 0700/0600/0500 modes and leaving pg/ and config/pg-password
-    # owned exclusively by PostgreSQL's UID.
+def provision_nas_ownership(uid, gid, plugin_dirs=(), allow_root=False):
+    if not allow_root:
+        check_nonroot_history_compatible()
+    # Verify mount boundaries on every target tree before changing any ownership.
+    trees = [volume_root]
+    if scratch_root is not None:
+        trees.append(scratch_root)
+    trees.extend((root / "config", root / "input", *plugin_dirs))
+    for tree in trees:
+        guard_tree(tree)
+    # Chown NAS-owned bind mounts while strictly keeping private 0700/0600/0500 modes
+    # and leaving pg/ and config/pg-password owned exclusively by PostgreSQL's UID.
     chown_private_tree(volume_root, uid, gid)
     if scratch_root is not None:
         chown_private_tree(scratch_root, uid, gid)
@@ -1408,11 +1640,21 @@ def stage(release, bundle):
                 obsolete_path.unlink()
         write(plugins / "plugins.json", json.dumps({"plugins": list(entries.values())}), replace=True)
         staged_companions = verify_plugins_tree(plugins)
+        prev_trove_uid = env.get("TROVE_UID")
+        if scratch_root is not None:
+            mounts = read_mounts()
+            check_scratch_non_overlap(scratch_root, mounts)
+            guard_tree(scratch_root)
+            check(object_identity(scratch_root) == session["created_dirs"]["scratch"], "directory_identity_mismatch")
+            sinfo = scratch_root.lstat()
+            check(stat.S_ISDIR(sinfo.st_mode) and stat.S_IMODE(sinfo.st_mode) == 0o700, "invalid_scratch_ownership")
         if nas_uid is not None:
             provision_nas_ownership(nas_uid, nas_gid, plugin_dirs=(plugins,))
             env["TROVE_UID"] = str(nas_uid)
             env["TROVE_GID"] = str(nas_gid)
         else:
+            if prev_trove_uid is not None:
+                provision_nas_ownership(os.geteuid(), os.getegid(), plugin_dirs=(plugins,), allow_root=True)
             env.pop("TROVE_UID", None)
             env.pop("TROVE_GID", None)
         shared_db = None
@@ -1534,8 +1776,7 @@ def teardown(abort, args):
     check(not remaining, "session_images_still_referenced")
     for name in binds_to_clean:
         target = bind_path(name)
-        check(object_identity(target) == session["created_dirs"][name], "directory_identity_mismatch")
-        shutil.rmtree(target)
+        rmtree_same_dev(target, expected_identity=session["created_dirs"][name])
     for path in root.iterdir():
         path.unlink()
     root.rmdir()
@@ -1629,23 +1870,34 @@ def locked(action, args):
                       and reg.get("scratch_identity") == session["created_dirs"]["scratch"], "wrong_project_root")
         else:
             check("scratch_root" not in reg and "scratch_identity" not in reg, "wrong_project_root")
+        if reg.get("pending_layout_upgrade") and action != "upgrade-layout":
+            raise Refused("layout_upgrade_incomplete")
         assert_ownership(*resources())
+        is_read_only = (action in ("state", "upgrade-layout")) or (action in ("prune", "install-deploy", "history-input") and not args.apply)
         if session.get("pending_image"):
             check(session["pending_image"] not in image_ids(), "image_import_unconfirmed")
-            del session["pending_image"]
-            save_session()
+            if is_read_only:
+                facts["pending_image_recovery"] = session["pending_image"]
+            else:
+                del session["pending_image"]
+                save_session()
     if action in ("deploy", "rollback", "init"):
         values = read_env(env_path(release))
         check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
         if action == "init":
             check(pointer("current") is None, "already_initialized")
             valid_images(release)
-            if session and scratch_root is not None:
+            needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
+            target_scratch = scratch_root if session else (safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None)
+            if not session and needs_scratch:
+                check(target_scratch is not None, "missing_release_bind")
+            if target_scratch is not None:
                 nas_uid, nas_gid = resolve_nas_ugid(values["NAS_IMAGE"])
                 if nas_uid is None and values.get("TROVE_UID") is not None and values.get("TROVE_GID") is not None:
                     nas_uid, nas_gid = int(values["TROVE_UID"]), int(values["TROVE_GID"])
-                verify_scratch_preflight(scratch_root, nas_uid, nas_gid, check_space=True,
-                                         expected_identity=session["created_dirs"]["scratch"])
+                verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=True,
+                                         expected_identity=session["created_dirs"]["scratch"] if session else None,
+                                         extra_binds=values)
             compose(release, "up", "--wait", "--wait-timeout", "90", "pg")
             compose(release, "run", "--rm", "--no-deps", "nas", "--config", "/config/nas.json", "init")
         else:
@@ -1746,14 +1998,19 @@ def main():
           and not registry.stat().st_mode & 0o022, "unsafe_registry")
     with contextlib.ExitStack() as handles:
         NULL = handles.enter_context(open(os.devnull, "wb"))
-        locks = [registry / "trove-nas-deploy.lock"]
-        if args.action != "bootstrap":
-            locks.append(root / ".deploy.lock")
-        for path in locks:
+        def _acquire_lock(path):
             fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             handles.callback(os.close, fd)
             check(stat.S_ISREG(os.fstat(fd).st_mode), "invalid_lock")
             subprocess.run(["flock", "-n", str(fd)], pass_fds=(fd,), check=True)
+        _acquire_lock(registry / "trove-nas-deploy.lock")
+        if args.action == "upgrade-layout":
+            check(project is not None, "unregistered_or_changed_installation")
+            mpath = registry / ("trove-nas-project." + project + ".json")
+            check(mpath.is_file() and not mpath.is_symlink(), "unregistered_or_changed_installation")
+            check(safe_root(json.loads(mpath.read_text())["root"]) == root, "unregistered_or_changed_installation")
+        if args.action != "bootstrap":
+            _acquire_lock(root / ".deploy.lock")
         env_scratch_root = os.environ.get("SCRATCH_ROOT") or None
         for key in ("COMPOSE_PROJECT_NAME", "NAS_IMAGE", "PG_IMAGE", "PG_ROOT", "CONFIG_ROOT", "PLUGIN_ROOT",
                     "INPUT_ROOT", "VOLUME_ROOT", "SCRATCH_ROOT", "TROVE_NAS_SCRATCH_DIR",
