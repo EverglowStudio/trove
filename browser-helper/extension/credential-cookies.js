@@ -12,11 +12,12 @@ export function credentialStore(stores, tabId) {
 
 // `names` selects a finite cookie projection. An empty list keeps auxiliary
 // cookies, including duplicate names at different scopes, in Chrome's order.
-export function validateCookieHeader(value, { required, names, tokenValues }) {
+export function validateCookieHeader(value, { required, names, tokenValues, forbiddenValues = [] }) {
   if (typeof value !== "string" || !value.length || bytes(value) > 16384) {
     fail("Sign-in cookies exceed the update budget.", typeof value !== "string" ? "cookie_shape"
       : !value.length ? "cookie_required_missing" : "cookie_budget");
   }
+  const forbiddenByName = new Map(forbiddenValues.map((rule) => [rule.name, rule.values]));
   const seen = new Set();
   const headerMessage = "Unsupported, duplicate or malformed sign-in cookies. No update was sent.";
   let count = 0;
@@ -24,14 +25,15 @@ export function validateCookieHeader(value, { required, names, tokenValues }) {
     const pair = part.replace(/^ +| +$/g, "");
     const index = pair.indexOf("=");
     const name = pair.slice(0, index), cookie = pair.slice(index + 1);
-    const duplicate = seen.has(name) && (required.includes(name) || names.length > 0);
+    const duplicate = seen.has(name) && (required.includes(name) || forbiddenByName.has(name) || names.length > 0);
     if (index < 1 || /[^A-Za-z0-9_-]/.test(name) || (names.length && !names.includes(name))) {
       fail(headerMessage, "cookie_name");
     }
     if (++count > 128) fail(headerMessage, "cookie_budget");
     if (duplicate) fail(headerMessage, "cookie_duplicate");
     if (/[^\x21-\x7e]|\\/.test(cookie) || (required.includes(name) && (!cookie.length || /[",]/.test(cookie)))
-        || (tokenValues && !token(cookie))) {
+        || (tokenValues && !token(cookie))
+        || forbiddenByName.get(name)?.includes(cookie)) {
       fail(headerMessage, tokenValues && cookie.length > 1024 ? "cookie_budget" : "cookie_value");
     }
     seen.add(name);

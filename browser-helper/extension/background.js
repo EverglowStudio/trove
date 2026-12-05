@@ -2,10 +2,143 @@ import { uuidv7 } from "./uuidv7.js";
 import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js";
 import { CredentialStatusView } from "./account-status.js";
 import { registerDevReload } from "./dev-reload.js";
+import { DEFAULT_MIN_IMAGE_DIMENSION, MediaSniffer, updateTabBadge } from "./sniffer.js";
+import { collectPassiveObserverConfigs, matchSiteAdapter } from "./adapters/registry.js";
+import { registerInstalledAdapters } from "./adapters/installed.js";
 
 const RECONNECT = "trove-native-reconnect";
+const UI_PREFS_KEY = "troveUiPrefsV1";
+const BRIDGE_RPC_TIMEOUT_MS = 30_000;
+
 let opening;
 let connection;
+let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
+const pendingBridgeRpcs = new Map();
+
+registerInstalledAdapters();
+const sniffer = new MediaSniffer(chrome);
+sniffer.install();
+
+async function syncPassiveObservers() {
+  if (typeof chrome?.scripting?.registerContentScripts !== "function"
+      || typeof chrome?.permissions?.contains !== "function") {
+    return;
+  }
+  const configs = collectPassiveObserverConfigs();
+  if (!configs.length) return;
+  for (const cfg of configs) {
+    try {
+      const granted = await chrome.permissions.contains({ origins: cfg.matches });
+      if (!granted) continue;
+      const scripts = [];
+      if (cfg.mainWorldScript) {
+        scripts.push({
+          id: `trove-obs-main-${cfg.id}`,
+          matches: cfg.matches,
+          js: [cfg.mainWorldScript],
+          runAt: "document_start",
+          world: "MAIN"
+        });
+      }
+      if (cfg.isolatedBridgeScript) {
+        scripts.push({
+          id: `trove-obs-bridge-${cfg.id}`,
+          matches: cfg.matches,
+          js: [cfg.isolatedBridgeScript],
+          runAt: "document_start",
+          world: "ISOLATED"
+        });
+      }
+      if (!scripts.length) continue;
+      const existing = typeof chrome.scripting.getRegisteredContentScripts === "function"
+        ? await chrome.scripting.getRegisteredContentScripts({ ids: scripts.map((s) => s.id) })
+        : [];
+      const existingIds = new Set(existing.map((entry) => entry.id));
+      const toRegister = scripts.filter((entry) => !existingIds.has(entry.id));
+      if (toRegister.length) {
+        await chrome.scripting.registerContentScripts(toRegister);
+      }
+    } catch { /* Ignore ungranted/unavailable scripting registration. */ }
+  }
+}
+
+function rejectPendingBridgeRpcs(code = "host_unavailable") {
+  for (const [id, pending] of [...pendingBridgeRpcs.entries()]) {
+    pendingBridgeRpcs.delete(id);
+    clearTimeout(pending.timer);
+    pending.resolve({ version: 1, type: "bridge_response", request_id: id, result: { type: "error", code } });
+  }
+}
+
+function sendBridgeRpc(action) {
+  if (!connection || connection.closing || connection.session.closed) {
+    return Promise.resolve({
+      version: 1,
+      type: "bridge_response",
+      request_id: uuidv7(),
+      result: { type: "error", code: "host_unavailable" }
+    });
+  }
+  const requestId = uuidv7();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingBridgeRpcs.delete(requestId);
+      resolve({
+        version: 1,
+        type: "bridge_response",
+        request_id: requestId,
+        result: { type: "error", code: "host_unavailable" }
+      });
+    }, BRIDGE_RPC_TIMEOUT_MS);
+    pendingBridgeRpcs.set(requestId, { resolve, timer });
+    try {
+      connection.port.postMessage({
+        version: 1,
+        type: "bridge_request",
+        request_id: requestId,
+        action
+      });
+    } catch {
+      clearTimeout(timer);
+      pendingBridgeRpcs.delete(requestId);
+      resolve({
+        version: 1,
+        type: "bridge_response",
+        request_id: requestId,
+        result: { type: "error", code: "host_unavailable" }
+      });
+    }
+  });
+}
+
+async function readUiPrefs() {
+  try {
+    const stored = await chrome.storage.local.get(UI_PREFS_KEY);
+    const prefs = stored?.[UI_PREFS_KEY];
+    const minImageDimension = Number.isSafeInteger(prefs?.minImageDimension) && prefs.minImageDimension >= 0 && prefs.minImageDimension <= 4096
+      ? prefs.minImageDimension : DEFAULT_MIN_IMAGE_DIMENSION;
+    const autoCollapseOnSubmit = Boolean(prefs?.autoCollapseOnSubmit);
+    sniffer.setMinImageDimension(minImageDimension);
+    return { minImageDimension, autoCollapseOnSubmit };
+  } catch {
+    return { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false };
+  }
+}
+
+async function writeUiPrefs(next) {
+  const current = await readUiPrefs();
+  const merged = {
+    minImageDimension: Number.isSafeInteger(next?.minImageDimension) && next.minImageDimension >= 0 && next.minImageDimension <= 4096
+      ? next.minImageDimension : current.minImageDimension,
+    autoCollapseOnSubmit: typeof next?.autoCollapseOnSubmit === "boolean"
+      ? next.autoCollapseOnSubmit : current.autoCollapseOnSubmit
+  };
+  sniffer.setMinImageDimension(merged.minImageDimension);
+  try {
+    await chrome.storage.local.set({ [UI_PREFS_KEY]: merged });
+  } catch { /* Best-effort UI preference persistence. */ }
+  return merged;
+}
 
 async function reconnectLater() {
   await chrome.alarms.create(RECONNECT, { delayInMinutes: 0.5 });
@@ -14,6 +147,8 @@ async function reconnectLater() {
 function teardown(current, disconnect) {
   if (current.closing) return current.closing;
   current.status.clear();
+  bridgeState = { ...bridgeState, host_connected: false };
+  rejectPendingBridgeRpcs("host_unavailable");
   current.closing = (async () => {
     await current.session.close();
     if (connection === current) connection = undefined;
@@ -47,6 +182,24 @@ async function open() {
     port.onMessage.addListener((frame) => {
       if (current.closing || current.session.closed || connection !== current) return;
       if (frame?.type === "credential_status") { current.status.accept(frame); return; }
+      if (frame?.type === "bridge_state" && frame.state && typeof frame.state === "object") {
+        bridgeState = frame.state;
+        return;
+      }
+      if (frame?.type === "bridge_response" && typeof frame.request_id === "string") {
+        const pending = pendingBridgeRpcs.get(frame.request_id);
+        if (pending) {
+          pendingBridgeRpcs.delete(frame.request_id);
+          clearTimeout(pending.timer);
+          if (frame.result?.type === "bridge_state" && frame.result.state) {
+            bridgeState = frame.result.state;
+          } else if (frame.result?.type === "preferences" && frame.result.preferences) {
+            bridgeState = { ...bridgeState, preferences: frame.result.preferences };
+          }
+          pending.resolve(frame);
+        }
+        return;
+      }
       void current.session.receive(frame);
     });
     port.onDisconnect.addListener(() => {
@@ -63,17 +216,69 @@ async function open() {
   return opening;
 }
 
-chrome.runtime.onInstalled.addListener(() => { void open(); });
-chrome.runtime.onStartup.addListener(() => { void open(); });
+chrome.runtime.onInstalled.addListener(() => { void open(); void syncPassiveObservers(); });
+chrome.runtime.onStartup.addListener(() => { void open(); void syncPassiveObservers(); });
 chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === RECONNECT) void open(); });
+if (chrome.permissions?.onAdded?.addListener) {
+  chrome.permissions.onAdded.addListener(() => { void syncPassiveObservers(); });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || message?.type !== "native_status"
-      || Object.keys(message).length !== 1) return false;
-  respond({ connected: Boolean(connection && !connection.session.closed), busy: Boolean(connection?.session.active),
-    last_failure: connection?.session.lastFailure ?? null, permission_plan: connection?.session.permissionPlan ?? null,
-    observation_diagnostics: connection?.session.watch.observationDiagnostics ?? [],
-    credential_status: connection?.status.read() ?? { availability: "disconnected", frame: null } });
+  if (sender.id !== chrome.runtime.id) return false;
+  if (message?.type === "native_status" && Object.keys(message).length === 1) {
+    respond({ connected: Boolean(connection && !connection.session.closed), busy: Boolean(connection?.session.active),
+      last_failure: connection?.session.lastFailure ?? null, permission_plan: connection?.session.permissionPlan ?? null,
+      observation_diagnostics: connection?.session.watch.observationDiagnostics ?? [],
+      credential_status: connection?.status.read() ?? { availability: "disconnected", frame: null } });
+    return false;
+  }
+  if (message?.type === "bridge_snapshot" && Object.keys(message).length === 1) {
+    void readUiPrefs().then((prefs) => {
+      respond({
+        connected: Boolean(connection && !connection.session.closed),
+        state: bridgeState,
+        prefs
+      });
+    });
+    return true;
+  }
+  if (message?.type === "bridge_rpc" && message.action && typeof message.action === "object") {
+    void sendBridgeRpc(message.action).then(respond);
+    return true;
+  }
+  if (message?.type === "tab_sniff_state" && Number.isSafeInteger(message.tabId)) {
+    const media = sniffer.getMedia(message.tabId, message.minImageDimension);
+    const observations = sniffer.getObservations(message.tabId);
+    respond({ media, observations });
+    return false;
+  }
+  if (message?.type === "tab_badge_update" && Number.isSafeInteger(message.tabId)) {
+    updateTabBadge(chrome, message.tabId, Number(message.count) || 0, message.tone);
+    respond({ ok: true });
+    return false;
+  }
+  if (message?.type === "passive_observation" && sender.tab?.id !== undefined) {
+    const adapter = matchSiteAdapter(sender.tab.url);
+    if (adapter?.passiveObserver && message.messageType === adapter.passiveObserver.messageType) {
+      const normalized = typeof adapter.passiveObserver.normalizeObservation === "function"
+        ? adapter.passiveObserver.normalizeObservation(message.payload, sender.tab.url)
+        : message.payload;
+      if (normalized) sniffer.recordObservation(sender.tab.id, adapter.id, normalized);
+    }
+    respond({ ok: true });
+    return false;
+  }
+  if (message?.type === "ui_prefs_get" && Object.keys(message).length === 1) {
+    void readUiPrefs().then(respond);
+    return true;
+  }
+  if (message?.type === "ui_prefs_set" && message.prefs && typeof message.prefs === "object") {
+    void writeUiPrefs(message.prefs).then(respond);
+    return true;
+  }
   return false;
 });
+
 registerDevReload(chrome);
 void open();
+void syncPassiveObservers();

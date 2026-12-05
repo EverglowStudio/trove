@@ -1,80 +1,215 @@
 <!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Trove browser connection</title><link rel="stylesheet" href="popup.css"></head>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trove 浏览器采集</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
 <body>
-  <h1>Trove browser connection</h1>
-  <p id="native-status" role="status">Checking the Trove connection…</p>
-  <section id="account-status" class="account-status" aria-labelledby="account-status-title">
-    <div class="account-section-heading"><h2 id="account-status-title">Accounts</h2><span id="account-status-availability" class="status-badge" data-tone="neutral">Unavailable</span></div>
-    <p id="account-status-message" class="detail" role="status" aria-live="polite">Waiting for account status from Trove.</p>
-    <div id="account-status-list"></div>
-    <p class="detail account-auth-note">Saving and device sync do not verify website sign-in.</p>
-  </section>
-  <p class="detail">Allow all HTTP/HTTPS websites, cookies and request observation once. Trove still collects only the accounts, tabs and site rules you authorize. Granting permission does not start collection or retry a failed request.</p>
-  <p id="native-site"></p>
-  <pre id="native-collection" class="detail" hidden></pre>
-  <p id="native-access" role="status" aria-live="polite">Checking Chrome permissions…</p>
-  <button id="native-permission" type="button" disabled>Allow all HTTP/HTTPS sites</button>
-  <details id="manual-tools">
-  <summary>Account sign-in updates and manual selections</summary>
-  <p>Choose media capture or explicitly update a Trove account's site sign-in.</p>
-  <form id="connect-form">
-    <label for="token">Helper connection code</label>
-    <input id="token" type="password" minlength="32" maxlength="256" autocomplete="off" required>
-    <button id="connect" type="submit">Connect for this session</button>
-  </form>
-  <div class="row">
-    <label for="mode">Helper mode
-      <select id="mode"><option value="media">Media capture</option><option value="credentials">Update site sign-in</option></select>
-    </label>
-    <button id="forget" type="button">Disconnect</button>
-  </div>
-  <section id="credential-panel" hidden aria-label="Update site sign-in">
-    <h2>Update site sign-in</h2>
-    <dl id="credential-target" hidden>
-      <dt>Trove account</dt><dd id="credential-account"></dd>
-      <dt>Remote ID</dt><dd id="credential-remote"></dd>
-      <dt>Provider</dt><dd id="credential-provider"></dd>
-      <dt>Node</dt><dd id="credential-node"></dd>
-      <dt>Current site</dt><dd id="credential-origin"></dd>
-      <dt>Requested site access</dt><dd id="credential-permissions"></dd>
-      <dt>Authorization expires</dt><dd id="credential-expiry"></dd>
-    </dl>
-    <p class="detail">Review this target before granting site access. Trove collects only this tab’s authorized site session. Some sites need their next normal API request; keep the selected page open. Saving does not verify a valid site login.</p>
-    <div class="row"><button id="update-credentials" type="button" disabled>Update site sign-in</button><button id="check-credentials" type="button" disabled>Check update result</button></div>
-    <p id="credential-status" role="status" aria-live="polite"></p>
-    <p class="detail">Closing this popup only stops observation. Trove finishes accepted writes. Reopen to check the original result; cookies and update payloads are never saved by this flow.</p>
-  </section>
-  <section id="media-panel" aria-label="Media capture">
-  <button id="scan" type="button">Scan current page</button>
-  <label class="consent"><input id="session" type="checkbox"> Include this site's sign-in cookies when sending</label>
-  <p class="detail">Optional. Matching cookies for this page and selected files on its origin are read only after permission and Send. Other sites are excluded.</p>
-  <div id="media" aria-label="Available files"></div>
-  <section id="pending" hidden aria-label="Original handoff awaiting confirmation">
-    <p id="pending-summary"></p>
-    <ul id="pending-media"></ul>
-    <p id="pending-auth"></p>
-    <p class="detail">Original handoffs remain in protected browser-session memory across popup reopen. Retry keeps their original IDs, bytes and five-minute deadlines; unknown results still require checking Trove.</p>
-  </section>
-  <div class="row"><button id="send" type="button" disabled>Send selected files</button><button id="cancel" type="button" disabled>Stop sending</button></div>
-  <button id="revoke" type="button" disabled>Remove pending handoff</button>
-  <section id="queue" hidden aria-label="Saved media handoffs">
-    <p id="queue-summary" role="status" aria-live="polite"></p>
-    <ul id="handoffs"></ul>
-    <button id="clear-expired" type="button" disabled>Clear expired records</button>
-    <p class="detail">Up to 32 handoffs, including live claimed and removed entries. Acceptance is not a completed download. Removing a handoff does not cancel an already claimed task. Original URLs and sign-in material are cleared after a confirmed result or when expiry is observed here or on reopen.</p>
-  </section>
-  <section id="receipt" hidden aria-label="Latest handoff receipt">
-    <label for="receipt-details">Latest handoff receipt</label>
-    <textarea id="receipt-details" readonly rows="8" spellcheck="false"></textarea>
-    <button id="copy-receipt" type="button" disabled>Copy receipt</button>
-    <p class="detail">Copy this receipt to the Trove host when it asks for the handoff. It contains identifiers, not sign-in cookies or your connection code. Acceptance does not mean a download is complete.</p>
-  </section>
-  </section>
-  <p id="status" role="status" aria-live="polite">Connect to your local Trove helper to begin.</p>
-  </details>
+  <header class="top-bar">
+    <span id="ui-route-badge" class="pill pill-neutral" title="当前页面采集模式">通用嗅探</span>
+    <select id="ui-capture-node" class="node-select" aria-label="一次性采集目标节点"></select>
+    <button id="ui-pin-sidepanel" type="button" class="icon-btn" title="固定到 Chrome 侧边栏">侧栏</button>
+  </header>
+
+  <nav class="tab-bar" role="tablist" aria-label="功能切换">
+    <button id="tab-btn-capture" type="button" role="tab" aria-selected="true" class="tab-btn is-active" data-tab="capture">采集</button>
+    <button id="tab-btn-tasks" type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tasks">
+      任务 <span id="tasks-badge" class="count-badge" hidden>0</span>
+    </button>
+    <button id="tab-btn-nodes" type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="nodes">
+      节点与账号 <span id="nodes-error-dot" class="error-dot" hidden aria-label="存在异常"></span>
+    </button>
+  </nav>
+
+  <main class="panels">
+    <section id="panel-capture" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-capture">
+      <section id="author-sub-bar" class="author-bar" hidden aria-label="作者订阅管理">
+        <div class="author-bar-head">
+          <div class="author-identity">
+            <strong id="author-sub-name"></strong>
+            <span id="author-sub-handle" class="detail"></span>
+          </div>
+          <span id="author-sub-status" class="status-badge" data-tone="neutral">未订阅</span>
+        </div>
+        <p id="author-sub-block" class="detail warn-text" hidden></p>
+        <div class="author-controls">
+          <label class="inline-field">
+            <span>远端节点</span>
+            <select id="author-sub-node"></select>
+          </label>
+          <label class="inline-field">
+            <span>首次窗口</span>
+            <select id="author-sub-window">
+              <option value="current_month" selected>本月 (默认)</option>
+              <option value="current_year">今年</option>
+              <option value="all">全部历史</option>
+              <option value="head_only">仅建头水位</option>
+            </select>
+          </label>
+        </div>
+        <div id="author-sub-account-row" class="author-controls" hidden>
+          <label class="inline-field">
+            <span>绑定账号</span>
+            <select id="author-sub-account"></select>
+          </label>
+        </div>
+        <div id="author-sub-tags-section" class="tags-section" hidden>
+          <div id="author-sub-tags" class="tag-chips"></div>
+          <div class="tag-input-row">
+            <input id="author-sub-tag-input" type="text" placeholder="添加标签后回车" autocomplete="off">
+            <select id="author-sub-tag-mode" aria-label="标签匹配模式">
+              <option value="all">全部匹配</option>
+              <option value="any">任一匹配</option>
+            </select>
+            <button id="author-sub-tag-add" type="button" class="small-btn">添加</button>
+          </div>
+        </div>
+        <div class="author-bar-foot">
+          <button id="author-sub-submit" type="button" class="primary-btn small-btn">添加订阅</button>
+          <span id="author-sub-feedback" class="detail" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+
+      <div id="capture-refresh-hint" class="hint-banner" hidden></div>
+
+      <div id="capture-meta-bar" class="meta-bar">
+        <div class="meta-text">
+          <strong id="capture-meta-title" class="meta-title">正在检测当前页面…</strong>
+          <span id="capture-meta-sub" class="detail"></span>
+        </div>
+        <button id="ui-rescan-page" type="button" class="small-btn">刷新扫描</button>
+      </div>
+
+      <p id="capture-empty" class="detail empty-state" hidden>当前页面暂未发现可直接采集的媒体资源。</p>
+      <ul id="capture-items-list" class="media-list" aria-label="可采集媒体列表"></ul>
+
+      <footer id="capture-footer" class="sticky-footer">
+        <div class="footer-actions">
+          <button id="ui-toggle-all" type="button" class="small-btn">清空</button>
+          <button id="ui-import-selected" type="button" class="primary-btn" disabled>导入选中 (0)</button>
+        </div>
+        <p id="capture-feedback" class="detail" role="status" aria-live="polite"></p>
+        <button id="mini-job-bar" type="button" class="mini-job-bar" hidden>
+          <span id="mini-job-text" class="mini-job-text"></span>
+          <span class="mini-progress-track"><span id="mini-job-fill" class="mini-progress-fill"></span></span>
+        </button>
+      </footer>
+    </section>
+
+    <section id="panel-tasks" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-tasks" hidden>
+      <p id="tasks-empty" class="detail empty-state">暂无进行中或近期任务。</p>
+      <ul id="tasks-list" class="tasks-list" aria-label="节点任务列表"></ul>
+    </section>
+
+    <section id="panel-nodes" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-nodes" hidden>
+      <section class="card-section" aria-label="配对节点与目标偏好">
+        <div class="account-section-heading">
+          <h2>节点状态</h2>
+        </div>
+        <label class="inline-field pref-row">
+          <span>默认订阅远端节点</span>
+          <select id="ui-sub-node-pref"></select>
+        </label>
+        <div id="nodes-list" class="nodes-list"></div>
+      </section>
+
+      <section class="card-section" aria-label="偏好设置">
+        <h2>偏好</h2>
+        <label class="inline-field pref-row">
+          <span>最小图片尺寸过滤 (px)</span>
+          <input id="pref-min-image" type="number" min="0" max="4096" step="50" value="200">
+        </label>
+        <label class="consent pref-check">
+          <input id="pref-auto-collapse" type="checkbox"> 提交导入后自动收起弹窗
+        </label>
+      </section>
+
+      <section id="account-status" class="account-status" aria-labelledby="account-status-title">
+        <div class="account-section-heading">
+          <h2 id="account-status-title">Accounts</h2>
+          <span id="account-status-availability" class="status-badge" data-tone="neutral">Unavailable</span>
+        </div>
+        <p id="account-status-message" class="detail" role="status" aria-live="polite">Waiting for account status from Trove.</p>
+        <div id="account-status-list"></div>
+        <p class="detail account-auth-note">Saving and device sync do not verify website sign-in.</p>
+      </section>
+
+      <section class="card-section" aria-label="原生桥接与站点权限">
+        <h2>桥接与权限</h2>
+        <p id="native-status" role="status">Checking the Trove connection…</p>
+        <p class="detail">Allow all HTTP/HTTPS websites, cookies and request observation once. Trove still collects only the accounts, tabs and site rules you authorize. Granting permission does not start collection or retry a failed request.</p>
+        <p id="native-site"></p>
+        <pre id="native-collection" class="detail" hidden></pre>
+        <p id="native-access" role="status" aria-live="polite">Checking Chrome permissions…</p>
+        <button id="native-permission" type="button" disabled>Allow all HTTP/HTTPS sites</button>
+      </section>
+
+      <details id="manual-tools">
+        <summary>Account sign-in updates and manual selections</summary>
+        <p>Choose media capture or explicitly update a Trove account's site sign-in.</p>
+        <form id="connect-form">
+          <label for="token">Helper connection code</label>
+          <input id="token" type="password" minlength="32" maxlength="256" autocomplete="off" required>
+          <button id="connect" type="submit">Connect for this session</button>
+        </form>
+        <div class="row">
+          <label for="mode">Helper mode
+            <select id="mode"><option value="media">Media capture</option><option value="credentials">Update site sign-in</option></select>
+          </label>
+          <button id="forget" type="button">Disconnect</button>
+        </div>
+        <section id="credential-panel" hidden aria-label="Update site sign-in">
+          <h2>Update site sign-in</h2>
+          <dl id="credential-target" hidden>
+            <dt>Trove account</dt><dd id="credential-account"></dd>
+            <dt>Remote ID</dt><dd id="credential-remote"></dd>
+            <dt>Provider</dt><dd id="credential-provider"></dd>
+            <dt>Node</dt><dd id="credential-node"></dd>
+            <dt>Current site</dt><dd id="credential-origin"></dd>
+            <dt>Requested site access</dt><dd id="credential-permissions"></dd>
+            <dt>Authorization expires</dt><dd id="credential-expiry"></dd>
+          </dl>
+          <p class="detail">Review this target before granting site access. Trove collects only this tab’s authorized site session. Some sites need their next normal API request; keep the selected page open. Saving does not verify a valid site login.</p>
+          <div class="row"><button id="update-credentials" type="button" disabled>Update site sign-in</button><button id="check-credentials" type="button" disabled>Check update result</button></div>
+          <p id="credential-status" role="status" aria-live="polite"></p>
+          <p class="detail">Closing this popup only stops observation. Trove finishes accepted writes. Reopen to check the original result; cookies and update payloads are never saved by this flow.</p>
+        </section>
+        <section id="media-panel" aria-label="Media capture">
+          <button id="scan" type="button">Scan current page</button>
+          <label class="consent"><input id="session" type="checkbox"> Include this site's sign-in cookies when sending</label>
+          <p class="detail">Optional. Matching cookies for this page and selected files on its origin are read only after permission and Send. Other sites are excluded.</p>
+          <div id="media" aria-label="Available files"></div>
+          <section id="pending" hidden aria-label="Original handoff awaiting confirmation">
+            <p id="pending-summary"></p>
+            <ul id="pending-media"></ul>
+            <p id="pending-auth"></p>
+            <p class="detail">Original handoffs remain in protected browser-session memory across popup reopen. Retry keeps their original IDs, bytes and five-minute deadlines; unknown results still require checking Trove.</p>
+          </section>
+          <div class="row"><button id="send" type="button" disabled>Send selected files</button><button id="cancel" type="button" disabled>Stop sending</button></div>
+          <button id="revoke" type="button" disabled>Remove pending handoff</button>
+          <section id="queue" hidden aria-label="Saved media handoffs">
+            <p id="queue-summary" role="status" aria-live="polite"></p>
+            <ul id="handoffs"></ul>
+            <button id="clear-expired" type="button" disabled>Clear expired records</button>
+            <p class="detail">Up to 32 handoffs, including live claimed and removed entries. Acceptance is not a completed download. Removing a handoff does not cancel an already claimed task. Original URLs and sign-in material are cleared after a confirmed result or when expiry is observed here or on reopen.</p>
+          </section>
+          <section id="receipt" hidden aria-label="Latest handoff receipt">
+            <label for="receipt-details">Latest handoff receipt</label>
+            <textarea id="receipt-details" readonly rows="8" spellcheck="false"></textarea>
+            <button id="copy-receipt" type="button" disabled>Copy receipt</button>
+            <p class="detail">Copy this receipt to the Trove host when it asks for the handoff. It contains identifiers, not sign-in cookies or your connection code. Acceptance does not mean a download is complete.</p>
+          </section>
+        </section>
+        <p id="status" role="status" aria-live="polite">Connect to your local Trove helper to begin.</p>
+      </details>
+    </section>
+  </main>
+
   <script type="module" src="popup.js"></script>
   <script type="module" src="native-status.js"></script>
   <script type="module" src="account-status-popup.js"></script>
+  <script type="module" src="popup-ui.js"></script>
 </body>
 </html>

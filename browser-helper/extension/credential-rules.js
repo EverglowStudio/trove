@@ -53,14 +53,42 @@ function validateConstraint(value) {
   }
 }
 
+const cookieValuePattern = /^[\x21-\x7e]{1,1024}$/;
+const validCookieForbiddenValue = (value) => typeof value === "string" && cookieValuePattern.test(value)
+  && !value.includes("\\") && !value.includes(";");
+const validForbiddenCookieRules = (rules) => {
+  if (!Array.isArray(rules) || rules.length > 16) return false;
+  const seenNames = new Set();
+  for (const rule of rules) {
+    if (!exact(rule, ["name", "values"]) || !cookieName(rule.name) || seenNames.has(rule.name)) return false;
+    seenNames.add(rule.name);
+    if (!Array.isArray(rule.values) || rule.values.length < 1 || rule.values.length > 16) return false;
+    const seenValues = new Set();
+    for (const val of rule.values) {
+      if (!validCookieForbiddenValue(val) || seenValues.has(val)) return false;
+      seenValues.add(val);
+    }
+  }
+  return true;
+};
+
 export function validateCollection(value) {
   if (!exact(value, ["page_scopes", "collector", "fields"]) || bytes(JSON.stringify(value)) > 32768
       || !Array.isArray(value.page_scopes) || value.page_scopes.length < 1 || value.page_scopes.length > 8
       || !Array.isArray(value.fields) || value.fields.length < 1 || value.fields.length > 16
       || !exact(value.collector, ["capability", "parameters"])) invalid();
   const origins = new Set();
+  let hasScopeCookieRules = false;
   for (const page of value.page_scopes) {
-    if (!exact(page, ["origin", "include_subdomains"]) || typeof page.include_subdomains !== "boolean" || origins.has(page.origin)) invalid();
+    const scopeKeys = ["origin", "include_subdomains",
+      ...(Object.hasOwn(page ?? {}, "required_cookies") ? ["required_cookies"] : []),
+      ...(Object.hasOwn(page ?? {}, "forbidden_cookie_values") ? ["forbidden_cookie_values"] : [])];
+    if (!exact(page, scopeKeys) || typeof page.include_subdomains !== "boolean" || origins.has(page.origin)) invalid();
+    if (Object.hasOwn(page, "required_cookies") && !list(page.required_cookies, cookieName, 16)) invalid();
+    if (Object.hasOwn(page, "forbidden_cookie_values") && !validForbiddenCookieRules(page.forbidden_cookie_values)) invalid();
+    if ((page.required_cookies?.length ?? 0) > 0 || (page.forbidden_cookie_values?.length ?? 0) > 0) {
+      hasScopeCookieRules = true;
+    }
     originUrl(page.origin);
     origins.add(page.origin);
   }
@@ -129,16 +157,36 @@ export function validateCollection(value) {
   if (capability === "session_capture_v1" && (!value.fields.some((field) => field.source.kind === "session_capture")
       || !value.fields.some((field) => field.source.kind === "query" && field.source.name === "secret" && field.required
         && field.validation.kind === "hex" && field.validation.length === 16))) invalid();
+  if (hasScopeCookieRules) {
+    const cookieFields = value.fields.filter((field) => field.validation.kind === "cookie");
+    if (!cookieFields.length) invalid();
+    for (const page of value.page_scopes) {
+      const names = [
+        ...(page.required_cookies ?? []),
+        ...(page.forbidden_cookie_values ?? []).map((rule) => rule.name)
+      ];
+      for (const name of names) {
+        if (cookieFields.some((field) => field.validation.allowed !== null && !field.validation.allowed.includes(name))) {
+          invalid();
+        }
+      }
+    }
+  }
   return value;
 }
 
-export function credentialOrigin(collection, origin) {
+export function pageScopeForOrigin(collection, origin) {
   validateCollection(collection);
   const url = originUrl(origin);
-  if (!collection.page_scopes.some((scope) => scope.origin === origin
-      || scope.include_subdomains && within(url.hostname, new URL(scope.origin).hostname))) {
-    fail("The current site does not match the authorized collection rule.", "credential_origin");
-  }
+  const exactMatch = collection.page_scopes.find((scope) => scope.origin === origin);
+  if (exactMatch) return exactMatch;
+  const subMatch = collection.page_scopes.find((scope) => scope.include_subdomains && within(url.hostname, new URL(scope.origin).hostname));
+  if (!subMatch) fail("The current site does not match the authorized collection rule.", "credential_origin");
+  return subMatch;
+}
+
+export function credentialOrigin(collection, origin) {
+  pageScopeForOrigin(collection, origin);
   return origin;
 }
 

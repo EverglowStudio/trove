@@ -22,17 +22,32 @@ export function networkUrl(value) {
 }
 
 // This is only the wire envelope. Rust owns stable IDs, validation and task policy.
-export function prepareCapture(snapshot, media, headers, id = uuidv7(), now = Date.now(), pageHeaders = []) {
-  if (media.length === 0 || media.length > MAX_MEDIA) throw new Error("Choose 1–128 files.");
+export function prepareCapture(snapshot, media, headers, id = uuidv7(), now = Date.now(), pageHeaders = [], options = {}) {
+  const provider = typeof options?.provider === "string" && options.provider ? options.provider : "browser";
+  const hasObserved = Boolean(options?.observed_snapshot);
+  if ((!hasObserved && media.length === 0) || media.length > MAX_MEDIA) throw new Error("Choose 1–128 files.");
   const capture = {
-    version: 1, capture_id: id, provider: "browser", captured_at_ms: now, expires_at_ms: now + 300_000,
-    page: { url: pageUrl(snapshot.url).href, title: snapshot.title, source_key: null,
+    version: 1, capture_id: id, provider, captured_at_ms: now, expires_at_ms: now + 300_000,
+    page: { url: pageUrl(snapshot.url).href, title: snapshot.title,
+      source_key: provider === "browser" ? null : (snapshot.source_key ?? null),
       headers: { origin: networkUrl(snapshot.url).origin, values: pageHeaders } },
     media: media.map((item, index) => ({
-      url: networkUrl(item.url).href, display_name: item.display_name, source_key: null,
+      url: networkUrl(item.url).href, display_name: item.display_name,
+      source_key: provider === "browser" ? null : (item.source_key ?? null),
       headers: { origin: networkUrl(item.url).origin, values: headers[index] ?? [] }
     }))
   };
+  const pageMetadata = options?.page_metadata ?? snapshot.page_metadata;
+  if (pageMetadata && typeof pageMetadata === "object" && Object.keys(pageMetadata).length > 0) {
+    capture.page_metadata = pageMetadata;
+  }
+  const selectedAssetIds = options?.selected_asset_ids;
+  if (Array.isArray(selectedAssetIds) && selectedAssetIds.length > 0) {
+    capture.selected_asset_ids = [...new Set(selectedAssetIds)];
+  }
+  if (hasObserved && provider !== "browser") {
+    capture.observed_snapshot = options.observed_snapshot;
+  }
   if (new TextEncoder().encode(JSON.stringify(capture)).length > MAX_CAPTURE_BYTES) {
     throw new Error("The selection is too large. Select fewer files.");
   }

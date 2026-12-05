@@ -1,12 +1,17 @@
 import { uuidv7 } from "./uuidv7.js";
 import { bytes, exact, fail, headerText, numericId, time, uuid } from "./credential-values.js";
 import { collectCookieScope, credentialStore, validateCookieHeader } from "./credential-cookies.js";
-import { cookieRoot, credentialOrigin, fieldId, validateCollection } from "./credential-rules.js";
+import { cookieRoot, credentialOrigin, fieldId, pageScopeForOrigin, validateCollection } from "./credential-rules.js";
 import { observeSessionRequest, requestScope, usesRequestWatch } from "./credential-requests.js";
 
 const invalid = () => fail("Invalid or incomplete site session fields. No update was sent.", "credential_session");
 const text = (value) => ({ kind: "text", value });
-export const cookiePolicy = (constraint) => ({ required: constraint.required, names: constraint.allowed ?? [], tokenValues: constraint.token_values });
+export const cookiePolicy = (constraint, scope) => ({
+  required: [...new Set([...constraint.required, ...(scope?.required_cookies ?? [])])],
+  names: constraint.allowed ?? [],
+  tokenValues: constraint.token_values,
+  forbiddenValues: scope?.forbidden_cookie_values ?? []
+});
 const providerPattern = /^[A-Za-z0-9._-]{1,64}$/;
 let tokenIdentityCollector = null;
 
@@ -41,7 +46,7 @@ function validateCapture(value, origin) {
       || !headerText(fields.get("user-agent"), 1024)) invalid();
 }
 
-function validateValue(constraint, material, origin) {
+function validateValue(constraint, material, origin, scope) {
   if (!exact(material, ["kind", "value"])) invalid();
   if (constraint.kind === "capture_v1") {
     if (material.kind !== "capture_v1") invalid();
@@ -54,23 +59,23 @@ function validateValue(constraint, material, origin) {
     case "header": if (!headerText(value, constraint.max_bytes)) invalid(); break;
     case "positive_u64": if (!numericId(value)) invalid(); break;
     case "hex": if (value.length !== constraint.length || /[^0-9a-f]/.test(value)) invalid(); break;
-    case "cookie": validateCookieHeader(value, cookiePolicy(constraint)); break;
+    case "cookie": validateCookieHeader(value, cookiePolicy(constraint, scope)); break;
     default: invalid();
   }
 }
 
 export function validateCollectedMaterials(collection, origin, materials) {
-  credentialOrigin(collection, origin);
-  return validateMaterialFields(collection.fields, origin, materials);
+  const scope = pageScopeForOrigin(collection, origin);
+  return validateMaterialFields(collection.fields, origin, materials, scope);
 }
 
-function validateMaterialFields(fields, origin, materials) {
+function validateMaterialFields(fields, origin, materials, scope) {
   if (!Array.isArray(materials) || materials.length > 16 || bytes(JSON.stringify(materials)) > 32768) invalid();
   const rules = new Map(fields.map((field) => [field.id, field]));
   const values = new Map();
   for (const material of materials) {
     if (!exact(material, ["id", "value"]) || !fieldId(material.id) || values.has(material.id) || !rules.has(material.id)) invalid();
-    validateValue(rules.get(material.id).validation, material.value, origin);
+    validateValue(rules.get(material.id).validation, material.value, origin, scope);
     values.set(material.id, material.value);
   }
   for (const field of fields) {
@@ -97,18 +102,19 @@ export function sessionCapture(tab, observation, userAgent, requestId, expiresAt
 // Shared by the one-operation collector and admitted request watches.
 // This is a pure validation/translation step; it performs no Chrome reads.
 export function credentialMaterials(collection, origin, userAgent, values = {}) {
-  return validateCollectedMaterials(collection, origin, materialFields(collection.fields, origin, userAgent, values));
+  const scope = pageScopeForOrigin(collection, origin);
+  return validateCollectedMaterials(collection, origin, materialFields(collection.fields, origin, userAgent, values, scope));
 }
 
 export function credentialRequestMaterials(collection, origin, userAgent, values) {
   // Keep the full declaration/origin checks. Identity is validated only after
   // the token-identity collector obtains it; no placeholder enters an observation.
-  credentialOrigin(collection, origin);
+  const scope = pageScopeForOrigin(collection, origin);
   const fields = collection.fields.filter((field) => !["account_identity", "session_check_key"].includes(field.source.kind));
-  return validateMaterialFields(fields, origin, materialFields(fields, origin, userAgent, values));
+  return validateMaterialFields(fields, origin, materialFields(fields, origin, userAgent, values, scope), scope);
 }
 
-function materialFields(fields, origin, userAgent, { cookie, observation, identity, capture }) {
+function materialFields(fields, origin, userAgent, { cookie, observation, identity, capture }, scope) {
   if (!headerText(userAgent, 1024)) invalid();
   const collected = new Map();
   for (const field of fields) {
@@ -133,7 +139,7 @@ function materialFields(fields, origin, userAgent, { cookie, observation, identi
     }
     if (value === undefined) { if (field.required) invalid(); continue; }
     const material = source.kind === "session_capture" ? { kind: "capture_v1", value } : text(value);
-    validateValue(field.validation, material, origin);
+    validateValue(field.validation, material, origin, scope);
     collected.set(field.id, material);
   }
   return [...collected].map(([id, value]) => ({ id, value }));
@@ -141,7 +147,7 @@ function materialFields(fields, origin, userAgent, { cookie, observation, identi
 
 export async function collectCredentialMaterials(api, tab, collection, userAgent, options = {}) {
   validateCollection(collection);
-  credentialOrigin(collection, tab.origin);
+  const scope = pageScopeForOrigin(collection, tab.origin);
   const now = options.now ?? Date.now;
   const expiresAt = options.expiresAt ?? now() + 300000;
   const requestId = options.requestId ?? uuidv7();
@@ -158,7 +164,7 @@ export async function collectCredentialMaterials(api, tab, collection, userAgent
   let cookie, observation, identity, capture;
   if (capability === "cookies_v1") {
     const constraint = collection.fields.find((field) => field.source.kind === "cookie_header")?.validation;
-    if (constraint) cookie = await collectCookieScope(api, tab, storeId, cookieRoot(collection, tab.origin), cookiePolicy(constraint), checked);
+    if (constraint) cookie = await collectCookieScope(api, tab, storeId, cookieRoot(collection, tab.origin), cookiePolicy(constraint, scope), checked);
   } else {
     observation = await checked(() => usesRequestWatch(capability) && options.readObservation
       ? options.readObservation(storeId)
