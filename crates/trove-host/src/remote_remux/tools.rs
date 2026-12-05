@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use trove_core::library::remux::{PreviewFailureCode as Code, VideoProducer};
 #[cfg(not(target_os = "ios"))]
 use trove_core::library::remux::{ToolFingerprint, VideoToolIdentity};
-use weft_media_derive::ToolIdentity;
 #[cfg(not(target_os = "ios"))]
 use weft_media_derive::ToolPaths;
+use weft_media_derive::{ToolIdentity, VideoHwAccel};
 
 /// Trusted operator startup input, never accepted from a remote request.
 #[derive(Clone)]
@@ -13,6 +13,7 @@ pub struct TrustedVideoTools {
     pub worker_executable: PathBuf,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    pub video_hwaccel: VideoHwAccel,
 }
 
 #[derive(Clone)]
@@ -36,6 +37,9 @@ impl TrustedVideoTools {
         {
             return Err(failure(Code::InvalidInput));
         }
+        self.video_hwaccel
+            .validate_config()
+            .map_err(|_| failure(Code::InvalidInput))?;
         Ok(())
     }
 
@@ -48,11 +52,16 @@ impl TrustedVideoTools {
             ffprobe: Some(self.ffprobe),
             vips: None,
             vipsheader: None,
+            video_hwaccel: self.video_hwaccel,
         };
         let identity = weft_media_derive::inspect_tools(&paths)
             .map_err(super::failure::derivation)?
             .video
             .ok_or_else(|| failure(Code::Unsupported))?;
+        if !paths.video_hwaccel.is_none() {
+            weft_media_derive::validate_video_hwaccel(&paths, weft_media_derive::VideoCodec::H264)
+                .map_err(super::failure::derivation)?;
+        }
         if before != worker_hash(&self.worker_executable)? {
             return Err(failure(Code::VersionChanged));
         }

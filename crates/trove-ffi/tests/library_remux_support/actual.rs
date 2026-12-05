@@ -11,6 +11,7 @@ pub fn tools() -> TrustedVideoTools {
         worker_executable: path("WEFT_M12_DERIVE_EXECUTABLE"),
         ffmpeg: path("WEFT_M10_FFMPEG"),
         ffprobe: path("WEFT_M10_FFPROBE"),
+        video_hwaccel: weft_media_derive::VideoHwAccel::None,
     }
 }
 

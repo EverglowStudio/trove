@@ -292,6 +292,7 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
                 .into(),
             ffmpeg: nas_ffmpeg,
             ffprobe: ffprobe.clone(),
+            video_hwaccel: weft_media_derive::VideoHwAccel::None,
         },
     )
     .await
@@ -306,6 +307,7 @@ async fn ten_videos_offload_overlap_then_disconnect_to_nas() {
             ffprobe: Some(ffprobe),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         },
     )
     .unwrap();

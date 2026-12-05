@@ -3,82 +3,7 @@ use crate::host_support::{Error, Result, private_file};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use trove_host::remote_remux::TrustedVideoTools;
-
-const DEFAULT_DRI_RENDER_DEVICE: &str = "/dev/dri/renderD128";
-
-/// Hardware acceleration selection mirroring `weft_media_derive::VideoHwAccel`'s JSON schema.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "RawVideoHwAccel")]
-pub enum VideoHwAccelConfig {
-    #[default]
-    None,
-    VideoToolbox,
-    Vaapi {
-        device: PathBuf,
-    },
-    Qsv {
-        device: PathBuf,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawVideoHwAccel {
-    backend: String,
-    device: Option<PathBuf>,
-}
-
-impl TryFrom<RawVideoHwAccel> for VideoHwAccelConfig {
-    type Error = &'static str;
-
-    fn try_from(raw: RawVideoHwAccel) -> std::result::Result<Self, Self::Error> {
-        match raw.backend.as_str() {
-            "none" => {
-                if raw.device.is_some() {
-                    return Err("device is not valid for software video_hwaccel backend");
-                }
-                Ok(Self::None)
-            }
-            "videotoolbox" => {
-                if raw.device.is_some() {
-                    return Err("device is not valid for videotoolbox video_hwaccel backend");
-                }
-                Ok(Self::VideoToolbox)
-            }
-            "vaapi" => Ok(Self::Vaapi {
-                device: raw
-                    .device
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_DRI_RENDER_DEVICE)),
-            }),
-            "qsv" => Ok(Self::Qsv {
-                device: raw
-                    .device
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_DRI_RENDER_DEVICE)),
-            }),
-            _ => Err("unsupported video_hwaccel backend"),
-        }
-    }
-}
-
-impl VideoHwAccelConfig {
-    fn is_none(&self) -> bool {
-        matches!(self, Self::None)
-    }
-
-    fn validate(&self) -> Result<()> {
-        match self {
-            Self::None | Self::VideoToolbox => Ok(()),
-            Self::Vaapi { device } | Self::Qsv { device } => {
-                if !device.is_absolute() {
-                    return Err(Error::Invalid(
-                        "video_hwaccel device requires an absolute path",
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-}
+use weft_media_derive::VideoHwAccel;
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +12,7 @@ struct VideoTools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     #[serde(default)]
-    video_hwaccel: VideoHwAccelConfig,
+    video_hwaccel: VideoHwAccel,
 }
 
 impl VideoTools {
@@ -100,22 +25,18 @@ impl VideoTools {
                 "video tools require absolute executable paths",
             ));
         }
-        self.video_hwaccel.validate()
+        self.video_hwaccel
+            .validate_config()
+            .map_err(|_| Error::Invalid("video_hwaccel device requires an absolute UTF-8 path"))
     }
 
     fn into_trusted(self) -> Result<TrustedVideoTools> {
         self.validate()?;
-        if !self.video_hwaccel.is_none() {
-            // Fail closed rather than silently falling back to software until the pinned
-            // `weft-media-derive` dependency exposes `ToolPaths::video_hwaccel` forwarding.
-            return Err(Error::Invalid(
-                "non-software video_hwaccel requires a weft-media-derive build with ToolPaths::video_hwaccel forwarding",
-            ));
-        }
         Ok(TrustedVideoTools {
             worker_executable: self.worker_executable,
             ffmpeg: self.ffmpeg,
             ffprobe: self.ffprobe,
+            video_hwaccel: self.video_hwaccel,
         })
     }
 }
@@ -130,7 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_media_example_and_fails_closed_until_weft_hwaccel_pin_forwards() {
+    fn parses_media_example_and_forwards_video_hwaccel() {
         let example = include_str!("../../../deploy/nas/video_tools.media.example.json");
         let parsed: VideoTools = serde_json::from_str(example).expect("media example parses");
         assert_eq!(
@@ -141,13 +62,20 @@ mod tests {
         assert_eq!(parsed.ffprobe, PathBuf::from("/usr/bin/ffprobe"));
         assert_eq!(
             parsed.video_hwaccel,
-            VideoHwAccelConfig::Vaapi {
+            VideoHwAccel::Vaapi {
                 device: PathBuf::from("/dev/dri/renderD128"),
             }
         );
         parsed.validate().expect("media example schema validates");
-        // Must fail closed instead of silently ignoring `"vaapi"` and falling back to software.
-        assert!(parsed.into_trusted().is_err());
+        let trusted = parsed
+            .into_trusted()
+            .expect("media example forwards video_hwaccel to TrustedVideoTools");
+        assert_eq!(
+            trusted.video_hwaccel,
+            VideoHwAccel::Vaapi {
+                device: PathBuf::from("/dev/dri/renderD128"),
+            }
+        );
     }
 
     #[test]
@@ -160,8 +88,11 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(omitted.video_hwaccel, VideoHwAccelConfig::None);
-        assert!(omitted.into_trusted().is_ok());
+        assert_eq!(omitted.video_hwaccel, VideoHwAccel::None);
+        assert_eq!(
+            omitted.into_trusted().unwrap().video_hwaccel,
+            VideoHwAccel::None
+        );
 
         let explicit_none: VideoTools = serde_json::from_str(
             r#"{
@@ -172,8 +103,11 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(explicit_none.video_hwaccel, VideoHwAccelConfig::None);
-        assert!(explicit_none.into_trusted().is_ok());
+        assert_eq!(explicit_none.video_hwaccel, VideoHwAccel::None);
+        assert_eq!(
+            explicit_none.into_trusted().unwrap().video_hwaccel,
+            VideoHwAccel::None
+        );
     }
 
     #[test]
@@ -189,11 +123,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             qsv_default.video_hwaccel,
-            VideoHwAccelConfig::Qsv {
+            VideoHwAccel::Qsv {
                 device: PathBuf::from("/dev/dri/renderD128"),
             }
         );
-        assert!(qsv_default.validate().is_ok());
+        assert_eq!(
+            qsv_default.into_trusted().unwrap().video_hwaccel,
+            VideoHwAccel::Qsv {
+                device: PathBuf::from("/dev/dri/renderD128"),
+            }
+        );
 
         // Relative DRI device rejected.
         let rel_device: VideoTools = serde_json::from_str(

@@ -47,6 +47,7 @@ impl TrustedImageTools {
             ffprobe: None,
             vips: Some(self.vips),
             vipsheader: Some(self.vipsheader),
+            ..Default::default()
         };
         let identity = weft_media_derive::inspect_tools(&paths)
             .map_err(derivation)?

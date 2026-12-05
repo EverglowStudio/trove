@@ -211,6 +211,7 @@ impl PreviewFixture {
                 ffprobe: None,
                 vips: Some(unavailable.clone()),
                 vipsheader: Some(unavailable),
+                ..Default::default()
             },
             identity: ToolIdentity::Vips {
                 vips: fingerprint.clone(),

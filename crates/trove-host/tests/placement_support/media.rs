@@ -44,6 +44,7 @@ pub async fn tools(host: &TroveHost) -> Arc<trove_host::remote_remux::RemoteRemu
         worker_executable: path("WEFT_M12_DERIVE_EXECUTABLE"),
         ffmpeg: path("WEFT_M10_FFMPEG"),
         ffprobe: path("WEFT_M10_FFPROBE"),
+        video_hwaccel: weft_media_derive::VideoHwAccel::None,
     })
     .await
     .unwrap()

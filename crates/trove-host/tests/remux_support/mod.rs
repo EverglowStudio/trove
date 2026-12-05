@@ -210,6 +210,7 @@ os.execv(real,[real]+args)
                 worker_executable: worker.clone(),
                 ffmpeg: path("WEFT_M10_FFMPEG"),
                 ffprobe: ffprobe.clone(),
+                video_hwaccel: weft_media_derive::VideoHwAccel::None,
             })
             .await
             .unwrap();

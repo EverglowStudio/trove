@@ -63,7 +63,7 @@ fn classify(error: &weft_media_derive::Error) -> Code {
         Error::Job(_) => Code::Job,
         Error::Progress(_) => Code::Derivation,
         Error::Media(_) => Code::Media,
-        Error::Tool { .. } => Code::Tool,
+        Error::Tool { .. } | Error::HardwareAccel { .. } => Code::Tool,
         Error::Cleanup { primary, .. } => classify(primary),
     }
 }

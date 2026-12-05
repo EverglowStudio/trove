@@ -412,6 +412,7 @@ os.execv(root / "derive-bin", [str(root / "derive-bin"), *sys.argv[1:]])
             worker_executable: wrapper,
             ffmpeg: media::path("WEFT_M10_FFMPEG"),
             ffprobe: media::path("WEFT_M10_FFPROBE"),
+            video_hwaccel: weft_media_derive::VideoHwAccel::None,
         })
         .await
         .unwrap();

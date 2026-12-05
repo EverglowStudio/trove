@@ -473,6 +473,7 @@ async fn actual_derived_image_ready_becomes_preview_and_completed_reuse_keeps_li
         ffprobe: None,
         vips: Some(env_path("WEFT_M10_VIPS")),
         vipsheader: Some(env_path("WEFT_M10_VIPSHEADER")),
+        ..Default::default()
     };
     let executable = env_path("WEFT_M12_DERIVE_EXECUTABLE");
     let file = h.import_path(&image_path, "image/tiff").await;
@@ -638,6 +639,7 @@ async fn actual_external_cas_derivation_uses_selected_root_and_survives_reopen()
                 ffprobe: None,
                 vips: Some(env_path("WEFT_M10_VIPS")),
                 vipsheader: Some(env_path("WEFT_M10_VIPSHEADER")),
+                ..Default::default()
             },
             env_path("WEFT_M12_DERIVE_EXECUTABLE"),
         ),

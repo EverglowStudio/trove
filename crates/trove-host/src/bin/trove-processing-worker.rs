@@ -14,7 +14,7 @@ mod worker {
         lan::{self, LanConfig},
         rpc,
     };
-    use weft_media_derive::ToolPaths;
+    use weft_media_derive::{ToolPaths, VideoHwAccel};
     #[derive(Parser)]
     pub(super) struct Args {
         #[arg(long)]
@@ -32,6 +32,8 @@ mod worker {
         token_file: PathBuf,
         ffmpeg: PathBuf,
         ffprobe: PathBuf,
+        #[serde(default)]
+        video_hwaccel: VideoHwAccel,
     }
     pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let config: Config = private_file::json(&Args::parse().config)?;
@@ -51,6 +53,7 @@ mod worker {
                 ffprobe: Some(config.ffprobe),
                 vips: None,
                 vipsheader: None,
+                video_hwaccel: config.video_hwaccel,
             },
         )?;
         let stop = CancellationToken::new();

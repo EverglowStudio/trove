@@ -33,6 +33,21 @@ impl ProcessingWorker {
                 "processing worker needs a private root and NAS Pair",
             ));
         }
+        tools
+            .video_hwaccel
+            .validate_config()
+            .map_err(|_| ConnectError::invalid_argument("invalid video hardware acceleration"))?;
+        if !tools.video_hwaccel.is_none() {
+            weft_media_derive::validate_video_hwaccel(&tools, weft_media_derive::VideoCodec::H264)
+                .map_err(|error| match error {
+                    weft_media_derive::Error::Invalid(_) => {
+                        ConnectError::invalid_argument("invalid video hardware acceleration")
+                    }
+                    _ => ConnectError::failed_precondition(
+                        "video hardware acceleration backend unavailable",
+                    ),
+                })?;
+        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -249,5 +264,58 @@ impl api::ProcessingWorker for Rpc {
             // A graceful worker shutdown must reach the NAS as cancellation.
             terminal.await.map_err(|_| ConnectError::internal("processing worker task failed"))??;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::ErrorCode;
+    use weft_media_derive::VideoHwAccel;
+
+    #[test]
+    fn open_rejects_invalid_video_hwaccel_before_creating_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("must-not-be-created");
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let nas =
+            Client::peer("https://127.0.0.1:19447", &cert.cert.pem(), &"a".repeat(64)).unwrap();
+        let err = ProcessingWorker::open(
+            "trove-test".into(),
+            nas.clone(),
+            scratch.clone(),
+            ToolPaths {
+                ffmpeg: Some(PathBuf::from("/usr/bin/ffmpeg")),
+                ffprobe: Some(PathBuf::from("/usr/bin/ffprobe")),
+                vips: None,
+                vipsheader: None,
+                video_hwaccel: VideoHwAccel::Vaapi {
+                    device: PathBuf::from("relative-dri"),
+                },
+            },
+        )
+        .err()
+        .expect("relative DRI device must fail closed");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(!scratch.exists());
+
+        let unavailable = ProcessingWorker::open(
+            "trove-test".into(),
+            nas,
+            scratch.clone(),
+            ToolPaths {
+                ffmpeg: Some(PathBuf::from("/nonexistent/ffmpeg")),
+                ffprobe: Some(PathBuf::from("/nonexistent/ffprobe")),
+                vips: None,
+                vipsheader: None,
+                video_hwaccel: VideoHwAccel::Vaapi {
+                    device: PathBuf::from("/nonexistent/renderD128"),
+                },
+            },
+        )
+        .err()
+        .expect("unavailable hardware backend must fail closed");
+        assert_eq!(unavailable.code, ErrorCode::FailedPrecondition);
+        assert!(!scratch.exists());
     }
 }

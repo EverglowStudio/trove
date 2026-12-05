@@ -551,12 +551,16 @@ def verify_plugins_tree(plugin_root):
 
 
 def start(release):
+    values = read_env(env_path(release))
+    if values.get("TROVE_UID"):
+        check_nonroot_history_compatible()
+    active_companions = verify_plugins_tree(Path(values["PLUGIN_ROOT"]))
+    valid_images(release)
+    if resolve_nas_ugid(values["NAS_IMAGE"])[0] is not None:
+        check_nonroot_history_compatible()
     if session and "drained_stop" in session:
         del session["drained_stop"]
         save_session()
-    values = read_env(env_path(release))
-    active_companions = verify_plugins_tree(Path(values["PLUGIN_ROOT"]))
-    valid_images(release)
     compose(release, "up", "--wait", "--wait-timeout", "90")
     config = json.loads(compose(release, "config", "--format", "json"))
     for service in ("pg", "nas"):
@@ -873,7 +877,19 @@ def chown_private_tree(path, uid, gid, skip_names=()):
                 os.lchown(target, uid, gid)
 
 
+def check_nonroot_history_compatible():
+    # Refuse non-root NAS UID while legacy history adoption is active; `.history-source-*`
+    # holds hard links to protected legacy objects owned by root, and `history_binding()`
+    # requires root-owned config/history-input.json.
+    check(
+        history_binding(root) is None
+        and not any(volume_root.glob(".history-source-*")),
+        "nonroot_incompatible_with_history_adoption",
+    )
+
+
 def provision_nas_ownership(uid, gid, plugin_dirs=()):
+    check_nonroot_history_compatible()
     # Chown NAS-owned bind mounts to the non-root service UID/GID while strictly
     # keeping private 0700/0600/0500 modes and leaving pg/ and config/pg-password
     # owned exclusively by PostgreSQL's UID.
@@ -885,6 +901,9 @@ def provision_nas_ownership(uid, gid, plugin_dirs=()):
 
 
 def init_config(request):
+    nas_uid, nas_gid = resolve_nas_ugid(request["nas_image"], request)
+    if nas_uid is not None:
+        check_nonroot_history_compatible()
     config = root / "config"
     raw = subprocess.check_output(["findmnt", "-no", "UUID", "-T", str(volume_root)], stderr=subprocess.DEVNULL)
     vol = uuid.UUID(raw.decode().strip())
@@ -916,7 +935,6 @@ def init_config(request):
           tls_key_file="/config/tls.key", token_file="/config/library.token",
           management_token_file="/config/management.token", staging_bytes=16 * 1024**3, log_filter="info")))
     write(root / "plugins" / "plugins.json", '{"plugins":[]}')
-    nas_uid, nas_gid = resolve_nas_ugid(request["nas_image"], request)
     if nas_uid is not None:
         provision_nas_ownership(nas_uid, nas_gid, plugin_dirs=(root / "plugins",))
     return nas_uid, nas_gid

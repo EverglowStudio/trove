@@ -389,6 +389,7 @@ async fn real_observer_drop_cancel_disconnect_and_host_close_join_children() {
             ffprobe: Some(h.ffprobe.clone()),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         },
     };
     let recipe = recipe(&wanted);
