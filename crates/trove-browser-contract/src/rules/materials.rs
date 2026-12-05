@@ -32,9 +32,13 @@ impl CollectionRule {
                 return Err(Error::Invalid);
             }
         }
+        let scope_requires_cookie = !scope.required_cookies.is_empty();
         for field in &self.fields {
             let Some(value) = values.get(field.id.as_str()) else {
-                if field.required {
+                if field.required
+                    || (scope_requires_cookie
+                        && matches!(field.validation, MaterialConstraint::Cookie { .. }))
+                {
                     return Err(Error::Invalid);
                 }
                 continue;

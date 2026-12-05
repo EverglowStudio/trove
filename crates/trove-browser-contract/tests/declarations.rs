@@ -591,3 +591,78 @@ fn per_page_scope_required_and_forbidden_cookie_rules_enforce_origin_isolation()
         Some(Error::Invalid)
     );
 }
+
+#[test]
+fn scope_required_cookies_enforces_optional_cookie_field_and_prefers_most_specific_subdomain() {
+    // 1) Optional cookie field (e.g. request_headers_v1) CANNOT be omitted on a scope with required_cookies,
+    //    while remaining optional on sibling scopes without required_cookies.
+    let mut headers_raw = support::declaration_json("trove.headers");
+    headers_raw["collection"]["page_scopes"] = json!([
+        {"origin": "https://headers.example", "include_subdomains": false},
+        {
+            "origin": "https://strict.headers.example",
+            "include_subdomains": false,
+            "required_cookies": ["gate"]
+        }
+    ]);
+    let headers_rule = Declaration::parse(&serde_json::to_vec(&headers_raw).unwrap())
+        .unwrap()
+        .validate()
+        .unwrap();
+    let headers_ref = headers_rule.rule_ref("fixture-artifact-v1").unwrap();
+    let mut headers_target = support::target("trove.headers", NOW + 300_000);
+    headers_target.rule_ref = headers_ref.clone();
+    headers_target.collection = headers_rule.collection().clone();
+
+    let mut sibling_ok = support::refresh(
+        "trove.headers",
+        "https://headers.example",
+        json!({"authorization": "Token synthetic", "user_agent": "Synthetic UA"}),
+        NOW,
+    );
+    sibling_ok.rule_ref = headers_ref.clone();
+    sibling_ok.validate_for(&headers_target, NOW).unwrap();
+
+    let mut strict_omitted = support::refresh(
+        "trove.headers",
+        "https://strict.headers.example",
+        json!({"authorization": "Token synthetic", "user_agent": "Synthetic UA"}),
+        NOW,
+    );
+    strict_omitted.rule_ref = headers_ref.clone();
+    assert_eq!(
+        strict_omitted.validate_for(&headers_target, NOW),
+        Err(Error::Invalid)
+    );
+
+    let mut strict_present = support::refresh(
+        "trove.headers",
+        "https://strict.headers.example",
+        json!({"authorization": "Token synthetic", "cookie": "gate=ok", "user_agent": "Synthetic UA"}),
+        NOW,
+    );
+    strict_present.rule_ref = headers_ref;
+    strict_present.validate_for(&headers_target, NOW).unwrap();
+
+    // 2) Overlapping include_subdomains scopes resolve unambiguously to the most specific suffix
+    //    regardless of declaration array order.
+    let mut overlap_raw = support::declaration_json("trove.multi-origin");
+    overlap_raw["collection"]["page_scopes"] = json!([
+        {"origin": "https://primary.example", "include_subdomains": true},
+        {
+            "origin": "https://vip.primary.example",
+            "include_subdomains": true,
+            "required_cookies": ["vip_pass"]
+        }
+    ]);
+    let overlap = Declaration::parse(&serde_json::to_vec(&overlap_raw).unwrap())
+        .unwrap()
+        .validate()
+        .unwrap();
+    let matched = overlap
+        .collection()
+        .matching_scope("https://edge.vip.primary.example")
+        .unwrap();
+    assert_eq!(matched.origin, "https://vip.primary.example");
+    assert_eq!(matched.required_cookies, vec!["vip_pass"]);
+}

@@ -312,15 +312,19 @@ impl CollectionRule {
         if let Some(exact) = self.page_scopes.iter().find(|scope| scope.origin == value) {
             return Ok(exact);
         }
+        // Choose the most specific subdomain suffix (longest origin) deterministically,
+        // independent of declaration array order. Duplicate origins are already rejected
+        // by `validate()`, so the longest matching suffix is unique.
         self.page_scopes
             .iter()
-            .find(|scope| {
+            .filter(|scope| {
                 if !scope.include_subdomains {
                     return false;
                 }
                 let root = &scope.origin["https://".len()..];
                 host.ends_with(&format!(".{root}"))
             })
+            .max_by_key(|scope| scope.origin.len())
             .ok_or(Error::HeaderScope)
     }
 
