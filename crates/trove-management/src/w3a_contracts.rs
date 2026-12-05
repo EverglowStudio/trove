@@ -318,6 +318,7 @@ struct MockState {
     cancel_mode: CancelMode,
     cancel_mode_by_target: BTreeMap<String, CancelMode>,
     cancelled_effects: BTreeMap<(String, String, String), p::CancellationTerms>,
+    #[allow(clippy::type_complexity)]
     verify_queue: BTreeMap<
         (String, String, String),
         VecDeque<std::result::Result<p::CancellationVerification, (connectrpc::ErrorCode, String)>>,
@@ -2634,7 +2635,7 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
         p::InventoryObservation::Membership { membership: m }
     };
 
-    let obs_unseen = {
+    {
         let mut s = state.lock().await;
         let o1 = setup_target(&mut s, "creator/unseen", "p-unseen");
         let o2 = setup_target(&mut s, "creator/batch-retry", "p-batch");
@@ -2647,9 +2648,7 @@ async fn run_settlement_gates_for_effect(effect: p::CancellationEffect, clock: V
             vec![o1, o2, o3, o4, o5],
             true,
         );
-        ()
-    };
-    let _ = obs_unseen;
+    }
     host.refresh_and_apply(acc, COLLECTION_MEMBERSHIPS).await;
     host.defer_periodic_checks(acc, COLLECTION_MEMBERSHIPS, cycle + 86_400_000)
         .await;

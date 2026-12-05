@@ -969,6 +969,7 @@ impl ManagementStore {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit_subscription_with_options(
         &self,
         workspace: &str,
@@ -1558,10 +1559,9 @@ impl ManagementStore {
                 if active_cmds.contains(&current.command_id) {
                     if ext.retained_run_proofs.len() >= 16
                         && !ext.retained_run_proofs.contains_key(&current.command_id)
+                        && let Some(oldest) = ext.retained_run_proofs.keys().next().cloned()
                     {
-                        if let Some(oldest) = ext.retained_run_proofs.keys().next().cloned() {
-                            ext.retained_run_proofs.remove(&oldest);
-                        }
+                        ext.retained_run_proofs.remove(&oldest);
                     }
                     ext.retained_run_proofs
                         .insert(current.command_id.clone(), proof.clone());

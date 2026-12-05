@@ -225,6 +225,7 @@ impl ManagementStore {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum BillingUpdate {
     ChangedBeforeSend,
     Verified(p::CancellationVerification),

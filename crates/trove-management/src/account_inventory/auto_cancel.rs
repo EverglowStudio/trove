@@ -93,6 +93,7 @@ pub(crate) enum PullEvaluation {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AutoCancelFenceOutcome {
     /// This caller won the atomic SQL fence and MUST issue the single external `Cancel` call.
     Send {
@@ -444,15 +445,14 @@ impl ManagementStore {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            if let Some((cmd_id, fp)) = &command_id {
-                if let Some(replayed) =
+            if let Some((cmd_id, fp)) = &command_id
+                && let Some(replayed) =
                     records::read_auto_cancel_cmd_in(&tx, &cmd_id.to_string()).await?
-                {
-                    if replayed.fingerprint_hex != fp.to_hex() {
-                        return Err(Error::Conflict);
-                    }
-                    return Ok(replayed.receipt);
+            {
+                if replayed.fingerprint_hex != fp.to_hex() {
+                    return Err(Error::Conflict);
                 }
+                return Ok(replayed.receipt);
             }
             verify_access(self, &tx, access).await?;
             let account_id = access.account.id.to_string();
@@ -649,6 +649,7 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn revoke_auto_cancel_reservation(
         &self,
         workspace_id: &str,
@@ -688,6 +689,7 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn alert_auto_cancel_reservation(
         &self,
         workspace_id: &str,
@@ -1485,6 +1487,7 @@ impl ManagementStore {
             };
 
             let tx = self.begin().await?;
+            #[allow(clippy::large_enum_variant)]
             enum AttemptOutcome {
                 Done(AutoCancelFenceOutcome),
                 RetryCatalog(Option<String>),
@@ -2019,16 +2022,15 @@ pub(crate) fn terms_match_reservation(
     {
         return Ok(false);
     }
-    if let Some(summary) = &res.terms_summary {
-        if summary.label != terms.membership.label
+    if let Some(summary) = &res.terms_summary
+        && (summary.label != terms.membership.label
             || summary.effect != terms.effect
             || summary.provider_revision_hex != terms.provider_revision.to_hex()
             || summary.renews_at_ms != terms.membership.renews_at_ms
             || summary.expires_at_ms != terms.membership.expires_at_ms
-            || summary.expires_at_is_charge_time != terms.membership.expires_at_is_charge_time
-        {
-            return Ok(false);
-        }
+            || summary.expires_at_is_charge_time != terms.membership.expires_at_is_charge_time)
+    {
+        return Ok(false);
     }
     if !terms.accepts_reason(res.reason_id.as_deref()) {
         return Ok(false);

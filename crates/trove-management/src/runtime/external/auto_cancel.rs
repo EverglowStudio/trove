@@ -1306,6 +1306,7 @@ impl Worker {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ReviewCheck {
     Matches(wire::CancellationTerms),
     Revoke(&'static str),

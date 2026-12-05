@@ -394,10 +394,10 @@ impl InventoryAutoCancelReservation {
         if let Some(collection) = &self.collection {
             crate::account_inventory::collection_id(collection)?;
         }
-        if let Some(key) = &self.membership_key {
-            if key.target.key != self.target_key || key.plan.key != self.plan_key {
-                return Err(Error::Schema);
-            }
+        if let Some(key) = &self.membership_key
+            && (key.target.key != self.target_key || key.plan.key != self.plan_key)
+        {
+            return Err(Error::Schema);
         }
         if let Some(item_id) = &self.subscription_item_id {
             uuid(item_id)?;
@@ -479,6 +479,7 @@ impl AutoCancelCommandReceipt {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingInventoryEffectPayload {
     MirrorPause {
         workspace_id: String,

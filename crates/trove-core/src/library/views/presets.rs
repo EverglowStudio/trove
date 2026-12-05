@@ -234,12 +234,12 @@ impl SubscriptionTargetCapabilities {
                 ));
             }
         }
-        if let Some(default) = self.default_initial_window {
-            if default == SubscriptionInitialWindowKind::Since || !windows.contains(&default) {
-                return Err(plan::invalid(
-                    "invalid provider subscription default initial window",
-                ));
-            }
+        if let Some(default) = self.default_initial_window
+            && (default == SubscriptionInitialWindowKind::Since || !windows.contains(&default))
+        {
+            return Err(plan::invalid(
+                "invalid provider subscription default initial window",
+            ));
         }
         let mut qualities = BTreeSet::new();
         for &quality in &self.video_qualities {
