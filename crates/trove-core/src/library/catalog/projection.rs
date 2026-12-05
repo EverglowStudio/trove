@@ -236,16 +236,14 @@ impl PublicationMetadata {
         let mut metadata: PublicMetadata = object(&mut json)
             .and_then(|value| json.end().map(|()| value))
             .map_err(|_| ConnectError::invalid_argument("invalid public publication metadata"))?;
-        let author = metadata
-            .author
-            .as_ref()
-            .ok_or_else(|| ConnectError::invalid_argument("public author identity required"))?;
-        author.external_id.key()?;
+        if let Some(author) = metadata.author.as_ref() {
+            author.external_id.key()?;
+            if let Some(title) = &author.title {
+                nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
+            }
+        }
         metadata.work.external_id.key()?;
         metadata.media.external_id.key()?;
-        if let Some(title) = &author.title {
-            nonempty(title, MAX_ITEM_TITLE_BYTES, "author title")?;
-        }
         nonempty(&metadata.work.title, MAX_ITEM_TITLE_BYTES, "work title")?;
         if let Some(value) = &metadata.work.published_at {
             nonempty(value, 64, "work publication time")?;

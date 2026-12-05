@@ -768,3 +768,34 @@ async fn independent_sqlite_owners_bind_the_same_author_during_projection() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn authorless_public_metadata_projects_work_media_and_tags_without_author() {
+    let temp = tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("library.sqlite").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let manifest = import(&owner, temp.path()).await;
+    let library = Library::local(owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let file_id = publish(&library, &manifest, "authorless.bin").await;
+    let mut metadata = envelope("media/authorless/1");
+    metadata.as_object_mut().unwrap().remove("author");
+    let data = serde_json::to_vec(&metadata).unwrap();
+    PublicationMetadata::parse(&data).unwrap();
+
+    catalog
+        .project_publication(PROVIDER, &file_id, &data)
+        .await
+        .unwrap();
+
+    let work_id = lookup(&library, WORK_TYPE, "entry/42/18").await;
+    let work_edges = edges(&library, &work_id, WORK_FILE_RELATION).await;
+    assert_eq!(work_edges.len(), 1);
+    assert_eq!(work_edges[0].child, file_id);
+    let tag_edges = edges(&library, &work_id, WORK_TAG_RELATION).await;
+    assert_eq!(tag_edges.len(), 2);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
