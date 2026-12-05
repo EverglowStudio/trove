@@ -15,9 +15,13 @@ use trove_core::library::catalog::{
 pub const KIND_SUBSCRIPTION_RUNTIME_EXT: &str = "subscription-runtime-ext";
 pub const KIND_INVENTORY_ASSOCIATION_META: &str = "inventory-association-meta";
 pub const KIND_INVENTORY_AUTO_CANCEL: &str = "inventory-auto-cancel";
+pub(crate) const KIND_INVENTORY_AUTO_CANCEL_CMD: &str = "inventory-auto-cancel-cmd";
+pub(crate) const KIND_INVENTORY_PENDING_EFFECT: &str = "inventory-pending-effect";
+pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
 
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
+const MAX_RETAINED_RUN_PROOFS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +32,33 @@ pub struct PendingFilterRebind {
     pub next_filters: SubscriptionFilters,
     #[serde(default)]
     pub catalog_committed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRunCredentialProof {
+    pub command_id: String,
+    pub account_id: String,
+    pub credential_revision: u64,
+    pub remote_account_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastRunExecutionProof {
+    pub command_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_account_key: Option<String>,
+    pub execution_node_id: String,
+    pub ordinary: bool,
+    pub head_only: bool,
+    pub succeeded: bool,
+    pub all_expected_published_and_projected: bool,
+    pub checkpoint_settled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +80,12 @@ pub struct SubscriptionRuntimeExt {
     pub committed_filters: Option<SubscriptionFilters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_filter_rebind: Option<PendingFilterRebind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_proof: Option<ActiveRunCredentialProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_proof: Option<LastRunExecutionProof>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub retained_run_proofs: std::collections::BTreeMap<String, LastRunExecutionProof>,
 }
 
 impl SubscriptionRuntimeExt {
@@ -64,6 +101,9 @@ impl SubscriptionRuntimeExt {
             head_only: false,
             committed_filters: None,
             pending_filter_rebind: None,
+            active_run_proof: None,
+            last_run_proof: None,
+            retained_run_proofs: std::collections::BTreeMap::new(),
         }
     }
 
@@ -97,8 +137,51 @@ impl SubscriptionRuntimeExt {
                 return Err(Error::Schema);
             }
         }
+        if let Some(active) = &self.active_run_proof {
+            uuid(&active.command_id)?;
+            uuid(&active.account_id)?;
+            if active.credential_revision == 0 {
+                return Err(Error::Schema);
+            }
+            text(&active.remote_account_key, 1024)?;
+        }
+        if let Some(last) = &self.last_run_proof {
+            validate_run_proof(last)?;
+        }
+        if self.retained_run_proofs.len() > MAX_RETAINED_RUN_PROOFS {
+            return Err(Error::Schema);
+        }
+        for (cmd, proof) in &self.retained_run_proofs {
+            if *cmd != proof.command_id {
+                return Err(Error::Schema);
+            }
+            validate_run_proof(proof)?;
+        }
         Ok(())
     }
+
+    pub(crate) fn proof_for_command(&self, command_id: &str) -> Option<&LastRunExecutionProof> {
+        self.retained_run_proofs.get(command_id).or_else(|| {
+            self.last_run_proof
+                .as_ref()
+                .filter(|p| p.command_id == command_id)
+        })
+    }
+}
+
+fn validate_run_proof(last: &LastRunExecutionProof) -> Result<()> {
+    uuid(&last.command_id)?;
+    if let Some(account_id) = &last.account_id {
+        uuid(account_id)?;
+    }
+    if last.credential_revision == Some(0) {
+        return Err(Error::Schema);
+    }
+    if let Some(remote) = &last.remote_account_key {
+        text(remote, 1024)?;
+    }
+    node_id(&last.execution_node_id)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,8 +260,22 @@ pub enum AutoCancelState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AutoCancelTermsSummary {
+    pub label: String,
+    pub effect: trove_integration_protocol::CancellationEffect,
+    pub provider_revision_hex: String,
+    pub renews_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expires_at_is_charge_time: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InventoryAutoCancelReservation {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_id: String,
     pub account_id: String,
     pub provider_id: String,
     pub remote_account_key: String,
@@ -187,22 +284,101 @@ pub struct InventoryAutoCancelReservation {
     pub billing_cycle_at_ms: i64,
     pub credential_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_key: Option<trove_integration_protocol::MembershipKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_config_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_execution_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation_effect: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_summary: Option<AutoCancelTermsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anti_renewal_priority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_last_progress_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_last_progress_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_command_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_preview_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_outcome: Option<String>,
     pub state: AutoCancelState,
+}
+
+impl Default for InventoryAutoCancelReservation {
+    fn default() -> Self {
+        Self {
+            version: EXT_VERSION,
+            workspace_id: String::new(),
+            account_id: String::new(),
+            provider_id: String::new(),
+            remote_account_key: String::new(),
+            target_key: String::new(),
+            plan_key: String::new(),
+            billing_cycle_at_ms: 0,
+            credential_revision: 0,
+            account_revision: None,
+            collection: None,
+            membership_key: None,
+            route: None,
+            subscription_item_id: None,
+            expected_config_revision: None,
+            frozen_execution_node_id: None,
+            cancellation_effect: None,
+            terms_summary: None,
+            reason_id: None,
+            anti_renewal_priority: false,
+            pull_started_at_ms: None,
+            pull_last_progress_at_ms: None,
+            pull_last_progress_signature: None,
+            pull_command_ids: Vec::new(),
+            pull_settled: false,
+            pull_finished_at_ms: None,
+            review_preview_id: None,
+            confirm_command_id: None,
+            alert: None,
+            incomplete_items: Vec::new(),
+            revoked_reason: None,
+            verified_outcome: None,
+            state: AutoCancelState::Scheduled,
+        }
+    }
 }
 
 impl InventoryAutoCancelReservation {
     pub fn validate(&self) -> Result<()> {
         if self.version != EXT_VERSION {
             return Err(Error::Schema);
+        }
+        if !self.workspace_id.is_empty() {
+            text(&self.workspace_id, 256)?;
         }
         uuid(&self.account_id)?;
         text(&self.provider_id, 128)?;
@@ -212,20 +388,227 @@ impl InventoryAutoCancelReservation {
         if self.billing_cycle_at_ms <= 0 || self.credential_revision == 0 {
             return Err(Error::Schema);
         }
+        if self.account_revision == Some(0) {
+            return Err(Error::Schema);
+        }
+        if let Some(collection) = &self.collection {
+            crate::account_inventory::collection_id(collection)?;
+        }
+        if let Some(key) = &self.membership_key {
+            if key.target.key != self.target_key || key.plan.key != self.plan_key {
+                return Err(Error::Schema);
+            }
+        }
         if let Some(item_id) = &self.subscription_item_id {
             uuid(item_id)?;
         }
         if self.expected_config_revision == Some(0) {
             return Err(Error::Schema);
         }
+        if let Some(node) = &self.frozen_execution_node_id {
+            node_id(node)?;
+        }
         if let Some(effect) = &self.cancellation_effect {
             text(effect, 64)?;
+        }
+        if let Some(summary) = &self.terms_summary {
+            text(&summary.label, 512)?;
+            trove_integration_protocol::Digest::from_hex(&summary.provider_revision_hex)
+                .map_err(|_| Error::Schema)?;
+            if summary.expires_at_is_charge_time && summary.expires_at_ms.is_none() {
+                return Err(Error::Schema);
+            }
         }
         if let Some(reason) = &self.reason_id {
             text(reason, 128)?;
         }
+        if self.pull_command_ids.len() > 256 {
+            return Err(Error::Schema);
+        }
+        for cmd in &self.pull_command_ids {
+            uuid(cmd)?;
+        }
+        if self.pull_finished_at_ms.is_some_and(|ms| ms <= 0) {
+            return Err(Error::Schema);
+        }
+        if let Some(preview_id) = &self.review_preview_id {
+            uuid(preview_id)?;
+        }
         if let Some(command_id) = &self.confirm_command_id {
             uuid(command_id)?;
+        }
+        if let Some(alert) = &self.alert {
+            text(alert, 512)?;
+        }
+        if self.incomplete_items.len() > 256 {
+            return Err(Error::Schema);
+        }
+        for item in &self.incomplete_items {
+            text(item, 1024)?;
+        }
+        if let Some(reason) = &self.revoked_reason {
+            text(reason, 256)?;
+        }
+        if let Some(outcome) = &self.verified_outcome {
+            text(outcome, 64)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutoCancelCommandReceipt {
+    pub version: u32,
+    pub command_id: String,
+    pub fingerprint_hex: String,
+    pub receipt: InventoryAutoCancelReservation,
+}
+
+impl AutoCancelCommandReceipt {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        uuid(&self.command_id)?;
+        trove_integration_protocol::Digest::from_hex(&self.fingerprint_hex)
+            .map_err(|_| Error::Schema)?;
+        self.receipt.validate()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PendingInventoryEffectPayload {
+    MirrorPause {
+        workspace_id: String,
+        provider_id: String,
+        account_id: String,
+        item_id: String,
+        expected_config_revision: u64,
+    },
+    AutoCancelCandidate {
+        workspace_id: String,
+        provider_id: String,
+        account_id: String,
+        collection: String,
+        membership: trove_integration_protocol::Membership,
+        billing_cycle_at_ms: i64,
+        route: RouteChoice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingInventoryEffect {
+    pub version: u32,
+    pub effect_key: String,
+    pub payload: PendingInventoryEffectPayload,
+}
+
+impl PendingInventoryEffect {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.effect_key, 128)?;
+        match &self.payload {
+            PendingInventoryEffectPayload::MirrorPause {
+                workspace_id,
+                provider_id,
+                account_id,
+                item_id,
+                expected_config_revision,
+            } => {
+                text(workspace_id, 256)?;
+                text(provider_id, 128)?;
+                uuid(account_id)?;
+                uuid(item_id)?;
+                if *expected_config_revision == 0 {
+                    return Err(Error::Schema);
+                }
+            }
+            PendingInventoryEffectPayload::AutoCancelCandidate {
+                workspace_id,
+                provider_id,
+                account_id,
+                collection,
+                membership,
+                billing_cycle_at_ms,
+                route,
+                reason_id,
+            } => {
+                text(workspace_id, 256)?;
+                text(provider_id, 128)?;
+                uuid(account_id)?;
+                crate::account_inventory::collection_id(collection)?;
+                text(&membership.key.target.key, 2048)?;
+                text(&membership.key.plan.key, 2048)?;
+                if *billing_cycle_at_ms <= 0 || route.selection.is_none() {
+                    return Err(Error::Schema);
+                }
+                if let Some(reason) = reason_id {
+                    text(reason, 128)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn provider_id(&self) -> &str {
+        match &self.payload {
+            PendingInventoryEffectPayload::MirrorPause { provider_id, .. }
+            | PendingInventoryEffectPayload::AutoCancelCandidate { provider_id, .. } => provider_id,
+        }
+    }
+
+    pub(crate) fn account_id(&self) -> &str {
+        match &self.payload {
+            PendingInventoryEffectPayload::MirrorPause { account_id, .. }
+            | PendingInventoryEffectPayload::AutoCancelCandidate { account_id, .. } => account_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountIdentityState {
+    pub version: u32,
+    pub account_id: String,
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_remote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatched_credential_revision: Option<u64>,
+    #[serde(default)]
+    pub wake_credential_revision: u64,
+}
+
+impl AccountIdentityState {
+    pub(crate) fn empty(account_id: &str, provider_id: &str) -> Self {
+        Self {
+            version: EXT_VERSION,
+            account_id: account_id.into(),
+            provider_id: provider_id.into(),
+            bound_remote_id: None,
+            mismatched_credential_revision: None,
+            wake_credential_revision: 0,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        uuid(&self.account_id)?;
+        text(&self.provider_id, 128)?;
+        if let Some(remote) = &self.bound_remote_id {
+            text(remote, 1024)?;
+        }
+        if self.mismatched_credential_revision == Some(0) {
+            return Err(Error::Schema);
         }
         Ok(())
     }
@@ -237,6 +620,9 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
         KIND_SUBSCRIPTION_RUNTIME_EXT
             | KIND_INVENTORY_ASSOCIATION_META
             | KIND_INVENTORY_AUTO_CANCEL
+            | KIND_INVENTORY_AUTO_CANCEL_CMD
+            | KIND_INVENTORY_PENDING_EFFECT
+            | KIND_ACCOUNT_IDENTITY_STATE
     )
 }
 
@@ -529,6 +915,135 @@ pub(crate) async fn find_verified_author_username_in(
     Ok(None)
 }
 
+pub(crate) async fn find_valid_association_for_target_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    provider_id: &str,
+    account_id: &str,
+    collection: Option<&str>,
+    target_key: &str,
+) -> Result<Option<InventoryAssociationMeta>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_INVENTORY_ASSOCIATION_META))
+        .filter(rows::Column::Workspace.eq(workspace_id))
+        .filter(rows::Column::Provider.eq(provider_id))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    for row in rows {
+        let meta: InventoryAssociationMeta = decode_ext(&row.payload)?;
+        meta.validate()?;
+        if meta.account_id == account_id
+            && meta.target_key == target_key
+            && !meta.conflict
+            && collection.is_none_or(|expected| meta.collection == expected)
+        {
+            return Ok(Some(meta));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn list_valid_associations_for_target_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    provider_id: &str,
+    account_id: &str,
+    target_key: &str,
+) -> Result<Vec<InventoryAssociationMeta>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_INVENTORY_ASSOCIATION_META))
+        .filter(rows::Column::Workspace.eq(workspace_id))
+        .filter(rows::Column::Provider.eq(provider_id))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let meta: InventoryAssociationMeta = decode_ext(&row.payload)?;
+        meta.validate()?;
+        if meta.account_id == account_id && meta.target_key == target_key && !meta.conflict {
+            out.push(meta);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn has_other_valid_association_for_item_in(
+    db: &impl ConnectionTrait,
+    workspace_id: &str,
+    provider_id: &str,
+    item_id: &str,
+    excluding: Option<(&str, &str, &str)>,
+) -> Result<bool> {
+    use crate::account_inventory::schema::association;
+    let assoc_rows = association::Entity::find()
+        .filter(association::Column::WorkspaceId.eq(workspace_id))
+        .filter(association::Column::ItemId.eq(item_id))
+        .all(db)
+        .await?;
+    for assoc in assoc_rows {
+        if let Some((excl_account, excl_collection, excl_target)) = excluding
+            && assoc.account_id == excl_account
+            && assoc.collection == excl_collection
+            && assoc.target == excl_target
+        {
+            continue;
+        }
+        let meta = read_inventory_association_meta_in(
+            db,
+            workspace_id,
+            provider_id,
+            &assoc.account_id,
+            &assoc.collection,
+            &assoc.target,
+        )
+        .await?;
+        // A legacy association without meta or any non-conflicting meta still holds this item.
+        if meta.is_none_or(|m| !m.conflict) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) async fn list_inventory_auto_cancels_in(
+    db: &impl ConnectionTrait,
+    account_id: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<Vec<(String, InventoryAutoCancelReservation)>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_INVENTORY_AUTO_CANCEL))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let reservation: InventoryAutoCancelReservation = decode_ext(&row.payload)?;
+        reservation.validate()?;
+        let effective_ws = if reservation.workspace_id.is_empty() {
+            row.workspace.clone()
+        } else {
+            reservation.workspace_id.clone()
+        };
+        if account_id.is_none_or(|expected| reservation.account_id == expected)
+            && workspace.is_none_or(|expected| effective_ws == expected)
+        {
+            out.push((effective_ws, reservation));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn has_any_auto_cancel_for_account_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+) -> Result<bool> {
+    Ok(!list_inventory_auto_cancels_in(db, Some(account_id), None)
+        .await?
+        .is_empty())
+}
+
 pub(crate) fn inventory_auto_cancel_remote_key(
     account_id: &str,
     target_key: &str,
@@ -546,9 +1061,12 @@ pub(crate) fn inventory_auto_cancel_remote_key(
     blake3::hash(&encoded).to_hex().to_string()
 }
 
+/// Auto-cancel reservations are uniquely keyed across ALL workspaces by
+/// `(account_id, target_key, plan_key, billing_cycle_at_ms)`, storing the
+/// owning `workspace_id` inside the payload rather than the unique index key.
 pub(crate) async fn read_inventory_auto_cancel_in(
     db: &impl ConnectionTrait,
-    workspace: &str,
+    _workspace: &str,
     provider: &str,
     account_id: &str,
     target_key: &str,
@@ -557,14 +1075,8 @@ pub(crate) async fn read_inventory_auto_cancel_in(
 ) -> Result<Option<InventoryAutoCancelReservation>> {
     let remote_key =
         inventory_auto_cancel_remote_key(account_id, target_key, plan_key, billing_cycle_at_ms);
-    let value: Option<InventoryAutoCancelReservation> = read_ext_in(
-        db,
-        KIND_INVENTORY_AUTO_CANCEL,
-        workspace,
-        provider,
-        &remote_key,
-    )
-    .await?;
+    let value: Option<InventoryAutoCancelReservation> =
+        read_ext_in(db, KIND_INVENTORY_AUTO_CANCEL, "", provider, &remote_key).await?;
     if let Some(reservation) = &value {
         reservation.validate()?;
     }
@@ -573,7 +1085,7 @@ pub(crate) async fn read_inventory_auto_cancel_in(
 
 pub(crate) async fn upsert_inventory_auto_cancel_in(
     tx: &DatabaseTransaction,
-    workspace: &str,
+    _workspace: &str,
     reservation: &InventoryAutoCancelReservation,
 ) -> Result<()> {
     reservation.validate()?;
@@ -586,7 +1098,7 @@ pub(crate) async fn upsert_inventory_auto_cancel_in(
     upsert_ext_in(
         tx,
         KIND_INVENTORY_AUTO_CANCEL,
-        workspace,
+        "",
         &reservation.provider_id,
         &remote_key,
         reservation,
@@ -596,7 +1108,7 @@ pub(crate) async fn upsert_inventory_auto_cancel_in(
 
 pub(crate) async fn delete_inventory_auto_cancel_in(
     tx: &DatabaseTransaction,
-    workspace: &str,
+    _workspace: &str,
     provider: &str,
     account_id: &str,
     target_key: &str,
@@ -605,14 +1117,186 @@ pub(crate) async fn delete_inventory_auto_cancel_in(
 ) -> Result<()> {
     let remote_key =
         inventory_auto_cancel_remote_key(account_id, target_key, plan_key, billing_cycle_at_ms);
-    delete_ext_in(
+    delete_ext_in(tx, KIND_INVENTORY_AUTO_CANCEL, "", provider, &remote_key).await
+}
+
+pub(crate) async fn read_auto_cancel_cmd_in(
+    db: &impl ConnectionTrait,
+    command_id: &str,
+) -> Result<Option<AutoCancelCommandReceipt>> {
+    let value: Option<AutoCancelCommandReceipt> =
+        read_ext_in(db, KIND_INVENTORY_AUTO_CANCEL_CMD, "", "", command_id).await?;
+    if let Some(rec) = &value {
+        rec.validate()?;
+    }
+    Ok(value)
+}
+
+pub(crate) async fn upsert_auto_cancel_cmd_in(
+    tx: &DatabaseTransaction,
+    receipt: &AutoCancelCommandReceipt,
+) -> Result<()> {
+    receipt.validate()?;
+    upsert_ext_in(
         tx,
-        KIND_INVENTORY_AUTO_CANCEL,
-        workspace,
-        provider,
-        &remote_key,
+        KIND_INVENTORY_AUTO_CANCEL_CMD,
+        "",
+        "",
+        &receipt.command_id,
+        receipt,
     )
     .await
+}
+
+pub(crate) fn pending_mirror_pause_key(
+    workspace_id: &str,
+    item_id: &str,
+    expected_config_revision: u64,
+) -> String {
+    let encoded = serde_json::to_vec(&(
+        "pending-mirror-pause.v1",
+        workspace_id,
+        item_id,
+        expected_config_revision,
+    ))
+    .expect("mirror pause key");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+pub(crate) fn pending_auto_cancel_candidate_key(
+    account_id: &str,
+    target_key: &str,
+    plan_key: &str,
+    billing_cycle_at_ms: i64,
+) -> String {
+    let encoded = serde_json::to_vec(&(
+        "pending-auto-cancel-candidate.v1",
+        account_id,
+        target_key,
+        plan_key,
+        billing_cycle_at_ms,
+    ))
+    .expect("auto cancel candidate key");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+pub(crate) async fn upsert_pending_effect_in(
+    tx: &DatabaseTransaction,
+    effect: &PendingInventoryEffect,
+) -> Result<()> {
+    effect.validate()?;
+    upsert_ext_in(
+        tx,
+        KIND_INVENTORY_PENDING_EFFECT,
+        "",
+        effect.provider_id(),
+        &effect.effect_key,
+        effect,
+    )
+    .await
+}
+
+pub(crate) async fn delete_pending_effect_in(
+    tx: &DatabaseTransaction,
+    provider_id: &str,
+    effect_key: &str,
+) -> Result<()> {
+    delete_ext_in(
+        tx,
+        KIND_INVENTORY_PENDING_EFFECT,
+        "",
+        provider_id,
+        effect_key,
+    )
+    .await
+}
+
+pub(crate) async fn list_pending_effects_in(
+    db: &impl ConnectionTrait,
+    account_id: Option<&str>,
+) -> Result<Vec<PendingInventoryEffect>> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_INVENTORY_PENDING_EFFECT))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let effect: PendingInventoryEffect = decode_ext(&row.payload)?;
+        effect.validate()?;
+        if account_id.is_none_or(|expected| effect.account_id() == expected) {
+            out.push(effect);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn has_any_pending_effect_for_account_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+) -> Result<bool> {
+    Ok(!list_pending_effects_in(db, Some(account_id))
+        .await?
+        .is_empty())
+}
+
+pub(crate) async fn read_account_identity_state_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+) -> Result<Option<AccountIdentityState>> {
+    let value: Option<AccountIdentityState> =
+        read_ext_in(db, KIND_ACCOUNT_IDENTITY_STATE, "", "", account_id).await?;
+    if let Some(state) = &value {
+        state.validate()?;
+    }
+    Ok(value)
+}
+
+pub(crate) async fn upsert_account_identity_state_in(
+    tx: &DatabaseTransaction,
+    state: &AccountIdentityState,
+) -> Result<()> {
+    state.validate()?;
+    upsert_ext_in(
+        tx,
+        KIND_ACCOUNT_IDENTITY_STATE,
+        "",
+        "",
+        &state.account_id,
+        state,
+    )
+    .await
+}
+
+pub(crate) async fn has_any_subscription_ext_proof_for_account_in(
+    db: &impl ConnectionTrait,
+    account_id: &str,
+) -> Result<bool> {
+    let rows = rows::Entity::find()
+        .filter(rows::Column::Kind.eq(KIND_SUBSCRIPTION_RUNTIME_EXT))
+        .order_by_asc(rows::Column::Id)
+        .all(db)
+        .await?;
+    for row in rows {
+        let ext: SubscriptionRuntimeExt = decode_ext(&row.payload)?;
+        ext.validate()?;
+        if ext
+            .active_run_proof
+            .as_ref()
+            .is_some_and(|p| p.account_id == account_id)
+            || ext
+                .last_run_proof
+                .as_ref()
+                .is_some_and(|p| p.account_id.as_deref() == Some(account_id))
+            || ext
+                .retained_run_proofs
+                .values()
+                .any(|p| p.account_id.as_deref() == Some(account_id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl ManagementStore {
@@ -759,7 +1443,43 @@ pub(super) async fn validate_offline_row(
                 &reservation.plan_key,
                 reservation.billing_cycle_at_ms,
             );
-            if reservation.provider_id != row.provider || expected_remote != row.remote_key {
+            if !row.workspace.is_empty()
+                || reservation.provider_id != row.provider
+                || expected_remote != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_INVENTORY_AUTO_CANCEL_CMD => {
+            let receipt: AutoCancelCommandReceipt = decode_ext(&row.payload)?;
+            receipt.validate()?;
+            if !row.workspace.is_empty()
+                || !row.provider.is_empty()
+                || receipt.command_id != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_INVENTORY_PENDING_EFFECT => {
+            let effect: PendingInventoryEffect = decode_ext(&row.payload)?;
+            effect.validate()?;
+            if !row.workspace.is_empty()
+                || effect.provider_id() != row.provider
+                || effect.effect_key != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_ACCOUNT_IDENTITY_STATE => {
+            let state: AccountIdentityState = decode_ext(&row.payload)?;
+            state.validate()?;
+            if !row.workspace.is_empty()
+                || !row.provider.is_empty()
+                || state.account_id != row.remote_key
+            {
                 return Err(Error::Schema);
             }
             Ok(())

@@ -35,16 +35,29 @@ impl ManagementStore {
 
     /// Refresh only authentication fields for the explicitly selected Account.
     /// Account, node and both revisions are checked under the original lock.
+    #[cfg(test)]
     pub(crate) async fn refresh_browser_credential(
         &self,
         request: &RefreshBrowserCredentialRequest,
         declaration: &ValidatedDeclaration,
         refresh: &CredentialRefresh,
     ) -> Result<CredentialStatus> {
+        self.refresh_browser_credential_with_wake(request, declaration, refresh, true)
+            .await
+    }
+
+    pub(crate) async fn refresh_browser_credential_with_wake(
+        &self,
+        request: &RefreshBrowserCredentialRequest,
+        declaration: &ValidatedDeclaration,
+        refresh: &CredentialRefresh,
+        wake_inventory: bool,
+    ) -> Result<CredentialStatus> {
         uuid(&request.account_id)?;
         validate::node_id(&request.expected_node_id)?;
         let provider = declaration.provider();
         refresh.validate(trove_browser_contract::unix_ms()?)?;
+        let now = self.now_ms();
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -93,13 +106,26 @@ impl ManagementStore {
                 },
             )
             .await?;
+            let mut woke = false;
+            if wake_inventory && receipt.changed && receipt.phase == PrivatePhase::Ready {
+                woke = self
+                    .wake_account_inventory_rules_in(&tx, &request.account_id, now)
+                    .await?;
+            }
             Ok((
-                self.credential_state_in(&tx, &request.account_id).await?,
+                (
+                    self.credential_state_in(&tx, &request.account_id).await?,
+                    woke,
+                ),
                 receipt.changed,
             ))
         }
         .await;
-        self.finish_private(tx, result).await
+        let (status, woke) = self.finish_private(tx, result).await?;
+        if woke {
+            self.inventory_wake.notify_one();
+        }
+        Ok(status)
     }
 }
 

@@ -75,6 +75,7 @@ fn membership(plan: &str, paid: Option<bool>) -> p::InventoryObservation {
             renews: Some(true),
             renews_at_ms: Some(2_100_000_000_000),
             expires_at_ms: None,
+            expires_at_is_charge_time: false,
             state: p::MembershipState::Active,
         },
     }

@@ -503,6 +503,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
         reason_id: Some("completed".into()),
         confirm_command_id: None,
         state: AutoCancelState::Scheduled,
+        ..Default::default()
     };
     host.management
         .store
@@ -543,6 +544,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
         )
         .config,
         pull: None,
+        auto_cancel: None,
     };
     host.management
         .store
@@ -1368,6 +1370,7 @@ async fn inventory_display_name_author_username_ownership_and_cross_account_conf
                 renews: Some(true),
                 renews_at_ms: Some(utc_ms("2027-02-01T00:00:00Z")),
                 expires_at_ms: None,
+                expires_at_is_charge_time: false,
                 state: p::MembershipState::Active,
             },
         }
@@ -1400,6 +1403,7 @@ async fn inventory_display_name_author_username_ownership_and_cross_account_conf
                 exclude_targets: BTreeSet::new(),
                 subscription: alice_cfg.clone(),
                 pull: None,
+                auto_cancel: None,
             },
         )
         .await
@@ -1534,6 +1538,7 @@ async fn inventory_display_name_author_username_ownership_and_cross_account_conf
                         ..Default::default()
                     },
                 }),
+                auto_cancel: None,
             },
         )
         .await
@@ -2391,6 +2396,7 @@ fn make_membership_obs(
             renews: Some(true),
             renews_at_ms: Some(utc_ms("2027-02-01T00:00:00Z")),
             expires_at_ms: None,
+            expires_at_is_charge_time: false,
             state: p::MembershipState::Active,
         },
     }
@@ -2468,6 +2474,7 @@ async fn inventory_refresh_rechecks_existing_and_legacy_v17_associations_against
                         ..Default::default()
                     },
                 }),
+                auto_cancel: None,
             },
         )
         .await
@@ -2732,6 +2739,7 @@ async fn inventory_anonymous_existing_subscription_triggers_account_conflict() {
                         ..Default::default()
                     },
                 }),
+                auto_cancel: None,
             },
         )
         .await
@@ -3226,6 +3234,9 @@ async fn initial_window_edit_recovery_on_replay_and_direct_admission() {
         head_only: true,
         committed_filters: None,
         pending_filter_rebind: None,
+        active_run_proof: None,
+        last_run_proof: None,
+        retained_run_proofs: BTreeMap::new(),
     };
 
     // 3a. Replaying the exact update_subscription command clears the stale head_only ext!
@@ -3397,6 +3408,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                 exclude_targets: BTreeSet::new(),
                 subscription: alice_cfg.clone(),
                 pull: None,
+                auto_cancel: None,
             },
         )
         .await
@@ -3502,6 +3514,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
                 exclude_targets: BTreeSet::new(),
                 subscription: bob_cfg,
                 pull: None,
+                auto_cancel: None,
             },
         )
         .await
@@ -3765,6 +3778,7 @@ async fn inventory_auto_cancel_keys_distinct_targets_sharing_plan_and_cycle() {
         reason_id: Some("completed".into()),
         confirm_command_id: None,
         state: AutoCancelState::Scheduled,
+        ..Default::default()
     };
     let mut r2 = r1.clone();
     r2.target_key = "creator/11".into();

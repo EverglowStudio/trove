@@ -75,6 +75,12 @@ impl Descriptor {
             .find(|spec| spec.capability() == capability)
             .ok_or(Error::Unsupported("capability"))
     }
+    pub fn supports_whoami(&self) -> bool {
+        matches!(
+            self.capability(Capability::AccountInventory),
+            Ok(CapabilitySpec::AccountInventory { whoami: true, .. })
+        )
+    }
     pub fn validate(&self) -> Result<()> {
         crate::codec::version(self.version)?;
         provider(&self.provider)?;

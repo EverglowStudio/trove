@@ -1,0 +1,32 @@
+# Optional hardware media overlay for compose.yaml.
+# Usage:
+#   docker compose --env-file releases/r1.env -f compose.yaml -f compose.media.yaml up -d
+#
+# Never enables privileged mode. Passes only the explicit DRI render node and minimal
+# render group membership while keeping the root filesystem read-only.
+services:
+  nas:
+    image: ${NAS_MEDIA_IMAGE:?immutable Trove nas-media image required}
+    user: "${TROVE_UID:-10001}:${TROVE_GID:-10001}"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    group_add:
+      - "${RENDER_GID:-105}"
+    devices:
+      - "${DRI_RENDER_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    environment:
+      LIBVA_DRIVER_NAME: "${LIBVA_DRIVER_NAME:-iHD}"
+    volumes:
+      - type: bind
+        source: ${VIDEO_TOOLS_CONFIG:?operator video_tools.json required}
+        target: /config/video_tools.json
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "run"
+      - "--video-tools-config"
+      - "/config/video_tools.json"

@@ -159,7 +159,7 @@ impl ManagementStore {
             }
             review.confirm = Some((command_id, fingerprint));
             review.receipt.state = CancellationState::PendingVerification;
-            review.receipt.confirmed_at_ms = Some(crate::external::facts::now_ms()?);
+            review.receipt.confirmed_at_ms = Some(self.now_ms());
             save_review(&tx, row, &review, true).await?;
             Ok((review, true))
         }
@@ -208,7 +208,12 @@ impl ManagementStore {
                         }
                         p::CancellationVerification::Pending => return Ok(review.receipt),
                     }
-                    Box::pin(super::reconcile::update_verified_membership(&tx, &review)).await?;
+                    Box::pin(super::reconcile::update_verified_membership(
+                        &tx,
+                        &review,
+                        self.now_ms(),
+                    ))
+                    .await?;
                     true
                 }
             };
@@ -244,7 +249,7 @@ pub(super) async fn verify_access(
     Ok(())
 }
 
-fn membership_id(review: &BillingReview) -> Result<String> {
+pub(super) fn membership_id(review: &BillingReview) -> Result<String> {
     Ok(p::digest(&(
         "trove.account-membership.v1",
         review.access.account.id,
@@ -255,15 +260,13 @@ fn membership_id(review: &BillingReview) -> Result<String> {
     .to_hex())
 }
 
-fn billing_model(row: &cancellation::Model) -> Result<BillingReview> {
+pub(super) fn billing_model(row: &cancellation::Model) -> Result<BillingReview> {
     let review: BillingReview = decode(&row.payload)?;
     let state_valid = match review.receipt.state {
         CancellationState::Reviewed => !row.fenced && review.confirm.is_none(),
         CancellationState::TermsChanged => !row.fenced,
-        CancellationState::PendingVerification | CancellationState::Ended => {
-            row.fenced && review.confirm.is_some()
-        }
-        CancellationState::RenewalOff => review.confirm.is_some(),
+        CancellationState::PendingVerification => row.fenced && review.confirm.is_some(),
+        CancellationState::RenewalOff | CancellationState::Ended => review.confirm.is_some(),
     };
     if row.id != review.receipt.preview_id.to_string()
         || row.member != membership_id(&review)?
@@ -315,19 +318,38 @@ pub(super) async fn release_renewed_memberships(
         .await?;
     for row in rows {
         let review = billing_model(&row)?;
-        if review.receipt.state != CancellationState::RenewalOff
-            || review.receipt.account_id.to_string() != account.id
+        if !matches!(
+            review.receipt.state,
+            CancellationState::RenewalOff | CancellationState::Ended
+        ) || review.receipt.account_id.to_string() != account.id
             || review.access.provider.provider_id != account.provider
             || review.access.remote_account.key != account.remote_id
         {
             continue;
         }
+        let prior_cycle = review.receipt.terms.membership.billing_charge_at_ms();
         let identity = p::InventoryObservation::Membership {
             membership: review.receipt.terms.membership,
         }
         .identity()?
         .to_hex();
-        if observations.get(&identity).is_some_and(renews) {
+        // Both RenewalOff (KeepAccessUntilExpiry) and Ended (EndAccessImmediately) fences
+        // remain closed for the SAME billing cycle; release ONLY on evidence of a strictly
+        // later billing cycle (or when prior review carried no charge timestamp).
+        let release = match observations.get(&identity) {
+            Some(p::InventoryObservation::Membership { membership })
+                if membership.state == p::MembershipState::Active
+                    && membership.renews == Some(true) =>
+            {
+                match (prior_cycle, membership.billing_charge_at_ms()) {
+                    (Some(old_cycle), Some(new_cycle)) => new_cycle > old_cycle,
+                    (None, Some(_)) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if release {
             retire_open_reviews(tx, &row.member).await?;
             let mut update = row.into_active_model();
             update.fenced = Set(false);
@@ -337,7 +359,7 @@ pub(super) async fn release_renewed_memberships(
     Ok(())
 }
 
-async fn save_review(
+pub(super) async fn save_review(
     tx: &DatabaseTransaction,
     row: cancellation::Model,
     review: &BillingReview,
@@ -351,7 +373,7 @@ async fn save_review(
     Ok(())
 }
 
-async fn active_fence(tx: &DatabaseTransaction, member: &str) -> Result<bool> {
+pub(super) async fn active_fence(tx: &DatabaseTransaction, member: &str) -> Result<bool> {
     Ok(cancellation::Entity::find()
         .filter(cancellation::Column::Member.eq(member))
         .filter(cancellation::Column::Fenced.eq(true))

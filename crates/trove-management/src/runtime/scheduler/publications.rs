@@ -190,11 +190,10 @@ pub(super) async fn settle(
     let completed = job.state == JobState::Completed;
     if completed {
         result.checkpoint = job.candidate_checkpoint.clone();
-        if retry.is_empty() {
-            return Ok(result);
-        }
     }
     let key = &job.request.key;
+    let pending_empty = completed && jobs.pending_projections(key, "", 1).await?.is_empty();
+    let mut all_expected_published_and_projected = pending_empty;
     // A cursor only resumes discovery. Only the provider's root boundary can cover a hole.
     let root_file_parent = if !completed
         && ordinary
@@ -225,11 +224,15 @@ pub(super) async fn settle(
             }
             covered &= target.parent_item_id == root_file_parent;
             if target.excluded || (target.projected && target.publication.is_some()) {
+                if target.failure.is_some() {
+                    all_expected_published_and_projected = false;
+                }
                 if retry.contains(&target.source.id) {
                     result.fulfilled.insert(target.source.id);
                 }
                 continue;
             }
+            all_expected_published_and_projected = false;
             if target.failure.is_some() {
                 result.failed.insert(target.source.id);
             }
@@ -259,6 +262,7 @@ pub(super) async fn settle(
             break;
         }
     }
+    result.all_expected_published_and_projected = all_expected_published_and_projected;
     if covered {
         result.checkpoint = earliest.map(|first| first.checkpoint);
     }

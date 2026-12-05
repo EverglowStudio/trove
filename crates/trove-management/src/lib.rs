@@ -66,11 +66,14 @@ pub use store::ManagementStore;
 
 #[cfg(unix)]
 pub use store::records::{
-    AutoCancelState, InventoryAssociationMeta, InventoryAssociationOwnership,
-    InventoryAutoCancelReservation, KIND_INVENTORY_ASSOCIATION_META, KIND_INVENTORY_AUTO_CANCEL,
-    KIND_SUBSCRIPTION_RUNTIME_EXT, PendingFilterRebind, SubscriptionRuntimeExt,
+    ActiveRunCredentialProof, AutoCancelState, AutoCancelTermsSummary, InventoryAssociationMeta,
+    InventoryAssociationOwnership, InventoryAutoCancelReservation, KIND_INVENTORY_ASSOCIATION_META,
+    KIND_INVENTORY_AUTO_CANCEL, KIND_SUBSCRIPTION_RUNTIME_EXT, LastRunExecutionProof,
+    PendingFilterRebind, SubscriptionRuntimeExt,
 };
 #[cfg(unix)]
 pub use store::subscriptions::{PullSubscriptionAssignment, SubscriptionDigestRow};
 #[cfg(all(test, unix))]
 mod w2s_contracts;
+#[cfg(all(test, unix))]
+mod w3a_contracts;

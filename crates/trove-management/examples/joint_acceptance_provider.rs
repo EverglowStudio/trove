@@ -108,6 +108,7 @@ impl Integration for Fixture {
                     mode: p::InventoryMode::Remote,
                 }],
                 cancellation: false,
+                whoami: false,
             }],
         }
     }

@@ -161,3 +161,73 @@ cat "$operator_dir/cursor"
 printf '{"kind":"get_run","run_id":"%s"}\n' "$run_id" |
   docker exec -i "$nas" trove --socket /volume/library/management.sock maintenance --stdin
 ```
+
+### Optional hardware media variant (`nas-media`)
+
+The default `Dockerfile` remains minimal (`debian:bookworm-slim`, zero `ffmpeg`)
+and `compose.yaml` stays unchanged for nodes that do not perform host video
+derivation. On NAS hardware with Intel Quick Sync / VA-API (for example 13th
+Gen Raptor Lake `i3-1315U`), build the optional `Dockerfile.media` image
+(`debian:trixie-slim` with `intel-media-va-driver-non-free`, `libvpl2`,
+`vainfo`, and VA-API/QSV-capable `ffmpeg`/`ffprobe`, running as non-root user
+`trove` compatible with `--group-add render`):
+
+```sh
+docker build --platform linux/amd64 -f Dockerfile.media \
+  --build-arg TROVE_REVISION="$revision" \
+  --build-arg RENDER_GID="$(stat -c '%g' /dev/dri/renderD128)" \
+  --label io.frain.trove.nas.managed=true \
+  --label io.frain.trove.nas.revision="$revision" \
+  --iidfile id.media .
+```
+
+Place `trove-nas`, `trove`, `weft-media-derive`, and `healthcheck` in the build
+context. Before enabling hardware media derivation on a node, probe the host
+render node inside a disposable read-only container without `privileged`:
+
+```sh
+docker run --rm --read-only --security-opt no-new-privileges:true \
+  --device /dev/dri/renderD128:/dev/dri/renderD128 \
+  --group-add "$(stat -c '%g' /dev/dri/renderD128)" \
+  --entrypoint /usr/bin/vainfo "$NAS_MEDIA_IMAGE" --display drm --device /dev/dri/renderD128
+```
+
+Layer `compose.media.yaml` on top of `compose.yaml` with `NAS_MEDIA_IMAGE`,
+`RENDER_GID`, `TROVE_UID`/`TROVE_GID` (defaults `10001:10001` matching
+`Dockerfile.media`'s `trove` user), optional `DRI_RENDER_DEVICE` (defaults to
+`/dev/dri/renderD128`), and an owner-only `VIDEO_TOOLS_CONFIG` file (see
+`video_tools.media.example.json`, setting `video_hwaccel.backend` to `"vaapi"`
+or `"qsv"` with `"device": "/dev/dri/renderD128"`):
+
+```sh
+docker compose --env-file releases/r1.env \
+  -f compose.yaml -f compose.media.yaml up -d
+```
+
+Because `Dockerfile.media` runs `trove-nas` as non-root (`TROVE_UID:TROVE_GID`)
+while keeping private modes (`0700` directories, `0600` config/secret files,
+`0500` companion workers), bind-mounted NAS trees (`$VOLUME_ROOT`,
+`$CONFIG_ROOT` excluding `pg-password`, `$PLUGIN_ROOT`, `$INPUT_ROOT`, and
+`$VIDEO_TOOLS_CONFIG`) must be owned by `TROVE_UID:TROVE_GID`, while `$PG_ROOT`
+and `$CONFIG_ROOT/pg-password` remain exclusively owned by PostgreSQL's
+`postgres` UID (`0700`/`0600`). When deploying via `./deploy`, non-root NAS
+images are detected automatically (or overridden via `nas_uid`/`nas_gid` in the
+release request), preserving private modes and separate PostgreSQL ownership.
+When invoking `docker compose` manually, provision ownership explicitly before
+starting:
+
+```sh
+chown -R "$TROVE_UID:$TROVE_GID" "$VOLUME_ROOT" "$PLUGIN_ROOT" "$INPUT_ROOT"
+chown "$TROVE_UID:$TROVE_GID" "$CONFIG_ROOT" "$VIDEO_TOOLS_CONFIG" \
+  "$CONFIG_ROOT"/{nas.json,database-url,library.token,management.token,tls.crt,tls.key}
+chmod 0700 "$VOLUME_ROOT" "$CONFIG_ROOT" "$PLUGIN_ROOT" "$INPUT_ROOT"
+chmod 0600 "$VIDEO_TOOLS_CONFIG" \
+  "$CONFIG_ROOT"/{nas.json,database-url,library.token,management.token,tls.crt,tls.key}
+# Keep PostgreSQL data and password file owned exclusively by the postgres UID:
+chown "$PG_UID" "$PG_ROOT" "$CONFIG_ROOT/pg-password"
+chmod 0700 "$PG_ROOT" && chmod 0600 "$CONFIG_ROOT/pg-password"
+```
+
+Hardware acceleration is strictly opt-in and fail-closed: nodes without a render
+device must not mount `/dev/dri/renderD128` or configure `"vaapi"`/`"qsv"`, and
+lossless remux never uses hardware decode verification.

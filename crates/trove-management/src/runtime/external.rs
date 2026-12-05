@@ -1,4 +1,5 @@
 //! Capability-neutral work inside the original Management admission and owner.
+mod auto_cancel;
 mod inventory;
 mod publication;
 mod query;

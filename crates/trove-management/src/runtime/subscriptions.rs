@@ -133,7 +133,7 @@ impl Management {
     ) -> Result<SubscriptionEntry> {
         let state = self
             .store
-            .observe_subscription(workspace, &item, scheduler::now_ms())
+            .observe_subscription(workspace, &item, self.store.now_ms())
             .await?;
         entry(workspace, item, Some(runtime_wire(&state)?))
     }
@@ -151,7 +151,7 @@ impl Management {
         let workspace = library.space().workspace_id;
         let state = self
             .store
-            .observe_subscription(&workspace, &current, scheduler::now_ms())
+            .observe_subscription(&workspace, &current, self.store.now_ms())
             .await?;
         entry(&workspace, receipt, Some(runtime_wire(&state)?))
     }
@@ -288,7 +288,7 @@ impl Management {
         }
         let state = self
             .store
-            .observe_subscription(&key.workspace_id, &current, scheduler::now_ms())
+            .observe_subscription(&key.workspace_id, &current, self.store.now_ms())
             .await?;
         let ext = self
             .store
@@ -681,12 +681,11 @@ impl Management {
                 "discovery preview requires the publishing node",
             ));
         }
+        let now = self.store.now_ms();
         self.store
-            .observe_subscription(&key.workspace_id, &item, scheduler::now_ms())
+            .observe_subscription(&key.workspace_id, &item, now)
             .await?;
-        self.store
-            .put_backfill(&key, r, scheduler::now_ms())
-            .await?;
+        self.store.put_backfill(&key, r, now).await?;
         self.wake_subscription_scheduler();
         entry(
             &key.workspace_id,
@@ -719,7 +718,7 @@ impl Management {
             return Err(Error::Conflict);
         }
         self.store
-            .observe_subscription(&key.workspace_id, &item, scheduler::now_ms())
+            .observe_subscription(&key.workspace_id, &item, self.store.now_ms())
             .await?;
         self.store
             .seed_subscription(&key, &item.subscription.config.filters, r)

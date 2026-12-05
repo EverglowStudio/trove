@@ -1,5 +1,6 @@
 //! Private account observations, versioned reconciliation and billing receipts.
 mod attributes;
+pub(crate) mod auto_cancel;
 mod publication;
 pub mod reader;
 mod reconcile;
@@ -96,6 +97,56 @@ pub enum Action {
     GetCancellation {
         preview_id: Uuid,
     },
+    WhoAmI {
+        account_id: Uuid,
+        route: RouteChoice,
+        #[serde(default)]
+        auto_bind: bool,
+    },
+    ReserveAutoCancel {
+        account_id: Uuid,
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collection: Option<String>,
+        key: p::MembershipKey,
+        route: RouteChoice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_id: Option<String>,
+        #[serde(default)]
+        anti_renewal_priority: bool,
+    },
+    ConfigureAutoCancel {
+        account_id: Uuid,
+        workspace_id: String,
+        provider_id: String,
+        target_key: String,
+        plan_key: String,
+        billing_cycle_at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<RouteChoice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_id: Option<String>,
+        #[serde(default)]
+        anti_renewal_priority: bool,
+    },
+    RevokeAutoCancel {
+        account_id: Uuid,
+        workspace_id: String,
+        provider_id: String,
+        target_key: String,
+        plan_key: String,
+        billing_cycle_at_ms: i64,
+    },
+    ListAutoCancels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+    },
+    RunAutoCancelCheck {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<Uuid>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,6 +217,17 @@ pub enum ReconciliationMode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AutoCancelPolicy {
+    pub enabled: bool,
+    pub route: RouteChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anti_renewal_priority: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublicationRule {
     pub enabled: bool,
     #[serde(default)]
@@ -182,6 +244,8 @@ pub struct PublicationRule {
     pub exclude_targets: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub pull: Option<ScheduledPull>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_cancel: Option<AutoCancelPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +305,32 @@ pub struct CancellationReceipt {
     pub verified: Option<p::Membership>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoAmIReceipt {
+    pub account_id: Uuid,
+    pub account_revision: u64,
+    pub remote_account: p::TypedRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_remote_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoCancelTickReport {
+    pub checked: u64,
+    pub pulls_triggered: u64,
+    pub cancels_sent: u64,
+    pub verified: u64,
+    pub revoked: u64,
+    pub alerted: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Reply {
@@ -253,6 +343,10 @@ pub enum Reply {
     ReadCredential(reader::ReadCredential),
     ReadRevoked,
     Cancellation(Box<CancellationReceipt>),
+    WhoAmI(WhoAmIReceipt),
+    AutoCancel(Box<crate::InventoryAutoCancelReservation>),
+    AutoCancels(Vec<crate::InventoryAutoCancelReservation>),
+    AutoCancelTick(AutoCancelTickReport),
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {

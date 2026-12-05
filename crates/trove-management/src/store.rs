@@ -62,8 +62,33 @@ pub struct ManagementStore {
     job_budget: JobBudget,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,
+    clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
+    #[cfg(test)]
+    pub(crate) background_auto_cancel_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+fn system_clock() -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
+    std::sync::Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64
+    })
+}
+
 impl ManagementStore {
+    pub(crate) fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+
+    #[doc(hidden)]
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     pub(crate) fn maintenance_owner(&self) -> Result<std::sync::Arc<weft_core::service::Owner>> {
         self.owner
             .as_ref()
@@ -112,6 +137,10 @@ impl ManagementStore {
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
+            inventory_wake: Default::default(),
+            clock: system_clock(),
+            #[cfg(test)]
+            background_auto_cancel_paused: Default::default(),
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
@@ -147,6 +176,10 @@ impl ManagementStore {
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
+            inventory_wake: Default::default(),
+            clock: system_clock(),
+            #[cfg(test)]
+            background_auto_cancel_paused: Default::default(),
             job_budget,
             connection: store.connection().clone(),
             node_id: store.identity().await?,

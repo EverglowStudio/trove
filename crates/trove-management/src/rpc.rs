@@ -570,14 +570,13 @@ impl ManagementService for Rpc {
         CredentialWrite,
         CredentialStatus,
         |m: Arc<Management>, r: CredentialWrite| async move {
-            m.store
-                .put_credential(
-                    &r.account_id,
-                    r.expected_revision,
-                    r.context_json,
-                    &r.command_id,
-                )
-                .await
+            m.put_credential(
+                &r.account_id,
+                r.expected_revision,
+                r.context_json,
+                &r.command_id,
+            )
+            .await
         }
     );
     unary!(
@@ -585,14 +584,13 @@ impl ManagementService for Rpc {
         CredentialWrite,
         CredentialStatus,
         |m: Arc<Management>, r: CredentialWrite| async move {
-            m.store
-                .resolve_credential(
-                    &r.account_id,
-                    r.expected_revision,
-                    r.context_json,
-                    &r.command_id,
-                )
-                .await
+            m.resolve_credential(
+                &r.account_id,
+                r.expected_revision,
+                r.context_json,
+                &r.command_id,
+            )
+            .await
         }
     );
     unary!(
@@ -600,14 +598,13 @@ impl ManagementService for Rpc {
         CredentialWrite,
         CredentialStatus,
         |m: Arc<Management>, r: CredentialWrite| async move {
-            m.store
-                .restore_credential(
-                    &r.account_id,
-                    r.expected_revision,
-                    r.context_json,
-                    &r.command_id,
-                )
-                .await
+            m.restore_credential(
+                &r.account_id,
+                r.expected_revision,
+                r.context_json,
+                &r.command_id,
+            )
+            .await
         }
     );
     unary!(

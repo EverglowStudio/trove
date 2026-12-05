@@ -10,7 +10,7 @@ pub(crate) const TABLES: [&str; 9] = [
     "trove_management_inventory_publication",
 ];
 
-pub(super) mod rule {
+pub(crate) mod rule {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_inventory_rule")]
@@ -69,7 +69,7 @@ pub(super) mod publication {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod scope {
+pub(crate) mod scope {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_inventory_scope")]
@@ -85,7 +85,7 @@ pub(super) mod scope {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod observation {
+pub(crate) mod observation {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_inventory_observation")]
@@ -128,7 +128,7 @@ pub(super) mod attribute {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod batch {
+pub(crate) mod batch {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_inventory_batch")]
@@ -164,7 +164,7 @@ pub(super) mod staged {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod cancellation {
+pub(crate) mod cancellation {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
     #[sea_orm(table_name = "trove_management_inventory_cancel")]

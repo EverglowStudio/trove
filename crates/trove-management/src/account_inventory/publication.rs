@@ -21,6 +21,15 @@ use trove_core::library::{
     views::ProviderManifestMetadata,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MirrorPauseCandidate {
+    pub workspace_id: String,
+    pub provider_id: String,
+    pub account_id: String,
+    pub item_id: String,
+    pub expected_config_revision: u64,
+}
+
 pub(super) async fn read_rule(
     db: &impl ConnectionTrait,
     account_id: Uuid,
@@ -82,6 +91,9 @@ impl ManagementStore {
         }
         rule.subscription.account_ref = Some(account.clone());
         super::schedule::validate(&rule)?;
+        if let Some(auto_cancel) = &rule.auto_cancel {
+            super::auto_cancel::validate_policy(auto_cancel)?;
+        }
         make_draft(
             &rule,
             &access.provider.provider_id,
@@ -117,7 +129,7 @@ impl ManagementStore {
             }
             let revision = expected_revision.checked_add(1).ok_or(Error::Capacity)?;
             let next_pull_at_ms = if rule.enabled && rule.pull.is_some() {
-                Some(crate::external::facts::now_ms()?)
+                Some(self.now_ms())
             } else {
                 None
             };
@@ -154,6 +166,22 @@ impl ManagementStore {
         }
         .await;
         finish(tx, result).await
+    }
+
+    pub(crate) async fn has_valid_association_for_item(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        item_id: &str,
+    ) -> Result<bool> {
+        records::has_other_valid_association_for_item_in(
+            &self.connection,
+            workspace_id,
+            provider_id,
+            item_id,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn publish_inventory(
@@ -499,31 +527,44 @@ pub(super) async fn prepare_publication<'a>(
     provider: &str,
     metadata: Option<&ProviderManifestMetadata>,
     observed: impl Iterator<Item = &'a p::InventoryObservation>,
-) -> Result<()> {
+) -> Result<(Option<PublicationRule>, Vec<MirrorPauseCandidate>)> {
     let rule = read_rule(tx, batch.account_id, &batch.collection).await?;
     if rule.as_ref().map_or(0, |rule| rule.revision) != batch.rule_revision {
         return Err(Error::Conflict);
     }
     let Some(rule) = rule.map(|rule| rule.rule).filter(|rule| rule.enabled) else {
-        return Ok(());
+        return Ok((None, Vec::new()));
     };
     let owner = batch.account_id.to_string();
     let mut desired: BTreeMap<String, DesiredTarget> = BTreeMap::new();
+    // Track targets still present in the UNFILTERED complete upstream inventory so Mirror
+    // distinguishes rule filter exclusion (`include_targets` / `exclude_targets` / `paid_only`)
+    // from genuine upstream removal.
+    let mut upstream_present_targets: BTreeSet<String> = BTreeSet::new();
     for observation in observed {
         let target = observation.target();
+        let target_hash = p::digest(&(
+            &rule.workspace_id,
+            &rule.identity_namespace,
+            rule.kind,
+            target,
+        ))?
+        .to_hex();
+        let still_active_upstream = match observation {
+            p::InventoryObservation::Follow { .. } => true,
+            p::InventoryObservation::Membership { membership } => {
+                membership.state != p::MembershipState::Ended
+            }
+        };
+        if still_active_upstream {
+            upstream_present_targets.insert(target_hash.clone());
+        }
         let selected = (rule.include_targets.is_empty()
             || rule.include_targets.contains(&target.key))
             && !rule.exclude_targets.contains(&target.key);
         let paid = matches!(observation, p::InventoryObservation::Membership { membership } if membership.paid == Some(true));
         if selected && (!rule.paid_only || paid) {
-            let key = p::digest(&(
-                &rule.workspace_id,
-                &rule.identity_namespace,
-                rule.kind,
-                target,
-            ))?
-            .to_hex();
-            let entry = desired.entry(key).or_insert_with(|| DesiredTarget {
+            let entry = desired.entry(target_hash).or_insert_with(|| DesiredTarget {
                 target_key: target.key.clone(),
                 display_name: None,
                 target_handle: None,
@@ -546,6 +587,7 @@ pub(super) async fn prepare_publication<'a>(
         return Err(Error::Capacity);
     }
     let mirror = batch.complete && rule.mode == ReconciliationMode::Mirror;
+    let mut pause_candidates = Vec::new();
     for row in previous {
         if let Some(existing) = desired.remove(&row.target) {
             if let Some(mut meta) = records::read_inventory_association_meta_in(
@@ -576,8 +618,16 @@ pub(super) async fn prepare_publication<'a>(
                 }
             }
         } else if mirror && rule.workspace_id == row.workspace_id {
-            // Remove only the link owned by this rule. Content, the Catalog
-            // intent, and other accounts' links have independent lifecycles.
+            let prior_meta = records::read_inventory_association_meta_in(
+                tx,
+                &row.workspace_id,
+                provider,
+                &owner,
+                &batch.collection,
+                &row.target,
+            )
+            .await?;
+            // Remove the link owned by this rule first.
             association::Entity::delete_by_id((
                 owner.clone(),
                 batch.collection.clone(),
@@ -594,6 +644,32 @@ pub(super) async fn prepare_publication<'a>(
                 &row.target,
             )
             .await?;
+            // Cascade pause ONLY when: complete inventory confirmed TRUE upstream removal
+            // (not merely excluded by rule filters `include_targets`/`exclude_targets`/`paid_only`),
+            // this rule owns creation (RuleCreated && !conflict), and the last valid association
+            // was released. Shared, manually created (Reused), conflicting, filter-excluded, or
+            // user-modified subscriptions only unlink the rule association.
+            if !upstream_present_targets.contains(&row.target)
+                && let Some(meta) = prior_meta
+                && meta.ownership == InventoryAssociationOwnership::RuleCreated
+                && !meta.conflict
+                && !records::has_other_valid_association_for_item_in(
+                    tx,
+                    &meta.workspace_id,
+                    provider,
+                    &meta.item_id,
+                    None,
+                )
+                .await?
+            {
+                pause_candidates.push(MirrorPauseCandidate {
+                    workspace_id: meta.workspace_id,
+                    provider_id: provider.to_owned(),
+                    account_id: owner.clone(),
+                    item_id: meta.item_id,
+                    expected_config_revision: meta.created_config_revision,
+                });
+            }
         }
     }
     if mirror {
@@ -650,7 +726,7 @@ pub(super) async fn prepare_publication<'a>(
         .exec_without_returning(tx)
         .await?;
     }
-    Ok(())
+    Ok((Some(rule), pause_candidates))
 }
 
 fn make_draft(

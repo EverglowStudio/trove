@@ -178,12 +178,14 @@ async fn renewal_contract(url: &str) {
         ));
     }
 
-    // A different account, another plan from the same creator, and an
-    // incomplete observation of the right plan each leave the fence closed.
+    // A different account, another plan from the same creator, an incomplete
+    // observation, AND a stale same-cycle renewal snapshot each leave the
+    // verified RenewalOff fence closed.
     for (access, complete, plans) in [
         (&bob, true, std::slice::from_ref(&monthly)),
         (&alice, true, std::slice::from_ref(&annual)),
         (&alice, false, std::slice::from_ref(&monthly)),
+        (&alice, true, std::slice::from_ref(&monthly)),
     ] {
         let batch = snapshot(&store, access, COLLECTION, complete, plans).await;
         apply(&store, &batch).await;
@@ -192,12 +194,16 @@ async fn renewal_contract(url: &str) {
             Err(Error::Conflict)
         ));
     }
+    let mut next_cycle_monthly = monthly.clone();
+    next_cycle_monthly.renews_at_ms = next_cycle_monthly
+        .renews_at_ms
+        .map(|ts| ts + 30 * 24 * 60 * 60 * 1000);
     let renewed = snapshot(
         &store,
         &alice,
         COLLECTION,
         true,
-        &[monthly.clone(), annual.clone()],
+        &[next_cycle_monthly.clone(), annual.clone()],
     )
     .await;
     assert_eq!(
@@ -214,7 +220,7 @@ async fn renewal_contract(url: &str) {
         .await
         .unwrap();
     let active_monthly = p::InventoryObservation::Membership {
-        membership: monthly.clone(),
+        membership: next_cycle_monthly.clone(),
     };
     assert!(
         observations
@@ -223,8 +229,8 @@ async fn renewal_contract(url: &str) {
             .any(|row| row.present && row.value == active_monthly)
     );
 
-    let next = review(&alice, &monthly);
-    let competing = review(&alice, &monthly);
+    let next = review(&alice, &next_cycle_monthly);
+    let competing = review(&alice, &next_cycle_monthly);
     for preview in [&next, &competing] {
         assert_eq!(
             store.save_billing_review(preview.clone()).await.unwrap(),
@@ -264,7 +270,7 @@ async fn renewal_contract(url: &str) {
         store.save_billing_review(review(&alice, &monthly)).await,
         Err(Error::Conflict)
     ));
-    let mut ended = monthly.clone();
+    let mut ended = next_cycle_monthly.clone();
     ended.state = p::MembershipState::Ended;
     ended.renews = Some(false);
     let end = store
@@ -276,10 +282,19 @@ async fn renewal_contract(url: &str) {
         .await
         .unwrap();
     assert_eq!(end.state, CancellationState::Ended);
-    let after_ended = snapshot(&store, &alice, COLLECTION, true, &[monthly.clone(), annual]).await;
+    let after_ended = snapshot(
+        &store,
+        &alice,
+        COLLECTION,
+        true,
+        &[next_cycle_monthly.clone(), annual],
+    )
+    .await;
     apply(&store, &after_ended).await;
     assert!(matches!(
-        store.save_billing_review(review(&alice, &monthly)).await,
+        store
+            .save_billing_review(review(&alice, &next_cycle_monthly))
+            .await,
         Err(Error::Conflict)
     ));
     assert!(confirm(&store, &sibling, Uuid::now_v7()).await.unwrap().1);

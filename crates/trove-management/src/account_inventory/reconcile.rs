@@ -104,7 +104,7 @@ impl ManagementStore {
                 receipt.pages = 0;
                 receipt.observed = 0;
                 let mut row = row.into_active_model();
-                row.observed_at_ms = Set(crate::external::facts::now_ms()?);
+                row.observed_at_ms = Set(self.now_ms());
                 row.receipt = Set(encode(&receipt)?);
                 row.update(&tx).await?;
                 return Ok((receipt, true));
@@ -156,7 +156,7 @@ impl ManagementStore {
                 provider_id: Set(access.provider.provider_id.clone()),
                 account_revision: Set(sql_revision(access.account.revision)?),
                 credential_revision: Set(sql_revision(access.credential_revision)?),
-                observed_at_ms: Set(crate::external::facts::now_ms()?),
+                observed_at_ms: Set(self.now_ms()),
                 applied: Set(false),
                 receipt: Set(encode(&receipt)?),
             })
@@ -278,6 +278,7 @@ impl ManagementStore {
         base: u64,
         metadata: Option<&trove_core::library::views::ProviderManifestMetadata>,
     ) -> Result<BatchReceipt> {
+        let now_ms = self.now_ms();
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -314,14 +315,77 @@ impl ManagementStore {
             if total > MAX_INVENTORY_ROWS {
                 return Err(Error::Capacity);
             }
-            Box::pin(super::publication::prepare_publication(
+            let (active_rule, mirror_pause_candidates) =
+                Box::pin(super::publication::prepare_publication(
+                    &tx,
+                    &receipt,
+                    &row.provider_id,
+                    metadata,
+                    staged.values(),
+                ))
+                .await?;
+            // Persist Mirror-pause and Auto-Cancel reservation intents atomically inside the
+            // Apply SQL transaction so crashes or replays never drop pending side effects.
+            for candidate in &mirror_pause_candidates {
+                let effect_key = crate::store::records::pending_mirror_pause_key(
+                    &candidate.workspace_id,
+                    &candidate.item_id,
+                    candidate.expected_config_revision,
+                );
+                crate::store::records::upsert_pending_effect_in(
+                    &tx,
+                    &crate::store::records::PendingInventoryEffect {
+                        version: 1,
+                        effect_key,
+                        payload: crate::store::records::PendingInventoryEffectPayload::MirrorPause {
+                            workspace_id: candidate.workspace_id.clone(),
+                            provider_id: candidate.provider_id.clone(),
+                            account_id: candidate.account_id.clone(),
+                            item_id: candidate.item_id.clone(),
+                            expected_config_revision: candidate.expected_config_revision,
+                        },
+                    },
+                )
+                .await?;
+            }
+            let auto_cancel_candidates = Box::pin(super::auto_cancel::reconcile_on_apply_in(
                 &tx,
                 &receipt,
                 &row.provider_id,
-                metadata,
-                staged.values(),
+                active_rule.as_ref(),
+                &old,
+                &staged,
+                now_ms,
             ))
             .await?;
+            for candidate in &auto_cancel_candidates {
+                let account_str = candidate.account_id.to_string();
+                let effect_key = crate::store::records::pending_auto_cancel_candidate_key(
+                    &account_str,
+                    &candidate.membership.key.target.key,
+                    &candidate.membership.key.plan.key,
+                    candidate.billing_cycle_at_ms,
+                );
+                crate::store::records::upsert_pending_effect_in(
+                    &tx,
+                    &crate::store::records::PendingInventoryEffect {
+                        version: 1,
+                        effect_key,
+                        payload:
+                            crate::store::records::PendingInventoryEffectPayload::AutoCancelCandidate {
+                                workspace_id: candidate.workspace_id.clone(),
+                                provider_id: row.provider_id.clone(),
+                                account_id: account_str,
+                                collection: candidate.collection.clone(),
+                                membership: candidate.membership.clone(),
+                                billing_cycle_at_ms: candidate.billing_cycle_at_ms,
+                                route: candidate.route.clone(),
+                                reason_id: candidate.reason_id.clone(),
+                            },
+                    },
+                )
+                .await?;
+            }
             if receipt.complete && current_revision.is_some() {
                 let (account, _) = account(&tx, receipt.account_id).await?;
                 Box::pin(release_renewed_memberships(&tx, &account, &staged)).await?;
@@ -451,6 +515,7 @@ impl ManagementStore {
 pub(super) async fn update_verified_membership(
     tx: &DatabaseTransaction,
     review: &BillingReview,
+    now: i64,
 ) -> Result<()> {
     let owner = review.access.account.id.to_string();
     let value = p::InventoryObservation::Membership {
@@ -467,7 +532,6 @@ pub(super) async fn update_verified_membership(
     if rows.len() > 16 {
         return Err(Error::Capacity);
     }
-    let now = crate::external::facts::now_ms()?;
     for row in rows {
         upsert_observation(tx, &owner, &row.collection, identity.clone(), &value, now).await?;
     }

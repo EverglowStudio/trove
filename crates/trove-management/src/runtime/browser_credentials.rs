@@ -89,8 +89,89 @@ impl Management {
         }
         // Registration -> metadata is the only nested order. Remove/replacement must
         // wait through validation, credential CAS, and the transaction's actual commit.
-        self.store
-            .refresh_browser_credential(&request, declaration, &refresh)
-            .await
+        let status = self
+            .store
+            .refresh_browser_credential_with_wake(&request, declaration, &refresh, false)
+            .await?;
+        drop(plugins);
+        if status.present {
+            self.on_credentials_updated(&request.account_id).await?;
+        }
+        Ok(status)
+    }
+
+    pub async fn put_credential(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+        bytes: Vec<u8>,
+        command_id: &str,
+    ) -> Result<CredentialStatus> {
+        let status = self
+            .store
+            .put_credential_without_inventory_wake(account_id, expected_revision, bytes, command_id)
+            .await?;
+        if status.present {
+            self.on_credentials_updated(account_id).await?;
+        }
+        Ok(status)
+    }
+
+    pub async fn resolve_credential(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+        bytes: Vec<u8>,
+        command_id: &str,
+    ) -> Result<CredentialStatus> {
+        let status = self
+            .store
+            .resolve_credential_without_inventory_wake(
+                account_id,
+                expected_revision,
+                bytes,
+                command_id,
+            )
+            .await?;
+        if status.present {
+            self.on_credentials_updated(account_id).await?;
+        }
+        Ok(status)
+    }
+
+    pub async fn restore_credential(
+        &self,
+        account_id: &str,
+        expected_revision: u64,
+        bytes: Vec<u8>,
+        command_id: &str,
+    ) -> Result<CredentialStatus> {
+        let status = self
+            .store
+            .restore_credential_without_inventory_wake(
+                account_id,
+                expected_revision,
+                bytes,
+                command_id,
+            )
+            .await?;
+        if status.present {
+            self.on_credentials_updated(account_id).await?;
+        }
+        Ok(status)
+    }
+
+    async fn on_credentials_updated(&self, account_id: &str) -> Result<()> {
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        // If `whoami` detects an identity mismatch on an already-bound account, fail closed
+        // and block execution without waking inventory or subscription schedulers!
+        self.try_auto_bind_whoami(account_id).await?;
+        if let Err(error) = self.store.wake_account_inventory(account_id).await {
+            let _ = Failure::record(error, "credential_wake_account_inventory");
+        }
+        self.wake_subscription_scheduler();
+        Ok(())
     }
 }

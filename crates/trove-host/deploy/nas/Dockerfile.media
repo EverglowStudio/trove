@@ -1,0 +1,45 @@
+# Optional hardware-accelerated media variant for NAS nodes with Intel VA-API / QSV (oneVPL).
+# The default minimal NAS image remains Dockerfile (debian:bookworm-slim, zero ffmpeg).
+FROM debian:trixie-slim
+
+ARG TROVE_REVISION
+ARG TROVE_UID=10001
+ARG TROVE_GID=10001
+ARG RENDER_GID=105
+
+LABEL org.opencontainers.image.revision=$TROVE_REVISION \
+      io.frain.trove.nas.variant="nas-media"
+
+RUN set -eu; \
+    sed -i 's/^Components: main$/Components: main contrib non-free/' /etc/apt/sources.list.d/debian.sources; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ffmpeg \
+      intel-media-va-driver-non-free \
+      libvpl2 \
+      vainfo; \
+    rm -rf /var/lib/apt/lists/*; \
+    if ! getent group render >/dev/null; then \
+      if getent group "$RENDER_GID" >/dev/null; then \
+        groupadd render; \
+      else \
+        groupadd --gid "$RENDER_GID" render; \
+      fi; \
+    fi; \
+    if ! getent group "$TROVE_GID" >/dev/null; then \
+      groupadd --gid "$TROVE_GID" trove; \
+    fi; \
+    if ! id -u trove >/dev/null 2>&1; then \
+      useradd --uid "$TROVE_UID" --gid "$TROVE_GID" --groups render --no-create-home --shell /usr/sbin/nologin trove; \
+    fi
+
+ENV LIBVA_DRIVER_NAME=iHD
+
+COPY --chmod=0755 trove-nas trove weft-media-derive /usr/local/bin/
+COPY --chmod=0755 healthcheck /usr/local/bin/trove-healthcheck
+
+USER trove:trove
+
+ENTRYPOINT ["/usr/local/bin/trove-nas"]
+CMD ["--config", "/config/nas.json", "run", "--video-tools-config", "/config/video_tools.json"]

@@ -53,7 +53,33 @@ pub struct Membership {
     pub renews: Option<bool>,
     pub renews_at_ms: Option<i64>,
     pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expires_at_is_charge_time: bool,
     pub state: MembershipState,
+}
+
+impl Membership {
+    /// Returns the explicit billing charge timestamp for this membership.
+    /// Prefers `renews_at_ms`; uses `expires_at_ms` only when the provider
+    /// explicitly confirms `expires_at_is_charge_time`.
+    pub fn billing_charge_at_ms(&self) -> Option<i64> {
+        self.renews_at_ms.or_else(|| {
+            self.expires_at_is_charge_time
+                .then_some(self.expires_at_ms)
+                .flatten()
+        })
+    }
+}
+
+/// Read-only authenticated remote account identity returned by `InventoryAction::WhoAmI`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountIdentity {
+    pub remote_account: TypedRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +188,7 @@ pub enum InventoryAction {
     Verify {
         key: MembershipKey,
     },
+    WhoAmI,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +235,7 @@ pub enum InventoryResult {
     Review(Option<CancellationTerms>),
     Cancel(CancellationDispatch),
     Verify(CancellationVerification),
+    WhoAmI(AccountIdentity),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +264,7 @@ fn membership(value: &Membership, spec: &CapabilitySpec) -> Result<()> {
     }
     if value.renews_at_ms.is_some_and(|time| time <= 0)
         || value.expires_at_ms.is_some_and(|time| time <= 0)
+        || (value.expires_at_is_charge_time && value.expires_at_ms.is_none())
     {
         return Err(Error::Invalid("billing time"));
     }
@@ -300,6 +329,7 @@ pub(crate) fn request(value: &InventoryRequest, descriptor: &Descriptor) -> Resu
     let CapabilitySpec::AccountInventory {
         collections,
         cancellation,
+        whoami,
         ..
     } = spec
     else {
@@ -342,6 +372,10 @@ pub(crate) fn request(value: &InventoryRequest, descriptor: &Descriptor) -> Resu
                 return Err(Error::Invalid("cancellation reason"));
             }
         }
+        InventoryAction::WhoAmI if *whoami => {}
+        InventoryAction::WhoAmI => {
+            return Err(Error::Unsupported("account identity lookup"));
+        }
         _ => return Err(Error::Unsupported("membership cancellation")),
     }
     Ok(())
@@ -352,7 +386,9 @@ pub(crate) fn response(
     value: &InventoryResponse,
     descriptor: &Descriptor,
 ) -> Result<()> {
-    if value.remote_account != input.access.remote_account {
+    if !matches!(input.action, InventoryAction::WhoAmI)
+        && value.remote_account != input.access.remote_account
+    {
         return Err(Error::Mismatch("inventory reply account"));
     }
     let spec = descriptor.capability(Capability::AccountInventory)?;
@@ -408,6 +444,21 @@ pub(crate) fn response(
                 return Err(Error::Mismatch("verified membership"));
             }
         }
+        (InventoryAction::WhoAmI, InventoryResult::WhoAmI(identity)) => {
+            validate::reference(&value.remote_account)?;
+            validate::reference(&identity.remote_account)?;
+            if value.remote_account.format != descriptor.account_format
+                || identity.remote_account != value.remote_account
+            {
+                return Err(Error::Mismatch("account identity reply"));
+            }
+            if let Some(name) = &identity.display_name {
+                validate::text(name, 512, "account display name")?;
+            }
+            if let Some(handle) = &identity.handle {
+                validate::text(handle, 256, "account handle")?;
+            }
+        }
         _ => return Err(Error::Mismatch("inventory response method")),
     }
     Ok(())
@@ -436,6 +487,44 @@ mod tests {
                 },
             ],
             cancellation: false,
+            whoami: false,
+        }
+    }
+
+    fn test_descriptor(whoami: bool) -> Descriptor {
+        Descriptor {
+            version: VERSION,
+            provider: ProviderIdentity {
+                provider_id: "fixture.provider".into(),
+                artifact: "fixture:v1".into(),
+            },
+            identity_format: Format {
+                name: "fixture.creator".into(),
+                version: 1,
+            },
+            account_format: Format {
+                name: "fixture.account".into(),
+                version: 1,
+            },
+            capabilities: vec![CapabilitySpec::AccountInventory {
+                version: VERSION,
+                collections: vec![InventoryCollection {
+                    id: "memberships".into(),
+                    mode: InventoryMode::Remote,
+                }],
+                formats: vec![
+                    Format {
+                        name: "fixture.creator".into(),
+                        version: 1,
+                    },
+                    Format {
+                        name: "fixture.plan".into(),
+                        version: 1,
+                    },
+                ],
+                cancellation: false,
+                whoami,
+            }],
         }
     }
 
@@ -465,6 +554,7 @@ mod tests {
                 renews: Some(true),
                 renews_at_ms: Some(2_000_000_000_000),
                 expires_at_ms: None,
+                expires_at_is_charge_time: false,
                 state: MembershipState::Active,
             },
         };
@@ -474,6 +564,7 @@ mod tests {
         let json = serde_json::to_string(&membership_obs).unwrap();
         assert!(json.contains("\"target_display_name\":\"Studio Aurora\""));
         assert!(json.contains("\"target_handle\":\"aurora_art\""));
+        assert!(!json.contains("expires_at_is_charge_time"));
         let decoded: InventoryObservation = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, membership_obs);
 
@@ -508,9 +599,102 @@ mod tests {
                 renews: Some(false),
                 renews_at_ms: None,
                 expires_at_ms: None,
+                expires_at_is_charge_time: false,
                 state: MembershipState::Ended,
             },
         };
         assert!(validate_inventory_observation(&oversized_name, &spec).is_err());
+    }
+
+    #[test]
+    fn whoami_capability_is_backward_compatible_and_validates_identity_replies() {
+        let legacy = test_descriptor(false);
+        assert!(!legacy.supports_whoami());
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("\"whoami\""));
+        let decoded: Descriptor = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded, legacy);
+
+        let access = AccountAccess {
+            provider: legacy.provider.clone(),
+            account: RecordRef {
+                id: uuid::Uuid::now_v7(),
+                revision: 1,
+            },
+            credential_revision: 1,
+            remote_account: typed_ref("fixture.account", "placeholder"),
+        };
+        let req = Request::AccountInventory(InventoryRequest {
+            access: access.clone(),
+            action: InventoryAction::WhoAmI,
+        });
+        assert!(matches!(
+            validate_request(&req, &legacy),
+            Err(Error::Unsupported("account identity lookup"))
+        ));
+
+        let capable = test_descriptor(true);
+        assert!(capable.supports_whoami());
+        validate_request(&req, &capable).unwrap();
+
+        let canonical = typed_ref("fixture.account", "user-42");
+        let resp = Response::AccountInventory(InventoryResponse {
+            remote_account: canonical.clone(),
+            result: InventoryResult::WhoAmI(AccountIdentity {
+                remote_account: canonical.clone(),
+                display_name: Some("Alice".into()),
+                handle: Some("alice_handle".into()),
+            }),
+        });
+        validate_response(&req, &resp, &capable).unwrap();
+
+        let mismatched = Response::AccountInventory(InventoryResponse {
+            remote_account: canonical,
+            result: InventoryResult::WhoAmI(AccountIdentity {
+                remote_account: typed_ref("fixture.account", "user-99"),
+                display_name: None,
+                handle: None,
+            }),
+        });
+        assert!(matches!(
+            validate_response(&req, &mismatched, &capable),
+            Err(Error::Mismatch("account identity reply"))
+        ));
+    }
+
+    #[test]
+    fn billing_charge_time_prefers_renews_at_and_requires_explicit_expiry_confirmation() {
+        let spec = test_spec();
+        let mut m = Membership {
+            key: MembershipKey {
+                target: typed_ref("fixture.creator", "creator/1"),
+                plan: typed_ref("fixture.plan", "tier-1"),
+            },
+            label: "Tier 1".into(),
+            target_display_name: None,
+            target_handle: None,
+            paid: Some(true),
+            renews: Some(true),
+            renews_at_ms: Some(2_000_000_000_000),
+            expires_at_ms: Some(2_000_000_100_000),
+            expires_at_is_charge_time: true,
+            state: MembershipState::Active,
+        };
+        assert_eq!(m.billing_charge_at_ms(), Some(2_000_000_000_000));
+        m.renews_at_ms = None;
+        assert_eq!(m.billing_charge_at_ms(), Some(2_000_000_100_000));
+        m.expires_at_is_charge_time = false;
+        assert_eq!(m.billing_charge_at_ms(), None);
+
+        // Claiming expiry==charge without expires_at_ms fails validation.
+        m.expires_at_ms = None;
+        m.expires_at_is_charge_time = true;
+        assert!(
+            validate_inventory_observation(
+                &InventoryObservation::Membership { membership: m },
+                &spec
+            )
+            .is_err()
+        );
     }
 }

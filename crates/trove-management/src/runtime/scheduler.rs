@@ -83,6 +83,7 @@ async fn record_projection_error(
         .filter(runs::Column::FinishedAtMs.is_null())
         .exec(&store.connection)
         .await?;
+    store.inventory_wake.notify_waiters();
     Ok(())
 }
 
@@ -180,7 +181,7 @@ impl Management {
                                         .await
                                         .map_err(super::subscriptions::catalog_error)?;
                                     store
-                                        .observe_subscription(&workspace, &item, now_ms())
+                                        .observe_subscription(&workspace, &item, store.now_ms())
                                         .await?;
                                 }
                                 if !page.has_more {
@@ -201,7 +202,7 @@ impl Management {
                                 .filter(states::Column::SubscriptionItemId.gt(&after))
                                 .filter(
                                     Condition::any()
-                                        .add(states::Column::NextCheckAtMs.lte(now_ms()))
+                                        .add(states::Column::NextCheckAtMs.lte(store.now_ms()))
                                         .add(states::Column::ActiveCommandId.is_not_null())
                                         .add(states::Column::PausedReason.is_not_null()),
                                 )
@@ -371,7 +372,7 @@ impl Management {
                 .subscription(id.to_owned())
                 .await
                 .map_err(super::subscriptions::catalog_error)?;
-            let now = now_ms();
+            let now = self.store.now_ms();
             let mut state = self
                 .store
                 .observe_subscription(workspace, &item, now)
@@ -608,7 +609,7 @@ impl Management {
             _ => TaskPhase::Done,
         };
         self.store
-            .finish_subscription(&current, &run, outcome, now_ms())
+            .finish_subscription(&current, &run, outcome, self.store.now_ms())
             .await?;
         self.admission
             .lock()

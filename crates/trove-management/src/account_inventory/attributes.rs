@@ -14,6 +14,7 @@ const PAID: &str = "paid";
 const RENEWS: &str = "renews";
 const RENEWAL: &str = "renews_at_ms";
 const EXPIRY: &str = "expires_at_ms";
+const EXPIRES_IS_CHARGE: &str = "expires_at_is_charge_time";
 const STATE: &str = "state";
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +60,12 @@ pub(super) fn write(value: &p::InventoryObservation) -> (Subject, Attributes) {
                     (RENEWS, value.renews.map(ItemScalar::Bool)),
                     (RENEWAL, value.renews_at_ms.map(ItemScalar::Integer)),
                     (EXPIRY, value.expires_at_ms.map(ItemScalar::Integer)),
+                    (
+                        EXPIRES_IS_CHARGE,
+                        value
+                            .expires_at_is_charge_time
+                            .then_some(ItemScalar::Bool(true)),
+                    ),
                 ]
                 .into_iter()
                 .filter_map(|(name, value)| Some((name, value?))),
@@ -152,6 +159,9 @@ pub(super) async fn observations(
                     (RENEWAL, ItemScalar::Integer(time))
                 }
                 (EXPIRY, None, None, Some(time)) if time > 0 => (EXPIRY, ItemScalar::Integer(time)),
+                (EXPIRES_IS_CHARGE, None, Some(flag), None) => {
+                    (EXPIRES_IS_CHARGE, ItemScalar::Bool(flag))
+                }
                 _ => return Err(Error::Schema),
             };
             fields.entry(row.identity).or_default().insert(name, value);
@@ -199,6 +209,7 @@ fn decode_observation(row: &observation::Model, mut fields: Attributes) -> Resul
             };
             let paid = flag(PAID)?;
             let renews = flag(RENEWS)?;
+            let expires_at_is_charge_time = flag(EXPIRES_IS_CHARGE)?.unwrap_or(false);
             let mut time = |name| match fields.remove(name) {
                 Some(ItemScalar::Integer(value)) => Ok(Some(value)),
                 None => Ok(None),
@@ -214,6 +225,7 @@ fn decode_observation(row: &observation::Model, mut fields: Attributes) -> Resul
                     renews,
                     renews_at_ms: time(RENEWAL)?,
                     expires_at_ms: time(EXPIRY)?,
+                    expires_at_is_charge_time,
                     state,
                 },
             }

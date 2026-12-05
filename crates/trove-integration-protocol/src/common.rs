@@ -74,6 +74,8 @@ pub enum CapabilitySpec {
         formats: Vec<Format>,
         collections: Vec<InventoryCollection>,
         cancellation: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whoami: bool,
     },
 }
 

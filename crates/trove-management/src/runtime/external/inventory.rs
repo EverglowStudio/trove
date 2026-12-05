@@ -7,6 +7,7 @@ impl Management {
     pub(in crate::runtime) fn start_account_inventory_schedule(self: &Arc<Self>) {
         let manager = Arc::downgrade(self);
         let stop = self.stop.clone();
+        let wake = self.store.inventory_wake.clone();
         let task = owned(
             async move {
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -15,6 +16,7 @@ impl Management {
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => break,
+                        _ = wake.notified() => {},
                         _ = timer.tick() => {},
                     }
                     let Some(manager) = manager.upgrade() else {
@@ -24,6 +26,25 @@ impl Management {
                         && !stop.is_cancelled()
                     {
                         Failure::record(error, "account_inventory_schedule");
+                    }
+                    let run_bg_auto_cancel = {
+                        #[cfg(test)]
+                        {
+                            !manager
+                                .store
+                                .background_auto_cancel_paused
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            true
+                        }
+                    };
+                    if run_bg_auto_cancel
+                        && let Err(error) = Box::pin(manager.run_auto_cancel_tick(None)).await
+                        && !stop.is_cancelled()
+                    {
+                        Failure::record(error, "account_inventory_auto_cancel");
                     }
                 }
                 Ok(())
@@ -36,7 +57,7 @@ impl Management {
     }
 
     async fn run_due_inventory_pull(&self) -> Result<()> {
-        let now = crate::external::facts::now_ms()?;
+        let now = self.store.now_ms();
         let Some(claim) = self.store.claim_inventory_pull(now).await? else {
             return Ok(());
         };
@@ -49,8 +70,74 @@ impl Management {
             Err(error) => error.code().as_str().to_owned(),
         };
         self.store
-            .complete_inventory_pull(claim, crate::external::facts::now_ms()?, code)
+            .complete_inventory_pull(claim, self.store.now_ms(), code)
             .await
+    }
+
+    /// Best-effort read-only `whoami` auto-bind after saving or refreshing credentials.
+    /// Runs only when the provider plugin is registered, declares `whoami: true`, and a
+    /// route can be resolved (inventory rule route, provider route, or direct if enabled).
+    ///
+    /// Returns `Err(Error::Conflict)` (fail-closed) when `whoami` proves the saved credential
+    /// belongs to a different remote account than an already-bound account; transient transport
+    /// errors or unavailable plugins/routes remain non-fatal so offline credential saves work.
+    pub(in crate::runtime) async fn try_auto_bind_whoami(&self, account_id: &str) -> Result<()> {
+        let Ok(uuid) = Uuid::parse_str(account_id) else {
+            return Ok(());
+        };
+        let Ok((account, _)) = self.store.inventory_account(uuid).await else {
+            return Ok(());
+        };
+        let plugin_registered = self.plugins.lock().await.contains_key(&account.provider);
+        if !plugin_registered || self.routes.is_none() {
+            return Ok(());
+        }
+        let mut route = self
+            .store
+            .default_whoami_route(account_id, &account.provider)
+            .await
+            .ok()
+            .flatten();
+        if route.is_none()
+            && let Ok(catalog) = weft_route::RouteStore::route_catalog(self.platform.as_ref()).await
+            && catalog.active.direct_enabled
+        {
+            route = Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            });
+        }
+        let Some(route) = route else {
+            return Ok(());
+        };
+        let worker = Worker {
+            platform: self.platform.clone(),
+            download_admission: self.download_admission.clone(),
+            store: self.store.clone(),
+            ingest: self.ingest.clone(),
+            plugins: self.plugins.clone(),
+            routes: self.routes.clone(),
+            cancel: self.stop.child_token(),
+        };
+        let session = match worker.inventory_session(uuid).await {
+            Ok(session) => session,
+            Err(Error::Conflict) => return Err(Error::Conflict),
+            Err(_) => return Ok(()),
+        };
+        if !session.client.descriptor().supports_whoami() {
+            return Ok(());
+        }
+        match worker.whoami_with_session(session, &route, true).await {
+            Ok(_) => Ok(()),
+            Err(Error::Conflict) => {
+                let _ = Failure::record(Error::Conflict, "credential_whoami_identity_mismatch");
+                Err(Error::Conflict)
+            }
+            Err(error) => {
+                let _ = Failure::record(error, "credential_whoami_auto_bind");
+                Ok(())
+            }
+        }
     }
 
     async fn run_inventory_pull(&self, claim: &inventory::PullClaim) -> Result<String> {
@@ -107,10 +194,10 @@ impl Management {
     }
 }
 
-struct Session {
-    access: AccountAccess,
-    credentials: store::CredentialSnapshot,
-    client: Client,
+pub(super) struct Session {
+    pub(super) access: AccountAccess,
+    pub(super) credentials: store::CredentialSnapshot,
+    pub(super) client: Client,
 }
 
 impl Worker {
@@ -245,6 +332,97 @@ impl Worker {
                 .billing_review(preview_id)
                 .await
                 .map(|value| R::Cancellation(Box::new(value.receipt))),
+            Action::WhoAmI {
+                account_id,
+                route,
+                auto_bind,
+            } => Box::pin(self.whoami(account_id, &route, auto_bind))
+                .await
+                .map(R::WhoAmI),
+            Action::ReserveAutoCancel {
+                account_id,
+                workspace_id,
+                collection,
+                key,
+                route,
+                reason_id,
+                anti_renewal_priority,
+            } => Box::pin(self.reserve_auto_cancel(
+                id,
+                fingerprint,
+                account_id,
+                &workspace_id,
+                collection.as_deref(),
+                key,
+                route,
+                reason_id,
+                anti_renewal_priority,
+            ))
+            .await
+            .map(Box::new)
+            .map(R::AutoCancel),
+            Action::ConfigureAutoCancel {
+                account_id,
+                workspace_id,
+                provider_id,
+                target_key,
+                plan_key,
+                billing_cycle_at_ms,
+                route,
+                reason_id,
+                anti_renewal_priority,
+            } => self
+                .store
+                .configure_auto_cancel_reservation(
+                    id,
+                    fingerprint,
+                    &workspace_id,
+                    &provider_id,
+                    account_id,
+                    &target_key,
+                    &plan_key,
+                    billing_cycle_at_ms,
+                    reason_id,
+                    route,
+                    anti_renewal_priority,
+                )
+                .await
+                .map(Box::new)
+                .map(R::AutoCancel),
+            Action::RevokeAutoCancel {
+                account_id,
+                workspace_id,
+                provider_id,
+                target_key,
+                plan_key,
+                billing_cycle_at_ms,
+            } => self
+                .store
+                .revoke_auto_cancel_reservation(
+                    &workspace_id,
+                    &provider_id,
+                    &account_id.to_string(),
+                    &target_key,
+                    &plan_key,
+                    billing_cycle_at_ms,
+                    "manual_revoke",
+                )
+                .await
+                .map(Box::new)
+                .map(R::AutoCancel),
+            Action::ListAutoCancels {
+                account_id,
+                workspace_id,
+            } => self
+                .store
+                .list_auto_cancels(account_id, workspace_id.as_deref())
+                .await
+                .map(R::AutoCancels),
+            Action::RunAutoCancelCheck { account_id } => {
+                Box::pin(self.run_due_auto_cancels(account_id))
+                    .await
+                    .map(R::AutoCancelTick)
+            }
         }
     }
 
@@ -333,25 +511,113 @@ impl Worker {
         batch_id: Uuid,
         base_revision: u64,
     ) -> Result<inventory::BatchReceipt> {
-        let _gate = self.store.subscription_gate.lock().await;
-        let provider_id = self.store.inventory_batch_provider(batch_id).await?;
-        let metadata = self
-            .plugins
-            .lock()
-            .await
-            .get(&provider_id)
-            .map(|plugin| plugin.metadata.clone());
-        let receipt = Box::pin(self.store.apply_inventory_with_metadata(
-            batch_id,
-            base_revision,
-            metadata.as_ref(),
-        ))
-        .await?;
-        Box::pin(self.store.publish_inventory(batch_id, &self.cancel)).await?;
+        let receipt = {
+            let _gate = self.store.subscription_gate.lock().await;
+            let provider_id = self.store.inventory_batch_provider(batch_id).await?;
+            let metadata = self
+                .plugins
+                .lock()
+                .await
+                .get(&provider_id)
+                .map(|plugin| plugin.metadata.clone());
+            let receipt = Box::pin(self.store.apply_inventory_with_metadata(
+                batch_id,
+                base_revision,
+                metadata.as_ref(),
+            ))
+            .await?;
+            Box::pin(self.store.publish_inventory(batch_id, &self.cancel)).await?;
+            receipt
+        };
+        // Drive durable pending effects (Mirror cascade pauses + auto-cancel reservation
+        // candidates) that were persisted atomically inside `apply_inventory_with_metadata`.
+        Box::pin(self.drain_pending_inventory_effects(Some(receipt.account_id))).await?;
         Ok(receipt)
     }
 
-    async fn inventory_session(&self, id: Uuid) -> Result<Session> {
+    pub(super) async fn whoami(
+        &self,
+        account_id: Uuid,
+        route: &RouteChoice,
+        auto_bind: bool,
+    ) -> Result<inventory::WhoAmIReceipt> {
+        let session = self.inventory_session(account_id).await?;
+        self.whoami_with_session(session, route, auto_bind).await
+    }
+
+    pub(super) async fn whoami_with_session(
+        &self,
+        session: Session,
+        route: &RouteChoice,
+        auto_bind: bool,
+    ) -> Result<inventory::WhoAmIReceipt> {
+        let identity = self.observe_whoami_identity(&session, route).await?;
+        let (account_revision, bound, previous_remote_id) =
+            if identity.remote_account.key == session.access.remote_account.key {
+                self.store
+                    .record_whoami_verified(
+                        session.access.account.id,
+                        session.access.account.revision,
+                        session.access.credential_revision,
+                        &identity.remote_account.key,
+                    )
+                    .await?;
+                (session.access.account.revision, false, None)
+            } else if auto_bind {
+                match self
+                    .store
+                    .bind_account_remote_id(
+                        session.access.account.id,
+                        session.access.account.revision,
+                        session.access.credential_revision,
+                        &identity.remote_account.key,
+                    )
+                    .await
+                {
+                    Ok((next_rev, prev)) => (next_rev, prev.is_some(), prev),
+                    Err(Error::Conflict) => {
+                        self.store
+                            .record_whoami_identity_mismatch(
+                                session.access.account.id,
+                                session.access.credential_revision,
+                            )
+                            .await?;
+                        return Err(Error::Conflict);
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                (session.access.account.revision, false, None)
+            };
+        Ok(inventory::WhoAmIReceipt {
+            account_id: session.access.account.id,
+            account_revision,
+            remote_account: identity.remote_account,
+            display_name: identity.display_name,
+            handle: identity.handle,
+            bound,
+            previous_remote_id,
+        })
+    }
+
+    pub(super) async fn observe_whoami_identity(
+        &self,
+        session: &Session,
+        route: &RouteChoice,
+    ) -> Result<wire::AccountIdentity> {
+        if !session.client.descriptor().supports_whoami() {
+            return Err(Error::Invalid("provider does not support whoami"));
+        }
+        let result = self
+            .observe_inventory(session, InventoryAction::WhoAmI, route)
+            .await?;
+        let InventoryResult::WhoAmI(identity) = result else {
+            return Err(Error::Schema);
+        };
+        Ok(identity)
+    }
+
+    pub(super) async fn inventory_session(&self, id: Uuid) -> Result<Session> {
         let (account, credentials) = self.store.inventory_account(id).await?;
         let client = self.client(&account.provider).await?;
         let descriptor = client.descriptor();
@@ -375,7 +641,7 @@ impl Worker {
         })
     }
 
-    async fn prepare_inventory(
+    pub(super) async fn prepare_inventory(
         &self,
         session: &Session,
         route: &RouteChoice,
@@ -394,7 +660,11 @@ impl Worker {
         Ok((attempt, context, permit))
     }
 
-    async fn verify_session(&self, session: &Session, permit: &RoutePermit) -> Result<()> {
+    pub(super) async fn verify_session(
+        &self,
+        session: &Session,
+        permit: &RoutePermit,
+    ) -> Result<()> {
         if self.cancel.is_cancelled() || permit.cancellation().is_cancelled() {
             return Err(Error::Closed);
         }
@@ -410,7 +680,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn observe_inventory(
+    pub(super) async fn observe_inventory(
         &self,
         session: &Session,
         action: InventoryAction,

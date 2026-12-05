@@ -1,0 +1,9 @@
+{
+  "worker_executable": "/usr/local/bin/weft-media-derive",
+  "ffmpeg": "/usr/bin/ffmpeg",
+  "ffprobe": "/usr/bin/ffprobe",
+  "video_hwaccel": {
+    "backend": "vaapi",
+    "device": "/dev/dri/renderD128"
+  }
+}
