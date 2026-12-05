@@ -2279,7 +2279,7 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
         .observe_subscription(SPACE, &two_item, clock.now_ms())
         .await
         .unwrap();
-    let active_run = host
+    let active_cmd_id = if let Some(run) = host
         .management
         .store
         .admit_subscription_with_options(
@@ -2293,8 +2293,30 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
         )
         .await
         .unwrap()
-        .unwrap();
-    host.management.store.schedule_changed.notify_one();
+    {
+        host.management.store.schedule_changed.notify_one();
+        run.command_id
+    } else {
+        let hist = host
+            .management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(SubscriptionKey {
+                    workspace_id: SPACE.into(),
+                    item_id: two_item_id.clone(),
+                    ..Default::default()
+                })
+                .into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        hist.runs
+            .into_iter()
+            .find(|r| r.finished_at_ms.is_none())
+            .expect("expected active subscription run")
+            .command_id
+    };
     entered.notified().await;
 
     state.lock().await.set_page(
@@ -2316,7 +2338,7 @@ async fn w3a_mirror_cascade_pause_and_cross_account_shared_catalog() {
         "removing last valid RuleCreated binding must cascade pause subscription"
     );
     let finished = host
-        .wait_for_run_finished(&two_item_id, &active_run.command_id)
+        .wait_for_run_finished(&two_item_id, &active_cmd_id)
         .await;
     assert_ne!(
         finished.state, "running",
