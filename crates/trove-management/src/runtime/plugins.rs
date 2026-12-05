@@ -166,10 +166,26 @@ impl RestartSpec {
 pub(crate) type RespawnResult =
     std::result::Result<(PluginHandle, Option<Arc<capture::CaptureAccountPolicy>>), Error>;
 
+/// Inspect an executable registration's environment keys to determine whether
+/// the plugin uses the host's shared remux/scratch volume.
+/// Never inspects or logs environment values.
+pub(crate) fn registration_uses_scratch(registration: &Registration) -> bool {
+    let Endpoint::Executable(executable) = &registration.endpoint else {
+        return false;
+    };
+    executable.env.keys().any(|key| {
+        let key = key.to_string_lossy();
+        key.eq_ignore_ascii_case("WEFT_MEDIA_REMUX_WORKER")
+            || key.to_ascii_uppercase().contains("SCRATCH")
+            || key.to_ascii_uppercase().contains("REMUX_ROOT")
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct RegisteredPlugin {
     pub(crate) handle: PluginHandle,
     pub(crate) restart_spec: Option<RestartSpec>,
+    pub(crate) uses_scratch: bool,
     pub(crate) restart_count: u32,
     pub(crate) recent_restarts_ms: VecDeque<i64>,
     /// Authoritative sticky failure from reaping or a failed replacement handshake.
@@ -370,6 +386,14 @@ impl PluginRegistry {
         self.plugins.lock().await.remove(id);
         self.diagnostics.unregister(id);
         result
+    }
+
+    pub(crate) async fn plugin_uses_scratch(&self, id: &str) -> bool {
+        self.plugins
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|registered| registered.uses_scratch)
     }
 
     pub(crate) async fn ensure_healthy_plugin(&self, id: &str) -> Result<PluginHandle> {
@@ -747,5 +771,54 @@ mod tests {
             cause: Arc::new(E::Timeout),
             cleanup: Arc::new(E::Timeout),
         }));
+    }
+
+    #[test]
+    fn registration_uses_scratch_detects_remux_and_scratch_env_keys_case_insensitively() {
+        let make_exec = |keys: &[&str]| {
+            let mut executable = Executable::new("/bin/true");
+            for key in keys {
+                executable.env.insert((*key).into(), "opaque-value".into());
+            }
+            Registration {
+                plugin_id: "fixture-provider".into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::Executable(executable),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            }
+        };
+
+        assert!(!registration_uses_scratch(&make_exec(&[])));
+        assert!(!registration_uses_scratch(&make_exec(&[
+            "RUST_LOG",
+            "HTTP_PROXY",
+            "CUSTOM_TOKEN"
+        ])));
+        assert!(registration_uses_scratch(&make_exec(&[
+            "WEFT_MEDIA_REMUX_WORKER"
+        ])));
+        assert!(registration_uses_scratch(&make_exec(&[
+            "weft_media_remux_worker"
+        ])));
+        assert!(registration_uses_scratch(&make_exec(&[
+            "TROVE_NAS_SCRATCH_DIR"
+        ])));
+        assert!(registration_uses_scratch(&make_exec(&[
+            "custom_scratch_path"
+        ])));
+        assert!(registration_uses_scratch(&make_exec(&[
+            "PROVIDER_REMUX_ROOT"
+        ])));
+        assert!(registration_uses_scratch(&make_exec(&["remux_root_dir"])));
+
+        let dev_sock = Registration {
+            plugin_id: "dev-provider".into(),
+            artifact: "v1".into(),
+            endpoint: Endpoint::DevelopmentSocket(PathBuf::from("/tmp/dev.sock")),
+            startup_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(2),
+        };
+        assert!(!registration_uses_scratch(&dev_sock));
     }
 }

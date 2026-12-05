@@ -401,6 +401,7 @@ impl Management {
         let (browser_credentials, capture_account_policy) =
             validate_declaration(declaration, &registration.plugin_id, &registration.artifact)?;
         let restart_spec = RestartSpec::from_registration(&registration);
+        let uses_scratch = plugins::registration_uses_scratch(&registration);
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -434,6 +435,7 @@ impl Management {
         let registered = RegisteredPlugin {
             handle: plugin,
             restart_spec,
+            uses_scratch,
             restart_count: 0,
             recent_restarts_ms: Default::default(),
             quarantine_failure: None,
@@ -494,6 +496,7 @@ impl Management {
             RegisteredPlugin {
                 handle: plugin,
                 restart_spec: None,
+                uses_scratch: true,
                 restart_count: 0,
                 recent_restarts_ms: Default::default(),
                 quarantine_failure: None,

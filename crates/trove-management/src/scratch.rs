@@ -437,7 +437,16 @@ impl ScratchAdmission {
         let max_shared = u128::from(self.policy.max_shared_usage_bytes);
 
         let headroom_ok = available >= reserved + requested + safety + min_headroom;
-        let shared_usage_ok = used + reserved + requested <= max_shared;
+        let shared_usage_ok = if reserved_bytes == 0 {
+            // When no other scratch job is running, admit the first scratch job as
+            // long as on-disk resident cache stays within the shared budget and the
+            // volume keeps post-write free headroom above the floor. Otherwise a
+            // resident LRU cache >= 8 GiB would permanently prevent the worker from
+            // starting to evict older entries.
+            used <= max_shared && requested <= max_shared
+        } else {
+            used + reserved + requested <= max_shared
+        };
         headroom_ok && shared_usage_ok
     }
 
@@ -891,13 +900,14 @@ mod tests {
     #[test]
     fn stale_disk_sample_is_rejected_when_concurrent_reservation_drops_mid_probe() {
         // Scenario:
-        // - Job A holds an 8 GiB reservation.
+        // - Job C holds a 4 GiB active reservation and Job A holds a 4 GiB reservation.
         // - Job B starts probing for 6 GiB (sampling generation G).
-        // - Inside Job B's first probe, Job A finishes writing 12 GiB to disk and drops
-        //   its reservation (bumping generation to G+1), while probe #1 still returns the
-        //   stale `used = 0` sample.
+        // - Inside Job B's first probe, Job A finishes writing 8 GiB to disk and drops
+        //   its reservation (bumping generation to G+1, leaving reserved = 4 GiB > 0),
+        //   while probe #1 still returns the stale `used = 0` sample.
         // - Without generation checking, Job B would combine stale `used = 0` with new
-        //   `reserved = 0` and falsely admit 6 GiB when real usage is 12 + 6 = 18 GiB > 16 GiB!
+        //   `reserved = 4 GiB` (`0 + 4 + 6 = 10 <= 16`) and falsely admit 6 GiB when real
+        //   usage is `8 + 4 + 6 = 18 GiB > 16 GiB`!
         struct RacingProbe {
             call: AtomicUsize,
             on_first_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -907,7 +917,7 @@ mod tests {
             fn probe(&self) -> io::Result<VolumeSpace> {
                 let n = self.call.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    // Snapshot disk before Job A wrote its 12 GiB; then Job A writes & drops guard.
+                    // Snapshot disk before Job A wrote its 8 GiB; then Job A writes & drops guard.
                     if let Some(cb) = self.on_first_probe.lock().unwrap().take() {
                         cb();
                     }
@@ -917,11 +927,11 @@ mod tests {
                         used_bytes: Some(0),
                     })
                 } else {
-                    // Re-probe observes the real 12 GiB written to disk by Job A.
+                    // Re-probe observes the real 8 GiB written to disk by Job A.
                     Ok(VolumeSpace {
-                        available_bytes: 188 * GIB,
+                        available_bytes: 192 * GIB,
                         total_bytes: 500 * GIB,
-                        used_bytes: Some(12 * GIB),
+                        used_bytes: Some(8 * GIB),
                     })
                 }
             }
@@ -940,9 +950,8 @@ mod tests {
         });
         let admission = ScratchAdmission::with_probe(probe.clone(), policy);
 
-        // Admit Job A (8 GiB) using a separate non-racing probe step: first make call=1 return 0?
-        // Easier: put guard_a directly via try_acquire before installing the racing callback!
-        let guard_a = admission.try_acquire(8 * GIB).unwrap().unwrap();
+        let guard_c = admission.try_acquire(4 * GIB).unwrap().unwrap();
+        let guard_a = admission.try_acquire(4 * GIB).unwrap().unwrap();
         assert_eq!(admission.reserved_bytes(), 8 * GIB);
         // Reset probe call counter to 0 and install callback that drops guard_a mid-probe.
         probe.call.store(0, Ordering::SeqCst);
@@ -951,14 +960,83 @@ mod tests {
         }));
 
         // Job B asks for 6 GiB: probe #1 returns stale used=0, sees generation changed,
-        // re-probes -> probe #2 returns real used=12 GiB -> 12 + 6 = 18 > 16 -> MUST NOT ADMIT!
+        // re-probes -> probe #2 returns real used=8 GiB with reserved=4 GiB -> 8 + 4 + 6 = 18 > 16 -> MUST NOT ADMIT!
         let result = admission.try_acquire(6 * GIB).unwrap();
         assert!(
             result.is_none(),
-            "stale sample must be rejected and re-probed against real 12 GiB disk usage"
+            "stale sample must be rejected and re-probed against real 8 GiB disk usage"
         );
         assert_eq!(probe.call.load(Ordering::SeqCst), 2);
+        assert_eq!(admission.reserved_bytes(), 4 * GIB);
+        drop(guard_c);
         assert_eq!(admission.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn resident_cache_above_half_budget_admits_first_job_and_blocks_second_concurrent_job() {
+        // R8b: 9 GiB resident LRU cache on disk (`used = 9 GiB`, `reserved = 0`,
+        // `available = 100 GiB >= 32 GiB + 8 GiB + safety`):
+        // - First 8 GiB scratch job MUST be admitted (no self-deadlock!).
+        // - Second concurrent 8 GiB scratch job MUST wait cleanly until the first drops.
+        let probe = FakeProbe::new(100 * GIB, 200 * GIB, Some(9 * GIB));
+        let policy = ScratchPolicy {
+            min_headroom_bytes: 32 * GIB,
+            max_shared_usage_bytes: 16 * GIB,
+            safety_margin_bytes: 256 * MIB,
+            default_reservation_bytes: 2 * GIB,
+            recheck_interval: Duration::from_secs(60),
+        };
+        let admission = ScratchAdmission::with_probe(probe.clone(), policy);
+        let cancel = CancellationToken::new();
+        let pause = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+
+        // First 8 GiB job admitted immediately despite 9 + 8 = 17 > 16 because reserved == 0.
+        let first = admission
+            .try_acquire(8 * GIB)
+            .unwrap()
+            .expect("first scratch job must not deadlock against 9 GiB resident cache");
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+
+        // Second concurrent 8 GiB job sees reserved = 8 GiB > 0 -> 9 + 8 + 8 = 25 > 16 -> waits!
+        assert!(admission.try_acquire(8 * GIB).unwrap().is_none());
+        let before = probe.probes.load(Ordering::SeqCst);
+        let second_task = {
+            let admission = Arc::clone(&admission);
+            let cancel = cancel.clone();
+            let pause = pause.clone();
+            let shutdown = shutdown.clone();
+            tokio::spawn(
+                async move { admission.acquire(8 * GIB, &cancel, &pause, &shutdown).await },
+            )
+        };
+        probe.wait_probes(before + 1).await;
+        assert!(!second_task.is_finished());
+
+        // Dropping first wakes second immediately (reserved returns to 0, 9 GiB <= 16 GiB).
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(2), second_task)
+            .await
+            .expect("second job must resume after first releases")
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+        drop(second);
+        assert_eq!(admission.reserved_bytes(), 0);
+
+        // Free-floor invariant (32 GiB + requested + safety) is still strictly enforced at reserved == 0.
+        probe.set(39 * GIB, Some(9 * GIB));
+        assert!(
+            admission.try_acquire(8 * GIB).unwrap().is_none(),
+            "post-write free headroom floor must still block even when reserved == 0"
+        );
+
+        // Resident usage exceeding the 16 GiB shared budget itself also blocks even at reserved == 0.
+        probe.set(100 * GIB, Some(17 * GIB));
+        assert!(
+            admission.try_acquire(8 * GIB).unwrap().is_none(),
+            "on-disk usage above max_shared_usage_bytes must block even when reserved == 0"
+        );
     }
 
     #[test]

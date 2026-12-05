@@ -715,6 +715,8 @@ async fn scratch_admission_gate_waits_resumes_pauses_cancels_and_replays_cleanly
     let crash_marker = h.root.path().join("scratch-crash-once.marker");
     let mut reg = fixture_registration("obs-fixture");
     if let Endpoint::Executable(exe) = &mut reg.endpoint {
+        exe.env
+            .insert("WEFT_MEDIA_REMUX_WORKER".into(), "/bin/true".into());
         exe.env.insert(
             "OBS_CRASH_ONCE_FILE".into(),
             crash_marker.clone().into_os_string(),
@@ -751,8 +753,8 @@ async fn scratch_admission_gate_waits_resumes_pauses_cancels_and_replays_cleanly
     assert_eq!(done1.published_bytes, CONTENT.len() as u64);
     assert_eq!(scratch.reserved_bytes(), 0);
 
-    // Job 2 starts while shared usage cap (16 GiB) is saturated: cancelling withdraws cleanly.
-    probe.set(100 * GIB, Some(16 * GIB));
+    // Job 2 starts while shared usage cap (16 GiB) is exceeded on disk: cancelling withdraws cleanly.
+    probe.set(100 * GIB, Some(17 * GIB));
     let source2 = h.create_source("obs-fixture", "single-file-2").await;
     let cmd2 = h.submit_job(&source2, false).await;
     let before2 = probe.probe_count();
@@ -819,7 +821,7 @@ async fn scratch_admission_gate_waits_resumes_pauses_cancels_and_replays_cleanly
 
     // Job 4 waits on scratch while the plugin crashes and gets respawned in between:
     // Job 4 resolves the LIVE respawned PluginHandle AFTER scratch admission and succeeds!
-    probe.set(100 * GIB, Some(16 * GIB));
+    probe.set(100 * GIB, Some(17 * GIB));
     let cmd4 = h.submit_job(&source, false).await;
     let before4 = probe.probe_count();
     let exec4 = h
@@ -2324,6 +2326,169 @@ async fn real_weft_active_targets_cache_stats_and_ingest_stage_logs() {
     ] {
         assert!(!raw_log.contains(private_name));
     }
+
+    drop(gate_listener);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r8_non_scratch_provider_bypasses_scratch_cap_and_resident_cache_never_deadlocks() {
+    use tokio::io::AsyncReadExt;
+
+    let probe = FakeProbe::new(100 * GIB, 200 * GIB, Some(2 * GIB));
+    let policy = ScratchPolicy {
+        min_headroom_bytes: 32 * GIB,
+        max_shared_usage_bytes: 16 * GIB,
+        safety_margin_bytes: 256 * MIB,
+        default_reservation_bytes: 2 * GIB,
+        recheck_interval: Duration::from_secs(60),
+    };
+    let scratch = ScratchAdmission::with_probe(probe.clone(), policy);
+    let h = TestHost::open(Some(scratch.clone()), None, None, None).await;
+
+    let gate_sock = h.root.path().join("r8-gate.sock");
+    let gate_listener = tokio::net::UnixListener::bind(&gate_sock).unwrap();
+
+    // Register a scratch-using executable plugin (WEFT_MEDIA_REMUX_WORKER env set)
+    // and a non-scratch executable plugin (no remux/scratch env keys).
+    let mut scratch_reg = fixture_registration("scratch-provider");
+    if let Endpoint::Executable(exe) = &mut scratch_reg.endpoint {
+        exe.env
+            .insert("WEFT_MEDIA_REMUX_WORKER".into(), "/bin/true".into());
+        exe.env
+            .insert("OBS_GATE_SOCKET".into(), gate_sock.clone().into_os_string());
+    }
+    h.management.register(scratch_reg, None).await.unwrap();
+
+    let plain_reg = fixture_registration("plain-provider");
+    h.management.register(plain_reg, None).await.unwrap();
+
+    let submit_large = |source_id: &str| {
+        let command_id = id();
+        Submit {
+            command_id,
+            source_id: source_id.into(),
+            artifact: "obs-v1".into(),
+            max_file_bytes: 4 * GIB,
+            start: Some(false),
+            ..Default::default()
+        }
+    };
+
+    // R8a: Saturate 12 GiB of the 16 GiB shared scratch budget (+ 2 GiB on disk = 14 GiB).
+    // A non-scratch provider MUST run immediately without probing or waiting on scratch!
+    let guard_12 = scratch
+        .try_acquire(12 * GIB)
+        .unwrap()
+        .expect("12 GiB reservation fits in 16 GiB cap with 2 GiB used");
+    assert_eq!(scratch.reserved_bytes(), 12 * GIB);
+
+    let plain_src = h.create_source("plain-provider", "single-file").await;
+    let plain_req = submit_large(&plain_src);
+    let plain_cmd = plain_req.command_id.clone();
+    h.management.submit(plain_req).await.unwrap();
+    let probes_before_plain = probe.probe_count();
+    let plain_done = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.management
+            .start(TestHost::direct_start(&plain_cmd))
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .expect("non-scratch provider must never block behind a 12 GiB scratch reservation")
+    .unwrap();
+    assert_eq!(plain_done.state, "completed");
+    assert_eq!(plain_done.published_files, 1);
+    assert_eq!(
+        probe.probe_count(),
+        probes_before_plain,
+        "non-scratch provider must skip scratch volume probing entirely"
+    );
+    assert_eq!(scratch.reserved_bytes(), 12 * GIB);
+    drop(guard_12);
+    assert_eq!(scratch.reserved_bytes(), 0);
+
+    // R8b: Put 9 GiB of resident LRU cache on disk (`used = 9 GiB`, `reserved = 0`,
+    // `available = 100 GiB >= 32 GiB + 8 GiB + 256 MiB`).
+    // Job A (multi-target scratch job reserving 8 GiB) MUST start immediately (no self-deadlock!).
+    probe.set(100 * GIB, Some(9 * GIB));
+    let expected_job_reservation =
+        (h.host.capacity().per_provider().max(1) as u64 * 2 * GIB).min(16 * GIB);
+    assert_eq!(expected_job_reservation, 8 * GIB);
+
+    let scratch_dir_src = h.create_source("scratch-provider", "multi-dir").await;
+    let req_a = submit_large(&scratch_dir_src);
+    let cmd_a = req_a.command_id.clone();
+    h.management.submit(req_a).await.unwrap();
+    let exec_a = h
+        .management
+        .start(TestHost::direct_start(&cmd_a))
+        .await
+        .unwrap();
+
+    // Job A enters the gated target immediately, proving it was admitted despite 9 + 8 > 16!
+    let (mut gate_stream, _) =
+        tokio::time::timeout(Duration::from_secs(10), gate_listener.accept())
+            .await
+            .expect("first scratch job must not deadlock against 9 GiB resident cache")
+            .unwrap();
+    let mut byte = [0u8; 1];
+    gate_stream.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"g");
+    assert_eq!(scratch.reserved_bytes(), expected_job_reservation);
+
+    // While Job A holds 8 GiB (+ 9 GiB resident cache), a SECOND concurrent 8 GiB scratch job
+    // MUST wait cleanly in `pending`, while a non-scratch job still finishes immediately!
+    let scratch_file_src = h.create_source("scratch-provider", "single-file").await;
+    let req_b = submit_large(&scratch_file_src);
+    let cmd_b = req_b.command_id.clone();
+    h.management.submit(req_b).await.unwrap();
+    let probes_before_b = probe.probe_count();
+    let exec_b = h
+        .management
+        .start(TestHost::direct_start(&cmd_b))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        probe.wait_probes(probes_before_b + 1),
+    )
+    .await
+    .expect("second concurrent scratch job must probe and defer behind active Job A");
+    assert_eq!(h.management.job(&cmd_b).await.unwrap().state, "pending");
+
+    let plain_src2 = h.create_source("plain-provider", "single-file-2").await;
+    let plain_req2 = submit_large(&plain_src2);
+    let plain_cmd2 = plain_req2.command_id.clone();
+    h.management.submit(plain_req2).await.unwrap();
+    let plain_done2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.management
+            .start(TestHost::direct_start(&plain_cmd2))
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .expect("non-scratch provider must still complete while Job A holds scratch and Job B waits")
+    .unwrap();
+    assert_eq!(plain_done2.state, "completed");
+
+    // Release Job A: its 8 GiB reservation drops, waking Job B immediately (reserved == 0,
+    // used = 9 GiB <= 16 GiB) so Job B completes cleanly!
+    gate_stream.write_all(b"r").await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(15), exec_a.wait())
+        .await
+        .expect("Job A must finish after gate release");
+    let done_b = tokio::time::timeout(Duration::from_secs(15), exec_b.wait())
+        .await
+        .expect("Job B must wake and complete once Job A releases its reservation")
+        .unwrap();
+    assert_eq!(done_b.state, "completed");
+    assert_eq!(done_b.published_files, 1);
+    assert_eq!(scratch.reserved_bytes(), 0);
 
     drop(gate_listener);
     h.close().await;

@@ -686,7 +686,11 @@ async fn execute_inner(
         1
     };
     let _scratch_guard = match &control.scratch_admission {
-        Some(scratch) => {
+        Some(scratch)
+            if registry
+                .plugin_uses_scratch(&binding.request.plugin_id)
+                .await =>
+        {
             let bytes =
                 scratch.reservation_for_job(&binding.request, None, None, capture_concurrency);
             match scratch
@@ -715,7 +719,7 @@ async fn execute_inner(
                 }
             }
         }
-        None => None,
+        _ => None,
     };
     if control.cancel.is_cancelled() {
         return execution::withdraw(ingest, binding).await;

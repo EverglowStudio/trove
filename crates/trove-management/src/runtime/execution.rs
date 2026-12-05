@@ -502,7 +502,11 @@ async fn execute(
     let mut delay = Duration::from_millis(250);
     loop {
         let scratch_guard = match &control.scratch_admission {
-            Some(scratch) => {
+            Some(scratch)
+                if registry
+                    .plugin_uses_scratch(&binding.request.plugin_id)
+                    .await =>
+            {
                 let bytes = scratch.reservation_for_job(
                     &binding.request,
                     Some(snapshot),
@@ -533,7 +537,7 @@ async fn execute(
                     }
                 }
             }
-            None => None,
+            _ => None,
         };
         if control.cancel.is_cancelled() {
             drop(scratch_guard);
