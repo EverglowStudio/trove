@@ -16,9 +16,11 @@ const SOURCE_KIND_LABELS = Object.freeze({
 
 const SUB_BLOCK_LABELS = Object.freeze({
   no_remote_node: "仅本机可用：订阅需要已配对且具备调度能力的远端节点，本机仅支持一次性采集。",
+  unknown_node: "所选远端节点已不在配对列表中，请重新选择目标节点。",
   local_only: "本机暂不支持自动订阅，请切换至配对远端节点。",
   offline: "所选远端节点当前离线，请恢复在线或改选其他远端节点。",
   missing_scheduler: "所选远端节点未启用订阅调度器。",
+  provider_cannot_schedule: "所选远端节点的站点插件当前不可调度。",
   missing_plugin: "所选远端节点未安装该站点订阅插件。",
   missing_route: "所选远端节点缺少可用网络线路。",
   no_ready_account: "所选远端节点没有该站点的就绪账号凭据。",
@@ -86,6 +88,7 @@ export function evaluateClientSubscriptionEligibility(nodes, preferredNodeId, pr
       (a) => a.provider === provider && a.ready && a.enabled !== false
     );
     if (!ready.length) return blocked("no_ready_account");
+    if (plugin.can_schedule === false) return blocked("provider_cannot_schedule", ready);
     if (explicitAccountId) {
       if (ready.some((a) => a.account_id === explicitAccountId)) {
         return {
@@ -115,6 +118,14 @@ export function evaluateClientSubscriptionEligibility(nodes, preferredNodeId, pr
   if (preferredNodeId) {
     const found = nodes.find((n) => n.node_id === preferredNodeId);
     if (found) return inspectNode(found);
+    return {
+      eligible: false,
+      target_node_id: preferredNodeId,
+      target_node_label: null,
+      block_reason: "unknown_node",
+      resolved_account_id: null,
+      candidate_accounts: []
+    };
   }
   if (!remotes.length) {
     return {
@@ -146,8 +157,11 @@ export function initUnifiedUi({
   let activeTabName = "capture";
   let currentTab = null;
   let currentWindowId = null;
+  let scannedContext = null;
+  let scanGeneration = 0;
   let bridgeConnected = false;
   let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
+  let unconfirmedOps = [];
   let uiPrefs = { minImageDimension: DEFAULT_MIN_IMAGE_DIMENSION, autoCollapseOnSubmit: false };
 
   let currentDescriptor = null;
@@ -604,8 +618,12 @@ export function initUnifiedUi({
     }
     const importBtn = el("ui-import-selected");
     if (importBtn) {
-      importBtn.textContent = `导入选中 (${chosenCount})`;
-      importBtn.disabled = submitting || chosenCount === 0 || !effectiveCaptureNodeId();
+      const hasUnconfirmedCapture = unconfirmedOps.some((op) => op.action_kind === "submit_capture");
+      importBtn.textContent = hasUnconfirmedCapture
+        ? "核对未确认提交"
+        : `导入选中 (${chosenCount})`;
+      importBtn.disabled = submitting
+        || (!hasUnconfirmedCapture && (chosenCount === 0 || !effectiveCaptureNodeId()));
     }
   }
 
@@ -714,11 +732,23 @@ export function initUnifiedUi({
     }
   }
 
+  function applyBridgePush(connected, nextState, nextUnconfirmed) {
+    bridgeConnected = Boolean(connected);
+    if (nextState) bridgeState = nextState;
+    if (Array.isArray(nextUnconfirmed)) unconfirmedOps = nextUnconfirmed;
+    renderNodeSelectors();
+    renderNodesPanel();
+    renderTasks();
+    renderAuthorBar();
+    renderFooter();
+  }
+
   async function refreshBridgeState() {
     try {
       const snap = await api.runtime.sendMessage({ type: "bridge_snapshot" });
       bridgeConnected = Boolean(snap?.connected);
       if (snap?.state) bridgeState = snap.state;
+      if (Array.isArray(snap?.unconfirmed)) unconfirmedOps = snap.unconfirmed;
       if (snap?.prefs) {
         uiPrefs = snap.prefs;
         if (el("pref-min-image")) el("pref-min-image").value = String(uiPrefs.minImageDimension);
@@ -807,12 +837,29 @@ export function initUnifiedUi({
     } catch { /* Dedup is advisory display. */ }
   }
 
+  function invalidateScanState() {
+    scanGeneration += 1;
+    scannedContext = null;
+    currentDescriptor = null;
+    currentItems = [];
+    selectedIds = new Set();
+    expandedIds = new Set();
+    authorDescriptor = null;
+    authorSubscription = null;
+    authorEligibility = null;
+    renderAuthorBar();
+    renderCaptureList();
+  }
+
   async function scanCurrentPage() {
+    const generation = ++scanGeneration;
     try {
       const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+      if (generation !== scanGeneration) return;
       currentTab = tab ?? null;
       if (Number.isSafeInteger(tab?.windowId)) currentWindowId = tab.windowId;
       if (!tab?.id || !tab.url || !/^https?:/.test(tab.url)) {
+        scannedContext = null;
         currentDescriptor = null;
         currentItems = [];
         selectedIds = new Set();
@@ -822,20 +869,26 @@ export function initUnifiedUi({
         return;
       }
 
-      const sniffState = await api.runtime.sendMessage({
-        type: "tab_sniff_state",
-        tabId: tab.id,
-        minImageDimension: uiPrefs.minImageDimension
-      }).catch(() => ({ media: [], observations: [] }));
-
       let domSnapshot = null;
+      let documentId = null;
       try {
         const [result] = await api.scripting.executeScript({
           target: { tabId: tab.id, frameIds: [0] },
           func: extractGenericPageSnapshot
         });
         domSnapshot = result?.result ?? null;
+        documentId = typeof result?.documentId === "string" ? result.documentId : null;
       } catch { /* Tab may lack host permission yet; fall back to webRequest + observations. */ }
+      if (generation !== scanGeneration) return;
+
+      const sniffState = await api.runtime.sendMessage({
+        type: "tab_sniff_state",
+        tabId: tab.id,
+        url: tab.url,
+        documentId,
+        minImageDimension: uiPrefs.minImageDimension
+      }).catch(() => ({ media: [], observations: [] }));
+      if (generation !== scanGeneration) return;
 
       const observedSnapshots = (sniffState?.observations ?? []).map((entry) => entry.snapshot);
       const observedAuthor = observedSnapshots.find((snap) => snap?.author)?.author;
@@ -854,6 +907,7 @@ export function initUnifiedUi({
           sniffedMedia: sniffState?.media ?? []
         });
       }
+      if (generation !== scanGeneration) return;
       if (!descriptor) {
         const merged = deduplicateMediaItems(
           [...(domSnapshot?.items ?? []), ...(sniffState?.media ?? [])],
@@ -871,6 +925,12 @@ export function initUnifiedUi({
         };
       }
 
+      scannedContext = {
+        tabId: tab.id,
+        windowId: tab.windowId ?? currentWindowId,
+        url: tab.url,
+        documentId
+      };
       currentDescriptor = descriptor;
       currentItems = descriptor.items ?? [];
       // Default all selectable items checked for partial import!
@@ -885,6 +945,7 @@ export function initUnifiedUi({
       }).catch(() => {});
 
       await Promise.all([queryAuthorSubscription(), queryCatalogDedup()]);
+      if (generation !== scanGeneration) return;
       renderCaptureList();
     } catch {
       renderCaptureList();
@@ -972,6 +1033,7 @@ export function initUnifiedUi({
         ? {
           kind: "update_subscription",
           target_node_id: targetNodeId,
+          provider: authorDescriptor.provider,
           subscription_id: authorSubscription.subscription_id,
           expected_revision: authorSubscription.revision ?? "1",
           include_tags: authorTags,
@@ -992,6 +1054,9 @@ export function initUnifiedUi({
       if (resp?.result?.type === "subscription_updated") {
         authorSubscription = resp.result.subscription;
         if (feedback) feedback.textContent = isUpdate ? "订阅已更新。" : "已添加到远端订阅。";
+      } else if (resp?.result?.type === "unconfirmed") {
+        unconfirmedOps = [...unconfirmedOps, resp.result];
+        if (feedback) feedback.textContent = "订阅提交超时，状态未确认 (unconfirmed)，请先刷新核对后再操作。";
       } else {
         const reason = resp?.result?.block_reason;
         if (feedback) {
@@ -1014,17 +1079,67 @@ export function initUnifiedUi({
   });
 
   el("ui-import-selected")?.addEventListener("click", async () => {
-    if (submitting || !currentDescriptor || !currentTab?.url) return;
+    if (submitting) return;
+    const feedback = el("capture-feedback");
+    // If a prior capture write timed out unconfirmed, reconcile state first instead
+    // of silently minting a brand-new capture_id!
+    const pendingUnconfirmed = unconfirmedOps.find((op) => op.action_kind === "submit_capture");
+    if (pendingUnconfirmed) {
+      submitting = true;
+      renderFooter();
+      try {
+        const rec = await api.runtime.sendMessage({
+          type: "bridge_reconcile_unconfirmed",
+          requestId: pendingUnconfirmed.request_id
+        });
+        if (rec?.ok) {
+          applyBridgePush(true, rec.state, rec.unconfirmed);
+          if (feedback) feedback.textContent = "已同步节点任务状态，请在任务页核对后决定是否重新导入。";
+          setActiveTab("tasks");
+        } else if (feedback) {
+          feedback.textContent = "仍无法连接桥接节点，原提交状态仍未确认 (unconfirmed)。";
+        }
+      } finally {
+        submitting = false;
+        renderFooter();
+      }
+      return;
+    }
+
+    if (!currentDescriptor || !currentTab?.url || !scannedContext) return;
     const chosen = selectableItems().filter((item) => selectedIds.has(item.id));
     const targetNodeId = effectiveCaptureNodeId();
     if (!chosen.length || !targetNodeId) return;
-    const feedback = el("capture-feedback");
     submitting = true;
     renderFooter();
     try {
+      // Re-verify live active tab & document identity immediately before submission
+      // so a SidePanel never submits stale items after switching tabs or navigating.
+      const [liveTab] = await api.tabs.query({ active: true, currentWindow: true });
+      if (!liveTab || liveTab.id !== scannedContext.tabId || liveTab.url !== scannedContext.url) {
+        if (feedback) feedback.textContent = "页面已切换或导航，已中止旧提交并重新扫描…";
+        submitting = false;
+        invalidateScanState();
+        await scanCurrentPage();
+        return;
+      }
+      if (scannedContext.documentId && typeof api?.scripting?.executeScript === "function") {
+        const [docCheck] = await api.scripting.executeScript({
+          target: { tabId: liveTab.id, frameIds: [0] },
+          func: () => location.href
+        }).catch(() => [null]);
+        if (!docCheck || docCheck.documentId !== scannedContext.documentId || docCheck.result !== scannedContext.url) {
+          if (feedback) feedback.textContent = "页面文档已刷新，已中止旧提交并重新扫描…";
+          submitting = false;
+          invalidateScanState();
+          await scanCurrentPage();
+          return;
+        }
+      }
+
       const snapshot = {
-        url: currentTab.url,
-        title: currentDescriptor.pageMetadata?.title || currentTab.title || "Captured page",
+        url: liveTab.url,
+        title: currentDescriptor.pageMetadata?.title || liveTab.title || "Captured page",
         user_agent: userAgent(),
         source_key: currentDescriptor.workExternalId ?? null,
         page_metadata: currentDescriptor.pageMetadata
@@ -1037,7 +1152,7 @@ export function initUnifiedUi({
       let headers = { page: [{ name: "user-agent", value: snapshot.user_agent }], media: chosen.map(() => [{ name: "user-agent", value: snapshot.user_agent }]) };
       try {
         if (api?.permissions?.contains && api?.cookies?.getAllCookieStores) {
-          headers = await captureHeaders(api, snapshot, mediaPayload, currentTab.id, false);
+          headers = await captureHeaders(api, snapshot, mediaPayload, liveTab.id, false);
         }
       } catch { /* Fallback to UA-only headers. */ }
 
@@ -1071,6 +1186,17 @@ export function initUnifiedUi({
         if (uiPrefs.autoCollapseOnSubmit && !isSidePanelContext() && typeof win?.close === "function") {
           win.close();
         }
+      } else if (resp?.result?.type === "unconfirmed") {
+        unconfirmedOps = [
+          ...unconfirmedOps.filter((op) => op.request_id !== resp.result.request_id),
+          {
+            request_id: resp.result.request_id,
+            action_kind: "submit_capture",
+            capture_id: resp.result.capture_id ?? capture.capture_id,
+            target_node_id: targetNodeId
+          }
+        ];
+        if (feedback) feedback.textContent = `提交超时，状态未确认 (unconfirmed, capture=${capture.capture_id.slice(0, 8)})：请点击核对任务状态。`;
       } else if (feedback) {
         feedback.textContent = `提交失败 (${resp?.result?.code ?? "host_unavailable"})`;
       }
@@ -1102,6 +1228,33 @@ export function initUnifiedUi({
     }).catch(() => ({ ...uiPrefs, autoCollapseOnSubmit: checked }));
   });
 
+  // Live Service Worker bridge_state push & SidePanel tab/navigation binding.
+  const onRuntimePush = (message) => {
+    if (message?.type === "bridge_state_push") {
+      applyBridgePush(message.connected, message.state, message.unconfirmed);
+    }
+  };
+  const onTabActivated = (activeInfo) => {
+    if (Number.isSafeInteger(currentWindowId) && activeInfo?.windowId !== currentWindowId) return;
+    invalidateScanState();
+    void scanCurrentPage();
+  };
+  const onTabUpdated = (tabId, changeInfo) => {
+    if (tabId !== currentTab?.id) return;
+    if (changeInfo?.status === "loading" || changeInfo?.status === "complete" || typeof changeInfo?.url === "string") {
+      invalidateScanState();
+      void scanCurrentPage();
+    }
+  };
+  api?.runtime?.onMessage?.addListener?.(onRuntimePush);
+  api?.tabs?.onActivated?.addListener?.(onTabActivated);
+  api?.tabs?.onUpdated?.addListener?.(onTabUpdated);
+  win?.addEventListener?.("pagehide", () => {
+    api?.runtime?.onMessage?.removeListener?.(onRuntimePush);
+    api?.tabs?.onActivated?.removeListener?.(onTabActivated);
+    api?.tabs?.onUpdated?.removeListener?.(onTabUpdated);
+  });
+
   const ready = (async () => {
     setActiveTab("capture");
     await refreshBridgeState();
@@ -1116,7 +1269,10 @@ export function initUnifiedUi({
     getState: () => ({
       activeTabName,
       currentWindowId,
+      scannedContext,
+      bridgeConnected,
       bridgeState,
+      unconfirmedOps: [...unconfirmedOps],
       uiPrefs,
       currentItems,
       selectedIds: [...selectedIds],

@@ -128,3 +128,70 @@ test("origin-scoped cookie rules enforce required & forbidden values only on the
   assert.equal(okSibling.materials.length, 1);
   assert.equal(okSibling.materials[0].value.value, "session_id=s2");
 });
+
+test("overlapping include_subdomains resolves to most specific suffix and optional cookie field cannot be skipped when scope requires cookies", async () => {
+  const { credentialMaterials } = await import("../credential-collection.js");
+  const requestCollection = {
+    page_scopes: [
+      { origin: "https://site.example", include_subdomains: true },
+      {
+        origin: "https://vip.site.example",
+        include_subdomains: true,
+        required_cookies: ["vip_pass"]
+      }
+    ],
+    collector: {
+      capability: "request_headers_v1",
+      parameters: {
+        cookie_root: "site.example",
+        scope: {
+          origin: "https://api.site.example",
+          path: "/v1/me",
+          path_match: "exact",
+          required_headers: ["authorization"],
+          optional_headers: ["cookie"]
+        }
+      }
+    },
+    fields: [
+      {
+        id: "authorization",
+        required: true,
+        source: { kind: "header", name: "authorization", transform: "none" },
+        validation: { kind: "header", max_bytes: 512 }
+      },
+      {
+        id: "cookie",
+        required: false,
+        source: { kind: "header", name: "cookie", transform: "none" },
+        validation: { kind: "cookie", required: [], allowed: null, token_values: false }
+      },
+      {
+        id: "user_agent",
+        required: true,
+        source: { kind: "user_agent" },
+        validation: { kind: "header", max_bytes: 512 }
+      }
+    ]
+  };
+  validateCollection(requestCollection);
+  // Most specific subdomain scope wins regardless of array order.
+  assert.equal(
+    pageScopeForOrigin(requestCollection, "https://edge.vip.site.example").origin,
+    "https://vip.site.example"
+  );
+  // Sibling origin may omit optional cookie.
+  const okRoot = credentialMaterials(requestCollection, "https://www.site.example", "TroveUA/1", {
+    observation: { headers: { authorization: "Token ok" }, query: new URLSearchParams() }
+  });
+  assert.equal(okRoot.some((m) => m.id === "cookie"), false);
+  // Specific subdomain scope with required_cookies rejects omitted cookie material.
+  assert.throws(() => credentialMaterials(requestCollection, "https://edge.vip.site.example", "TroveUA/1", {
+    observation: { headers: { authorization: "Token ok" }, query: new URLSearchParams() }
+  }));
+  // Present required cookie passes.
+  const okVip = credentialMaterials(requestCollection, "https://edge.vip.site.example", "TroveUA/1", {
+    observation: { headers: { authorization: "Token ok", cookie: "vip_pass=valid" }, query: new URLSearchParams() }
+  });
+  assert.equal(okVip.some((m) => m.id === "cookie"), true);
+});

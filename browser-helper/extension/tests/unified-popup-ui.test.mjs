@@ -193,6 +193,20 @@ test("evaluateClientSubscriptionEligibility enforces remote-only, provider route
     evaluateClientSubscriptionEligibility(accDisabled, "nas-remote-1", "trove.site-alpha").block_reason,
     "no_ready_account"
   );
+
+  // Explicit `can_schedule: false` authoritatively blocks scheduling.
+  const cannotSched = structuredClone(state.nodes);
+  cannotSched[1].plugins[1].can_schedule = false;
+  assert.equal(
+    evaluateClientSubscriptionEligibility(cannotSched, "nas-remote-1", "trove.site-alpha").block_reason,
+    "provider_cannot_schedule"
+  );
+
+  // Explicit unknown node never silently falls back to another remote.
+  assert.equal(
+    evaluateClientSubscriptionEligibility(state.nodes, "ghost-node", "trove.site-alpha").block_reason,
+    "unknown_node"
+  );
 });
 
 test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, partial import, inline preview, tasks, and author subscription bar", async (t) => {
@@ -471,4 +485,133 @@ test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, pa
   elements.get("ui-capture-node").value = "nas-remote-1";
   await elements.get("ui-capture-node").emit("change");
   assert.ok(rpcs.some((r) => r.kind === "set_target_preferences" && r.capture_target_node_id === "nas-remote-1"));
+});
+
+test("SidePanel re-verifies active tab/document before submit, handles unconfirmed timeout reconciliation, and applies live bridge_state_push", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  let activeTab = { id: 70, windowId: 5, url: "https://media.example/post/1", title: "Post 1" };
+  let activeDocId = "doc-v1";
+  let onMessageListener = null;
+  let onActivatedListener = null;
+  let submitAttempt = 0;
+  let reconciled = false;
+
+  const fakeApi = {
+    tabs: {
+      async query() { return [activeTab]; },
+      onActivated: {
+        addListener(fn) { onActivatedListener = fn; },
+        removeListener() {}
+      },
+      onUpdated: { addListener() {}, removeListener() {} }
+    },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{
+            documentId: activeDocId,
+            result: {
+              url: activeTab.url,
+              title: activeTab.title,
+              user_agent: "TroveUA/1",
+              page_metadata: { title: activeTab.title, canonical_url: activeTab.url },
+              items: [{
+                id: "dom-1",
+                url: "https://media.example/img1.jpg",
+                previewUrl: "https://media.example/img1.jpg",
+                displayName: "img1.jpg",
+                kind: "image",
+                mimeType: "image/jpeg",
+                width: 800,
+                height: 600,
+                sourceKind: "dom",
+                sourceKey: null
+              }]
+            }
+          }];
+        }
+        return [{ documentId: activeDocId, result: activeTab.url }];
+      }
+    },
+    runtime: {
+      onMessage: {
+        addListener(fn) { onMessageListener = fn; },
+        removeListener() {}
+      },
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") {
+          return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false }, unconfirmed: [] };
+        }
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "bridge_reconcile_unconfirmed") {
+          reconciled = true;
+          return { ok: true, state, unconfirmed: [] };
+        }
+        if (message.type === "bridge_rpc") {
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "submit_capture") {
+            submitAttempt += 1;
+            return {
+              result: {
+                type: "unconfirmed",
+                code: "unconfirmed",
+                request_id: "req-unconfirmed-1",
+                capture_id: message.action.capture.capture_id,
+                action_kind: "submit_capture"
+              }
+            };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({
+    doc,
+    api: fakeApi,
+    win: { location: { search: "?sidepanel=1" }, innerWidth: 480, addEventListener() {} }
+  });
+  await controller.ready;
+
+  // 1) Live bridge_state_push from Service Worker updates Tasks badge immediately.
+  assert.ok(onMessageListener);
+  onMessageListener({
+    type: "bridge_state_push",
+    connected: true,
+    state: { ...state, jobs: [...state.jobs, { ...state.jobs[0], command_id: "job-running-2" }] },
+    unconfirmed: []
+  });
+  assert.equal(elements.get("tasks-badge").textContent, "2");
+
+  // 2) If active document changed before submit click, stale submission is ABORTED without calling submit_capture!
+  activeDocId = "doc-v2-reloaded";
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submitAttempt, 0);
+  assert.equal(controller.getState().scannedContext.documentId, "doc-v2-reloaded");
+
+  // 3) Submitting on matching document that times out surfaces `unconfirmed` & requires reconciliation (no fresh duplicate submit!).
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submitAttempt, 1);
+  assert.equal(elements.get("ui-import-selected").textContent, "核对未确认提交");
+  assert.equal(controller.getState().unconfirmedOps.length, 1);
+
+  // Clicking again reconciles instead of minting a fresh capture_id!
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submitAttempt, 1);
+  assert.equal(reconciled, true);
+  assert.equal(controller.getState().unconfirmedOps.length, 0);
+
+  // 4) Switching tabs via tabs.onActivated immediately clears stale items and rescans new tab.
+  activeTab = { id: 71, windowId: 5, url: "https://other.example/post/2", title: "Post 2" };
+  activeDocId = "doc-other";
+  onActivatedListener({ tabId: 71, windowId: 5 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(controller.getState().scannedContext.tabId, 71);
+  assert.equal(controller.getState().scannedContext.url, "https://other.example/post/2");
 });

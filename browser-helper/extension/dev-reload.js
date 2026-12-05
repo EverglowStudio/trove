@@ -17,8 +17,31 @@ async function sha256Hex(buffer, subtle) {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function queryIsDevelopmentInstall(api) {
+  if (typeof api?.management?.getSelf !== "function") {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    try {
+      let settled = false;
+      const done = (info) => {
+        if (settled) return;
+        settled = true;
+        resolve(info?.installType === "development");
+      };
+      const maybePromise = api.management.getSelf(done);
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(done, () => done(null));
+      }
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 // Register an unpacked-only external hook so the workspace CLI can trigger chrome.runtime.reload()
 // and verify the freshly booted service worker without exposing remote debugging or new permissions.
+// Requires BOTH absence of `update_url` AND `chrome.management.getSelf().installType === "development"`.
 export function registerDevReload(
   api,
   {
@@ -31,7 +54,8 @@ export function registerDevReload(
   if (typeof api?.runtime?.getManifest !== "function"
       || typeof api?.runtime?.onMessageExternal?.addListener !== "function"
       || typeof api?.runtime?.reload !== "function"
-      || typeof api?.runtime?.getURL !== "function") {
+      || typeof api?.runtime?.getURL !== "function"
+      || typeof api?.management?.getSelf !== "function") {
     return false;
   }
   const initialManifest = api.runtime.getManifest();
@@ -39,6 +63,7 @@ export function registerDevReload(
   if (!initialManifest || Object.hasOwn(initialManifest, "update_url")) {
     return false;
   }
+  const isDevelopmentPromise = queryIsDevelopmentInstall(api);
 
   api.runtime.onMessageExternal.addListener((message, sender, respond) => {
     if (sender?.id !== DEV_RELOADER_EXTENSION_ID) return false;
@@ -49,10 +74,18 @@ export function registerDevReload(
 
     if (message.type === "dev_reload") {
       if (Object.keys(message).length !== 2) return false;
-      const manifest = api.runtime.getManifest();
-      respond({ ok: true, id: api.runtime.id, boot_id: bootId, version: manifest.version });
-      scheduleReload(() => { api.runtime.reload(); });
-      return false;
+      (async () => {
+        if (!(await isDevelopmentPromise)) {
+          respond({ ok: false, error: "not_development" });
+          return;
+        }
+        const manifest = api.runtime.getManifest();
+        respond({ ok: true, id: api.runtime.id, boot_id: bootId, version: manifest.version });
+        scheduleReload(() => { api.runtime.reload(); });
+      })().catch(() => {
+        respond({ ok: false, error: "reload_failed" });
+      });
+      return true;
     }
 
     if (message.type === "dev_probe") {
@@ -67,6 +100,10 @@ export function registerDevReload(
         return false;
       }
       (async () => {
+        if (!(await isDevelopmentPromise)) {
+          respond({ ok: false, error: "not_development" });
+          return;
+        }
         const files = {};
         for (const relPath of requestedFiles) {
           const response = await fetchImpl(api.runtime.getURL(relPath));

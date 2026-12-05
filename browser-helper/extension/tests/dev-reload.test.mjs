@@ -18,9 +18,16 @@ function createEvent() {
   };
 }
 
-function makeApi({ manifest, reloadCalls = [], id = "b".repeat(32) } = {}) {
+function makeApi({
+  manifest,
+  reloadCalls = [],
+  id = "b".repeat(32),
+  installType = "development",
+  withManagement = true,
+  rejectSelf = false,
+} = {}) {
   const onMessageExternal = createEvent();
-  return {
+  const api = {
     onMessageExternal,
     runtime: {
       id,
@@ -30,9 +37,17 @@ function makeApi({ manifest, reloadCalls = [], id = "b".repeat(32) } = {}) {
       reload: () => { reloadCalls.push(Date.now()); },
     },
   };
+  if (withManagement) {
+    api.management = {
+      getSelf: () => (rejectSelf
+        ? Promise.reject(new Error("management unavailable"))
+        : Promise.resolve({ id, installType })),
+    };
+  }
+  return api;
 }
 
-test("registerDevReload stays inactive for packaged extensions with update_url", () => {
+test("registerDevReload stays inactive for packaged extensions with update_url or without management.getSelf", () => {
   const api = makeApi({
     manifest: {
       manifest_version: 3,
@@ -44,6 +59,60 @@ test("registerDevReload stays inactive for packaged extensions with update_url",
   });
   assert.equal(registerDevReload(api), false);
   assert.equal(api.onMessageExternal.count, 0);
+
+  const noMgmt = makeApi({
+    manifest: {
+      manifest_version: 3,
+      name: "Trove Browser Helper",
+      version: "0.6.19",
+      background: { service_worker: "background.js" },
+    },
+    withManagement: false,
+  });
+  assert.equal(registerDevReload(noMgmt), false);
+  assert.equal(noMgmt.onMessageExternal.count, 0);
+});
+
+test("registerDevReload fails closed when chrome.management.getSelf installType is not development", async () => {
+  for (const mode of [{ installType: "normal" }, { installType: "admin" }, { installType: "sideload" }, { rejectSelf: true }]) {
+    const reloadCalls = [];
+    const api = makeApi({
+      manifest: {
+        manifest_version: 3,
+        name: "Trove Browser Helper",
+        version: "0.6.19",
+        background: { service_worker: "background.js" },
+      },
+      reloadCalls,
+      ...mode,
+    });
+    assert.equal(registerDevReload(api, { bootId: "boot-nondev", scheduleReload: (fn) => fn() }), true);
+
+    const reloadReply = await new Promise((resolve) => {
+      assert.equal(
+        api.onMessageExternal.dispatch(
+          { version: 1, type: "dev_reload" },
+          { id: DEV_RELOADER_EXTENSION_ID },
+          resolve,
+        ),
+        true,
+      );
+    });
+    assert.deepEqual(reloadReply, { ok: false, error: "not_development" });
+    assert.equal(reloadCalls.length, 0);
+
+    const probeReply = await new Promise((resolve) => {
+      assert.equal(
+        api.onMessageExternal.dispatch(
+          { version: 1, type: "dev_probe", files: ["manifest.json"] },
+          { id: DEV_RELOADER_EXTENSION_ID },
+          resolve,
+        ),
+        true,
+      );
+    });
+    assert.deepEqual(probeReply, { ok: false, error: "not_development" });
+  }
 });
 
 test("registerDevReload rejects foreign senders, unknown fields, and path traversal", () => {
@@ -135,12 +204,16 @@ test("dev_probe hashes requested extension files and dev_reload schedules chrome
   assert.equal(probeReply.files["manifest.json"], createHash("sha256").update(files.get("manifest.json")).digest("hex"));
   assert.equal(probeReply.files["background.js"], createHash("sha256").update(files.get("background.js")).digest("hex"));
 
-  let reloadReply;
-  api.onMessageExternal.dispatch(
-    { version: 1, type: "dev_reload" },
-    { id: DEV_RELOADER_EXTENSION_ID },
-    (reply) => { reloadReply = reply; },
-  );
+  const reloadReply = await new Promise((resolve) => {
+    assert.equal(
+      api.onMessageExternal.dispatch(
+        { version: 1, type: "dev_reload" },
+        { id: DEV_RELOADER_EXTENSION_ID },
+        resolve,
+      ),
+      true,
+    );
+  });
   assert.deepEqual(reloadReply, { ok: true, id: api.runtime.id, boot_id: "boot-fixed", version: "0.6.19" });
   assert.equal(reloadCalls.length, 0);
   assert.equal(scheduled.length, 1);

@@ -3,6 +3,7 @@ import test from "node:test";
 import { extractPageMetadataFromDocument } from "../page-metadata.js";
 import {
   desensitizeUrl,
+  sanitizePassiveObservation,
   classifyMediaFromHeaders,
   deduplicateMediaItems,
   updateTabBadge,
@@ -57,13 +58,15 @@ test("extractPageMetadataFromDocument combines JSON-LD, OpenGraph, Twitter Card,
   });
 });
 
-test("desensitizeUrl strips credentials and redacts signature/token query parameters", () => {
-  const safe = desensitizeUrl("https://user:pass@cdn.example/video.mp4?quality=1080&token=secret123&X-Amz-Signature=deadbeef");
+test("desensitizeUrl strips credentials, fragments, and ALL query values including arbitrary tickets", () => {
+  const safe = desensitizeUrl("https://user:pass@cdn.example/video.mp4?quality=1080&ticket=opaque999&X-Amz-Signature=deadbeef#access_token=fragsecret");
   assert.equal(safe.includes("user:pass"), false);
-  assert.equal(safe.includes("secret123"), false);
+  assert.equal(safe.includes("1080"), false);
+  assert.equal(safe.includes("opaque999"), false);
   assert.equal(safe.includes("deadbeef"), false);
-  assert.match(safe, /quality=1080/);
-  assert.match(safe, /token=%2A%2A%2A|token=\*\*\*/);
+  assert.equal(safe.includes("fragsecret"), false);
+  assert.equal(safe.includes("#"), false);
+  assert.equal(safe, "https://cdn.example/video.mp4?quality=***&ticket=***&X-Amz-Signature=***");
 });
 
 test("classifyMediaFromHeaders classifies video/audio/image/HLS and skips tiny icons & DASH", () => {
@@ -138,15 +141,58 @@ test("MediaSniffer tracks per-tab media & observations, updates badge, and clear
   assert.equal(sniffer.getMedia(12).length, 1);
   assert.deepEqual(badgeUpdates.at(-2), ["text", { tabId: 12, text: "1" }]);
 
-  sniffer.recordObservation(12, "site-alpha", { assets: [{ asset_id: "p0" }, { asset_id: "p1" }, { asset_id: "p2" }] });
-  assert.equal(sniffer.getObservations(12).length, 1);
+  // Same-URL reload (status: "loading" without url) and SPA URL change both clear stale entries!
+  sniffer.recordObservation(12, "site-alpha", {
+    work_id: "w1",
+    cookies: "session=secret",
+    headers: { authorization: "Bearer raw" },
+    assets: [
+      { asset_id: "p0", url: "https://cdn.example/p0.jpg", kind: "image" },
+      { asset_id: "p1", url: "https://cdn.example/p1.jpg", kind: "image" },
+      { asset_id: "p2", url: "https://cdn.example/p2.jpg", kind: "image" }
+    ]
+  }, { url: "https://site.example/work/1", documentId: "doc-1" });
+  const obs = sniffer.getObservations(12, { url: "https://site.example/work/1", documentId: "doc-1" });
+  assert.equal(obs.length, 1);
+  // Secrets stripped by allowlist sanitizer!
+  assert.equal(obs[0].snapshot.cookies, undefined);
+  assert.equal(obs[0].snapshot.headers, undefined);
   assert.deepEqual(badgeUpdates.at(-2), ["text", { tabId: 12, text: "3" }]);
 
-  // Navigating the tab resets both sniffed media and observations and clears the badge.
-  listeners.updated(12, { status: "loading", url: "https://other.example/" });
+  // Document mismatch filters out stale observations & ignores late responses from old doc.
+  assert.equal(sniffer.getObservations(12, { url: "https://site.example/work/1", documentId: "doc-2" }).length, 0);
+  listeners.headers({
+    tabId: 12,
+    statusCode: 200,
+    documentId: "old-doc",
+    url: "https://cdn.example/stale.mp4",
+    type: "media",
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+  });
+  assert.equal(sniffer.getMedia(12).some((m) => m.url.includes("stale.mp4")), false);
+
+  // Same-URL reload without `url` field clears stale cache & badge.
+  listeners.updated(12, { status: "loading" }, { url: "https://site.example/work/1" });
   assert.equal(sniffer.getMedia(12).length, 0);
   assert.equal(sniffer.getObservations(12).length, 0);
   assert.deepEqual(badgeUpdates.at(-1), ["text", { tabId: 12, text: "" }]);
+
+  // SPA pushState URL change (without status: "loading") also clears stale cache.
+  sniffer.recordObservation(12, "site-alpha", {
+    work_id: "w2",
+    assets: [{ asset_id: "a1", url: "https://cdn.example/a1.jpg", kind: "image" }]
+  }, { url: "https://site.example/work/1" });
+  assert.equal(sniffer.getObservations(12).length, 1);
+  listeners.updated(12, { url: "https://site.example/work/2" }, { url: "https://site.example/work/2" });
+  assert.equal(sniffer.getObservations(12).length, 0);
+
+  // Oversized passive observation (> 64 KiB) is rejected fail-closed.
+  const hugeAssets = Array.from({ length: 128 }, (_, i) => ({
+    asset_id: `asset-${i}`,
+    url: `https://cdn.example/${"a".repeat(600)}-${i}.jpg`,
+    kind: "image"
+  }));
+  assert.equal(sanitizePassiveObservation({ work_id: "huge", assets: hugeAssets }), null);
 
   // Verify 99+ cap.
   updateTabBadge(fakeApi, 12, 140, "media");

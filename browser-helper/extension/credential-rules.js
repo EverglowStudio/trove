@@ -180,9 +180,11 @@ export function pageScopeForOrigin(collection, origin) {
   const url = originUrl(origin);
   const exactMatch = collection.page_scopes.find((scope) => scope.origin === origin);
   if (exactMatch) return exactMatch;
-  const subMatch = collection.page_scopes.find((scope) => scope.include_subdomains && within(url.hostname, new URL(scope.origin).hostname));
-  if (!subMatch) fail("The current site does not match the authorized collection rule.", "credential_origin");
-  return subMatch;
+  const subMatches = collection.page_scopes
+    .filter((scope) => scope.include_subdomains && within(url.hostname, new URL(scope.origin).hostname))
+    .sort((a, b) => b.origin.length - a.origin.length);
+  if (!subMatches.length) fail("The current site does not match the authorized collection rule.", "credential_origin");
+  return subMatches[0];
 }
 
 export function credentialOrigin(collection, origin) {
@@ -191,11 +193,10 @@ export function credentialOrigin(collection, origin) {
 }
 
 export function cookieRoot(collection, origin) {
-  credentialOrigin(collection, origin);
+  const scope = pageScopeForOrigin(collection, origin);
   const host = new URL(origin).hostname;
   const root = collection.collector.capability === "cookies_v1" ? collection.collector.parameters.root : collection.collector.parameters.cookie_root;
-  return within(host, root) ? root : new URL(collection.page_scopes.find((scope) => scope.origin === origin
-    || scope.include_subdomains && within(host, new URL(scope.origin).hostname)).origin).hostname;
+  return within(host, root) ? root : new URL(scope.origin).hostname;
 }
 
 export function credentialPermissions(collection, origin) {

@@ -78,9 +78,10 @@ function validateMaterialFields(fields, origin, materials, scope) {
     validateValue(rules.get(material.id).validation, material.value, origin, scope);
     values.set(material.id, material.value);
   }
+  const scopeRequiresCookie = (scope?.required_cookies?.length ?? 0) > 0;
   for (const field of fields) {
     const material = values.get(field.id);
-    if (field.required && !material) invalid();
+    if ((field.required || (scopeRequiresCookie && field.validation.kind === "cookie")) && !material) invalid();
     if (material && field.source.kind === "cookie_value"
         && material.value !== cookieValue(values.get(field.source.field)?.value, field.source.name)) invalid();
     if (material && field.source.kind === "header" && field.source.transform === "strip_bearer"
@@ -137,7 +138,10 @@ function materialFields(fields, origin, userAgent, { cookie, observation, identi
       case "session_capture": value = capture; break;
       default: invalid();
     }
-    if (value === undefined) { if (field.required) invalid(); continue; }
+    if (value === undefined) {
+      if (field.required || ((scope?.required_cookies?.length ?? 0) > 0 && field.validation.kind === "cookie")) invalid();
+      continue;
+    }
     const material = source.kind === "session_capture" ? { kind: "capture_v1", value } : text(value);
     validateValue(field.validation, material, origin, scope);
     collected.set(field.id, material);
