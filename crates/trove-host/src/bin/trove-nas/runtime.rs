@@ -308,8 +308,30 @@ impl Services {
                 source.attach(&store)?;
             }
         }
-        store.attach_host_operations(layout.root.join("logs"), layout.root.join("cas"));
-        self.management = Some(Management::new_with_download_admission(
+        let volume_root = layout.root.parent().unwrap_or(&layout.root);
+        let scratch_location = trove_management::scratch::resolve_scratch_location(volume_root);
+        #[cfg(not(test))]
+        let scratch_policy = trove_management::scratch::ScratchPolicy::default();
+        #[cfg(test)]
+        let scratch_policy = {
+            let mut policy = trove_management::scratch::ScratchPolicy::default();
+            if let Some(reserve) = config.volume.test_reserve {
+                policy.min_headroom_bytes = policy.min_headroom_bytes.min(reserve);
+                policy.safety_margin_bytes = 0;
+            }
+            policy
+        };
+        let scratch_admission = trove_management::scratch::ScratchAdmission::new(
+            scratch_location.clone(),
+            scratch_policy,
+        );
+        store.attach_host_operations_with_volumes(
+            layout.root.join("logs"),
+            layout.root.join("cas"),
+            Some(scratch_location),
+            trove_management::scratch::resolve_db_volume_shared_path(),
+        );
+        self.management = Some(Management::new_with_admissions(
             store,
             platform.clone(),
             self.ingest.as_ref().expect("opened ingest").clone(),
@@ -317,6 +339,7 @@ impl Services {
             Some(routes),
             logging.clone(),
             Some(admission),
+            Some(scratch_admission),
         ));
         if let Some(manifest) = manifest {
             manifest

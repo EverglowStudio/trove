@@ -139,18 +139,35 @@ impl TroveHost {
                 let mut store =
                     ManagementStore::open_with_job_budget(&platform, job_budget).await?;
                 store.attach_owner(&owner);
-                store
-                    .attach_host_operations(files.root().join("logs"), files.cas_root().to_owned());
+                let scratch_location =
+                    trove_management::scratch::resolve_scratch_location(files.root());
+                store.attach_host_operations_with_volumes(
+                    files.root().join("logs"),
+                    files.cas_root().to_owned(),
+                    Some(scratch_location.clone()),
+                    trove_management::scratch::resolve_db_volume_shared_path(),
+                );
+                let scratch_admission =
+                    std::env::var_os(trove_management::scratch::SCRATCH_DIR_ENV)
+                        .filter(|value| !value.is_empty())
+                        .map(|_| {
+                            trove_management::scratch::ScratchAdmission::new(
+                                scratch_location,
+                                trove_management::scratch::ScratchPolicy::default(),
+                            )
+                        });
                 let routes =
                     weft_route::attach_routes(&owner, config.routes, files.plugins().capacity())
                         .await?;
-                let management = Management::new(
+                let management = Management::new_with_admissions(
                     store,
                     platform,
                     files.ingest(),
                     files.plugins(),
                     Some(routes),
                     files.logging(),
+                    None,
+                    scratch_admission,
                 );
                 execution_placement::ExecutionPlacement::new(
                     management.clone(),
