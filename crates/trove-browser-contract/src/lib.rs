@@ -6,6 +6,7 @@ mod identity;
 mod ingest_context;
 pub mod metadata;
 pub mod rules;
+mod snapshot;
 mod validation;
 
 pub use credential::{
@@ -16,6 +17,11 @@ pub use identity::{media_id, page_id};
 #[cfg(feature = "route-context")]
 pub use ingest_context::encode_ingest_context;
 use serde::{Deserialize, Serialize};
+pub use snapshot::{
+    CapturedPageMetadata, MAX_OBSERVED_ASSETS, MAX_OBSERVED_SNAPSHOT_BYTES, MAX_PAGE_SUMMARY_BYTES,
+    MAX_PAGE_TAGS, MAX_SELECTED_ASSETS, ObservedAsset, ObservedAssetKind, ObservedAuthor,
+    ObservedSnapshot,
+};
 pub use validation::{http_url, text, unix_ms};
 
 pub const VERSION: u32 = 1;
@@ -37,6 +43,15 @@ pub struct Capture {
     pub expires_at_ms: u64,
     pub page: CapturedPage,
     pub media: Vec<CapturedMedia>,
+    /// Optional structured page metadata extracted from canonical/JSON-LD/OG/DOM cues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_metadata: Option<CapturedPageMetadata>,
+    /// Optional subset of asset/item/page IDs for fine-grained partial import.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_asset_ids: Vec<String>,
+    /// Optional passively observed structured site snapshot (disallowed for generic `browser`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_snapshot: Option<ObservedSnapshot>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

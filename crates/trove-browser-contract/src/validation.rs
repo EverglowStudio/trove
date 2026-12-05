@@ -82,13 +82,24 @@ impl Capture {
         if (self.media.is_empty() && self.provider == "browser") || self.media.len() > MAX_MEDIA {
             return Err(Error::Capacity);
         }
-        // Generic captures cannot assert a site's business identity.
+        // Generic captures cannot assert a site's business identity or site snapshot.
         if self.provider == "browser"
             && (self.page.source_key.is_some()
+                || self.observed_snapshot.is_some()
                 || self.media.iter().any(|media| media.source_key.is_some()))
         {
             return Err(Error::Invalid);
         }
+        if let Some(metadata) = &self.page_metadata {
+            metadata.validate()?;
+        }
+        if let Some(snapshot) = &self.observed_snapshot {
+            snapshot.validate()?;
+        }
+        crate::snapshot::validate_selected_asset_ids(
+            &self.selected_asset_ids,
+            self.observed_snapshot.as_ref(),
+        )?;
         let mut ids = HashSet::new();
         for media in &self.media {
             let url = http_url(&media.url)?;

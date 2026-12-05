@@ -53,9 +53,22 @@ pub struct CollectionRule {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CookieForbiddenValue {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageScope {
     pub origin: String,
     pub include_subdomains: bool,
+    /// Additional cookie names required specifically when collecting on this origin scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_cookies: Vec<String>,
+    /// Cookie values forbidden (e.g. sentinel/placeholder values) on this origin scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_cookie_values: Vec<CookieForbiddenValue>,
 }
 
 /// These are built-in algorithms, never downloaded executable code.
@@ -172,6 +185,7 @@ pub struct Material {
     pub value: MaterialValue,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",

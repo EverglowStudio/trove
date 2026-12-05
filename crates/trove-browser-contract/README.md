@@ -6,10 +6,18 @@ values intentionally have no `Debug`; `Serialize` is for authenticated transport
 never durable settings, logs or stable Target metadata.
 
 `Capture` has `version: 1`, `capture_id`, `provider`, `captured_at_ms`,
-`expires_at_ms`, `page: CapturedPage`, and `media: Vec<CapturedMedia>`.
+`expires_at_ms`, `page: CapturedPage`, `media: Vec<CapturedMedia>`, and optional
+`page_metadata: Option<CapturedPageMetadata>`, `selected_asset_ids: Vec<String>`,
+and `observed_snapshot: Option<ObservedSnapshot>`.
 `CapturedPage` contains `url`, `title`, optional `source_key`, and optional
 `headers: ScopedHeaders` for that exact page origin. Page-session headers let a
 site adapter resolve authenticated page facts; they are never copied to media.
+`CapturedPageMetadata` carries optional `title`, `author`, `summary`,
+`published_at`, `tags`, and `canonical_url` for generic and site captures.
+`selected_asset_ids` restricts a capture to a selected subset of items/pages
+while retaining work-level metadata. `ObservedSnapshot` is a bounded,
+site-agnostic structured work/asset projection for passively observed site
+adapters and is rejected for generic `provider: "browser"` captures.
 `CapturedMedia` contains `url`, `display_name`, optional `source_key`, and
 `headers: { origin, values: [{ name, value }] }`. `origin` is the exact
 scheme/host/port origin of that media request without a trailing slash.

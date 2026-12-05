@@ -22,6 +22,9 @@ fn capture() -> Capture {
                 values: vec![],
             },
         }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
     }
 }
 
@@ -224,4 +227,129 @@ fn credential_origin_framing_and_url_protocol_are_checked() {
             && !receipt.contains("non-private")
             && !receipt.contains("cdn.invalid")
     );
+}
+
+#[test]
+fn optional_page_metadata_selected_asset_ids_and_observed_snapshot_are_backward_compatible_and_bounded()
+ {
+    let base = capture();
+    let encoded_base = serde_json::to_value(&base).unwrap();
+    let obj = encoded_base.as_object().unwrap();
+    assert!(!obj.contains_key("page_metadata"));
+    assert!(!obj.contains_key("selected_asset_ids"));
+    assert!(!obj.contains_key("observed_snapshot"));
+    // Legacy JSON without new optional fields parses cleanly.
+    let legacy_json = serde_json::to_vec(&encoded_base).unwrap();
+    let parsed_legacy = Capture::parse(&legacy_json, 2_000).unwrap();
+    assert!(parsed_legacy.page_metadata.is_none());
+    assert!(parsed_legacy.selected_asset_ids.is_empty());
+    assert!(parsed_legacy.observed_snapshot.is_none());
+
+    // Generic browser capture accepts page_metadata and selected_asset_ids.
+    let mut generic = base.clone();
+    generic.page_metadata = Some(CapturedPageMetadata {
+        title: Some("Structured article title".into()),
+        author: Some("Fixture Author".into()),
+        summary: Some("First line\nSecond line".into()),
+        published_at: Some("2026-12-05T07:00:00Z".into()),
+        tags: vec!["art".into(), "demo".into()],
+        canonical_url: Some("https://fixture.invalid/watch?id=1".into()),
+    });
+    generic.selected_asset_ids = vec!["item-1".into()];
+    let bytes = generic.encode(2_000).unwrap();
+    let decoded = Capture::parse(&bytes, 2_000).unwrap();
+    assert_eq!(decoded.page_metadata, generic.page_metadata);
+    assert_eq!(decoded.selected_asset_ids, generic.selected_asset_ids);
+
+    // Duplicate tags and invalid control characters in page_metadata are rejected.
+    let mut bad_meta = generic.clone();
+    bad_meta.page_metadata.as_mut().unwrap().tags = vec!["dup".into(), "dup".into()];
+    assert_eq!(bad_meta.validate(2_000), Err(Error::Duplicate));
+    bad_meta = generic.clone();
+    bad_meta.page_metadata.as_mut().unwrap().summary = Some("bad\x07bell".into());
+    assert_eq!(bad_meta.validate(2_000), Err(Error::Invalid));
+    bad_meta = generic.clone();
+    bad_meta.page_metadata.as_mut().unwrap().canonical_url =
+        Some("https://user:pass@fixture.invalid/x".into());
+    assert_eq!(bad_meta.validate(2_000), Err(Error::Invalid));
+
+    // ObservedSnapshot is accepted for site providers and rejected for generic browser.
+    let snapshot = ObservedSnapshot {
+        schema: "work_snapshot_v1".into(),
+        work_id: "work-42".into(),
+        canonical_url: "https://site.invalid/works/42".into(),
+        author: Some(ObservedAuthor {
+            id: "author-7".into(),
+            display_name: Some("Creator Seven".into()),
+            handle: Some("creator_7".into()),
+            profile_url: Some("https://site.invalid/authors/7".into()),
+        }),
+        title: Some("Work 42".into()),
+        body: Some("Full body text\nwith line break".into()),
+        published_at: Some("2026-12-05T07:00:00Z".into()),
+        tags: vec!["tag_a".into(), "tag_b".into()],
+        assets: vec![
+            ObservedAsset {
+                asset_id: "asset-1".into(),
+                kind: ObservedAssetKind::Image,
+                url: "https://cdn.invalid/asset-1.png".into(),
+                display_name: Some("page-1.png".into()),
+                mime_type: Some("image/png".into()),
+                width: Some(1920),
+                height: Some(1080),
+                duration_ms: None,
+                bitrate_bps: None,
+                size_bytes: Some(524_288),
+                index: Some(0),
+            },
+            ObservedAsset {
+                asset_id: "asset-2".into(),
+                kind: ObservedAssetKind::Video,
+                url: "https://cdn.invalid/asset-2.mp4".into(),
+                display_name: Some("clip-2.mp4".into()),
+                mime_type: Some("video/mp4".into()),
+                width: Some(1920),
+                height: Some(1080),
+                duration_ms: Some(12_500),
+                bitrate_bps: Some(4_500_000),
+                size_bytes: Some(7_000_000),
+                index: Some(1),
+            },
+        ],
+    };
+
+    let mut browser_with_snapshot = base.clone();
+    browser_with_snapshot.observed_snapshot = Some(snapshot.clone());
+    assert_eq!(browser_with_snapshot.validate(2_000), Err(Error::Invalid));
+
+    let mut site = base;
+    site.provider = "site-alpha".into();
+    site.media.clear();
+    site.observed_snapshot = Some(snapshot);
+    site.selected_asset_ids = vec!["asset-2".into()];
+    let site_bytes = site.encode(2_000).unwrap();
+    let site_decoded = Capture::parse(&site_bytes, 2_000).unwrap();
+    assert_eq!(site_decoded.observed_snapshot, site.observed_snapshot);
+    assert_eq!(site_decoded.selected_asset_ids, vec!["asset-2"]);
+
+    // Selecting an asset ID absent from observed_snapshot fails closed.
+    let mut missing_selection = site.clone();
+    missing_selection.selected_asset_ids = vec!["asset-999".into()];
+    assert_eq!(missing_selection.validate(2_000), Err(Error::Invalid));
+
+    // Duplicate selected_asset_ids fails closed.
+    let mut dup_selection = site.clone();
+    dup_selection.selected_asset_ids = vec!["asset-1".into(), "asset-1".into()];
+    assert_eq!(dup_selection.validate(2_000), Err(Error::Duplicate));
+
+    // Duplicate asset_id in observed_snapshot fails closed.
+    let mut dup_asset = site;
+    let first_asset = dup_asset.observed_snapshot.as_ref().unwrap().assets[0].clone();
+    dup_asset
+        .observed_snapshot
+        .as_mut()
+        .unwrap()
+        .assets
+        .push(first_asset);
+    assert_eq!(dup_asset.validate(2_000), Err(Error::Duplicate));
 }

@@ -23,6 +23,7 @@ ValidatedDeclaration::rule_ref(&self, artifact: &str) -> Result<RuleRef, Error>
 ValidatedDeclaration::apply_context(&self, previous: Option<&[u8]>,
     refresh: &CredentialRefresh, now_ms: u64) -> Result<Vec<u8>, Error>
 CollectionRule::validate(&self) -> Result<(), Error>
+CollectionRule::matching_scope(&self, origin: &str) -> Result<&PageScope, Error>
 CollectionRule::validate_origin(&self, origin: &str) -> Result<(), Error>
 CredentialRefresh::validate_for(&self, target: &CredentialTarget,
     now_ms: u64) -> Result<(), Error>
@@ -38,21 +39,34 @@ keeps the registered declaration bound to the artifact through the existing CAS.
 
 ```json
 {
-  "page_scopes": [{"origin":"https://alpha.example","include_subdomains":false},
-                  {"origin":"https://alt-alpha.example","include_subdomains":false}],
+  "page_scopes": [
+    {"origin":"https://alpha.example","include_subdomains":false},
+    {"origin":"https://alt-alpha.example","include_subdomains":false,
+     "required_cookies":["gate_token"],
+     "forbidden_cookie_values":[{"name":"gate_token","values":["placeholder"]}]}
+  ],
   "collector": {"capability":"cookies_v1","parameters":{
-    "root":"alpha.example","names":["auth_token","ct0"]}},
+    "root":"alpha.example","names":["auth_token","ct0","gate_token"]}},
   "fields": [
     {"id":"cookie","source":{"kind":"cookie_header"},"required":true,
      "validation":{"kind":"cookie","required":["auth_token"],
-                   "allowed":["auth_token","ct0"],"token_values":true}},
+                   "allowed":["auth_token","ct0","gate_token"],"token_values":true}},
     {"id":"user_agent","source":{"kind":"user_agent"},"required":true,
      "validation":{"kind":"header","max_bytes":1024}}
   ]
 }
 ```
 
-Cookie `root` is a bounded DNS ancestor. For a scope outside that root (X's
+Each entry in `page_scopes` may optionally declare `required_cookies` (additional
+cookie names required only when collecting on that matched origin scope) and
+`forbidden_cookie_values` (`[{ "name": "<cookie>", "values": ["<exact-value>"] }]`,
+exact forbidden placeholder/sentinel values rejected only on that matched origin
+scope). Omitted or empty lists serialize identically to previous declarations.
+Origin-scoped cookie rules require at least one `cookie` validation field in
+`fields`, must stay within any declared `allowed` cookie allowlist, and reject
+duplicate cookies for every required or forbidden-value-checked cookie name.
+
+Cookie `root` is a bounded DNS ancestor. For a scope outside that root (such as
 an alias origin), the scope's own hostname is the root. Starting at the actual
 selected hostname, permissions cover exact HTTP and HTTPS ancestors down to the
 effective root; no global wildcard. `names:null` keeps all scoped cookies in

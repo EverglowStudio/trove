@@ -112,6 +112,8 @@ impl CollectionRule {
             if !scopes.insert(&scope.origin) {
                 return Err(Error::Duplicate);
             }
+            names_list(&scope.required_cookies, true)?;
+            forbidden_cookie_values_list(&scope.forbidden_cookie_values)?;
         }
         let request = match &self.collector {
             Collector::CookiesV1(parameters) => {
@@ -271,27 +273,59 @@ impl CollectionRule {
         {
             return Err(Error::Invalid);
         }
+        if self.page_scopes.iter().any(|scope| {
+            !scope.required_cookies.is_empty() || !scope.forbidden_cookie_values.is_empty()
+        }) {
+            let cookie_fields: Vec<_> = self
+                .fields
+                .iter()
+                .filter_map(|field| match &field.validation {
+                    MaterialConstraint::Cookie { allowed, .. } => Some(allowed.as_deref()),
+                    _ => None,
+                })
+                .collect();
+            if cookie_fields.is_empty() {
+                return Err(Error::Invalid);
+            }
+            for scope in &self.page_scopes {
+                for name in scope
+                    .required_cookies
+                    .iter()
+                    .chain(scope.forbidden_cookie_values.iter().map(|rule| &rule.name))
+                {
+                    if cookie_fields
+                        .iter()
+                        .any(|allowed| allowed.is_some_and(|list| !list.contains(name)))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    pub fn validate_origin(&self, value: &str) -> Result<(), Error> {
+    pub fn matching_scope(&self, value: &str) -> Result<&PageScope, Error> {
         self.validate()?;
         let selected = origin(value)?;
         let host = selected.host_str().ok_or(Error::HeaderScope)?;
-        if self.page_scopes.iter().any(|scope| {
-            if scope.origin == value {
-                return true;
-            }
-            if !scope.include_subdomains {
-                return false;
-            }
-            let root = &scope.origin["https://".len()..];
-            host.ends_with(&format!(".{root}"))
-        }) {
-            Ok(())
-        } else {
-            Err(Error::HeaderScope)
+        if let Some(exact) = self.page_scopes.iter().find(|scope| scope.origin == value) {
+            return Ok(exact);
         }
+        self.page_scopes
+            .iter()
+            .find(|scope| {
+                if !scope.include_subdomains {
+                    return false;
+                }
+                let root = &scope.origin["https://".len()..];
+                host.ends_with(&format!(".{root}"))
+            })
+            .ok_or(Error::HeaderScope)
+    }
+
+    pub fn validate_origin(&self, value: &str) -> Result<(), Error> {
+        self.matching_scope(value).map(|_| ())
     }
 
     fn cookie_root(&self, root: &str) -> Result<(), Error> {
@@ -428,6 +462,37 @@ fn names_list(names: &[String], empty: bool) -> Result<(), Error> {
         cookie_name(name)?;
         if !seen.insert(name) {
             return Err(Error::Duplicate);
+        }
+    }
+    Ok(())
+}
+
+fn forbidden_cookie_values_list(rules: &[CookieForbiddenValue]) -> Result<(), Error> {
+    if rules.len() > MAX_FIELDS {
+        return Err(Error::Capacity);
+    }
+    let mut seen_names = BTreeSet::new();
+    for rule in rules {
+        cookie_name(&rule.name)?;
+        if !seen_names.insert(&rule.name) {
+            return Err(Error::Duplicate);
+        }
+        if rule.values.is_empty() || rule.values.len() > MAX_FIELDS {
+            return Err(Error::Capacity);
+        }
+        let mut seen_values = BTreeSet::new();
+        for value in &rule.values {
+            if value.is_empty()
+                || value.len() > 1024
+                || value
+                    .bytes()
+                    .any(|b| !(0x21..=0x7e).contains(&b) || b == b'\\' || b == b';')
+            {
+                return Err(Error::Invalid);
+            }
+            if !seen_values.insert(value) {
+                return Err(Error::Duplicate);
+            }
         }
     }
     Ok(())

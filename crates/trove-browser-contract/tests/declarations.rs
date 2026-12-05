@@ -499,3 +499,95 @@ fn capture_is_revalidated_when_applying_context_after_waiting_for_cas() {
             .is_err()
     );
 }
+
+#[test]
+fn per_page_scope_required_and_forbidden_cookie_rules_enforce_origin_isolation() {
+    let mut raw = support::declaration_json("trove.multi-origin");
+    // Only the mirror origin requires `gate_token` and forbids `"placeholder"` / `"deleted"`.
+    raw["collection"]["page_scopes"][1]["required_cookies"] = json!(["gate_token"]);
+    raw["collection"]["page_scopes"][1]["forbidden_cookie_values"] = json!([
+        {"name": "gate_token", "values": ["placeholder", "deleted"]}
+    ]);
+    let rule = Declaration::parse(&serde_json::to_vec(&raw).unwrap())
+        .unwrap()
+        .validate()
+        .unwrap();
+    let rule_ref = rule.rule_ref("fixture-artifact-v1").unwrap();
+    let mut target = support::target("trove.multi-origin", NOW + 300_000);
+    target.rule_ref = rule_ref.clone();
+    target.collection = rule.collection().clone();
+
+    let make_refresh = |origin: &str, cookie_header: &str| {
+        let mut r = support::refresh(
+            "trove.multi-origin",
+            origin,
+            json!({"cookie": cookie_header, "user_agent": "Synthetic UA"}),
+            NOW,
+        );
+        r.rule_ref = rule_ref.clone();
+        r
+    };
+
+    // Sibling origin https://primary.example is completely unaffected by mirror's extra rules.
+    make_refresh("https://primary.example", "member_id=1; pass_hash=ok")
+        .validate_for(&target, NOW)
+        .unwrap();
+    make_refresh(
+        "https://primary.example",
+        "member_id=1; pass_hash=ok; gate_token=placeholder",
+    )
+    .validate_for(&target, NOW)
+    .unwrap();
+
+    // https://mirror.example requires gate_token and rejects forbidden values & duplicates.
+    assert_eq!(
+        make_refresh("https://mirror.example", "member_id=1; pass_hash=ok")
+            .validate_for(&target, NOW),
+        Err(Error::HeaderScope)
+    );
+    for bad in [
+        "member_id=1; pass_hash=ok; gate_token=placeholder",
+        "member_id=1; pass_hash=ok; gate_token=deleted",
+        "member_id=1; pass_hash=ok; gate_token=valid; gate_token=other",
+    ] {
+        assert_eq!(
+            make_refresh("https://mirror.example", bad).validate_for(&target, NOW),
+            Err(Error::HeaderScope)
+        );
+    }
+    let valid_mirror = make_refresh(
+        "https://mirror.example",
+        "member_id=1; pass_hash=ok; gate_token=valid_hex_token",
+    );
+    valid_mirror.validate_for(&target, NOW).unwrap();
+    let applied: Value =
+        serde_json::from_slice(&rule.apply_context(None, &valid_mirror, NOW).unwrap()).unwrap();
+    assert_eq!(applied["site"], "https://mirror.example");
+    assert_eq!(
+        applied["cookie"],
+        "member_id=1; pass_hash=ok; gate_token=valid_hex_token"
+    );
+
+    // Invalid scope cookie rules fail closed at Declaration::parse time.
+    let mut bad_allowlist = support::declaration_json("trove.alpha");
+    bad_allowlist["collection"]["page_scopes"][0]["required_cookies"] = json!(["not_in_allowed"]);
+    assert_eq!(
+        Declaration::parse(&serde_json::to_vec(&bad_allowlist).unwrap()).err(),
+        Some(Error::Invalid)
+    );
+
+    let mut bad_empty_values = raw.clone();
+    bad_empty_values["collection"]["page_scopes"][1]["forbidden_cookie_values"] =
+        json!([{"name": "gate_token", "values": []}]);
+    assert_eq!(
+        Declaration::parse(&serde_json::to_vec(&bad_empty_values).unwrap()).err(),
+        Some(Error::Capacity)
+    );
+
+    let mut bad_no_cookie_field = support::declaration_json("trove.bearer");
+    bad_no_cookie_field["collection"]["page_scopes"][0]["required_cookies"] = json!(["gate"]);
+    assert_eq!(
+        Declaration::parse(&serde_json::to_vec(&bad_no_cookie_field).unwrap()).err(),
+        Some(Error::Invalid)
+    );
+}

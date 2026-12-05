@@ -15,7 +15,7 @@ impl CollectionRule {
         refresh: &CredentialRefresh,
         now_ms: u64,
     ) -> Result<(), Error> {
-        self.validate_origin(&refresh.origin)?;
+        let scope = self.matching_scope(&refresh.origin)?;
         if refresh.materials.len() > MAX_FIELDS {
             return Err(Error::Capacity);
         }
@@ -65,7 +65,14 @@ impl CollectionRule {
                         token_values,
                     },
                 ) => {
-                    cookie(value, required, allowed.as_deref(), *token_values)?;
+                    cookie(
+                        value,
+                        required,
+                        &scope.required_cookies,
+                        &scope.forbidden_cookie_values,
+                        allowed.as_deref(),
+                        *token_values,
+                    )?;
                 }
                 (MaterialValue::CaptureV1(capture), MaterialConstraint::CaptureV1) => {
                     capture_session(capture, refresh, now_ms)?;
@@ -123,10 +130,15 @@ fn header(value: &str, max: usize) -> Result<(), Error> {
 fn cookie(
     value: &str,
     required: &[String],
+    scope_required: &[String],
+    scope_forbidden: &[CookieForbiddenValue],
     allowed: Option<&[String]>,
     token_values: bool,
 ) -> Result<(), Error> {
     header(value, MAX_COOKIE_BYTES)?;
+    let is_required =
+        |name: &str| required.iter().any(|n| n == name) || scope_required.iter().any(|n| n == name);
+    let forbidden_rule = |name: &str| scope_forbidden.iter().find(|rule| rule.name == name);
     let mut names = BTreeSet::new();
     for (index, part) in value.split(';').enumerate() {
         let (name, value) = part
@@ -138,7 +150,8 @@ fn cookie(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
             || index >= 128
-            || (names.contains(name) && (required.iter().any(|n| n == name) || allowed.is_some()))
+            || (names.contains(name)
+                && (is_required(name) || forbidden_rule(name).is_some() || allowed.is_some()))
             || allowed.is_some_and(|names| !names.iter().any(|n| n == name))
             || value
                 .bytes()
@@ -155,12 +168,19 @@ fn cookie(
         {
             return Err(Error::HeaderScope);
         }
-        if required.iter().any(|n| n == name) && (value.is_empty() || value.contains(['"', ','])) {
+        if is_required(name) && (value.is_empty() || value.contains(['"', ','])) {
+            return Err(Error::HeaderScope);
+        }
+        if forbidden_rule(name).is_some_and(|rule| rule.values.iter().any(|bad| bad == value)) {
             return Err(Error::HeaderScope);
         }
         names.insert(name);
     }
-    if required.iter().any(|name| !names.contains(name.as_str())) {
+    if required
+        .iter()
+        .chain(scope_required)
+        .any(|name| !names.contains(name.as_str()))
+    {
         return Err(Error::HeaderScope);
     }
     Ok(())
@@ -187,6 +207,9 @@ fn capture_session(
             != refresh.origin
         || capture.page.source_key.is_some()
         || !capture.media.is_empty()
+        || capture.page_metadata.is_some()
+        || !capture.selected_asset_ids.is_empty()
+        || capture.observed_snapshot.is_some()
     {
         return Err(Error::Invalid);
     }
