@@ -57,6 +57,7 @@ impl Management {
                 self.first_failure.clone(),
             ),
             cancel,
+            pause: CancellationToken::new(),
             progress,
         };
         admission

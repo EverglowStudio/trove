@@ -58,15 +58,13 @@ pub(super) async fn run(
                             if binding.start_on_submit {
                                 dispatch(&manager, &binding, Some(&record), &mut pending).await?;
                             }
-                            let transfer = manager
+                            let (record, transfer) = manager
                                 .ingest
                                 .jobs()
                                 .query_with_transfer(&binding.request.key)
-                                .await
-                                .ok()
-                                .map(|(_, transfer)| transfer);
+                                .await?;
                             manager
-                                .job_receipt(&binding, &record, transfer.as_ref())
+                                .job_receipt(&binding, &record, Some(&transfer))
                                 .await
                         }
                         .await;

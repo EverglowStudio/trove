@@ -2,7 +2,9 @@
 //! health & cache statistics integration.
 
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
     fmt,
@@ -69,8 +71,19 @@ pub(crate) fn plugin_cache_stats(handle: &PluginHandle) -> Option<PluginCacheSna
     })
 }
 
-/// Injectable inspector so R7 respawn & O2-2 cache-stats plumbing are 100%
-/// testable before W2-0 bumps the `weft` pin.
+/// Sanitize a plugin `instance_id` for structured logs, matching `weft-plugin-host`
+/// policy: preserve canonical non-nil lowercase UUIDs and SHA-256 hash anything else
+/// so raw handshake strings can never leak into logs.
+pub(crate) fn sanitize_instance_id_for_log(instance_id: &str) -> Cow<'_, str> {
+    if store::uuid(instance_id).is_ok() {
+        Cow::Borrowed(instance_id)
+    } else {
+        let digest = Sha256::digest(instance_id.as_bytes());
+        Cow::Owned(format!("sha256:{digest:x}"))
+    }
+}
+
+/// Injectable inspector for R7 respawn & O2-2 cache-stats tests.
 pub trait PluginObserver: Send + Sync {
     fn health(&self, handle: &PluginHandle) -> PluginHealth;
     fn cache_stats(&self, handle: &PluginHandle) -> Option<PluginCacheSnapshot>;
@@ -150,14 +163,26 @@ impl RestartSpec {
     }
 }
 
+pub(crate) type RespawnResult =
+    std::result::Result<(PluginHandle, Option<Arc<capture::CaptureAccountPolicy>>), Error>;
+
 #[derive(Clone)]
 pub(crate) struct RegisteredPlugin {
     pub(crate) handle: PluginHandle,
     pub(crate) restart_spec: Option<RestartSpec>,
     pub(crate) restart_count: u32,
     pub(crate) recent_restarts_ms: VecDeque<i64>,
+    /// Authoritative sticky failure from reaping or a failed replacement handshake.
+    /// Takes precedence over an older handle's failure once set.
+    pub(crate) quarantine_failure: Option<weft_plugin_host::Error>,
     pub(crate) last_failure_label: Option<String>,
     pub(crate) detached_from_host: bool,
+    /// Per-plugin lock serializing remove/register without blocking other plugins
+    /// or `ListPlugins`.
+    pub(crate) per_plugin_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Owned respawn transition shared across concurrent callers so caller
+    /// cancellation never leaves `Host` and `Management` out of sync.
+    pub(crate) active_respawn: Option<Owned<RespawnResult>>,
     pub(crate) browser_credentials: Option<ValidatedDeclaration>,
     pub(crate) capture_account_policy: Option<Arc<capture::CaptureAccountPolicy>>,
     pub(crate) metadata: ProviderManifestMetadata,
@@ -178,16 +203,29 @@ fn is_identity_error(error: &weft_plugin_host::Error) -> bool {
     }
 }
 
+fn is_closed_error(error: &weft_plugin_host::Error) -> bool {
+    use weft_plugin_host::Error as E;
+    match error {
+        E::Closed => true,
+        E::Cleanup(inner) => is_closed_error(inner),
+        E::CallCleanup { cause, cleanup } => is_closed_error(cause) || is_closed_error(cleanup),
+        E::CallObservation { cause, observation } => {
+            is_closed_error(cause) || is_closed_error(observation)
+        }
+        _ => false,
+    }
+}
+
 /// Protocol violations (including unmarked wire `DataLoss`/`ResourceExhausted`,
 /// even inside `CallCleanup`) and identity mismatches must never auto-respawn.
 pub(crate) fn is_protocol_error(error: &weft_plugin_host::Error) -> bool {
     error.is_protocol() || is_identity_error(error)
 }
 
-/// Only non-protocol process crashes or cleanup timeouts may auto-respawn.
+/// Only non-protocol, non-closed process crashes or cleanup timeouts may auto-respawn.
 pub(crate) fn is_respawnable_failure(error: &weft_plugin_host::Error) -> bool {
     use weft_plugin_host::Error as E;
-    if is_protocol_error(error) {
+    if is_protocol_error(error) || is_closed_error(error) {
         return false;
     }
     matches!(
@@ -209,6 +247,7 @@ pub(crate) struct PluginRegistry {
     observer: Arc<dyn PluginObserver>,
     logging: Arc<Logging>,
     diagnostics: crate::error::ProviderDiagnostics,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     stop: CancellationToken,
 }
 
@@ -217,6 +256,7 @@ impl PluginRegistry {
         host: Arc<Host>,
         logging: Arc<Logging>,
         diagnostics: crate::error::ProviderDiagnostics,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
         stop: CancellationToken,
     ) -> Self {
         Self::with_observer(
@@ -224,6 +264,7 @@ impl PluginRegistry {
             Arc::new(DefaultPluginObserver),
             logging,
             diagnostics,
+            clock,
             stop,
         )
     }
@@ -233,6 +274,7 @@ impl PluginRegistry {
         observer: Arc<dyn PluginObserver>,
         logging: Arc<Logging>,
         diagnostics: crate::error::ProviderDiagnostics,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
         stop: CancellationToken,
     ) -> Self {
         Self {
@@ -241,6 +283,7 @@ impl PluginRegistry {
             observer,
             logging,
             diagnostics,
+            clock,
             stop,
         }
     }
@@ -248,12 +291,15 @@ impl PluginRegistry {
     pub(crate) fn wire(&self, plugin: &RegisteredPlugin) -> Plugin {
         let m = plugin.handle.manifest();
         let health = self.observer.health(&plugin.handle);
-        let stopped = health.stopped || plugin.detached_from_host;
+        let stopped =
+            health.stopped || plugin.detached_from_host || plugin.quarantine_failure.is_some();
         let healthy = !stopped;
         let quarantined = stopped;
-        let last_failure_label = health
-            .failure
+        let effective_failure = plugin
+            .quarantine_failure
             .as_ref()
+            .or(health.failure.as_ref());
+        let last_failure_label = effective_failure
             .map(|error| crate::error::plugin_failure_label(error, &m.plugin_id, &self.diagnostics))
             .or_else(|| plugin.last_failure_label.clone());
         let cache_stats = self
@@ -284,126 +330,422 @@ impl PluginRegistry {
         }
     }
 
-    pub(crate) async fn ensure_healthy_plugin(
-        &self,
-        id: &str,
-        now_ms: i64,
-    ) -> Result<PluginHandle> {
-        let (handle, _) = self.ensure_healthy_plugin_with_policy(id, now_ms).await?;
+    /// Wait for any in-flight owned respawn transitions during Management close so
+    /// `Host::close` never races a background respawn registration.
+    pub(crate) async fn drain_respawns(&self) {
+        let active: Vec<Owned<RespawnResult>> = {
+            let plugins = self.plugins.lock().await;
+            plugins
+                .values()
+                .filter_map(|p| p.active_respawn.clone())
+                .collect()
+        };
+        for respawn in active {
+            let _ = respawn.wait().await;
+        }
+    }
+
+    /// Remove a plugin safely without racing an in-flight per-plugin respawn.
+    pub(crate) async fn remove(&self, id: &str) -> Result<()> {
+        let per_plugin_lock = {
+            let plugins = self.plugins.lock().await;
+            plugins
+                .get(id)
+                .map(|p| p.per_plugin_lock.clone())
+                .ok_or(Error::NotFound)?
+        };
+        let _plugin_guard = per_plugin_lock.lock().await;
+        let detached = {
+            let plugins = self.plugins.lock().await;
+            let Some(existing) = plugins.get(id) else {
+                return Err(Error::NotFound);
+            };
+            existing.detached_from_host
+        };
+        let result = if detached {
+            Ok(())
+        } else {
+            self.host.remove(id).await.map(|_| ()).map_err(Error::from)
+        };
+        self.plugins.lock().await.remove(id);
+        self.diagnostics.unregister(id);
+        result
+    }
+
+    pub(crate) async fn ensure_healthy_plugin(&self, id: &str) -> Result<PluginHandle> {
+        let (handle, _) = self.ensure_healthy_plugin_with_policy(id).await?;
         Ok(handle)
     }
 
     /// Look up a registered plugin and, if it is stopped with an eligible
-    /// non-protocol failure, serialize a bounded automatic respawn under the
-    /// plugins lock so concurrent callers never stampede.
-    pub(crate) async fn ensure_healthy_plugin_with_policy(
-        &self,
-        id: &str,
-        now_ms: i64,
-    ) -> Result<(PluginHandle, Option<Arc<capture::CaptureAccountPolicy>>)> {
-        let mut plugins = self.plugins.lock().await;
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
+    /// non-protocol failure, launch or join a per-plugin owned bounded respawn
+    /// without holding the registry-wide mutex across `Host::remove`/`Host::register`.
+    pub(crate) async fn ensure_healthy_plugin_with_policy(&self, id: &str) -> RespawnResult {
+        let respawn = {
+            let mut plugins = self.plugins.lock().await;
+            if self.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
+            if let Some(in_flight) = registered.active_respawn.as_ref()
+                && in_flight.completed().is_none()
+            {
+                in_flight.clone()
+            } else {
+                let health = self.observer.health(&registered.handle);
+                let stopped = health.stopped
+                    || registered.detached_from_host
+                    || registered.quarantine_failure.is_some();
+                if !stopped {
+                    return Ok((
+                        registered.handle.clone(),
+                        registered.capture_account_policy.clone(),
+                    ));
+                }
+
+                let failure = registered
+                    .quarantine_failure
+                    .clone()
+                    .or(health.failure)
+                    .unwrap_or(weft_plugin_host::Error::Closed);
+                let label = crate::error::plugin_failure_label(&failure, id, &self.diagnostics);
+                registered.last_failure_label = Some(label);
+
+                if !is_respawnable_failure(&failure) {
+                    registered.quarantine_failure = Some(failure.clone());
+                    return Err(Error::Plugin(failure));
+                }
+                if registered.restart_spec.is_none() {
+                    return Err(Error::Plugin(failure));
+                }
+
+                // Spawn an owned task so dropping/cancelling the caller future cannot
+                // leave `Host` and `Management` out of sync mid-respawn.
+                let registry = self.clone();
+                let plugin_id = id.to_owned();
+                let per_plugin_lock = registered.per_plugin_lock.clone();
+                let task = tokio::spawn(async move {
+                    registry.respawn_owned(plugin_id, per_plugin_lock).await
+                });
+                let owned = Owned::observe(
+                    async move {
+                        match task.await {
+                            Ok(result) => result,
+                            Err(error) => Err(Error::Worker(Arc::new(error))),
+                        }
+                    },
+                    || Err(Error::WorkerLost),
+                );
+                registered.active_respawn = Some(owned.clone());
+                owned
+            }
+        };
+        respawn.wait().await
+    }
+
+    async fn respawn_owned(
+        self,
+        id: String,
+        per_plugin_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> RespawnResult {
+        let _plugin_guard = per_plugin_lock.lock().await;
+        let result = self.respawn_locked(&id).await;
+        if let Some(registered) = self.plugins.lock().await.get_mut(&id) {
+            registered.active_respawn = None;
         }
-        let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
-        let health = self.observer.health(&registered.handle);
-        if !health.stopped {
-            return Ok((
-                registered.handle.clone(),
-                registered.capture_account_policy.clone(),
+        result
+    }
+
+    async fn respawn_locked(&self, id: &str) -> RespawnResult {
+        let (old_handle, detached_from_host, spec, mut authoritative_failure) = {
+            let mut plugins = self.plugins.lock().await;
+            if self.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
+            let health = self.observer.health(&registered.handle);
+            let stopped = health.stopped
+                || registered.detached_from_host
+                || registered.quarantine_failure.is_some();
+            if !stopped {
+                return Ok((
+                    registered.handle.clone(),
+                    registered.capture_account_policy.clone(),
+                ));
+            }
+            let failure = registered
+                .quarantine_failure
+                .clone()
+                .or(health.failure)
+                .unwrap_or(weft_plugin_host::Error::Closed);
+            registered.last_failure_label = Some(crate::error::plugin_failure_label(
+                &failure,
+                id,
+                &self.diagnostics,
             ));
-        }
-
-        let failure = health.failure.unwrap_or(weft_plugin_host::Error::Closed);
-        let label = crate::error::plugin_failure_label(&failure, id, &self.diagnostics);
-        registered.last_failure_label = Some(label.clone());
-
-        if !is_respawnable_failure(&failure) {
-            return Err(Error::Plugin(failure));
-        }
-        let Some(spec) = registered.restart_spec.clone() else {
-            return Err(Error::Plugin(failure));
+            if !is_respawnable_failure(&failure) {
+                registered.quarantine_failure = Some(failure.clone());
+                return Err(Error::Plugin(failure));
+            }
+            let Some(spec) = registered.restart_spec.clone() else {
+                return Err(Error::Plugin(failure));
+            };
+            (
+                registered.handle.clone(),
+                registered.detached_from_host,
+                spec,
+                failure,
+            )
         };
 
-        // Prune restart timestamps older than the rolling 5-minute window.
-        registered
-            .recent_restarts_ms
-            .retain(|&ts| now_ms.saturating_sub(ts) < RESPAWN_WINDOW_MS);
-        if registered.recent_restarts_ms.len() >= MAX_RESPAWNS_PER_WINDOW {
-            tracing::dispatcher::with_default(&self.logging.dispatch(), || {
-                tracing::warn!(
-                    target: "trove::management",
-                    provider_id = %id,
-                    restart_count = registered.restart_count,
-                    diagnostic_label = "plugin.quarantined",
-                    "plugin respawn budget exhausted"
-                );
-            });
-            return Err(Error::Plugin(failure));
-        }
+        let old_instance_id = old_handle.manifest().instance_id.clone();
 
-        let old_instance_id = registered.handle.manifest().instance_id.clone();
-        // Host::remove tears down and unregisters the stopped runtime; an error
-        // from wait() on the already-crashed instance is expected here.
-        if !registered.detached_from_host {
-            let _ = self.host.remove(id).await;
-            registered.detached_from_host = true;
-        }
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
-        }
-
-        let new_handle = match self.host.register(spec.to_registration()).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                registered.recent_restarts_ms.push_back(now_ms);
+        // Step 1: Reap the stopped runtime WITHOUT holding `self.plugins`, then recheck
+        // the authoritative drained failure (a late protocol violation can supersede an
+        // earlier crash during `Host::remove` drain).
+        if !detached_from_host {
+            let remove_result = self.host.remove(id).await;
+            let post_drain_failure = self.observer.health(&old_handle).failure;
+            let non_respawnable = match &remove_result {
+                Err(error) if !is_respawnable_failure(error) => Some(error.clone()),
+                _ => post_drain_failure
+                    .as_ref()
+                    .filter(|error| !is_respawnable_failure(error))
+                    .cloned(),
+            };
+            if let Some(error) = non_respawnable {
+                let mut plugins = self.plugins.lock().await;
+                if let Some(registered) = plugins.get_mut(id) {
+                    registered.detached_from_host = true;
+                    registered.quarantine_failure = Some(error.clone());
+                    registered.last_failure_label = Some(crate::error::plugin_failure_label(
+                        &error,
+                        id,
+                        &self.diagnostics,
+                    ));
+                }
+                return Err(Error::Plugin(error));
+            }
+            if let Some(post) = post_drain_failure {
+                authoritative_failure = post;
+            } else if let Err(error) = remove_result {
+                authoritative_failure = error;
+            }
+            let mut plugins = self.plugins.lock().await;
+            if let Some(registered) = plugins.get_mut(id) {
+                registered.detached_from_host = true;
                 registered.last_failure_label = Some(crate::error::plugin_failure_label(
-                    &error,
+                    &authoritative_failure,
                     id,
                     &self.diagnostics,
                 ));
+            } else {
+                return Err(Error::NotFound);
+            }
+        }
+
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+
+        // Step 2: Sample `now_ms` right BEFORE launching the replacement so a delayed
+        // reap/wait can never record an already-expired timestamp and exceed 3 launches/5m.
+        {
+            let mut plugins = self.plugins.lock().await;
+            let registered = plugins.get_mut(id).ok_or(Error::NotFound)?;
+            let spawn_now_ms = (self.clock)();
+            registered
+                .recent_restarts_ms
+                .retain(|&ts| spawn_now_ms.saturating_sub(ts) < RESPAWN_WINDOW_MS);
+            if registered.recent_restarts_ms.len() >= MAX_RESPAWNS_PER_WINDOW {
+                tracing::dispatcher::with_default(&self.logging.dispatch(), || {
+                    tracing::warn!(
+                        target: "trove::management",
+                        provider_id = %id,
+                        restart_count = registered.restart_count,
+                        diagnostic_label = "plugin.quarantined",
+                        "plugin respawn budget exhausted"
+                    );
+                });
+                return Err(Error::Plugin(authoritative_failure));
+            }
+            registered.recent_restarts_ms.push_back(spawn_now_ms);
+        }
+
+        // Step 3: Spawn replacement WITHOUT holding `self.plugins`.
+        let new_handle = match self.host.register(spec.to_registration()).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                // Retain the replacement handshake failure as authoritative quarantine state
+                // so subsequent lookups do not re-classify the old crash and retry.
+                let mut plugins = self.plugins.lock().await;
+                if let Some(registered) = plugins.get_mut(id) {
+                    registered.detached_from_host = true;
+                    registered.quarantine_failure = Some(error.clone());
+                    registered.last_failure_label = Some(crate::error::plugin_failure_label(
+                        &error,
+                        id,
+                        &self.diagnostics,
+                    ));
+                }
                 return Err(Error::Plugin(error));
             }
         };
 
+        // Step 4: Validate manifest, view uniqueness, and shutdown state before committing.
         let new_manifest = new_handle.manifest();
-        let metadata = match ProviderManifestMetadata::parse(&new_manifest.metadata) {
-            Ok(metadata)
-                if new_manifest.plugin_id == id && new_manifest.artifact == spec.artifact =>
-            {
-                metadata
-            }
-            _ => {
-                let _ = self.host.remove(id).await;
+        let parsed_metadata = ProviderManifestMetadata::parse(&new_manifest.metadata)
+            .ok()
+            .filter(|_| new_manifest.plugin_id == id && new_manifest.artifact == spec.artifact);
+
+        let Some(metadata) = parsed_metadata else {
+            let _ = self.host.remove(id).await;
+            let mut plugins = self.plugins.lock().await;
+            if let Some(registered) = plugins.get_mut(id) {
                 registered.detached_from_host = true;
-                registered.recent_restarts_ms.push_back(now_ms);
+                registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
                 registered.last_failure_label = Some("plugin.identity".into());
-                return Err(Error::Plugin(weft_plugin_host::Error::Identity));
             }
+            return Err(Error::Plugin(weft_plugin_host::Error::Identity));
+        };
+
+        if self.stop.is_cancelled() {
+            let _ = self.host.remove(id).await;
+            let mut plugins = self.plugins.lock().await;
+            if let Some(registered) = plugins.get_mut(id) {
+                registered.detached_from_host = true;
+            }
+            return Err(Error::Closed);
+        }
+
+        let mut plugins = self.plugins.lock().await;
+        if let Some(view) = &metadata.view
+            && plugins.iter().any(|(other_id, existing)| {
+                other_id != id
+                    && existing
+                        .metadata
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.id == view.id)
+            })
+        {
+            drop(plugins);
+            let _ = self.host.remove(id).await;
+            let mut plugins = self.plugins.lock().await;
+            if let Some(registered) = plugins.get_mut(id) {
+                registered.detached_from_host = true;
+                registered.quarantine_failure = Some(weft_plugin_host::Error::Identity);
+                registered.last_failure_label = Some("plugin.identity".into());
+            }
+            return Err(Error::Plugin(weft_plugin_host::Error::Identity));
+        }
+
+        let Some(registered) = plugins.get_mut(id) else {
+            drop(plugins);
+            let _ = self.host.remove(id).await;
+            return Err(Error::NotFound);
         };
 
         let new_instance_id = new_manifest.instance_id.clone();
         self.diagnostics.register(id, metadata.diagnostics.clone());
         registered.handle = new_handle.clone();
         registered.detached_from_host = false;
+        registered.quarantine_failure = None;
         registered.metadata = metadata;
         registered.restart_count = registered.restart_count.saturating_add(1);
-        registered.recent_restarts_ms.push_back(now_ms);
         let restart_count = registered.restart_count;
         let policy = registered.capture_account_policy.clone();
 
+        let safe_old = sanitize_instance_id_for_log(&old_instance_id);
+        let safe_new = sanitize_instance_id_for_log(&new_instance_id);
         tracing::dispatcher::with_default(&self.logging.dispatch(), || {
             tracing::warn!(
                 target: "trove::management",
                 provider_id = %id,
                 restart_count,
-                old_instance_id = %old_instance_id,
-                new_instance_id = %new_instance_id,
+                old_instance_id = %safe_old,
+                new_instance_id = %safe_new,
                 diagnostic_label = "plugin.respawned",
                 "plugin_respawned"
             );
         });
 
         Ok((new_handle, policy))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_instance_id_preserves_canonical_uuid_and_hashes_non_uuid() {
+        let canonical = uuid::Uuid::now_v7().to_string();
+        assert_eq!(sanitize_instance_id_for_log(&canonical), canonical);
+
+        let raw_secret = "custom-instance-token-https://private.invalid/secret";
+        let sanitized = sanitize_instance_id_for_log(raw_secret);
+        assert!(sanitized.starts_with("sha256:"));
+        assert_eq!(sanitized.len(), "sha256:".len() + 64);
+        assert!(!sanitized.contains("private.invalid"));
+        assert!(!sanitized.contains("custom-instance"));
+        // Deterministic hash for identical inputs.
+        assert_eq!(sanitized, sanitize_instance_id_for_log(raw_secret));
+
+        // Nil UUID and uppercase UUID are non-canonical and must be hashed too.
+        let nil = "00000000-0000-0000-0000-000000000000";
+        assert!(sanitize_instance_id_for_log(nil).starts_with("sha256:"));
+        let upper = canonical.to_ascii_uppercase();
+        assert!(sanitize_instance_id_for_log(&upper).starts_with("sha256:"));
+    }
+
+    #[test]
+    fn wrapped_closed_and_protocol_errors_are_never_respawnable() {
+        use weft_plugin_host::Error as E;
+
+        // Direct and recursively wrapped Closed errors must NEVER auto-respawn.
+        let closed_cases = [
+            E::Closed,
+            E::Cleanup(Arc::new(E::Closed)),
+            E::CallCleanup {
+                cause: Arc::new(E::Closed),
+                cleanup: Arc::new(E::Timeout),
+            },
+            E::CallCleanup {
+                cause: Arc::new(E::Timeout),
+                cleanup: Arc::new(E::Closed),
+            },
+            E::CallObservation {
+                cause: Arc::new(E::Closed),
+                observation: Arc::new(E::Timeout),
+            },
+            E::CallObservation {
+                cause: Arc::new(E::Timeout),
+                observation: Arc::new(E::Cleanup(Arc::new(E::Closed))),
+            },
+        ];
+        for err in &closed_cases {
+            assert!(
+                !is_respawnable_failure(err),
+                "wrapped Closed error must not respawn: {err:?}"
+            );
+        }
+
+        // Unmarked wire DataLoss / ResourceExhausted (even inside CallCleanup) must NEVER respawn.
+        let unmarked_data_loss = E::Rpc(Arc::new(connectrpc::ConnectError::data_loss(
+            "malformed frame",
+        )));
+        assert!(!is_respawnable_failure(&unmarked_data_loss));
+        assert!(!is_respawnable_failure(&E::CallCleanup {
+            cause: Arc::new(unmarked_data_loss),
+            cleanup: Arc::new(E::Timeout),
+        }));
+
+        // Non-protocol, non-closed cleanup timeout IS respawnable.
+        assert!(is_respawnable_failure(&E::Cleanup(Arc::new(E::Timeout))));
+        assert!(is_respawnable_failure(&E::CallCleanup {
+            cause: Arc::new(E::Timeout),
+            cleanup: Arc::new(E::Timeout),
+        }));
     }
 }

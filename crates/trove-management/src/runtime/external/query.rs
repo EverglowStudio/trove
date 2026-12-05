@@ -129,10 +129,7 @@ impl Worker {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        let plugin = self
-            .registry
-            .ensure_healthy_plugin(provider_id, self.store.now_ms())
-            .await?;
+        let plugin = self.registry.ensure_healthy_plugin(provider_id).await?;
         let manifest = plugin.manifest();
         if manifest.plugin_id != provider_id || manifest.artifact != expected_artifact {
             return Err(Error::Conflict);

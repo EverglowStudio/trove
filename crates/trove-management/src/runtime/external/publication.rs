@@ -43,8 +43,6 @@ impl Worker {
             } else {
                 check_download(&self.download_admission).await?;
                 let row = self.store.external_plan(input.operation_id).await?;
-                let client = self.client(&row.provider).await?;
-                self.descriptor(&row, &client)?;
                 let lease: Arc<Mutex<Option<RoutePermit>>> = Arc::new(Mutex::new(None));
                 let retained = lease.clone();
                 let worker = self.clone();
@@ -98,9 +96,17 @@ impl Worker {
                     let _scratch_guard = match &self.scratch_admission {
                         Some(scratch) => {
                             let bytes = scratch.reservation_for_request(&plan.request);
-                            match scratch.acquire(bytes, &self.cancel, &self.cancel).await {
+                            let never_pause = CancellationToken::new();
+                            match scratch
+                                .acquire(bytes, &self.cancel, &never_pause, &self.cancel)
+                                .await
+                            {
                                 Ok(guard) => Some(guard),
-                                Err(ScratchWaitError::Cancelled | ScratchWaitError::Closed) => {
+                                Err(
+                                    ScratchWaitError::Cancelled
+                                    | ScratchWaitError::Paused
+                                    | ScratchWaitError::Closed,
+                                ) => {
                                     return self
                                         .ingest
                                         .cancel_and_wait(&key)
@@ -120,6 +126,11 @@ impl Worker {
                         }
                         None => None,
                     };
+                    // Resolve the live plugin AFTER scratch admission so waiting operations
+                    // pick up any plugin respawn that occurred during the wait.
+                    let row = self.store.external_plan(input.operation_id).await?;
+                    let client = self.client(&row.provider).await?;
+                    self.descriptor(&row, &client)?;
                     let handle = self
                         .ingest
                         .start_with_context(&key, client.handle().clone(), preparation)

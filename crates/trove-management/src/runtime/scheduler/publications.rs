@@ -57,10 +57,18 @@ impl Publications {
                     published = value.targets_done;
                 }
             }
-            retry = matches!(
-                self.drain(library, jobs, request).await,
-                Err(ProjectionFailure::Retry(_))
-            );
+            // Drive `self.drain` concurrently with `complete` so `complete` is
+            // never starved while holding a SQLite connection (max_connections = 1)
+            // when `self.drain` waits on the same pool. Dropping an in-flight
+            // `drain` when `complete` finishes is safe because callers always run
+            // a final authoritative `drain` after `observe` returns, and catalog
+            // projections + `mark_projected` are idempotent.
+            tokio::select! { biased;
+                result = &mut complete => return result,
+                outcome = self.drain(library, jobs, request) => {
+                    retry = matches!(outcome, Err(ProjectionFailure::Retry(_)));
+                }
+            }
             timer.reset();
         }
     }

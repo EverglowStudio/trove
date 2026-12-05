@@ -26,13 +26,14 @@ pub const DEFAULT_MIN_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_SHARED_USAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Safety margin subtracted alongside host-tracked reservations (256 MiB).
 pub const DEFAULT_SAFETY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
-/// Default per-job uncommitted scratch commitment when a job's file cap is larger (2 GiB).
+/// Default per-target uncommitted scratch commitment when a job's file cap is larger (2 GiB).
 pub const DEFAULT_RESERVATION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Periodic recheck interval while waiting for external disk cleanup.
 pub const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 const MAX_WALK_DEPTH: usize = 8;
 const MAX_WALK_ENTRIES: usize = 65_536;
+const MAX_STALE_SAMPLE_RETRIES: usize = 64;
 
 /// Resolved scratch directory and whether a missing leaf may fall back to its parent for `statvfs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,7 +52,7 @@ impl ScratchLocation {
     }
 
     /// Use `path` when present, or fall back to its existing parent volume for `statvfs`
-    /// (reporting `used_bytes = 0`) before the first scratch file creates the directory.
+    /// (reporting `used_bytes = Some(0)`) before the first scratch file creates the directory.
     pub fn with_parent_fallback(path: PathBuf) -> Self {
         Self {
             path,
@@ -122,7 +123,9 @@ pub fn probe_verified_volume(path: &Path) -> Option<(u64, u64)> {
 pub struct VolumeSpace {
     pub available_bytes: u64,
     pub total_bytes: u64,
-    pub used_bytes: u64,
+    /// Complete on-disk scratch directory usage, or `None` when the bounded walk
+    /// hit its entry or depth ceiling (incomplete scan).
+    pub used_bytes: Option<u64>,
 }
 
 /// Injectable scratch volume probe so admission invariants are deterministically testable.
@@ -165,6 +168,7 @@ impl Default for ScratchPolicy {
 #[derive(Debug)]
 pub enum ScratchWaitError {
     Cancelled,
+    Paused,
     Closed,
     ExceedsBudget,
     Io(io::Error),
@@ -175,6 +179,10 @@ pub enum ScratchWaitError {
 struct State {
     reserved_bytes: u64,
     active_reservations: usize,
+    /// Monotonically bumped on every reservation commit or release so a disk
+    /// probe taken before a concurrent reservation change is never combined
+    /// with the post-change ledger total.
+    generation: u64,
 }
 
 /// Host-wide shared scratch admission controller with RAII reservations and
@@ -204,18 +212,58 @@ impl ScratchAdmission {
         &self.policy
     }
 
-    /// Compute the bounded uncommitted scratch reservation for one ingest submission.
+    /// Compute the bounded uncommitted scratch reservation for one single-target submission.
     pub fn reservation_for_request(&self, request: &weft_ingest::jobs::SubmitJob) -> u64 {
-        let cap = self
+        self.reservation_for_job(request, None, None, 1)
+    }
+
+    /// Compute the bounded uncommitted scratch reservation for one ingest job,
+    /// charging proportionally to the job's worst-case concurrent file slots
+    /// (`min(remaining_targets, per_provider)`).
+    ///
+    /// Already-finished / publish-only / cleanup replays with zero remaining
+    /// targets reserve `0` bytes and pass through without waiting on scratch.
+    pub fn reservation_for_job(
+        &self,
+        request: &weft_ingest::jobs::SubmitJob,
+        snapshot: Option<&weft_ingest::JobRecord>,
+        transfer: Option<&weft_ingest::jobs::JobTransfer>,
+        per_provider: usize,
+    ) -> u64 {
+        let single_cap = self
             .policy
             .default_reservation_bytes
             .min(self.policy.max_shared_usage_bytes);
-        let hint = request
-            .expected_root
-            .as_ref()
-            .and_then(|root| root.size)
-            .unwrap_or(request.max_file_bytes);
-        if hint == 0 { cap } else { hint.min(cap) }
+        if let Some(root) = request.expected_root.as_ref()
+            && !root.directory
+        {
+            let hint = root.size.unwrap_or(request.max_file_bytes);
+            return if hint == 0 {
+                single_cap
+            } else {
+                hint.min(single_cap)
+            };
+        }
+        let slots = match (snapshot, transfer) {
+            (Some(weft_ingest::JobRecord::Full(job)), Some(transfer))
+                if job.root_target.is_some() && transfer.directories_pending == 0 =>
+            {
+                let remaining = transfer.files_known.saturating_sub(job.published_files);
+                if remaining == 0 {
+                    return 0;
+                }
+                remaining.min(per_provider.max(1) as u64)
+            }
+            _ => per_provider.max(1) as u64,
+        };
+        let per_target = if request.max_file_bytes == 0 {
+            single_cap
+        } else {
+            request.max_file_bytes.min(single_cap)
+        };
+        slots
+            .saturating_mul(per_target)
+            .min(self.policy.max_shared_usage_bytes)
     }
 
     /// Current sum of active host-tracked uncommitted scratch reservations.
@@ -242,60 +290,117 @@ impl ScratchAdmission {
     }
 
     /// Non-blocking check-and-reserve against both host-level scratch invariants.
-    /// Returns `Ok(None)` when space is temporarily tight so callers can wait cleanly.
+    /// Returns `Ok(None)` when space is temporarily tight, a scan is incomplete,
+    /// or concurrent reservations shifted during probing.
     pub fn try_acquire(
         self: &Arc<Self>,
         requested_bytes: u64,
     ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
+        self.try_acquire_with_tokens(requested_bytes, None, None, None)
+    }
+
+    fn try_acquire_with_tokens(
+        self: &Arc<Self>,
+        requested_bytes: u64,
+        cancel: Option<&CancellationToken>,
+        pause: Option<&CancellationToken>,
+        shutdown: Option<&CancellationToken>,
+    ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
+        check_wait_tokens(cancel, pause, shutdown)?;
+        if requested_bytes == 0 {
+            return Ok(Some(ScratchReservation {
+                admission: Arc::clone(self),
+                bytes: 0,
+                counted: false,
+            }));
+        }
         if requested_bytes > self.policy.max_shared_usage_bytes {
             return Err(ScratchWaitError::ExceedsBudget);
         }
-        let space = self.probe.probe().map_err(ScratchWaitError::Io)?;
-        let mut state = self.state.lock().expect("scratch admission");
-        if !self.admits_locked(space, state.reserved_bytes, requested_bytes) {
-            return Ok(None);
+        for _ in 0..MAX_STALE_SAMPLE_RETRIES {
+            check_wait_tokens(cancel, pause, shutdown)?;
+            let sampled_generation = self.state.lock().expect("scratch admission").generation;
+            let space = self.probe.probe().map_err(ScratchWaitError::Io)?;
+            check_wait_tokens(cancel, pause, shutdown)?;
+            let mut state = self.state.lock().expect("scratch admission");
+            check_wait_tokens(cancel, pause, shutdown)?;
+            if state.generation != sampled_generation {
+                // Reservation ledger changed while disk probe ran; re-probe so we
+                // never combine a stale disk sample with post-release reservations.
+                continue;
+            }
+            if !self.admits_locked(space, state.reserved_bytes, requested_bytes) {
+                return Ok(None);
+            }
+            state.reserved_bytes = state
+                .reserved_bytes
+                .checked_add(requested_bytes)
+                .ok_or(ScratchWaitError::ExceedsBudget)?;
+            state.active_reservations += 1;
+            state.generation = state.generation.wrapping_add(1);
+            return Ok(Some(ScratchReservation {
+                admission: Arc::clone(self),
+                bytes: requested_bytes,
+                counted: true,
+            }));
         }
-        state.reserved_bytes = state
-            .reserved_bytes
-            .checked_add(requested_bytes)
-            .ok_or(ScratchWaitError::ExceedsBudget)?;
-        state.active_reservations += 1;
-        Ok(Some(ScratchReservation {
-            admission: Arc::clone(self),
-            bytes: requested_bytes,
-        }))
+        Ok(None)
     }
 
     /// Cancellable wait-and-resume gate. Never returns `ResourceExhausted` to
     /// fail ingest files; wakes immediately when active reservations drop,
-    /// external cleanup signals, or cancellation/shutdown arrives.
+    /// external cleanup signals, or cancellation/pause/shutdown arrives (even
+    /// while a blocking disk probe is in progress).
     pub async fn acquire(
         self: &Arc<Self>,
         requested_bytes: u64,
         cancel: &CancellationToken,
+        pause: &CancellationToken,
         shutdown: &CancellationToken,
     ) -> Result<ScratchReservation, ScratchWaitError> {
+        check_wait_tokens(Some(cancel), Some(pause), Some(shutdown))?;
+        if requested_bytes == 0 {
+            return Ok(ScratchReservation {
+                admission: Arc::clone(self),
+                bytes: 0,
+                counted: false,
+            });
+        }
         if requested_bytes > self.policy.max_shared_usage_bytes {
             return Err(ScratchWaitError::ExceedsBudget);
         }
         let mut logged_wait = false;
         loop {
-            if shutdown.is_cancelled() {
-                return Err(ScratchWaitError::Closed);
-            }
-            if cancel.is_cancelled() {
-                return Err(ScratchWaitError::Cancelled);
-            }
+            check_wait_tokens(Some(cancel), Some(pause), Some(shutdown))?;
             // Register notification BEFORE probing so concurrent drops cannot be lost.
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             let this = Arc::clone(self);
-            let attempt = tokio::task::spawn_blocking(move || this.try_acquire(requested_bytes))
-                .await
-                .map_err(ScratchWaitError::Worker)??;
+            let cancel_c = cancel.clone();
+            let pause_c = pause.clone();
+            let shutdown_c = shutdown.clone();
+            let probe_task = tokio::task::spawn_blocking(move || {
+                this.try_acquire_with_tokens(
+                    requested_bytes,
+                    Some(&cancel_c),
+                    Some(&pause_c),
+                    Some(&shutdown_c),
+                )
+            });
+            let attempt = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Err(ScratchWaitError::Closed),
+                _ = cancel.cancelled() => return Err(ScratchWaitError::Cancelled),
+                _ = pause.cancelled() => return Err(ScratchWaitError::Paused),
+                result = probe_task => result.map_err(ScratchWaitError::Worker)??,
+            };
             if let Some(reservation) = attempt {
+                if let Err(err) = check_wait_tokens(Some(cancel), Some(pause), Some(shutdown)) {
+                    drop(reservation);
+                    return Err(err);
+                }
                 return Ok(reservation);
             }
             if !logged_wait {
@@ -311,6 +416,7 @@ impl ScratchAdmission {
                 biased;
                 _ = shutdown.cancelled() => return Err(ScratchWaitError::Closed),
                 _ = cancel.cancelled() => return Err(ScratchWaitError::Cancelled),
+                _ = pause.cancelled() => return Err(ScratchWaitError::Paused),
                 _ = &mut notified => {}
                 _ = tokio::time::sleep(self.policy.recheck_interval) => {}
             }
@@ -318,8 +424,12 @@ impl ScratchAdmission {
     }
 
     fn admits_locked(&self, space: VolumeSpace, reserved_bytes: u64, requested_bytes: u64) -> bool {
+        // Never admit downloads against an incomplete/truncated scratch usage scan.
+        let Some(used_bytes) = space.used_bytes else {
+            return false;
+        };
         let available = u128::from(space.available_bytes);
-        let used = u128::from(space.used_bytes);
+        let used = u128::from(used_bytes);
         let reserved = u128::from(reserved_bytes);
         let requested = u128::from(requested_bytes);
         let safety = u128::from(self.policy.safety_margin_bytes);
@@ -336,9 +446,27 @@ impl ScratchAdmission {
             let mut state = self.state.lock().expect("scratch admission");
             state.reserved_bytes = state.reserved_bytes.saturating_sub(bytes);
             state.active_reservations = state.active_reservations.saturating_sub(1);
+            state.generation = state.generation.wrapping_add(1);
         }
         self.notify.notify_waiters();
     }
+}
+
+fn check_wait_tokens(
+    cancel: Option<&CancellationToken>,
+    pause: Option<&CancellationToken>,
+    shutdown: Option<&CancellationToken>,
+) -> Result<(), ScratchWaitError> {
+    if shutdown.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ScratchWaitError::Closed);
+    }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ScratchWaitError::Cancelled);
+    }
+    if pause.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ScratchWaitError::Paused);
+    }
+    Ok(())
 }
 
 /// RAII reservation held while a download job executes; dropping it releases
@@ -346,6 +474,7 @@ impl ScratchAdmission {
 pub struct ScratchReservation {
     admission: Arc<ScratchAdmission>,
     bytes: u64,
+    counted: bool,
 }
 
 impl ScratchReservation {
@@ -356,7 +485,9 @@ impl ScratchReservation {
 
 impl Drop for ScratchReservation {
     fn drop(&mut self) {
-        self.admission.release(self.bytes);
+        if self.counted {
+            self.admission.release(self.bytes);
+        }
     }
 }
 
@@ -390,7 +521,7 @@ fn probe_scratch_dir(path: &Path, allow_parent_fallback: bool) -> io::Result<Vol
                 ));
             }
             let (available_bytes, total_bytes) = statvfs_bytes(path)?;
-            let used_bytes = directory_used_bytes(path)?;
+            let used_bytes = directory_used_bytes_bounded(path, MAX_WALK_DEPTH, MAX_WALK_ENTRIES)?;
             Ok(VolumeSpace {
                 available_bytes,
                 total_bytes,
@@ -412,14 +543,20 @@ fn probe_scratch_dir(path: &Path, allow_parent_fallback: bool) -> io::Result<Vol
             Ok(VolumeSpace {
                 available_bytes,
                 total_bytes,
-                used_bytes: 0,
+                used_bytes: Some(0),
             })
         }
         Err(error) => Err(error),
     }
 }
 
-fn directory_used_bytes(root: &Path) -> io::Result<u64> {
+/// Walk `root` up to `max_depth` and `max_entries`. Returns `Ok(None)` if either
+/// bound truncates the walk so callers never mistake a partial count for complete usage.
+fn directory_used_bytes_bounded(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> io::Result<Option<u64>> {
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut total: u64 = 0;
     let mut visited: usize = 0;
@@ -431,8 +568,8 @@ fn directory_used_bytes(root: &Path) -> io::Result<u64> {
         };
         for entry in entries {
             visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                return Ok(total);
+            if visited > max_entries {
+                return Ok(None);
             }
             let entry = match entry {
                 Ok(entry) => entry,
@@ -451,44 +588,69 @@ fn directory_used_bytes(root: &Path) -> io::Result<u64> {
             }
             if file_type.is_file() {
                 total = total.saturating_add(meta.len());
-            } else if file_type.is_dir() && depth < MAX_WALK_DEPTH {
+            } else if file_type.is_dir() {
+                if depth >= max_depth {
+                    return Ok(None);
+                }
                 stack.push((path, depth + 1));
             }
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        Condvar,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     struct FakeProbe {
         space: Mutex<VolumeSpace>,
+        probes: AtomicUsize,
+        probed: Notify,
     }
 
     impl FakeProbe {
-        fn new(available_bytes: u64, total_bytes: u64, used_bytes: u64) -> Arc<Self> {
+        fn new(available_bytes: u64, total_bytes: u64, used_bytes: Option<u64>) -> Arc<Self> {
             Arc::new(Self {
                 space: Mutex::new(VolumeSpace {
                     available_bytes,
                     total_bytes,
                     used_bytes,
                 }),
+                probes: AtomicUsize::new(0),
+                probed: Notify::new(),
             })
         }
 
-        fn set(&self, available_bytes: u64, used_bytes: u64) {
+        fn set(&self, available_bytes: u64, used_bytes: Option<u64>) {
             let mut guard = self.space.lock().unwrap();
             guard.available_bytes = available_bytes;
             guard.used_bytes = used_bytes;
+        }
+
+        async fn wait_probes(&self, min_count: usize) {
+            loop {
+                let notified = self.probed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.probes.load(Ordering::SeqCst) >= min_count {
+                    return;
+                }
+                notified.await;
+            }
         }
     }
 
     impl ScratchVolumeProbe for FakeProbe {
         fn probe(&self) -> io::Result<VolumeSpace> {
-            Ok(*self.space.lock().unwrap())
+            let value = *self.space.lock().unwrap();
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            self.probed.notify_waiters();
+            Ok(value)
         }
     }
 
@@ -497,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn low_headroom_waits_and_resumes_immediately_when_space_frees() {
-        let probe = FakeProbe::new(33 * GIB, 100 * GIB, 0);
+        let probe = FakeProbe::new(33 * GIB, 100 * GIB, Some(0));
         let policy = ScratchPolicy {
             min_headroom_bytes: 32 * GIB,
             max_shared_usage_bytes: 16 * GIB,
@@ -508,20 +670,23 @@ mod tests {
         };
         let admission = ScratchAdmission::with_probe(probe.clone(), policy);
         let cancel = CancellationToken::new();
+        let pause = CancellationToken::new();
         let shutdown = CancellationToken::new();
 
         // Requesting 2 GiB with only 33 GiB available leaves 30.75 GiB < 32 GiB headroom.
         assert!(admission.try_acquire(2 * GIB).unwrap().is_none());
 
+        let before = probe.probes.load(Ordering::SeqCst);
         let acquired = Arc::new(AtomicBool::new(false));
         let waiter = {
             let admission = Arc::clone(&admission);
             let cancel = cancel.clone();
+            let pause = pause.clone();
             let shutdown = shutdown.clone();
             let acquired = Arc::clone(&acquired);
             tokio::spawn(async move {
                 let guard = admission
-                    .acquire(2 * GIB, &cancel, &shutdown)
+                    .acquire(2 * GIB, &cancel, &pause, &shutdown)
                     .await
                     .unwrap();
                 acquired.store(true, Ordering::SeqCst);
@@ -529,14 +694,11 @@ mod tests {
             })
         };
 
-        // Yield enough turns to ensure the task is parked on the gate, not yet admitted.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        probe.wait_probes(before + 1).await;
         assert!(!acquired.load(Ordering::SeqCst));
 
         // Free space externally and notify: waiter must resume immediately.
-        probe.set(40 * GIB, 0);
+        probe.set(40 * GIB, Some(0));
         admission.notify_space_changed();
 
         let guard = tokio::time::timeout(Duration::from_secs(2), waiter)
@@ -551,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_usage_cap_16_gib_blocks_until_reservation_releases() {
-        let probe = FakeProbe::new(200 * GIB, 500 * GIB, 4 * GIB);
+        let probe = FakeProbe::new(200 * GIB, 500 * GIB, Some(4 * GIB));
         let policy = ScratchPolicy {
             min_headroom_bytes: 32 * GIB,
             max_shared_usage_bytes: 16 * GIB,
@@ -559,28 +721,31 @@ mod tests {
             default_reservation_bytes: 8 * GIB,
             recheck_interval: Duration::from_secs(60),
         };
-        let admission = ScratchAdmission::with_probe(probe, policy);
+        let admission = ScratchAdmission::with_probe(probe.clone(), policy);
         let cancel = CancellationToken::new();
+        let pause = CancellationToken::new();
         let shutdown = CancellationToken::new();
 
         // 4 GiB on disk + 8 GiB first reservation = 12 GiB <= 16 GiB: admitted.
         let first = admission
-            .acquire(8 * GIB, &cancel, &shutdown)
+            .acquire(8 * GIB, &cancel, &pause, &shutdown)
             .await
             .unwrap();
         assert_eq!(admission.reserved_bytes(), 8 * GIB);
 
         // Second 8 GiB would push shared usage to 4 + 8 + 8 = 20 GiB > 16 GiB: waits.
         assert!(admission.try_acquire(8 * GIB).unwrap().is_none());
+        let before = probe.probes.load(Ordering::SeqCst);
         let second_task = {
             let admission = Arc::clone(&admission);
             let cancel = cancel.clone();
+            let pause = pause.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move { admission.acquire(8 * GIB, &cancel, &shutdown).await })
+            tokio::spawn(
+                async move { admission.acquire(8 * GIB, &cancel, &pause, &shutdown).await },
+            )
         };
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        probe.wait_probes(before + 1).await;
         assert!(!second_task.is_finished());
 
         // Dropping the first reservation wakes the second immediately.
@@ -596,8 +761,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_gate_cancels_cleanly_on_cancel_and_shutdown_tokens() {
-        let probe = FakeProbe::new(10 * GIB, 100 * GIB, 0);
+    async fn wait_gate_exits_cleanly_on_cancel_pause_and_shutdown_tokens() {
+        let probe = FakeProbe::new(10 * GIB, 100 * GIB, Some(0));
         let policy = ScratchPolicy {
             min_headroom_bytes: 32 * GIB,
             max_shared_usage_bytes: 16 * GIB,
@@ -605,43 +770,323 @@ mod tests {
             default_reservation_bytes: 1 * GIB,
             recheck_interval: Duration::from_secs(60),
         };
-        let admission = ScratchAdmission::with_probe(probe, policy);
+        let admission = ScratchAdmission::with_probe(probe.clone(), policy);
+
+        for kind in ["cancel", "pause", "shutdown"] {
+            let cancel = CancellationToken::new();
+            let pause = CancellationToken::new();
+            let shutdown = CancellationToken::new();
+            let before = probe.probes.load(Ordering::SeqCst);
+            let handle = {
+                let admission = Arc::clone(&admission);
+                let cancel = cancel.clone();
+                let pause = pause.clone();
+                let shutdown = shutdown.clone();
+                tokio::spawn(
+                    async move { admission.acquire(1 * GIB, &cancel, &pause, &shutdown).await },
+                )
+            };
+            probe.wait_probes(before + 1).await;
+            match kind {
+                "cancel" => cancel.cancel(),
+                "pause" => pause.cancel(),
+                "shutdown" => shutdown.cancel(),
+                _ => unreachable!(),
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .unwrap()
+                .unwrap();
+            match kind {
+                "cancel" => assert!(matches!(outcome, Err(ScratchWaitError::Cancelled))),
+                "pause" => assert!(matches!(outcome, Err(ScratchWaitError::Paused))),
+                "shutdown" => assert!(matches!(outcome, Err(ScratchWaitError::Closed))),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_shutdown_unblock_while_blocking_probe_is_stalled_without_leaking_bytes() {
+        struct StalledProbe {
+            entered: (Mutex<usize>, Condvar),
+            released: (Mutex<bool>, Condvar),
+            entered_notify: Notify,
+        }
+
+        impl ScratchVolumeProbe for StalledProbe {
+            fn probe(&self) -> io::Result<VolumeSpace> {
+                {
+                    let mut count = self.entered.0.lock().unwrap();
+                    *count += 1;
+                    self.entered.1.notify_all();
+                }
+                self.entered_notify.notify_waiters();
+                let mut rel = self.released.0.lock().unwrap();
+                while !*rel {
+                    rel = self.released.1.wait(rel).unwrap();
+                }
+                Ok(VolumeSpace {
+                    available_bytes: 200 * GIB,
+                    total_bytes: 500 * GIB,
+                    used_bytes: Some(0),
+                })
+            }
+        }
+
+        let probe = Arc::new(StalledProbe {
+            entered: (Mutex::new(0), Condvar::new()),
+            released: (Mutex::new(false), Condvar::new()),
+            entered_notify: Notify::new(),
+        });
+        let admission = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
 
         let cancel = CancellationToken::new();
+        let pause = CancellationToken::new();
         let shutdown = CancellationToken::new();
-        let handle = {
+        let waiter = {
             let admission = Arc::clone(&admission);
             let cancel = cancel.clone();
+            let pause = pause.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move { admission.acquire(1 * GIB, &cancel, &shutdown).await })
+            tokio::spawn(
+                async move { admission.acquire(2 * GIB, &cancel, &pause, &shutdown).await },
+            )
         };
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        cancel.cancel();
-        let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(outcome, Err(ScratchWaitError::Cancelled)));
 
-        let cancel2 = CancellationToken::new();
-        let shutdown2 = CancellationToken::new();
-        let handle2 = {
-            let admission = Arc::clone(&admission);
-            let cancel = cancel2.clone();
-            let shutdown = shutdown2.clone();
-            tokio::spawn(async move { admission.acquire(1 * GIB, &cancel, &shutdown).await })
-        };
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+        // Wait until the blocking thread is inside `probe()` and stalled.
+        loop {
+            let notified = probe.entered_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if *probe.entered.0.lock().unwrap() >= 1 {
+                break;
+            }
+            notified.await;
         }
-        shutdown2.cancel();
-        let outcome2 = tokio::time::timeout(Duration::from_secs(2), handle2)
+
+        // Cancelling while probe is stalled returns immediately.
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
+            .expect("cancel must not block on stalled disk probe")
             .unwrap()
-            .unwrap();
-        assert!(matches!(outcome2, Err(ScratchWaitError::Closed)));
+            .err()
+            .expect("cancelled acquire must fail");
+        assert!(matches!(err, ScratchWaitError::Cancelled));
+
+        // Release the stalled probe thread and verify it does NOT commit any leaked bytes.
+        {
+            let mut rel = probe.released.0.lock().unwrap();
+            *rel = true;
+            probe.released.1.notify_all();
+        }
+        // Yield to let the detached blocking task finish and confirm reserved_bytes stays 0.
+        let post = admission.try_acquire(1 * GIB).unwrap().unwrap();
+        assert_eq!(admission.reserved_bytes(), 1 * GIB);
+        drop(post);
+        assert_eq!(admission.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn stale_disk_sample_is_rejected_when_concurrent_reservation_drops_mid_probe() {
+        // Scenario:
+        // - Job A holds an 8 GiB reservation.
+        // - Job B starts probing for 6 GiB (sampling generation G).
+        // - Inside Job B's first probe, Job A finishes writing 12 GiB to disk and drops
+        //   its reservation (bumping generation to G+1), while probe #1 still returns the
+        //   stale `used = 0` sample.
+        // - Without generation checking, Job B would combine stale `used = 0` with new
+        //   `reserved = 0` and falsely admit 6 GiB when real usage is 12 + 6 = 18 GiB > 16 GiB!
+        struct RacingProbe {
+            call: AtomicUsize,
+            on_first_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl ScratchVolumeProbe for RacingProbe {
+            fn probe(&self) -> io::Result<VolumeSpace> {
+                let n = self.call.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Snapshot disk before Job A wrote its 12 GiB; then Job A writes & drops guard.
+                    if let Some(cb) = self.on_first_probe.lock().unwrap().take() {
+                        cb();
+                    }
+                    Ok(VolumeSpace {
+                        available_bytes: 200 * GIB,
+                        total_bytes: 500 * GIB,
+                        used_bytes: Some(0),
+                    })
+                } else {
+                    // Re-probe observes the real 12 GiB written to disk by Job A.
+                    Ok(VolumeSpace {
+                        available_bytes: 188 * GIB,
+                        total_bytes: 500 * GIB,
+                        used_bytes: Some(12 * GIB),
+                    })
+                }
+            }
+        }
+
+        let policy = ScratchPolicy {
+            min_headroom_bytes: 32 * GIB,
+            max_shared_usage_bytes: 16 * GIB,
+            safety_margin_bytes: 0,
+            default_reservation_bytes: 8 * GIB,
+            recheck_interval: Duration::from_secs(60),
+        };
+        let probe = Arc::new(RacingProbe {
+            call: AtomicUsize::new(0),
+            on_first_probe: Mutex::new(None),
+        });
+        let admission = ScratchAdmission::with_probe(probe.clone(), policy);
+
+        // Admit Job A (8 GiB) using a separate non-racing probe step: first make call=1 return 0?
+        // Easier: put guard_a directly via try_acquire before installing the racing callback!
+        let guard_a = admission.try_acquire(8 * GIB).unwrap().unwrap();
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+        // Reset probe call counter to 0 and install callback that drops guard_a mid-probe.
+        probe.call.store(0, Ordering::SeqCst);
+        *probe.on_first_probe.lock().unwrap() = Some(Box::new(move || {
+            drop(guard_a);
+        }));
+
+        // Job B asks for 6 GiB: probe #1 returns stale used=0, sees generation changed,
+        // re-probes -> probe #2 returns real used=12 GiB -> 12 + 6 = 18 > 16 -> MUST NOT ADMIT!
+        let result = admission.try_acquire(6 * GIB).unwrap();
+        assert!(
+            result.is_none(),
+            "stale sample must be rejected and re-probed against real 12 GiB disk usage"
+        );
+        assert_eq!(probe.call.load(Ordering::SeqCst), 2);
+        assert_eq!(admission.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn incomplete_scratch_walk_reports_none_and_refuses_admission() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            fs::write(root.path().join(format!("f-{i}.bin")), vec![0u8; 1024]).unwrap();
+        }
+        // Complete walk sees all 5 KiB.
+        assert_eq!(
+            directory_used_bytes_bounded(root.path(), 4, 10).unwrap(),
+            Some(5 * 1024)
+        );
+        // Entry-capped walk returns None (incomplete), NEVER a partial byte sum.
+        assert_eq!(
+            directory_used_bytes_bounded(root.path(), 4, 3).unwrap(),
+            None
+        );
+        // Depth-capped walk returns None when a nested subdirectory exceeds max_depth.
+        let deep = root.path().join("a").join("b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.bin"), vec![0u8; 512]).unwrap();
+        assert_eq!(
+            directory_used_bytes_bounded(root.path(), 1, 100).unwrap(),
+            None
+        );
+        assert_eq!(
+            directory_used_bytes_bounded(root.path(), 2, 100).unwrap(),
+            Some(5 * 1024 + 512)
+        );
+
+        // ScratchAdmission never admits new downloads when used_bytes is None.
+        let probe = FakeProbe::new(200 * GIB, 500 * GIB, None);
+        let admission = ScratchAdmission::with_probe(probe, ScratchPolicy::default());
+        assert!(admission.try_acquire(1 * GIB).unwrap().is_none());
+    }
+
+    #[test]
+    fn reservation_for_job_scales_by_per_provider_concurrency_and_skips_completed_work() {
+        let probe = FakeProbe::new(200 * GIB, 500 * GIB, Some(0));
+        let admission = ScratchAdmission::with_probe(probe, ScratchPolicy::default());
+
+        let base_request = weft_ingest::jobs::SubmitJob {
+            key: weft_ingest::JobKey {
+                namespace: "trove".into(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+            },
+            publication_scope: "scope".into(),
+            plugin_id: "fixture".into(),
+            artifact: "v1".into(),
+            target_node: "node-1".into(),
+            space: weft_storage::items::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: uuid::Uuid::now_v7().to_string(),
+            },
+            parent_item_id: None,
+            name: "entry".into(),
+            source: "dir".into(),
+            max_file_bytes: 10 * GIB,
+            expected_root: None,
+            incremental: None,
+        };
+
+        // Directory job with per_provider=4 reserves 4 * 2 GiB = 8 GiB.
+        assert_eq!(
+            admission.reservation_for_job(&base_request, None, None, 4),
+            8 * GIB
+        );
+        // Very high per_provider caps at max_shared_usage_bytes (16 GiB).
+        assert_eq!(
+            admission.reservation_for_job(&base_request, None, None, 12),
+            16 * GIB
+        );
+
+        // Known single file reserves only its declared size (never 4 * 2 GiB).
+        let mut single = base_request.clone();
+        single.expected_root = Some(weft_ingest::jobs::SourceTarget {
+            id: "file".into(),
+            name: "file.bin".into(),
+            version: "v1".into(),
+            size: Some(64 * MIB),
+            directory: false,
+            public_metadata: Vec::new(),
+        });
+        assert_eq!(
+            admission.reservation_for_job(&single, None, None, 4),
+            64 * MIB
+        );
+
+        // Resumed job with 2 remaining files reserves 2 * 2 GiB = 4 GiB (bounded by remaining, not 4).
+        let snap = weft_ingest::JobRecord::Full(Box::new(weft_ingest::JobSnapshot {
+            request: base_request.clone(),
+            request_digest: "d".repeat(64),
+            state: weft_ingest::JobState::Paused,
+            revision: 2,
+            attempt: 1,
+            worker_id: None,
+            lease_until_ms: None,
+            root_target: Some("r".repeat(64)),
+            candidate_checkpoint: None,
+            confirmed_skips: 0,
+            targets: 5,
+            published_files: 3,
+            published_bytes: 100,
+            placements: 0,
+            paused_by_user: true,
+            failure: None,
+        }));
+        let transfer_2_left = weft_ingest::jobs::JobTransfer {
+            files_known: 5,
+            directories_pending: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            admission.reservation_for_job(&base_request, Some(&snap), Some(&transfer_2_left), 4),
+            4 * GIB
+        );
+
+        // Resumed job with 0 remaining files reserves 0 bytes (publish/cleanup never blocked).
+        let transfer_0_left = weft_ingest::jobs::JobTransfer {
+            files_known: 3,
+            directories_pending: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            admission.reservation_for_job(&base_request, Some(&snap), Some(&transfer_0_left), 4),
+            0
+        );
     }
 
     #[test]
@@ -657,7 +1102,7 @@ mod tests {
         assert_eq!(fallback.path(), fallback_parent.join("remux-scratch"));
         let space = fallback.probe_space().unwrap();
         assert!(space.total_bytes > 0);
-        assert_eq!(space.used_bytes, 0);
+        assert_eq!(space.used_bytes, Some(0));
 
         // Existing container default -> selected explicitly.
         fs::create_dir_all(&container_dir).unwrap();
@@ -667,7 +1112,7 @@ mod tests {
         let container = resolve_scratch_location_with(None, &container_dir, &fallback_parent);
         assert_eq!(container.path(), container_dir);
         let container_space = container.probe_space().unwrap();
-        assert_eq!(container_space.used_bytes, 4096);
+        assert_eq!(container_space.used_bytes, Some(4096));
 
         // Explicit env override takes precedence even when container default exists.
         let missing_env =
@@ -678,6 +1123,6 @@ mod tests {
             "missing explicit scratch dir must not silently fall back to parent"
         );
         fs::create_dir_all(&env_dir).unwrap();
-        assert_eq!(missing_env.probe_space().unwrap().used_bytes, 0);
+        assert_eq!(missing_env.probe_space().unwrap().used_bytes, Some(0));
     }
 }

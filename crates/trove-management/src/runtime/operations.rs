@@ -77,6 +77,7 @@ impl JobLog {
                 target: "trove::management",
                 job_id = %job.job_id,
                 provider_id = %job.provider_id,
+                subscription_id = job.subscription_id.as_deref(),
                 phase = phase as i32,
                 target_key = target_key,
                 stage_state = stage_state,
@@ -438,7 +439,8 @@ fn host_storage(paths: Option<HostPaths>) -> Result<HostStorageDigest> {
         {
             storage.scratch_volume_available_bytes = Some(space.available_bytes);
             storage.scratch_volume_total_bytes = Some(space.total_bytes);
-            storage.scratch_volume_used_bytes = Some(space.used_bytes);
+            // None when the bounded directory walk was truncated (unobserved).
+            storage.scratch_volume_used_bytes = space.used_bytes;
         }
 
         // Only report database volume headroom when deployment explicitly proves
@@ -481,4 +483,56 @@ fn load_one_minute() -> Option<f64> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn load_one_minute() -> Option<f64> {
     None
+}
+
+#[cfg(test)]
+mod target_phase_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn target_phase_logs_include_owning_subscription_id_for_subscription_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let logging = weft_host_logging::Logging::open(dir.path().to_path_buf(), "info").unwrap();
+        let job_id = uuid::Uuid::now_v7().to_string();
+        let subscription_id = uuid::Uuid::now_v7().to_string();
+        let target_key = "e".repeat(64);
+        let scope = JobLog {
+            job_id: job_id.clone(),
+            provider_id: "provider.fixture".into(),
+            subscription_id: Some(subscription_id.clone()),
+            diagnostics: None,
+        };
+        let dispatch = logging.dispatch();
+        JOB_LOG
+            .scope(scope, async {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    JobLog::target_phase(
+                        TaskPhase::Remux,
+                        Some(&target_key),
+                        Some("reused"),
+                        Some(4096),
+                        Some(75),
+                    );
+                });
+            })
+            .await;
+        logging.close().await.unwrap();
+
+        let filter = HostLogFilter {
+            subscription_id: Some(subscription_id.clone()),
+            ..Default::default()
+        };
+        let stop = CancellationToken::new();
+        let entries = logs::read_tail(dir.path(), &filter, 16, &stop, &Default::default()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].job_id.as_deref(), Some(job_id.as_str()));
+        assert_eq!(
+            entries[0].subscription_id.as_deref(),
+            Some(subscription_id.as_str())
+        );
+        assert_eq!(entries[0].target_key.as_deref(), Some(target_key.as_str()));
+        assert_eq!(entries[0].stage_state.as_deref(), Some("reused"));
+        assert_eq!(entries[0].duration_ms, Some(75));
+        assert_eq!(entries[0].received_bytes, Some(4096));
+    }
 }

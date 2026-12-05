@@ -3,18 +3,18 @@
 //! health & bounded automatic respawn, and O1/O2/O3 management RPC + CLI observability.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs, io,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Output, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::Notify};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
     Management, ManagementStore, PluginCacheSnapshot, PluginHealth, PluginObserver, api, rpc,
@@ -52,10 +52,17 @@ struct ObsFixtureProvider;
 
 impl SdkPlugin for ObsFixtureProvider {
     fn manifest(&self) -> Manifest {
+        let artifact = if std::env::var_os("OBS_RESPAWN_BAD_ARTIFACT").is_some()
+            && std::env::var_os("OBS_RESPAWN_BAD_MARKER").is_some_and(|p| Path::new(&p).exists())
+        {
+            "mismatched-artifact".into()
+        } else {
+            "obs-v1".into()
+        };
         Manifest {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: std::env::var("OBS_PLUGIN_ID").unwrap_or_else(|_| "obs-fixture".into()),
-            artifact: "obs-v1".into(),
+            artifact,
             capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
@@ -294,6 +301,17 @@ fn obs_fixture_plugin() {
         .build()
         .unwrap();
     runtime.block_on(async {
+        if let (Some(sock), Some(marker)) = (
+            std::env::var_os("OBS_STARTUP_GATE_SOCKET"),
+            std::env::var_os("OBS_STARTUP_GATE_MARKER"),
+        ) && Path::new(&marker).exists()
+        {
+            use tokio::io::AsyncReadExt;
+            let mut stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+            stream.write_all(b"s").await.unwrap();
+            let mut release = [0u8; 1];
+            let _ = stream.read_exact(&mut release).await;
+        }
         let listener =
             tokio::net::UnixListener::bind(std::env::var_os("WEFT_PLUGIN_SOCKET").unwrap())
                 .unwrap();
@@ -330,44 +348,79 @@ fn fixture_registration(plugin_id: &str) -> Registration {
 
 struct FakeProbe {
     space: Mutex<VolumeSpace>,
+    probes: AtomicUsize,
+    probed: Notify,
 }
 
 impl FakeProbe {
-    fn new(available_bytes: u64, total_bytes: u64, used_bytes: u64) -> Arc<Self> {
+    fn new(available_bytes: u64, total_bytes: u64, used_bytes: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             space: Mutex::new(VolumeSpace {
                 available_bytes,
                 total_bytes,
                 used_bytes,
             }),
+            probes: AtomicUsize::new(0),
+            probed: Notify::new(),
         })
     }
 
-    fn set(&self, available_bytes: u64, used_bytes: u64) {
+    fn set(&self, available_bytes: u64, used_bytes: Option<u64>) {
         let mut guard = self.space.lock().unwrap();
         guard.available_bytes = available_bytes;
         guard.used_bytes = used_bytes;
+    }
+
+    fn probe_count(&self) -> usize {
+        self.probes.load(Ordering::SeqCst)
+    }
+
+    async fn wait_probes(&self, min_count: usize) {
+        loop {
+            let notified = self.probed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.probes.load(Ordering::SeqCst) >= min_count {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
 impl ScratchVolumeProbe for FakeProbe {
     fn probe(&self) -> io::Result<VolumeSpace> {
-        Ok(*self.space.lock().unwrap())
+        let value = *self.space.lock().unwrap();
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        self.probed.notify_waiters();
+        Ok(value)
     }
 }
 
 #[derive(Default)]
 struct MockObserver {
     health_by_instance: Mutex<BTreeMap<String, PluginHealth>>,
+    health_sequence_by_instance: Mutex<BTreeMap<String, VecDeque<PluginHealth>>>,
     cache_by_instance: Mutex<BTreeMap<String, PluginCacheSnapshot>>,
 }
 
 impl MockObserver {
     fn set_health(&self, instance_id: &str, health: PluginHealth) {
+        self.health_sequence_by_instance
+            .lock()
+            .unwrap()
+            .remove(instance_id);
         self.health_by_instance
             .lock()
             .unwrap()
             .insert(instance_id.to_owned(), health);
+    }
+
+    fn set_health_sequence(&self, instance_id: &str, sequence: Vec<PluginHealth>) {
+        self.health_sequence_by_instance
+            .lock()
+            .unwrap()
+            .insert(instance_id.to_owned(), sequence.into());
     }
 
     fn set_cache(&self, instance_id: &str, stats: Option<PluginCacheSnapshot>) {
@@ -385,10 +438,26 @@ impl MockObserver {
 
 impl PluginObserver for MockObserver {
     fn health(&self, handle: &PluginHandle) -> PluginHealth {
+        let instance_id = &handle.manifest().instance_id;
+        if let Some(seq) = self
+            .health_sequence_by_instance
+            .lock()
+            .unwrap()
+            .get_mut(instance_id)
+            && let Some(next) = seq.pop_front()
+        {
+            if seq.is_empty() {
+                self.health_by_instance
+                    .lock()
+                    .unwrap()
+                    .insert(instance_id.clone(), next.clone());
+            }
+            return next;
+        }
         self.health_by_instance
             .lock()
             .unwrap()
-            .get(&handle.manifest().instance_id)
+            .get(instance_id)
             .cloned()
             .unwrap_or_default()
     }
@@ -631,9 +700,9 @@ impl TestHost {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scratch_admission_gate_waits_resumes_and_cancels_without_failing_ingest_files() {
+async fn scratch_admission_gate_waits_resumes_pauses_cancels_and_replays_cleanly() {
     // Low scratch headroom (30 GiB < 32 GiB) with long recheck so resume is purely event-driven.
-    let probe = FakeProbe::new(30 * GIB, 200 * GIB, 0);
+    let probe = FakeProbe::new(30 * GIB, 200 * GIB, Some(0));
     let policy = ScratchPolicy {
         min_headroom_bytes: 32 * GIB,
         max_shared_usage_bytes: 16 * GIB,
@@ -643,28 +712,35 @@ async fn scratch_admission_gate_waits_resumes_and_cancels_without_failing_ingest
     };
     let scratch = ScratchAdmission::with_probe(probe.clone(), policy);
     let h = TestHost::open(Some(scratch.clone()), None, None, None).await;
-    h.management
-        .register(fixture_registration("obs-fixture"), None)
-        .await
-        .unwrap();
+    let crash_marker = h.root.path().join("scratch-crash-once.marker");
+    let mut reg = fixture_registration("obs-fixture");
+    if let Endpoint::Executable(exe) = &mut reg.endpoint {
+        exe.env.insert(
+            "OBS_CRASH_ONCE_FILE".into(),
+            crash_marker.clone().into_os_string(),
+        );
+    }
+    h.management.register(reg, None).await.unwrap();
 
     // Job 1 starts while scratch headroom is below 32 GiB: must wait cleanly, NEVER fail with ResourceExhausted.
     let source = h.create_source("obs-fixture", "single-file").await;
     let cmd1 = h.submit_job(&source, false).await;
+    let before1 = probe.probe_count();
     let exec1 = h
         .management
         .start(TestHost::direct_start(&cmd1))
         .await
         .unwrap();
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
+    // Deterministic barrier: wait until scratch probe actually ran and deferred admission.
+    tokio::time::timeout(Duration::from_secs(5), probe.wait_probes(before1 + 1))
+        .await
+        .expect("scratch probe must run and refuse low headroom");
     let waiting_job = h.management.job(&cmd1).await.unwrap();
     assert_eq!(waiting_job.state, "pending");
     assert!(waiting_job.failure.is_unset());
 
     // Free space above 32 GiB and signal: job immediately resumes and publishes.
-    probe.set(64 * GIB, 0);
+    probe.set(64 * GIB, Some(0));
     scratch.notify_space_changed();
     let done1 = tokio::time::timeout(Duration::from_secs(15), exec1.wait())
         .await
@@ -676,17 +752,18 @@ async fn scratch_admission_gate_waits_resumes_and_cancels_without_failing_ingest
     assert_eq!(scratch.reserved_bytes(), 0);
 
     // Job 2 starts while shared usage cap (16 GiB) is saturated: cancelling withdraws cleanly.
-    probe.set(100 * GIB, 16 * GIB);
+    probe.set(100 * GIB, Some(16 * GIB));
     let source2 = h.create_source("obs-fixture", "single-file-2").await;
     let cmd2 = h.submit_job(&source2, false).await;
+    let before2 = probe.probe_count();
     let exec2 = h
         .management
         .start(TestHost::direct_start(&cmd2))
         .await
         .unwrap();
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), probe.wait_probes(before2 + 1))
+        .await
+        .expect("scratch probe must run and refuse saturated 16 GiB cap");
     assert_eq!(h.management.job(&cmd2).await.unwrap().state, "pending");
     let cancelled = tokio::time::timeout(Duration::from_secs(10), h.management.cancel(&cmd2))
         .await
@@ -697,6 +774,120 @@ async fn scratch_admission_gate_waits_resumes_and_cancels_without_failing_ingest
     let exec2_done = exec2.wait().await.unwrap();
     assert_eq!(exec2_done.state, "cancelled");
     assert_eq!(scratch.reserved_bytes(), 0);
+
+    // Job 3 starts while scratch is blocked: manual `PauseJob` MUST wake it cleanly as `Paused`
+    // (NOT `Cancelled`), and a subsequent restart must succeed with no conflict!
+    let cmd3 = h.submit_job(&source2, false).await;
+    let before3 = probe.probe_count();
+    let exec3 = h
+        .management
+        .start(TestHost::direct_start(&cmd3))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), probe.wait_probes(before3 + 1))
+        .await
+        .expect("scratch probe must run before pause");
+    let paused = tokio::time::timeout(Duration::from_secs(10), h.management.pause(&cmd3))
+        .await
+        .expect("pause must wake scratch-blocked execution immediately")
+        .unwrap();
+    assert_eq!(paused.state, "paused");
+    assert!(paused.paused_by_user);
+    let exec3_done = tokio::time::timeout(Duration::from_secs(5), exec3.wait())
+        .await
+        .expect("WaitJob on paused scratch-blocked execution must resolve")
+        .unwrap();
+    assert_eq!(exec3_done.state, "paused");
+    assert_eq!(scratch.reserved_bytes(), 0);
+
+    // Restore space and restart the paused job: must not conflict and must complete.
+    probe.set(100 * GIB, Some(0));
+    scratch.notify_space_changed();
+    let resumed3 = tokio::time::timeout(
+        Duration::from_secs(15),
+        h.management
+            .start(TestHost::direct_start(&cmd3))
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .expect("restarting paused job must complete")
+    .unwrap();
+    assert_eq!(resumed3.state, "completed");
+    assert_eq!(resumed3.published_files, 1);
+
+    // Job 4 waits on scratch while the plugin crashes and gets respawned in between:
+    // Job 4 resolves the LIVE respawned PluginHandle AFTER scratch admission and succeeds!
+    probe.set(100 * GIB, Some(16 * GIB));
+    let cmd4 = h.submit_job(&source, false).await;
+    let before4 = probe.probe_count();
+    let exec4 = h
+        .management
+        .start(TestHost::direct_start(&cmd4))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), probe.wait_probes(before4 + 1))
+        .await
+        .expect("job 4 must enter scratch wait gate");
+
+    // Crash the plugin while Job 4 is waiting (mark crash-once triggered -> exit 42).
+    let old_inst = h.management.plugins().await.plugins[0].instance_id.clone();
+    let crash_src = h.create_source("obs-fixture", "crash-once").await;
+    let crash_cmd = h.submit_job(&crash_src, false).await;
+    // Submit crash job directly to ingest? Easier: temporarily raise space? No, call plugin directly!
+    let live_handle = h
+        .management
+        .ensure_healthy_plugin("obs-fixture")
+        .await
+        .unwrap();
+    let attempt = weft_plugin_host::Attempt::new(id(), 1).unwrap();
+    let mut bad_read = live_handle
+        .read(
+            &attempt,
+            weft_plugin_sdk::ReadRequest {
+                target: Some(weft_plugin_sdk::Target {
+                    id: "crash-once".into(),
+                    display_name: "private-crash.bin".into(),
+                    version: "v1".into(),
+                    size: Some(CONTENT.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let _ = bad_read.message().await;
+    let _ = live_handle.wait_exit().await;
+    assert!(crash_marker.exists());
+    let _ = crash_cmd;
+
+    // Now free scratch space: Job 4 wakes, resolves the live plugin (triggering respawn!), and completes!
+    probe.set(100 * GIB, Some(0));
+    scratch.notify_space_changed();
+    let done4 = tokio::time::timeout(Duration::from_secs(15), exec4.wait())
+        .await
+        .expect("waiting job must resolve freshly respawned plugin after scratch wait")
+        .unwrap();
+    assert_eq!(done4.state, "completed");
+    assert_eq!(done4.published_files, 1);
+    let new_inst = h.management.plugins().await.plugins[0].instance_id.clone();
+    assert_ne!(new_inst, old_inst);
+
+    // Terminal receipt replay MUST succeed even after the plugin is removed!
+    h.management.remove_plugin("obs-fixture").await.unwrap();
+    let replayed = h
+        .management
+        .start(TestHost::direct_start(&cmd4))
+        .await
+        .expect("terminal receipt replay must not require a registered or healthy plugin")
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(replayed.state, "completed");
+    assert_eq!(replayed.published_files, 1);
 
     h.close().await;
 }
@@ -986,12 +1177,20 @@ async fn list_job_targets_binding_validation_pagination_and_filters() {
     let live_digest: serde_json::Value = serde_json::from_slice(&live_digest_out.stdout).unwrap();
     assert_eq!(live_digest["running_jobs"].as_array().unwrap().len(), 1);
     assert_eq!(live_digest["running_jobs"][0]["command_id"], cmd);
+    assert_eq!(
+        live_digest["workload"]["effective_publish_bytes_per_second"],
+        "unobserved"
+    );
+    // Live download slots stay strictly separate from DB target filenames in status-digest --active.
     assert!(
-        live_digest["running_jobs"][0]["active_targets"]
+        !String::from_utf8_lossy(&live_digest_out.stdout).contains("private-gated-d.bin"),
+        "status-digest --active must never leak target filenames"
+    );
+    assert!(
+        !live_digest["running_jobs"][0]["active_targets"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|t| t["name"] == "private-gated-d.bin")
+            .is_empty()
     );
 
     // Release the gated target and wait for the job to finish.
@@ -1130,6 +1329,275 @@ async fn list_job_targets_binding_validation_pagination_and_filters() {
     }
 
     drop(gate_listener);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r7_per_plugin_locking_owned_respawn_late_protocol_drain_and_failed_replacement_quarantine()
+{
+    use tokio::io::AsyncReadExt;
+
+    let observer = Arc::new(MockObserver::default());
+    let h = TestHost::open(None, Some(observer.clone()), None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    // 1. Per-plugin lock (#11) + owned respawn survives caller cancellation (#10).
+    let gate_path = h.root.path().join("respawn-startup-gate.sock");
+    let gate_listener = tokio::net::UnixListener::bind(&gate_path).unwrap();
+    let gate_marker = h.root.path().join("respawn-startup.marker");
+    let mut reg_a = fixture_registration("obs-a");
+    if let Endpoint::Executable(exe) = &mut reg_a.endpoint {
+        exe.env.insert(
+            "OBS_STARTUP_GATE_SOCKET".into(),
+            gate_path.clone().into_os_string(),
+        );
+        exe.env.insert(
+            "OBS_STARTUP_GATE_MARKER".into(),
+            gate_marker.clone().into_os_string(),
+        );
+    }
+    let reg_a_info = h.management.register(reg_a, None).await.unwrap();
+    let inst_a1 = reg_a_info.instance_id.clone();
+    let reg_b_info = h
+        .management
+        .register(fixture_registration("obs-b"), None)
+        .await
+        .unwrap();
+    let inst_b1 = reg_b_info.instance_id.clone();
+
+    // Enable startup gate ONLY for the replacement launch, then mark obs-a crashed.
+    fs::write(&gate_marker, b"gate").unwrap();
+    observer.set_health(
+        &inst_a1,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
+        },
+    );
+
+    // Caller 1 initiates respawn of obs-a and parks inside Host::register on the startup gate.
+    let caller1 = {
+        let mgmt = h.management.clone();
+        tokio::spawn(async move { mgmt.ensure_healthy_plugin("obs-a").await })
+    };
+    let mut gate_stream = tokio::time::timeout(Duration::from_secs(10), gate_listener.accept())
+        .await
+        .expect("replacement child must reach startup gate")
+        .unwrap()
+        .0;
+    let mut sig = [0u8; 1];
+    gate_stream.read_exact(&mut sig).await.unwrap();
+    assert_eq!(sig, *b"s");
+
+    // While obs-a is mid-respawn, ListPlugins and healthy plugin obs-b MUST NOT block!
+    let listed = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.list_plugins(Empty::default()),
+    )
+    .await
+    .expect("ListPlugins must never block on another plugin's respawn")
+    .unwrap()
+    .into_owned();
+    assert_eq!(listed.plugins.len(), 2);
+
+    let handle_b = tokio::time::timeout(
+        Duration::from_secs(2),
+        h.management.ensure_healthy_plugin("obs-b"),
+    )
+    .await
+    .expect("healthy plugin B must never block on plugin A's respawn")
+    .unwrap();
+    assert_eq!(handle_b.manifest().instance_id, inst_b1);
+
+    // Cancel/abort caller 1 mid-respawn: owned respawn MUST continue cleanly!
+    caller1.abort();
+    let _ = caller1.await;
+
+    // Caller 2 joins the same owned respawn; releasing the gate completes it cleanly.
+    let caller2 = {
+        let mgmt = h.management.clone();
+        tokio::spawn(async move { mgmt.ensure_healthy_plugin("obs-a").await })
+    };
+    gate_stream.write_all(b"g").await.unwrap();
+    let handle_a2 = tokio::time::timeout(Duration::from_secs(10), caller2)
+        .await
+        .expect("caller 2 must receive the owned respawned handle")
+        .unwrap()
+        .unwrap();
+    assert_ne!(handle_a2.manifest().instance_id, inst_a1);
+    let after_a = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let a_wire = after_a
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-a")
+        .unwrap();
+    assert!(a_wire.healthy);
+    assert!(!a_wire.quarantined);
+    assert_eq!(a_wire.restart_count, 1);
+
+    // 2. Late protocol error observed after Host::remove drain (#7) MUST prevent replacement spawn.
+    let late_proto_info = h
+        .management
+        .register(fixture_registration("obs-late-proto"), None)
+        .await
+        .unwrap();
+    let inst_c1 = late_proto_info.instance_id.clone();
+    observer.set_health_sequence(
+        &inst_c1,
+        vec![
+            PluginHealth {
+                stopped: true,
+                failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
+            },
+            PluginHealth {
+                stopped: true,
+                failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
+            },
+            PluginHealth {
+                stopped: true,
+                failure: Some(weft_plugin_host::Error::Protocol(Arc::new(
+                    connectrpc::ConnectError::internal("late protocol violation during drain"),
+                ))),
+            },
+        ],
+    );
+    let late_err = h
+        .management
+        .ensure_healthy_plugin("obs-late-proto")
+        .await
+        .err()
+        .expect("late protocol violation must fail respawn");
+    assert!(matches!(
+        late_err,
+        trove_management::Error::Plugin(weft_plugin_host::Error::Protocol(_))
+    ));
+    let after_c = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let c_wire = after_c
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-late-proto")
+        .unwrap();
+    assert!(!c_wire.healthy);
+    assert!(c_wire.quarantined);
+    assert_eq!(c_wire.restart_count, 0);
+    assert_eq!(
+        c_wire.last_failure_label.as_deref(),
+        Some("plugin.protocol/internal")
+    );
+
+    // 3. Failed replacement handshake (#8) MUST stay quarantined with replacement failure label
+    // and NEVER retry on the old crash.
+    let bad_marker = h.root.path().join("bad-replace.marker");
+    let mut reg_d = fixture_registration("obs-bad-replace");
+    if let Endpoint::Executable(exe) = &mut reg_d.endpoint {
+        exe.env
+            .insert("OBS_RESPAWN_BAD_ARTIFACT".into(), "1".into());
+        exe.env.insert(
+            "OBS_RESPAWN_BAD_MARKER".into(),
+            bad_marker.clone().into_os_string(),
+        );
+    }
+    let bad_info = h.management.register(reg_d, None).await.unwrap();
+    let inst_d1 = bad_info.instance_id.clone();
+    fs::write(&bad_marker, b"bad").unwrap();
+    observer.set_health(
+        &inst_d1,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
+        },
+    );
+    let replace_err = h
+        .management
+        .ensure_healthy_plugin("obs-bad-replace")
+        .await
+        .err()
+        .expect("mismatched replacement artifact must fail");
+    assert!(matches!(
+        replace_err,
+        trove_management::Error::Plugin(weft_plugin_host::Error::Identity)
+    ));
+    let after_d1 = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let d_wire = after_d1
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-bad-replace")
+        .unwrap();
+    assert!(!d_wire.healthy);
+    assert!(d_wire.quarantined);
+    assert_eq!(d_wire.restart_count, 0);
+    assert_eq!(
+        d_wire.last_failure_label.as_deref(),
+        Some("plugin.identity")
+    );
+
+    // Even after removing the bad marker (so a retry would succeed), subsequent lookup
+    // MUST honor the authoritative replacement failure and refuse to retry!
+    fs::remove_file(&bad_marker).unwrap();
+    let second_err = h
+        .management
+        .ensure_healthy_plugin("obs-bad-replace")
+        .await
+        .err()
+        .expect("quarantined replacement failure must not retry");
+    assert!(matches!(
+        second_err,
+        trove_management::Error::Plugin(weft_plugin_host::Error::Identity)
+    ));
+    let after_d2 = client
+        .list_plugins(Empty::default())
+        .await
+        .unwrap()
+        .into_owned();
+    let d_wire2 = after_d2
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "obs-bad-replace")
+        .unwrap();
+    assert!(d_wire2.quarantined);
+    assert_eq!(d_wire2.restart_count, 0);
+
+    drop(gate_listener);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_jobs_accepts_colon_provider_identities_like_archive_v2() {
+    let h = TestHost::open(None, None, None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    h.management
+        .register(fixture_registration("archive:v2"), None)
+        .await
+        .unwrap();
+    let source = h.create_source("archive:v2", "single-file").await;
+    let cmd = h.submit_job(&source, false).await;
+
+    let page = client
+        .list_jobs(JobPage {
+            limit: 32,
+            provider_id: Some("archive:v2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(page.jobs.len(), 1);
+    assert_eq!(page.jobs[0].command_id, cmd);
+    assert_eq!(page.jobs[0].provider_id, "archive:v2");
+
     h.close().await;
 }
 
@@ -1746,21 +2214,43 @@ async fn real_weft_active_targets_cache_stats_and_ingest_stage_logs() {
         "unobserved cache_stats must remain None, never fake 0"
     );
 
-    // CLI `trove status-digest --active` shows Remux phase, stage_state, duration_ms, and observed vs unobserved cache_stats.
+    // CLI `trove status-digest --active` shows Remux phase, stage_state, duration_ms (by target_key,
+    // ZERO filenames), and observed vs unobserved cache_stats.
     let digest_out = h.cli(&["status-digest", "--active"]).await;
     assert!(
         digest_out.status.success(),
         "{}",
         String::from_utf8_lossy(&digest_out.stderr)
     );
+    assert!(
+        !String::from_utf8_lossy(&digest_out.stdout).contains("private-gated-d.bin"),
+        "status-digest --active must never expose filenames"
+    );
     let digest_json: serde_json::Value = serde_json::from_slice(&digest_out.stdout).unwrap();
+    assert_eq!(
+        digest_json["workload"]["effective_publish_bytes_per_second"],
+        "unobserved"
+    );
+    assert_eq!(digest_json["truncated"]["subscriptions"], false);
     let active_targets_json = digest_json["running_jobs"][0]["active_targets"]
         .as_array()
         .unwrap();
+    let remux_target_key = remux_snapshot
+        .active_targets
+        .iter()
+        .find(|t| {
+            t.stage
+                .as_option()
+                .is_some_and(|s| s.phase.as_known() == Some(TaskPhase::Remux))
+        })
+        .unwrap()
+        .target_key
+        .clone();
     let gated_json = active_targets_json
         .iter()
-        .find(|t| t["name"] == "private-gated-d.bin")
-        .expect("gated target must appear in status-digest --active");
+        .find(|t| t["target_key"] == remux_target_key)
+        .expect("live Remux slot must appear by target_key in status-digest --active");
+    assert!(gated_json.get("name").is_none());
     assert_eq!(gated_json["phase"], "remux");
     assert_eq!(gated_json["stage_state"], "active");
     assert!(gated_json["duration_ms"].is_u64());

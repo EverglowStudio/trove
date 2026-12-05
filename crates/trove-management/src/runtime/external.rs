@@ -555,10 +555,7 @@ impl Worker {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        let handle = self
-            .registry
-            .ensure_healthy_plugin(provider, self.store.now_ms())
-            .await?;
+        let handle = self.registry.ensure_healthy_plugin(provider).await?;
         let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
         super::operations::bind_operation_provider(&handle.manifest().plugin_id);
         let pending = Client::attach(handle, &attempt, Duration::from_secs(30));

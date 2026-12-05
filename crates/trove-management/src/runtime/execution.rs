@@ -7,14 +7,17 @@ use weft_route::RouteError;
 pub(super) struct Control {
     pub(super) download_admission: Option<DownloadAdmission>,
     pub(super) scratch_admission: Option<Arc<ScratchAdmission>>,
+    pub(super) per_provider: usize,
     pub(super) wait_for_capacity: bool,
     pub(super) shutdown: CancellationToken,
     pub(super) cancel: CancellationToken,
+    pub(super) pause: CancellationToken,
     pub(super) progress: super::progress::ProgressState,
 }
 
 struct Input {
     snapshot: Option<JobRecord>,
+    transfer: Option<weft_ingest::jobs::JobTransfer>,
     start: Start,
     captured: Option<super::capture::Input>,
 }
@@ -111,10 +114,10 @@ impl Management {
                 Err(error) => return Err(error.into()),
             },
         };
-        let published = processor.is_some()
-            && previous.as_ref().is_some_and(|(job, _)| {
-                matches!(job.state(), JobState::Completed | JobState::Cancelled)
-            });
+        let terminal_receipt = previous.as_ref().is_some_and(|(job, _)| {
+            matches!(job.state(), JobState::Completed | JobState::Cancelled)
+        });
+        let published = processor.is_some() && terminal_receipt;
         // Only a new explicit Run may recover a previously cancelled Original.
         // Counts admit proof verification; they never stand in for that proof.
         let recover_cancelled_original = matches!(
@@ -125,33 +128,34 @@ impl Management {
         ) && binding.placement.as_ref().is_some_and(|placement| {
             placement.intent.processing == crate::placement::Processing::Original
         });
-        let (plugin, account_policy) = if published {
-            (None, None)
-        } else {
-            let (handle, policy) = self
-                .registry
-                .ensure_healthy_plugin_with_policy(&binding.request.plugin_id, self.store.now_ms())
-                .await?;
-            (Some(handle), policy)
-        };
+        // Terminal receipt replays never require a registered or healthy plugin.
+        // For live work, only check registration/artifact identity here and resolve
+        // the live PluginHandle AFTER scratch admission so waiting jobs pick up any
+        // respawn that happened while waiting.
+        if !terminal_receipt {
+            let plugins = self.plugins.lock().await;
+            let registered = plugins
+                .get(&binding.request.plugin_id)
+                .ok_or(Error::NotFound)?;
+            if captured.is_some()
+                && (registered.handle.manifest().plugin_id != binding.request.plugin_id
+                    || registered.handle.manifest().artifact != binding.request.artifact)
+            {
+                return Err(Error::Conflict);
+            }
+        }
         let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
             Some(self.publication_consumer(&binding).await)
         } else {
             None
         };
-        if captured.is_some()
-            && plugin.as_ref().is_none_or(|plugin| {
-                plugin.manifest().plugin_id != binding.request.plugin_id
-                    || plugin.manifest().artifact != binding.request.artifact
-            })
-        {
-            return Err(Error::Conflict);
-        }
         let processing = self.processing.clone();
         let store = self.store.clone();
         let ingest = self.ingest.clone();
         let routes = self.routes.clone();
+        let registry = self.registry.clone();
         let cancel = CancellationToken::new();
+        let pause = CancellationToken::new();
         let progress =
             super::progress::ProgressState::new(&binding.request.key, &binding.request.target_node);
         if let Some((record, transfer)) = previous.as_ref() {
@@ -160,16 +164,16 @@ impl Management {
         let control = Control {
             download_admission: self.download_admission.clone(),
             scratch_admission: self.scratch_admission.clone(),
+            per_provider: self.host.capacity().per_provider(),
             wait_for_capacity: !explicit_start,
             shutdown: self.stop.clone(),
             cancel: cancel.clone(),
+            pause: pause.clone(),
             progress: progress.clone(),
         };
         // Perform disk I/O outside the admission lock. An existing execution or
         // terminal receipt takes precedence over a new transfer reservation.
-        let download = if previous.as_ref().is_some_and(|(record, _)| {
-            matches!(record.state(), JobState::Completed | JobState::Cancelled)
-        }) {
+        let download = if terminal_receipt {
             Ok(())
         } else {
             check_download(&self.download_admission).await
@@ -255,24 +259,28 @@ impl Management {
                         let submission = &binding.request;
                         let progress = control.progress.consumer();
                         let ingestion = ingest.clone();
+                        let (previous_snapshot, previous_transfer) = match previous {
+                            Some((record, transfer)) => (Some(record), Some(transfer)),
+                            None => (None, None),
+                        };
                         let running = run(
                             store,
                             ingest,
                             routes,
-                            plugin,
-                            account_policy,
+                            registry,
                             &binding,
                             Input {
-                                snapshot: previous.map(|(record, _)| record),
+                                snapshot: previous_snapshot,
+                                transfer: previous_transfer,
                                 start: request,
                                 captured,
                             },
                             control,
                         );
+                        let jobs = ingestion.jobs();
                         let job = if let Some(mut publications) = publications {
                             let library =
                                 processing_store.library(&submission.space.workspace_id)?;
-                            let jobs = ingestion.jobs();
                             let result = publications
                                 .observe(progress, running, &library, jobs, submission)
                                 .await;
@@ -285,7 +293,10 @@ impl Management {
                                 jobs.query_with_transfer(&submission.key).await?;
                             job_wire(&binding, &record, Some(&transfer))?
                         } else {
-                            running.await?
+                            let _ = running.await?;
+                            let (record, transfer) =
+                                jobs.query_with_transfer(&submission.key).await?;
+                            job_wire(&binding, &record, Some(&transfer))?
                         };
                         if (job.state == "completed"
                             || recover_cancelled_original
@@ -328,6 +339,7 @@ impl Management {
                     Some((log, self.store.clone())),
                 ),
                 cancel,
+                pause,
                 progress,
             };
             admission.executions.insert(id, execution.clone());
@@ -377,13 +389,19 @@ impl Management {
                     let snapshot = ingest.submit(binding.request.clone()).await?;
                     retained_progress.durable(&snapshot);
                     retained_progress.draining();
-                    withdraw(&ingest, &binding).await
+                    let _ = withdraw(&ingest, &binding).await?;
+                    let (record, transfer) = ingest
+                        .jobs()
+                        .query_with_transfer(&binding.request.key)
+                        .await?;
+                    job_wire(&binding, &record, Some(&transfer))
                 },
                 "cancel_job",
                 &self.logging,
                 self.first_failure.clone(),
             ),
             cancel,
+            pause: CancellationToken::new(),
             progress,
         };
         admission.executions.insert(id.into(), execution.clone());
@@ -395,12 +413,11 @@ async fn run(
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
     routes: Option<Arc<RouteRuntime>>,
-    plugin: Option<PluginHandle>,
-    account_policy: Option<Arc<super::capture::CaptureAccountPolicy>>,
+    registry: PluginRegistry,
     binding: &Binding,
     input: Input,
     control: Control,
-) -> Result<Job> {
+) -> Result<JobRecord> {
     if control.shutdown.is_cancelled() {
         return Err(Error::Closed);
     }
@@ -411,42 +428,25 @@ async fn run(
     };
     control.progress.durable(&snapshot);
     if snapshot.state() == JobState::Completed {
-        let transfer = ingest
-            .jobs()
-            .query_with_transfer(&binding.request.key)
-            .await
-            .ok()
-            .map(|(_, transfer)| transfer);
-        return job_wire(binding, &snapshot, transfer.as_ref());
+        return Ok(snapshot);
     }
     if snapshot.state() == JobState::Cancelled || control.cancel.is_cancelled() {
         return withdraw(&ingest, binding).await;
     }
+    if control.pause.is_cancelled() {
+        return pause_receipt(&ingest, binding, &control.progress).await;
+    }
     if control.shutdown.is_cancelled() {
-        let transfer = ingest
-            .jobs()
-            .query_with_transfer(&binding.request.key)
-            .await
-            .ok()
-            .map(|(_, transfer)| transfer);
-        return job_wire(binding, &snapshot, transfer.as_ref());
+        return Ok(snapshot);
     }
     store.check_placement_source(binding).await?;
-    let plugin = plugin.ok_or(Error::Conflict)?;
     if let Some(captured) = input.captured {
         if !matches!(&snapshot, JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0)
         {
             return Err(Error::Conflict);
         }
         return super::capture::execute(
-            store,
-            &ingest,
-            routes,
-            plugin,
-            account_policy,
-            binding,
-            captured,
-            &control,
+            store, &ingest, routes, &registry, binding, captured, &control,
         )
         .await;
     }
@@ -461,7 +461,16 @@ async fn run(
             .is_some()
             .then_some(SubscriptionExecution::Local),
     ));
-    let result = execute(&ingest, binding, plugin, &prepared, &control).await;
+    let result = execute(
+        &ingest,
+        binding,
+        &registry,
+        &snapshot,
+        input.transfer.as_ref(),
+        &prepared,
+        &control,
+    )
+    .await;
     // Preparation and provider work have joined before the explicit Release ACK.
     let release = prepared.release().await;
     Error::combine(result, release)
@@ -469,12 +478,17 @@ async fn run(
 async fn execute(
     ingest: &IngestRuntime,
     binding: &Binding,
-    plugin: PluginHandle,
+    registry: &PluginRegistry,
+    snapshot: &JobRecord,
+    transfer: Option<&weft_ingest::jobs::JobTransfer>,
     prepared: &Arc<Preparation>,
     control: &Control,
-) -> Result<Job> {
+) -> Result<JobRecord> {
     if control.cancel.is_cancelled() {
         return withdraw(ingest, binding).await;
+    }
+    if control.pause.is_cancelled() {
+        return pause_receipt(ingest, binding, &control.progress).await;
     }
     if control.shutdown.is_cancelled() {
         return normalize(
@@ -484,18 +498,26 @@ async fn execute(
         )
         .await;
     }
-    // Admission owns its SQL even if cancel or close arrives while it waits.
+    // Admission owns its SQL even if cancel, pause, or close arrives while it waits.
     let mut delay = Duration::from_millis(250);
     loop {
         let scratch_guard = match &control.scratch_admission {
             Some(scratch) => {
-                let bytes = scratch.reservation_for_request(&binding.request);
+                let bytes = scratch.reservation_for_job(
+                    &binding.request,
+                    Some(snapshot),
+                    transfer,
+                    control.per_provider,
+                );
                 match scratch
-                    .acquire(bytes, &control.cancel, &control.shutdown)
+                    .acquire(bytes, &control.cancel, &control.pause, &control.shutdown)
                     .await
                 {
                     Ok(guard) => Some(guard),
                     Err(ScratchWaitError::Cancelled) => return withdraw(ingest, binding).await,
+                    Err(ScratchWaitError::Paused) => {
+                        return pause_receipt(ingest, binding, &control.progress).await;
+                    }
                     Err(ScratchWaitError::Closed) => {
                         return normalize(
                             ingest,
@@ -513,10 +535,39 @@ async fn execute(
             }
             None => None,
         };
+        if control.cancel.is_cancelled() {
+            drop(scratch_guard);
+            return withdraw(ingest, binding).await;
+        }
+        if control.pause.is_cancelled() {
+            drop(scratch_guard);
+            return pause_receipt(ingest, binding, &control.progress).await;
+        }
+        if control.shutdown.is_cancelled() {
+            drop(scratch_guard);
+            return normalize(
+                ingest,
+                binding,
+                Err(Error::Ingest(weft_ingest::Error::Closed)),
+            )
+            .await;
+        }
+        // Resolve the live plugin AFTER scratch admission completes so waiting jobs
+        // pick up any plugin respawn that occurred while blocked on headroom.
+        let plugin = match registry
+            .ensure_healthy_plugin(&binding.request.plugin_id)
+            .await
+        {
+            Ok(plugin) => plugin,
+            Err(error) => {
+                drop(scratch_guard);
+                return Err(error);
+            }
+        };
         match ingest
             .start_with_target_exclusion(
                 &binding.request.key,
-                plugin.clone(),
+                plugin,
                 prepared.callback(),
                 crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION,
             )
@@ -573,6 +624,7 @@ async fn execute(
             tokio::select! {
                 _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
                 _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
+                _ = control.pause.cancelled() => return pause_receipt(ingest, binding, &control.progress).await,
                 _ = tokio::time::sleep(delay) => {}
             }
             delay = (delay * 2).min(Duration::from_secs(4));
@@ -603,42 +655,37 @@ async fn cancel_join(
         _ => cancelled,
     }
 }
-pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
-    let snapshot = ingest.cancel_and_wait(&binding.request.key).await?;
-    let transfer = ingest
-        .jobs()
-        .query_with_transfer(&binding.request.key)
-        .await
-        .ok()
-        .map(|(_, transfer)| transfer);
-    job_wire(binding, &snapshot, transfer.as_ref())
+pub(super) async fn pause_receipt(
+    ingest: &IngestRuntime,
+    binding: &Binding,
+    progress: &super::progress::ProgressState,
+) -> Result<JobRecord> {
+    let record = ingest.jobs().query(&binding.request.key).await?;
+    progress.durable(&record);
+    Ok(record)
+}
+pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<JobRecord> {
+    Ok(ingest.cancel_and_wait(&binding.request.key).await?)
 }
 pub(super) async fn normalize(
     ingest: &IngestRuntime,
     binding: &Binding,
     outcome: Result<JobRecord>,
-) -> Result<Job> {
-    let snapshot = match outcome {
-        Ok(snapshot) => snapshot,
+) -> Result<JobRecord> {
+    match outcome {
+        Ok(snapshot) => Ok(snapshot),
         Err(error) if interrupted(&error) => {
-            let snapshot = ingest.jobs().query(&binding.request.key).await?;
+            let record = ingest.jobs().query(&binding.request.key).await?;
             if !matches!(
-                snapshot.state(),
+                record.state(),
                 JobState::Cancelled | JobState::Paused | JobState::Pending
             ) {
                 return Err(error);
             }
-            snapshot
+            Ok(record)
         }
-        Err(error) => return Err(error),
-    };
-    let transfer = ingest
-        .jobs()
-        .query_with_transfer(&binding.request.key)
-        .await
-        .ok()
-        .map(|(_, transfer)| transfer);
-    job_wire(binding, &snapshot, transfer.as_ref())
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn interrupted(error: &Error) -> bool {

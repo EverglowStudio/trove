@@ -45,6 +45,7 @@ pub struct Execution {
     recovered_placement: Option<Start>,
     done: Completion<Job>,
     cancel: CancellationToken,
+    pause: CancellationToken,
     progress: progress::ProgressState,
 }
 impl Execution {
@@ -276,6 +277,7 @@ impl Management {
             host.clone(),
             logging.clone(),
             diagnostics.clone(),
+            store.clock(),
             stop.clone(),
         );
         Self::build(
@@ -313,6 +315,7 @@ impl Management {
             observer,
             logging.clone(),
             diagnostics.clone(),
+            store.clock(),
             stop.clone(),
         );
         Self::build(
@@ -433,8 +436,11 @@ impl Management {
             restart_spec,
             restart_count: 0,
             recent_restarts_ms: Default::default(),
+            quarantine_failure: None,
             last_failure_label: None,
             detached_from_host: false,
+            per_plugin_lock: Default::default(),
+            active_respawn: None,
             browser_credentials,
             capture_account_policy,
             metadata,
@@ -490,8 +496,11 @@ impl Management {
                 restart_spec: None,
                 restart_count: 0,
                 recent_restarts_ms: Default::default(),
+                quarantine_failure: None,
                 last_failure_label: None,
                 detached_from_host: false,
+                per_plugin_lock: Default::default(),
+                active_respawn: None,
                 browser_credentials,
                 capture_account_policy,
                 metadata,
@@ -512,18 +521,7 @@ impl Management {
         self.store.notify_storage_changed().await
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
-        let mut plugins = self.plugins.lock().await;
-        let Some(existing) = plugins.get(id) else {
-            return Err(Error::NotFound);
-        };
-        let result = if existing.detached_from_host {
-            Ok(())
-        } else {
-            self.host.remove(id).await.map(|_| ()).map_err(Error::from)
-        };
-        plugins.remove(id);
-        self.diagnostics.unregister(id);
-        drop(plugins);
+        let result = self.registry.remove(id).await;
         // Removal changed the registry even when the original host close failed.
         // Wake its consumers after releasing registration, retaining both failures.
         Error::combine(result, self.store.notify_storage_changed().await)
@@ -545,9 +543,7 @@ impl Management {
     /// Look up a registered plugin, auto-respawning it within its rolling budget
     /// if it stopped due to a non-protocol failure.
     pub async fn ensure_healthy_plugin(&self, id: &str) -> Result<PluginHandle> {
-        self.registry
-            .ensure_healthy_plugin(id, self.store.now_ms())
-            .await
+        self.registry.ensure_healthy_plugin(id).await
     }
     pub async fn submit(&self, input: Submit) -> Result<Job> {
         let (reply, response) = tokio::sync::oneshot::channel();
@@ -569,15 +565,31 @@ impl Management {
 
     pub async fn pause(&self, id: &str) -> Result<Job> {
         let binding = self.store.binding(id).await?;
-        let record = self.ingest.pause_by_user(&binding.request.key).await?;
-        let transfer = self
+        let _ = self.ingest.pause_by_user(&binding.request.key).await?;
+        // Wake any active execution still waiting on scratch admission or pre-claim
+        // backoff and let it finish cleanly as `Paused` so WaitJob unblocks and
+        // subsequent restarts do not see a stale active execution conflict.
+        let active = {
+            let admission = self.admission.lock().expect("management admission");
+            admission
+                .executions
+                .get(id)
+                .filter(|execution| execution.done.completed().is_none())
+                .map(|execution| {
+                    execution.progress.draining();
+                    execution.pause.cancel();
+                    execution.done.clone()
+                })
+        };
+        if let Some(done) = active {
+            let _ = done.wait().await;
+        }
+        let (record, transfer) = self
             .ingest
             .jobs()
             .query_with_transfer(&binding.request.key)
-            .await
-            .ok()
-            .map(|(_, transfer)| transfer);
-        job_wire(&binding, &record, transfer.as_ref())
+            .await?;
+        job_wire(&binding, &record, Some(&transfer))
     }
 
     pub async fn job(&self, command_id: &str) -> Result<Job> {
@@ -634,7 +646,9 @@ impl Management {
         let provider_filter = match page.provider_id.as_deref() {
             None | Some("") => None,
             Some(provider) => {
-                store::node_id(provider)?;
+                // Match the same bounded provider identity validator used for `Source.provider`
+                // so valid provider IDs such as `archive:v2` are accepted.
+                store::text(provider, 128)?;
                 Some(provider)
             }
         };
@@ -893,6 +907,7 @@ impl Management {
         }
         self.close_external().await;
         self.close_retentions().await;
+        self.registry.drain_respawns().await;
         self.ingest.begin_close();
         let result = self.ingest.close().await;
         for execution in executions {

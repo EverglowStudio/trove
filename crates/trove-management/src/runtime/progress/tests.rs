@@ -91,6 +91,7 @@ async fn ingest_success_waits_for_original_owned_completion_and_retains_outer_fa
             first_failure.clone(),
         ),
         cancel: CancellationToken::new(),
+        pause: CancellationToken::new(),
         progress: progress.clone(),
     };
     let mut stream = execution.progress();
@@ -147,6 +148,7 @@ async fn slow_reader_coalesces_and_a_new_execution_cannot_rewrite_an_old_stream(
         recovered_placement: None,
         done,
         cancel: CancellationToken::new(),
+        pause: CancellationToken::new(),
         progress: progress.clone(),
     };
     let mut slow = execution.progress();

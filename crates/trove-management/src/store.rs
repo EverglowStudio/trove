@@ -85,6 +85,10 @@ impl ManagementStore {
         (self.clock)()
     }
 
+    pub(crate) fn clock(&self) -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
+        self.clock.clone()
+    }
+
     #[doc(hidden)]
     pub fn with_clock(mut self, clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;

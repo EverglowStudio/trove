@@ -215,6 +215,7 @@ async fn dropped_submit_and_released_capacity_dispatch_without_another_submit() 
                     recovered_placement: None,
                     done,
                     cancel: CancellationToken::new(),
+                    pause: CancellationToken::new(),
                     progress: progress::ProgressState::new(&key, &f.manager.store.node_id),
                 },
             );

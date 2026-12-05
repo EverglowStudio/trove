@@ -644,21 +644,13 @@ pub(super) async fn execute(
     store: ManagementStore,
     ingest: &IngestRuntime,
     routes: Option<Arc<RouteRuntime>>,
-    plugin: PluginHandle,
-    account_policy: Option<Arc<CaptureAccountPolicy>>,
+    registry: &PluginRegistry,
     binding: &Binding,
     input: Input,
     control: &execution::Control,
-) -> Result<Job> {
+) -> Result<JobRecord> {
     Box::pin(execute_inner(
-        store,
-        ingest,
-        routes,
-        plugin,
-        account_policy,
-        binding,
-        input,
-        control,
+        store, ingest, routes, registry, binding, input, control,
     ))
     .await
 }
@@ -668,14 +660,16 @@ async fn execute_inner(
     store: ManagementStore,
     ingest: &IngestRuntime,
     routes: Option<Arc<RouteRuntime>>,
-    plugin: PluginHandle,
-    account_policy: Option<Arc<CaptureAccountPolicy>>,
+    registry: &PluginRegistry,
     binding: &Binding,
     input: Input,
     control: &execution::Control,
-) -> Result<Job> {
+) -> Result<JobRecord> {
     if control.cancel.is_cancelled() {
         return execution::withdraw(ingest, binding).await;
+    }
+    if control.pause.is_cancelled() {
+        return execution::pause_receipt(ingest, binding, &control.progress).await;
     }
     if control.shutdown.is_cancelled() {
         return execution::normalize(
@@ -686,6 +680,67 @@ async fn execute_inner(
         .await;
     }
     let routes = routes.ok_or(Error::Invalid("route runtime is not attached"))?;
+    let capture_concurrency = if input.capture.observed_snapshot.is_some() {
+        control.per_provider
+    } else {
+        1
+    };
+    let _scratch_guard = match &control.scratch_admission {
+        Some(scratch) => {
+            let bytes =
+                scratch.reservation_for_job(&binding.request, None, None, capture_concurrency);
+            match scratch
+                .acquire(bytes, &control.cancel, &control.pause, &control.shutdown)
+                .await
+            {
+                Ok(guard) => Some(guard),
+                Err(ScratchWaitError::Cancelled) => {
+                    return execution::withdraw(ingest, binding).await;
+                }
+                Err(ScratchWaitError::Paused) => {
+                    return execution::pause_receipt(ingest, binding, &control.progress).await;
+                }
+                Err(ScratchWaitError::Closed) => {
+                    return execution::normalize(
+                        ingest,
+                        binding,
+                        Err(Error::Ingest(weft_ingest::Error::Closed)),
+                    )
+                    .await;
+                }
+                Err(ScratchWaitError::ExceedsBudget) => return Err(Error::Capacity),
+                Err(ScratchWaitError::Io(error)) => return Err(Error::Io(Arc::new(error))),
+                Err(ScratchWaitError::Worker(error)) => {
+                    return Err(Error::Worker(Arc::new(error)));
+                }
+            }
+        }
+        None => None,
+    };
+    if control.cancel.is_cancelled() {
+        return execution::withdraw(ingest, binding).await;
+    }
+    if control.pause.is_cancelled() {
+        return execution::pause_receipt(ingest, binding, &control.progress).await;
+    }
+    if control.shutdown.is_cancelled() {
+        return execution::normalize(
+            ingest,
+            binding,
+            Err(Error::Ingest(weft_ingest::Error::Closed)),
+        )
+        .await;
+    }
+    // Resolve the live plugin AFTER scratch admission so waiting captures observe
+    // any plugin respawn that occurred during the scratch wait.
+    let (plugin, account_policy) = registry
+        .ensure_healthy_plugin_with_policy(&binding.request.plugin_id)
+        .await?;
+    if plugin.manifest().plugin_id != binding.request.plugin_id
+        || plugin.manifest().artifact != binding.request.artifact
+    {
+        return Err(Error::Conflict);
+    }
     let (tx, mut rx) = watch::channel(None);
     let retained = Arc::new(Preparation {
         input,
@@ -700,34 +755,6 @@ async fn execute_inner(
     });
     let prepare = retained.callback();
     let running = async {
-        let _scratch_guard = match &control.scratch_admission {
-            Some(scratch) => {
-                let bytes = scratch.reservation_for_request(&binding.request);
-                match scratch
-                    .acquire(bytes, &control.cancel, &control.shutdown)
-                    .await
-                {
-                    Ok(guard) => Some(guard),
-                    Err(ScratchWaitError::Cancelled) => {
-                        return execution::withdraw(ingest, binding).await;
-                    }
-                    Err(ScratchWaitError::Closed) => {
-                        return execution::normalize(
-                            ingest,
-                            binding,
-                            Err(Error::Ingest(weft_ingest::Error::Closed)),
-                        )
-                        .await;
-                    }
-                    Err(ScratchWaitError::ExceedsBudget) => return Err(Error::Capacity),
-                    Err(ScratchWaitError::Io(error)) => return Err(Error::Io(Arc::new(error))),
-                    Err(ScratchWaitError::Worker(error)) => {
-                        return Err(Error::Worker(Arc::new(error)));
-                    }
-                }
-            }
-            None => None,
-        };
         // Await admission even if cancel/close arrives during its SQL read.
         let handle = match ingest.start_with_context(&binding.request.key, plugin, prepare).await {
             Ok(handle) => handle,

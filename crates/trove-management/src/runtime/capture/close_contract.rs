@@ -45,6 +45,7 @@ async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
         let control = execution::Control {
             download_admission: None,
             scratch_admission: None,
+            per_provider: 1,
             wait_for_capacity: false,
             progress: super::super::progress::ProgressState::new(
                 &weft_ingest::JobKey {
@@ -54,6 +55,7 @@ async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
                 "control-fixture",
             ),
             cancel: CancellationToken::new(),
+            pause: CancellationToken::new(),
             shutdown: CancellationToken::new(),
         };
         let (tx, mut rx) = watch::channel(None);
@@ -99,6 +101,7 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
     let control = execution::Control {
         download_admission: None,
         scratch_admission: None,
+        per_provider: 1,
         wait_for_capacity: false,
         progress: super::super::progress::ProgressState::new(
             &weft_ingest::JobKey {
@@ -108,6 +111,7 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
             "control-fixture",
         ),
         cancel: CancellationToken::new(),
+        pause: CancellationToken::new(),
         shutdown: CancellationToken::new(),
     };
     let (_tx, mut rx) = watch::channel(Some(revoked.clone()));
@@ -141,6 +145,7 @@ async fn explicit_cancel_keeps_its_existing_priority() {
     let control = execution::Control {
         download_admission: None,
         scratch_admission: None,
+        per_provider: 1,
         wait_for_capacity: false,
         progress: super::super::progress::ProgressState::new(
             &weft_ingest::JobKey {
@@ -150,6 +155,7 @@ async fn explicit_cancel_keeps_its_existing_priority() {
             "control-fixture",
         ),
         cancel: CancellationToken::new(),
+        pause: CancellationToken::new(),
         shutdown: CancellationToken::new(),
     };
     let revoked = CancellationToken::new();
