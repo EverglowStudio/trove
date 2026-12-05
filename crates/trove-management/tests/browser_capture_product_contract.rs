@@ -412,8 +412,9 @@ async fn source_revision_is_rechecked_after_acquire_and_queued_cancel_does_not_l
         let peer = Peer::open(false).await;
         let capture = capture(&peer.origin);
         let (mut source, command) = submit(&h, &capture, &artifact).await;
+        let capacity = h.host.capacity().per_provider();
         let mut holds = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..capacity {
             holds.push(
                 h.routes
                     .acquire(
@@ -430,7 +431,7 @@ async fn source_revision_is_rechecked_after_acquire_and_queued_cancel_does_not_l
             );
         }
         let execution = h.management.start(start(&command, &capture)).await.unwrap();
-        route_counts(&h, 2, 1).await;
+        route_counts(&h, capacity, 1).await;
         let cancelling = if cancel {
             let management = h.management.clone();
             let command = command.clone();
@@ -447,7 +448,7 @@ async fn source_revision_is_rechecked_after_acquire_and_queued_cancel_does_not_l
         };
         gate.wait(&execution).await;
         assert_eq!(peer.count(), 0);
-        route_counts(&h, 2, 0).await; // two blockers, or one blocker plus the retained Capture permit
+        route_counts(&h, capacity, 0).await; // full blockers, or remaining blockers plus the retained Capture permit
         gate.release();
         let failure = if let Some(cancelling) = cancelling {
             assert_eq!(cancelling.await.unwrap().state, "cancelled");
