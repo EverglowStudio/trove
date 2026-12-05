@@ -1,8 +1,10 @@
 //! A browser inbox for a concrete local or remote product owner. Capture bytes stay in
 //! memory; durable identity, execution and publication remain in Management.
 mod dispatch;
+mod native_bridge;
 mod remote;
 
+pub use native_bridge::{NativeBridge, NativeBridgeConfig, RemoteBridgePeer};
 pub use remote::{
     PairedJobWatch, ReadyFile, RemoteConfig, RemoteObservation, RemoteStage,
     paired_management_client,
@@ -78,6 +80,8 @@ pub struct TransferItem {
     pub source_id: Option<String>,
     pub job: Option<Job>,
     pub outcome: Option<Outcome>,
+    /// Preserved remote mapping identity across Ready invalidations / query rechecks.
+    pub mapping: Option<trove_management::api::Mapping>,
     pub ready: Option<ReadyFile>,
 }
 
@@ -109,6 +113,8 @@ struct Admission {
     closed: bool,
     receiver: Option<Arc<Receiver>>,
     failure: Option<Error>,
+    /// Capture IDs sealed against further child admission before/during cancellation.
+    cancelled_captures: std::collections::HashSet<String>,
 }
 
 #[derive(Default)]
@@ -406,6 +412,12 @@ impl BrowserCapture {
         match &self.owner {
             CaptureOwner::Remote(control) => control.cancel(capture_id).await,
             CaptureOwner::Local(management) => {
+                // Seal this capture against further queued child admission before cancelling.
+                self.admission
+                    .lock()
+                    .expect("capture admission")
+                    .cancelled_captures
+                    .insert(capture_id.to_owned());
                 let commands: Vec<String> = {
                     let snapshot = self.state.borrow();
                     let transfer = snapshot
@@ -562,7 +574,7 @@ impl Worker {
                             let command = uuid::Uuid::now_v7().to_string();
                             insert(&state, receipt, &command);
                             let dispatch = dispatch::Dispatch { management: &management, destination: &config.destination,
-                                node: &node, plugins: &plugins, stop: &stop, state: &state };
+                                node: &node, plugins: &plugins, admission: &admission, stop: &stop, state: &state };
                             match dispatch.start(capture, &command).await {
                                 Ok(Some(executions)) => {
                                     let watch_state = state.clone();

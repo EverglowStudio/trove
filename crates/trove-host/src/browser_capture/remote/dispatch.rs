@@ -8,9 +8,12 @@ const MAX_REMOTE_ITEM_CONCURRENCY: usize = 4;
 
 impl Remote {
     pub(super) async fn dispatch(self: &Arc<Self>, capture: Capture, id: &str) -> Result<()> {
+        let expires_at_ms = capture.expires_at_ms;
         let now = unix_ms().map_err(contract)?;
         let planned = plan_capture(&capture, &self.plugins, now)?;
         let primary_command = self.transfer(id)?.command_id;
+        let cancel_token = self.capture_cancel_token(id);
+        let barrier = self.dispatch_barrier(id);
 
         let mut items = Vec::with_capacity(planned.len());
         let mut transfer_items = Vec::with_capacity(planned.len());
@@ -27,6 +30,7 @@ impl Remote {
                 source_id: None,
                 job: None,
                 outcome: None,
+                mapping: None,
                 ready: None,
             });
             items.push((index, command_id, item));
@@ -40,8 +44,20 @@ impl Remote {
 
         if items.len() == 1 {
             let (index, command_id, item) = items.into_iter().next().expect("single item");
-            self.submit_and_start_item(id, index, &command_id, &item)
-                .await?;
+            {
+                let _guard = barrier.read().await;
+                if cancel_token.is_cancelled() {
+                    return Ok(());
+                }
+                if unix_ms().map_err(contract)? > expires_at_ms {
+                    return Err(contract(trove_browser_contract::Error::Expired));
+                }
+                self.submit_and_start_item(id, index, &command_id, &item, &cancel_token)
+                    .await?;
+            }
+            if cancel_token.is_cancelled() {
+                return Ok(());
+            }
             self.stage(id, RemoteStage::Observing);
             return self.observe(id).await;
         }
@@ -53,48 +69,76 @@ impl Remote {
             let remote = self.clone();
             let capture_id = id.to_owned();
             let permit_pool = semaphore.clone();
+            let item_cancel = cancel_token.clone();
+            let item_barrier = barrier.clone();
             tasks.push(async move {
-                let _permit = permit_pool
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Error::Invalid("remote capture semaphore closed"))?;
-                remote
-                    .submit_and_start_item(&capture_id, index, &command_id, &item)
-                    .await?;
-                remote
+                let _permit = tokio::select! { biased;
+                    _ = item_cancel.cancelled() => return Ok(None),
+                    _ = remote.stop.cancelled() => return Err(connectrpc::ConnectError::canceled("capture observation closed").into()),
+                    permit = permit_pool.acquire_owned() => permit.map_err(|_| Error::Invalid("remote capture semaphore closed"))?,
+                };
+                {
+                    let _guard = item_barrier.read().await;
+                    if item_cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    // Recheck original capture expiry AFTER acquiring the semaphore permit
+                    // and BEFORE performing any remote source/submit/start mutation.
+                    if unix_ms().map_err(contract)? > expires_at_ms {
+                        return Err(contract(trove_browser_contract::Error::Expired));
+                    }
+                    remote
+                        .submit_and_start_item(&capture_id, index, &command_id, &item, &item_cancel)
+                        .await?;
+                }
+                if item_cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                let (job, ready) = remote
                     .observe_item(&capture_id, index, &command_id, &item.plugin_id)
-                    .await
+                    .await?;
+                Ok(Some((index, job, ready)))
             });
         }
 
-        let mut jobs = Vec::new();
-        let mut ready_files = Vec::new();
+        let mut indexed_jobs: Vec<(usize, Job)> = Vec::new();
+        let mut indexed_ready: Vec<(usize, ReadyFile)> = Vec::new();
         let mut first_error = None;
         while let Some(result) = tasks.next().await {
             match result {
-                Ok((job, ready)) => {
-                    jobs.push(job);
+                Ok(Some((index, job, ready))) => {
+                    indexed_jobs.push((index, job));
                     if let Some(file) = ready {
-                        ready_files.push(file);
+                        indexed_ready.push((index, file));
                     }
                 }
+                Ok(None) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
+        if cancel_token.is_cancelled() {
+            return Ok(());
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
 
+        indexed_jobs.sort_by_key(|(index, _)| *index);
+        let jobs: Vec<Job> = indexed_jobs.into_iter().map(|(_, job)| job).collect();
         let summary = aggregate_jobs(jobs)?;
-        let first_ready = ready_files.first().cloned();
-        let first_mapping = first_ready.as_ref().map(|file| file.mapping.clone());
+        // Bind primary Ready/Mapping strictly to item index 0, never completion order.
+        let (primary_ready, primary_mapping, ready_files) = select_primary_ready(&indexed_ready);
         self.update(id, |t| {
             let remote = t.remote.as_mut().expect("remote transfer");
+            if remote.stage == RemoteStage::Settled {
+                return;
+            }
             remote.stage = RemoteStage::Settled;
-            remote.mapping = first_mapping;
-            remote.ready = first_ready;
+            remote.mapping =
+                primary_mapping.or_else(|| t.items.first().and_then(|item| item.mapping.clone()));
+            remote.ready = primary_ready;
             remote.ready_files = ready_files;
             t.job = Some(summary.clone());
             t.outcome = Some(Outcome::Job(Box::new(summary)));
@@ -108,10 +152,17 @@ impl Remote {
         index: usize,
         command_id: &str,
         item: &DispatchItem,
+        cancel_token: &CancellationToken,
     ) -> Result<()> {
+        if cancel_token.is_cancelled() {
+            return Ok(());
+        }
         let source = self
             .source(&item.plugin_id, &item.remote_id, &item.display_name)
             .await?;
+        if cancel_token.is_cancelled() {
+            return Ok(());
+        }
         self.update(id, |t| {
             if index == 0 {
                 t.source_id = Some(source.id.clone());
@@ -135,6 +186,9 @@ impl Remote {
             .await?
             .into_owned();
         self.record_item_job(id, index, job)?;
+        if cancel_token.is_cancelled() {
+            return Ok(());
+        }
         if index == 0 {
             self.stage(id, RemoteStage::Starting);
         }

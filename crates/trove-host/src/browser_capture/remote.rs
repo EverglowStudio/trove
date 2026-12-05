@@ -185,6 +185,11 @@ struct Remote {
     plugins: HashMap<String, String>,
     stop: CancellationToken,
     state: watch::Sender<Snapshot>,
+    /// Per-capture cancellation seal preventing queued child admission once cancel begins.
+    capture_cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// Per-capture admission barrier held as `read` by in-flight child submissions and
+    /// awaited as `write` by `cancel` after sealing the token.
+    dispatch_barriers: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 impl Remote {
     async fn prepare(
@@ -268,7 +273,31 @@ impl Remote {
             plugins: registered,
             stop,
             state,
+            capture_cancels: Mutex::new(HashMap::new()),
+            dispatch_barriers: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn capture_cancel_token(&self, id: &str) -> CancellationToken {
+        self.capture_cancels
+            .lock()
+            .expect("capture cancel map")
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn seal_capture_cancel(&self, id: &str) {
+        self.capture_cancel_token(id).cancel();
+    }
+
+    fn dispatch_barrier(&self, id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.dispatch_barriers
+            .lock()
+            .expect("capture barrier map")
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
     }
 
     async fn call<T>(
@@ -316,6 +345,9 @@ impl Remote {
             }
             remote.ready = None;
             remote.ready_files.clear();
+            for item in &mut transfer.items {
+                item.ready = None;
+            }
             if detached {
                 remote.stage = RemoteStage::Detached;
                 transfer.outcome = Some(Outcome::Detached);
@@ -349,6 +381,38 @@ fn space(destination: &Destination) -> weft_core::items::ItemSpaceKey {
     }
 }
 
+pub(super) fn transfer_has_admitted_source(transfer: &Transfer) -> bool {
+    transfer.source_id.is_some() || transfer.items.iter().any(|item| item.source_id.is_some())
+}
+
+pub(super) fn transfer_has_admitted_job(transfer: &Transfer) -> bool {
+    transfer.job.is_some() || transfer.items.iter().any(|item| item.job.is_some())
+}
+
+pub(super) fn select_primary_ready(
+    indexed_ready: &[(usize, ReadyFile)],
+) -> (Option<ReadyFile>, Option<Mapping>, Vec<ReadyFile>) {
+    let mut sorted = indexed_ready.to_vec();
+    sorted.sort_by_key(|(index, _)| *index);
+    let primary_ready = sorted
+        .iter()
+        .find(|(index, _)| *index == 0)
+        .map(|(_, file)| file.clone());
+    let primary_mapping = primary_ready.as_ref().map(|file| file.mapping.clone());
+    let ready_files = sorted.into_iter().map(|(_, file)| file).collect();
+    (primary_ready, primary_mapping, ready_files)
+}
+
+pub(super) fn invalidate_ready_proofs(transfer: &mut Transfer) {
+    if let Some(remote) = transfer.remote.as_mut() {
+        remote.ready = None;
+        remote.ready_files.clear();
+    }
+    for item in &mut transfer.items {
+        item.ready = None;
+    }
+}
+
 async fn bounded<T>(
     client: &Client,
     stop: &CancellationToken,
@@ -361,5 +425,127 @@ async fn bounded<T>(
         result = tokio::time::timeout(CALL_TIMEOUT, future) => result
             .map_err(|_| Error::from(connectrpc::ConnectError::deadline_exceeded("capture RPC deadline")))?
             .map_err(Error::from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mapping(id: &str) -> Mapping {
+        Mapping {
+            provider: "trove.browser".into(),
+            remote_id: id.into(),
+            version: "v1".into(),
+            item_id: format!("item-{id}"),
+            source_id: format!("src-{id}"),
+            target_key: format!("key-{id}"),
+            ..Default::default()
+        }
+    }
+
+    fn sample_ready(id: &str) -> ReadyFile {
+        ReadyFile {
+            mapping: sample_mapping(id),
+            hash: "a".repeat(64),
+            size: 100,
+            verified_bytes: 100,
+            media_type: "image/jpeg".into(),
+        }
+    }
+
+    fn sample_transfer() -> Transfer {
+        Transfer {
+            receipt: CaptureReceipt {
+                version: 1,
+                capture_id: "cap-1".into(),
+                page_id: "page-1".into(),
+                media_ids: vec!["m0".into(), "m1".into()],
+                expires_at_ms: 1000,
+                state: trove_browser_contract::ReceiptState::Claimed,
+            },
+            command_id: "cmd-0".into(),
+            source_id: None,
+            job: None,
+            outcome: None,
+            remote: Some(RemoteObservation {
+                stage: RemoteStage::Submitting,
+                node_id: "nas-1".into(),
+                service_generation: "gen-1".into(),
+                remote_id: Some("m0".into()),
+                mapping: None,
+                ready: None,
+                ready_files: Vec::new(),
+                progress: None,
+                failure: None,
+            }),
+            items: vec![
+                TransferItem {
+                    plugin_id: "trove.browser".into(),
+                    media_id: "m0".into(),
+                    command_id: "cmd-0".into(),
+                    source_id: None,
+                    job: None,
+                    outcome: None,
+                    mapping: None,
+                    ready: None,
+                },
+                TransferItem {
+                    plugin_id: "trove.browser".into(),
+                    media_id: "m1".into(),
+                    command_id: "cmd-1".into(),
+                    source_id: Some("src-m1".into()),
+                    job: Some(Job {
+                        command_id: "cmd-1".into(),
+                        source_id: "src-m1".into(),
+                        state: "running".into(),
+                        ..Default::default()
+                    }),
+                    outcome: None,
+                    mapping: Some(sample_mapping("m1")),
+                    ready: Some(sample_ready("m1")),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn non_primary_child_submission_grants_control_eligibility() {
+        let transfer = sample_transfer();
+        assert!(transfer.source_id.is_none());
+        assert!(transfer.job.is_none());
+        assert!(transfer_has_admitted_source(&transfer));
+        assert!(transfer_has_admitted_job(&transfer));
+    }
+
+    #[test]
+    fn primary_ready_binds_strictly_to_index_zero_not_completion_order() {
+        // Item 2 completed before item 0.
+        let (primary, mapping, files) =
+            select_primary_ready(&[(2, sample_ready("m2")), (0, sample_ready("m0"))]);
+        assert_eq!(primary.unwrap().mapping.remote_id, "m0");
+        assert_eq!(mapping.unwrap().remote_id, "m0");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].mapping.remote_id, "m0");
+        assert_eq!(files[1].mapping.remote_id, "m2");
+
+        // If item 0 is not Ready, item 1 cannot hijack primary Ready/Mapping.
+        let (primary_none, mapping_none, only_one) =
+            select_primary_ready(&[(1, sample_ready("m1"))]);
+        assert!(primary_none.is_none());
+        assert!(mapping_none.is_none());
+        assert_eq!(only_one.len(), 1);
+    }
+
+    #[test]
+    fn invalidate_ready_proofs_clears_per_item_ready_while_preserving_mapping_identity() {
+        let mut transfer = sample_transfer();
+        transfer.remote.as_mut().unwrap().ready = Some(sample_ready("m1"));
+        transfer.remote.as_mut().unwrap().ready_files = vec![sample_ready("m1")];
+        invalidate_ready_proofs(&mut transfer);
+        assert!(transfer.remote.as_ref().unwrap().ready.is_none());
+        assert!(transfer.remote.as_ref().unwrap().ready_files.is_empty());
+        assert!(transfer.items[1].ready.is_none());
+        assert_eq!(transfer.items[1].mapping.as_ref().unwrap().remote_id, "m1");
     }
 }

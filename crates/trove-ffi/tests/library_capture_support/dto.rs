@@ -56,9 +56,11 @@ fn transfer(outcome: host::Outcome) -> host::Transfer {
             remote_id: Some("remote".into()),
             mapping: Some(mapping()),
             ready: None,
+            ready_files: Vec::new(),
             progress: None,
             failure: None,
         }),
+        items: Vec::new(),
     }
 }
 

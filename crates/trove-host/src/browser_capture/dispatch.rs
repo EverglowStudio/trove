@@ -226,20 +226,45 @@ pub(super) struct Dispatch<'a> {
     pub destination: &'a Destination,
     pub node: &'a str,
     pub plugins: &'a HashMap<String, String>,
+    pub admission: &'a Mutex<Admission>,
     pub stop: &'a CancellationToken,
     pub state: &'a watch::Sender<Snapshot>,
 }
 
 impl Dispatch<'_> {
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.stop.is_cancelled()
+            || self
+                .admission
+                .lock()
+                .expect("capture admission")
+                .cancelled_captures
+                .contains(id)
+    }
+
+    async fn abort_partial(
+        &self,
+        dispatched_commands: &[String],
+        executions: Vec<(String, trove_management::Execution)>,
+    ) {
+        for cmd in dispatched_commands {
+            let _ = self.management.cancel(cmd).await;
+        }
+        for (_, execution) in executions {
+            let _ = execution.wait().await;
+        }
+    }
+
     pub async fn start(
         &self,
         capture: Capture,
         primary_command: &str,
     ) -> Result<Option<Vec<(String, trove_management::Execution)>>> {
         let id = capture.capture_id.clone();
+        let expires_at_ms = capture.expires_at_ms;
         let now = unix_ms().map_err(contract)?;
         let planned = plan_capture(&capture, self.plugins, now)?;
-        if self.stop.is_cancelled() {
+        if self.is_cancelled(&id) {
             self.cancelled(&id);
             return Ok(None);
         }
@@ -267,6 +292,7 @@ impl Dispatch<'_> {
                         source_id: None,
                         job: None,
                         outcome: None,
+                        mapping: None,
                         ready: None,
                     })
                     .collect();
@@ -276,7 +302,7 @@ impl Dispatch<'_> {
         let mut executions = Vec::with_capacity(planned.len());
         let mut dispatched_commands: Vec<String> = Vec::with_capacity(planned.len());
         for (index, (item, (_, _, command))) in planned.into_iter().zip(item_commands).enumerate() {
-            if self.stop.is_cancelled() {
+            if self.is_cancelled(&id) {
                 if dispatched_commands.is_empty() {
                     self.cancelled(&id);
                     return Ok(None);
@@ -286,9 +312,20 @@ impl Dispatch<'_> {
                 }
                 return Ok(Some(executions));
             }
-            let source = self
+            if unix_ms().map_err(contract)? > expires_at_ms {
+                self.abort_partial(&dispatched_commands, executions).await;
+                return Err(contract(trove_browser_contract::Error::Expired));
+            }
+            let source = match self
                 .source(&item.plugin_id, &item.remote_id, &item.display_name)
-                .await?;
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => {
+                    self.abort_partial(&dispatched_commands, executions).await;
+                    return Err(error);
+                }
+            };
             self.state.send_modify(|state| {
                 if let Some(transfer) = state
                     .transfers
@@ -303,7 +340,17 @@ impl Dispatch<'_> {
                     }
                 }
             });
-            let job = self
+            if self.is_cancelled(&id) {
+                if dispatched_commands.is_empty() {
+                    self.cancelled(&id);
+                    return Ok(None);
+                }
+                for cmd in &dispatched_commands {
+                    let _ = self.management.cancel(cmd).await;
+                }
+                return Ok(Some(executions));
+            }
+            let job = match self
                 .management
                 .submit(Submit {
                     start: Some(false),
@@ -313,7 +360,14 @@ impl Dispatch<'_> {
                     max_file_bytes: self.destination.max_file_bytes,
                     ..Default::default()
                 })
-                .await?;
+                .await
+            {
+                Ok(job) => job,
+                Err(error) => {
+                    self.abort_partial(&dispatched_commands, executions).await;
+                    return Err(error.into());
+                }
+            };
             dispatched_commands.push(command.clone());
             self.state.send_modify(|state| {
                 if let Some(transfer) = state
@@ -329,7 +383,7 @@ impl Dispatch<'_> {
                     }
                 }
             });
-            if self.stop.is_cancelled() {
+            if self.is_cancelled(&id) {
                 let mut last_cancel = Err(Error::Invalid("capture cancelled"));
                 for cmd in &dispatched_commands {
                     last_cancel = self.management.cancel(cmd).await.map_err(Error::from);
@@ -340,7 +394,7 @@ impl Dispatch<'_> {
                 }
                 return Ok(Some(executions));
             }
-            let execution = self
+            let execution = match self
                 .management
                 .start(Start {
                     command_id: command.clone(),
@@ -354,7 +408,14 @@ impl Dispatch<'_> {
                     .into(),
                     ..Default::default()
                 })
-                .await?;
+                .await
+            {
+                Ok(execution) => execution,
+                Err(error) => {
+                    self.abort_partial(&dispatched_commands, executions).await;
+                    return Err(error.into());
+                }
+            };
             executions.push((command, execution));
         }
         Ok(Some(executions))

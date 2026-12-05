@@ -9,6 +9,7 @@ impl Remote {
                 .items
                 .iter()
                 .enumerate()
+                .filter(|(_, item)| item.source_id.is_some())
                 .map(|(index, item)| {
                     let plugin_id = if item.plugin_id.is_empty() {
                         "trove.browser".to_owned()
@@ -21,26 +22,30 @@ impl Remote {
         } else {
             vec![(0, transfer.command_id.clone(), "trove.browser".to_owned())]
         };
+        if targets.is_empty() {
+            return Err(Error::Invalid("capture has no submitted command"));
+        }
 
         let mut jobs = Vec::with_capacity(targets.len());
-        let mut ready_files = Vec::new();
+        let mut indexed_ready: Vec<(usize, ReadyFile)> = Vec::new();
         for (index, command_id, plugin_id) in targets {
             let (job, ready) = self
                 .observe_item(id, index, &command_id, &plugin_id)
                 .await?;
             jobs.push(job);
             if let Some(file) = ready {
-                ready_files.push(file);
+                indexed_ready.push((index, file));
             }
         }
         let summary = aggregate_jobs(jobs)?;
-        let first_ready = ready_files.first().cloned();
-        let first_mapping = first_ready.as_ref().map(|file| file.mapping.clone());
+        // Bind primary Ready/Mapping strictly to item index 0, never completion order.
+        let (primary_ready, primary_mapping, ready_files) = select_primary_ready(&indexed_ready);
         self.update(id, |t| {
             let remote = t.remote.as_mut().expect("remote transfer");
             remote.stage = RemoteStage::Settled;
-            remote.mapping = first_mapping;
-            remote.ready = first_ready;
+            remote.mapping =
+                primary_mapping.or_else(|| t.items.first().and_then(|item| item.mapping.clone()));
+            remote.ready = primary_ready;
             remote.ready_files = ready_files;
             t.job = Some(summary.clone());
             t.outcome = Some(Outcome::Job(Box::new(summary)));
@@ -180,6 +185,12 @@ impl Remote {
     }
 
     pub(super) async fn cancel(&self, id: &str) -> Result<Job> {
+        // Seal capture dispatch FIRST so no queued child can acquire a permit or
+        // admit/start after cancel begins, then drain in-flight child submissions.
+        self.seal_capture_cancel(id);
+        let barrier = self.dispatch_barrier(id);
+        let _barrier_guard = barrier.write().await;
+
         let transfer = self.transfer(id)?;
         let commands: Vec<(usize, String)> = if !transfer.items.is_empty() {
             transfer
@@ -227,6 +238,9 @@ impl Remote {
             // A cancel racing completion is a Job observation, not Ready proof.
             remote.ready = None;
             remote.ready_files.clear();
+            for item in &mut t.items {
+                item.ready = None;
+            }
             t.job = Some(summary.clone());
             t.outcome = Some(Outcome::Job(Box::new(summary.clone())));
         });
@@ -252,7 +266,7 @@ impl Remote {
                 (
                     item.source_id.clone(),
                     Some(item.media_id.clone()),
-                    item.ready.as_ref().map(|r| r.mapping.clone()),
+                    item.mapping.clone(),
                 )
             } else {
                 let observed = transfer.remote.as_ref().expect("remote transfer");
@@ -289,11 +303,14 @@ impl Remote {
         {
             return Err(Error::Invalid("capture mapping identity changed"));
         }
-        if index == 0 {
-            self.update(id, |t| {
+        self.update(id, |t| {
+            if let Some(entry) = t.items.get_mut(index) {
+                entry.mapping = Some(mapping.clone());
+            }
+            if index == 0 {
                 t.remote.as_mut().expect("remote transfer").mapping = Some(mapping.clone());
-            });
-        }
+            }
+        });
         let key = GetItem {
             space: space(&self.destination),
             item_id: mapping.item_id.clone(),

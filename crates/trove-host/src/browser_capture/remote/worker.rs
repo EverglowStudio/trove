@@ -204,8 +204,10 @@ fn accept_control(
             return;
         }
     };
-    if transfer.source_id.is_none()
-        || (transfer.job.is_none()
+    let has_any_source = transfer_has_admitted_source(&transfer);
+    let has_any_job = transfer_has_admitted_job(&transfer);
+    if !has_any_source
+        || (!has_any_job
             && !transfer.remote.as_ref().is_some_and(|r| {
                 matches!(r.stage, RemoteStage::Submitting | RemoteStage::Unconfirmed)
             }))
@@ -213,7 +215,7 @@ fn accept_control(
         reject(request, Error::Invalid("capture has no submitted command"));
         return;
     }
-    if !query && automatic.contains(&id) && transfer.job.is_none() {
+    if !query && automatic.contains(&id) && !has_any_job {
         reject(
             request,
             Error::Invalid("capture submission is not yet observed"),
@@ -234,12 +236,9 @@ fn accept_control(
             let result = match request {
                 Request::Query(_, reply) => {
                     task.stage(&id, RemoteStage::Observing);
-                    // A stale Ready is invalid while a fresh observation is in flight.
-                    task.update(&id, |t| {
-                        let remote = t.remote.as_mut().expect("remote transfer");
-                        remote.ready = None;
-                        remote.ready_files.clear();
-                    });
+                    // Invalidate both aggregate and per-item Ready proofs while preserving
+                    // separate `mapping` identity for drift detection on recheck.
+                    task.update(&id, invalidate_ready_proofs);
                     let result = task.observe(&id).await;
                     if let Err(error) = &result {
                         task.finish_error(&id, error);
