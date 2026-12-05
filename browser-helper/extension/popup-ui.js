@@ -2706,6 +2706,10 @@ export function initUnifiedUi({
           submissions.push({ capture, count: snapshotChosen.length });
         }
         if (deepChosen.length) {
+          const allDeep = selectableItems().filter((item) => Boolean(item.deepSearch));
+          const deepOrdinals = allDeep.length > 1
+            ? deepChosen.map((item) => `#ordinal=${allDeep.indexOf(item) + 1}`)
+            : [];
           const deepSnapshot = {
             url: liveTab.url,
             title: currentDescriptor.pageMetadata?.title || liveTab.title || "Captured page",
@@ -2724,17 +2728,20 @@ export function initUnifiedUi({
             {
               provider: "browser",
               page_metadata: currentDescriptor.pageMetadata,
-              selected_asset_ids: []
+              selected_asset_ids: deepOrdinals
             }
           );
           submissions.push({ capture: deepCapture, count: deepChosen.length });
         }
       } else {
         const { mediaPayload, headers } = await buildHeadersFor(snapshot, chosen);
-        const isPartial = chosen.length < selectableItems().length;
+        const selectable = selectableItems();
+        const isPartial = chosen.length < selectable.length;
         const allHaveSourceKey = chosen.every((item) => Boolean(item.sourceKey) && !item.deepSearch);
-        const selectedAssetIds = isPartial && allHaveSourceKey
-          ? chosen.map((item) => item.sourceKey || item.id) : [];
+        const effectiveProvider = currentDescriptor.provider || "browser";
+        const selectedAssetIds = effectiveProvider === "browser"
+          ? (selectable.length > 1 ? chosen.map((item) => `#ordinal=${selectable.indexOf(item) + 1}`) : [])
+          : (isPartial && allHaveSourceKey ? chosen.map((item) => item.sourceKey || item.id) : []);
         const capture = typeof currentDescriptor.buildCapture === "function"
           ? currentDescriptor.buildCapture(chosen, { headers, selectedAssetIds, snapshot })
           : prepareCapture(snapshot, mediaPayload, headers.media, uuidv7(), Date.now(), headers.page, {

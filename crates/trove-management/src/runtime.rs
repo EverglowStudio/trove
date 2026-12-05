@@ -180,6 +180,7 @@ type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugi
 struct RegisteredPlugin {
     handle: PluginHandle,
     browser_credentials: Option<ValidatedDeclaration>,
+    capture_account_policy: Option<Arc<capture::CaptureAccountPolicy>>,
     metadata: ProviderManifestMetadata,
 }
 
@@ -296,7 +297,7 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let browser_credentials =
+        let (browser_credentials, capture_account_policy) =
             validate_declaration(declaration, &registration.plugin_id, &registration.artifact)?;
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
@@ -333,6 +334,7 @@ impl Management {
             RegisteredPlugin {
                 handle: plugin,
                 browser_credentials,
+                capture_account_policy,
                 metadata,
             },
         );
@@ -351,7 +353,7 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let browser_credentials = validate_declaration(
+        let (browser_credentials, capture_account_policy) = validate_declaration(
             declaration,
             &plugin.manifest().plugin_id,
             &plugin.manifest().artifact,
@@ -383,6 +385,7 @@ impl Management {
             RegisteredPlugin {
                 handle: plugin,
                 browser_credentials,
+                capture_account_policy,
                 metadata,
             },
         );
@@ -735,17 +738,24 @@ fn validate_declaration(
     declaration: Option<Declaration>,
     provider: &str,
     artifact: &str,
-) -> Result<Option<ValidatedDeclaration>> {
-    declaration
-        .map(|declaration| {
+) -> Result<(
+    Option<ValidatedDeclaration>,
+    Option<Arc<capture::CaptureAccountPolicy>>,
+)> {
+    match declaration {
+        None => Ok((None, None)),
+        Some(declaration) => {
             let validated = declaration.validate()?;
             if validated.provider() != provider {
                 return Err(Error::Conflict);
             }
             validated.rule_ref(artifact)?;
-            Ok(validated)
-        })
-        .transpose()
+            let policy = Arc::new(capture::CaptureAccountPolicy::from_declaration(
+                &declaration,
+            ));
+            Ok((Some(validated), Some(policy)))
+        }
+    }
 }
 fn plugin_wire(plugin: &PluginHandle) -> Plugin {
     let m = plugin.manifest();

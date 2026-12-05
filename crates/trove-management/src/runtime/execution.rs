@@ -124,10 +124,17 @@ impl Management {
         ) && binding.placement.as_ref().is_some_and(|placement| {
             placement.intent.processing == crate::placement::Processing::Original
         });
-        let plugin = if published {
-            None
+        let (plugin, account_policy) = if published {
+            (None, None)
         } else {
-            Some(self.plugin(&binding.request.plugin_id).await?)
+            let plugins = self.plugins.lock().await;
+            let registered = plugins
+                .get(&binding.request.plugin_id)
+                .ok_or(Error::NotFound)?;
+            (
+                Some(registered.handle.clone()),
+                registered.capture_account_policy.clone(),
+            )
         };
         let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
             Some(self.publication_consumer(&binding).await)
@@ -247,6 +254,7 @@ impl Management {
                             ingest,
                             routes,
                             plugin,
+                            account_policy,
                             &binding,
                             Input {
                                 snapshot: previous.map(|(record, _)| record),
@@ -368,11 +376,13 @@ impl Management {
         Ok(execution)
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn run(
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
     routes: Option<Arc<RouteRuntime>>,
     plugin: Option<PluginHandle>,
+    account_policy: Option<Arc<super::capture::CaptureAccountPolicy>>,
     binding: &Binding,
     input: Input,
     control: Control,
@@ -403,7 +413,14 @@ async fn run(
             return Err(Error::Conflict);
         }
         return super::capture::execute(
-            store, &ingest, routes, plugin, binding, captured, &control,
+            store,
+            &ingest,
+            routes,
+            plugin,
+            account_policy,
+            binding,
+            captured,
+            &control,
         )
         .await;
     }

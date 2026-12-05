@@ -689,3 +689,1337 @@ async fn consumer_uses_one_real_receiver_claim_and_refuses_nonpipe_output_before
     stop.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_entry_directory_capture_expands_children_and_honors_selected_asset_ids() {
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::net::UnixListener;
+    use trove_browser_contract::{CapturedMedia, CapturedPage, ScopedHeaders, media_id, unix_ms};
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+        PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Target,
+    };
+
+    const CHILD_BYTES: &[(&str, &str, &[u8])] = &[
+        ("p1", "page-01.png", b"directory capture child one"),
+        ("p2", "page-02.png", b"directory capture child two"),
+        ("p3", "page-03.png", b"directory capture child three"),
+    ];
+
+    struct DirectoryCapturePlugin {
+        id: String,
+        artifact: String,
+        read_ids: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Plugin for DirectoryCapturePlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: self.id.clone(),
+                artifact: self.artifact.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            let context: serde_json::Value = serde_json::from_slice(&request.context)
+                .map_err(|_| ConnectError::invalid_argument("invalid capture context"))?;
+            let route: weft_route::RouteLease =
+                serde_json::from_value(context["route"].clone()).unwrap();
+            route.validate().unwrap();
+            assert_eq!(route.plugin_id, self.id);
+
+            if request.target.starts_with("media:") {
+                let root = Target {
+                    id: request.target.clone(),
+                    display_name: "Gallery Work".into(),
+                    version: "work-v1".into(),
+                    directory: true,
+                    size: None,
+                    ..Default::default()
+                };
+                let mut frame = DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(root).into(),
+                    ..Default::default()
+                };
+                if !request.describe_only {
+                    let selected: Option<HashSet<String>> = context["capture"]
+                        .get("selected_asset_ids")
+                        .and_then(|v| v.as_array())
+                        .filter(|arr| !arr.is_empty())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        });
+                    for (asset_id, name, bytes) in CHILD_BYTES {
+                        if selected
+                            .as_ref()
+                            .is_some_and(|wanted| !wanted.contains(*asset_id))
+                        {
+                            continue;
+                        }
+                        let public_meta = serde_json::json!({
+                            "author": { "external_id": { "namespace": "provider-a", "value": "creator-1" } },
+                            "work": { "external_id": { "namespace": "provider-a", "value": "work-dir-1" }, "title": "Gallery Work" },
+                            "media": { "external_id": { "namespace": "provider-a", "value": asset_id }, "name": name, "kind": "image" }
+                        });
+                        frame.targets.push(Target {
+                            id: format!("child:{asset_id}"),
+                            display_name: (*name).into(),
+                            version: "v1".into(),
+                            directory: false,
+                            size: Some(bytes.len() as u64),
+                            public_metadata: serde_json::to_vec(&public_meta).unwrap(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+            }
+
+            let asset_id = request
+                .target
+                .strip_prefix("child:")
+                .ok_or_else(|| ConnectError::not_found("unknown target"))?;
+            let (_, name, bytes) = CHILD_BYTES
+                .iter()
+                .find(|(id, _, _)| *id == asset_id)
+                .ok_or_else(|| ConnectError::not_found("unknown child"))?;
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: (*name).into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(bytes.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            let asset_id = request
+                .target
+                .id
+                .strip_prefix("child:")
+                .ok_or_else(|| ConnectError::not_found("unknown child"))?
+                .to_owned();
+            self.read_ids.lock().unwrap().push(asset_id.clone());
+            let (_, _, bytes) = CHILD_BYTES
+                .iter()
+                .find(|(id, _, _)| *id == asset_id)
+                .ok_or_else(|| ConnectError::not_found("unknown child"))?;
+            let data = bytes.to_vec();
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: data.clone(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: data.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let h = Harness::open().await;
+    let provider = "trove.provider-a";
+    let sock_path = h.root.path().join(format!("{}.sock", id()));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let read_ids = Arc::new(Mutex::new(Vec::new()));
+    let server = Server::new(DirectoryCapturePlugin {
+        id: provider.into(),
+        artifact: "v1".into(),
+        read_ids: read_ids.clone(),
+    })
+    .unwrap();
+    let stop = CancellationToken::new();
+    let join = tokio::spawn(server.serve(listener, stop.clone()));
+    h.management
+        .register(
+            Registration {
+                plugin_id: provider.into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_path.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Case 1: Full single-entry `media:<blake3>` directory expansion publishes all 3 child files.
+    let now = unix_ms().unwrap();
+    let full_capture = trove_browser_contract::Capture {
+        version: 1,
+        capture_id: id(),
+        provider: "provider-a".into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: "https://origin-a.invalid/works/dir-1".into(),
+            title: "Gallery Work".into(),
+            source_key: Some("work-dir-1".into()),
+            headers: None,
+        },
+        media: vec![CapturedMedia {
+            url: "https://origin-a.invalid/works/dir-1".into(),
+            display_name: "Gallery Work".into(),
+            source_key: Some("work-dir-1".into()),
+            headers: ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: Vec::new(),
+            },
+        }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
+    };
+    let full_remote = media_id(&full_capture, &full_capture.media[0]).unwrap();
+    assert!(full_remote.starts_with("media:"));
+    let (full_source, full_command) = submit(&h, &full_capture, "v1").await;
+    let full_job = h
+        .management
+        .start(start(&full_command, &full_capture))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let expected_full_bytes: u64 = CHILD_BYTES.iter().map(|(_, _, b)| b.len() as u64).sum();
+    assert_eq!(
+        (
+            full_job.state.as_str(),
+            full_job.targets,
+            full_job.published_files,
+            full_job.published_bytes,
+        ),
+        ("completed", 4, 3, expected_full_bytes)
+    );
+    let mappings = h
+        .management
+        .mappings(MappingPage {
+            command_id: full_command.clone(),
+            limit: 16,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .mappings;
+    assert_eq!(mappings.len(), 4);
+    let dir_mapping = mappings.iter().find(|m| m.directory).unwrap();
+    assert_eq!(dir_mapping.remote_id, full_remote);
+    let file_mappings: Vec<_> = mappings.iter().filter(|m| !m.directory).collect();
+    assert_eq!(file_mappings.len(), 3);
+    for m in &file_mappings {
+        assert_eq!(
+            m.parent_item_id.as_deref(),
+            Some(dir_mapping.item_id.as_str())
+        );
+    }
+    let space = weft_storage::items::ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: full_source.workspace_id.clone(),
+    };
+    assert!(
+        h.management
+            .store
+            .pending_capture_writebacks(&space, "", 16)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let compacted = h
+        .ingest
+        .compact_completed(&key(&full_command))
+        .await
+        .unwrap();
+    assert_eq!(compacted.published_files, 3);
+
+    // Case 2: Narrowed `selected_asset_ids` on single-entry `media:<blake3>` publishes ONLY `p2`.
+    read_ids.lock().unwrap().clear();
+    let partial_capture = trove_browser_contract::Capture {
+        version: 1,
+        capture_id: id(),
+        provider: "provider-a".into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: "https://origin-a.invalid/works/dir-2".into(),
+            title: "Gallery Work Partial".into(),
+            source_key: Some("work-dir-2".into()),
+            headers: None,
+        },
+        media: vec![CapturedMedia {
+            url: "https://origin-a.invalid/works/dir-2".into(),
+            display_name: "Gallery Work Partial".into(),
+            source_key: Some("work-dir-2".into()),
+            headers: ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: Vec::new(),
+            },
+        }],
+        page_metadata: None,
+        selected_asset_ids: vec!["p2".into()],
+        observed_snapshot: None,
+    };
+    let (_, partial_command) = submit(&h, &partial_capture, "v1").await;
+    let partial_job = h
+        .management
+        .start(start(&partial_command, &partial_capture))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            partial_job.state.as_str(),
+            partial_job.targets,
+            partial_job.published_files,
+            partial_job.published_bytes,
+        ),
+        ("completed", 2, 1, CHILD_BYTES[1].2.len() as u64)
+    );
+    assert_eq!(*read_ids.lock().unwrap(), vec!["p2".to_owned()]);
+    let partial_mappings = h
+        .management
+        .mappings(MappingPage {
+            command_id: partial_command.clone(),
+            limit: 16,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .mappings;
+    let partial_files: Vec<_> = partial_mappings
+        .iter()
+        .filter(|m| !m.directory)
+        .map(|m| m.remote_id.as_str())
+        .collect();
+    assert_eq!(partial_files, vec!["child:p2"]);
+    let compacted_partial = h
+        .ingest
+        .compact_completed(&key(&partial_command))
+        .await
+        .unwrap();
+    assert_eq!(compacted_partial.published_files, 1);
+
+    h.management.remove_plugin(provider).await.unwrap();
+    stop.cancel();
+    join.await.unwrap().unwrap();
+    std::fs::remove_file(sock_path).unwrap();
+    assert!(h.finish().await.is_none());
+}
+
+fn synthetic_capture_declaration(
+    provider: &str,
+    origins: &[&str],
+) -> trove_browser_contract::rules::Declaration {
+    let page_scopes: Vec<serde_json::Value> = origins
+        .iter()
+        .map(|origin| serde_json::json!({ "origin": origin, "include_subdomains": false }))
+        .collect();
+    let root_host = origins[0]
+        .strip_prefix("https://")
+        .expect("https origin in synthetic declaration");
+    let declaration = trove_browser_contract::rules::Declaration::parse(
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "provider": provider,
+            "collection": {
+                "page_scopes": page_scopes,
+                "collector": {
+                    "capability": "cookies_v1",
+                    "parameters": {"root": root_host, "names": null}
+                },
+                "fields": [
+                    {
+                        "id": "cookie",
+                        "source": {"kind": "cookie_header"},
+                        "required": true,
+                        "validation": {
+                            "kind": "cookie",
+                            "required": ["session_id"],
+                            "allowed": null,
+                            "token_values": false
+                        }
+                    }
+                ]
+            },
+            "context": {
+                "initial": {"version": 1},
+                "guards": [
+                    {"kind": "equals", "path": ["version"], "value": 1},
+                    {"kind": "origin_matches", "path": ["site"]},
+                    {"kind": "cookie_session", "path": ["credentials"], "allow_anonymous": false}
+                ],
+                "replace": [
+                    {
+                        "path": ["site"],
+                        "value": {"kind": "origin"},
+                        "if_absent": true
+                    },
+                    {
+                        "path": ["credentials"],
+                        "value": {
+                            "kind": "object",
+                            "fields": {
+                                "kind": {"kind": "constant", "value": "session"},
+                                "cookie": {"kind": "field", "id": "cookie"}
+                            }
+                        },
+                        "if_absent": false
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    declaration.validate().unwrap();
+    declaration
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_cookieless_capture_attaches_origin_bound_node_account_and_guards_secrets() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::net::UnixListener;
+    use trove_browser_contract::{
+        CapturedMedia, CapturedPage, ObservedAsset, ObservedAssetKind, ObservedSnapshot, unix_ms,
+    };
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+        PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Target,
+    };
+
+    const BODY: &[u8] = b"account fallback observation body";
+    const VAULT_SECRET: &str = "synthetic-vault-cookie-never-persisted";
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictDeclaredCaptureContext {
+        version: u32,
+        capture: serde_json::Value,
+        route: weft_route::RouteLease,
+        #[serde(default)]
+        site: Option<String>,
+        #[serde(default)]
+        credentials: Option<serde_json::Value>,
+    }
+
+    type RecordedCalls = Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>;
+
+    struct RecordingPlugin {
+        id: String,
+        artifact: String,
+        seen: RecordedCalls,
+    }
+
+    impl Plugin for RecordingPlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: self.id.clone(),
+                artifact: self.artifact.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            // Strict deserialization proves undeclared keys (`filters`, `since_id`, etc.) are stripped.
+            let strict: StrictDeclaredCaptureContext = serde_json::from_slice(&request.context)
+                .map_err(|_| ConnectError::invalid_argument("unexpected capture context field"))?;
+            assert_eq!(strict.version, 1);
+            strict.route.validate().unwrap();
+            assert_eq!(strict.route.plugin_id, self.id);
+            let _ = (&strict.capture, &strict.site, &strict.credentials);
+            let context: serde_json::Value = serde_json::from_slice(&request.context).unwrap();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((call.account_ref().map(str::to_owned), context));
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "recorded.bin".into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(BODY.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            _request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: BODY.to_vec(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: BODY.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let h = Harness::open().await;
+    let provider = "trove.provider-b";
+    let sock_path = h.root.path().join(format!("{}.sock", id()));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server = Server::new(RecordingPlugin {
+        id: provider.into(),
+        artifact: "v1".into(),
+        seen: seen.clone(),
+    })
+    .unwrap();
+    let stop = CancellationToken::new();
+    let join = tokio::spawn(server.serve(listener, stop.clone()));
+    h.management
+        .register(
+            Registration {
+                plugin_id: provider.into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_path.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            Some(synthetic_capture_declaration(
+                provider,
+                &["https://origin-a.invalid", "https://origin-b.invalid"],
+            )),
+        )
+        .await
+        .unwrap();
+
+    // Provision one origin-bound ready node account for `https://origin-a.invalid`,
+    // including non-credential account selectors (`filters`, `since_id`) that must be stripped.
+    let account = Account {
+        id: id(),
+        provider: provider.into(),
+        remote_id: "node-user-1".into(),
+        label: "Origin A Account".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Account(account.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.management
+        .store
+        .put_credential(
+            &account.id,
+            0,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "site": "https://origin-a.invalid",
+                "credentials": {
+                    "kind": "session",
+                    "cookie": VAULT_SECRET
+                },
+                "filters": { "min_score": 10 },
+                "since_id": "cursor-99",
+                "undeclared_flag": true
+            }))
+            .unwrap(),
+            &id(),
+        )
+        .await
+        .unwrap();
+
+    let make_capture = |origin: &str,
+                        work_key: &str,
+                        page_headers: Option<ScopedHeaders>,
+                        observed_snapshot: Option<ObservedSnapshot>| {
+        let now = unix_ms().unwrap();
+        trove_browser_contract::Capture {
+            version: 1,
+            capture_id: id(),
+            provider: "provider-b".into(),
+            captured_at_ms: now,
+            expires_at_ms: now + 300_000,
+            page: CapturedPage {
+                url: format!("{origin}/works/{work_key}"),
+                title: format!("Work {work_key}"),
+                source_key: Some(work_key.into()),
+                headers: page_headers,
+            },
+            media: vec![CapturedMedia {
+                url: format!("{origin}/media/{work_key}.bin"),
+                display_name: format!("{work_key}.bin"),
+                source_key: Some(format!("media-{work_key}")),
+                headers: ScopedHeaders {
+                    origin: origin.into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: None,
+            selected_asset_ids: Vec::new(),
+            observed_snapshot,
+        }
+    };
+
+    // 1. Snapshotless & cookieless capture on matching origin attaches sole node account credentials.
+    let cap_match = make_capture(
+        "https://origin-a.invalid",
+        "w1",
+        Some(ScopedHeaders {
+            origin: "https://origin-a.invalid".into(),
+            values: vec![CapturedHeader {
+                name: "user-agent".into(),
+                value: "TroveBrowser/1.0".into(),
+            }],
+        }),
+        None,
+    );
+    let (_, cmd_match) = submit(&h, &cap_match, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd_match, &cap_match))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!((job.state.as_str(), job.published_files), ("completed", 1));
+    {
+        let calls = seen.lock().unwrap();
+        assert!(!calls.is_empty());
+        let (account_ref, ctx) = &calls[0];
+        assert_eq!(account_ref.as_deref(), Some(account.id.as_str()));
+        assert_eq!(ctx["site"], "https://origin-a.invalid");
+        assert_eq!(ctx["credentials"]["cookie"], VAULT_SECRET);
+        assert_eq!(ctx["capture"]["capture_id"], cap_match.capture_id);
+        assert_eq!(ctx["version"], 1);
+        assert!(ctx.get("filters").is_none());
+        assert!(ctx.get("since_id").is_none());
+        assert!(ctx.get("undeclared_flag").is_none());
+    }
+    // Verify persisted Job wire record never leaks the secret.
+    let job_json = serde_json::to_string(&job).unwrap();
+    assert!(!job_json.contains(VAULT_SECRET));
+
+    // 2. Cross-origin capture MUST NOT attach origin-a's account credentials.
+    seen.lock().unwrap().clear();
+    let cap_cross = make_capture("https://origin-b.invalid", "w2", None, None);
+    let (_, cmd_cross) = submit(&h, &cap_cross, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd_cross, &cap_cross))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(job.state.as_str(), "completed");
+    {
+        let calls = seen.lock().unwrap();
+        let (account_ref, ctx) = &calls[0];
+        assert_eq!(account_ref, &None);
+        assert!(ctx.get("credentials").is_none());
+        assert!(ctx.get("site").is_none());
+    }
+
+    // 3. Passive `observed_snapshot.is_some()` capture on matching origin MUST NEVER attach node credentials.
+    seen.lock().unwrap().clear();
+    let snapshot = ObservedSnapshot {
+        schema: "work_snapshot_v1".into(),
+        work_id: "w3".into(),
+        canonical_url: "https://origin-a.invalid/works/w3".into(),
+        author: None,
+        title: Some("Observed Work".into()),
+        body: None,
+        published_at: None,
+        tags: Vec::new(),
+        assets: vec![ObservedAsset {
+            asset_id: "media-w3".into(),
+            kind: ObservedAssetKind::Image,
+            url: "https://origin-a.invalid/media/w3.bin".into(),
+            display_name: Some("w3.bin".into()),
+            mime_type: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            bitrate_bps: None,
+            size_bytes: None,
+            index: Some(0),
+        }],
+    };
+    let cap_snapshot = make_capture("https://origin-a.invalid", "w3", None, Some(snapshot));
+    let (_, cmd_snapshot) = submit(&h, &cap_snapshot, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd_snapshot, &cap_snapshot))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(job.state.as_str(), "completed");
+    {
+        let calls = seen.lock().unwrap();
+        let (account_ref, ctx) = &calls[0];
+        assert_eq!(account_ref, &None);
+        assert!(ctx.get("credentials").is_none());
+        assert!(ctx.get("site").is_none());
+    }
+
+    // 4. Page `cookie` header on matching origin MUST NEVER merge node credentials.
+    seen.lock().unwrap().clear();
+    let cap_cookie = make_capture(
+        "https://origin-a.invalid",
+        "w4",
+        Some(ScopedHeaders {
+            origin: "https://origin-a.invalid".into(),
+            values: vec![CapturedHeader {
+                name: "cookie".into(),
+                value: "page-session=live".into(),
+            }],
+        }),
+        None,
+    );
+    let (_, cmd_cookie) = submit(&h, &cap_cookie, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd_cookie, &cap_cookie))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(job.state.as_str(), "completed");
+    {
+        let calls = seen.lock().unwrap();
+        let (account_ref, ctx) = &calls[0];
+        assert_eq!(account_ref, &None);
+        assert!(ctx.get("credentials").is_none());
+        assert!(ctx.get("site").is_none());
+    }
+
+    // 5. Second matching ready account on `origin-a.invalid` triggers ambiguity fail-closed.
+    let second_account = Account {
+        id: id(),
+        provider: provider.into(),
+        remote_id: "node-user-2".into(),
+        label: "Origin A Account 2".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Account(second_account.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.management
+        .store
+        .put_credential(
+            &second_account.id,
+            0,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "site": "https://origin-a.invalid",
+                "credentials": { "kind": "session", "cookie": "second-vault-cookie" }
+            }))
+            .unwrap(),
+            &id(),
+        )
+        .await
+        .unwrap();
+
+    seen.lock().unwrap().clear();
+    let cap_ambig = make_capture("https://origin-a.invalid", "w5", None, None);
+    let (_, cmd_ambig) = submit(&h, &cap_ambig, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd_ambig, &cap_ambig))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(job.state.as_str(), "completed");
+    {
+        let calls = seen.lock().unwrap();
+        let (account_ref, ctx) = &calls[0];
+        assert_eq!(account_ref, &None);
+        assert!(ctx.get("credentials").is_none());
+        assert!(ctx.get("site").is_none());
+    }
+
+    h.management.remove_plugin(provider).await.unwrap();
+    stop.cancel();
+    join.await.unwrap().unwrap();
+    std::fs::remove_file(sock_path).unwrap();
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_capture_provider_without_declaration_ignores_unrelated_accounts() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::net::UnixListener;
+    use trove_browser_contract::{CapturedMedia, CapturedPage, unix_ms};
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+        PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Target,
+    };
+
+    const BODY: &[u8] = b"strict browser context body";
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictBrowserContext {
+        version: u32,
+        capture: serde_json::Value,
+        route: weft_route::RouteLease,
+    }
+
+    struct StrictPlugin {
+        id: String,
+        artifact: String,
+        account_refs: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl Plugin for StrictPlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: self.id.clone(),
+                artifact: self.artifact.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            let strict: StrictBrowserContext = serde_json::from_slice(&request.context)
+                .map_err(|_| ConnectError::invalid_argument("unknown field in strict context"))?;
+            assert_eq!(strict.version, 1);
+            strict.route.validate().unwrap();
+            let _ = strict.capture;
+            self.account_refs
+                .lock()
+                .unwrap()
+                .push(call.account_ref().map(str::to_owned));
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "strict.bin".into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(BODY.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            _request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: BODY.to_vec(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: BODY.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let h = Harness::open().await;
+    let provider = "trove.provider-strict";
+    let sock_path = h.root.path().join(format!("{}.sock", id()));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let account_refs = Arc::new(Mutex::new(Vec::new()));
+    let server = Server::new(StrictPlugin {
+        id: provider.into(),
+        artifact: "v1".into(),
+        account_refs: account_refs.clone(),
+    })
+    .unwrap();
+    let stop = CancellationToken::new();
+    let join = tokio::spawn(server.serve(listener, stop.clone()));
+    // Registered WITHOUT a browser-credentials declaration (`None`).
+    h.management
+        .register(
+            Registration {
+                plugin_id: provider.into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_path.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Provision a ready account for this provider; cookieless capture must NOT inject its fields.
+    let account = Account {
+        id: id(),
+        provider: provider.into(),
+        remote_id: "strict-user".into(),
+        label: "Strict Provider Account".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Account(account.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.management
+        .store
+        .put_credential(
+            &account.id,
+            0,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "site": "https://origin-a.invalid",
+                "credentials": { "kind": "session", "cookie": "never-inject=1" },
+                "filters": { "tag": "x" },
+                "since_id": "100"
+            }))
+            .unwrap(),
+            &id(),
+        )
+        .await
+        .unwrap();
+
+    let now = unix_ms().unwrap();
+    let cap = trove_browser_contract::Capture {
+        version: 1,
+        capture_id: id(),
+        provider: "provider-strict".into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: "https://origin-a.invalid/works/strict-1".into(),
+            title: "Strict Work".into(),
+            source_key: Some("strict-1".into()),
+            headers: None,
+        },
+        media: vec![CapturedMedia {
+            url: "https://origin-a.invalid/media/strict-1.bin".into(),
+            display_name: "strict-1.bin".into(),
+            source_key: Some("media-strict-1".into()),
+            headers: ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: Vec::new(),
+            },
+        }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
+    };
+    let (_, cmd) = submit(&h, &cap, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd, &cap))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!((job.state.as_str(), job.published_files), ("completed", 1));
+    {
+        let refs = account_refs.lock().unwrap();
+        assert!(!refs.is_empty());
+        assert!(refs.iter().all(Option::is_none));
+    }
+
+    h.management.remove_plugin(provider).await.unwrap();
+    stop.cancel();
+    join.await.unwrap().unwrap();
+    std::fs::remove_file(sock_path).unwrap();
+    assert!(h.finish().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_fallback_node_account_rechecks_eligibility_after_route_acquisition() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::net::UnixListener;
+    use trove_browser_contract::{CapturedMedia, CapturedPage, unix_ms};
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, ConnectError, DiscoverRequest, DiscoveryStream, Manifest, PROTOCOL_VERSION, Plugin,
+        PluginStream, ReadRequest,
+    };
+    use weft_route::{AcquireRoute, RouteSelection};
+
+    struct CountingPlugin {
+        id: String,
+        artifact: String,
+        discover_calls: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for CountingPlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: self.id.clone(),
+                artifact: self.artifact.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            _call: Call,
+            _request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            self.discover_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ConnectError::internal("plugin must not be called"))
+        }
+
+        async fn read(
+            &self,
+            _call: Call,
+            _request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            Err(ConnectError::internal("plugin must not be called"))
+        }
+    }
+
+    for mutation_case in ["disable", "rotate_credential", "add_ambiguous"] {
+        let h = Harness::open().await;
+        let provider = "trove.provider-recheck";
+        let sock_path = h.root.path().join(format!("{}.sock", id()));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let server = Server::new(CountingPlugin {
+            id: provider.into(),
+            artifact: "v1".into(),
+            discover_calls: discover_calls.clone(),
+        })
+        .unwrap();
+        let stop = CancellationToken::new();
+        let join = tokio::spawn(server.serve(listener, stop.clone()));
+        h.management
+            .register(
+                Registration {
+                    plugin_id: provider.into(),
+                    artifact: "v1".into(),
+                    endpoint: Endpoint::DevelopmentSocket(sock_path.clone()),
+                    startup_timeout: Duration::from_secs(5),
+                    shutdown_timeout: Duration::from_secs(2),
+                },
+                Some(synthetic_capture_declaration(
+                    provider,
+                    &["https://origin-a.invalid"],
+                )),
+            )
+            .await
+            .unwrap();
+
+        let mut account = Account {
+            id: id(),
+            provider: provider.into(),
+            remote_id: "recheck-user-1".into(),
+            label: "Recheck Account".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        h.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                expected_revision: 0,
+                record: Some(Record {
+                    value: Some(record::Value::Account(account.clone().into())),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        h.management
+            .store
+            .put_credential(
+                &account.id,
+                0,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "site": "https://origin-a.invalid",
+                    "credentials": { "kind": "session", "cookie": "rev1-secret=1" }
+                }))
+                .unwrap(),
+                &id(),
+            )
+            .await
+            .unwrap();
+
+        let now = unix_ms().unwrap();
+        let cap = trove_browser_contract::Capture {
+            version: 1,
+            capture_id: id(),
+            provider: "provider-recheck".into(),
+            captured_at_ms: now,
+            expires_at_ms: now + 300_000,
+            page: CapturedPage {
+                url: "https://origin-a.invalid/works/recheck".into(),
+                title: "Recheck Work".into(),
+                source_key: Some("recheck-1".into()),
+                headers: None,
+            },
+            media: vec![CapturedMedia {
+                url: "https://origin-a.invalid/media/recheck.bin".into(),
+                display_name: "recheck.bin".into(),
+                source_key: Some("media-recheck".into()),
+                headers: ScopedHeaders {
+                    origin: "https://origin-a.invalid".into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: None,
+            selected_asset_ids: Vec::new(),
+            observed_snapshot: None,
+        };
+        let (_, command) = submit(&h, &cap, "v1").await;
+
+        // Fill all direct route slots for this provider so the capture resolves the fallback account and waits in the route queue.
+        let capacity = h.host.capacity().per_provider();
+        let mut holds = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            holds.push(
+                h.routes
+                    .acquire(
+                        AcquireRoute {
+                            plugin_id: provider.into(),
+                            request_id: id(),
+                            attempt: 1,
+                            selection: RouteSelection::Direct,
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        route_counts(&h, capacity, 0).await;
+
+        let execution = h.management.start(start(&command, &cap)).await.unwrap();
+        route_counts(&h, capacity, 1).await;
+
+        match mutation_case {
+            "disable" => {
+                account.enabled = false;
+                h.management
+                    .store
+                    .mutate(Mutation {
+                        command_id: id(),
+                        expected_revision: 1,
+                        record: Some(Record {
+                            value: Some(record::Value::Account(account.clone().into())),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            "rotate_credential" => {
+                h.management
+                    .store
+                    .put_credential(
+                        &account.id,
+                        1,
+                        serde_json::to_vec(&serde_json::json!({
+                            "version": 1,
+                            "site": "https://origin-a.invalid",
+                            "credentials": { "kind": "session", "cookie": "rev2-secret=2" }
+                        }))
+                        .unwrap(),
+                        &id(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            "add_ambiguous" => {
+                let second = Account {
+                    id: id(),
+                    provider: provider.into(),
+                    remote_id: "recheck-user-2".into(),
+                    label: "Second Matching Account".into(),
+                    enabled: true,
+                    ..Default::default()
+                };
+                h.management
+                    .store
+                    .mutate(Mutation {
+                        command_id: id(),
+                        expected_revision: 0,
+                        record: Some(Record {
+                            value: Some(record::Value::Account(second.clone().into())),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                h.management
+                    .store
+                    .put_credential(
+                        &second.id,
+                        0,
+                        serde_json::to_vec(&serde_json::json!({
+                            "version": 1,
+                            "site": "https://origin-a.invalid",
+                            "credentials": { "kind": "session", "cookie": "second-secret=2" }
+                        }))
+                        .unwrap(),
+                        &id(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        // Release one slot so the queued capture acquires its permit and runs its post-acquire recheck.
+        holds.pop().unwrap().release().await.unwrap();
+        let error = execution.wait().await.unwrap_err();
+        assert!(
+            matches!(error.cause, Error::Conflict),
+            "case {mutation_case}: expected Error::Conflict, got {:?}",
+            error.cause
+        );
+        assert_eq!(
+            discover_calls.load(Ordering::SeqCst),
+            0,
+            "case {mutation_case}: plugin must never be called after failed recheck"
+        );
+        for hold in holds {
+            hold.release().await.unwrap();
+        }
+        route_counts(&h, 0, 0).await;
+
+        h.management.remove_plugin(provider).await.unwrap();
+        stop.cancel();
+        join.await.unwrap().unwrap();
+        std::fs::remove_file(sock_path).unwrap();
+        assert_eq!(h.finish().await, Some(error.id));
+    }
+}

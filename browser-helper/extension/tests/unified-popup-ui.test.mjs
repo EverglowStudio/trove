@@ -1609,3 +1609,126 @@ test("Reusable link guard (#15,#16), adapter HLS read-only probe (#17), register
   await staleDeep;
   assert.ok(!controller.getState().currentItems.some((i) => i.url.includes("stale-leak.mp4")));
 });
+
+test("generic browser partial selection preserves original 1-based page ordinals in selected_asset_ids", async (t) => {
+  t.after(() => resetSiteAdapters());
+  resetSiteAdapters();
+
+  const { elements, doc } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const submitted = [];
+  const activeTab = { id: 301, windowId: 7, url: "https://gallery.example/post/99", title: "Three Item Gallery" };
+  const fakeApi = {
+    tabs: {
+      async query() { return [activeTab]; },
+      onActivated: { addListener() {}, removeListener() {} },
+      onUpdated: { addListener() {}, removeListener() {} }
+    },
+    scripting: {
+      async executeScript({ func }) {
+        if (func.name === "extractGenericPageSnapshot") {
+          return [{
+            documentId: "doc-ord-99",
+            result: {
+              url: activeTab.url,
+              title: activeTab.title,
+              user_agent: "TroveUA/1",
+              page_metadata: { title: activeTab.title, canonical_url: activeTab.url },
+              items: [
+                {
+                  id: "dom-a",
+                  url: "https://cdn.gallery.example/a.jpg",
+                  previewUrl: "https://cdn.gallery.example/a.jpg",
+                  displayName: "a.jpg",
+                  kind: "image",
+                  mimeType: "image/jpeg",
+                  width: 900,
+                  height: 700,
+                  sourceKind: "dom",
+                  sourceKey: null
+                },
+                {
+                  id: "dom-b",
+                  url: "https://cdn.gallery.example/b.jpg",
+                  previewUrl: "https://cdn.gallery.example/b.jpg",
+                  displayName: "b.jpg",
+                  kind: "image",
+                  mimeType: "image/jpeg",
+                  width: 900,
+                  height: 700,
+                  sourceKind: "dom",
+                  sourceKey: null
+                },
+                {
+                  id: "dom-c",
+                  url: "https://cdn.gallery.example/c.jpg",
+                  previewUrl: "https://cdn.gallery.example/c.jpg",
+                  displayName: "c.jpg",
+                  kind: "image",
+                  mimeType: "image/jpeg",
+                  width: 900,
+                  height: 700,
+                  sourceKind: "dom",
+                  sourceKey: null
+                }
+              ]
+            }
+          }];
+        }
+        return [{ documentId: "doc-ord-99", result: activeTab.url }];
+      }
+    },
+    runtime: {
+      onMessage: { addListener() {}, removeListener() {} },
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") {
+          return { connected: true, state, prefs: { minImageDimension: 200, autoCollapseOnSubmit: false }, unconfirmed: [] };
+        }
+        if (message.type === "tab_sniff_state") return { media: [], observations: [] };
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.type === "bridge_rpc") {
+          if (message.action.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+          if (message.action.kind === "submit_capture") {
+            submitted.push(message.action.capture);
+            return {
+              result: {
+                type: "capture_submitted",
+                target_node_id: message.action.target_node_id,
+                command_id: `cmd-ord-${submitted.length}`,
+                capture_id: message.action.capture.capture_id
+              }
+            };
+          }
+        }
+        return {};
+      }
+    }
+  };
+
+  const controller = initUnifiedUi({ doc, api: fakeApi, win: { location: { search: "" } } });
+  await controller.ready;
+
+  const listEl = elements.get("capture-items-list");
+  const checkboxes = listEl.findAll((el) => el.tagName === "INPUT" && el.type === "checkbox");
+  assert.equal(checkboxes.length, 3);
+
+  // Uncheck middle item B -> selecting [A, C] preserves original ordinals #1 and #3 (NOT #2!).
+  checkboxes[1].checked = false;
+  await checkboxes[1].emit("change");
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].provider, "browser");
+  assert.deepEqual(
+    submitted[0].media.map((m) => m.url),
+    ["https://cdn.gallery.example/a.jpg", "https://cdn.gallery.example/c.jpg"]
+  );
+  assert.deepEqual(submitted[0].selected_asset_ids, ["#ordinal=1", "#ordinal=3"]);
+
+  // Uncheck A too -> selecting only [C] preserves original ordinal #3.
+  checkboxes[0].checked = false;
+  await checkboxes[0].emit("change");
+  await elements.get("ui-import-selected").emit("click");
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(submitted[1].media.map((m) => m.url), ["https://cdn.gallery.example/c.jpg"]);
+  assert.deepEqual(submitted[1].selected_asset_ids, ["#ordinal=3"]);
+});

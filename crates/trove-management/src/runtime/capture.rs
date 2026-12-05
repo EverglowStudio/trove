@@ -2,9 +2,11 @@
 use super::{execution, *};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
-use trove_browser_contract::{Capture, encode_ingest_context, media_id, page_id, unix_ms};
+use trove_browser_contract::{
+    Capture, encode_ingest_context, http_url, media_id, page_id, unix_ms,
+};
 use weft_plugin_host::Attempt;
-use weft_route::{AcquireRoute, RouteError, RoutePermit, RouteSelection};
+use weft_route::{AcquireRoute, RouteError, RouteLease, RoutePermit, RouteSelection};
 
 mod writeback;
 pub use writeback::CaptureWritebackPage;
@@ -124,6 +126,7 @@ fn contract_error(error: trove_browser_contract::Error) -> Error {
 struct Preparation {
     input: Input,
     store: ManagementStore,
+    account_policy: Option<Arc<CaptureAccountPolicy>>,
     binding: Binding,
     routes: Arc<RouteRuntime>,
     revoked: watch::Sender<Option<CancellationToken>>,
@@ -166,6 +169,19 @@ impl Preparation {
 
     async fn prepare(&self, attempt: &Attempt, stopped: &CancellationToken) -> Result<Vec<u8>> {
         current(attempt, stopped)?;
+        let fallback = tokio::select! { biased;
+            _ = stopped.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
+            result = resolve_fallback_node_account(
+                &self.store,
+                &self.binding.request.plugin_id,
+                &self.input.capture,
+                self.account_policy.as_deref(),
+            ) => result?,
+        };
+        current(attempt, stopped)?;
+        attempt
+            .bind_account_ref(fallback.as_ref().map(|account| account.account_id.as_str()))
+            .map_err(|e| Error::Ingest(weft_ingest::Error::Provider(e)))?;
         let invocation = attempt.invocation();
         // This feature accepts a new single-file attempt, never a replay of an
         // unknown or failed Capture command with replacement short-lived input.
@@ -195,17 +211,38 @@ impl Preparation {
             })?;
         let lease = permit.lease().clone();
         let cancellation = permit.cancellation();
-        // Store BEFORE Source/clock/encoding checks: even an encoder failure
-        // must reach explicit Release ACK, after the original RunHandle joins.
+        // Store BEFORE Source/account/clock/encoding checks: even a post-acquire
+        // rejection must reach explicit Release ACK, after the original RunHandle joins.
         *self.permit.lock().expect("capture route") = Some(permit);
         self.revoked.send_replace(Some(cancellation));
         self.input.check_binding(&self.store, &self.binding).await?;
         current(attempt, stopped)?;
-        let bytes =
-            encode_ingest_context(&self.input.capture, &lease, now()?).map_err(contract_error)?;
-        if bytes.len() > store::MAX_CONTEXT_BYTES {
-            return Err(Error::Capacity);
+        if let Some(selected) = &fallback {
+            let rechecked = tokio::select! { biased;
+                _ = stopped.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
+                result = resolve_fallback_node_account(
+                    &self.store,
+                    &self.binding.request.plugin_id,
+                    &self.input.capture,
+                    self.account_policy.as_deref(),
+                ) => result?,
+            };
+            match rechecked {
+                Some(current_account)
+                    if current_account.account_id == selected.account_id
+                        && current_account.account_revision == selected.account_revision
+                        && current_account.credential_revision == selected.credential_revision
+                        && current_account.context == selected.context => {}
+                _ => return Err(Error::Conflict),
+            }
+            current(attempt, stopped)?;
         }
+        let bytes = encode_capture_context(
+            &self.input.capture,
+            &lease,
+            now()?,
+            fallback.as_ref().map(|account| &account.context),
+        )?;
         // Enroll the validated first attempt before the provider receives any input.
         // A process exit immediately after publication is recoverable from the Job target.
         if self.writeback() {
@@ -236,6 +273,296 @@ fn current(attempt: &Attempt, stopped: &CancellationToken) -> Result<()> {
     attempt
         .ensure_current()
         .map_err(|e| Error::Ingest(weft_ingest::Error::Provider(e)))
+}
+
+const MAX_FALLBACK_ACCOUNTS: u64 = 64;
+
+/// Provider-declared origin scopes and top-level account context keys extracted
+/// from a validated `browser-credentials.v1.json` declaration.
+pub(super) struct CaptureAccountPolicy {
+    collection: trove_browser_contract::rules::CollectionRule,
+    allowed_keys: std::collections::BTreeSet<String>,
+}
+
+impl CaptureAccountPolicy {
+    pub(super) fn from_declaration(
+        declaration: &trove_browser_contract::rules::Declaration,
+    ) -> Self {
+        use std::collections::BTreeSet;
+        use trove_browser_contract::rules::ContextGuard;
+
+        let mut allowed_keys = BTreeSet::new();
+        let mut forbidden_keys = BTreeSet::new();
+        let mut root_only_keys: Option<BTreeSet<String>> = None;
+
+        for key in declaration.context.initial.keys() {
+            allowed_keys.insert(key.clone());
+        }
+        for replace in &declaration.context.replace {
+            if let Some(root) = replace.path.first() {
+                allowed_keys.insert(root.clone());
+            }
+        }
+        for guard in &declaration.context.guards {
+            match guard {
+                ContextGuard::Equals { path, .. }
+                | ContextGuard::AllowedOrigin { path, .. }
+                | ContextGuard::OriginMatches { path }
+                | ContextGuard::CookieSession { path, .. }
+                | ContextGuard::KindIfPresent { path, .. } => {
+                    if let Some(root) = path.first() {
+                        allowed_keys.insert(root.clone());
+                    }
+                }
+                ContextGuard::OneOfPresent { paths } => {
+                    for path in paths {
+                        if let Some(root) = path.first() {
+                            allowed_keys.insert(root.clone());
+                        }
+                    }
+                }
+                ContextGuard::Absent { path } => {
+                    if path.len() == 1 {
+                        forbidden_keys.insert(path[0].clone());
+                    }
+                }
+                ContextGuard::OnlyKeys { path, keys } => {
+                    if path.is_empty() {
+                        let set: BTreeSet<String> = keys.iter().cloned().collect();
+                        allowed_keys.extend(set.iter().cloned());
+                        root_only_keys = Some(match root_only_keys {
+                            Some(existing) => existing.intersection(&set).cloned().collect(),
+                            None => set,
+                        });
+                    } else if let Some(root) = path.first() {
+                        allowed_keys.insert(root.clone());
+                    }
+                }
+            }
+        }
+        if let Some(only) = root_only_keys {
+            allowed_keys.retain(|key| only.contains(key));
+        }
+        for forbidden in forbidden_keys {
+            allowed_keys.remove(&forbidden);
+        }
+        for &reserved in RESERVED_CAPTURE_ACCOUNT_KEYS {
+            allowed_keys.remove(reserved);
+        }
+        Self {
+            collection: declaration.collection.clone(),
+            allowed_keys,
+        }
+    }
+}
+
+const RESERVED_CAPTURE_ACCOUNT_KEYS: &[&str] = &[
+    "version",
+    "capture",
+    "route",
+    trove_core::library::catalog::SUBSCRIPTION_RUN_CONTEXT_KEY,
+    "filters",
+    "since_id",
+    "skip_keys",
+    "retry_keys",
+];
+
+// Secret-bearing fallback node account material; deliberately omits Debug/Serialize.
+struct FallbackAccount {
+    account_id: String,
+    account_revision: u64,
+    credential_revision: u64,
+    context: serde_json::Map<String, serde_json::Value>,
+}
+
+fn can_attach_node_account(capture: &Capture) -> bool {
+    capture.provider != "browser"
+        && capture.observed_snapshot.is_none()
+        && !has_page_auth_headers(capture)
+}
+
+fn has_page_auth_headers(capture: &Capture) -> bool {
+    capture.page.headers.as_ref().is_some_and(|headers| {
+        headers.values.iter().any(|header| {
+            let name = header.name.trim();
+            name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
+        })
+    })
+}
+
+fn capture_page_origin(capture: &Capture) -> Result<String> {
+    Ok(http_url(&capture.page.url)
+        .map_err(contract_error)?
+        .origin()
+        .ascii_serialization())
+}
+
+fn parse_exact_origin(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.query().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return None;
+    }
+    let checked = http_url(raw).ok()?;
+    Some(checked.origin().ascii_serialization())
+}
+
+fn credential_matches_origin(
+    context: &serde_json::Map<String, serde_json::Value>,
+    page_origin: &str,
+    policy: &CaptureAccountPolicy,
+) -> bool {
+    let mut has_explicit_origin = false;
+    for field in ["site", "web_base"] {
+        if let Some(value) = context.get(field) {
+            let Some(raw) = value.as_str() else {
+                return false;
+            };
+            if parse_exact_origin(raw).as_deref() != Some(page_origin) {
+                return false;
+            }
+            has_explicit_origin = true;
+        }
+    }
+    if has_explicit_origin {
+        return true;
+    }
+    policy.collection.validate_origin(page_origin).is_ok()
+}
+
+fn filter_allowed_account_context(
+    context: &serde_json::Map<String, serde_json::Value>,
+    policy: &CaptureAccountPolicy,
+) -> serde_json::Map<String, serde_json::Value> {
+    context
+        .iter()
+        .filter(|(key, _)| policy.allowed_keys.contains(key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+async fn resolve_fallback_node_account(
+    store: &ManagementStore,
+    plugin_id: &str,
+    capture: &Capture,
+    policy: Option<&CaptureAccountPolicy>,
+) -> Result<Option<FallbackAccount>> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+    use store::entities::record as rows;
+
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    if !can_attach_node_account(capture) || policy.allowed_keys.is_empty() {
+        return Ok(None);
+    }
+    let page_origin = capture_page_origin(capture)?;
+    let tx = store.begin().await?;
+    let result = async {
+        ManagementStore::lock(&tx).await?;
+        let ids: Vec<String> = rows::Entity::find()
+            .select_only()
+            .column(rows::Column::Id)
+            .filter(rows::Column::Kind.eq("account"))
+            .filter(rows::Column::Provider.eq(plugin_id))
+            .order_by_asc(rows::Column::Id)
+            .limit(MAX_FALLBACK_ACCOUNTS + 1)
+            .into_tuple()
+            .all(&tx)
+            .await?;
+        if ids.len() > MAX_FALLBACK_ACCOUNTS as usize {
+            return Ok(None);
+        }
+        let mut matched: Option<FallbackAccount> = None;
+        for account_id in ids {
+            let record = match store::read(&tx, "account", &account_id).await {
+                Ok(record) => record,
+                Err(Error::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(record::Value::Account(account)) = record.value else {
+                continue;
+            };
+            if !account.enabled || account.provider != plugin_id {
+                continue;
+            }
+            let snapshot = match store
+                .credential_snapshot_in(&tx, &account.id, plugin_id)
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(
+                    Error::Disabled
+                    | Error::NotFound
+                    | Error::Conflict
+                    | Error::CredentialUnavailable(_),
+                ) => continue,
+                Err(error) => return Err(error),
+            };
+            let raw_context = match store::credential_context(&snapshot.payload) {
+                Ok(context) => context,
+                Err(_) => continue,
+            };
+            if !credential_matches_origin(&raw_context, &page_origin, policy) {
+                continue;
+            }
+            let filtered = filter_allowed_account_context(&raw_context, policy);
+            if filtered.is_empty() {
+                continue;
+            }
+            if matched.is_some() {
+                // Ambiguous ready accounts for this provider/origin: fail closed.
+                return Ok(None);
+            }
+            matched = Some(FallbackAccount {
+                account_id: account.id,
+                account_revision: snapshot.account_revision,
+                credential_revision: snapshot.credential_revision,
+                context: filtered,
+            });
+        }
+        Ok(matched)
+    }
+    .await;
+    store::finish(tx, result).await
+}
+
+fn encode_capture_context(
+    capture: &Capture,
+    lease: &RouteLease,
+    now_ms: u64,
+    fallback: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<u8>> {
+    let base = encode_ingest_context(capture, lease, now_ms).map_err(contract_error)?;
+    let bytes = match fallback {
+        None => base,
+        Some(account) => {
+            let mut context: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&base).map_err(|_| Error::Schema)?;
+            for (key, value) in account {
+                // Preserve the capture envelope's authoritative version, capture, and route,
+                // and never admit reserved subscription or account job selector keys.
+                if RESERVED_CAPTURE_ACCOUNT_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                context.insert(key.clone(), value.clone());
+            }
+            serde_json::to_vec(&context).map_err(|_| Error::Invalid("context JSON"))?
+        }
+    };
+    if bytes.len() > store::MAX_CONTEXT_BYTES {
+        return Err(Error::Capacity);
+    }
+    Ok(bytes)
 }
 
 // Replace the callback's safe transport envelope with its original typed
@@ -312,26 +639,37 @@ async fn stopping(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     store: ManagementStore,
     ingest: &IngestRuntime,
     routes: Option<Arc<RouteRuntime>>,
     plugin: PluginHandle,
+    account_policy: Option<Arc<CaptureAccountPolicy>>,
     binding: &Binding,
     input: Input,
     control: &execution::Control,
 ) -> Result<Job> {
     Box::pin(execute_inner(
-        store, ingest, routes, plugin, binding, input, control,
+        store,
+        ingest,
+        routes,
+        plugin,
+        account_policy,
+        binding,
+        input,
+        control,
     ))
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_inner(
     store: ManagementStore,
     ingest: &IngestRuntime,
     routes: Option<Arc<RouteRuntime>>,
     plugin: PluginHandle,
+    account_policy: Option<Arc<CaptureAccountPolicy>>,
     binding: &Binding,
     input: Input,
     control: &execution::Control,
@@ -352,6 +690,7 @@ async fn execute_inner(
     let retained = Arc::new(Preparation {
         input,
         store,
+        account_policy,
         binding: binding.clone(),
         routes,
         revoked: tx,

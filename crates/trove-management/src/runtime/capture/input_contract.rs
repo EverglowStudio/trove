@@ -715,3 +715,692 @@ fn whole_snapshot_and_partial_selection_site_captures_admit_cleanly() {
     };
     assert!(matches!(Input::take(&mut bad_req), Err(Error::Invalid(_))));
 }
+
+async fn put_account(
+    store: &ManagementStore,
+    provider: &str,
+    remote_id: &str,
+    enabled: bool,
+    credential_json: Option<serde_json::Value>,
+) -> Account {
+    let account = Account {
+        id: id(),
+        provider: provider.into(),
+        remote_id: remote_id.into(),
+        label: format!("Account {remote_id}"),
+        enabled,
+        ..Default::default()
+    };
+    store
+        .mutate(Mutation {
+            command_id: id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Account(account.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    if let Some(json) = credential_json {
+        store
+            .put_credential(&account.id, 0, serde_json::to_vec(&json).unwrap(), &id())
+            .await
+            .unwrap();
+    }
+    account
+}
+
+#[tokio::test]
+async fn directory_capture_writeback_settles_without_conflict_and_allows_compaction() {
+    use weft_core::files::FileStore;
+    use weft_ingest::jobs::{DiscoveryPage, JobStore, publish_job_target};
+    use weft_storage::items::ItemFile;
+
+    let temp = tempfile::tempdir().unwrap();
+    let platform = Store::open(&format!(
+        "sqlite:{}",
+        temp.path().join("dir-writeback.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let cap = capture("provider-a");
+    let src = source(&store, &cap);
+    put_source(&store, &src, 0).await;
+    let cas = FileStore::open(temp.path().join("cas")).unwrap();
+    let jobs = JobStore::new(&platform);
+
+    let binding = bind(&store, &src).await;
+    let key = &binding.request.key;
+    let claim = jobs
+        .claim(key, &store.node_id, "capture-dir-fixture", 60_000)
+        .await
+        .unwrap();
+    store.enroll_capture_writeback(&binding).await.unwrap();
+
+    let root_target = SourceTarget {
+        id: src.remote_id.clone(),
+        name: src.entry_name.clone(),
+        version: "work-v1".into(),
+        public_metadata: Vec::new(),
+        size: None,
+        directory: true,
+    };
+    let root = jobs.record_root(&claim, root_target).await.unwrap().key;
+    jobs.pin_publication(&claim, &root).await.unwrap();
+    jobs.prepare(&claim, &root, None).await.unwrap();
+    publish_job_target(&platform, &claim, &root).await.unwrap();
+
+    let children = [
+        ("child-1", "page-1.bin", b"first child bytes".as_slice()),
+        ("child-2", "page-2.bin", b"second child bytes".as_slice()),
+    ];
+    let child_targets: Vec<SourceTarget> = children
+        .iter()
+        .map(|(cid, name, bytes)| SourceTarget {
+            id: (*cid).into(),
+            name: (*name).into(),
+            version: "v1".into(),
+            public_metadata: Vec::new(),
+            size: Some(bytes.len() as u64),
+            directory: false,
+        })
+        .collect();
+    let recorded = jobs
+        .record_page(
+            &claim,
+            &root,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                targets: &child_targets,
+                checkpoints: &[],
+                candidate_checkpoint: &[],
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 2);
+
+    // Publish first child while job is still running: freeze must wait without erroring.
+    let first_path = temp.path().join("child-1.bin");
+    std::fs::write(&first_path, children[0].2).unwrap();
+    let m0 = cas.import_file(&first_path).unwrap();
+    let f0 = ItemFile {
+        hash: m0.hash,
+        size: m0.size,
+        media_type: "application/octet-stream".into(),
+    };
+    jobs.pin_publication(&claim, &recorded[0].key)
+        .await
+        .unwrap();
+    let stage0 = format!("{}.part", id());
+    jobs.start_staging(&claim, &recorded[0].key, &stage0)
+        .await
+        .unwrap();
+    jobs.progress(&claim, &recorded[0].key, &stage0, f0.size)
+        .await
+        .unwrap();
+    jobs.prepare(&claim, &recorded[0].key, Some(f0.clone()))
+        .await
+        .unwrap();
+    jobs.sealed(&claim, &recorded[0].key, &f0.hash, f0.size)
+        .await
+        .unwrap();
+    publish_job_target(&platform, &claim, &recorded[0].key)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .pending_capture_writebacks(&binding.request.space, "", 16)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(matches!(
+        store
+            .binding(&key.command_id)
+            .await
+            .unwrap()
+            .capture_writeback,
+        Some(crate::store::CaptureWriteback::AwaitingPublication)
+    ));
+
+    // Publish second child and complete the directory capture job.
+    let second_path = temp.path().join("child-2.bin");
+    std::fs::write(&second_path, children[1].2).unwrap();
+    let m1 = cas.import_file(&second_path).unwrap();
+    let f1 = ItemFile {
+        hash: m1.hash,
+        size: m1.size,
+        media_type: "application/octet-stream".into(),
+    };
+    jobs.pin_publication(&claim, &recorded[1].key)
+        .await
+        .unwrap();
+    let stage1 = format!("{}.part", id());
+    jobs.start_staging(&claim, &recorded[1].key, &stage1)
+        .await
+        .unwrap();
+    jobs.progress(&claim, &recorded[1].key, &stage1, f1.size)
+        .await
+        .unwrap();
+    jobs.prepare(&claim, &recorded[1].key, Some(f1.clone()))
+        .await
+        .unwrap();
+    jobs.sealed(&claim, &recorded[1].key, &f1.hash, f1.size)
+        .await
+        .unwrap();
+    publish_job_target(&platform, &claim, &recorded[1].key)
+        .await
+        .unwrap();
+    let completed = jobs.complete(&claim).await.unwrap();
+    assert_eq!((completed.targets, completed.published_files), (3, 2));
+
+    assert!(
+        store
+            .freeze_capture_writeback(&key.command_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store
+            .binding(&key.command_id)
+            .await
+            .unwrap()
+            .capture_writeback,
+        Some(crate::store::CaptureWriteback::NoPublication)
+    ));
+    assert!(
+        store
+            .pending_capture_writebacks(&binding.request.space, "", 16)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let compacted = jobs.compact_completed(key).await.unwrap();
+    assert_eq!(compacted.published_files, 2);
+    drop(jobs);
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+fn synthetic_account_policy(
+    provider: &str,
+    origins: &[&str],
+    declare_site: bool,
+    declare_web_base: bool,
+) -> CaptureAccountPolicy {
+    let page_scopes: Vec<serde_json::Value> = origins
+        .iter()
+        .map(|origin| serde_json::json!({ "origin": origin, "include_subdomains": false }))
+        .collect();
+    let root_host = origins[0]
+        .strip_prefix("https://")
+        .expect("https origin in synthetic policy");
+    let mut guards = vec![
+        serde_json::json!({"kind": "equals", "path": ["version"], "value": 1}),
+        serde_json::json!({"kind": "cookie_session", "path": ["credentials"], "allow_anonymous": false}),
+    ];
+    let mut replace = vec![serde_json::json!({
+        "path": ["credentials"],
+        "value": {
+            "kind": "object",
+            "fields": {
+                "kind": {"kind": "constant", "value": "session"},
+                "cookie": {"kind": "field", "id": "cookie"}
+            }
+        },
+        "if_absent": false
+    })];
+    if declare_site {
+        guards.push(serde_json::json!({"kind": "origin_matches", "path": ["site"]}));
+        replace.push(serde_json::json!({
+            "path": ["site"],
+            "value": {"kind": "origin"},
+            "if_absent": true
+        }));
+    }
+    if declare_web_base {
+        guards.push(serde_json::json!({
+            "kind": "allowed_origin",
+            "path": ["web_base"],
+            "origins": origins
+        }));
+    }
+    let declaration = trove_browser_contract::rules::Declaration::parse(
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "provider": provider,
+            "collection": {
+                "page_scopes": page_scopes,
+                "collector": {
+                    "capability": "cookies_v1",
+                    "parameters": {"root": root_host, "names": null}
+                },
+                "fields": [
+                    {
+                        "id": "cookie",
+                        "source": {"kind": "cookie_header"},
+                        "required": true,
+                        "validation": {
+                            "kind": "cookie",
+                            "required": ["session_id"],
+                            "allowed": null,
+                            "token_values": false
+                        }
+                    }
+                ]
+            },
+            "context": {
+                "initial": {"version": 1},
+                "guards": guards,
+                "replace": replace
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    declaration.validate().unwrap();
+    CaptureAccountPolicy::from_declaration(&declaration)
+}
+
+#[tokio::test]
+async fn fallback_node_account_resolution_enforces_origin_ambiguity_snapshot_and_header_guards() {
+    use serde_json::json;
+    use trove_browser_contract::{
+        CapturedHeader, ObservedAsset, ObservedAssetKind, ObservedSnapshot,
+    };
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let policy = synthetic_account_policy(
+        "trove.provider-a",
+        &["https://origin-a.invalid", "https://origin-b.invalid"],
+        true,
+        true,
+    );
+    let mut cap = capture("provider-a");
+    cap.page.url = "https://origin-a.invalid/works/100".into();
+
+    // 1. No configured accounts -> None.
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Sole ready account with matching `site` origin -> attached, with undeclared/selector fields stripped.
+    let origin_a_acc = put_account(
+        &store,
+        "trove.provider-a",
+        "acct-origin-a",
+        true,
+        Some(json!({
+            "version": 99,
+            "site": "https://origin-a.invalid/",
+            "credentials": { "kind": "session", "cookie": "vault-a=secret" },
+            "capture": "must-not-override",
+            "filters": { "min_score": 10 },
+            "since_id": "cursor-1",
+            "undeclared_extra": true
+        })),
+    )
+    .await;
+    // Disabled and unconfigured sibling accounts must not create ambiguity.
+    put_account(
+        &store,
+        "trove.provider-a",
+        "acct-disabled",
+        false,
+        Some(json!({ "version": 1, "credentials": { "cookie": "disabled=1" } })),
+    )
+    .await;
+    put_account(&store, "trove.provider-a", "acct-no-creds", true, None).await;
+    // Another provider's account must never match.
+    put_account(
+        &store,
+        "trove.provider-other",
+        "acct-other-provider",
+        true,
+        Some(json!({ "version": 1, "credentials": { "cookie": "other=1" } })),
+    )
+    .await;
+
+    // 2a. Missing declaration policy (`None`) ALWAYS suppresses fallback.
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let resolved = resolve_fallback_node_account(&store, "trove.provider-a", &cap, Some(&policy))
+        .await
+        .unwrap()
+        .expect("sole matching origin-bound account should attach");
+    assert_eq!(resolved.account_id, origin_a_acc.id);
+    assert_eq!(resolved.account_revision, 1);
+    assert_eq!(resolved.credential_revision, 1);
+    assert_eq!(resolved.context["credentials"]["cookie"], "vault-a=secret");
+    assert_eq!(resolved.context["site"], "https://origin-a.invalid/");
+    assert!(resolved.context.get("filters").is_none());
+    assert!(resolved.context.get("since_id").is_none());
+    assert!(resolved.context.get("undeclared_extra").is_none());
+    assert!(resolved.context.get("version").is_none());
+    assert!(resolved.context.get("capture").is_none());
+
+    // 3. Page header without cookie/authorization (e.g. user-agent only) still attaches.
+    let mut ua_only = cap.clone();
+    ua_only.page.headers = Some(ScopedHeaders {
+        origin: "https://origin-a.invalid".into(),
+        values: vec![CapturedHeader {
+            name: "user-agent".into(),
+            value: "TroveTest/1.0".into(),
+        }],
+    });
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &ua_only, Some(&policy))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 4. Cross-origin, scheme, subdomain, and port mismatches are rejected fail-closed.
+    for mismatched_url in [
+        "https://origin-b.invalid/works/100",
+        "http://origin-a.invalid/works/100",
+        "https://sub.origin-a.invalid/works/100",
+        "https://origin-a.invalid:8443/works/100",
+    ] {
+        let mut wrong = cap.clone();
+        wrong.page.url = mismatched_url.into();
+        assert!(
+            resolve_fallback_node_account(&store, "trove.provider-a", &wrong, Some(&policy))
+                .await
+                .unwrap()
+                .is_none(),
+            "must reject origin mismatch for {mismatched_url}"
+        );
+    }
+
+    // 5. Passive observed_snapshot MUST NEVER attach node account credentials.
+    let mut with_snapshot = cap.clone();
+    with_snapshot.observed_snapshot = Some(ObservedSnapshot {
+        schema: "work_snapshot_v1".into(),
+        work_id: "w-1".into(),
+        canonical_url: "https://origin-a.invalid/works/100".into(),
+        author: None,
+        title: Some("Observed".into()),
+        body: None,
+        published_at: None,
+        tags: Vec::new(),
+        assets: vec![ObservedAsset {
+            asset_id: "p1".into(),
+            kind: ObservedAssetKind::Image,
+            url: "https://cdn.invalid/p1.png".into(),
+            display_name: None,
+            mime_type: None,
+            width: None,
+            height: None,
+            duration_ms: None,
+            bitrate_bps: None,
+            size_bytes: None,
+            index: Some(0),
+        }],
+    });
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &with_snapshot, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 6. Page `cookie` or `authorization` headers MUST NEVER merge node account credentials.
+    for (name, value) in [
+        ("cookie", "page=1"),
+        ("Cookie", "page=2"),
+        ("authorization", "Bearer page-tok"),
+        ("Authorization", "Bearer page-tok-2"),
+    ] {
+        let mut with_header = cap.clone();
+        with_header.page.headers = Some(ScopedHeaders {
+            origin: "https://origin-a.invalid".into(),
+            values: vec![CapturedHeader {
+                name: name.into(),
+                value: value.into(),
+            }],
+        });
+        assert!(
+            resolve_fallback_node_account(&store, "trove.provider-a", &with_header, Some(&policy))
+                .await
+                .unwrap()
+                .is_none(),
+            "must omit node credentials when page header {name} is present"
+        );
+    }
+
+    // 7. Generic `browser` provider NEVER attaches node account credentials.
+    let browser_cap = capture("browser");
+    assert!(
+        resolve_fallback_node_account(&store, "trove.browser", &browser_cap, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 8. Second account on a DIFFERENT `site` origin does not cause ambiguity for origin-a,
+    //    and unambiguously matches origin-b.
+    let origin_b_acc = put_account(
+        &store,
+        "trove.provider-a",
+        "acct-origin-b",
+        true,
+        Some(json!({
+            "version": 1,
+            "site": "https://origin-b.invalid",
+            "credentials": { "kind": "session", "cookie": "vault-b=secret" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap, Some(&policy))
+            .await
+            .unwrap()
+            .unwrap()
+            .account_id,
+        origin_a_acc.id
+    );
+    let mut cap_b = cap.clone();
+    cap_b.page.url = "https://origin-b.invalid/works/200".into();
+    assert_eq!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap_b, Some(&policy))
+            .await
+            .unwrap()
+            .unwrap()
+            .account_id,
+        origin_b_acc.id
+    );
+
+    // 9. Adding a site-less account whose provider page_scopes cover both origin-a and origin-b
+    //    makes BOTH origins ambiguous -> fail closed.
+    put_account(
+        &store,
+        "trove.provider-a",
+        "acct-siteless",
+        true,
+        Some(json!({
+            "version": 1,
+            "credentials": { "kind": "session", "cookie": "vault-scoped=secret" }
+        })),
+    )
+    .await;
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap_b, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // On an untrusted origin NOT in `policy.collection.page_scopes`, even a site-less account fails closed!
+    let mut cap_untrusted = cap.clone();
+    cap_untrusted.page.url = "https://untrusted.invalid/works/300".into();
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-a", &cap_untrusted, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 10. Context merging preserves authoritative version/capture/route while merging allowlisted account keys.
+    let lease = RouteLease {
+        lease_id: id(),
+        plugin_id: "trove.provider-a".into(),
+        request_id: id(),
+        attempt: 1,
+        node_id: "direct".into(),
+        node_revision: "direct-v1".into(),
+        engine_generation: 1,
+        endpoint: weft_route::RouteEndpoint::Direct,
+    };
+    let merged_bytes =
+        encode_capture_context(&cap, &lease, now().unwrap(), Some(&resolved.context)).unwrap();
+    let merged: serde_json::Value = serde_json::from_slice(&merged_bytes).unwrap();
+    assert_eq!(merged["version"], 1);
+    assert_eq!(merged["capture"]["capture_id"], cap.capture_id);
+    assert_eq!(merged["route"]["lease_id"], lease.lease_id);
+    assert_eq!(merged["site"], "https://origin-a.invalid/");
+    assert_eq!(merged["credentials"]["cookie"], "vault-a=secret");
+    assert!(merged.get("filters").is_none());
+    assert!(merged.get("since_id").is_none());
+
+    // 11. Origin validation enforces exact origins (no fragments/queries/paths/userinfo) and trusted scopes when `site` is omitted.
+    for invalid in [
+        "https://origin-a.invalid/#section",
+        "https://origin-a.invalid#section",
+        "https://origin-a.invalid/#",
+        "https://origin-a.invalid/?q=1",
+        "https://origin-a.invalid/sub",
+        "https://user@origin-a.invalid/",
+        "https://user:pass@origin-a.invalid/",
+        " https://origin-a.invalid",
+    ] {
+        let bad_site = serde_json::from_value(json!({"site": invalid})).unwrap();
+        assert!(
+            !credential_matches_origin(&bad_site, "https://origin-a.invalid", &policy),
+            "must reject invalid site origin: {invalid}"
+        );
+        let bad_web_base = serde_json::from_value(json!({"web_base": invalid})).unwrap();
+        assert!(
+            !credential_matches_origin(&bad_web_base, "https://origin-a.invalid", &policy),
+            "must reject invalid web_base origin: {invalid}"
+        );
+    }
+    let bad_type = serde_json::from_value(json!({"site": 42})).unwrap();
+    assert!(!credential_matches_origin(
+        &bad_type,
+        "https://origin-a.invalid",
+        &policy
+    ));
+    let web_base_match = serde_json::from_value(json!({
+        "web_base": "https://origin-a.invalid/",
+        "credentials": {"cookie": "a=1"}
+    }))
+    .unwrap();
+    assert!(credential_matches_origin(
+        &web_base_match,
+        "https://origin-a.invalid",
+        &policy
+    ));
+    assert!(!credential_matches_origin(
+        &web_base_match,
+        "https://origin-b.invalid",
+        &policy
+    ));
+    let no_site = serde_json::from_value(json!({"credentials": {"cookie": "a=1"}})).unwrap();
+    assert!(credential_matches_origin(
+        &no_site,
+        "https://origin-a.invalid",
+        &policy
+    ));
+    assert!(!credential_matches_origin(
+        &no_site,
+        "https://untrusted.invalid",
+        &policy
+    ));
+
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fallback_node_account_enforces_64_account_cutoff_before_reading_credentials() {
+    use serde_json::json;
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let policy = synthetic_account_policy(
+        "trove.provider-limit",
+        &["https://origin-a.invalid"],
+        true,
+        false,
+    );
+    let mut cap = capture("provider-limit");
+    cap.page.url = "https://origin-a.invalid/works/1".into();
+
+    let ready = put_account(
+        &store,
+        "trove.provider-limit",
+        "acct-00",
+        true,
+        Some(json!({
+            "version": 1,
+            "site": "https://origin-a.invalid",
+            "credentials": { "kind": "session", "cookie": "limit-secret=1" }
+        })),
+    )
+    .await;
+    for idx in 1..64 {
+        put_account(
+            &store,
+            "trove.provider-limit",
+            &format!("acct-{idx:02}"),
+            false,
+            None,
+        )
+        .await;
+    }
+
+    // Exactly 64 provider accounts -> still resolves the unique matching ready account.
+    let at_limit =
+        resolve_fallback_node_account(&store, "trove.provider-limit", &cap, Some(&policy))
+            .await
+            .unwrap()
+            .expect("64 accounts must remain within cutoff");
+    assert_eq!(at_limit.account_id, ready.id);
+
+    // 65th account for the same provider (even disabled without credentials) -> suppresses fallback immediately.
+    put_account(&store, "trove.provider-limit", "acct-64", false, None).await;
+    assert!(
+        resolve_fallback_node_account(&store, "trove.provider-limit", &cap, Some(&policy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    drop(store);
+    platform.close().await.unwrap();
+}

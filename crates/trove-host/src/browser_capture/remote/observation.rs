@@ -123,10 +123,8 @@ impl Remote {
         let job = settled.ok_or(Error::Invalid("capture progress ended before settlement"))?;
         self.record_item_job(id, index, job.clone())?;
         let ready = if job.state == "completed" {
-            Some(
-                self.ready_item(id, index, command_id, plugin_id, &job)
-                    .await?,
-            )
+            self.verify_completed_item(id, index, command_id, plugin_id, &job)
+                .await?
         } else {
             None
         };
@@ -245,6 +243,204 @@ impl Remote {
             t.outcome = Some(Outcome::Job(Box::new(summary.clone())));
         });
         Ok(summary)
+    }
+
+    pub(super) async fn verify_completed_item(
+        &self,
+        id: &str,
+        index: usize,
+        command_id: &str,
+        plugin_id: &str,
+        job: &Job,
+    ) -> Result<Option<ReadyFile>> {
+        if job.compacted_result.is_some() || job.published_files == 0 {
+            return Err(Error::Invalid(
+                "capture completion is not one published file or directory",
+            ));
+        }
+        if job.targets == 1 && job.published_files == 1 {
+            return self
+                .ready_item(id, index, command_id, plugin_id, job)
+                .await
+                .map(Some);
+        }
+        if job.targets > 1 && job.targets > job.published_files {
+            self.verify_directory_item(id, index, command_id, plugin_id, job)
+                .await?;
+            return Ok(None);
+        }
+        Err(Error::Invalid(
+            "capture completion is not one published file or directory",
+        ))
+    }
+
+    async fn verify_directory_item(
+        &self,
+        id: &str,
+        index: usize,
+        command_id: &str,
+        plugin_id: &str,
+        job: &Job,
+    ) -> Result<()> {
+        let transfer = self.transfer(id)?;
+        let (expected_source, expected_remote_id, previous_mapping) =
+            if let Some(item) = transfer.items.get(index) {
+                (
+                    item.source_id.clone(),
+                    Some(item.media_id.clone()),
+                    item.mapping.clone(),
+                )
+            } else {
+                let observed = transfer.remote.as_ref().expect("remote transfer");
+                (
+                    transfer.source_id.clone(),
+                    observed.remote_id.clone(),
+                    observed.mapping.clone(),
+                )
+            };
+        let mut all_mappings = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = self
+                .call(self.rpc.list_mappings(api::MappingPage {
+                    command_id: command_id.to_owned(),
+                    after: after.clone(),
+                    limit: 128,
+                    ..Default::default()
+                }))
+                .await?
+                .into_owned();
+            all_mappings.extend(page.mappings);
+            if all_mappings.len() as u64 > job.targets {
+                return Err(Error::Invalid(
+                    "capture directory mappings exceed reported job targets",
+                ));
+            }
+            if page.next.is_empty() {
+                break;
+            }
+            if page.next == after {
+                return Err(Error::Invalid(
+                    "capture directory mapping pagination did not advance",
+                ));
+            }
+            after = page.next;
+        }
+        for mapping in &all_mappings {
+            if mapping.provider != plugin_id
+                || Some(&mapping.source_id) != expected_source.as_ref()
+                || mapping.item_id.is_empty()
+                || mapping.target_key.is_empty()
+                || mapping.entry_id.is_some() != mapping.parent_item_id.is_some()
+            {
+                return Err(Error::Invalid("capture directory mapping identity changed"));
+            }
+        }
+        let dir_item_ids: std::collections::HashSet<&str> = all_mappings
+            .iter()
+            .filter(|m| m.directory)
+            .map(|m| m.item_id.as_str())
+            .collect();
+        let mut top_level = all_mappings
+            .iter()
+            .filter(|m| m.parent_item_id == self.destination.parent_item_id);
+        let root = match (top_level.next(), top_level.next()) {
+            (Some(root), None)
+                if root.directory
+                    && Some(&root.remote_id) == expected_remote_id.as_ref()
+                    && root.parent_item_id.as_deref() != Some(root.item_id.as_str())
+                    && previous_mapping
+                        .as_ref()
+                        .is_none_or(|previous| previous == root) =>
+            {
+                root.clone()
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "capture directory completion has no verified root mapping",
+                ));
+            }
+        };
+        let mut published_file_mappings = 0u64;
+        for mapping in &all_mappings {
+            if mapping.target_key == root.target_key {
+                continue;
+            }
+            if mapping
+                .parent_item_id
+                .as_deref()
+                .is_none_or(|parent| !dir_item_ids.contains(parent))
+            {
+                return Err(Error::Invalid(
+                    "capture directory child mapping is outside the published root",
+                ));
+            }
+            if !mapping.directory {
+                published_file_mappings = published_file_mappings.saturating_add(1);
+            }
+        }
+        if published_file_mappings != job.published_files {
+            return Err(Error::Invalid(
+                "capture directory published file count does not match mappings",
+            ));
+        }
+        self.update(id, |t| {
+            if let Some(entry) = t.items.get_mut(index) {
+                entry.mapping = Some(root.clone());
+            }
+            if index == 0 {
+                t.remote.as_mut().expect("remote transfer").mapping = Some(root.clone());
+            }
+        });
+        let anchor = match (&root.entry_id, &root.parent_item_id) {
+            (Some(entry), Some(parent)) => ItemChildrenAnchor::Entry {
+                parent_id: parent.clone(),
+                entry_id: entry.clone(),
+            },
+            (None, None) => ItemChildrenAnchor::Root {
+                item_id: root.item_id.clone(),
+            },
+            _ => {
+                return Err(Error::Invalid(
+                    "capture directory mapping has an incomplete placement",
+                ));
+            }
+        };
+        let entries = self
+            .call(
+                self.client
+                    .item_children_window(weft_core::items::ChildrenWindow {
+                        space: space(&self.destination),
+                        anchor,
+                        limit: 1,
+                    }),
+            )
+            .await?;
+        let entry = entries.entries.first().ok_or(Error::Invalid(
+            "capture directory placement is no longer visible",
+        ))?;
+        if entry.item.id != root.item_id
+            || !entry.item.alive
+            || entry.item.kind != ItemContentKind::Metadata
+            || !entry
+                .item
+                .types
+                .iter()
+                .any(|t| t == weft_core::items::DIRECTORY_TYPE)
+            || entry.item.file.is_some()
+            || entry.edge.as_ref().map(|e| &e.id) != root.entry_id.as_ref()
+            || entry.edge.as_ref().is_some_and(|e| {
+                !e.alive
+                    || !e.visible
+                    || e.child != root.item_id
+                    || Some(&e.parent) != root.parent_item_id.as_ref()
+            })
+        {
+            return Err(Error::Invalid(
+                "capture directory placement no longer matches its mapping",
+            ));
+        }
+        Ok(())
     }
 
     async fn ready_item(

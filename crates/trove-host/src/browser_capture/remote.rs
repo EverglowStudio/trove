@@ -548,4 +548,543 @@ mod tests {
         assert!(transfer.items[1].ready.is_none());
         assert_eq!(transfer.items[1].mapping.as_ref().unwrap().remote_id, "m1");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_directory_capture_settles_without_single_file_proof_and_keeps_single_file_strict()
+     {
+        use std::collections::HashSet;
+        use tokio::net::UnixListener;
+        use trove_browser_contract::{
+            Capture, CapturedMedia, CapturedPage, ScopedHeaders, VERSION, media_id, unix_ms,
+        };
+        use trove_management::api::ManagementServiceExt;
+        use weft_plugin_host::{Endpoint, Registration};
+        use weft_plugin_sdk::{
+            Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+            PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Server, Target,
+        };
+
+        const FILE_BODY: &[u8] = b"remote single file proof bytes";
+        const CHILD_FILES: &[(&str, &str, &[u8])] = &[
+            ("p1", "page-1.png", b"remote dir child 1"),
+            ("p2", "page-2.png", b"remote dir child 2"),
+            ("p3", "page-3.png", b"remote dir child 3"),
+        ];
+
+        struct RemoteCaptureTestPlugin {
+            id: String,
+            artifact: String,
+            directory: bool,
+        }
+
+        impl Plugin for RemoteCaptureTestPlugin {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    plugin_id: self.id.clone(),
+                    artifact: self.artifact.clone(),
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities: vec!["discover".into(), "read".into()],
+                    ..Default::default()
+                }
+            }
+
+            async fn discover_stream(
+                &self,
+                call: Call,
+                request: DiscoverRequest,
+            ) -> std::result::Result<DiscoveryStream, ConnectError> {
+                let context: serde_json::Value = serde_json::from_slice(&request.context)
+                    .map_err(|_| ConnectError::invalid_argument("invalid context"))?;
+                if !self.directory {
+                    return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                        invocation: Some(call.invocation).into(),
+                        sequence: 1,
+                        r#final: true,
+                        entry: Some(Target {
+                            id: request.target,
+                            display_name: "single.bin".into(),
+                            version: "v1".into(),
+                            directory: false,
+                            size: Some(FILE_BODY.len() as u64),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })])));
+                }
+                if request.target.starts_with("media:") {
+                    let mut frame = DiscoveryFrame {
+                        invocation: Some(call.invocation).into(),
+                        sequence: 1,
+                        r#final: true,
+                        entry: Some(Target {
+                            id: request.target,
+                            display_name: "Remote Work Dir".into(),
+                            version: "dir-v1".into(),
+                            directory: true,
+                            size: None,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    };
+                    if !request.describe_only {
+                        let selected: Option<HashSet<String>> = context["capture"]
+                            .get("selected_asset_ids")
+                            .and_then(|v| v.as_array())
+                            .filter(|arr| !arr.is_empty())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            });
+                        for (cid, name, bytes) in CHILD_FILES {
+                            if selected
+                                .as_ref()
+                                .is_some_and(|wanted| !wanted.contains(*cid))
+                            {
+                                continue;
+                            }
+                            frame.targets.push(Target {
+                                id: format!("child:{cid}"),
+                                display_name: (*name).into(),
+                                version: "v1".into(),
+                                directory: false,
+                                size: Some(bytes.len() as u64),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+                }
+                let cid = request
+                    .target
+                    .strip_prefix("child:")
+                    .ok_or_else(|| ConnectError::not_found("unknown child"))?;
+                let (_, name, bytes) = CHILD_FILES
+                    .iter()
+                    .find(|(id, _, _)| *id == cid)
+                    .ok_or_else(|| ConnectError::not_found("unknown child"))?;
+                Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(Target {
+                        id: request.target,
+                        display_name: (*name).into(),
+                        version: "v1".into(),
+                        directory: false,
+                        size: Some(bytes.len() as u64),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })])))
+            }
+
+            async fn read(
+                &self,
+                call: Call,
+                request: ReadRequest,
+            ) -> std::result::Result<PluginStream, ConnectError> {
+                let data = if !self.directory {
+                    FILE_BODY.to_vec()
+                } else {
+                    let cid = request
+                        .target
+                        .id
+                        .strip_prefix("child:")
+                        .ok_or_else(|| ConnectError::not_found("unknown child"))?;
+                    CHILD_FILES
+                        .iter()
+                        .find(|(id, _, _)| *id == cid)
+                        .ok_or_else(|| ConnectError::not_found("unknown child"))?
+                        .2
+                        .to_vec()
+                };
+                Ok(Box::pin(async_stream::try_stream! {
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence: 1,
+                        offset: 0,
+                        data: data.clone(),
+                        ..Default::default()
+                    };
+                    yield ReadFrame {
+                        invocation: Some(call.invocation).into(),
+                        sequence: 2,
+                        offset: data.len() as u64,
+                        complete: true,
+                        ..Default::default()
+                    };
+                }))
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("tr-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let host = crate::TroveHost::initialize(crate::Config {
+            files: weft_file_host::Config {
+                data_root: dir.path().join("data"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(30),
+                    max_staging_bytes: 16 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+        host.management()
+            .enable_route(api::RouteEnable {
+                node_id: "direct".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let plugin_stop = CancellationToken::new();
+        let mut plugin_tasks = Vec::new();
+        let mut plugin_socks = Vec::new();
+        for (plugin_id, directory) in [("trove.browser", false), ("trove.provider-dir", true)] {
+            let sock = dir.path().join(format!("{plugin_id}.sock"));
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = Server::new(RemoteCaptureTestPlugin {
+                id: plugin_id.into(),
+                artifact: "v1".into(),
+                directory,
+            })
+            .unwrap();
+            plugin_tasks.push(tokio::spawn(server.serve(listener, plugin_stop.clone())));
+            host.management()
+                .register(
+                    Registration {
+                        plugin_id: plugin_id.into(),
+                        artifact: "v1".into(),
+                        endpoint: Endpoint::DevelopmentSocket(sock.clone()),
+                        startup_timeout: Duration::from_secs(5),
+                        shutdown_timeout: Duration::from_secs(2),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            plugin_socks.push(sock);
+        }
+
+        // Serve both platform RPC and ManagementService over one loopback TLS HTTP/2 listener.
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            cert.signing_key.serialize_der().into(),
+        );
+        let cert_der = cert.cert.der().clone();
+        let mut tls_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let router =
+            crate::platform_router(host.files.owner().clone(), false, Arc::new(|_| Ok(())));
+        let router = weft_core::peer::PeerService::new(
+            host.files.owner().clone(),
+            PeerScope {
+                app_id: "trove".into(),
+                workspace_id: "remote-dir-capture".into(),
+            },
+        )
+        .unwrap()
+        .register(router);
+        let router = Arc::new(trove_management::rpc::Rpc::new(
+            host.management().clone(),
+            Arc::new(|_| Ok(())),
+        ))
+        .register(router);
+        let service = weft_core::rpc::configured_service(router);
+        let server_stop = CancellationToken::new();
+        let server_stop_loop = server_stop.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = server_stop_loop.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                let acceptor = acceptor.clone();
+                let svc = service.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        hyper_util::rt::TokioIo::new(tls),
+                        hyper_util::service::TowerToHyperService::new(svc),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let library_token = "synthetic-remote-library-token-at-least-32-bytes";
+        let management_token = "synthetic-remote-management-token-at-least-32-bytes";
+        let client = Client::peer(&format!("https://{addr}"), &cert_pem, library_token).unwrap();
+        let capture_cfg = Config {
+            destination: Destination {
+                workspace_id: "remote-dir-capture".into(),
+                parent_item_id: None,
+                route: api::RouteChoice {
+                    selection: Some(api::route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                },
+                max_file_bytes: 1024 * 1024,
+            },
+            extension_origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        let remote_cfg = RemoteConfig::new(capture_cfg, management_token).unwrap();
+        let (state_tx, _) = watch::channel(Snapshot::default());
+        let remote_stop = CancellationToken::new();
+        let remote = Arc::new(
+            Remote::prepare(
+                client.clone(),
+                &remote_cfg,
+                remote_stop.clone(),
+                state_tx.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let seed_transfer = |capture: &Capture| {
+            let receipt = capture.receipt().unwrap();
+            let id = receipt.capture_id.clone();
+            insert(&state_tx, receipt, &uuid::Uuid::now_v7().to_string());
+            remote.update(&id, |t| {
+                t.remote = Some(RemoteObservation {
+                    stage: RemoteStage::Preparing,
+                    node_id: remote.node.clone(),
+                    service_generation: remote.generation.clone(),
+                    remote_id: None,
+                    mapping: None,
+                    ready: None,
+                    ready_files: Vec::new(),
+                    progress: None,
+                    failure: None,
+                });
+            });
+            id
+        };
+
+        // 1. Remote work directory capture (1 directory root + 3 child files) settles cleanly without ReadyFile.
+        let now = unix_ms().unwrap();
+        let dir_capture = Capture {
+            version: VERSION,
+            capture_id: uuid::Uuid::now_v7().to_string(),
+            provider: "provider-dir".into(),
+            captured_at_ms: now,
+            expires_at_ms: now + 300_000,
+            page: CapturedPage {
+                url: "https://origin-a.invalid/works/dir-10".into(),
+                title: "Remote Gallery".into(),
+                source_key: Some("work-dir-10".into()),
+                headers: None,
+            },
+            media: vec![CapturedMedia {
+                url: "https://origin-a.invalid/works/dir-10".into(),
+                display_name: "Remote Gallery".into(),
+                source_key: Some("work-dir-10".into()),
+                headers: ScopedHeaders {
+                    origin: "https://origin-a.invalid".into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: None,
+            selected_asset_ids: Vec::new(),
+            observed_snapshot: None,
+        };
+        let expected_dir_remote_id = media_id(&dir_capture, &dir_capture.media[0]).unwrap();
+        let dir_id = seed_transfer(&dir_capture);
+        remote.dispatch(dir_capture, &dir_id).await.unwrap();
+
+        let settled_dir = remote.transfer(&dir_id).unwrap();
+        let obs = settled_dir.remote.as_ref().unwrap();
+        assert_eq!(obs.stage, RemoteStage::Settled);
+        assert!(obs.ready.is_none());
+        assert!(obs.ready_files.is_empty());
+        let root_mapping = obs
+            .mapping
+            .as_ref()
+            .expect("verified directory root mapping");
+        assert!(root_mapping.directory);
+        assert_eq!(root_mapping.provider, "trove.provider-dir");
+        assert_eq!(root_mapping.remote_id, expected_dir_remote_id);
+        let dir_job = settled_dir.job.as_ref().unwrap();
+        assert_eq!(
+            (
+                dir_job.state.as_str(),
+                dir_job.targets,
+                dir_job.published_files
+            ),
+            ("completed", 4, 3)
+        );
+        // Re-observing the settled directory capture succeeds and preserves verified mapping.
+        remote.observe(&dir_id).await.unwrap();
+        assert_eq!(
+            remote
+                .transfer(&dir_id)
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .stage,
+            RemoteStage::Settled
+        );
+
+        // 2. Partial-selection directory capture (`selected_asset_ids: ["p2"]`) publishes 1 child inside directory root and settles cleanly.
+        let partial_dir = Capture {
+            version: VERSION,
+            capture_id: uuid::Uuid::now_v7().to_string(),
+            provider: "provider-dir".into(),
+            captured_at_ms: now,
+            expires_at_ms: now + 300_000,
+            page: CapturedPage {
+                url: "https://origin-a.invalid/works/dir-11".into(),
+                title: "Remote Gallery Partial".into(),
+                source_key: Some("work-dir-11".into()),
+                headers: None,
+            },
+            media: vec![CapturedMedia {
+                url: "https://origin-a.invalid/works/dir-11".into(),
+                display_name: "Remote Gallery Partial".into(),
+                source_key: Some("work-dir-11".into()),
+                headers: ScopedHeaders {
+                    origin: "https://origin-a.invalid".into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: None,
+            selected_asset_ids: vec!["p2".into()],
+            observed_snapshot: None,
+        };
+        let partial_id = seed_transfer(&partial_dir);
+        remote.dispatch(partial_dir, &partial_id).await.unwrap();
+        let partial_settled = remote.transfer(&partial_id).unwrap();
+        assert_eq!(
+            partial_settled.remote.as_ref().unwrap().stage,
+            RemoteStage::Settled
+        );
+        assert!(partial_settled.remote.as_ref().unwrap().ready.is_none());
+        assert!(
+            partial_settled
+                .remote
+                .as_ref()
+                .unwrap()
+                .mapping
+                .as_ref()
+                .unwrap()
+                .directory
+        );
+        assert_eq!(
+            (
+                partial_settled.job.as_ref().unwrap().targets,
+                partial_settled.job.as_ref().unwrap().published_files
+            ),
+            (2, 1)
+        );
+
+        // 3. Single-file capture still verifies and returns strict `ReadyFile` proof.
+        let file_capture = Capture {
+            version: VERSION,
+            capture_id: uuid::Uuid::now_v7().to_string(),
+            provider: "browser".into(),
+            captured_at_ms: now,
+            expires_at_ms: now + 300_000,
+            page: CapturedPage {
+                url: "https://origin-a.invalid/page".into(),
+                title: "Single File".into(),
+                source_key: None,
+                headers: None,
+            },
+            media: vec![CapturedMedia {
+                url: "https://origin-a.invalid/single.bin".into(),
+                display_name: "single.bin".into(),
+                source_key: None,
+                headers: ScopedHeaders {
+                    origin: "https://origin-a.invalid".into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: None,
+            selected_asset_ids: Vec::new(),
+            observed_snapshot: None,
+        };
+        let file_id = seed_transfer(&file_capture);
+        remote.dispatch(file_capture, &file_id).await.unwrap();
+        let file_settled = remote.transfer(&file_id).unwrap();
+        let file_obs = file_settled.remote.as_ref().unwrap();
+        assert_eq!(file_obs.stage, RemoteStage::Settled);
+        let ready = file_obs
+            .ready
+            .as_ref()
+            .expect("single-file ReadyFile proof");
+        assert!(!ready.mapping.directory);
+        assert_eq!(ready.verified_bytes, FILE_BODY.len() as u64);
+
+        // 4. Invalid completed job counts (zero published files, or non-directory targets == published_files > 1) fail closed.
+        for (targets, published_files) in [(1, 0), (2, 0), (2, 2)] {
+            let mut bogus = dir_job.clone();
+            bogus.targets = targets;
+            bogus.published_files = published_files;
+            assert!(
+                remote
+                    .verify_completed_item(
+                        &dir_id,
+                        0,
+                        &bogus.command_id,
+                        "trove.provider-dir",
+                        &bogus,
+                    )
+                    .await
+                    .is_err(),
+                "must fail closed for targets={targets}, published_files={published_files}"
+            );
+        }
+
+        remote_stop.cancel();
+        server_stop.cancel();
+        server_task.await.unwrap();
+        host.management()
+            .remove_plugin("trove.browser")
+            .await
+            .unwrap();
+        host.management()
+            .remove_plugin("trove.provider-dir")
+            .await
+            .unwrap();
+        plugin_stop.cancel();
+        for task in plugin_tasks {
+            task.await.unwrap().unwrap();
+        }
+        for sock in plugin_socks {
+            let _ = std::fs::remove_file(sock);
+        }
+        host.close().await.unwrap();
+    }
 }

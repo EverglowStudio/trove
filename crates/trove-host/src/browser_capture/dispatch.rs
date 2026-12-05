@@ -76,7 +76,7 @@ pub(super) fn plan_capture(
         .ok_or(Error::Invalid("capture provider is not registered"))?
         .clone();
 
-    let candidates: Vec<CapturedMedia> = if !capture.media.is_empty() {
+    let candidates: Vec<(Option<usize>, CapturedMedia)> = if !capture.media.is_empty() {
         filter_media_selection(capture, &capture.media)?
     } else if let Some(snapshot) = &capture.observed_snapshot {
         materialize_observed_assets(snapshot, &capture.selected_asset_ids)?
@@ -88,10 +88,17 @@ pub(super) fn plan_capture(
         return Err(Error::Invalid("selected assets matched no media"));
     }
 
+    let preserve_work_selection = capture.provider != "browser"
+        && capture.media.len() == 1
+        && !capture.selected_asset_ids.is_empty();
     let mut planned = Vec::with_capacity(candidates.len());
-    for item in candidates {
+    for (browser_ordinal, item) in candidates {
         let remote_id = media_id(capture, &item).map_err(contract)?;
-        let selected_ids = if capture.selected_asset_ids.is_empty() {
+        let selected_ids = if let Some(ordinal) = browser_ordinal {
+            vec![format!("{remote_id}#ordinal={ordinal}")]
+        } else if preserve_work_selection {
+            capture.selected_asset_ids.clone()
+        } else if capture.selected_asset_ids.is_empty() {
             Vec::new()
         } else if let Some(key) = &item.source_key {
             vec![key.clone()]
@@ -114,12 +121,54 @@ pub(super) fn plan_capture(
     Ok(planned)
 }
 
+fn parse_browser_ordinal_token(token: &str) -> Option<usize> {
+    let digits = token.strip_prefix("#ordinal=")?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
 fn filter_media_selection(
     capture: &Capture,
     media: &[CapturedMedia],
-) -> Result<Vec<CapturedMedia>> {
+) -> Result<Vec<(Option<usize>, CapturedMedia)>> {
     if capture.selected_asset_ids.is_empty() {
-        return Ok(media.to_vec());
+        let preserve_browser_ordinal = capture.provider == "browser" && media.len() > 1;
+        return Ok(media
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(idx, item)| (preserve_browser_ordinal.then_some(idx + 1), item))
+            .collect());
+    }
+    if capture.provider == "browser"
+        && capture
+            .selected_asset_ids
+            .iter()
+            .any(|id| id.starts_with("#ordinal="))
+    {
+        let mut ordinals = Vec::with_capacity(capture.selected_asset_ids.len());
+        for token in &capture.selected_asset_ids {
+            let ordinal = parse_browser_ordinal_token(token)
+                .ok_or(Error::Invalid("invalid browser ordinal selection"))?;
+            ordinals.push(ordinal);
+        }
+        if ordinals.len() != media.len() {
+            return Err(Error::Invalid(
+                "browser ordinal selection count does not match media",
+            ));
+        }
+        return Ok(ordinals
+            .into_iter()
+            .map(Some)
+            .zip(media.iter().cloned())
+            .collect());
+    }
+    // A single-entry non-browser `media:<blake3>` capture can represent a work-level
+    // directory whose child assets are narrowed by `selected_asset_ids` inside the plugin.
+    if capture.provider != "browser" && media.len() == 1 {
+        return Ok(vec![(None, media[0].clone())]);
     }
     let wanted: HashSet<&str> = capture
         .selected_asset_ids
@@ -128,8 +177,10 @@ fn filter_media_selection(
         .collect();
     let mut matched_ids = HashSet::new();
     let mut selected = Vec::new();
-    for item in media {
+    for (original_index, item) in media.iter().enumerate() {
         let computed = media_id(capture, item).map_err(contract)?;
+        let ordinal_id = (capture.provider == "browser")
+            .then(|| format!("{computed}#ordinal={}", original_index + 1));
         let matched = item
             .source_key
             .as_deref()
@@ -138,10 +189,14 @@ fn filter_media_selection(
                 wanted
                     .contains(computed.as_str())
                     .then_some(computed.as_str())
-            });
+            })
+            .or_else(|| ordinal_id.as_deref().filter(|id| wanted.contains(*id)));
         if let Some(id) = matched {
             matched_ids.insert(id.to_owned());
-            selected.push(item.clone());
+            let browser_ordinal = (capture.provider == "browser"
+                && (media.len() > 1 || ordinal_id.as_deref() == Some(id)))
+            .then_some(original_index + 1);
+            selected.push((browser_ordinal, item.clone()));
         }
     }
     if matched_ids.len() != wanted.len() {
@@ -153,7 +208,7 @@ fn filter_media_selection(
 fn materialize_observed_assets(
     snapshot: &ObservedSnapshot,
     selected_asset_ids: &[String],
-) -> Result<Vec<CapturedMedia>> {
+) -> Result<Vec<(Option<usize>, CapturedMedia)>> {
     let wanted: Option<HashSet<&str>> = (!selected_asset_ids.is_empty())
         .then(|| selected_asset_ids.iter().map(String::as_str).collect());
     let mut media = Vec::new();
@@ -167,18 +222,21 @@ fn materialize_observed_assets(
             .map_err(contract)?
             .origin()
             .ascii_serialization();
-        media.push(CapturedMedia {
-            url: asset.url.clone(),
-            display_name: asset
-                .display_name
-                .clone()
-                .unwrap_or_else(|| asset.asset_id.clone()),
-            source_key: Some(asset.asset_id.clone()),
-            headers: ScopedHeaders {
-                origin,
-                values: Vec::new(),
+        media.push((
+            None,
+            CapturedMedia {
+                url: asset.url.clone(),
+                display_name: asset
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| asset.asset_id.clone()),
+                source_key: Some(asset.asset_id.clone()),
+                headers: ScopedHeaders {
+                    origin,
+                    values: Vec::new(),
+                },
             },
-        });
+        ));
     }
     Ok(media)
 }
@@ -202,20 +260,33 @@ fn build_item_capture(
         observed_snapshot: capture.observed_snapshot.clone(),
     };
     // If a large work snapshot pushes the per-item payload over Management's 64 KiB
-    // CapturedFileInput budget, narrow the asset list to this item while preserving
-    // all work-level metadata (author, title, body, published_at, tags, canonical_url).
+    // CapturedFileInput budget, narrow the asset list strictly to the requested
+    // selection (never overwriting `selected_asset_ids` with an unrelated item key),
+    // while preserving all work-level metadata.
     if let Some(snapshot) = &capture.observed_snapshot
         && single
             .encode(now_ms)
             .is_ok_and(|bytes| bytes.len() > 64 * 1024)
-        && let Some(key) = &item.source_key
-        && let Some(matched) = snapshot.assets.iter().find(|asset| &asset.asset_id == key)
     {
-        let mut narrowed = snapshot.clone();
-        narrowed.assets = vec![matched.clone()];
-        single.observed_snapshot = Some(narrowed);
         if !selected_asset_ids.is_empty() {
-            single.selected_asset_ids = vec![key.clone()];
+            let wanted: HashSet<&str> = selected_asset_ids.iter().map(String::as_str).collect();
+            let narrowed_assets: Vec<_> = snapshot
+                .assets
+                .iter()
+                .filter(|asset| wanted.contains(asset.asset_id.as_str()))
+                .cloned()
+                .collect();
+            if narrowed_assets.len() == wanted.len() {
+                let mut narrowed = snapshot.clone();
+                narrowed.assets = narrowed_assets;
+                single.observed_snapshot = Some(narrowed);
+            }
+        } else if let Some(key) = &item.source_key
+            && let Some(matched) = snapshot.assets.iter().find(|asset| &asset.asset_id == key)
+        {
+            let mut narrowed = snapshot.clone();
+            narrowed.assets = vec![matched.clone()];
+            single.observed_snapshot = Some(narrowed);
         }
     }
     Ok(single)
@@ -619,7 +690,130 @@ mod tests {
             let decoded = Capture::parse(&item.capture_bytes, 2_000).unwrap();
             assert_eq!(decoded.media.len(), 1);
             assert_eq!(decoded.page_metadata, capture.page_metadata);
+            assert_eq!(
+                decoded.selected_asset_ids,
+                vec![format!("{}#ordinal={}", item.remote_id, idx + 1)]
+            );
         }
+    }
+
+    #[test]
+    fn multi_media_browser_partial_selection_preserves_original_ordinal() {
+        let mut capture = Capture {
+            version: VERSION,
+            capture_id: "cap-multi-partial-1".into(),
+            provider: "browser".into(),
+            captured_at_ms: 1_000,
+            expires_at_ms: 100_000,
+            page: CapturedPage {
+                url: "https://example.invalid/gallery".into(),
+                title: "Gallery Page".into(),
+                source_key: None,
+                headers: None,
+            },
+            media: vec![
+                media_item(1, None),
+                media_item(2, None),
+                media_item(3, None),
+            ],
+            page_metadata: None,
+            selected_asset_ids: Vec::new(),
+            observed_snapshot: None,
+        };
+        let id0 = media_id(&capture, &capture.media[0]).unwrap();
+        let id1 = media_id(&capture, &capture.media[1]).unwrap();
+        let id2 = media_id(&capture, &capture.media[2]).unwrap();
+
+        // Selecting only the 2nd item (`[2]`) preserves `#ordinal=2`.
+        capture.selected_asset_ids = vec![id1.clone()];
+        let planned = plan_capture(&capture, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].remote_id, id1);
+        assert_eq!(planned[0].display_name, "item-2.jpg");
+        let decoded = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        assert_eq!(decoded.media.len(), 1);
+        assert_eq!(decoded.selected_asset_ids, vec![format!("{id1}#ordinal=2")]);
+
+        // Unordered partial selection of items 3 and 1 keeps original ordinals 1 and 3.
+        capture.selected_asset_ids = vec![id2.clone(), id0.clone()];
+        let planned = plan_capture(&capture, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 2);
+        let decoded0 = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        let decoded1 = Capture::parse(&planned[1].capture_bytes, 2_000).unwrap();
+        assert_eq!(
+            decoded0.selected_asset_ids,
+            vec![format!("{id0}#ordinal=1")]
+        );
+        assert_eq!(
+            decoded1.selected_asset_ids,
+            vec![format!("{id2}#ordinal=3")]
+        );
+
+        // Pre-tagged `#ordinal=2` selection also resolves cleanly to item 2.
+        capture.selected_asset_ids = vec![format!("{id1}#ordinal=2")];
+        let planned = plan_capture(&capture, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 1);
+        let decoded = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        assert_eq!(decoded.selected_asset_ids, vec![format!("{id1}#ordinal=2")]);
+
+        // Wrong ordinal or unknown selection fails closed.
+        capture.selected_asset_ids = vec![format!("{id1}#ordinal=3")];
+        assert!(plan_capture(&capture, &plugins(), 2_000).is_err());
+        capture.selected_asset_ids = vec!["media:missing".into()];
+        assert!(plan_capture(&capture, &plugins(), 2_000).is_err());
+
+        // Single-media browser capture does not invent an ordinal suffix when selection is empty.
+        let single = Capture {
+            media: vec![media_item(1, None)],
+            selected_asset_ids: Vec::new(),
+            ..capture
+        };
+        let planned = plan_capture(&single, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 1);
+        let decoded = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        assert!(decoded.selected_asset_ids.is_empty());
+    }
+
+    #[test]
+    fn single_entry_site_work_capture_preserves_child_selected_asset_ids() {
+        let capture = Capture {
+            version: VERSION,
+            capture_id: "cap-work-dir-1".into(),
+            provider: "site-alpha".into(),
+            captured_at_ms: 1_000,
+            expires_at_ms: 100_000,
+            page: CapturedPage {
+                url: "https://origin-a.invalid/works/42".into(),
+                title: "Gallery Work 42".into(),
+                source_key: Some("work-42".into()),
+                headers: None,
+            },
+            media: vec![CapturedMedia {
+                url: "https://origin-a.invalid/works/42".into(),
+                display_name: "Gallery Work 42".into(),
+                source_key: Some("work-42".into()),
+                headers: ScopedHeaders {
+                    origin: "https://origin-a.invalid".into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: Some(CapturedPageMetadata {
+                title: Some("Gallery Work 42".into()),
+                ..Default::default()
+            }),
+            selected_asset_ids: vec!["p2".into(), "p3".into()],
+            observed_snapshot: None,
+        };
+        let planned = plan_capture(&capture, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].plugin_id, "trove.site-alpha");
+        assert_eq!(
+            planned[0].remote_id,
+            media_id(&capture, &capture.media[0]).unwrap()
+        );
+        let decoded = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        assert_eq!(decoded.media.len(), 1);
+        assert_eq!(decoded.selected_asset_ids, vec!["p2", "p3"]);
     }
 
     #[test]
@@ -714,5 +908,163 @@ mod tests {
         let mut unregistered = capture;
         unregistered.provider = "unregistered-site".into();
         assert!(plan_capture(&unregistered, &plugins(), 2_000).is_err());
+    }
+
+    #[test]
+    fn browser_capture_preserves_explicit_popup_ordinals_on_prefiltered_subset() {
+        let item_a = media_item(1, None);
+        let item_c = media_item(3, None);
+        let mut capture = Capture {
+            version: VERSION,
+            capture_id: "cap-popup-subset-1".into(),
+            provider: "browser".into(),
+            captured_at_ms: 1_000,
+            expires_at_ms: 100_000,
+            page: CapturedPage {
+                url: "https://example.invalid/gallery".into(),
+                title: "Gallery Page".into(),
+                source_key: None,
+                headers: None,
+            },
+            media: vec![item_a.clone(), item_c.clone()],
+            page_metadata: None,
+            selected_asset_ids: vec!["#ordinal=1".into(), "#ordinal=3".into()],
+            observed_snapshot: None,
+        };
+        let id_a = media_id(&capture, &item_a).unwrap();
+        let id_c = media_id(&capture, &item_c).unwrap();
+
+        // Pre-filtered [A, C] with ["#ordinal=1", "#ordinal=3"] gives C `#ordinal=3` (not `#ordinal=2`).
+        let planned = plan_capture(&capture, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 2);
+        let decoded_a = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        let decoded_c = Capture::parse(&planned[1].capture_bytes, 2_000).unwrap();
+        assert_eq!(
+            decoded_a.selected_asset_ids,
+            vec![format!("{id_a}#ordinal=1")]
+        );
+        assert_eq!(
+            decoded_c.selected_asset_ids,
+            vec![format!("{id_c}#ordinal=3")]
+        );
+
+        // Pre-filtered single item [C] with ["#ordinal=3"] still preserves `#ordinal=3`.
+        let single_c = Capture {
+            media: vec![item_c.clone()],
+            selected_asset_ids: vec!["#ordinal=3".into()],
+            ..capture.clone()
+        };
+        let planned_c = plan_capture(&single_c, &plugins(), 2_000).unwrap();
+        assert_eq!(planned_c.len(), 1);
+        let decoded_single = Capture::parse(&planned_c[0].capture_bytes, 2_000).unwrap();
+        assert_eq!(
+            decoded_single.selected_asset_ids,
+            vec![format!("{id_c}#ordinal=3")]
+        );
+
+        // Malformed, zero, leading-zero, count-mismatched, or mixed ordinal tokens fail closed.
+        for bad_ids in [
+            vec!["#ordinal=0".into(), "#ordinal=3".into()],
+            vec!["#ordinal=01".into(), "#ordinal=3".into()],
+            vec!["#ordinal=abc".into(), "#ordinal=3".into()],
+            vec!["#ordinal=".into(), "#ordinal=3".into()],
+            vec!["#ordinal=1".into()],
+            vec!["#ordinal=1".into(), id_c.clone()],
+        ] {
+            capture.selected_asset_ids = bad_ids;
+            assert!(plan_capture(&capture, &plugins(), 2_000).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_work_snapshot_preserves_selected_child_ids_without_substituting_media_key() {
+        let mut assets = Vec::new();
+        for idx in 1..=120 {
+            assets.push(ObservedAsset {
+                asset_id: format!("p{idx}"),
+                kind: ObservedAssetKind::Image,
+                url: format!(
+                    "https://cdn.invalid/works/big-work/page-{idx:03}-{}.png",
+                    "x".repeat(520)
+                ),
+                display_name: Some(format!("page-{idx:03}.png")),
+                mime_type: Some("image/png".into()),
+                width: Some(1200),
+                height: Some(1600),
+                duration_ms: None,
+                bitrate_bps: None,
+                size_bytes: None,
+                index: Some(idx - 1),
+            });
+        }
+        let snapshot = ObservedSnapshot {
+            schema: "work_snapshot_v1".into(),
+            work_id: "work-oversized".into(),
+            canonical_url: "https://origin-a.invalid/works/oversized".into(),
+            author: None,
+            title: Some("Oversized Multi-Page Work".into()),
+            body: None,
+            published_at: None,
+            tags: vec!["gallery".into()],
+            assets,
+        };
+        let capture = Capture {
+            version: VERSION,
+            capture_id: "cap-oversized-work-1".into(),
+            provider: "site-alpha".into(),
+            captured_at_ms: 1_000,
+            expires_at_ms: 100_000,
+            page: CapturedPage {
+                url: "https://origin-a.invalid/works/oversized".into(),
+                title: "Oversized Multi-Page Work".into(),
+                source_key: Some("work-oversized".into()),
+                headers: None,
+            },
+            // Media item's source_key is `p1`, while user explicitly selected child IDs `p2` and `p3`.
+            media: vec![CapturedMedia {
+                url: "https://cdn.invalid/works/big-work/page-001.png".into(),
+                display_name: "page-001.png".into(),
+                source_key: Some("p1".into()),
+                headers: ScopedHeaders {
+                    origin: "https://cdn.invalid".into(),
+                    values: Vec::new(),
+                },
+            }],
+            page_metadata: None,
+            selected_asset_ids: vec!["p2".into(), "p3".into()],
+            observed_snapshot: Some(snapshot.clone()),
+        };
+        assert!(
+            capture.encode(2_000).unwrap().len() > 64 * 1024,
+            "fixture must exceed 64 KiB before narrowing"
+        );
+
+        let planned = plan_capture(&capture, &plugins(), 2_000).unwrap();
+        assert_eq!(planned.len(), 1);
+        let decoded = Capture::parse(&planned[0].capture_bytes, 2_000).unwrap();
+        assert_eq!(decoded.selected_asset_ids, vec!["p2", "p3"]);
+        let narrowed_ids: Vec<&str> = decoded
+            .observed_snapshot
+            .as_ref()
+            .unwrap()
+            .assets
+            .iter()
+            .map(|a| a.asset_id.as_str())
+            .collect();
+        assert_eq!(narrowed_ids, vec!["p2", "p3"]);
+
+        // If the narrowed snapshot for `["p2", "p3"]` STILL exceeds 64 KiB, fail closed without substituting `p1`.
+        let mut still_oversized = capture;
+        let snap = still_oversized.observed_snapshot.as_mut().unwrap();
+        snap.assets[1].url = format!("https://cdn.invalid/{}.png", "y".repeat(15_000));
+        snap.assets[2].url = format!("https://cdn.invalid/{}.png", "z".repeat(15_000));
+        snap.body = Some("b".repeat(15_000));
+        still_oversized.page.title = "t".repeat(1024);
+        still_oversized.page_metadata = Some(CapturedPageMetadata {
+            summary: Some("s".repeat(16_000)),
+            ..Default::default()
+        });
+        still_oversized.media[0].url = format!("https://cdn.invalid/{}.png", "m".repeat(10_000));
+        assert!(plan_capture(&still_oversized, &plugins(), 2_000).is_err());
     }
 }

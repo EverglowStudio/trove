@@ -53,7 +53,11 @@ impl ManagementStore {
                     return Err(Error::Conflict);
                 }
                 JobRecord::Full(job) if job.published_files > 0 => {
-                    Some(publication(&tx, &job).await?)
+                    match publication(&tx, &job).await? {
+                        PublicationFreeze::StillRunning => return Ok(None),
+                        PublicationFreeze::DirectorySettled => None,
+                        PublicationFreeze::SingleFile(receipt) => Some(receipt),
+                    }
                 }
                 JobRecord::Full(job)
                     if job.state.is_terminal() || job.state == JobState::Paused =>
@@ -209,16 +213,40 @@ async fn save_binding(
     Ok(())
 }
 
+enum PublicationFreeze {
+    StillRunning,
+    DirectorySettled,
+    SingleFile(FileReceipt),
+}
+
 async fn publication(
     db: &impl ConnectionTrait,
     job: &weft_ingest::JobSnapshot,
-) -> Result<FileReceipt> {
+) -> Result<PublicationFreeze> {
     let key = &job.request.key;
-    if job.attempt != 1 || job.targets != 1 || job.published_files != 1 {
+    if job.attempt != 1 {
         return Err(Error::Conflict);
     }
     let root = job.root_target.as_deref().ok_or(Error::Schema)?;
     let target = JobStore::target_connection(db, key, root).await?;
+    if target.source.directory {
+        // Work-level directory captures expand child files under a directory root.
+        // Wait for settlement before releasing job details; single-file writeback
+        // receipts apply only to single-file root publications.
+        if !job.state.is_terminal() && job.state != JobState::Paused {
+            return Ok(PublicationFreeze::StillRunning);
+        }
+        let published = target.publication.ok_or(Error::Schema)?;
+        if published.object.reference.publication_scope != job.request.publication_scope
+            || published.object.file.is_some()
+        {
+            return Err(Error::Schema);
+        }
+        return Ok(PublicationFreeze::DirectorySettled);
+    }
+    if job.targets != 1 || job.published_files != 1 {
+        return Err(Error::Conflict);
+    }
     let published = target.publication.ok_or(Error::Schema)?;
     let object = published.object;
     let file = object.file.ok_or(Error::Schema)?;
@@ -227,7 +255,7 @@ async fn publication(
     {
         return Err(Error::Schema);
     }
-    Ok(FileReceipt {
+    Ok(PublicationFreeze::SingleFile(FileReceipt {
         // An unchanged publication can lack an Item mutation. Its Job still has
         // a distinct command and its target retains the original object version.
         operation_id: published
@@ -237,5 +265,5 @@ async fn publication(
         canonical_item_id: object.item_id,
         file,
         catalog_revision: object.revision,
-    })
+    }))
 }
