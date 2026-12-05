@@ -44,6 +44,7 @@ async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
         let revoked = permit.cancellation();
         let control = execution::Control {
             download_admission: None,
+            scratch_admission: None,
             wait_for_capacity: false,
             progress: super::super::progress::ProgressState::new(
                 &weft_ingest::JobKey {
@@ -97,6 +98,7 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
     let revoked = permit.cancellation();
     let control = execution::Control {
         download_admission: None,
+        scratch_admission: None,
         wait_for_capacity: false,
         progress: super::super::progress::ProgressState::new(
             &weft_ingest::JobKey {
@@ -138,6 +140,7 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
 async fn explicit_cancel_keeps_its_existing_priority() {
     let control = execution::Control {
         download_admission: None,
+        scratch_admission: None,
         wait_for_capacity: false,
         progress: super::super::progress::ProgressState::new(
             &weft_ingest::JobKey {

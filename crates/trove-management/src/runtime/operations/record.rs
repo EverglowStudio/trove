@@ -99,13 +99,41 @@ pub(super) fn project(
         entry.job_id = uuid("job_id");
         entry.subscription_id = uuid("subscription_id");
         entry.error_id = uuid("error_id");
-        if entry.job_id.is_some() || entry.subscription_id.is_some() {
+        if entry.job_id.is_some()
+            || entry.subscription_id.is_some()
+            || entry.diagnostic_label.is_some()
+        {
             entry.provider_id = fields
                 .get("provider_id")
                 .and_then(Value::as_str)
                 .filter(|id| store::node_id(id).is_ok())
                 .map(str::to_owned);
         }
+        // Only a canonical 64-hex target digest may cross the log boundary;
+        // filenames, paths, and URLs are always discarded.
+        entry.target_key = fields
+            .get("target_key")
+            .and_then(Value::as_str)
+            .filter(|value| crate::runtime::valid_target_key(value))
+            .map(str::to_owned);
+        entry.stage_state = fields
+            .get("stage_state")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "active"
+                        | "running"
+                        | "reused"
+                        | "completed"
+                        | "finished"
+                        | "failed"
+                        | "cancelled"
+                        | "paused"
+                        | "queued"
+                )
+            })
+            .map(str::to_owned);
         let number = |field: &str| i32::try_from(fields.get(field)?.as_i64()?).ok();
         entry.error_code = number("error_code")
             .and_then(TaskErrorCode::from_i32)
@@ -116,6 +144,7 @@ pub(super) fn project(
     }
     if component == "management" || component == "file_io" {
         entry.received_bytes = fields.get("received_bytes").and_then(Value::as_u64);
+        entry.duration_ms = fields.get("duration_ms").and_then(Value::as_u64);
     }
     Ok(entry)
 }

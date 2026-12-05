@@ -48,6 +48,8 @@ pub mod rpc;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
+pub mod scratch;
+#[cfg(unix)]
 pub mod session;
 #[cfg(unix)]
 mod store;
@@ -59,7 +61,8 @@ pub use query::{PageMetadataQuery, PageMetadataReceipt};
 pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::{
-    CaptureWritebackPage, Execution, JobProgressStream, Management, provider_views_from_plugins,
+    CaptureWritebackPage, Execution, JobProgressStream, Management, PluginCacheSnapshot,
+    PluginHealth, PluginObserver, provider_views_from_plugins,
 };
 #[cfg(unix)]
 pub use store::ManagementStore;

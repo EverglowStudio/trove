@@ -386,6 +386,28 @@ enum JobCommand {
         after: String,
         #[arg(long, default_value_t = 64)]
         limit: u32,
+        #[arg(
+            long,
+            value_name = "pending|queued|running|paused|completed|cancelled|failed"
+        )]
+        state: Option<String>,
+        #[arg(long, value_name = "PROVIDER_ID")]
+        provider: Option<String>,
+    },
+    #[command(about = "按过滤条件分页查看作业目标明细（至多 128 条）")]
+    Targets {
+        command_id: String,
+        #[arg(
+            long,
+            default_value = "all",
+            value_parser = operations::job_target_filter,
+            value_name = "active|failed|all"
+        )]
+        filter: JobTargetFilter,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(0..=128))]
+        limit: u32,
+        #[arg(long, default_value = "")]
+        after: String,
     },
     Mappings {
         command_id: String,
@@ -479,6 +501,8 @@ enum LogCommand {
         filters: operations::LogArgs,
         #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(0..=128))]
         limit: u32,
+        #[arg(long, help = "返回最近 limit 条匹配日志（时间升序）；不可与 --after 同时使用")]
+        tail: bool,
     },
     #[command(about = "跟随符合条件的宿主日志，每行输出一个 JSON 事件，Ctrl-C 结束")]
     Tail(operations::LogArgs),
@@ -744,7 +768,13 @@ where
         }};
     }
     match command {
-        Command::StatusDigest(args) => call!(get_status_digest, args.into()),
+        Command::StatusDigest(args) => {
+            if args.active {
+                operations::active_digest(&client, args, workspace).await
+            } else {
+                call!(get_status_digest, args.into())
+            }
+        }
         Command::Subscription(command) => subscriptions::run(&client, command, workspace).await,
         Command::RecentlyDeleted(command) => {
             recently_deleted::run(&client, command, workspace).await
@@ -775,7 +805,11 @@ where
                     .map_err(|_| Failure::Local("账号清单回执无效"))?;
             output(&result)
         }
-        Command::Logs(LogCommand::Query { filters, limit }) => {
+        Command::Logs(LogCommand::Query {
+            filters,
+            limit,
+            tail,
+        }) => {
             let (filter, after) = filters.into_filter_and_cursor();
             call!(
                 query_logs,
@@ -783,6 +817,7 @@ where
                     filter: Some(filter).into(),
                     after,
                     limit,
+                    tail,
                     ..Default::default()
                 }
             )
@@ -1212,11 +1247,33 @@ where
                 ..Default::default()
             }
         ),
-        Command::Job(JobCommand::List { after, limit }) => call!(
+        Command::Job(JobCommand::List {
+            after,
+            limit,
+            state,
+            provider,
+        }) => call!(
             list_jobs,
             JobPage {
                 after,
                 limit,
+                state,
+                provider_id: provider,
+                ..Default::default()
+            }
+        ),
+        Command::Job(JobCommand::Targets {
+            command_id,
+            filter,
+            limit,
+            after,
+        }) => call!(
+            list_job_targets,
+            ListJobTargetsRequest {
+                command_id,
+                after_target_key: after,
+                limit,
+                filter: filter.into(),
                 ..Default::default()
             }
         ),

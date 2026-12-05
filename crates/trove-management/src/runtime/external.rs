@@ -45,9 +45,11 @@ pub(super) struct ExternalAdmission {
 struct Worker {
     platform: Arc<Store>,
     download_admission: Option<DownloadAdmission>,
+    scratch_admission: Option<Arc<ScratchAdmission>>,
     store: ManagementStore,
     ingest: Arc<IngestRuntime>,
     plugins: RegisteredPlugins,
+    registry: PluginRegistry,
     routes: Option<Arc<RouteRuntime>>,
     cancel: CancellationToken,
 }
@@ -120,9 +122,11 @@ impl Management {
         let worker = Worker {
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
+            scratch_admission: self.scratch_admission.clone(),
             store: self.store.clone(),
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
+            registry: self.registry.clone(),
             routes: self.routes.clone(),
             cancel: cancel.clone(),
         };
@@ -552,12 +556,9 @@ impl Worker {
             return Err(Error::Closed);
         }
         let handle = self
-            .plugins
-            .lock()
-            .await
-            .get(provider)
-            .map(|plugin| plugin.handle.clone())
-            .ok_or(Error::NotFound)?;
+            .registry
+            .ensure_healthy_plugin(provider, self.store.now_ms())
+            .await?;
         let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;
         super::operations::bind_operation_provider(&handle.manifest().plugin_id);
         let pending = Client::attach(handle, &attempt, Duration::from_secs(30));

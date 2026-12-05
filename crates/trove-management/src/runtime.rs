@@ -8,11 +8,13 @@ mod dispatch;
 pub(crate) mod execution;
 mod external;
 pub(crate) mod operations;
+mod plugins;
 mod processing;
 mod progress;
 #[path = "placement/release/admission.rs"]
 mod release_admission;
 pub mod subscription_pull;
+pub use plugins::{PluginCacheSnapshot, PluginHealth, PluginObserver};
 pub use progress::JobProgressStream;
 
 use crate::{
@@ -175,14 +177,8 @@ fn storage_exhausted(error: &Error) -> bool {
         if reason.code == weft_core::ErrorCode::ResourceExhausted)
 }
 
-type RegisteredPlugins = Arc<tokio::sync::Mutex<BTreeMap<String, RegisteredPlugin>>>;
-#[derive(Clone)]
-struct RegisteredPlugin {
-    handle: PluginHandle,
-    browser_credentials: Option<ValidatedDeclaration>,
-    capture_account_policy: Option<Arc<capture::CaptureAccountPolicy>>,
-    metadata: ProviderManifestMetadata,
-}
+use plugins::{PluginRegistry, RegisteredPlugin, RegisteredPlugins, RestartSpec};
+use crate::scratch::{ScratchAdmission, ScratchWaitError};
 
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; host then closes Host/routes/files/DB
@@ -199,12 +195,14 @@ pub struct Management {
     admitted: tokio::sync::watch::Sender<()>,
     scheduler: Mutex<Option<(String, Completion<()>)>>,
     download_admission: Option<DownloadAdmission>,
+    scratch_admission: Option<Arc<ScratchAdmission>>,
     pub(crate) platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
     host: Arc<Host>,
     pub(crate) routes: Option<Arc<RouteRuntime>>,
     pub(crate) logging: Arc<Logging>,
     plugins: RegisteredPlugins,
+    registry: PluginRegistry,
     pub(crate) diagnostics: crate::error::ProviderDiagnostics,
     pub(crate) admission: Mutex<Admission>,
     pub(crate) stop: CancellationToken,
@@ -221,7 +219,7 @@ impl Management {
         routes: Option<Arc<RouteRuntime>>,
         logging: Arc<Logging>,
     ) -> Arc<Self> {
-        Self::new_with_download_admission(store, platform, ingest, host, routes, logging, None)
+        Self::new_with_admissions(store, platform, ingest, host, routes, logging, None, None)
     }
 
     pub fn scheduler_running(&self) -> bool {
@@ -249,7 +247,101 @@ impl Management {
         logging: Arc<Logging>,
         download_admission: Option<DownloadAdmission>,
     ) -> Arc<Self> {
+        Self::new_with_admissions(
+            store,
+            platform,
+            ingest,
+            host,
+            routes,
+            logging,
+            download_admission,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_admissions(
+        store: ManagementStore,
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+        host: Arc<Host>,
+        routes: Option<Arc<RouteRuntime>>,
+        logging: Arc<Logging>,
+        download_admission: Option<DownloadAdmission>,
+        scratch_admission: Option<Arc<ScratchAdmission>>,
+    ) -> Arc<Self> {
+        let stop = CancellationToken::new();
+        let diagnostics = crate::error::ProviderDiagnostics::default();
+        let registry =
+            PluginRegistry::new(host.clone(), logging.clone(), diagnostics.clone(), stop.clone());
+        Self::build(
+            store,
+            platform,
+            ingest,
+            host,
+            routes,
+            logging,
+            download_admission,
+            scratch_admission,
+            diagnostics,
+            registry,
+            stop,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_plugin_observer(
+        store: ManagementStore,
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+        host: Arc<Host>,
+        routes: Option<Arc<RouteRuntime>>,
+        logging: Arc<Logging>,
+        download_admission: Option<DownloadAdmission>,
+        scratch_admission: Option<Arc<ScratchAdmission>>,
+        observer: Arc<dyn PluginObserver>,
+    ) -> Arc<Self> {
+        let stop = CancellationToken::new();
+        let diagnostics = crate::error::ProviderDiagnostics::default();
+        let registry = PluginRegistry::with_observer(
+            host.clone(),
+            observer,
+            logging.clone(),
+            diagnostics.clone(),
+            stop.clone(),
+        );
+        Self::build(
+            store,
+            platform,
+            ingest,
+            host,
+            routes,
+            logging,
+            download_admission,
+            scratch_admission,
+            diagnostics,
+            registry,
+            stop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        store: ManagementStore,
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+        host: Arc<Host>,
+        routes: Option<Arc<RouteRuntime>>,
+        logging: Arc<Logging>,
+        download_admission: Option<DownloadAdmission>,
+        scratch_admission: Option<Arc<ScratchAdmission>>,
+        diagnostics: crate::error::ProviderDiagnostics,
+        registry: PluginRegistry,
+        stop: CancellationToken,
+    ) -> Arc<Self> {
         let (dispatcher, receiver) = tokio::sync::mpsc::channel(128);
+        let plugins = registry.plugins.clone();
         let this = Arc::new(Self {
             store,
             dispatcher,
@@ -263,19 +355,21 @@ impl Management {
             processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
             download_admission,
+            scratch_admission,
             ingest,
             host,
             routes,
             logging,
-            plugins: Default::default(),
-            diagnostics: Default::default(),
+            plugins,
+            registry,
+            diagnostics,
             admission: Mutex::new(Admission {
                 closed: false,
                 retentions: Default::default(),
                 external: Default::default(),
                 executions: BTreeMap::new(),
             }),
-            stop: CancellationToken::new(),
+            stop,
             first_failure: Default::default(),
             browser_credential_states: Mutex::new(None),
         });
@@ -299,6 +393,7 @@ impl Management {
         }
         let (browser_credentials, capture_account_policy) =
             validate_declaration(declaration, &registration.plugin_id, &registration.artifact)?;
+        let restart_spec = RestartSpec::from_registration(&registration);
         let mut plugins = self.plugins.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -326,21 +421,25 @@ impl Management {
             let _ = self.host.remove(&plugin.manifest().plugin_id).await;
             return Err(Error::Conflict);
         }
-        let result = plugin_wire(&plugin);
+        let plugin_id = plugin.manifest().plugin_id.clone();
         self.diagnostics
-            .register(&result.plugin_id, metadata.diagnostics.clone());
-        plugins.insert(
-            result.plugin_id.clone(),
-            RegisteredPlugin {
-                handle: plugin,
-                browser_credentials,
-                capture_account_policy,
-                metadata,
-            },
-        );
+            .register(&plugin_id, metadata.diagnostics.clone());
+        let registered = RegisteredPlugin {
+            handle: plugin,
+            restart_spec,
+            restart_count: 0,
+            recent_restarts_ms: Default::default(),
+            last_failure_label: None,
+            detached_from_host: false,
+            browser_credentials,
+            capture_account_policy,
+            metadata,
+        };
+        let result = self.registry.wire(&registered);
+        plugins.insert(plugin_id.clone(), registered);
         drop(plugins);
-        if let Err(error) = self.activate_plugin(&result.plugin_id).await {
-            return Error::combine(Err(error), self.remove_plugin(&result.plugin_id).await);
+        if let Err(error) = self.activate_plugin(&plugin_id).await {
+            return Error::combine(Err(error), self.remove_plugin(&plugin_id).await);
         }
         Ok(result)
     }
@@ -384,6 +483,11 @@ impl Management {
             id.clone(),
             RegisteredPlugin {
                 handle: plugin,
+                restart_spec: None,
+                restart_count: 0,
+                recent_restarts_ms: Default::default(),
+                last_failure_label: None,
+                detached_from_host: false,
                 browser_credentials,
                 capture_account_policy,
                 metadata,
@@ -405,19 +509,20 @@ impl Management {
     }
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
         let mut plugins = self.plugins.lock().await;
-        if !plugins.contains_key(id) {
+        let Some(existing) = plugins.get(id) else {
             return Err(Error::NotFound);
-        }
-        let result = self.host.remove(id).await;
+        };
+        let result = if existing.detached_from_host {
+            Ok(())
+        } else {
+            self.host.remove(id).await.map(|_| ()).map_err(Error::from)
+        };
         plugins.remove(id);
         self.diagnostics.unregister(id);
         drop(plugins);
         // Removal changed the registry even when the original host close failed.
         // Wake its consumers after releasing registration, retaining both failures.
-        Error::combine(
-            result.map(|_| ()).map_err(Error::from),
-            self.store.notify_storage_changed().await,
-        )
+        Error::combine(result, self.store.notify_storage_changed().await)
     }
     pub async fn provider_views(&self) -> Vec<ProviderViewSpec> {
         self.plugins
@@ -428,24 +533,17 @@ impl Management {
             .collect()
     }
     pub async fn plugins(&self) -> Plugins {
-        Plugins {
-            plugins: self
-                .plugins
-                .lock()
-                .await
-                .values()
-                .map(|plugin| plugin_wire(&plugin.handle))
-                .collect(),
-            ..Default::default()
-        }
+        self.registry.list().await
     }
     pub(crate) async fn plugin(&self, id: &str) -> Result<PluginHandle> {
-        self.plugins
-            .lock()
+        self.ensure_healthy_plugin(id).await
+    }
+    /// Look up a registered plugin, auto-respawning it within its rolling budget
+    /// if it stopped due to a non-protocol failure.
+    pub async fn ensure_healthy_plugin(&self, id: &str) -> Result<PluginHandle> {
+        self.registry
+            .ensure_healthy_plugin(id, self.store.now_ms())
             .await
-            .get(id)
-            .map(|plugin| plugin.handle.clone())
-            .ok_or(Error::NotFound)
     }
     pub async fn submit(&self, input: Submit) -> Result<Job> {
         let (reply, response) = tokio::sync::oneshot::channel();
@@ -468,17 +566,33 @@ impl Management {
     pub async fn pause(&self, id: &str) -> Result<Job> {
         let binding = self.store.binding(id).await?;
         let record = self.ingest.pause_by_user(&binding.request.key).await?;
-        job_wire(&binding, &record)
+        let transfer = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await
+            .ok()
+            .map(|(_, transfer)| transfer);
+        job_wire(&binding, &record, transfer.as_ref())
     }
 
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         let binding = self.store.binding(command_id).await?;
-        let snapshot = self.ingest.jobs().query(&binding.request.key).await?;
-        self.job_receipt(&binding, &snapshot).await
+        let (snapshot, transfer) = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await?;
+        self.job_receipt(&binding, &snapshot, Some(&transfer)).await
     }
 
-    async fn job_receipt(&self, binding: &Binding, snapshot: &JobRecord) -> Result<Job> {
-        let mut value = job_wire(binding, snapshot)?;
+    async fn job_receipt(
+        &self,
+        binding: &Binding,
+        snapshot: &JobRecord,
+        transfer: Option<&weft_ingest::jobs::JobTransfer>,
+    ) -> Result<Job> {
+        let mut value = job_wire(binding, snapshot, transfer)?;
         if let Some(failure) = value.failure.as_option_mut()
             && let Some(label) = self
                 .store
@@ -503,23 +617,70 @@ impl Management {
         if !page.after.is_empty() {
             store::uuid(&page.after)?;
         }
-        let ids = self.store.binding_ids(&page.after, page.limit).await?;
-        let next = if ids.len() == page.limit as usize {
-            ids.last().cloned().unwrap_or_default()
+        let state_filter = match page.state.as_deref() {
+            None | Some("") => None,
+            Some("pending" | "queued") => Some("pending"),
+            Some("running") => Some("running"),
+            Some("paused") => Some("paused"),
+            Some("completed") => Some("completed"),
+            Some("cancelled") => Some("cancelled"),
+            Some("failed") => Some("failed"),
+            Some(_) => return Err(Error::Invalid("invalid job state filter")),
+        };
+        let provider_filter = match page.provider_id.as_deref() {
+            None | Some("") => None,
+            Some(provider) => {
+                store::node_id(provider)?;
+                Some(provider)
+            }
+        };
+        let (ids, next) = if state_filter.is_some() || provider_filter.is_some() {
+            let (ids, has_more) = self
+                .store
+                .filtered_binding_ids(&page.after, page.limit, state_filter, provider_filter)
+                .await?;
+            let next = if has_more {
+                ids.last().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (ids, next)
         } else {
-            String::new()
+            let ids = self.store.binding_ids(&page.after, page.limit).await?;
+            let next = if ids.len() == page.limit as usize {
+                ids.last().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (ids, next)
         };
         let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
             let binding = self.store.binding(&id).await?;
-            let record = match self.ingest.jobs().query(&binding.request.key).await {
-                Ok(record) => record,
+            let (record, transfer) = match self
+                .ingest
+                .jobs()
+                .query_with_transfer(&binding.request.key)
+                .await
+            {
+                Ok(pair) => pair,
                 // Persisted intent may precede weft-ingest submission. Advance the
                 // intent cursor without inventing a job or a successful result.
                 Err(weft_ingest::jobs::JobError::NotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            jobs.push(self.job_receipt(&binding, &record).await?);
+            let receipt = self.job_receipt(&binding, &record, Some(&transfer)).await?;
+            if let Some(expected_state) = state_filter
+                && receipt.state != expected_state
+            {
+                continue;
+            }
+            if let Some(expected_provider) = provider_filter
+                && receipt.provider_id != expected_provider
+            {
+                continue;
+            }
+            jobs.push(receipt);
         }
         Ok(Jobs {
             jobs,
@@ -527,19 +688,43 @@ impl Management {
             ..Default::default()
         })
     }
+    /// Bounded, server-filtered per-target inspection for one validated Management job.
+    pub async fn job_targets(
+        &self,
+        request: ListJobTargetsRequest,
+    ) -> Result<ListJobTargetsResponse> {
+        let binding = self.store.binding(&request.command_id).await?;
+        validate_target_cursor(&request.after_target_key)?;
+        let limit = match request.limit {
+            0 => 50,
+            1..=store::MAX_PAGE => request.limit,
+            _ => return Err(Error::Invalid("page limit exceeds 128")),
+        };
+        let filter = request
+            .filter
+            .as_known()
+            .ok_or(Error::Invalid("invalid job target filter"))?;
+        let (targets, next_target_key) = self
+            .store
+            .job_targets(
+                &binding.request.key,
+                &request.after_target_key,
+                limit,
+                filter,
+                self.store.has_catalog(),
+            )
+            .await?;
+        Ok(ListJobTargetsResponse {
+            targets,
+            next_target_key,
+            ..Default::default()
+        })
+    }
     /// The mapping is the weft-ingest transaction's durable result, not a second catalog
     /// populated after a successful-looking provider response.
     pub async fn mappings(&self, page: MappingPage) -> Result<Mappings> {
         let binding = self.store.binding(&page.command_id).await?;
-        if !page.after.is_empty()
-            && (page.after.len() != 64
-                || !page
-                    .after
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
-        {
-            return Err(Error::Invalid("invalid target cursor"));
-        }
+        validate_target_cursor(&page.after)?;
         let targets = self
             .ingest
             .jobs()
@@ -757,16 +942,18 @@ fn validate_declaration(
         }
     }
 }
-fn plugin_wire(plugin: &PluginHandle) -> Plugin {
-    let m = plugin.manifest();
-    Plugin {
-        plugin_id: m.plugin_id.clone(),
-        artifact: m.artifact.clone(),
-        instance_id: m.instance_id.clone(),
-        capabilities: m.capabilities.clone(),
-        metadata: m.metadata.clone(),
-        ..Default::default()
+pub(crate) fn valid_target_key(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn validate_target_cursor(after: &str) -> Result<()> {
+    if !after.is_empty() && !valid_target_key(after) {
+        return Err(Error::Invalid("invalid target cursor"));
     }
+    Ok(())
 }
 
 pub fn provider_views_from_plugins(plugins: &Plugins) -> Result<Vec<ProviderViewSpec>> {
@@ -780,7 +967,11 @@ pub fn provider_views_from_plugins(plugins: &Plugins) -> Result<Vec<ProviderView
     }
     Ok(specs)
 }
-fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
+fn job_wire(
+    binding: &Binding,
+    record: &JobRecord,
+    transfer: Option<&weft_ingest::jobs::JobTransfer>,
+) -> Result<Job> {
     if record.key() != &binding.request.key
         || record.request_digest() != binding.request.digest()?
     {
@@ -789,6 +980,7 @@ fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
     let mut value = Job {
         command_id: record.key().command_id.clone(),
         source_id: binding.source_id.clone(),
+        provider_id: binding.request.plugin_id.clone(),
         state: match record.state() {
             JobState::Pending => "pending",
             JobState::Running => "running",
@@ -800,6 +992,14 @@ fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
         .into(),
         ..Default::default()
     };
+    if let Some(transfer) = transfer {
+        value.bytes_done_total = transfer.bytes_done_total;
+        value.bytes_retried = transfer.bytes_retried;
+        value.known_bytes = transfer.known_bytes;
+        value.files_known = transfer.files_known;
+        value.files_without_size = transfer.files_without_size;
+        value.directories_pending = transfer.directories_pending;
+    }
     match record {
         JobRecord::Full(snapshot) => {
             value.paused_by_user = snapshot.paused_by_user;
@@ -808,6 +1008,7 @@ fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
             value.targets = snapshot.targets;
             value.published_files = snapshot.published_files;
             value.published_bytes = snapshot.published_bytes;
+            value.confirmed_skips = snapshot.confirmed_skips;
             value.failure_kind = snapshot.failure.as_ref().map(|f| format!("{:?}", f.kind));
             value.failure = snapshot
                 .failure
@@ -819,6 +1020,7 @@ fn job_wire(binding: &Binding, record: &JobRecord) -> Result<Job> {
             value.targets = receipt.targets;
             value.published_files = receipt.published_files;
             value.published_bytes = receipt.published_bytes;
+            value.confirmed_skips = receipt.confirmed_skips;
             let receipt = PublicationCompleted::from(receipt.clone());
             value.compacted_result = Some(match record {
                 JobRecord::Compacting(_) => job::CompactedResult::Compacting(receipt.into()),

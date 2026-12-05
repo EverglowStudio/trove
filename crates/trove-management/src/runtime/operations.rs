@@ -64,10 +64,25 @@ impl JobLog {
         JOB_LOG.try_with(Clone::clone).ok()
     }
 
-    pub(super) fn phase(phase: TaskPhase, received: Option<u64>) {
+    pub(super) fn target_phase(
+        phase: TaskPhase,
+        target_key: Option<&str>,
+        stage_state: Option<&str>,
+        received: Option<u64>,
+        duration_ms: Option<u64>,
+    ) {
+        let target_key = target_key.filter(|value| super::valid_target_key(value));
         let _ = JOB_LOG.try_with(|job| {
-            tracing::info!(target: "trove::management", job_id = %job.job_id,
-                provider_id = %job.provider_id, phase = phase as i32, received_bytes = received);
+            tracing::info!(
+                target: "trove::management",
+                job_id = %job.job_id,
+                provider_id = %job.provider_id,
+                phase = phase as i32,
+                target_key = target_key,
+                stage_state = stage_state,
+                received_bytes = received,
+                duration_ms = duration_ms
+            );
         });
     }
 }
@@ -91,11 +106,34 @@ impl Management {
 
     pub(crate) async fn query_logs(&self, request: QueryLogsRequest) -> Result<LogPage> {
         let limit = page_limit(request.limit)? as usize;
+        if request.tail && !request.after.is_empty() {
+            return Err(Error::Invalid("tail cannot be combined with after cursor"));
+        }
         let after = logs::Cursor::parse(&request.after)?;
         let filter = request.filter.into_option().unwrap_or_default();
         record::validate(&filter)?;
         let dir = self.log_directory()?;
         let filter_provider = filter.provider_id.is_some();
+        if request.tail {
+            if let Some(provider_id) = filter.provider_id.as_deref()
+                && !provider_is_known(&self.store, &self.plugins, provider_id).await?
+            {
+                return Ok(LogPage::default());
+            }
+            let stop = self.stop.child_token();
+            let _request = stop.clone().drop_guard();
+            let diagnostics = self.diagnostics.clone();
+            let mut entries = tokio::task::spawn_blocking(move || {
+                logs::read_tail(&dir, &filter, limit, &stop, &diagnostics)
+            })
+            .await??;
+            verify_providers(&self.store, &self.plugins, &mut entries, filter_provider).await?;
+            return Ok(LogPage {
+                entries,
+                next: String::new(),
+                ..Default::default()
+            });
+        }
         let stop = self.stop.child_token();
         let _request = stop.clone().drop_guard();
         let diagnostics = self.diagnostics.clone();
@@ -253,6 +291,20 @@ impl Management {
     }
 }
 
+async fn provider_is_known(
+    store: &ManagementStore,
+    plugins: &RegisteredPlugins,
+    provider_id: &str,
+) -> Result<bool> {
+    if plugins.lock().await.contains_key(provider_id) {
+        return Ok(true);
+    }
+    Ok(!store
+        .log_provider_ids(vec![provider_id.to_owned()])
+        .await?
+        .is_empty())
+}
+
 // A syntactically valid string in a log field can still be private material.
 // Only registered manifests and the durable ingest ledger attest public IDs.
 async fn verify_providers(
@@ -380,6 +432,23 @@ fn host_storage(paths: Option<HostPaths>) -> Result<HostStorageDigest> {
         let bytes = |blocks: u128| u64::try_from(blocks * unit).map_err(|_| Error::Capacity);
         storage.cas_volume_available_bytes = Some(bytes(fs.blocks_available().into())?);
         storage.cas_volume_total_bytes = Some(bytes(fs.blocks().into())?);
+
+        if let Some(scratch) = &paths.scratch
+            && let Ok(space) = scratch.probe_space()
+        {
+            storage.scratch_volume_available_bytes = Some(space.available_bytes);
+            storage.scratch_volume_total_bytes = Some(space.total_bytes);
+            storage.scratch_volume_used_bytes = Some(space.used_bytes);
+        }
+
+        // Only report database volume headroom when deployment explicitly proves
+        // a visible shared path via TROVE_NAS_DB_VOLUME_SHARED_PATH. Never fake 0.
+        if let Some(db_path) = &paths.database_volume_shared_path
+            && let Some((available, total)) = crate::scratch::probe_verified_volume(db_path)
+        {
+            storage.database_volume_available_bytes = Some(available);
+            storage.database_volume_total_bytes = Some(total);
+        }
     }
     Ok(storage)
 }

@@ -749,6 +749,12 @@ impl ManagementService for Rpc {
         |m: Arc<Management>, r| async move { m.jobs(r).await }
     );
     unary!(
+        list_job_targets,
+        ListJobTargetsRequest,
+        ListJobTargetsResponse,
+        |m: Arc<Management>, r| async move { m.job_targets(r).await }
+    );
+    unary!(
         list_mappings,
         MappingPage,
         Mappings,

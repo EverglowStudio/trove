@@ -1,0 +1,1337 @@
+#![cfg(unix)]
+//! Deterministic contracts for host-level shared scratch admission, R7 plugin
+//! health & bounded automatic respawn, and O1/O2/O3 management RPC + CLI observability.
+
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+use trove_management::{
+    Management, ManagementStore, PluginCacheSnapshot, PluginHealth, PluginObserver, api, rpc,
+    scratch::{ScratchAdmission, ScratchLocation, ScratchPolicy, ScratchVolumeProbe, VolumeSpace},
+};
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+use weft_host_logging::Logging;
+use weft_ingest::{Config as IngestConfig, IngestRuntime};
+use weft_plugin_host::{Endpoint, Executable, Host, PluginHandle, Registration};
+use weft_plugin_sdk::{
+    Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+    PROTOCOL_VERSION, Plugin as SdkPlugin, PluginStream, ReadFrame, ReadRequest, Server, Target,
+};
+use weft_route::RouteRuntime;
+use weft_storage::Store;
+
+use api::{
+    Empty, HostLogFilter, JobPage, JobTargetFilter, ListJobTargetsRequest, LogLevel, Mutation,
+    QueryLogsRequest, Record, RouteChoice, RouteEnable, Source, Start, StatusDigestRequest, Submit,
+    TaskPhase, record, route_choice,
+};
+
+const CONTENT: &[u8] = b"deterministic observability fixture payload bytes";
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const SECRET_ENV_VALUE: &str = "SYNTHETIC_SECRET_ENV_VALUE_NEVER_LOG";
+
+fn id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+struct ObsFixtureProvider;
+
+impl SdkPlugin for ObsFixtureProvider {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: std::env::var("OBS_PLUGIN_ID").unwrap_or_else(|_| "obs-fixture".into()),
+            artifact: "obs-v1".into(),
+            capabilities: vec!["discover".into(), "read".into()],
+            ..Default::default()
+        }
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        req: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        let entry = match req.target.as_str() {
+            "single-file" | "single-file-2" => Target {
+                id: req.target.clone(),
+                display_name: "private-single-file.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                directory: false,
+                ..Default::default()
+            },
+            "fail-file" => Target {
+                id: "fail-file".into(),
+                display_name: "private-fail-file.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                directory: false,
+                ..Default::default()
+            },
+            "multi-dir" => Target {
+                id: "multi-dir".into(),
+                display_name: "private-dir".into(),
+                version: "v1".into(),
+                directory: true,
+                ..Default::default()
+            },
+            "multi-dir/ok-a" => Target {
+                id: "multi-dir/ok-a".into(),
+                display_name: "private-ok-a.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                directory: false,
+                ..Default::default()
+            },
+            "multi-dir/ok-b" => Target {
+                id: "multi-dir/ok-b".into(),
+                display_name: "private-ok-b.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                directory: false,
+                ..Default::default()
+            },
+            "multi-dir/fail-c" => Target {
+                id: "multi-dir/fail-c".into(),
+                display_name: "private-fail-c.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                directory: false,
+                ..Default::default()
+            },
+            "multi-dir/gated-d" => Target {
+                id: "multi-dir/gated-d".into(),
+                display_name: "private-gated-d.bin".into(),
+                version: "v1".into(),
+                size: Some(CONTENT.len() as u64),
+                directory: false,
+                ..Default::default()
+            },
+            _ => return Err(ConnectError::not_found("unknown fixture target")),
+        };
+        let targets = if req.target == "multi-dir" && !req.describe_only {
+            let mut items = vec![
+                Target {
+                    id: "multi-dir/ok-a".into(),
+                    display_name: "private-ok-a.bin".into(),
+                    version: "v1".into(),
+                    size: Some(CONTENT.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                },
+                Target {
+                    id: "multi-dir/ok-b".into(),
+                    display_name: "private-ok-b.bin".into(),
+                    version: "v1".into(),
+                    size: Some(CONTENT.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                },
+                Target {
+                    id: "multi-dir/fail-c".into(),
+                    display_name: "private-fail-c.bin".into(),
+                    version: "v1".into(),
+                    size: Some(CONTENT.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                },
+            ];
+            if std::env::var_os("OBS_GATE_SOCKET").is_some() {
+                items.push(Target {
+                    id: "multi-dir/gated-d".into(),
+                    display_name: "private-gated-d.bin".into(),
+                    version: "v1".into(),
+                    size: Some(CONTENT.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                });
+            }
+            items
+        } else {
+            Vec::new()
+        };
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: 1,
+            r#final: true,
+            entry: Some(entry).into(),
+            targets,
+            ..Default::default()
+        })])))
+    }
+
+    async fn read(&self, call: Call, req: ReadRequest) -> Result<PluginStream, ConnectError> {
+        if req.target.id == "fail-file" || req.target.id == "multi-dir/fail-c" {
+            return Err(ConnectError::not_found("synthetic missing remote media"));
+        }
+        if req.target.id == "multi-dir/gated-d"
+            && let Some(path) = std::env::var_os("OBS_GATE_SOCKET")
+        {
+            use tokio::io::AsyncReadExt;
+            let mut stream = tokio::net::UnixStream::connect(path)
+                .await
+                .map_err(|_| ConnectError::internal("gate connect"))?;
+            stream
+                .write_all(b"g")
+                .await
+                .map_err(|_| ConnectError::internal("gate write"))?;
+            let mut ack = [0u8; 1];
+            tokio::select! {
+                _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("cancelled")),
+                res = stream.read_exact(&mut ack) => {
+                    res.map_err(|_| ConnectError::internal("gate read"))?;
+                }
+            }
+        }
+        let offset = usize::try_from(req.offset).unwrap_or(CONTENT.len());
+        let slice = &CONTENT[offset.min(CONTENT.len())..];
+        let mut frames = Vec::new();
+        let mut seq = 1u64;
+        if !slice.is_empty() {
+            frames.push(Ok(ReadFrame {
+                invocation: Some(call.invocation.clone()).into(),
+                sequence: seq,
+                offset: req.offset,
+                data: slice.to_vec(),
+                ..Default::default()
+            }));
+            seq += 1;
+        }
+        frames.push(Ok(ReadFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: seq,
+            offset: CONTENT.len() as u64,
+            complete: true,
+            ..Default::default()
+        }));
+        Ok(Box::pin(futures::stream::iter(frames)))
+    }
+}
+
+#[test]
+#[ignore = "spawned by observability_and_resilience_contract as a real plugin child process"]
+fn obs_fixture_plugin() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener =
+            tokio::net::UnixListener::bind(std::env::var_os("WEFT_PLUGIN_SOCKET").unwrap())
+                .unwrap();
+        Server::new(ObsFixtureProvider)
+            .unwrap()
+            .serve(listener, CancellationToken::new())
+            .await
+            .unwrap();
+    });
+}
+
+fn fixture_registration(plugin_id: &str) -> Registration {
+    let mut executable = Executable::new(std::env::current_exe().unwrap());
+    executable.args = vec![
+        "--exact".into(),
+        "obs_fixture_plugin".into(),
+        "--ignored".into(),
+        "--nocapture".into(),
+    ];
+    executable
+        .env
+        .insert("OBS_PLUGIN_ID".into(), plugin_id.into());
+    executable
+        .env
+        .insert("SYNTHETIC_SECRET_ENV".into(), SECRET_ENV_VALUE.into());
+    Registration {
+        plugin_id: plugin_id.into(),
+        artifact: "obs-v1".into(),
+        endpoint: Endpoint::Executable(executable),
+        startup_timeout: Duration::from_secs(15),
+        shutdown_timeout: Duration::from_secs(3),
+    }
+}
+
+struct FakeProbe {
+    space: Mutex<VolumeSpace>,
+}
+
+impl FakeProbe {
+    fn new(available_bytes: u64, total_bytes: u64, used_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            space: Mutex::new(VolumeSpace {
+                available_bytes,
+                total_bytes,
+                used_bytes,
+            }),
+        })
+    }
+
+    fn set(&self, available_bytes: u64, used_bytes: u64) {
+        let mut guard = self.space.lock().unwrap();
+        guard.available_bytes = available_bytes;
+        guard.used_bytes = used_bytes;
+    }
+}
+
+impl ScratchVolumeProbe for FakeProbe {
+    fn probe(&self) -> io::Result<VolumeSpace> {
+        Ok(*self.space.lock().unwrap())
+    }
+}
+
+#[derive(Default)]
+struct MockObserver {
+    health_by_instance: Mutex<BTreeMap<String, PluginHealth>>,
+    cache_by_instance: Mutex<BTreeMap<String, PluginCacheSnapshot>>,
+}
+
+impl MockObserver {
+    fn set_health(&self, instance_id: &str, health: PluginHealth) {
+        self.health_by_instance
+            .lock()
+            .unwrap()
+            .insert(instance_id.to_owned(), health);
+    }
+
+    fn set_cache(&self, instance_id: &str, stats: Option<PluginCacheSnapshot>) {
+        let mut map = self.cache_by_instance.lock().unwrap();
+        match stats {
+            Some(stats) => {
+                map.insert(instance_id.to_owned(), stats);
+            }
+            None => {
+                map.remove(instance_id);
+            }
+        }
+    }
+}
+
+impl PluginObserver for MockObserver {
+    fn health(&self, handle: &PluginHandle) -> PluginHealth {
+        self.health_by_instance
+            .lock()
+            .unwrap()
+            .get(&handle.manifest().instance_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn cache_stats(&self, handle: &PluginHandle) -> Option<PluginCacheSnapshot> {
+        self.cache_by_instance
+            .lock()
+            .unwrap()
+            .get(&handle.manifest().instance_id)
+            .cloned()
+    }
+}
+
+struct TestHost {
+    root: tempfile::TempDir,
+    clock: Arc<AtomicI64>,
+    platform: Arc<Store>,
+    files: Arc<ManagedFiles>,
+    host: Arc<Host>,
+    owner: Arc<Owner>,
+    routes: Arc<RouteRuntime>,
+    logging: Arc<Logging>,
+    ingest: Arc<IngestRuntime>,
+    management: Arc<Management>,
+    socket: PathBuf,
+    transport_stop: CancellationToken,
+    server: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl TestHost {
+    async fn open(
+        scratch_admission: Option<Arc<ScratchAdmission>>,
+        observer: Option<Arc<dyn PluginObserver>>,
+        scratch_location: Option<ScratchLocation>,
+        db_shared_path: Option<PathBuf>,
+    ) -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("obs-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let url = format!("sqlite:{}", root.path().join("state.db").display());
+        let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let clock_fn = {
+            let clock = Arc::clone(&clock);
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        };
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut store = ManagementStore::open(&platform)
+            .await
+            .unwrap()
+            .with_clock(clock_fn);
+        let owner = Owner::open(&url).await.unwrap();
+        store.attach_owner(&owner);
+        let logs = root.path().join("logs");
+        let cas = root.path().join("cas");
+        store.attach_host_operations_with_volumes(
+            logs.clone(),
+            cas.clone(),
+            scratch_location,
+            db_shared_path,
+        );
+        let host = Arc::new(Host::new());
+        let routes = weft_route::attach_routes(&owner, None, host.capacity())
+            .await
+            .unwrap();
+        let files = Arc::new(ManagedFiles::new(FileStore::open(&cas).unwrap()));
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.path().join("staging"),
+                IngestConfig {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 5_000,
+                    call_timeout: Duration::from_secs(15),
+                    max_staging_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(Logging::open(&logs, "info").unwrap());
+        let management = match observer {
+            Some(observer) => Management::new_with_plugin_observer(
+                store,
+                platform.clone(),
+                ingest.clone(),
+                host.clone(),
+                Some(routes.clone()),
+                logging.clone(),
+                None,
+                scratch_admission,
+                observer,
+            ),
+            None => Management::new_with_admissions(
+                store,
+                platform.clone(),
+                ingest.clone(),
+                host.clone(),
+                Some(routes.clone()),
+                logging.clone(),
+                None,
+                scratch_admission,
+            ),
+        };
+        management
+            .enable_route(RouteEnable {
+                node_id: "direct".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let socket = root.path().join("management.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let transport_stop = CancellationToken::new();
+        let server = tokio::spawn(rpc::serve_local(
+            management.clone(),
+            listener,
+            transport_stop.clone(),
+        ));
+        Self {
+            root,
+            clock,
+            platform,
+            files,
+            host,
+            owner,
+            routes,
+            logging,
+            ingest,
+            management,
+            socket,
+            transport_stop,
+            server,
+        }
+    }
+
+    async fn create_source(&self, provider: &str, remote_id: &str) -> String {
+        let source_id = id();
+        self.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::Source(
+                        Source {
+                            id: source_id.clone(),
+                            workspace_id: "ws-test".into(),
+                            provider: provider.into(),
+                            execution_node_id: self.owner.identity().to_owned(),
+                            remote_id: remote_id.into(),
+                            label: "fixture-source".into(),
+                            entry_name: format!("entry-{source_id}"),
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        source_id
+    }
+
+    async fn submit_job(&self, source_id: &str, start: bool) -> String {
+        let command_id = id();
+        self.management
+            .submit(Submit {
+                command_id: command_id.clone(),
+                source_id: source_id.into(),
+                artifact: "obs-v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(start),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        command_id
+    }
+
+    fn direct_start(command_id: &str) -> Start {
+        Start {
+            command_id: command_id.into(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    async fn cli(&self, args: &[&str]) -> Output {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_trove"))
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn close(self) {
+        self.transport_stop.cancel();
+        self.server.await.unwrap().unwrap();
+        let _ = self.management.close().await;
+        self.host.close().await.unwrap();
+        self.routes.close().await.unwrap();
+        self.owner.close().await.unwrap();
+        self.files.close().await.unwrap();
+        self.logging.close().await.unwrap();
+        drop(self.management);
+        drop(self.ingest);
+        Arc::try_unwrap(self.platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        self.root.close().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scratch_admission_gate_waits_resumes_and_cancels_without_failing_ingest_files() {
+    // Low scratch headroom (30 GiB < 32 GiB) with long recheck so resume is purely event-driven.
+    let probe = FakeProbe::new(30 * GIB, 200 * GIB, 0);
+    let policy = ScratchPolicy {
+        min_headroom_bytes: 32 * GIB,
+        max_shared_usage_bytes: 16 * GIB,
+        safety_margin_bytes: 256 * MIB,
+        default_reservation_bytes: 2 * GIB,
+        recheck_interval: Duration::from_secs(60),
+    };
+    let scratch = ScratchAdmission::with_probe(probe.clone(), policy);
+    let h = TestHost::open(Some(scratch.clone()), None, None, None).await;
+    h.management
+        .register(fixture_registration("obs-fixture"), None)
+        .await
+        .unwrap();
+
+    // Job 1 starts while scratch headroom is below 32 GiB: must wait cleanly, NEVER fail with ResourceExhausted.
+    let source = h.create_source("obs-fixture", "single-file").await;
+    let cmd1 = h.submit_job(&source, false).await;
+    let exec1 = h
+        .management
+        .start(TestHost::direct_start(&cmd1))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let waiting_job = h.management.job(&cmd1).await.unwrap();
+    assert_eq!(waiting_job.state, "pending");
+    assert!(waiting_job.failure.is_unset());
+
+    // Free space above 32 GiB and signal: job immediately resumes and publishes.
+    probe.set(64 * GIB, 0);
+    scratch.notify_space_changed();
+    let done1 = tokio::time::timeout(Duration::from_secs(15), exec1.wait())
+        .await
+        .expect("waiting job must resume immediately")
+        .unwrap();
+    assert_eq!(done1.state, "completed");
+    assert_eq!(done1.published_files, 1);
+    assert_eq!(done1.published_bytes, CONTENT.len() as u64);
+    assert_eq!(scratch.reserved_bytes(), 0);
+
+    // Job 2 starts while shared usage cap (16 GiB) is saturated: cancelling withdraws cleanly.
+    probe.set(100 * GIB, 16 * GIB);
+    let source2 = h.create_source("obs-fixture", "single-file-2").await;
+    let cmd2 = h.submit_job(&source2, false).await;
+    let exec2 = h
+        .management
+        .start(TestHost::direct_start(&cmd2))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.management.job(&cmd2).await.unwrap().state, "pending");
+    let cancelled = tokio::time::timeout(Duration::from_secs(10), h.management.cancel(&cmd2))
+        .await
+        .expect("cancellation must unblock wait gate immediately")
+        .unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert!(cancelled.failure.is_unset());
+    let exec2_done = exec2.wait().await.unwrap();
+    assert_eq!(exec2_done.state, "cancelled");
+    assert_eq!(scratch.reserved_bytes(), 0);
+
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r7_plugin_health_bounded_auto_respawn_and_protocol_quarantine() {
+    let observer = Arc::new(MockObserver::default());
+    let h = TestHost::open(None, Some(observer.clone()), None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    let registered = h
+        .management
+        .register(fixture_registration("obs-fixture"), None)
+        .await
+        .unwrap();
+    assert!(registered.healthy);
+    assert!(!registered.quarantined);
+    assert_eq!(registered.restart_count, 0);
+    assert!(registered.last_failure_label.is_none());
+    assert!(registered.cache_stats.is_unset());
+
+    // Unobserved cache_stats stays None; observed stats surface cleanly via ListPlugins.
+    let inst1 = registered.instance_id.clone();
+    observer.set_cache(
+        &inst1,
+        Some(PluginCacheSnapshot {
+            cache_hits: 7,
+            cache_misses: 2,
+            cache_evictions: 1,
+            cold_rebuilds: 0,
+            cache_entries: 3,
+            cache_bytes: 4096,
+        }),
+    );
+    let listed = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert_eq!(listed.plugins.len(), 1);
+    let stats = listed.plugins[0].cache_stats.as_option().unwrap();
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_evictions,
+            stats.cold_rebuilds,
+            stats.cache_entries,
+            stats.cache_bytes,
+        ),
+        (7, 2, 1, 0, 3, 4096)
+    );
+
+    // Simulate process crash on inst1; ListPlugins immediately surfaces quarantined state.
+    observer.set_health(
+        &inst1,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
+        },
+    );
+    let unhealthy = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert!(!unhealthy.plugins[0].healthy);
+    assert!(unhealthy.plugins[0].quarantined);
+    assert_eq!(
+        unhealthy.plugins[0].last_failure_label.as_deref(),
+        Some("plugin.crashed")
+    );
+
+    // Concurrent lookups serialize under the plugins lock: only ONE respawn occurs (no stampede).
+    let (h_a, h_b) = tokio::join!(
+        h.management.ensure_healthy_plugin("obs-fixture"),
+        h.management.ensure_healthy_plugin("obs-fixture"),
+    );
+    let inst2 = h_a.unwrap().manifest().instance_id.clone();
+    assert_eq!(inst2, h_b.unwrap().manifest().instance_id);
+    assert_ne!(inst2, inst1);
+
+    let after_1 = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert!(after_1.plugins[0].healthy);
+    assert!(!after_1.plugins[0].quarantined);
+    assert_eq!(after_1.plugins[0].restart_count, 1);
+    assert_eq!(after_1.plugins[0].instance_id, inst2);
+    assert!(after_1.plugins[0].cache_stats.is_unset());
+
+    // Restart #2: Cleanup(Timeout)
+    observer.set_health(
+        &inst2,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Cleanup(Arc::new(
+                weft_plugin_host::Error::Timeout,
+            ))),
+        },
+    );
+    let inst3 = h
+        .management
+        .ensure_healthy_plugin("obs-fixture")
+        .await
+        .unwrap()
+        .manifest()
+        .instance_id
+        .clone();
+    assert_ne!(inst3, inst2);
+
+    // Restart #3: CallCleanup with non-protocol cause
+    observer.set_health(
+        &inst3,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::CallCleanup {
+                cause: Arc::new(weft_plugin_host::Error::Timeout),
+                cleanup: Arc::new(weft_plugin_host::Error::Timeout),
+            }),
+        },
+    );
+    let inst4 = h
+        .management
+        .ensure_healthy_plugin("obs-fixture")
+        .await
+        .unwrap()
+        .manifest()
+        .instance_id
+        .clone();
+    assert_ne!(inst4, inst3);
+
+    // 4th crash within the same 5-minute window exhausts the rolling budget (max 3 in 5 min).
+    observer.set_health(
+        &inst4,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Crashed(ExitStatus::from_raw(9))),
+        },
+    );
+    assert!(h.management.ensure_healthy_plugin("obs-fixture").await.is_err());
+    let exhausted = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert!(!exhausted.plugins[0].healthy);
+    assert!(exhausted.plugins[0].quarantined);
+    assert_eq!(exhausted.plugins[0].restart_count, 3);
+    assert_eq!(exhausted.plugins[0].instance_id, inst4);
+
+    // Advance clock past 5 minutes: rolling budget refreshes and respawn succeeds again.
+    h.clock.fetch_add(5 * 60 * 1000 + 1, Ordering::SeqCst);
+    let inst5 = h
+        .management
+        .ensure_healthy_plugin("obs-fixture")
+        .await
+        .unwrap()
+        .manifest()
+        .instance_id
+        .clone();
+    assert_ne!(inst5, inst4);
+
+    // Error::Protocol MUST NEVER auto-respawn even with budget remaining.
+    observer.set_health(
+        &inst5,
+        PluginHealth {
+            stopped: true,
+            failure: Some(weft_plugin_host::Error::Protocol(Arc::new(
+                connectrpc::ConnectError::internal("synthetic protocol breach"),
+            ))),
+        },
+    );
+    assert!(h.management.ensure_healthy_plugin("obs-fixture").await.is_err());
+    let proto_quarantined = client.list_plugins(Empty::default()).await.unwrap().into_owned();
+    assert!(!proto_quarantined.plugins[0].healthy);
+    assert!(proto_quarantined.plugins[0].quarantined);
+    assert_eq!(proto_quarantined.plugins[0].restart_count, 4);
+    assert_eq!(proto_quarantined.plugins[0].instance_id, inst5);
+    assert_eq!(
+        proto_quarantined.plugins[0].last_failure_label.as_deref(),
+        Some("plugin.protocol/internal")
+    );
+
+    // Verify plugin_respawned structured log emitted and NEVER leaks env secrets.
+    h.logging.close().await.unwrap();
+    let logs = client
+        .query_logs(QueryLogsRequest {
+            filter: Some(HostLogFilter {
+                provider_id: Some("obs-fixture".into()),
+                level: Some(LogLevel::Warn.into()),
+                ..Default::default()
+            })
+            .into(),
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        logs.entries
+            .iter()
+            .any(|e| e.diagnostic_label.as_deref() == Some("plugin.respawned"))
+    );
+    let raw_log = fs::read_to_string(h.root.path().join("logs").join("host.jsonl")).unwrap();
+    assert!(!raw_log.contains(SECRET_ENV_VALUE));
+
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_job_targets_binding_validation_pagination_and_filters() {
+    use tokio::io::AsyncReadExt;
+    let h = TestHost::open(None, None, None, None).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let gate_path = h.root.path().join("target-gate.sock");
+    let gate_listener = tokio::net::UnixListener::bind(&gate_path).unwrap();
+    let mut reg = fixture_registration("obs-fixture");
+    if let Endpoint::Executable(exe) = &mut reg.endpoint {
+        exe.env
+            .insert("OBS_GATE_SOCKET".into(), gate_path.clone().into_os_string());
+    }
+    h.management.register(reg, None).await.unwrap();
+
+    // Run a directory job with 2 succeeding files, 1 failing file, and 1 gated in-flight file.
+    let source = h.create_source("obs-fixture", "multi-dir").await;
+    let cmd = h.submit_job(&source, false).await;
+    let exec = h
+        .management
+        .start(TestHost::direct_start(&cmd))
+        .await
+        .unwrap();
+
+    // Wait deterministically until the gated target enters Read (in-flight active target).
+    let mut gate_stream = tokio::select! {
+        accepted = tokio::time::timeout(Duration::from_secs(15), gate_listener.accept()) => {
+            accepted.expect("gated target must reach Read").unwrap().0
+        }
+        early = exec.wait() => {
+            panic!("job finished before reaching gated target: {:?}", early);
+        }
+    };
+    let mut marker = [0u8; 1];
+    gate_stream.read_exact(&mut marker).await.unwrap();
+    assert_eq!(marker, *b"g");
+
+    // While running: filter = ACTIVE surfaces the in-flight target, and status-digest --active sees it!
+    let live_active = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: cmd.clone(),
+            filter: JobTargetFilter::Active.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        live_active
+            .targets
+            .iter()
+            .any(|t| t.name == "private-gated-d.bin" && !t.sealed && t.failure.is_unset())
+    );
+
+    let live_digest_out = h.cli(&["status-digest", "--active"]).await;
+    assert!(
+        live_digest_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live_digest_out.stderr)
+    );
+    let live_digest: serde_json::Value = serde_json::from_slice(&live_digest_out.stdout).unwrap();
+    assert_eq!(live_digest["running_jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(live_digest["running_jobs"][0]["command_id"], cmd);
+    assert!(
+        live_digest["running_jobs"][0]["active_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "private-gated-d.bin")
+    );
+
+    // Release the gated target and wait for the job to finish.
+    gate_stream.write_all(b"r").await.unwrap();
+    let _ = exec.wait().await;
+
+    // 1. Binding check rejects unknown or non-UUID job IDs.
+    let bad_uuid = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: "not-a-uuid".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_uuid.code, connectrpc::ErrorCode::InvalidArgument);
+
+    let missing_job = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: id(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_job.code, connectrpc::ErrorCode::NotFound);
+
+    // 2. Cursor validation requires exact 64 lowercase hex digits.
+    for bad_cursor in ["abc", &"A".repeat(64), &"a".repeat(63), &"a".repeat(65)] {
+        let err = client
+            .list_job_targets(ListJobTargetsRequest {
+                command_id: cmd.clone(),
+                after_target_key: bad_cursor.into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+    }
+
+    // 3. Hard limit cap <= 128 rejects 129.
+    let too_large = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: cmd.clone(),
+            limit: 129,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(too_large.code, connectrpc::ErrorCode::InvalidArgument);
+
+    // 4. Cursor pagination across pages (limit = 2) covers all 5 targets (1 dir + 4 files).
+    let mut collected = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = client
+            .list_job_targets(ListJobTargetsRequest {
+                command_id: cmd.clone(),
+                after_target_key: cursor,
+                limit: 2,
+                filter: JobTargetFilter::All.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert!(page.targets.len() <= 2);
+        collected.extend(page.targets);
+        if page.next_target_key.is_empty() {
+            break;
+        }
+        cursor = page.next_target_key;
+    }
+    assert_eq!(collected.len(), 5);
+    assert!(collected.iter().any(|t| t.directory && t.name.contains("entry-")));
+    assert!(collected.iter().any(|t| t.name == "private-ok-a.bin" && t.sealed && t.projected));
+    assert!(collected.iter().any(|t| t.name == "private-ok-b.bin" && t.sealed && t.projected));
+    assert!(collected.iter().any(|t| t.name == "private-gated-d.bin" && t.sealed && t.projected));
+    assert!(collected.iter().any(|t| t.name == "private-fail-c.bin" && t.failure.is_set()));
+
+    // 5. Filter = FAILED returns only the failed target; filter = ACTIVE returns 0 for finished job.
+    let failed = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: cmd.clone(),
+            limit: 0, // tests default 50
+            filter: JobTargetFilter::Failed.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(failed.targets.len(), 1);
+    assert_eq!(failed.targets[0].name, "private-fail-c.bin");
+    assert!(failed.targets[0].failure.is_set());
+
+    let active = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: cmd.clone(),
+            filter: JobTargetFilter::Active.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(active.targets.is_empty());
+
+    // 6. Privacy invariant: target names NEVER appear in host logs or QueryLogs.
+    h.logging.close().await.unwrap();
+    let raw_log = fs::read_to_string(h.root.path().join("logs").join("host.jsonl")).unwrap();
+    for private_name in [
+        "private-ok-a.bin",
+        "private-ok-b.bin",
+        "private-fail-c.bin",
+        "private-gated-d.bin",
+    ] {
+        assert!(!raw_log.contains(private_name));
+    }
+
+    drop(gate_listener);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_jobs_filters_transfer_wire_storage_digest_logs_tail_and_active_cli() {
+    let scratch_tmp = tempfile::Builder::new()
+        .prefix("obs-scratch-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::write(scratch_tmp.path().join("remux-cache.bin"), vec![0u8; 8192]).unwrap();
+
+    // Case A: DB shared volume path is unset -> database_volume_* MUST be None (never 0).
+    let h = TestHost::open(
+        None,
+        None,
+        Some(ScratchLocation::explicit(scratch_tmp.path().to_path_buf())),
+        None,
+    )
+    .await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    h.management
+        .register(fixture_registration("provider.alpha"), None)
+        .await
+        .unwrap();
+    h.management
+        .register(fixture_registration("provider.beta"), None)
+        .await
+        .unwrap();
+
+    // Job 1 (provider.alpha): completed file transfer.
+    let src_a = h.create_source("provider.alpha", "single-file").await;
+    let cmd_done = h.submit_job(&src_a, false).await;
+    let done = h
+        .management
+        .start(TestHost::direct_start(&cmd_done))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(done.state, "completed");
+    assert_eq!(done.provider_id, "provider.alpha");
+    assert_eq!(done.published_bytes, CONTENT.len() as u64);
+    assert_eq!(done.bytes_done_total, CONTENT.len() as u64);
+    assert_eq!(done.known_bytes, CONTENT.len() as u64);
+    assert_eq!(done.files_known, 1);
+    assert_eq!(done.files_without_size, 0);
+    assert_eq!(done.directories_pending, 0);
+    assert_eq!(done.bytes_retried, 0);
+
+    // Job 2 (provider.beta): stays pending/queued.
+    let src_b = h.create_source("provider.beta", "single-file").await;
+    let cmd_pending = h.submit_job(&src_b, false).await;
+
+    // O1-3 ListJobs server-side filters (--state and --provider).
+    let only_completed = client
+        .list_jobs(JobPage {
+            limit: 64,
+            state: Some("completed".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(only_completed.jobs.len(), 1);
+    assert_eq!(only_completed.jobs[0].command_id, cmd_done);
+    assert_eq!(only_completed.jobs[0].provider_id, "provider.alpha");
+    assert_eq!(
+        only_completed.jobs[0].bytes_done_total,
+        CONTENT.len() as u64
+    );
+
+    let only_queued = client
+        .list_jobs(JobPage {
+            limit: 64,
+            state: Some("queued".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(only_queued.jobs.len(), 1);
+    assert_eq!(only_queued.jobs[0].command_id, cmd_pending);
+    assert_eq!(only_queued.jobs[0].provider_id, "provider.beta");
+
+    let only_beta = client
+        .list_jobs(JobPage {
+            limit: 64,
+            provider_id: Some("provider.beta".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(only_beta.jobs.len(), 1);
+    assert_eq!(only_beta.jobs[0].command_id, cmd_pending);
+
+    let bad_state = client
+        .list_jobs(JobPage {
+            limit: 64,
+            state: Some("bogus".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_state.code, connectrpc::ErrorCode::InvalidArgument);
+
+    // O1-2 HostStorageDigest: scratch volume observed (exact 8192 used bytes), DB volume None.
+    let digest = client
+        .get_status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(digest.storage.scratch_volume_available_bytes.unwrap() > 0);
+    assert!(digest.storage.scratch_volume_total_bytes.unwrap() > 0);
+    assert_eq!(digest.storage.scratch_volume_used_bytes, Some(8192));
+    assert_eq!(digest.storage.database_volume_available_bytes, None);
+    assert_eq!(digest.storage.database_volume_total_bytes, None);
+
+    // O3 CLI `trove status-digest --active` end-to-end contract over UDS.
+    let active_out = h.cli(&["status-digest", "--active"]).await;
+    assert!(
+        active_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&active_out.stderr)
+    );
+    let active_json: serde_json::Value = serde_json::from_slice(&active_out.stdout).unwrap();
+    assert_eq!(active_json["workload"]["queued_jobs"], 1);
+    assert_eq!(active_json["workload"]["registered_providers"], 2);
+    assert_eq!(active_json["volumes"]["cas"]["state"], "observed");
+    assert_eq!(active_json["volumes"]["scratch"]["state"], "observed");
+    assert_eq!(active_json["volumes"]["scratch"]["used_bytes"], 8192);
+    assert_eq!(active_json["volumes"]["database"]["state"], "unobserved");
+    assert!(active_json["volumes"]["database"].get("available_bytes").is_none());
+    assert_eq!(active_json["queued_jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(active_json["queued_jobs"][0]["command_id"], cmd_pending);
+    assert_eq!(active_json["plugins"].as_array().unwrap().len(), 2);
+    assert_eq!(active_json["plugins"][0]["cache_stats"], "unobserved");
+    assert_eq!(active_json["plugins"][0]["healthy"], true);
+    assert_eq!(active_json["plugins"][0]["quarantined"], false);
+
+    // CLI `trove job list --state completed --provider provider.alpha` and `trove job targets`.
+    let job_list_out = h
+        .cli(&[
+            "job",
+            "list",
+            "--state",
+            "completed",
+            "--provider",
+            "provider.alpha",
+        ])
+        .await;
+    assert!(job_list_out.status.success());
+    let job_list_json: serde_json::Value = serde_json::from_slice(&job_list_out.stdout).unwrap();
+    assert_eq!(job_list_json["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(job_list_json["jobs"][0]["commandId"], cmd_done);
+
+    let targets_out = h
+        .cli(&["job", "targets", &cmd_done, "--filter", "all", "--limit", "10"])
+        .await;
+    assert!(targets_out.status.success());
+    let targets_json: serde_json::Value = serde_json::from_slice(&targets_out.stdout).unwrap();
+    assert_eq!(targets_json["targets"].as_array().unwrap().len(), 1);
+
+    // O1-4 logs query --tail + target_key/stage_state/duration_ms projection & privacy stripping.
+    let valid_key = "a".repeat(64);
+    let log_job = id();
+    tracing::dispatcher::with_default(&h.logging.dispatch(), || {
+        for (seq, state, key) in [
+            (1u64, "active", valid_key.as_str()),
+            (2u64, "reused", "https://private.invalid/must-strip.mp4"),
+            (3u64, "secret_state", valid_key.as_str()),
+            (4u64, "completed", valid_key.as_str()),
+            (5u64, "failed", valid_key.as_str()),
+        ] {
+            tracing::info!(
+                target: "trove::management",
+                job_id = %log_job,
+                provider_id = "provider.alpha",
+                phase = TaskPhase::Transfer as i32,
+                target_key = key,
+                stage_state = state,
+                received_bytes = seq,
+                duration_ms = seq * 100
+            );
+        }
+    });
+    h.logging.close().await.unwrap();
+
+    // Rotate the file to host.1.jsonl and add one newer record to host.jsonl so tail spans segments.
+    let logs_dir = h.root.path().join("logs");
+    fs::rename(logs_dir.join("host.jsonl"), logs_dir.join("host.1.jsonl")).unwrap();
+    fs::write(
+        logs_dir.join("host.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp_ms": 1_700_000_000_999i64,
+                "level": "INFO",
+                "target": "trove::management",
+                "fields": {
+                    "job_id": log_job,
+                    "provider_id": "provider.alpha",
+                    "phase": TaskPhase::Done as i32,
+                    "target_key": valid_key,
+                    "stage_state": "completed",
+                    "received_bytes": 6u64,
+                    "duration_ms": 600u64
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Reject tail + after combination.
+    let tail_with_after = client
+        .query_logs(QueryLogsRequest {
+            after: format!("{}.0", "0".repeat(32)),
+            limit: 3,
+            tail: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(tail_with_after.code, connectrpc::ErrorCode::InvalidArgument);
+
+    // Fetch last 3 matching entries via CLI `--tail --limit 3` across rotated segments.
+    let tail_out = h
+        .cli(&[
+            "logs",
+            "query",
+            "--job-id",
+            &log_job,
+            "--tail",
+            "--limit",
+            "3",
+        ])
+        .await;
+    assert!(
+        tail_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tail_out.stderr)
+    );
+    let tail_json: serde_json::Value = serde_json::from_slice(&tail_out.stdout).unwrap();
+    let entries = tail_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["receivedBytes"], "4");
+    assert_eq!(entries[0]["stageState"], "completed");
+    assert_eq!(entries[0]["durationMs"], "400");
+    assert_eq!(entries[0]["targetKey"], valid_key);
+    assert_eq!(entries[1]["receivedBytes"], "5");
+    assert_eq!(entries[1]["stageState"], "failed");
+    assert_eq!(entries[2]["receivedBytes"], "6");
+    assert_eq!(entries[2]["durationMs"], "600");
+
+    // Verify invalid target_key (URL/filename) and invalid stage_state were stripped to None.
+    let all_job_logs = client
+        .query_logs(QueryLogsRequest {
+            filter: Some(HostLogFilter {
+                job_id: Some(log_job),
+                ..Default::default()
+            })
+            .into(),
+            limit: 16,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let seq2 = all_job_logs
+        .entries
+        .iter()
+        .find(|e| e.received_bytes == Some(2))
+        .unwrap();
+    assert_eq!(seq2.target_key, None);
+    assert_eq!(seq2.stage_state.as_deref(), Some("reused"));
+    let seq3 = all_job_logs
+        .entries
+        .iter()
+        .find(|e| e.received_bytes == Some(3))
+        .unwrap();
+    assert_eq!(seq3.target_key.as_deref(), Some(valid_key.as_str()));
+    assert_eq!(seq3.stage_state, None);
+
+    h.close().await;
+
+    // Case B: Verified database_volume_shared_path explicitly set -> DB volume headroom reported.
+    let db_vol_dir = tempfile::Builder::new()
+        .prefix("obs-dbvol-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let h_db = TestHost::open(
+        None,
+        None,
+        Some(ScratchLocation::explicit(scratch_tmp.path().to_path_buf())),
+        Some(db_vol_dir.path().to_path_buf()),
+    )
+    .await;
+    let client_db = rpc::connect(&h_db.socket).await.unwrap();
+    let digest_db = client_db
+        .get_status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(digest_db.storage.database_volume_available_bytes.unwrap() > 0);
+    assert!(
+        digest_db.storage.database_volume_total_bytes.unwrap()
+            >= digest_db.storage.database_volume_available_bytes.unwrap()
+    );
+    h_db.close().await;
+
+    // Case C: Missing or symlink DB shared path -> stays strictly None (never 0).
+    let missing_path = Path::new("/nonexistent-trove-db-volume-shared-path").to_path_buf();
+    let h_missing = TestHost::open(None, None, None, Some(missing_path)).await;
+    let client_missing = rpc::connect(&h_missing.socket).await.unwrap();
+    let digest_missing = client_missing
+        .get_status_digest(StatusDigestRequest::default())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(digest_missing.storage.database_volume_available_bytes, None);
+    assert_eq!(digest_missing.storage.database_volume_total_bytes, None);
+    assert_eq!(digest_missing.storage.scratch_volume_available_bytes, None);
+    h_missing.close().await;
+}

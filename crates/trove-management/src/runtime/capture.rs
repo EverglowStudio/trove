@@ -700,6 +700,34 @@ async fn execute_inner(
     });
     let prepare = retained.callback();
     let running = async {
+        let _scratch_guard = match &control.scratch_admission {
+            Some(scratch) => {
+                let bytes = scratch.reservation_for_request(&binding.request);
+                match scratch
+                    .acquire(bytes, &control.cancel, &control.shutdown)
+                    .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(ScratchWaitError::Cancelled) => {
+                        return execution::withdraw(ingest, binding).await;
+                    }
+                    Err(ScratchWaitError::Closed) => {
+                        return execution::normalize(
+                            ingest,
+                            binding,
+                            Err(Error::Ingest(weft_ingest::Error::Closed)),
+                        )
+                        .await;
+                    }
+                    Err(ScratchWaitError::ExceedsBudget) => return Err(Error::Capacity),
+                    Err(ScratchWaitError::Io(error)) => return Err(Error::Io(Arc::new(error))),
+                    Err(ScratchWaitError::Worker(error)) => {
+                        return Err(Error::Worker(Arc::new(error)));
+                    }
+                }
+            }
+            None => None,
+        };
         // Await admission even if cancel/close arrives during its SQL read.
         let handle = match ingest.start_with_context(&binding.request.key, plugin, prepare).await {
             Ok(handle) => handle,

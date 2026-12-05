@@ -116,6 +116,9 @@ fn write_progress(out: &mut impl Write, snapshot: &JobProgress) -> Result<(), Fa
         if let Some(provider) = snapshot.provider.as_option() {
             write!(out, " provider={:?}", provider.availability)?;
         }
+        if !snapshot.active_targets.is_empty() {
+            write!(out, " active_targets={}", snapshot.active_targets.len())?;
+        }
         writeln!(
             out,
             " received_bytes={} received_total={:?}",

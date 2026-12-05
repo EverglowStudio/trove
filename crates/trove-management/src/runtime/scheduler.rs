@@ -484,6 +484,7 @@ impl Management {
                 {
                     Ok(execution) => execution,
                     Err(Error::Capacity | Error::NotFound) => return Ok(None),
+                    Err(e) if storage_exhausted(&e) => return Ok(None),
                     Err(e) => return Err(e),
                 };
                 let result = publications

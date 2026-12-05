@@ -238,3 +238,74 @@ pub(super) fn read(
         at_end: true,
     })
 }
+
+/// Read the most recent `limit` matching entries across retained log segments,
+/// scanning newest segments first with O(limit) memory and returning results in
+/// chronological order (oldest-to-newest within the tail window).
+pub(super) fn read_tail(
+    dir: &Path,
+    filter: &HostLogFilter,
+    limit: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    diagnostics: &crate::error::ProviderDiagnostics,
+) -> Result<Vec<HostLogEntry>> {
+    let mut segments = retained(dir)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let last = segments.len() - 1;
+    let mut remaining = limit;
+    let mut chunks: Vec<std::collections::VecDeque<HostLogEntry>> = Vec::new();
+    for (index, segment) in segments.iter_mut().enumerate().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let mut offset = 0u64;
+        let mut reader = BufReader::new((&mut segment.file).take(segment.size));
+        let mut line = Vec::new();
+        let mut seg_tail = std::collections::VecDeque::with_capacity(remaining.min(128));
+        loop {
+            if stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            line.clear();
+            let bytes = Read::by_ref(&mut reader)
+                .take(MAX_RECORD_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)?;
+            if bytes == 0 {
+                break;
+            }
+            if bytes > MAX_RECORD_BYTES {
+                return Err(Error::LogCorrupt);
+            }
+            if !line.ends_with(b"\n") {
+                if index != last {
+                    return Err(Error::LogCorrupt);
+                }
+                break;
+            }
+            offset += bytes as u64;
+            let mut entry = record::project(&line, Some(diagnostics))?;
+            if record::matches(filter, &entry) {
+                entry.cursor = Cursor {
+                    file: segment.id.clone(),
+                    offset,
+                }
+                .encode();
+                if seg_tail.len() == remaining {
+                    seg_tail.pop_front();
+                }
+                seg_tail.push_back(entry);
+            }
+        }
+        remaining = remaining.saturating_sub(seg_tail.len());
+        if !seg_tail.is_empty() {
+            chunks.push(seg_tail);
+        }
+    }
+    let mut entries = Vec::with_capacity(limit - remaining);
+    for chunk in chunks.into_iter().rev() {
+        entries.extend(chunk);
+    }
+    Ok(entries)
+}

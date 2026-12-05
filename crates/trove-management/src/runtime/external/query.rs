@@ -130,12 +130,9 @@ impl Worker {
             return Err(Error::Closed);
         }
         let plugin = self
-            .plugins
-            .lock()
-            .await
-            .get(provider_id)
-            .map(|value| value.handle.clone())
-            .ok_or(Error::NotFound)?;
+            .registry
+            .ensure_healthy_plugin(provider_id, self.store.now_ms())
+            .await?;
         let manifest = plugin.manifest();
         if manifest.plugin_id != provider_id || manifest.artifact != expected_artifact {
             return Err(Error::Conflict);

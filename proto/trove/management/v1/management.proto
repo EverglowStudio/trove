@@ -418,7 +418,12 @@ message JobKey {
   string command_id = 1;
   optional string workspace_id = 2; // Restrict progress observation to the owning Library workspace.
 }
-message JobPage { string after = 1; uint32 limit = 2; }
+message JobPage {
+  string after = 1;
+  uint32 limit = 2;
+  optional string state = 3;
+  optional string provider_id = 4;
+}
 message Job {
   string command_id = 1;
   string source_id = 2;
@@ -436,6 +441,14 @@ message Job {
   }
   PublicationFailure failure = 13;
   bool paused_by_user = 14;
+  uint64 bytes_done_total = 15;
+  uint64 bytes_retried = 16;
+  uint64 known_bytes = 17;
+  uint64 files_known = 18;
+  uint64 files_without_size = 19;
+  uint64 directories_pending = 20;
+  uint64 confirmed_skips = 21;
+  string provider_id = 22;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
@@ -553,6 +566,13 @@ enum TaskErrorCode {
   TASK_ERROR_CODE_DATA_LOSS = 15;
   TASK_ERROR_CODE_UNAUTHENTICATED = 16;
 }
+message ActiveTargetProgress {
+  string target_key = 1;
+  TaskStage stage = 2;
+  ProviderProgress provider = 3;
+  uint64 received_bytes = 4;
+  optional uint64 received_total = 5;
+}
 message JobProgress {
   string namespace = 1;
   string command_id = 2;
@@ -578,6 +598,7 @@ message JobProgress {
   TaskPhase phase = 24;
   optional uint32 percent = 25;
   bool restored = 26;
+  repeated ActiveTargetProgress active_targets = 27;
   // Set only from this stream's original owned completion. Absent while running
   // or Unobserved; a terminal failure always carries the original error_id.
   oneof result {
@@ -621,6 +642,36 @@ message Mapping {
   string target_key = 9;
 }
 message Mappings { repeated Mapping mappings = 1; string next = 2; }
+enum JobTargetFilter {
+  JOB_TARGET_FILTER_UNSPECIFIED = 0;
+  JOB_TARGET_FILTER_ALL = 1;
+  JOB_TARGET_FILTER_ACTIVE = 2;
+  JOB_TARGET_FILTER_FAILED = 3;
+}
+// Zero limit selects the default (50); explicit limits must be at most 128.
+// after_target_key is an exclusive 64-char lowercase hex digest cursor.
+message ListJobTargetsRequest {
+  string command_id = 1;
+  string after_target_key = 2;
+  uint32 limit = 3;
+  JobTargetFilter filter = 4;
+}
+// Target name stays strictly inside authorized target responses and never enters logs.
+message JobTarget {
+  string target_key = 1;
+  string name = 2;
+  bool directory = 3;
+  uint64 staged_bytes = 4;
+  uint64 high_water_bytes = 5;
+  bool sealed = 6;
+  bool projected = 7;
+  bool excluded = 8;
+  PublicationFailure failure = 9;
+}
+message ListJobTargetsResponse {
+  repeated JobTarget targets = 1;
+  string next_target_key = 2;
+}
 message ResolveLocal {
   string root = 1;
   string source_id = 2;
@@ -639,7 +690,27 @@ message PluginRegistration {
   bytes browser_credentials_json = 5;
 }
 message PluginKey { string plugin_id = 1; }
-message Plugin { string plugin_id = 1; string artifact = 2; string instance_id = 3; repeated string capabilities = 4; bytes metadata = 5; }
+// Absent when unobserved; hosts must never synthesize zero counters.
+message CacheStats {
+  uint64 cache_hits = 1;
+  uint64 cache_misses = 2;
+  uint64 cache_evictions = 3;
+  uint64 cold_rebuilds = 4;
+  uint64 cache_entries = 5;
+  uint64 cache_bytes = 6;
+}
+message Plugin {
+  string plugin_id = 1;
+  string artifact = 2;
+  string instance_id = 3;
+  repeated string capabilities = 4;
+  bytes metadata = 5;
+  bool healthy = 6;
+  bool quarantined = 7;
+  uint32 restart_count = 8;
+  optional string last_failure_label = 9;
+  CacheStats cache_stats = 10;
+}
 message Plugins { repeated Plugin plugins = 1; }
 message RouteNode { string id = 1; string name = 2; bool enabled = 3; }
 message RoutePool { string id = 1; repeated string node_ids = 2; string selected_node = 3; }
@@ -667,7 +738,14 @@ message HostLogFilter {
   optional string subscription_id = 5;
   optional string job_id = 6;
 }
-message QueryLogsRequest { HostLogFilter filter = 1; string after = 2; uint32 limit = 3; }
+// When tail is true, returns the most recent `limit` matching entries in
+// chronological order (oldest-to-newest within the tail window). Cannot be combined with `after`.
+message QueryLogsRequest {
+  HostLogFilter filter = 1;
+  string after = 2;
+  uint32 limit = 3;
+  bool tail = 4;
+}
 message TailLogsRequest { HostLogFilter filter = 1; string after = 2; }
 // The cursor is exclusive and opaque. Empty tail cursor follows new appends.
 // A cursor outside retention fails explicitly; it never restarts at the head.
@@ -684,6 +762,9 @@ message HostLogEntry {
   optional TaskPhase phase = 10;
   optional uint64 received_bytes = 11;
   optional string diagnostic_label = 12;
+  optional string target_key = 13;
+  optional string stage_state = 14;
+  optional uint64 duration_ms = 15;
 }
 message LogPage { repeated HostLogEntry entries = 1; string next = 2; }
 
@@ -733,6 +814,11 @@ message HostStorageDigest {
   optional uint64 cas_volume_available_bytes = 3;
   optional uint64 cas_volume_total_bytes = 4;
   optional double load_one_minute = 5;
+  optional uint64 scratch_volume_available_bytes = 6;
+  optional uint64 scratch_volume_total_bytes = 7;
+  optional uint64 scratch_volume_used_bytes = 8;
+  optional uint64 database_volume_available_bytes = 9;
+  optional uint64 database_volume_total_bytes = 10;
 }
 message StatusDigest {
   WorkloadDigest workload = 1;
@@ -858,6 +944,7 @@ service ManagementService {
   rpc GetJobProgress(JobKey) returns (JobProgress);
   rpc WatchJobProgress(JobKey) returns (stream JobProgress);
   rpc ListJobs(JobPage) returns (Jobs);
+  rpc ListJobTargets(ListJobTargetsRequest) returns (ListJobTargetsResponse);
   rpc ListMappings(MappingPage) returns (Mappings);
   rpc ResolveLocalSource(ResolveLocal) returns (Receipt);
   rpc RegisterPlugin(PluginRegistration) returns (Plugin);

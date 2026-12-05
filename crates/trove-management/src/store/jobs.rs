@@ -329,6 +329,57 @@ impl ManagementStore {
             .await?)
     }
 
+    /// Page matching product file intents filtered server-side by job state and/or provider_id.
+    /// Returns `(ids, has_more)` using a `limit + 1` probe so continuation cursors never stall.
+    pub(crate) async fn filtered_binding_ids(
+        &self,
+        after: &str,
+        limit: u32,
+        state: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Result<(Vec<String>, bool)> {
+        use sea_orm::sea_query::{Cond, JoinType, Order, Query};
+        if !after.is_empty() {
+            uuid(after)?;
+        }
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(Error::Invalid("invalid page size"));
+        }
+        let mut query = Query::select();
+        query
+            .column(("b", "command_id"))
+            .from_as("trove_management_binding", "b")
+            .join_as(
+                JoinType::InnerJoin,
+                "weft_ingest_job",
+                "j",
+                Cond::all()
+                    .add(Expr::col(("j", "namespace")).eq("trove"))
+                    .add(Expr::col(("j", "command_id")).equals(("b", "command_id"))),
+            )
+            .and_where(Expr::col(("b", "command_id")).gt(after))
+            .order_by(("b", "command_id"), Order::Asc)
+            .limit(u64::from(limit) + 1);
+        if let Some(state) = state {
+            query.and_where(Expr::col(("j", "state")).eq(state));
+        }
+        if let Some(provider) = provider_id {
+            query.and_where(Expr::col(("j", "plugin_id")).eq(provider));
+        }
+        let mut ids = self
+            .connection
+            .query_all(&query)
+            .await?
+            .into_iter()
+            .map(|row| row.try_get_by_index::<String>(0))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let has_more = ids.len() > limit as usize;
+        if has_more {
+            ids.pop();
+        }
+        Ok((ids, has_more))
+    }
+
     pub(crate) async fn binding(&self, command_id: &str) -> Result<Binding> {
         self.binding_connection(&self.connection, command_id).await
     }

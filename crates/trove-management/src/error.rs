@@ -3,7 +3,8 @@ use std::sync::Arc;
 mod diagnostic;
 
 pub(crate) use diagnostic::{
-    ProviderDiagnostics, publication_label, remember_stored_label, validate_diagnostic_label,
+    ProviderDiagnostics, plugin_failure_label, publication_label, remember_stored_label,
+    validate_diagnostic_label,
 };
 
 #[derive(Clone, Debug, thiserror::Error)]

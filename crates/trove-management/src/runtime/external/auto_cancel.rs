@@ -22,9 +22,11 @@ impl Management {
         let worker = Worker {
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
+            scratch_admission: self.scratch_admission.clone(),
             store: self.store.clone(),
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
+            registry: self.registry.clone(),
             routes: self.routes.clone(),
             cancel: self.stop.child_token(),
         };
@@ -37,9 +39,11 @@ impl Management {
         let worker = Worker {
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
+            scratch_admission: self.scratch_admission.clone(),
             store: self.store.clone(),
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
+            registry: self.registry.clone(),
             routes: self.routes.clone(),
             cancel: self.stop.child_token(),
         };

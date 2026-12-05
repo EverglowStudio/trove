@@ -16,13 +16,13 @@ impl Management {
             return Err(Error::Conflict);
         }
         let binding = self.store.binding(&key.job.command_id).await?;
-        let record = self.ingest.jobs().query(&key.job).await?;
+        let (record, transfer) = self.ingest.jobs().query_with_transfer(&key.job).await?;
         if record.state() != JobState::Completed {
             return Err(Error::Evidence(
                 "release requires a completed original publication",
             ));
         }
-        let job = job_wire(&binding, &record)?;
+        let job = job_wire(&binding, &record, Some(&transfer))?;
         let store = self.store.clone();
         let platform = self.platform.clone();
         let cancel = CancellationToken::new();

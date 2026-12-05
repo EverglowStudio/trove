@@ -6,6 +6,7 @@ use weft_route::RouteError;
 
 pub(super) struct Control {
     pub(super) download_admission: Option<DownloadAdmission>,
+    pub(super) scratch_admission: Option<Arc<ScratchAdmission>>,
     pub(super) wait_for_capacity: bool,
     pub(super) shutdown: CancellationToken,
     pub(super) cancel: CancellationToken,
@@ -127,14 +128,11 @@ impl Management {
         let (plugin, account_policy) = if published {
             (None, None)
         } else {
-            let plugins = self.plugins.lock().await;
-            let registered = plugins
-                .get(&binding.request.plugin_id)
-                .ok_or(Error::NotFound)?;
-            (
-                Some(registered.handle.clone()),
-                registered.capture_account_policy.clone(),
-            )
+            let (handle, policy) = self
+                .registry
+                .ensure_healthy_plugin_with_policy(&binding.request.plugin_id, self.store.now_ms())
+                .await?;
+            (Some(handle), policy)
         };
         let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
             Some(self.publication_consumer(&binding).await)
@@ -161,6 +159,7 @@ impl Management {
         }
         let control = Control {
             download_admission: self.download_admission.clone(),
+            scratch_admission: self.scratch_admission.clone(),
             wait_for_capacity: !explicit_start,
             shutdown: self.stop.clone(),
             cancel: cancel.clone(),
@@ -222,7 +221,14 @@ impl Management {
                     .then(|| request.clone()),
                 done: owned_with_job(
                     async move {
-                        super::operations::JobLog::phase(TaskPhase::Queued, None);
+                        let started_at = std::time::Instant::now();
+                        super::operations::JobLog::target_phase(
+                            TaskPhase::Queued,
+                            None,
+                            Some("queued"),
+                            None,
+                            None,
+                        );
                         // This pair is already captured before the owned task's first poll.
                         // Retain the guard through run/route cleanup and the entire tail.
                         let (processor, _file_use) = match processor {
@@ -275,7 +281,9 @@ impl Management {
                                 .await
                                 .map_err(ProjectionFailure::into_error);
                             Error::combine(result, projection)?;
-                            job_wire(&binding, &jobs.query(&submission.key).await?)?
+                            let (record, transfer) =
+                                jobs.query_with_transfer(&submission.key).await?;
+                            job_wire(&binding, &record, Some(&transfer))?
                         } else {
                             running.await?
                         };
@@ -298,14 +306,20 @@ impl Management {
                                 )
                                 .await?;
                         }
-                        let phase = match job.state.as_str() {
-                            "completed" => TaskPhase::Done,
-                            "cancelled" => TaskPhase::Cancelled,
-                            "paused" => TaskPhase::Paused,
-                            "failed" => TaskPhase::Failed,
-                            _ => TaskPhase::Queued,
+                        let (phase, stage_state) = match job.state.as_str() {
+                            "completed" => (TaskPhase::Done, "completed"),
+                            "cancelled" => (TaskPhase::Cancelled, "cancelled"),
+                            "paused" => (TaskPhase::Paused, "paused"),
+                            "failed" => (TaskPhase::Failed, "failed"),
+                            _ => (TaskPhase::Queued, "queued"),
                         };
-                        super::operations::JobLog::phase(phase, None);
+                        super::operations::JobLog::target_phase(
+                            phase,
+                            None,
+                            Some(stage_state),
+                            None,
+                            Some(started_at.elapsed().as_millis() as u64),
+                        );
                         Ok(job)
                     },
                     "run_job",
@@ -397,13 +411,25 @@ async fn run(
     };
     control.progress.durable(&snapshot);
     if snapshot.state() == JobState::Completed {
-        return job_wire(binding, &snapshot);
+        let transfer = ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await
+            .ok()
+            .map(|(_, transfer)| transfer);
+        return job_wire(binding, &snapshot, transfer.as_ref());
     }
     if snapshot.state() == JobState::Cancelled || control.cancel.is_cancelled() {
         return withdraw(&ingest, binding).await;
     }
     if control.shutdown.is_cancelled() {
-        return job_wire(binding, &snapshot);
+        let transfer = ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await
+            .ok()
+            .map(|(_, transfer)| transfer);
+        return job_wire(binding, &snapshot, transfer.as_ref());
     }
     store.check_placement_source(binding).await?;
     let plugin = plugin.ok_or(Error::Conflict)?;
@@ -461,6 +487,32 @@ async fn execute(
     // Admission owns its SQL even if cancel or close arrives while it waits.
     let mut delay = Duration::from_millis(250);
     loop {
+        let scratch_guard = match &control.scratch_admission {
+            Some(scratch) => {
+                let bytes = scratch.reservation_for_request(&binding.request);
+                match scratch
+                    .acquire(bytes, &control.cancel, &control.shutdown)
+                    .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(ScratchWaitError::Cancelled) => return withdraw(ingest, binding).await,
+                    Err(ScratchWaitError::Closed) => {
+                        return normalize(
+                            ingest,
+                            binding,
+                            Err(Error::Ingest(weft_ingest::Error::Closed)),
+                        )
+                        .await;
+                    }
+                    Err(ScratchWaitError::ExceedsBudget) => return Err(Error::Capacity),
+                    Err(ScratchWaitError::Io(error)) => return Err(Error::Io(Arc::new(error))),
+                    Err(ScratchWaitError::Worker(error)) => {
+                        return Err(Error::Worker(Arc::new(error)));
+                    }
+                }
+            }
+            None => None,
+        };
         match ingest
             .start_with_target_exclusion(
                 &binding.request.key,
@@ -500,14 +552,20 @@ async fn execute(
                     }
                 };
                 let outcome = control.progress.observe(handle.progress(), waiting).await;
+                drop(scratch_guard);
                 if !control.wait_for_capacity || !matches!(&outcome, Err(e) if storage_exhausted(e))
                 {
                     return normalize(ingest, binding, outcome).await;
                 }
                 control.progress.requeue_before_claim();
             }
-            Err(weft_ingest::Error::Capacity) if control.wait_for_capacity => {}
-            Err(error) => return normalize(ingest, binding, Err(error.into())).await,
+            Err(weft_ingest::Error::Capacity) if control.wait_for_capacity => {
+                drop(scratch_guard);
+            }
+            Err(error) => {
+                drop(scratch_guard);
+                return normalize(ingest, binding, Err(error.into())).await;
+            }
         }
         // A refused pre-claim has released both permits. Keep the same durable
         // intent and observers, without querying PG while storage remains full.
@@ -547,7 +605,13 @@ async fn cancel_join(
 }
 pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<Job> {
     let snapshot = ingest.cancel_and_wait(&binding.request.key).await?;
-    job_wire(binding, &snapshot)
+    let transfer = ingest
+        .jobs()
+        .query_with_transfer(&binding.request.key)
+        .await
+        .ok()
+        .map(|(_, transfer)| transfer);
+    job_wire(binding, &snapshot, transfer.as_ref())
 }
 pub(super) async fn normalize(
     ingest: &IngestRuntime,
@@ -568,7 +632,13 @@ pub(super) async fn normalize(
         }
         Err(error) => return Err(error),
     };
-    job_wire(binding, &snapshot)
+    let transfer = ingest
+        .jobs()
+        .query_with_transfer(&binding.request.key)
+        .await
+        .ok()
+        .map(|(_, transfer)| transfer);
+    job_wire(binding, &snapshot, transfer.as_ref())
 }
 
 pub(super) fn interrupted(error: &Error) -> bool {

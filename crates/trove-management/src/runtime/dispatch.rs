@@ -58,8 +58,18 @@ pub(super) async fn run(
                             if binding.start_on_submit {
                                 dispatch(&manager, &binding, Some(&record), &mut pending).await?;
                             }
-                            manager.job_receipt(&binding, &record).await
-                        }.await;
+                            let transfer = manager
+                                .ingest
+                                .jobs()
+                                .query_with_transfer(&binding.request.key)
+                                .await
+                                .ok()
+                                .map(|(_, transfer)| transfer);
+                            manager
+                                .job_receipt(&binding, &record, transfer.as_ref())
+                                .await
+                        }
+                        .await;
                         let _ = reply.send(result);
                     }
                     Command::Recover(plugin, reply) => {

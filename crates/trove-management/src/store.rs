@@ -49,6 +49,8 @@ pub(crate) struct CredentialSnapshot {
 pub(crate) struct HostPaths {
     pub(crate) logs: std::path::PathBuf,
     pub(crate) cas: std::path::PathBuf,
+    pub(crate) scratch: Option<crate::scratch::ScratchLocation>,
+    pub(crate) database_volume_shared_path: Option<std::path::PathBuf>,
 }
 
 /// Borrows the platform pool. It does not close the database or start workers.
@@ -190,7 +192,26 @@ impl ManagementStore {
     }
     /// Bind the same native directories the logging owner and FileStore opened.
     pub fn attach_host_operations(&mut self, logs: std::path::PathBuf, cas: std::path::PathBuf) {
-        self.operations = Some(HostPaths { logs, cas });
+        let scratch = cas.parent().map(crate::scratch::resolve_scratch_location);
+        let database_volume_shared_path = crate::scratch::resolve_db_volume_shared_path();
+        self.attach_host_operations_with_volumes(logs, cas, scratch, database_volume_shared_path);
+    }
+
+    /// Bind native operational directories along with explicit scratch and
+    /// deploy-verified shared database volume paths.
+    pub fn attach_host_operations_with_volumes(
+        &mut self,
+        logs: std::path::PathBuf,
+        cas: std::path::PathBuf,
+        scratch: Option<crate::scratch::ScratchLocation>,
+        database_volume_shared_path: Option<std::path::PathBuf>,
+    ) {
+        self.operations = Some(HostPaths {
+            logs,
+            cas,
+            scratch,
+            database_volume_shared_path,
+        });
     }
 
     pub fn job_budget(&self) -> JobBudget {

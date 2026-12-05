@@ -263,4 +263,114 @@ impl ManagementStore {
         )
         .await
     }
+
+    /// Bounded, server-filtered target projection for one validated Management job binding.
+    /// Target names remain strictly inside this authorized response and never enter logs.
+    pub(crate) async fn job_targets(
+        &self,
+        key: &weft_ingest::JobKey,
+        after_target_key: &str,
+        limit: u32,
+        filter: JobTargetFilter,
+        has_catalog: bool,
+    ) -> Result<(Vec<JobTarget>, String)> {
+        use sea_orm::sea_query::{Cond, Order};
+        let mut query = Query::select();
+        query
+            .columns([
+                "target_key",
+                "name",
+                "directory",
+                "staged_bytes",
+                "high_water_bytes",
+                "sealed",
+                "projected",
+                "excluded",
+                "failure",
+            ])
+            .from("weft_ingest_target")
+            .and_where(Expr::col("namespace").eq(&key.namespace))
+            .and_where(Expr::col("command_id").eq(&key.command_id))
+            .and_where(Expr::col("target_key").gt(after_target_key))
+            .order_by("target_key", Order::Asc)
+            .limit(u64::from(limit) + 1);
+        match filter {
+            JobTargetFilter::Unspecified | JobTargetFilter::All => {}
+            JobTargetFilter::Failed => {
+                query.and_where(Expr::col("failure").is_not_null());
+            }
+            JobTargetFilter::Active => {
+                let file_active = if has_catalog {
+                    Cond::any()
+                        .add(Expr::col("sealed").eq(false))
+                        .add(Expr::col("item_id").is_null())
+                        .add(Expr::col("projected").eq(false))
+                } else {
+                    Cond::any()
+                        .add(Expr::col("sealed").eq(false))
+                        .add(Expr::col("item_id").is_null())
+                };
+                let unfinished = Cond::any()
+                    .add(
+                        Cond::all()
+                            .add(Expr::col("directory").eq(true))
+                            .add(Expr::col("enumerated").eq(false)),
+                    )
+                    .add(
+                        Cond::all()
+                            .add(Expr::col("directory").eq(false))
+                            .add(file_active),
+                    );
+                query
+                    .and_where(Expr::col("failure").is_null())
+                    .and_where(Expr::col("excluded").eq(false))
+                    .cond_where(unfinished);
+            }
+        }
+        let rows = self.connection.query_all(&query).await?;
+        let has_more = rows.len() > limit as usize;
+        let mut targets = Vec::with_capacity(rows.len().min(limit as usize));
+        for row in rows.into_iter().take(limit as usize) {
+            let target_key: String = row.try_get_by_index(0)?;
+            let name: String = row.try_get_by_index(1)?;
+            let directory: bool = row.try_get_by_index(2)?;
+            let staged_bytes =
+                u64::try_from(row.try_get_by_index::<i64>(3)?).map_err(|_| Error::Schema)?;
+            let high_water_bytes =
+                u64::try_from(row.try_get_by_index::<i64>(4)?).map_err(|_| Error::Schema)?;
+            let sealed: bool = row.try_get_by_index(5)?;
+            let projected: bool = row.try_get_by_index(6)?;
+            let excluded: bool = row.try_get_by_index(7)?;
+            let failure_bytes: Option<Vec<u8>> = row.try_get_by_index(8)?;
+            let failure = match failure_bytes {
+                Some(bytes) => {
+                    let parsed: weft_ingest::jobs::JobFailure =
+                        serde_json::from_slice(&bytes).map_err(|_| Error::Schema)?;
+                    Some(PublicationFailure::from(parsed))
+                }
+                None => None,
+            };
+            targets.push(JobTarget {
+                target_key,
+                name,
+                directory,
+                staged_bytes,
+                high_water_bytes,
+                sealed,
+                projected,
+                excluded,
+                failure: failure.into(),
+                ..Default::default()
+            });
+        }
+        let next_target_key = if has_more {
+            targets
+                .last()
+                .map(|target| target.target_key.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok((targets, next_target_key))
+    }
 }

@@ -8,6 +8,34 @@ use weft_ingest::{ProgressOutcome, ProgressSnapshot};
 struct Projection {
     value: JobProgress,
     ingest_sequence: Option<u64>,
+    stage_started_at: Option<std::time::Instant>,
+}
+
+/// W2-0 SEAM: Mirrors per-slot active target progress coming from `weft-ingest`
+/// W1-A (`ProgressSnapshot::active_targets`).
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveTargetSnapshot {
+    pub(crate) target_key: String,
+    pub(crate) stage: Option<weft_plugin_sdk::Progress>,
+    pub(crate) provider: Option<weft_plugin_host::ProgressUpdate>,
+    pub(crate) received_bytes: u64,
+    pub(crate) received_total: Option<u64>,
+}
+
+/// W2-0 SEAM: Switch to mapping `input.active_targets` once W1-A lands in `Cargo.lock`.
+pub(crate) fn extract_active_targets(_input: &ProgressSnapshot) -> Vec<ActiveTargetSnapshot> {
+    Vec::new()
+}
+
+pub(crate) fn active_target_wire(value: &ActiveTargetSnapshot) -> ActiveTargetProgress {
+    ActiveTargetProgress {
+        target_key: value.target_key.clone(),
+        stage: value.stage.as_ref().map(stage).into(),
+        provider: value.provider.as_ref().map(provider).into(),
+        received_bytes: value.received_bytes,
+        received_total: value.received_total,
+        ..Default::default()
+    }
 }
 
 #[derive(Clone)]
@@ -51,6 +79,7 @@ impl ProgressState {
                     ..Default::default()
                 },
                 ingest_sequence: None,
+                stage_started_at: None,
             })
             .0,
         )
@@ -102,14 +131,41 @@ impl ProgressState {
                 return false;
             }
             current.attempt = input.attempt;
-            current.target_key.clone_from(&input.target_key);
+            let previous_target = current.target_key.clone();
             let previous_phase = current.stage.as_option().and_then(|s| s.phase.as_known());
+            let previous_stage_state = current
+                .stage
+                .as_option()
+                .and_then(|s| s.stage_state.as_known());
+            current.target_key.clone_from(&input.target_key);
             current.stage = input.stage.as_ref().map(stage).into();
-            if let Some(phase) = current.stage.as_option().and_then(|s| s.phase.as_known())
-                && previous_phase != Some(phase)
+            if let Some(current_stage) = current.stage.as_option()
+                && let Some(phase) = current_stage.phase.as_known()
             {
-                super::operations::JobLog::phase(phase, Some(input.received_bytes));
+                let current_stage_state = current_stage.stage_state.as_known();
+                if previous_phase != Some(phase)
+                    || previous_target != current.target_key
+                    || previous_stage_state != current_stage_state
+                {
+                    let now = std::time::Instant::now();
+                    let duration_ms = projection
+                        .stage_started_at
+                        .map(|started| now.saturating_duration_since(started).as_millis() as u64);
+                    projection.stage_started_at = Some(now);
+                    let stage_state_label = current_stage_state.and_then(stage_state_name);
+                    super::operations::JobLog::target_phase(
+                        phase,
+                        current.target_key.as_deref(),
+                        stage_state_label,
+                        Some(input.received_bytes),
+                        duration_ms,
+                    );
+                }
             }
+            current.active_targets = extract_active_targets(&input)
+                .iter()
+                .map(active_target_wire)
+                .collect();
             current.provider = input.provider.as_ref().map(provider).into();
             current.received_bytes = input.received_bytes;
             current.received_total = input.received_total;
@@ -287,7 +343,7 @@ impl Management {
             .await
         {
             Ok((record, transfer)) => {
-                job_wire(&binding, &record)?;
+                job_wire(&binding, &record, Some(&transfer))?;
                 state.restore(&record, &transfer);
             }
             Err(weft_ingest::jobs::JobError::NotFound) => {}
@@ -378,6 +434,15 @@ fn durable(value: JobState) -> DurableJobState {
         JobState::Completed => DurableJobState::Completed,
         JobState::Cancelled => DurableJobState::Cancelled,
         JobState::Failed => DurableJobState::Failed,
+    }
+}
+
+fn stage_state_name(state: TaskStageState) -> Option<&'static str> {
+    match state {
+        TaskStageState::Running => Some("active"),
+        TaskStageState::Finished => Some("completed"),
+        TaskStageState::Reused => Some("reused"),
+        TaskStageState::Unspecified => None,
     }
 }
 

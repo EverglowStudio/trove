@@ -147,6 +147,7 @@ pub(crate) fn validate_diagnostic_label<'a>(
     }
     if label
         .strip_prefix("plugin.rpc/")
+        .or_else(|| label.strip_prefix("plugin.protocol/"))
         .or_else(|| label.strip_prefix("connect/"))
         .is_some_and(|code| code.parse::<connectrpc::ErrorCode>().is_ok())
         || matches!(
@@ -161,6 +162,14 @@ pub(crate) fn validate_diagnostic_label<'a>(
                 | "publication/item"
                 | "publication/capacity"
                 | "publication/worker"
+                | "plugin.respawned"
+                | "plugin.crashed"
+                | "plugin.cleanup"
+                | "plugin.quarantined"
+                | "plugin.worker_stopped"
+                | "plugin.timeout"
+                | "plugin.closed"
+                | "plugin.identity"
                 | "plugin.rpc/unavailable/browser.media_io"
                 | "plugin.rpc/unavailable/sdk.closing"
                 | "plugin.rpc/unavailable/host.progress_observation_ended"
@@ -676,6 +685,15 @@ impl<'a> Node<'a> {
 
 pub(super) fn project(error: &Error) -> Diagnostic {
     project_for(error, None, None)
+}
+
+pub(crate) fn plugin_failure_label(
+    error: &weft_plugin_host::Error,
+    plugin_id: &str,
+    diagnostics: &ProviderDiagnostics,
+) -> String {
+    let wrapped = Error::Plugin(error.clone());
+    project_for(&wrapped, Some(plugin_id), Some(diagnostics)).primary
 }
 
 pub(super) fn project_for(

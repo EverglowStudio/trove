@@ -95,7 +95,35 @@ impl Worker {
                         .boxed()
                     });
                 let running = async {
-                    let handle = self.ingest.start_with_context(&key, client.handle().clone(), preparation).await?;
+                    let _scratch_guard = match &self.scratch_admission {
+                        Some(scratch) => {
+                            let bytes = scratch.reservation_for_request(&plan.request);
+                            match scratch.acquire(bytes, &self.cancel, &self.cancel).await {
+                                Ok(guard) => Some(guard),
+                                Err(ScratchWaitError::Cancelled | ScratchWaitError::Closed) => {
+                                    return self
+                                        .ingest
+                                        .cancel_and_wait(&key)
+                                        .await
+                                        .map_err(Error::from);
+                                }
+                                Err(ScratchWaitError::ExceedsBudget) => {
+                                    return Err(Error::Capacity);
+                                }
+                                Err(ScratchWaitError::Io(error)) => {
+                                    return Err(Error::Io(Arc::new(error)));
+                                }
+                                Err(ScratchWaitError::Worker(error)) => {
+                                    return Err(Error::Worker(Arc::new(error)));
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let handle = self
+                        .ingest
+                        .start_with_context(&key, client.handle().clone(), preparation)
+                        .await?;
                     let revoked = async {
                         loop {
                             let token = revoked_rx.borrow().clone();
