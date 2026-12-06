@@ -11,12 +11,16 @@ use trove_core::library::{
     catalog::{
         facts::*,
         projection::{
-            MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PUBLICATION_PROVIDER, PromotionOutcome,
-            PromotionRequest, PublicationMetadata, PublishedFile, SUMMARY_PROPERTY,
+            MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PUBLICATION_LOCATION_NAMESPACE, PUBLICATION_PROVIDER,
+            PromotionOutcome, PromotionRequest, PublicationMetadata, PublishedFile,
+            SUMMARY_PROPERTY,
         },
         *,
     },
-    views::{NativeViewLayout, ProviderViewSpec},
+    views::{
+        DirectoryKey, EntryIdentity, NativeViewLayout, ProviderViewSpec, ViewEntry,
+        ViewLookupRequest, ViewPageRequest, ViewRef, presets,
+    },
 };
 use weft_core::{
     ErrorCode,
@@ -860,9 +864,16 @@ async fn vnext_ext_cap_lazy_work_body_and_multi_variant_representations() {
         .unwrap();
 
     let work_id = lookup(&library, WORK_TYPE, "entry/vnext/1").await;
-    assert!(edges(&library, &work_id, HAS_BODY_RELATION).await.is_empty());
+    assert!(
+        edges(&library, &work_id, HAS_BODY_RELATION)
+            .await
+            .is_empty()
+    );
     let work = library.get(work_id.clone()).await.unwrap();
-    assert_eq!(work.properties[SOURCE_URL], "https://example.invalid/posts/1");
+    assert_eq!(
+        work.properties[SOURCE_URL],
+        "https://example.invalid/posts/1"
+    );
     assert_eq!(work.properties[SOURCE_HOST], "example.invalid");
     assert_eq!(work.properties[EXT_PROPERTY]["alpha"], 1);
     assert_eq!(work.properties[EXT_PROPERTY]["keep"], "original");
@@ -1411,7 +1422,11 @@ async fn subscription_and_projection_preserve_plugin_and_view_providers_when_dis
     assert_eq!(raw_b.properties[SOURCE_PROVIDER], VIEW_ID);
     assert_eq!(raw_b.properties[PUBLICATION_PROVIDER], PLUGIN_ID);
     assert_eq!(
-        catalog.subscription(bound_b.item_id).await.unwrap().subscription,
+        catalog
+            .subscription(bound_b.item_id)
+            .await
+            .unwrap()
+            .subscription,
         draft_b
     );
 
@@ -1461,6 +1476,551 @@ async fn subscription_and_projection_preserve_plugin_and_view_providers_when_dis
         ErrorCode::FailedPrecondition
     );
 
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn source_tree_live_publication_upserts_location_updates_moves_and_rejects_traversal() {
+    Box::pin(source_tree_live_publication_fixture()).await;
+}
+
+async fn view_page_boxed(
+    views: &trove_core::library::views::Views<'_, Library>,
+    request: ViewPageRequest,
+) -> trove_core::library::views::ViewPage {
+    Box::pin(views.page(request)).await.unwrap()
+}
+
+async fn view_lookup_boxed(
+    views: &trove_core::library::views::Views<'_, Library>,
+    request: ViewLookupRequest,
+) -> Option<ViewEntry> {
+    Box::pin(views.lookup(request)).await.unwrap().entry
+}
+
+async fn source_tree_live_publication_fixture() {
+    const PLUGIN_ID: &str = "fixture.drive";
+    const VIEW_ID: &str = "drive";
+
+    let temp = tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("source-tree.sqlite").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let manifest = import(&owner, temp.path()).await;
+    let library = Library::local(owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+
+    let clip_file = publish(&library, &manifest, "clip.mp4").await;
+    let top_file = publish(&library, &manifest, "top.mp4").await;
+    let direct_file = publish(&library, &manifest, "direct.mp4").await;
+
+    let view = ProviderViewSpec {
+        id: VIEW_ID.into(),
+        label: VIEW_ID.into(),
+        short_code: Some("dr".into()),
+        layout: NativeViewLayout::SourceTree,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_creator_split_at: None,
+        date_source_label: None,
+    };
+
+    let make_payload = |work_id: &str,
+                        media_id: &str,
+                        name: &str,
+                        direct_rel: Option<&str>,
+                        ext_rel: Option<&str>,
+                        root_folder_id: Option<&str>| {
+        let mut media = json!({
+            "external_id": { "namespace": PLUGIN_ID, "value": media_id },
+            "name": name,
+            "kind": "video",
+            "mime": "video/mp4",
+        });
+        if let Some(rel) = direct_rel {
+            media["source_rel_path"] = json!(rel);
+        }
+        let mut ext = serde_json::Map::new();
+        if let Some(rel) = ext_rel {
+            ext.insert("source_rel_path".into(), json!(rel));
+        }
+        if let Some(root) = root_folder_id {
+            ext.insert("root_folder_id".into(), json!(root));
+        }
+        if !ext.is_empty() {
+            media["ext"] = Value::Object(ext);
+        }
+        serde_json::to_vec(&json!({
+            "work": {
+                "external_id": { "namespace": PLUGIN_ID, "value": work_id },
+                "title": name,
+            },
+            "media": media,
+        }))
+        .unwrap()
+    };
+
+    // Path traversal and empty/invalid paths must fail cleanly before any DB write.
+    let before = library.state().await.unwrap();
+    for bad in [
+        "../escape.mp4",
+        "dir_a/../escape.mp4",
+        "./clip.mp4",
+        "dir_a/./clip.mp4",
+        "/",
+        "///",
+        "dir_a\\escape.mp4",
+    ] {
+        let ext_payload = make_payload("w/bad", "m/bad", "bad.mp4", None, Some(bad), None);
+        assert_eq!(
+            PublicationMetadata::parse(&ext_payload).err().unwrap().code,
+            ErrorCode::InvalidArgument,
+            "ext source_rel_path {bad:?} must be rejected"
+        );
+        let direct_payload = make_payload("w/bad", "m/bad", "bad.mp4", Some(bad), None, None);
+        assert_eq!(
+            PublicationMetadata::parse(&direct_payload)
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::InvalidArgument,
+            "direct source_rel_path {bad:?} must be rejected"
+        );
+    }
+    let empty_direct = make_payload("w/bad", "m/bad", "bad.mp4", Some(""), None, None);
+    assert_eq!(
+        PublicationMetadata::parse(&empty_direct)
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(library.state().await.unwrap(), before);
+
+    // 1. Live publication with media.ext["source_rel_path"] + explicit root_folder_id
+    //    and redundant slashes normalizes cleanly to "dir_a/dir_b/clip.mp4".
+    let initial_meta = PublicationMetadata::parse(&make_payload(
+        "w/1",
+        "m/1",
+        "clip.mp4",
+        None,
+        Some("/dir_a//dir_b/clip.mp4/"),
+        Some("root-42"),
+    ))
+    .unwrap();
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &clip_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &initial_meta,
+        )
+        .await
+        .unwrap();
+
+    // 2. Top-level file via ext["source_rel_path"] without root_folder_id defaults root_id to view.id.
+    let top_meta = PublicationMetadata::parse(&make_payload(
+        "w/2",
+        "m/2",
+        "top.mp4",
+        None,
+        Some("top.mp4"),
+        None,
+    ))
+    .unwrap();
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &top_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &top_meta,
+        )
+        .await
+        .unwrap();
+
+    // 3. Direct media.source_rel_path takes precedence over media.ext["source_rel_path"].
+    let direct_meta = PublicationMetadata::parse(&make_payload(
+        "w/3",
+        "m/3",
+        "direct.mp4",
+        Some("direct_dir/direct.mp4"),
+        Some("ignored_dir/ignored.mp4"),
+        None,
+    ))
+    .unwrap();
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &direct_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &direct_meta,
+        )
+        .await
+        .unwrap();
+
+    // Verify deterministic trove:source_location properties and artifact edge.
+    let member_ext = initial_meta.member_external_id(PLUGIN_ID).unwrap();
+    let expected_loc_ext = ExternalId {
+        namespace: PUBLICATION_LOCATION_NAMESPACE.into(),
+        value: format!("location:root-42:{}", member_ext.value),
+    };
+    let loc_lookup = catalog
+        .lookup(
+            Some(SOURCE_LOCATION_TYPE.into()),
+            expected_loc_ext,
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(loc_lookup.entries.len(), 1);
+    let loc_id = loc_lookup.entries[0].item.id.clone();
+    let loc_item = library.get(loc_id.clone()).await.unwrap();
+    assert_eq!(loc_item.summary.title, "clip.mp4");
+    assert_eq!(loc_item.properties[SOURCE_PROVIDER], VIEW_ID);
+    assert_eq!(loc_item.properties[SOURCE_ROOT_ID], "root-42");
+    assert_eq!(loc_item.properties[SOURCE_PARENT_DIR], "dir_a/dir_b");
+    assert_eq!(loc_item.properties[SOURCE_REL_PATH], "dir_a/dir_b/clip.mp4");
+    assert_eq!(
+        loc_item.properties[SOURCE_DIR_COMPONENTS],
+        json!(["dir_a", "dir_b"])
+    );
+
+    let top_member_ext = top_meta.member_external_id(PLUGIN_ID).unwrap();
+    let top_loc_lookup = catalog
+        .lookup(
+            Some(SOURCE_LOCATION_TYPE.into()),
+            ExternalId {
+                namespace: PUBLICATION_LOCATION_NAMESPACE.into(),
+                value: format!("location:{VIEW_ID}:{}", top_member_ext.value),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(top_loc_lookup.entries.len(), 1);
+    let top_loc = library
+        .get(top_loc_lookup.entries[0].item.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(top_loc.properties[SOURCE_ROOT_ID], VIEW_ID);
+    assert_eq!(top_loc.properties[SOURCE_PARENT_DIR], "");
+    assert_eq!(top_loc.properties[SOURCE_REL_PATH], "top.mp4");
+    assert_eq!(top_loc.properties[SOURCE_DIR_COMPONENTS], json!([]));
+
+    // Verify exact replay is strictly idempotent.
+    let version_after_create = library.state().await.unwrap().applied_version;
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &clip_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &initial_meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        version_after_create
+    );
+
+    // Compile & traverse presets::native_with_providers(&[view]) (NativeViewLayout::SourceTree).
+    let providers = [view.clone()];
+    assert_eq!(
+        presets::native_with_providers(&providers).identity.id,
+        presets::NATIVE_VIEW
+    );
+    let views = library.views_with_providers(&providers).unwrap();
+    let dir_key = |entry: &ViewEntry| -> DirectoryKey {
+        match &entry.identity {
+            EntryIdentity::Directory { key } => key.clone(),
+            _ => panic!("expected directory entry, got {entry:?}"),
+        }
+    };
+    let open_provider_dir = || async {
+        let plan = Box::pin(views.open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        }))
+        .await
+        .unwrap();
+        let roots = view_page_boxed(
+            &views,
+            ViewPageRequest {
+                view: plan.definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 128,
+            },
+        )
+        .await;
+        let provider_entry = roots
+            .entries
+            .iter()
+            .find(|entry| entry.name == VIEW_ID)
+            .expect("SourceTree provider directory missing at native root");
+        (plan, dir_key(provider_entry))
+    };
+
+    let (plan, provider_dir) = open_provider_dir().await;
+    let top_entries = view_page_boxed(
+        &views,
+        ViewPageRequest {
+            view: plan.definition.identity.clone(),
+            directory: provider_dir.clone(),
+            generation: Some(plan.generation.clone()),
+            after: String::new(),
+            limit: 128,
+        },
+    )
+    .await;
+    let top_names: Vec<_> = top_entries
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(top_names, vec!["dir_a", "direct_dir", "top.mp4"]);
+
+    let dir_a = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: provider_dir.clone(),
+            generation: plan.generation.clone(),
+            name: "dir_a".into(),
+        },
+    )
+    .await
+    .expect("dir_a missing");
+    let dir_b = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: dir_key(&dir_a),
+            generation: plan.generation.clone(),
+            name: "dir_b".into(),
+        },
+    )
+    .await
+    .expect("dir_b missing");
+    let clip_entry = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: dir_key(&dir_b),
+            generation: plan.generation.clone(),
+            name: "clip.mp4".into(),
+        },
+    )
+    .await
+    .expect("clip.mp4 missing");
+    assert!(matches!(
+        clip_entry.identity,
+        EntryIdentity::LocationOccurrence { ref location, ref file, .. }
+            if location == &loc_id && file == &clip_file
+    ));
+
+    let direct_dir = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: provider_dir,
+            generation: plan.generation.clone(),
+            name: "direct_dir".into(),
+        },
+    )
+    .await
+    .expect("direct_dir missing");
+    let direct_entry = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory: dir_key(&direct_dir),
+            generation: plan.generation.clone(),
+            name: "direct.mp4".into(),
+        },
+    )
+    .await
+    .expect("direct.mp4 missing");
+    assert!(matches!(
+        direct_entry.identity,
+        EntryIdentity::LocationOccurrence { ref file, .. } if file == &direct_file
+    ));
+
+    // 4. Re-publish the same member with moved path "dir_c/renamed.mp4" (same root_folder_id).
+    //    Location updates in place; no extra items/edges and zero ghost entries at dir_a/dir_b/clip.mp4.
+    let counts_before_move = library.state().await.unwrap();
+    let moved_meta = PublicationMetadata::parse(&make_payload(
+        "w/1",
+        "m/1",
+        "renamed.mp4",
+        None,
+        Some("dir_c/renamed.mp4"),
+        Some("root-42"),
+    ))
+    .unwrap();
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &clip_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &moved_meta,
+        )
+        .await
+        .unwrap();
+    let counts_after_move = library.state().await.unwrap();
+    assert_eq!(counts_after_move.item_count, counts_before_move.item_count);
+    assert_eq!(counts_after_move.edge_count, counts_before_move.edge_count);
+
+    let moved_loc = library.get(loc_id.clone()).await.unwrap();
+    assert_eq!(moved_loc.summary.title, "renamed.mp4");
+    assert_eq!(moved_loc.properties[SOURCE_PARENT_DIR], "dir_c");
+    assert_eq!(moved_loc.properties[SOURCE_REL_PATH], "dir_c/renamed.mp4");
+    assert_eq!(
+        moved_loc.properties[SOURCE_DIR_COMPONENTS],
+        json!(["dir_c"])
+    );
+
+    let (moved_plan, moved_provider_dir) = open_provider_dir().await;
+    let moved_top = view_page_boxed(
+        &views,
+        ViewPageRequest {
+            view: moved_plan.definition.identity.clone(),
+            directory: moved_provider_dir.clone(),
+            generation: Some(moved_plan.generation.clone()),
+            after: String::new(),
+            limit: 128,
+        },
+    )
+    .await;
+    let moved_top_names: Vec<_> = moved_top.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(moved_top_names, vec!["dir_c", "direct_dir", "top.mp4"]);
+    assert!(
+        view_lookup_boxed(
+            &views,
+            ViewLookupRequest {
+                view: moved_plan.definition.identity.clone(),
+                directory: moved_provider_dir.clone(),
+                generation: moved_plan.generation.clone(),
+                name: "dir_a".into(),
+            },
+        )
+        .await
+        .is_none(),
+        "ghost directory dir_a must not exist after move"
+    );
+    let dir_c = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: moved_plan.definition.identity.clone(),
+            directory: moved_provider_dir,
+            generation: moved_plan.generation.clone(),
+            name: "dir_c".into(),
+        },
+    )
+    .await
+    .expect("dir_c missing");
+    let renamed_entry = view_lookup_boxed(
+        &views,
+        ViewLookupRequest {
+            view: moved_plan.definition.identity.clone(),
+            directory: dir_key(&dir_c),
+            generation: moved_plan.generation.clone(),
+            name: "renamed.mp4".into(),
+        },
+    )
+    .await
+    .expect("renamed.mp4 missing");
+    assert!(matches!(
+        renamed_entry.identity,
+        EntryIdentity::LocationOccurrence { ref location, ref file, .. }
+            if location == &loc_id && file == &clip_file
+    ));
+
+    // 5. Move the same member all the way to root level ("moved_root.mp4"):
+    //    dir_c vanishes cleanly and moved_root.mp4 appears directly under <provider>/.
+    let root_move_meta = PublicationMetadata::parse(&make_payload(
+        "w/1",
+        "m/1",
+        "moved_root.mp4",
+        None,
+        Some("moved_root.mp4"),
+        Some("root-42"),
+    ))
+    .unwrap();
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &clip_file,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &root_move_meta,
+        )
+        .await
+        .unwrap();
+    let root_loc = library.get(loc_id.clone()).await.unwrap();
+    assert_eq!(root_loc.summary.title, "moved_root.mp4");
+    assert_eq!(root_loc.properties[SOURCE_PARENT_DIR], "");
+    assert_eq!(root_loc.properties[SOURCE_REL_PATH], "moved_root.mp4");
+    assert_eq!(root_loc.properties[SOURCE_DIR_COMPONENTS], json!([]));
+
+    let (root_plan, root_provider_dir) = open_provider_dir().await;
+    let root_top = view_page_boxed(
+        &views,
+        ViewPageRequest {
+            view: root_plan.definition.identity.clone(),
+            directory: root_provider_dir.clone(),
+            generation: Some(root_plan.generation.clone()),
+            after: String::new(),
+            limit: 128,
+        },
+    )
+    .await;
+    let root_top_names: Vec<_> = root_top.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        root_top_names,
+        vec!["direct_dir", "moved_root.mp4", "top.mp4"]
+    );
+    assert!(
+        view_lookup_boxed(
+            &views,
+            ViewLookupRequest {
+                view: root_plan.definition.identity.clone(),
+                directory: root_provider_dir,
+                generation: root_plan.generation.clone(),
+                name: "dir_c".into(),
+            },
+        )
+        .await
+        .is_none(),
+        "ghost directory dir_c must not exist after moving to root"
+    );
+
+    drop(views);
     drop(library);
     owner.close().await.unwrap();
 }

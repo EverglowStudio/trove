@@ -11,6 +11,14 @@ struct BindingPublication<'a> {
     ext: Option<&'a Map<String, Value>>,
 }
 
+struct LocationPublication<'a> {
+    provider: &'a str,
+    effective_provider: &'a str,
+    root_id: &'a str,
+    artifact_external_id: &'a ExternalId,
+    source_path: &'a NormalizedSourcePath,
+}
+
 impl Catalog<'_> {
     pub(super) async fn publication_member(
         &self,
@@ -69,10 +77,13 @@ impl Catalog<'_> {
             .collection
             .clone()
             .or_else(|| public.work.collection.clone());
+        let source_path = public.media.normalized_source_path()?;
+        let explicit_root_id = public.media.source_root_id()?;
         let presentation = PresentationFacts {
             original_name: Some(public.media.name.clone()),
             provider_work_id: Some(public.work.external_id.value.clone()),
             provider_file_id: Some(public.media.external_id.value.clone()),
+            source_relative_path: source_path.as_ref().map(|path| path.rel_path.clone()),
             collection,
             binding_key: Some(external_id.value.clone()),
             ..PresentationFacts::default()
@@ -145,7 +156,7 @@ impl Catalog<'_> {
                     Record {
                         type_id: ARTIFACT_TYPE.into(),
                         title: public.media.name.clone(),
-                        external_id: Some(external_id),
+                        external_id: Some(external_id.clone()),
                         properties: initial_props,
                     },
                     &artifact_facts,
@@ -162,6 +173,22 @@ impl Catalog<'_> {
             mutations,
         )
         .await?;
+        if let Some(source_path) = source_path.as_ref() {
+            let effective_provider = source.provider.as_deref().unwrap_or(provider);
+            let root_id = explicit_root_id.unwrap_or(effective_provider);
+            self.upsert_publication_location(
+                &artifact,
+                LocationPublication {
+                    provider,
+                    effective_provider,
+                    root_id,
+                    artifact_external_id: &external_id,
+                    source_path,
+                },
+                mutations,
+            )
+            .await?;
+        }
         let variant_key = public
             .media
             .variant_key
@@ -197,6 +224,85 @@ impl Catalog<'_> {
                 facts: binding,
                 ext: public.media.ext.as_ref().filter(|ext| !ext.is_empty()),
             },
+            mutations,
+        )
+        .await
+    }
+
+    async fn upsert_publication_location(
+        &self,
+        artifact: &ItemRef,
+        location: LocationPublication<'_>,
+        mutations: &mut Vec<ItemMutation>,
+    ) -> Result<(), ConnectError> {
+        let LocationPublication {
+            provider,
+            effective_provider,
+            root_id,
+            artifact_external_id,
+            source_path,
+        } = location;
+        let location_external_id = publication_location_external_id(artifact_external_id, root_id);
+        let mut properties = ItemProperties::new();
+        properties.insert(facts::SOURCE_PROVIDER.into(), effective_provider.into());
+        properties.insert(facts::SOURCE_ROOT_ID.into(), root_id.into());
+        properties.insert(
+            facts::SOURCE_PARENT_DIR.into(),
+            source_path.parent_dir.clone().into(),
+        );
+        properties.insert(
+            facts::SOURCE_REL_PATH.into(),
+            source_path.rel_path.clone().into(),
+        );
+        properties.insert(
+            facts::SOURCE_DIR_COMPONENTS.into(),
+            serde_json::json!(source_path.dir_components),
+        );
+        let matches = self
+            .lookup(
+                Some(SOURCE_LOCATION_TYPE.into()),
+                location_external_id.clone(),
+                String::new(),
+                2,
+            )
+            .await?;
+        let location_ref = match matches.entries.as_slice() {
+            [] => {
+                mutations.push(record_mutation(
+                    "source-location".into(),
+                    Record {
+                        type_id: SOURCE_LOCATION_TYPE.into(),
+                        title: source_path.leaf.clone(),
+                        external_id: Some(location_external_id),
+                        properties,
+                    },
+                )?);
+                ItemRef::Temp("source-location".into())
+            }
+            [entry] if entry.item.kind == ItemContentKind::Metadata => {
+                let existing = self.library.get(entry.item.id.clone()).await?;
+                update_properties(&existing, properties, mutations)?;
+                let id = ItemRef::Id(existing.summary.id);
+                if existing.summary.title != source_path.leaf {
+                    mutations.push(ItemMutation::SetTitle {
+                        item: id.clone(),
+                        title: source_path.leaf.clone(),
+                    });
+                }
+                id
+            }
+            _ => {
+                return Err(ConnectError::failed_precondition(
+                    "ambiguous publication source location",
+                ));
+            }
+        };
+        self.publication_edge(
+            LOCATED_AT_RELATION,
+            artifact,
+            &location_ref,
+            provider,
+            EdgePresentation::Plain,
             mutations,
         )
         .await
@@ -246,9 +352,10 @@ impl Catalog<'_> {
         let matching: Vec<_> = existing_entries
             .iter()
             .filter(|entry| {
-                entry.edge.as_ref().is_some_and(|edge| {
-                    edge_variant_key(edge) == variant_key
-                })
+                entry
+                    .edge
+                    .as_ref()
+                    .is_some_and(|edge| edge_variant_key(edge) == variant_key)
             })
             .collect();
 
@@ -352,9 +459,8 @@ impl Catalog<'_> {
                                 value: ItemPropertyValue::Json(Value::Object(merged)),
                             });
                         } else {
-                            let path = vec![ItemPropertyPathSegment::Key(
-                                facts::EXT_PROPERTY.into(),
-                            )];
+                            let path =
+                                vec![ItemPropertyPathSegment::Key(facts::EXT_PROPERTY.into())];
                             for (key, value) in changed_ext {
                                 changes.push(ItemPropertyMutation::MapSet {
                                     path: path.clone(),

@@ -25,6 +25,9 @@ use weft_core::{
 pub const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
 const LOCAL_IMPORT_PROVIDER: &str = "weft.local-import";
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
+const MAX_SOURCE_REL_PATH_BYTES: usize = 4096;
+const MAX_SOURCE_REL_PATH_DEPTH: usize = 256;
+const MAX_SOURCE_ROOT_ID_BYTES: usize = 256;
 const WORK_BODY_TEMP_ID: &str = "work-body";
 
 // Require a JSON object at each record boundary. Serde's derived struct
@@ -163,6 +166,8 @@ struct PublicMedia {
     #[serde(default, deserialize_with = "present")]
     source_host: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    source_rel_path: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     ext: Option<Map<String, Value>>,
 }
 
@@ -182,6 +187,7 @@ enum CompanionRole {
 /// An envelope whose immutable provider bytes passed strict structural validation.
 pub struct PublicationMetadata(PublicMetadata);
 pub const PUBLICATION_MEMBER_NAMESPACE: &str = "trove:publication-member";
+pub const PUBLICATION_LOCATION_NAMESPACE: &str = "trove:publication-location";
 
 /// Exact File evidence supplied by the publisher. The view source comes from
 /// the registered plugin's view declaration. Import time belongs to the receipt.
@@ -386,6 +392,8 @@ impl PublicationMetadata {
         if let Some(ext) = &metadata.media.ext {
             facts::validate_ext(ext)?;
         }
+        metadata.media.normalized_source_path()?;
+        metadata.media.source_root_id()?;
         metadata.tags.sort_unstable();
         metadata.tags.dedup();
         for tag in &metadata.tags {
@@ -448,10 +456,105 @@ impl PublicationMetadata {
                 duration_ms: None,
                 source_url: None,
                 source_host: None,
+                source_rel_path: None,
                 ext: None,
             },
             tags: Vec::new(),
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NormalizedSourcePath {
+    pub rel_path: String,
+    pub parent_dir: String,
+    pub leaf: String,
+    pub dir_components: Vec<String>,
+}
+
+pub(super) fn normalize_source_rel_path(raw: &str) -> Result<NormalizedSourcePath, ConnectError> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err(ConnectError::invalid_argument(
+            "invalid source relative path",
+        ));
+    }
+    let segments: Vec<&str> = raw.split('/').filter(|part| !part.is_empty()).collect();
+    if segments.is_empty() || segments.len() > MAX_SOURCE_REL_PATH_DEPTH {
+        return Err(ConnectError::invalid_argument(
+            "invalid source relative path",
+        ));
+    }
+    for segment in &segments {
+        if matches!(*segment, "." | "..")
+            || segment.trim().is_empty()
+            || segment.len() > MAX_ITEM_TITLE_BYTES
+        {
+            return Err(ConnectError::invalid_argument(
+                "invalid source relative path",
+            ));
+        }
+    }
+    let rel_path = segments.join("/");
+    if rel_path.len() > MAX_SOURCE_REL_PATH_BYTES {
+        return Err(ConnectError::invalid_argument(
+            "invalid source relative path",
+        ));
+    }
+    let parent_dir = super::normalize::source_parent_dir(&rel_path);
+    let dir_components = super::normalize::source_directory_components(&rel_path);
+    let leaf = (*segments.last().unwrap_or(&"")).to_owned();
+    Ok(NormalizedSourcePath {
+        rel_path,
+        parent_dir,
+        leaf,
+        dir_components,
+    })
+}
+
+impl PublicMedia {
+    pub(super) fn normalized_source_path(
+        &self,
+    ) -> Result<Option<NormalizedSourcePath>, ConnectError> {
+        if let Some(raw) = self.source_rel_path.as_deref() {
+            return normalize_source_rel_path(raw).map(Some);
+        }
+        if let Some(raw) = self
+            .ext
+            .as_ref()
+            .and_then(|ext| ext.get("source_rel_path"))
+            .and_then(Value::as_str)
+            && !raw.is_empty()
+        {
+            return normalize_source_rel_path(raw).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn source_root_id(&self) -> Result<Option<&str>, ConnectError> {
+        let Some(raw) = self
+            .ext
+            .as_ref()
+            .and_then(|ext| ext.get("root_folder_id"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        nonempty(trimmed, MAX_SOURCE_ROOT_ID_BYTES, "source root id")?;
+        Ok(Some(trimmed))
+    }
+}
+
+pub(super) fn publication_location_external_id(
+    artifact_external_id: &ExternalId,
+    root_id: &str,
+) -> ExternalId {
+    ExternalId {
+        namespace: PUBLICATION_LOCATION_NAMESPACE.into(),
+        value: format!("location:{root_id}:{}", artifact_external_id.value),
     }
 }
 
@@ -1309,4 +1412,63 @@ fn update_publication_record(
         });
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_source_rel_path_handles_slashes_nesting_and_rejects_traversal() {
+        assert_eq!(
+            normalize_source_rel_path("dir_a/dir_b/clip.mp4").unwrap(),
+            NormalizedSourcePath {
+                rel_path: "dir_a/dir_b/clip.mp4".into(),
+                parent_dir: "dir_a/dir_b".into(),
+                leaf: "clip.mp4".into(),
+                dir_components: vec!["dir_a".into(), "dir_b".into()],
+            }
+        );
+        assert_eq!(
+            normalize_source_rel_path("///dir_a//dir_b///clip.mp4/").unwrap(),
+            NormalizedSourcePath {
+                rel_path: "dir_a/dir_b/clip.mp4".into(),
+                parent_dir: "dir_a/dir_b".into(),
+                leaf: "clip.mp4".into(),
+                dir_components: vec!["dir_a".into(), "dir_b".into()],
+            }
+        );
+        assert_eq!(
+            normalize_source_rel_path("/top.mp4").unwrap(),
+            NormalizedSourcePath {
+                rel_path: "top.mp4".into(),
+                parent_dir: String::new(),
+                leaf: "top.mp4".into(),
+                dir_components: Vec::new(),
+            }
+        );
+        for invalid in [
+            "",
+            "/",
+            "///",
+            " ",
+            "dir/ /clip.mp4",
+            ".",
+            "..",
+            "./clip.mp4",
+            "../escape.mp4",
+            "dir_a/../escape.mp4",
+            "dir_a/./clip.mp4",
+            "dir_a/..",
+            "dir_a\\clip.mp4",
+            "dir_a/\0clip.mp4",
+        ] {
+            let err = normalize_source_rel_path(invalid).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "expected InvalidArgument for {invalid:?}"
+            );
+        }
+    }
 }
