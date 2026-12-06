@@ -154,6 +154,7 @@ impl Publications {
                     match resolve_local_import_location(
                         &target.source,
                         self.local_root_scope.as_deref(),
+                        self.local_collection.as_deref(),
                     ) {
                         Ok(Some((root_id, rel_path))) => {
                             match public.with_source_location(root_id.as_deref(), &rel_path) {
@@ -652,6 +653,7 @@ fn decode_hex_bounded(hex: &str, max_bytes: usize) -> Result<Vec<u8>> {
 fn resolve_local_import_location(
     source: &SourceTarget,
     expected_root_scope: Option<&str>,
+    root_directory_name: Option<&str>,
 ) -> Result<Option<(Option<String>, String)>> {
     let Some(rest) = source.id.strip_prefix(LOCAL_IMPORT_PREFIX) else {
         if expected_root_scope.is_some() {
@@ -680,6 +682,25 @@ fn resolve_local_import_location(
         let decoded = decode_hex_bounded(encoded_rel, MAX_LOCAL_IMPORT_RELATIVE_BYTES)?;
         String::from_utf8(decoded)
             .map_err(|_| Error::Invalid("non-UTF-8 local-import relative path"))?
+    };
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains(['\\', '\0'])
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(Error::Invalid("invalid local-import relative path"));
+    }
+    let rel = match root_directory_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(dir) => {
+            if dir.contains(['/', '\\', '\0']) || dir == "." || dir == ".." {
+                return Err(Error::Invalid("invalid local-import root directory name"));
+            }
+            format!("{dir}/{rel}")
+        }
+        None => rel,
     };
     Ok(Some((Some(scope.to_owned()), rel)))
 }
@@ -2049,11 +2070,11 @@ mod tests {
                 .any(|ty| ty == SOURCE_LOCATION_TYPE)
         );
         assert_eq!(location.properties[SOURCE_ROOT_ID], root_scope);
-        assert_eq!(location.properties[SOURCE_REL_PATH], "sub/clip.mp4");
-        assert_eq!(location.properties[SOURCE_PARENT_DIR], "sub");
+        assert_eq!(location.properties[SOURCE_REL_PATH], "films/sub/clip.mp4");
+        assert_eq!(location.properties[SOURCE_PARENT_DIR], "films/sub");
         assert_eq!(
             location.properties[SOURCE_DIR_COMPONENTS],
-            serde_json::json!(["sub"])
+            serde_json::json!(["films", "sub"])
         );
         let serialized_props = serde_json::to_string(&location.properties).unwrap();
         assert!(
