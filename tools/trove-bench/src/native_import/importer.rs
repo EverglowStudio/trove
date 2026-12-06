@@ -1119,71 +1119,133 @@ async fn adopt_and_register_cas(
     let source_roots = cas_source_roots.to_vec();
     let store_for_adopt = store.clone();
     let blobs_vec: Vec<(String, u64)> = unique_blobs.into_iter().collect();
+    let total_blobs = blobs_vec.len();
     let (linked, reused, copied, already_present, missing_source, ready_hashes) =
         tokio::task::spawn_blocking(move || -> Result<_, BoxError> {
+            use std::sync::{
+                Mutex,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            };
             let cancel = CancellationToken::new();
-            let mut linked = 0usize;
-            let mut reused = 0usize;
-            let mut copied = 0usize;
-            let mut already_present = 0usize;
-            let mut missing_source = 0usize;
-            let mut ready_hashes = BTreeSet::new();
+            let next_idx = AtomicUsize::new(0);
+            let done_cnt = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let linked = AtomicUsize::new(0);
+            let reused = AtomicUsize::new(0);
+            let copied = AtomicUsize::new(0);
+            let already_present = AtomicUsize::new(0);
+            let missing_source = AtomicUsize::new(0);
+            let ready_hashes: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4);
 
-            for (hash, size) in blobs_vec {
-                // Check if target CAS already holds the verified object.
-                if let Ok(path) = store_for_adopt.ready_path(&hash)
-                    && path
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_file() && m.len() == size)
-                {
-                    already_present += 1;
-                    ready_hashes.insert(hash);
-                    continue;
-                }
-                let Some(src) = find_cas_source_file(&source_roots, &hash) else {
-                    missing_source += 1;
-                    continue;
-                };
-                let expected = Manifest {
-                    hash: hash.clone(),
-                    size,
-                };
-                match store_for_adopt.adopt_immutable_object(&src, &expected, &cancel) {
-                    Ok(Adoption::Linked) => {
-                        linked += 1;
-                        ready_hashes.insert(hash);
-                    }
-                    Ok(Adoption::Reused) => {
-                        reused += 1;
-                        ready_hashes.insert(hash);
-                    }
-                    Err(FileError::Io(io_err)) if io_err.raw_os_error() == Some(18) => {
-                        // Cross-device (EXDEV) fallback: verified streaming copy into CAS.
-                        let manifest = store_for_adopt.import_file_cancellable(&src, &cancel)?;
-                        if manifest.hash != expected.hash || manifest.size != expected.size {
-                            return Err(format!(
-                                "CAS import hash/size mismatch for {}: expected {} ({}B), got {} ({}B)",
-                                src.display(),
-                                expected.hash,
-                                expected.size,
-                                manifest.hash,
-                                manifest.size
-                            )
-                            .into());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut local_ready = Vec::new();
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some((hash, size)) = blobs_vec.get(idx) else {
+                                break;
+                            };
+                            let size = *size;
+                            // Fast O(1) check: manifest + object presence & exact byte length (no full re-hash/fsync).
+                            if store_for_adopt
+                                .open_reader(hash)
+                                .is_ok_and(|reader| reader.manifest().size == size)
+                            {
+                                already_present.fetch_add(1, Ordering::Relaxed);
+                                local_ready.push(hash.clone());
+                            } else if let Some(src) = find_cas_source_file(&source_roots, hash) {
+                                let expected = Manifest {
+                                    hash: hash.clone(),
+                                    size,
+                                };
+                                match store_for_adopt.adopt_immutable_object(&src, &expected, &cancel) {
+                                    Ok(Adoption::Linked) => {
+                                        linked.fetch_add(1, Ordering::Relaxed);
+                                        local_ready.push(hash.clone());
+                                    }
+                                    Ok(Adoption::Reused) => {
+                                        reused.fetch_add(1, Ordering::Relaxed);
+                                        local_ready.push(hash.clone());
+                                    }
+                                    Err(FileError::Io(io_err)) if io_err.raw_os_error() == Some(18) => {
+                                        match store_for_adopt.import_file_cancellable(&src, &cancel) {
+                                            Ok(manifest) if manifest.hash == expected.hash && manifest.size == expected.size => {
+                                                copied.fetch_add(1, Ordering::Relaxed);
+                                                local_ready.push(hash.clone());
+                                            }
+                                            Ok(manifest) => {
+                                                failed.store(true, Ordering::Relaxed);
+                                                let mut guard = first_err.lock().unwrap();
+                                                if guard.is_none() {
+                                                    *guard = Some(format!(
+                                                        "CAS import hash/size mismatch for {}: expected {} ({}B), got {} ({}B)",
+                                                        src.display(),
+                                                        expected.hash,
+                                                        expected.size,
+                                                        manifest.hash,
+                                                        manifest.size
+                                                    ));
+                                                }
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                failed.store(true, Ordering::Relaxed);
+                                                let mut guard = first_err.lock().unwrap();
+                                                if guard.is_none() {
+                                                    *guard = Some(err.to_string());
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        let mut guard = first_err.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(format!("adopt {hash}: {err}"));
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else {
+                                missing_source.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(10_000) || done == total_blobs {
+                                eprintln!(
+                                    "[cas_adopt] {done}/{total_blobs} present={} linked={} reused={} copied={} missing={}",
+                                    already_present.load(Ordering::Relaxed),
+                                    linked.load(Ordering::Relaxed),
+                                    reused.load(Ordering::Relaxed),
+                                    copied.load(Ordering::Relaxed),
+                                    missing_source.load(Ordering::Relaxed),
+                                );
+                            }
                         }
-                        copied += 1;
-                        ready_hashes.insert(hash);
-                    }
-                    Err(err) => return Err(Box::new(err)),
+                        if !local_ready.is_empty() {
+                            ready_hashes.lock().unwrap().extend(local_ready);
+                        }
+                    });
                 }
+            });
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err.into());
             }
             Ok((
-                linked,
-                reused,
-                copied,
-                already_present,
-                missing_source,
-                ready_hashes,
+                linked.into_inner(),
+                reused.into_inner(),
+                copied.into_inner(),
+                already_present.into_inner(),
+                missing_source.into_inner(),
+                ready_hashes.into_inner().unwrap(),
             ))
         })
         .await

@@ -364,13 +364,21 @@ async fn compile_into_catalog(
         .pin(&request.plan, space)
         .await?
         .ok_or("failed to pin derived snapshot")?;
+    eprintln!("[bench] {} pin: {:.1}ms", request.name, elapsed_ms(start));
     let candidate = catalog
         .begin_derived_using(mount_id, request, Some(&snapshot))
         .await?;
+    let t_prep = Instant::now();
     let plan = snapshot
         .reader
         .prepare(&request.plan, &snapshot.input)
         .await?;
+    eprintln!(
+        "[bench] {} prepare: {:.1}ms",
+        request.name,
+        elapsed_ms(t_prep)
+    );
+    let t_comp = Instant::now();
     let next = Box::pin(catalog.complete_derived_using(
         mount_id,
         &candidate.binding,
@@ -379,8 +387,18 @@ async fn compile_into_catalog(
         Some(&snapshot),
     ))
     .await?;
+    eprintln!(
+        "[bench] {} complete_derived_using: {:.1}ms",
+        request.name,
+        elapsed_ms(t_comp)
+    );
     let root = Box::pin(install_generation(catalog, next, expected)).await?;
     drop(snapshot);
+    eprintln!(
+        "[bench] {} total materialize+install: {:.1}ms",
+        request.name,
+        elapsed_ms(start)
+    );
     Ok((root, elapsed_ms(start)))
 }
 
@@ -683,18 +701,41 @@ fn current_uid_gid(dir: &Path) -> Result<(u32, u32), BoxError> {
 }
 
 async fn snapshot_sqlite_into(src_url: &str, dest_path: &Path) -> Result<(), BoxError> {
+    let start = Instant::now();
+    // Flush WAL if present, then copy via OS CoW clonefile (APFS instant 0-byte copy on macOS)
+    // when source is a regular file; fall back to VACUUM INTO otherwise.
     let db = Database::connect(src_url).await?;
-    let escaped = dest_path
-        .to_str()
-        .ok_or("non-utf8 snapshot path")?
-        .replace('\'', "''");
-    db.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
-        format!("VACUUM INTO '{escaped}'"),
-    ))
-    .await?;
+    let _ = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "PRAGMA wal_checkpoint(TRUNCATE);",
+        ))
+        .await;
     db.close().await?;
+    if let Ok(parsed) = url::Url::parse(src_url)
+        && let Ok(file_path) = parsed.to_file_path()
+        && file_path.is_file()
+    {
+        std::fs::copy(&file_path, dest_path)?;
+    } else {
+        let db = Database::connect(src_url).await?;
+        let escaped = dest_path
+            .to_str()
+            .ok_or("non-utf8 snapshot path")?
+            .replace('\'', "''");
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            format!("VACUUM INTO '{escaped}'"),
+        ))
+        .await?;
+        db.close().await?;
+    }
     std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))?;
+    eprintln!(
+        "[bench] snapshot_sqlite_into -> {} in {:.1}ms",
+        dest_path.display(),
+        elapsed_ms(start)
+    );
     Ok(())
 }
 
