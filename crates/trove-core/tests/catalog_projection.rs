@@ -11,11 +11,12 @@ use trove_core::library::{
     catalog::{
         facts::*,
         projection::{
-            MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PromotionOutcome, PromotionRequest,
-            PublicationMetadata, PublishedFile, SUMMARY_PROPERTY,
+            MAX_EXT_BYTES, MAX_SUMMARY_BYTES, PUBLICATION_PROVIDER, PromotionOutcome,
+            PromotionRequest, PublicationMetadata, PublishedFile, SUMMARY_PROPERTY,
         },
         *,
     },
+    views::{NativeViewLayout, ProviderViewSpec},
 };
 use weft_core::{
     ErrorCode,
@@ -1273,6 +1274,192 @@ async fn atomic_three_branch_local_to_provider_promotion() {
         2
     );
     assert!(!library.get(art_b).await.unwrap().summary.alive);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscription_and_projection_preserve_plugin_and_view_providers_when_distinct() {
+    const PLUGIN_ID: &str = "management-fixture";
+    const VIEW_ID: &str = "synthetic";
+
+    let temp = tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("sub-view.sqlite").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let manifest = import(&owner, temp.path()).await;
+    let library = Library::local(owner.clone(), SPACE);
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+
+    let file_a = publish(&library, &manifest, "a.bin").await;
+    let file_b = publish(&library, &manifest, "b.bin").await;
+    let view = ProviderViewSpec {
+        id: VIEW_ID.into(),
+        label: "Synthetic".into(),
+        short_code: Some("sy".into()),
+        layout: NativeViewLayout::CreatorWorks,
+        creator_role: None,
+        group_as_work_in_date_type: true,
+        date_keep_videos_flat: false,
+        date_creator_split_at: None,
+        date_source_label: None,
+    };
+    let make_draft = |value: &str, provider: &str| SubscriptionDraft {
+        kind: SubscriptionKind::PublicIdentity,
+        title: "Creator".into(),
+        external_id: ExternalId {
+            namespace: PLUGIN_ID.into(),
+            value: value.into(),
+        },
+        source_provider: provider.into(),
+        config: SubscriptionConfig {
+            enabled: false,
+            interval_secs: 3600,
+            filters: SubscriptionFilters::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: "node-a".into(),
+            parent_item_id: None,
+            account_ref: None,
+            initial_window: None,
+        },
+    };
+    let make_meta = |author_val: &str, work_val: &str, media_val: &str| {
+        let ext = |v: &str| json!({ "namespace": PLUGIN_ID, "value": v });
+        let payload = json!({
+            "author": { "external_id": ext(author_val), "title": "Creator" },
+            "work": { "external_id": ext(work_val), "title": "Work" },
+            "media": { "external_id": ext(media_val), "name": "clip.bin", "kind": "document" }
+        });
+        PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap()
+    };
+
+    // Ordering A: ensure_subscription -> project_metadata (view.id != plugin_id) -> observe -> re-ensure.
+    let draft_a = make_draft("creator/a", PLUGIN_ID);
+    let bound_a = catalog
+        .ensure_subscription("ensure-a-1".into(), draft_a.clone())
+        .await
+        .unwrap();
+    let meta_a = make_meta("creator/a", "work/a", "media/a");
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &file_a,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &meta_a,
+        )
+        .await
+        .unwrap();
+
+    // Raw CRDT item preserves view SOURCE_PROVIDER for view grouping and plugin PUBLICATION_PROVIDER.
+    let raw_a = library.get(bound_a.item_id.clone()).await.unwrap();
+    assert_eq!(raw_a.properties[SOURCE_PROVIDER], VIEW_ID);
+    assert_eq!(raw_a.properties[PUBLICATION_PROVIDER], PLUGIN_ID);
+
+    // Observing and re-ensuring under PLUGIN_ID succeeds without conflict.
+    let observed_a = catalog.subscription(bound_a.item_id.clone()).await.unwrap();
+    assert_eq!(observed_a.subscription, draft_a);
+    let (reused_a, created) = catalog
+        .ensure_subscription_outcome("ensure-a-2".into(), draft_a.clone())
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(reused_a, observed_a);
+
+    // Re-ensuring under wrong provider OR under the short view ID is rejected.
+    for wrong_provider in ["other-plugin", VIEW_ID] {
+        assert_eq!(
+            catalog
+                .ensure_subscription(
+                    format!("ensure-a-wrong-{wrong_provider}"),
+                    make_draft("creator/a", wrong_provider),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FailedPrecondition
+        );
+    }
+
+    // Ordering B: project_metadata (view.id != plugin_id) FIRST -> ensure_subscription -> replay.
+    let meta_b = make_meta("creator/b", "work/b", "media/b");
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &file_b,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &meta_b,
+        )
+        .await
+        .unwrap();
+    let draft_b = make_draft("creator/b", PLUGIN_ID);
+    let (bound_b, created_b) = catalog
+        .ensure_subscription_outcome("ensure-b-1".into(), draft_b.clone())
+        .await
+        .unwrap();
+    assert!(created_b);
+    assert_eq!(bound_b.subscription, draft_b);
+
+    // Binding subscription onto projected author must NOT clobber view SOURCE_PROVIDER.
+    let raw_b = library.get(bound_b.item_id.clone()).await.unwrap();
+    assert_eq!(raw_b.properties[SOURCE_PROVIDER], VIEW_ID);
+    assert_eq!(raw_b.properties[PUBLICATION_PROVIDER], PLUGIN_ID);
+    assert_eq!(
+        catalog.subscription(bound_b.item_id).await.unwrap().subscription,
+        draft_b
+    );
+
+    // Replaying projection with view is strictly idempotent; replaying without view
+    // preserves SOURCE_PROVIDER = VIEW_ID; spoofing with VIEW_ID as publisher fails.
+    let version = library.state().await.unwrap().applied_version;
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &file_b,
+                view: Some(&view),
+                ..PublishedFile::default()
+            },
+            &meta_b,
+        )
+        .await
+        .unwrap();
+    assert_eq!(library.state().await.unwrap().applied_version, version);
+    catalog
+        .project_metadata(
+            PLUGIN_ID,
+            PublishedFile {
+                item_id: &file_b,
+                ..PublishedFile::default()
+            },
+            &meta_b,
+        )
+        .await
+        .unwrap();
+    let raw_b_after = library.get(raw_b.summary.id.clone()).await.unwrap();
+    assert_eq!(raw_b_after.properties[SOURCE_PROVIDER], VIEW_ID);
+    assert_eq!(raw_b_after.properties[PUBLICATION_PROVIDER], PLUGIN_ID);
+    assert_eq!(
+        catalog
+            .project_metadata(
+                VIEW_ID,
+                PublishedFile {
+                    item_id: &file_b,
+                    ..PublishedFile::default()
+                },
+                &meta_b,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FailedPrecondition
+    );
 
     drop(library);
     owner.close().await.unwrap();

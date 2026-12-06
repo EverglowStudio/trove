@@ -22,7 +22,7 @@ use weft_core::{
     },
 };
 
-const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
+pub const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
 const LOCAL_IMPORT_PROVIDER: &str = "weft.local-import";
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
 const WORK_BODY_TEMP_ID: &str = "work-body";
@@ -1291,6 +1291,8 @@ fn update_publication_record(
             // Replay without a registered View leaves the recorded
             // display source intact while validating its publisher.
             properties.remove(facts::SOURCE_PROVIDER);
+        } else if stored_provider.is_some() {
+            check_binding(item, PUBLICATION_PROVIDER, source)?;
         } else {
             check_binding(item, facts::SOURCE_PROVIDER, source)?;
         }

@@ -8,7 +8,7 @@ pub use config::{
     SubscriptionVideoQuality, TagMatch, canonical_rfc3339_utc,
 };
 
-use super::{facts::SOURCE_PROVIDER, *};
+use super::{facts::SOURCE_PROVIDER, projection::PUBLICATION_PROVIDER, *};
 use commands::SubscriptionWrite;
 use config::{check_size, component, identifier, new_title};
 use serde_json::{Map, Value};
@@ -134,6 +134,12 @@ fn kind(item: &Item) -> Result<SubscriptionKind, ConnectError> {
     }
 }
 
+fn stored_provider_value(item: &Item) -> Option<&Value> {
+    item.properties
+        .get(PUBLICATION_PROVIDER)
+        .or_else(|| item.properties.get(SOURCE_PROVIDER))
+}
+
 fn decode(item: &Item) -> Result<SubscriptionItem, ConnectError> {
     if !item.summary.alive || !has_type(item, SUBSCRIPTION_TYPE) {
         return Err(ConnectError::not_found("subscription item not found"));
@@ -150,9 +156,7 @@ fn decode(item: &Item) -> Result<SubscriptionItem, ConnectError> {
     if external_id.key().map_err(|_| invalid())? != key {
         return Err(invalid());
     }
-    let source_provider = item
-        .properties
-        .get(SOURCE_PROVIDER)
+    let source_provider = stored_provider_value(item)
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
     let config = item
@@ -385,9 +389,7 @@ impl Catalog<'_> {
                     ));
                 }
                 if kind(&item)? != draft.kind
-                    || item
-                        .properties
-                        .get(SOURCE_PROVIDER)
+                    || stored_provider_value(&item)
                         .is_some_and(|v| v.as_str() != Some(&draft.source_provider))
                 {
                     return Err(ConnectError::failed_precondition(
@@ -402,33 +404,37 @@ impl Catalog<'_> {
                     ));
                 }
                 let id = &item.summary.id;
-                let provider = properties[SOURCE_PROVIDER].clone();
                 let config = properties[SUBSCRIPTION_CONFIG_PROPERTY].clone();
                 let revision = Value::from(default_revision_counter());
-                item.properties
-                    .insert(SOURCE_PROVIDER.into(), provider.clone());
+                let set_source_provider = !item.properties.contains_key(SOURCE_PROVIDER);
+                if set_source_provider {
+                    item.properties.insert(
+                        SOURCE_PROVIDER.into(),
+                        properties[SOURCE_PROVIDER].clone(),
+                    );
+                }
                 item.properties
                     .insert(SUBSCRIPTION_CONFIG_PROPERTY.into(), config.clone());
                 item.properties
                     .insert(SUBSCRIPTION_REVISION_PROPERTY.into(), revision.clone());
                 item.summary.types.push(SUBSCRIPTION_TYPE.into());
                 let item_ref = ItemRef::Id(id.clone());
-                let mut mutations = vec![
-                    ItemMutation::AddType {
-                        item: item_ref.clone(),
-                        type_id: SUBSCRIPTION_TYPE.into(),
-                    },
-                    ItemMutation::SetProperty {
+                let mut mutations = vec![ItemMutation::AddType {
+                    item: item_ref.clone(),
+                    type_id: SUBSCRIPTION_TYPE.into(),
+                }];
+                if set_source_provider {
+                    mutations.push(ItemMutation::SetProperty {
                         item: item_ref.clone(),
                         key: SOURCE_PROVIDER.into(),
-                        value: Some(provider),
-                    },
-                    ItemMutation::SetProperty {
-                        item: item_ref.clone(),
-                        key: SUBSCRIPTION_REVISION_PROPERTY.into(),
-                        value: Some(revision),
-                    },
-                ];
+                        value: Some(properties[SOURCE_PROVIDER].clone()),
+                    });
+                }
+                mutations.push(ItemMutation::SetProperty {
+                    item: item_ref.clone(),
+                    key: SUBSCRIPTION_REVISION_PROPERTY.into(),
+                    value: Some(revision),
+                });
                 mutations.extend(config_edits(item_ref, None, config_fields(&config)?));
                 Ok(SubscriptionWrite::existing(decode(&item)?, true, mutations))
             }
