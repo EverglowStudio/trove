@@ -183,7 +183,7 @@ async fn seed_local_shell(
                 type_id: WORK_TYPE.into(),
                 title: format!("Local {leaf}"),
                 external_id: Some(ExternalId {
-                    namespace: "trove.local".into(),
+                    namespace: "local".into(),
                     value: format!("work:{}", id()),
                 }),
                 properties: work_props,
@@ -196,7 +196,7 @@ async fn seed_local_shell(
                 type_id: ARTIFACT_TYPE.into(),
                 title: leaf.into(),
                 external_id: Some(ExternalId {
-                    namespace: "trove.local".into(),
+                    namespace: "local".into(),
                     value: format!("art:{}", id()),
                 }),
                 properties: [
@@ -444,7 +444,7 @@ async fn trash_member(
     library: &Library,
     scope: &TrashScope,
     target: TrashTarget<'_>,
-) {
+) -> MemberTrashReceipt {
     fixture
         .management
         .delete_member(
@@ -484,7 +484,7 @@ async fn trash_member(
             },
         )
         .await
-        .unwrap();
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -620,12 +620,16 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
         artifact_id,
         retired_artifact_id,
         retired_work_id,
+        retired_binding_edge_ids,
+        created_binding_edge_ids,
     } = created
     else {
         panic!("expected CreatedCanonical, got {created:?}");
     };
     assert_eq!(retired_artifact_id, local.artifact_id);
     assert_eq!(retired_work_id.as_deref(), Some(local.work_id.as_str()));
+    assert_eq!(retired_binding_edge_ids.len(), 2);
+    assert_eq!(created_binding_edge_ids.len(), 2);
     assert!(
         !library
             .get(local.artifact_id.clone())
@@ -688,6 +692,8 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
             artifact_id: artifact_id.clone(),
             retired_artifact_id: local.artifact_id.clone(),
             retired_work_id: Some(local.work_id.clone()),
+            retired_binding_edge_ids,
+            created_binding_edge_ids: Vec::new(),
             added_variants: Vec::new(),
             added_locations: 0,
         }
@@ -829,17 +835,30 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
         })
         .await
         .unwrap();
+    let PromotionOutcome::MergedIntoExisting {
+        work_id: dup_work,
+        artifact_id: dup_art,
+        retired_artifact_id: dup_retired_art,
+        retired_work_id: dup_retired_work,
+        retired_binding_edge_ids: dup_retired_bindings,
+        created_binding_edge_ids: dup_created_bindings,
+        added_variants: dup_added_variants,
+        added_locations: dup_added_locations,
+    } = merged_dup
+    else {
+        panic!("expected MergedIntoExisting, got {merged_dup:?}");
+    };
+    assert_eq!(dup_work, canonical_work);
+    assert_eq!(dup_art, canonical_art);
+    assert_eq!(dup_retired_art, local_dup.artifact_id);
     assert_eq!(
-        merged_dup,
-        PromotionOutcome::MergedIntoExisting {
-            work_id: canonical_work.clone(),
-            artifact_id: canonical_art.clone(),
-            retired_artifact_id: local_dup.artifact_id.clone(),
-            retired_work_id: Some(local_dup.work_id.clone()),
-            added_variants: Vec::new(),
-            added_locations: 1,
-        }
+        dup_retired_work.as_deref(),
+        Some(local_dup.work_id.as_str())
     );
+    assert_eq!(dup_retired_bindings.len(), 1);
+    assert!(dup_created_bindings.is_empty());
+    assert!(dup_added_variants.is_empty());
+    assert_eq!(dup_added_locations, 1);
     assert_eq!(
         children(&library, &canonical_art, ARTIFACT_FILE_RELATION)
             .await
@@ -889,6 +908,8 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
             artifact_id: canonical_art.clone(),
             retired_artifact_id: local_dup.artifact_id.clone(),
             retired_work_id: Some(local_dup.work_id.clone()),
+            retired_binding_edge_ids: Vec::new(),
+            created_binding_edge_ids: Vec::new(),
             added_variants: Vec::new(),
             added_locations: 0,
         }
@@ -921,17 +942,27 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
         })
         .await
         .unwrap();
-    assert_eq!(
-        merged_4k,
-        PromotionOutcome::MergedIntoExisting {
-            work_id: canonical_work,
-            artifact_id: canonical_art.clone(),
-            retired_artifact_id: local_4k.artifact_id.clone(),
-            retired_work_id: Some(local_4k.work_id.clone()),
-            added_variants: vec!["4k".into()],
-            added_locations: 1,
-        }
-    );
+    let PromotionOutcome::MergedIntoExisting {
+        work_id: k_work,
+        artifact_id: k_art,
+        retired_artifact_id: k_retired_art,
+        retired_work_id: k_retired_work,
+        retired_binding_edge_ids: k_retired_bindings,
+        created_binding_edge_ids: k_created_bindings,
+        added_variants: k_added_variants,
+        added_locations: k_added_locations,
+    } = merged_4k
+    else {
+        panic!("expected MergedIntoExisting, got {merged_4k:?}");
+    };
+    assert_eq!(k_work, canonical_work);
+    assert_eq!(k_art, canonical_art);
+    assert_eq!(k_retired_art, local_4k.artifact_id);
+    assert_eq!(k_retired_work.as_deref(), Some(local_4k.work_id.as_str()));
+    assert_eq!(k_retired_bindings.len(), 1);
+    assert_eq!(k_created_bindings.len(), 1);
+    assert_eq!(k_added_variants, vec!["4k".to_owned()]);
+    assert_eq!(k_added_locations, 1);
     assert_eq!(
         children(&library, &canonical_art, ARTIFACT_FILE_RELATION)
             .await
@@ -1168,7 +1199,7 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
                         type_id: ARTIFACT_TYPE.into(),
                         title: "sib-dead.mp4".into(),
                         external_id: Some(ExternalId {
-                            namespace: "trove.local".into(),
+                            namespace: "local".into(),
                             value: format!("art:{}", id()),
                         }),
                         properties: [
@@ -1218,13 +1249,14 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
         )
         .await
         .unwrap();
-    trash_member(
+    let sib_art_id = extra_sib.created_items["sib-art"].clone();
+    let sib_trash = trash_member(
         &fixture,
         &library,
         &scope,
         TrashTarget {
             work_id: sib_shell.work_id.clone(),
-            artifact_id: extra_sib.created_items["sib-art"].clone(),
+            artifact_id: sib_art_id.clone(),
             binding_id: extra_sib.created_edges["sib-rep"].clone(),
             file_id: extra_sib.created_items["sib-file"].clone(),
             file: &f_dead,
@@ -1233,6 +1265,8 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
     )
     .await;
 
+    // With `block_work_retirement: true`, promoting the live sibling artifact succeeds
+    // while keeping the local parent Work alive so the trashed sibling remains restorable.
     let meta2 = canonical_metadata(
         PROVIDER,
         "alpha:post:guard2",
@@ -1240,7 +1274,6 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
         "Guarded 2",
         "sib-live.mp4",
     );
-    let version_before2 = library.state().await.unwrap().applied_version;
     let outcome2 = fixture
         .management
         .promote_local_member(LocalPromotion {
@@ -1252,12 +1285,44 @@ async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted
         })
         .await
         .unwrap();
-    assert!(matches!(outcome2, PromotionOutcome::Conflict { .. }));
-    assert_eq!(
-        library.state().await.unwrap().applied_version,
-        version_before2
+    let PromotionOutcome::CreatedCanonical {
+        retired_artifact_id,
+        retired_work_id,
+        retired_binding_edge_ids,
+        created_binding_edge_ids,
+        ..
+    } = outcome2
+    else {
+        panic!("expected CreatedCanonical with work retirement blocked, got {outcome2:?}");
+    };
+    assert_eq!(retired_artifact_id, sib_shell.artifact_id);
+    assert_eq!(retired_work_id, None);
+    assert!(!retired_binding_edge_ids.is_empty());
+    assert!(!created_binding_edge_ids.is_empty());
+    assert!(
+        !library
+            .get(sib_shell.artifact_id)
+            .await
+            .unwrap()
+            .summary
+            .alive
     );
     assert!(library.get(sib_shell.work_id).await.unwrap().summary.alive);
+
+    // Restoring the trashed sibling back onto the retained local Work succeeds cleanly.
+    fixture
+        .management
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: sib_trash.key,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(library.get(sib_art_id).await.unwrap().summary.alive);
 
     drop(library);
     fixture.close().await;

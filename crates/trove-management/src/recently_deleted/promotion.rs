@@ -6,13 +6,15 @@ use super::{
     *,
 };
 use sea_orm::{ActiveModelTrait, sea_query::OnConflict};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     Item, ItemContentKind, ItemEdge, ItemFile, ItemMutation, ItemRef, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, EXTERNAL_ID_PROPERTY, WORK_ARTIFACT_RELATION,
         WORK_TYPE,
-        projection::{PromotionOutcome, PromotionRequest, PublicationMetadata},
+        projection::{
+            LocalPromotionSource, PromotionOutcome, PromotionRequest, PublicationMetadata,
+        },
     },
     views::ProviderViewSpec,
 };
@@ -66,6 +68,8 @@ enum SourceInspection {
         reps: Vec<SourceRepSnapshot>,
         old_work_id: Option<String>,
         old_source_member_key: Option<String>,
+        block_work_retirement: bool,
+        retained_source_bindings: BTreeSet<String>,
     },
     SuppressedByDeletion,
     Conflict(String),
@@ -161,6 +165,9 @@ impl ManagementStore {
                         view: request.view,
                         target_deleted: true,
                         expected_version,
+                        retained_work_id: None,
+                        block_work_retirement: false,
+                        retained_source_bindings: BTreeSet::new(),
                     })
                     .await
                     .map_err(catalog_error);
@@ -186,15 +193,26 @@ impl ManagementStore {
                     });
                 }
                 if receipt.status == STATUS_GRAPH_COMMITTED {
-                    self.finalize_promotion_receipt(&receipt, &request).await?;
+                    self.finalize_promotion_receipt(&receipt).await?;
                 } else if receipt.status != STATUS_COMPLETED {
                     return Err(Error::Schema);
                 }
+                let bindings: Vec<TransferredBinding> =
+                    serde_json::from_str(&receipt.transferred_bindings_json)
+                        .map_err(|_| Error::Schema)?;
+                let mut retired_binding_edge_ids: Vec<String> = bindings
+                    .into_iter()
+                    .map(|binding| binding.old_binding_id)
+                    .collect();
+                retired_binding_edge_ids.sort();
+                retired_binding_edge_ids.dedup();
                 return Ok(PromotionOutcome::MergedIntoExisting {
                     work_id: receipt.target_work_id,
                     artifact_id: receipt.target_artifact_id,
                     retired_artifact_id: receipt.source_artifact_id,
                     retired_work_id: receipt.retired_work_id,
+                    retired_binding_edge_ids,
+                    created_binding_edge_ids: Vec::new(),
                     added_variants: Vec::new(),
                     added_locations: 0,
                 });
@@ -208,16 +226,40 @@ impl ManagementStore {
                 // Unrecorded non-live source (e.g. independently trashed): reject cleanly.
                 return Err(Error::Conflict);
             }
+            let inspected_source = catalog
+                .inspect_local_promotion_source(request.source_artifact_id)
+                .await
+                .map_err(catalog_error)?;
 
-            let (source_reps, old_work_id, old_source_member_key) = match self
-                .inspect_source_for_promotion(&library, &source, &request, &member_key)
+            let (
+                source_reps,
+                old_work_id,
+                old_source_member_key,
+                block_work_retirement,
+                retained_source_bindings,
+            ) = match self
+                .inspect_source_for_promotion(
+                    &library,
+                    &source,
+                    &inspected_source,
+                    &request,
+                    &member_key,
+                )
                 .await?
             {
                 SourceInspection::Ready {
                     reps,
                     old_work_id,
                     old_source_member_key,
-                } => (reps, old_work_id, old_source_member_key),
+                    block_work_retirement,
+                    retained_source_bindings,
+                } => (
+                    reps,
+                    old_work_id,
+                    old_source_member_key,
+                    block_work_retirement,
+                    retained_source_bindings,
+                ),
                 SourceInspection::SuppressedByDeletion => {
                     return Ok(PromotionOutcome::SuppressedByDeletion {
                         member_external_id: member_ext,
@@ -231,10 +273,14 @@ impl ManagementStore {
             // Reuse any retained canonical Work UUID from `recently_deleted` so a
             // Work whose previous sibling artifacts were deleted never splits into
             // a duplicate Work UUID.
-            if let Some(retained_work) = self
+            let retained_work = self
                 .find_retained_canonical_work(&library, request.workspace_id, &work_key)
-                .await?
+                .await?;
+            let retained_work_id = retained_work.as_ref().map(|work| work.summary.id.clone());
+            let mut unhid_retained_work_id: Option<String> = None;
+            if let Some(retained_work) = &retained_work
                 && !retained_work.summary.alive
+                && retained_source_bindings.is_empty()
             {
                 let live_works = catalog
                     .lookup(
@@ -257,7 +303,7 @@ impl ManagementStore {
                 let space = library.space();
                 let changes = vec![ItemMutation::SetManagedItemHidden {
                     item: ItemRef::Id(retained_work.summary.id.clone()),
-                    tag: retained_work.summary.id,
+                    tag: retained_work.summary.id.clone(),
                     hidden: false,
                 }];
                 let tx = self.begin().await?;
@@ -272,6 +318,7 @@ impl ManagementStore {
                         }
                         platform.publish_committed_items(&space, committed);
                         expected_version = applied.state.applied_version;
+                        unhid_retained_work_id = Some(retained_work.summary.id.clone());
                     }
                     Err(ItemError::StaleVersion) if attempt == 0 => {
                         let _ = store::finish::<()>(tx, Err(Error::Conflict)).await;
@@ -290,36 +337,75 @@ impl ManagementStore {
                     metadata: request.metadata,
                     view: request.view,
                     target_deleted: false,
-                    expected_version,
+                    expected_version: expected_version.clone(),
+                    retained_work_id: retained_work_id.as_deref(),
+                    block_work_retirement,
+                    retained_source_bindings,
                 })
                 .await
             {
                 Ok(outcome) => outcome,
-                Err(error) if error.code == weft_core::ErrorCode::Aborted && attempt == 0 => {
-                    continue;
+                Err(error) => {
+                    if let Some(work_id) = unhid_retained_work_id.as_deref() {
+                        self.rehide_retained_work_best_effort(
+                            platform,
+                            &library.space(),
+                            work_id,
+                            request.source_artifact_id,
+                            &expected_version,
+                        )
+                        .await;
+                    }
+                    if error.code == weft_core::ErrorCode::Aborted && attempt == 0 {
+                        continue;
+                    }
+                    return Err(catalog_error(error));
                 }
-                Err(error) => return Err(catalog_error(error)),
             };
 
-            let (target_work_id, target_artifact_id, retired_work_id) = match &outcome {
+            let (
+                target_work_id,
+                target_artifact_id,
+                retired_work_id,
+                retired_binding_edge_ids,
+                created_binding_edge_ids,
+            ) = match &outcome {
                 PromotionOutcome::CreatedCanonical {
                     work_id,
                     artifact_id,
                     retired_work_id,
+                    retired_binding_edge_ids,
+                    created_binding_edge_ids,
                     ..
                 }
                 | PromotionOutcome::MergedIntoExisting {
                     work_id,
                     artifact_id,
                     retired_work_id,
+                    retired_binding_edge_ids,
+                    created_binding_edge_ids,
                     ..
                 } => (
                     work_id.clone(),
                     artifact_id.clone(),
                     retired_work_id.clone(),
+                    retired_binding_edge_ids.clone(),
+                    created_binding_edge_ids.clone(),
                 ),
                 PromotionOutcome::SuppressedByDeletion { .. }
-                | PromotionOutcome::Conflict { .. } => return Ok(outcome),
+                | PromotionOutcome::Conflict { .. } => {
+                    if let Some(work_id) = unhid_retained_work_id.as_deref() {
+                        self.rehide_retained_work_best_effort(
+                            platform,
+                            &library.space(),
+                            work_id,
+                            request.source_artifact_id,
+                            &expected_version,
+                        )
+                        .await;
+                    }
+                    return Ok(outcome);
+                }
             };
 
             let transferred_bindings = self
@@ -330,6 +416,8 @@ impl ManagementStore {
                     old_source_member_key.as_deref(),
                     &source_reps,
                     &target_artifact_id,
+                    &retired_binding_edge_ids,
+                    &created_binding_edge_ids,
                 )
                 .await?;
             let receipt = self
@@ -343,7 +431,7 @@ impl ManagementStore {
                     &transferred_bindings,
                 )
                 .await?;
-            self.finalize_promotion_receipt(&receipt, &request).await?;
+            self.finalize_promotion_receipt(&receipt).await?;
             return Ok(outcome);
         }
         Err(Error::Conflict)
@@ -353,6 +441,7 @@ impl ManagementStore {
         &self,
         library: &Library,
         source: &Item,
+        inspected: &LocalPromotionSource,
         request: &LocalPromotion<'_>,
         target_member_key: &str,
     ) -> Result<SourceInspection> {
@@ -374,13 +463,13 @@ impl ManagementStore {
             )
             .await?;
             let mut reps = Vec::new();
+            let mut retained_source_bindings = BTreeSet::new();
             for edge in &rep_edges {
                 if !edge.alive {
-                    // A deleted/hidden secondary binding still lives on this local artifact;
-                    // retiring the local shell would break recovery or reclamation.
-                    return Ok(SourceInspection::Conflict(
-                        "source artifact has retained deleted representation bindings".into(),
-                    ));
+                    // Record every hidden/deleted binding edge on this local artifact so
+                    // `Catalog::promote_local_member` blocks retiring the shell cleanly.
+                    retained_source_bindings.insert(edge.id.clone());
+                    continue;
                 }
                 if !edge.visible {
                     continue;
@@ -417,7 +506,7 @@ impl ManagementStore {
                     variant_key,
                 });
             }
-            if reps.is_empty() {
+            if reps.is_empty() && retained_source_bindings.is_empty() {
                 return Ok(SourceInspection::Conflict(
                     "promotion source artifact has no file representation".into(),
                 ));
@@ -430,7 +519,8 @@ impl ManagementStore {
                 WORK_ARTIFACT_RELATION,
             )
             .await?;
-            let mut old_work_id = None;
+            let mut old_work_id = inspected.work_id.clone();
+            let mut block_work_retirement = false;
             for parent_edge in &parent_edges {
                 if !parent_edge.alive {
                     continue;
@@ -438,36 +528,29 @@ impl ManagementStore {
                 if old_work_id.is_none() {
                     old_work_id = Some(parent_edge.parent.clone());
                 }
-                // Guard against retiring a local Work that still owns hidden/trashed sibling
-                // artifacts in `recently_deleted`.
+                // If the local Work still owns any hidden/trashed sibling artifact or
+                // retained recently-deleted entry, keep the local Work alive via
+                // `PromotionRequest.block_work_retirement`.
                 let siblings =
                     all_edges_from(&tx, &space, &parent_edge.parent, WORK_ARTIFACT_RELATION)
                         .await?;
-                let mut has_live_sibling = false;
-                let mut has_hidden_sibling = false;
                 for sib in &siblings {
                     if sib.child == request.source_artifact_id {
                         continue;
                     }
                     if !sib.alive {
-                        has_hidden_sibling = true;
-                        continue;
+                        block_work_retirement = true;
+                        break;
                     }
                     let sib_item = publication_item(&tx, &space, &sib.child)
                         .await
                         .map_err(item_error)?;
-                    if sib_item.is_some_and(|item| item.summary.alive) {
-                        has_live_sibling = true;
-                    } else {
-                        has_hidden_sibling = true;
+                    if !sib_item.is_some_and(|item| item.summary.alive) {
+                        block_work_retirement = true;
+                        break;
                     }
                 }
-                if has_hidden_sibling && !has_live_sibling {
-                    return Ok(SourceInspection::Conflict(
-                        "source work has retained deleted sibling artifacts".into(),
-                    ));
-                }
-                if !has_live_sibling
+                if !block_work_retirement
                     && let Some(work_item) = publication_item(&tx, &space, &parent_edge.parent)
                         .await
                         .map_err(item_error)?
@@ -487,9 +570,7 @@ impl ManagementStore {
                         .await?
                         .is_some();
                     if has_retained_entry {
-                        return Ok(SourceInspection::Conflict(
-                            "source work has retained recently-deleted entries".into(),
-                        ));
+                        block_work_retirement = true;
                     }
                 }
             }
@@ -504,6 +585,8 @@ impl ManagementStore {
                 reps,
                 old_work_id,
                 old_source_member_key,
+                block_work_retirement,
+                retained_source_bindings,
             })
         }
         .await;
@@ -534,6 +617,42 @@ impl ManagementStore {
         Ok(Some(work))
     }
 
+    async fn rehide_retained_work_best_effort(
+        &self,
+        platform: &weft_storage::Store,
+        space: &ItemSpaceKey,
+        work_id: &str,
+        source_artifact_id: &str,
+        expected_version: &weft_core::items::ItemVersion,
+    ) {
+        let Ok(tx) = self.begin().await else {
+            return;
+        };
+        let rehide_cmd = format!(
+            "trove:catalog:promote-rehide-work:{work_id}:{source_artifact_id}:{}",
+            uuid::Uuid::now_v7()
+        );
+        let changes = vec![ItemMutation::SetManagedItemHidden {
+            item: ItemRef::Id(work_id.to_owned()),
+            tag: work_id.to_owned(),
+            hidden: true,
+        }];
+        match platform
+            .item_mutate_for_publish(&tx, space, &rehide_cmd, expected_version, &changes)
+            .await
+        {
+            Ok((applied, committed)) if applied.receipt.applied && applied.receipt.durable => {
+                if store::finish(tx, Ok(())).await.is_ok() {
+                    platform.publish_committed_items(space, committed);
+                }
+            }
+            _ => {
+                let _ = store::finish::<()>(tx, Err(Error::Conflict)).await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn collect_transferred_bindings(
         &self,
         library: &Library,
@@ -542,7 +661,17 @@ impl ManagementStore {
         old_source_member_key: Option<&str>,
         source_reps: &[SourceRepSnapshot],
         target_artifact_id: &str,
+        retired_binding_edge_ids: &[String],
+        created_binding_edge_ids: &[String],
     ) -> Result<Vec<TransferredBinding>> {
+        let retired_set: BTreeSet<&str> = retired_binding_edge_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let created_set: BTreeSet<&str> = created_binding_edge_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         let space = library.space();
         let tx = self.begin().await?;
         let result = async {
@@ -550,12 +679,17 @@ impl ManagementStore {
                 all_edges_from(&tx, &space, target_artifact_id, ARTIFACT_FILE_RELATION).await?;
             let mut target_by_file: BTreeMap<String, String> = BTreeMap::new();
             for edge in target_edges {
-                if edge.visible {
+                if edge.visible
+                    && (created_set.is_empty() || created_set.contains(edge.id.as_str()))
+                {
                     target_by_file.insert(edge.child, edge.id);
                 }
             }
             let mut transferred = Vec::new();
             for rep in source_reps {
+                if !retired_set.is_empty() && !retired_set.contains(rep.old_binding_id.as_str()) {
+                    continue;
+                }
                 let Some(target_binding_id) = target_by_file.get(&rep.file_id) else {
                     // Branch 3 deduplication kept the target's existing File item instead of
                     // transferring this local File item.
@@ -632,15 +766,9 @@ impl ManagementStore {
         store::finish(tx, result).await
     }
 
-    async fn finalize_promotion_receipt(
-        &self,
-        receipt: &promotion_receipt::Model,
-        _request: &LocalPromotion<'_>,
-    ) -> Result<()> {
+    async fn finalize_promotion_receipt(&self, receipt: &promotion_receipt::Model) -> Result<()> {
         let bindings: Vec<TransferredBinding> =
             serde_json::from_str(&receipt.transferred_bindings_json).map_err(|_| Error::Schema)?;
-        // Long-body write finalization for retained canonical works plugs in here before
-        // advancing `status` from `graph_committed` to `completed`.
         let tx = self.begin().await?;
         let result = async {
             for binding in &bindings {
@@ -835,7 +963,7 @@ mod tests {
                             type_id: WORK_TYPE.into(),
                             title: "Local Clip".into(),
                             external_id: Some(ExternalId {
-                                namespace: "trove.local".into(),
+                                namespace: "local".into(),
                                 value: "work:crash".into(),
                             }),
                             properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
@@ -848,7 +976,7 @@ mod tests {
                             type_id: ARTIFACT_TYPE.into(),
                             title: "clip.mp4".into(),
                             external_id: Some(ExternalId {
-                                namespace: "trove.local".into(),
+                                namespace: "local".into(),
                                 value: "art:crash".into(),
                             }),
                             properties: [
@@ -924,11 +1052,13 @@ mod tests {
         let PromotionOutcome::CreatedCanonical {
             work_id,
             artifact_id,
+            retired_binding_edge_ids,
             ..
         } = outcome
         else {
             panic!("expected CreatedCanonical, got {outcome:?}");
         };
+        assert_eq!(retired_binding_edge_ids.len(), 1);
         assert_eq!(
             store
                 .promotion_receipt_status(workspace, &source_art)
@@ -964,6 +1094,8 @@ mod tests {
                 artifact_id,
                 retired_artifact_id: source_art.clone(),
                 retired_work_id: Some(source_work),
+                retired_binding_edge_ids,
+                created_binding_edge_ids: Vec::new(),
                 added_variants: Vec::new(),
                 added_locations: 0,
             }

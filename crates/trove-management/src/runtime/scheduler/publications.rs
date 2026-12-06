@@ -24,6 +24,7 @@ pub(in crate::runtime) struct Publications {
     view: Option<ProviderViewSpec>,
     delegated_owner: Option<DelegatedPublicationOwner>,
     local_collection: Option<String>,
+    local_root_scope: Option<String>,
     initialized: bool,
     // An immutable invalid envelope cannot prevent later, valid siblings being projected.
     invalid: BTreeMap<String, Error>,
@@ -50,6 +51,7 @@ impl Publications {
             view,
             delegated_owner,
             local_collection: None,
+            local_root_scope: None,
             initialized: false,
             invalid: BTreeMap::new(),
         }
@@ -117,6 +119,8 @@ impl Publications {
                         .target(key, job.root_target.as_deref().ok_or(Error::Schema)?)
                         .await?;
                     self.local_collection = root.source.directory.then_some(root.source.name);
+                    self.local_root_scope = parse_local_import_root_scope(&root.source.id)
+                        .map_err(ProjectionFailure::InvalidEnvelope)?;
                 }
                 catalog
                     .initialize()
@@ -145,6 +149,32 @@ impl Publications {
                         self.invalid.insert(after.clone(), error);
                         continue;
                     }
+                };
+                let public = if effective_provider == "weft.local-import" {
+                    match resolve_local_import_location(
+                        &target.source,
+                        self.local_root_scope.as_deref(),
+                    ) {
+                        Ok(Some((root_id, rel_path))) => {
+                            match public.with_source_location(root_id.as_deref(), &rel_path) {
+                                Ok(enriched) => enriched,
+                                Err(error) => {
+                                    self.invalid.insert(
+                                        after.clone(),
+                                        super::super::subscriptions::catalog_error(error),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        Ok(None) => public,
+                        Err(error) => {
+                            self.invalid.insert(after.clone(), error);
+                            continue;
+                        }
+                    }
+                } else {
+                    public
                 };
                 let (work_key, member_key) = match (
                     public.work_external_id().key(),
@@ -579,6 +609,81 @@ pub(crate) fn resolve_target_owner(
     })
 }
 
+const LOCAL_IMPORT_PREFIX: &str = "local:v1:";
+const MAX_LOCAL_IMPORT_RELATIVE_BYTES: usize = 4096;
+
+fn parse_local_import_root_scope(root_id: &str) -> Result<Option<String>> {
+    let Some(rest) = root_id.strip_prefix(LOCAL_IMPORT_PREFIX) else {
+        return Ok(None);
+    };
+    let Some((scope, _)) = rest.split_once(':') else {
+        return Err(Error::Invalid("invalid local-import root target id"));
+    };
+    if scope.is_empty() || scope.len() > 256 || !scope.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("invalid local-import root scope"));
+    }
+    Ok(Some(scope.to_owned()))
+}
+
+fn hex_nibble(byte: u8) -> Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(Error::Invalid("invalid local-import relative path hex")),
+    }
+}
+
+fn decode_hex_bounded(hex: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) || hex.len() / 2 > max_bytes {
+        return Err(Error::Invalid(
+            "invalid local-import relative path encoding",
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for &[hi_byte, lo_byte] in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_byte)?;
+        let lo = hex_nibble(lo_byte)?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn resolve_local_import_location(
+    source: &SourceTarget,
+    expected_root_scope: Option<&str>,
+) -> Result<Option<(Option<String>, String)>> {
+    let Some(rest) = source.id.strip_prefix(LOCAL_IMPORT_PREFIX) else {
+        if expected_root_scope.is_some() {
+            return Err(Error::Invalid(
+                "local-import target id missing expected prefix",
+            ));
+        }
+        return Ok(None);
+    };
+    let Some((scope, encoded_rel)) = rest.split_once(':') else {
+        return Err(Error::Invalid("invalid local-import target id"));
+    };
+    if scope.is_empty() || scope.len() > 256 || !scope.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("invalid local-import root scope"));
+    }
+    if let Some(expected) = expected_root_scope
+        && scope != expected
+    {
+        return Err(Error::Invalid(
+            "local-import target root scope does not match job root",
+        ));
+    }
+    let rel = if encoded_rel.is_empty() {
+        source.name.clone()
+    } else {
+        let decoded = decode_hex_bounded(encoded_rel, MAX_LOCAL_IMPORT_RELATIVE_BYTES)?;
+        String::from_utf8(decoded)
+            .map_err(|_| Error::Invalid("non-UTF-8 local-import relative path"))?
+    };
+    Ok(Some((Some(scope.to_owned()), rel)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,12 +695,18 @@ mod tests {
     use trove_core::library::{
         ItemContentKind, ItemMutation, ItemQuery, ItemQueryScope,
         catalog::{
-            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
-            facts::{IS_PREFERRED, SOURCE_PROVIDER, VARIANT_KEY},
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, HAS_BODY_RELATION, LOCATED_AT_RELATION,
+            SOURCE_LOCATION_TYPE, WORK_ARTIFACT_RELATION, WORK_BODY_TYPE, WORK_TYPE,
+            facts::{
+                IS_PREFERRED, SOURCE_DIR_COMPONENTS, SOURCE_PARENT_DIR, SOURCE_PROVIDER,
+                SOURCE_REL_PATH, SOURCE_ROOT_ID, SUMMARY_PROPERTY, VARIANT_KEY,
+            },
         },
         views::{DirectoryKey, presets::DATE_TYPE_VIEW},
     };
-    use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+    use weft_core::{
+        files::FileStore, items::ItemBodyKey, managed_files::ManagedFiles, service::Owner,
+    };
     use weft_ingest::jobs::{
         DiscoveryPage, IncrementalDiscovery, JobError, JobKey, publish_job_target,
     };
@@ -1741,6 +1852,557 @@ mod tests {
         )
         .await;
         assert!(skipped_4k.is_none());
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn local_import_nested_directory_attaches_verified_source_location_without_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("local-source-location.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let library = Library::local(owner.clone(), "local-source-loc-ws");
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+
+        let root_dir = dir.path().join("secret-host-folder");
+        std::fs::create_dir_all(root_dir.join("sub")).unwrap();
+        let host_clip_path = root_dir.join("sub/clip.mp4");
+        std::fs::write(&host_clip_path, b"nested-local-video-bytes").unwrap();
+        let manifest = files.import_file(&host_clip_path).await.unwrap();
+        let item_file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+
+        let root_scope = blake3::hash(b"verified-root-scope-v1").to_hex().to_string();
+        let root_target_id = format!("local:v1:{root_scope}:");
+        let nested_target_id = format!("local:v1:{root_scope}:{}", encode_hex(b"sub/clip.mp4"));
+
+        let submit_local = |root_id: String, child_id: String, child_name: &str| {
+            let platform = platform.clone();
+            let jobs = &jobs;
+            let space = space.clone();
+            let item_file = item_file.clone();
+            let child_name = child_name.to_owned();
+            async move {
+                let req = SubmitJob {
+                    key: JobKey {
+                        namespace: "trove".into(),
+                        command_id: id(),
+                    },
+                    publication_scope: format!("local-scope-{}", id()),
+                    target_node: platform.identity().await.unwrap(),
+                    plugin_id: "weft.local-import".into(),
+                    artifact: "v1".into(),
+                    space,
+                    parent_item_id: None,
+                    source: root_id.clone(),
+                    incremental: None,
+                    expected_root: None,
+                    name: "films".into(),
+                    max_file_bytes: 1024 * 1024,
+                };
+                jobs.submit(req.clone()).await.unwrap();
+                let claim = jobs
+                    .claim(&req.key, &req.target_node, "w", 60_000)
+                    .await
+                    .unwrap();
+                let root = jobs
+                    .record_root(
+                        &claim,
+                        SourceTarget {
+                            id: root_id,
+                            name: "films".into(),
+                            version: "v1".into(),
+                            size: None,
+                            directory: true,
+                            public_metadata: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                jobs.pin_publication(&claim, &root.key).await.unwrap();
+                jobs.prepare(&claim, &root.key, None).await.unwrap();
+                publish_job_target(&platform, &claim, &root.key)
+                    .await
+                    .unwrap();
+                let target = &jobs
+                    .record_page(
+                        &claim,
+                        &root.key,
+                        &[],
+                        DiscoveryPage {
+                            targets: &[SourceTarget {
+                                id: child_id,
+                                name: child_name,
+                                version: "v1".into(),
+                                size: Some(item_file.size),
+                                directory: false,
+                                public_metadata: Vec::new(),
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()[0];
+                let stage = format!("{}.part", id());
+                jobs.pin_publication(&claim, &target.key).await.unwrap();
+                jobs.start_staging(&claim, &target.key, &stage)
+                    .await
+                    .unwrap();
+                jobs.progress(&claim, &target.key, &stage, item_file.size)
+                    .await
+                    .unwrap();
+                jobs.prepare(&claim, &target.key, Some(item_file.clone()))
+                    .await
+                    .unwrap();
+                jobs.sealed(&claim, &target.key, &item_file.hash, item_file.size)
+                    .await
+                    .unwrap();
+                let receipt = publish_job_target(&platform, &claim, &target.key)
+                    .await
+                    .unwrap();
+                jobs.complete(&claim).await.unwrap();
+                (req, receipt.object.item_id)
+            }
+        };
+
+        // 1. Valid nested local directory import (`sub/clip.mp4`) creates a verified
+        //    `trove:source_location` without ever leaking the absolute host directory path.
+        let (req, file_id) =
+            submit_local(root_target_id.clone(), nested_target_id, "clip.mp4").await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req)
+            .await
+            .unwrap();
+
+        let artifacts = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Parents {
+                        child: file_id,
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(artifacts.entries.len(), 1);
+        let artifact_id = artifacts.entries[0].item.id.clone();
+
+        let locations = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: artifact_id,
+                        relation: LOCATED_AT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(locations.entries.len(), 1);
+        let location = library
+            .get(locations.entries[0].item.id.clone())
+            .await
+            .unwrap();
+        assert!(
+            location
+                .summary
+                .types
+                .iter()
+                .any(|ty| ty == SOURCE_LOCATION_TYPE)
+        );
+        assert_eq!(location.properties[SOURCE_ROOT_ID], root_scope);
+        assert_eq!(location.properties[SOURCE_REL_PATH], "sub/clip.mp4");
+        assert_eq!(location.properties[SOURCE_PARENT_DIR], "sub");
+        assert_eq!(
+            location.properties[SOURCE_DIR_COMPONENTS],
+            serde_json::json!(["sub"])
+        );
+        let serialized_props = serde_json::to_string(&location.properties).unwrap();
+        assert!(
+            !serialized_props.contains(&dir.path().display().to_string()),
+            "absolute temp dir path must never appear in source_location properties: {serialized_props}"
+        );
+        assert!(
+            !serialized_props.contains("secret-host-folder"),
+            "host folder name must never appear in source_location properties: {serialized_props}"
+        );
+
+        // 2. Path traversal, absolute path, and mismatched root scope MUST fail closed.
+        let other_scope = blake3::hash(b"other-root-scope").to_hex().to_string();
+        for bad_target_id in [
+            format!("local:v1:{root_scope}:{}", encode_hex(b"../escape.mp4")),
+            format!("local:v1:{root_scope}:{}", encode_hex(b"/tmp/abs.mp4")),
+            format!("local:v1:{other_scope}:{}", encode_hex(b"sub/clip.mp4")),
+        ] {
+            let (bad_req, _) = submit_local(root_target_id.clone(), bad_target_id, "bad.mp4").await;
+            assert!(matches!(
+                Publications::new(&store, &platform, None)
+                    .drain(&library, &jobs, &bad_req)
+                    .await,
+                Err(ProjectionFailure::InvalidEnvelope(_))
+            ));
+        }
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_work_subscribed_member_writes_full_long_body_over_2kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("retained-work-body.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "retained-work-body-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+        library.catalog().initialize().await.unwrap();
+
+        let sub_scope = format!("sub-body-scope-{}", id());
+        let publish_page = |target_id: &str, name: &str, bytes: &[u8], meta: Vec<u8>| {
+            let path = dir.path().join(format!("{}-{name}", id()));
+            std::fs::write(&path, bytes).unwrap();
+            let platform = platform.clone();
+            let jobs = &jobs;
+            let files = &files;
+            let space = space.clone();
+            let sub_scope = sub_scope.clone();
+            let target_id = target_id.to_owned();
+            let name = name.to_owned();
+            async move {
+                let man = files.import_file(&path).await.unwrap();
+                let item_file = ItemFile {
+                    hash: man.hash,
+                    size: man.size,
+                    media_type: "video/mp4".into(),
+                };
+                let req = SubmitJob {
+                    key: JobKey {
+                        namespace: "trove".into(),
+                        command_id: id(),
+                    },
+                    publication_scope: sub_scope,
+                    target_node: platform.identity().await.unwrap(),
+                    plugin_id: "trove.alpha".into(),
+                    artifact: "v1".into(),
+                    space,
+                    parent_item_id: None,
+                    source: "root".into(),
+                    incremental: Some(IncrementalDiscovery::Initial),
+                    expected_root: None,
+                    name: "sub".into(),
+                    max_file_bytes: 1024 * 1024,
+                };
+                jobs.submit(req.clone()).await.unwrap();
+                let claim = jobs
+                    .claim(&req.key, &req.target_node, "w", 60_000)
+                    .await
+                    .unwrap()
+                    .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+                let root = jobs
+                    .record_root(
+                        &claim,
+                        SourceTarget {
+                            id: "root".into(),
+                            name: "sub".into(),
+                            version: "v1".into(),
+                            size: None,
+                            directory: true,
+                            public_metadata: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                jobs.pin_publication(&claim, &root.key).await.unwrap();
+                jobs.prepare(&claim, &root.key, None).await.unwrap();
+                publish_job_target(&platform, &claim, &root.key)
+                    .await
+                    .unwrap();
+                let target = &jobs
+                    .record_page(
+                        &claim,
+                        &root.key,
+                        &[],
+                        DiscoveryPage {
+                            targets: &[SourceTarget {
+                                id: target_id,
+                                name,
+                                version: "v1".into(),
+                                size: Some(item_file.size),
+                                directory: false,
+                                public_metadata: meta,
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()[0];
+                let stage = format!("{}.part", id());
+                jobs.pin_publication(&claim, &target.key).await.unwrap();
+                jobs.start_staging(&claim, &target.key, &stage)
+                    .await
+                    .unwrap();
+                jobs.progress(&claim, &target.key, &stage, item_file.size)
+                    .await
+                    .unwrap();
+                jobs.prepare(&claim, &target.key, Some(item_file.clone()))
+                    .await
+                    .unwrap();
+                jobs.sealed(&claim, &target.key, &item_file.hash, item_file.size)
+                    .await
+                    .unwrap();
+                let receipt = publish_job_target(&platform, &claim, &target.key)
+                    .await
+                    .unwrap();
+                jobs.complete(&claim).await.unwrap();
+                (req, item_file, receipt.object.item_id)
+            }
+        };
+
+        // 1. Seed canonical Work W with Page 1 (short summary), then delete Page 1 into
+        //    `recently_deleted` so Work W is hidden and retained.
+        let page1_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:long-body" },
+                "title": "Long Body Work",
+                "summary": "short initial summary"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:page1" },
+                "name": "page1.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req1, file1, file1_id) =
+            publish_page("page-1", "page1.mp4", b"page1-bytes", page1_meta).await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req1)
+            .await
+            .unwrap();
+
+        let work_id = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "post:long-body".into(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let page1_art_id = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let page1_binding = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: page1_art_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .edge
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work_id.clone(),
+                        artifact_id: page1_art_id.clone(),
+                        binding_id: page1_binding,
+                        file_id: file1_id,
+                        file: Some(PublicationFile {
+                            hash: file1.hash,
+                            size: file1.size,
+                            media_type: file1.media_type,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "page1.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(1_796_227_200_000_i64),
+            )
+            .await
+            .unwrap();
+        assert!(!library.get(work_id.clone()).await.unwrap().summary.alive);
+
+        // 2. Project subscribed Page 2 onto the retained/hidden Work W with a > 2 KiB body.
+        let long_body = format!(
+            "Header paragraph.\n{}\nTrailing sentinel: end-of-retained-work-body.",
+            "Detailed chapter prose for retained work body finalization. ".repeat(64)
+        );
+        assert!(long_body.len() > 2048);
+        let page2_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:long-body" },
+                "title": "Long Body Work",
+                "body": long_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:page2" },
+                "name": "page2.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req2, _, _) = publish_page("page-2", "page2.mp4", b"page2-bytes", page2_meta).await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req2)
+            .await
+            .unwrap();
+
+        // Work W is revived under the SAME UUID, Page 1 stays hidden, summary holds <= 2 KiB
+        // prefix, and the linked `trove:work_body` holds the complete > 2 KiB text verbatim.
+        let work_after = library.get(work_id.clone()).await.unwrap();
+        assert!(work_after.summary.alive);
+        assert!(!library.get(page1_art_id).await.unwrap().summary.alive);
+        let summary = work_after.properties[SUMMARY_PROPERTY].as_str().unwrap();
+        assert!(summary.len() <= 2048);
+        assert!(long_body.starts_with(summary));
+
+        let bodies = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id,
+                        relation: HAS_BODY_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bodies.entries.len(), 1);
+        assert!(
+            bodies.entries[0]
+                .item
+                .types
+                .iter()
+                .any(|ty| ty == WORK_BODY_TYPE)
+        );
+        let body_snapshot = platform
+            .item_body_get(&ItemBodyKey {
+                space: space.clone(),
+                item_id: bodies.entries[0].item.id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(body_snapshot.text.as_deref(), Some(long_body.as_str()));
 
         drop((library, jobs, store));
         files.close().await.unwrap();

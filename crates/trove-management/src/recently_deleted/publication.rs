@@ -4,7 +4,7 @@ use trove_core::library::{
     ItemEdge, ItemMutation, ItemRef, Library,
     catalog::{
         ROLE_PROPERTY, SOURCE_PROPERTY, WORK_FILE_RELATION,
-        projection::{PublicationMetadata, PublishedFile},
+        projection::{PublicationMetadata, PublishedFile, WORK_BODY_TEMP_ID},
     },
 };
 use weft_storage::items::publication::{publication_edges_between, publication_state};
@@ -132,13 +132,30 @@ impl ManagementStore {
             if !applied.receipt.applied || !applied.receipt.durable {
                 return Err(Error::Schema);
             }
-            Ok(Some(committed))
+            Ok(Some((applied, committed)))
         }
         .await;
-        if let Some(committed) = store::finish(tx, result).await? {
-            platform.publish_committed_items(&space, committed);
-            self.notify_storage_changed().await?;
-        }
+        let (created_work_body, post_apply_version) = match store::finish(tx, result).await? {
+            Some((applied, committed)) => {
+                platform.publish_committed_items(&space, committed);
+                self.notify_storage_changed().await?;
+                (
+                    applied.created_items.get(WORK_BODY_TEMP_ID).cloned(),
+                    applied.state.applied_version,
+                )
+            }
+            None => (None, version),
+        };
+        library
+            .catalog()
+            .finalize_publication_body(
+                public,
+                Some(&work_id),
+                created_work_body.as_deref(),
+                &post_apply_version,
+            )
+            .await
+            .map_err(catalog)?;
         Ok(())
     }
 }

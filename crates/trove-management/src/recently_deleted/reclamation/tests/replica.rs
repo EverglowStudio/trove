@@ -1021,7 +1021,7 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
                         type_id: WORK_TYPE.into(),
                         title: "Local Clip".into(),
                         external_id: Some(ExternalId {
-                            namespace: "trove.local".into(),
+                            namespace: "local".into(),
                             value: "local-work:reclaim".into(),
                         }),
                         properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
@@ -1034,7 +1034,7 @@ async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promoti
                         type_id: ARTIFACT_TYPE.into(),
                         title: "promoted.mp4".into(),
                         external_id: Some(ExternalId {
-                            namespace: "trove.local".into(),
+                            namespace: "local".into(),
                             value: "local-art:reclaim".into(),
                         }),
                         properties: [
