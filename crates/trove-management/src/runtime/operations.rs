@@ -492,7 +492,7 @@ mod target_phase_tests {
     #[tokio::test]
     async fn target_phase_logs_include_owning_subscription_id_for_subscription_queries() {
         let dir = tempfile::tempdir().unwrap();
-        let logging = weft_host_logging::Logging::open(dir.path().to_path_buf(), "info").unwrap();
+        let logging = weft_host_logging::Logging::open(dir.path(), "info").unwrap();
         let job_id = uuid::Uuid::now_v7().to_string();
         let subscription_id = uuid::Uuid::now_v7().to_string();
         let target_key = "e".repeat(64);

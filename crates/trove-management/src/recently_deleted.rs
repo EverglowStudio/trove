@@ -1,11 +1,14 @@
 //! Authority, recovery deadlines and exact content obligations for Catalog members.
 mod directory;
 mod graph;
+mod promotion;
 mod publication;
 pub mod reclamation;
 pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
+
+pub use promotion::LocalPromotion;
 
 use crate::{
     Error, Management, ManagementStore, Result,

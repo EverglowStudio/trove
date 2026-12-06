@@ -418,7 +418,7 @@ fn counts_as_member(artifact: &Item, binding: &ItemEdge) -> bool {
             .get(MEDIA_ROLE)
             .or_else(|| artifact.properties.get(MEDIA_ROLE))
             .and_then(serde_json::Value::as_str),
-        Some("primary" | "attachment" | "ugoira")
+        Some("primary" | "cover" | "attachment" | "ugoira")
     )
 }
 

@@ -58,6 +58,8 @@ pub use error::{Error, Failure, Result};
 #[cfg(unix)]
 pub use query::{PageMetadataQuery, PageMetadataReceipt};
 #[cfg(unix)]
+pub use recently_deleted::LocalPromotion;
+#[cfg(unix)]
 pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::{

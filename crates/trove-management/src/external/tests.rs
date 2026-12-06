@@ -713,3 +713,320 @@ async fn need_confirm_successor_keeps_the_original_fence_and_separate_consent() 
     drop(store);
     platform.close().await.unwrap();
 }
+
+async fn seed_provider_pair(
+    store: &ManagementStore,
+    provider_id: &str,
+    remote_source: &str,
+    remote_account: &str,
+) -> (Uuid, Uuid) {
+    let source = id();
+    let account = id();
+    for value in [
+        api::record::Value::Source(
+            api::Source {
+                id: source.to_string(),
+                workspace_id: "fixture-space".into(),
+                provider: provider_id.into(),
+                remote_id: remote_source.into(),
+                entry_name: provider_id.into(),
+                label: provider_id.into(),
+                execution_node_id: store.node_id.clone(),
+                enabled: true,
+                ..Default::default()
+            }
+            .into(),
+        ),
+        api::record::Value::Account(
+            api::Account {
+                id: account.to_string(),
+                provider: provider_id.into(),
+                remote_id: remote_account.into(),
+                label: provider_id.into(),
+                enabled: true,
+                ..Default::default()
+            }
+            .into(),
+        ),
+    ] {
+        store
+            .mutate(api::Mutation {
+                command_id: id().to_string(),
+                record: Some(api::Record {
+                    value: Some(value),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .put_credential(
+            &account.to_string(),
+            0,
+            b"{}".to_vec(),
+            &Uuid::now_v7().to_string(),
+        )
+        .await
+        .unwrap();
+    (source, account)
+}
+
+#[tokio::test]
+async fn delegated_selection_owner_is_authorized_and_spoofed_owner_is_rejected() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let (origin_source, origin_account) =
+        seed_provider_pair(&store, "trove.alpha", "alpha:post:42", "alpha-acct").await;
+    let (relay_source, relay_account) =
+        seed_provider_pair(&store, "trove.relay", "share:abc123def456", "relay-acct").await;
+
+    let origin_provider = wire::ProviderIdentity {
+        provider_id: "trove.alpha".into(),
+        artifact: "alpha-v1".into(),
+    };
+    let relay_provider = wire::ProviderIdentity {
+        provider_id: "trove.relay".into(),
+        artifact: "relay-v1".into(),
+    };
+    let descriptor = wire::Descriptor {
+        version: 1,
+        provider: relay_provider.clone(),
+        identity_format: format(),
+        account_format: format(),
+        capabilities: vec![wire::CapabilitySpec::ExternalOperation {
+            version: 1,
+            formats: vec![format()],
+            reference_formats: vec![format()],
+        }],
+    };
+    let build_select = |material_bytes: Vec<u8>| {
+        let origin = wire::MaterialOrigin {
+            provider: origin_provider.clone(),
+            source: wire::RecordRef {
+                id: origin_source,
+                revision: 1,
+            },
+            account: wire::RecordRef {
+                id: origin_account,
+                revision: 1,
+            },
+            selection_id: id(),
+        };
+        let selection = wire::SelectedMaterial {
+            material: wire::Material::new(
+                format(),
+                wire::material_origin_scope(&origin).unwrap(),
+                material_bytes.clone(),
+            )
+            .unwrap(),
+            origin,
+            selected: wire::TypedRef {
+                format: format(),
+                key: "share:abc123def456".into(),
+            },
+        };
+        let binding = wire::FrozenBinding {
+            workspace_id: "fixture-space".into(),
+            node_id: store.node_id.clone(),
+            provider: relay_provider.clone(),
+            source: wire::RecordRef {
+                id: relay_source,
+                revision: 1,
+            },
+            account: wire::RecordRef {
+                id: relay_account,
+                revision: 1,
+            },
+            remote_account: Some(wire::RemoteAccount {
+                reference: wire::TypedRef {
+                    format: format(),
+                    key: "relay-acct".into(),
+                },
+                revision: 1,
+            }),
+            credential_revision: 1,
+            subscription: None,
+            association: None,
+            selection_digest: wire::digest_bytes(&material_bytes),
+            identity_format: format(),
+            capability: wire::Capability::ExternalOperation,
+            capability_version: 1,
+            state_format: format(),
+        };
+        let scope = wire::binding_digest(&binding).unwrap();
+        SelectOperation {
+            command_id: id(),
+            operation: wire::OperationRef {
+                id: id(),
+                key: selection.selected.clone(),
+            },
+            execution: wire::Execution {
+                source: wire::StatePart::new(format(), scope, b"share:abc123def456".to_vec())
+                    .unwrap(),
+                selection: wire::StatePart::new(format(), scope, material_bytes).unwrap(),
+                binding,
+            },
+            selection,
+        }
+    };
+
+    // Spoofed owner naming a different provider than the verified origin must be rejected.
+    let spoofed = serde_json::to_vec(&serde_json::json!({
+        "schema": "trove.relay.selection.v1",
+        "owner": {
+            "provider": "trove.victim",
+            "source_key": "victim:post:1"
+        },
+        "selected_count": 1
+    }))
+    .unwrap();
+    assert!(matches!(
+        store
+            .external_select(build_select(spoofed), descriptor.clone())
+            .await,
+        Err(crate::Error::Conflict)
+    ));
+
+    // Reserved or malformed owner payloads must also be rejected.
+    for bad in [
+        serde_json::json!({"owner": {"provider": "weft.local-import"}}),
+        serde_json::json!({"owner": {"provider": ""}}),
+        serde_json::json!({"owner": "trove.alpha"}),
+        serde_json::json!({"owner": {"provider": "trove.alpha", "extra": true}}),
+    ] {
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        assert!(matches!(
+            store
+                .external_select(build_select(bytes), descriptor.clone())
+                .await,
+            Err(crate::Error::Invalid(_))
+        ));
+    }
+
+    // Legitimate owner matching `selection.origin.provider.provider_id` succeeds and
+    // freezes `plan.owner` into `OperationPublication`.
+    let valid_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": "trove.relay.selection.v1",
+        "owner": {
+            "provider": "trove.alpha",
+            "source_key": "alpha:post:42"
+        },
+        "selected_count": 1
+    }))
+    .unwrap();
+    let selected = build_select(valid_bytes);
+    let receipt = store
+        .external_select(selected.clone(), descriptor)
+        .await
+        .unwrap();
+    let confirmed = confirmed(&store, &selected, receipt.revision).await;
+    let request = fence(&store, &confirmed).await;
+    let reference = wire::TypedRef {
+        format: format(),
+        key: "task:42".into(),
+    };
+    let receipt = store
+        .external_dispatched(
+            request.dispatch.fence_id,
+            Some(wire::DispatchResponse {
+                dispatch: request.dispatch.clone(),
+                outcome: wire::DispatchOutcome::Accepted {
+                    reference: reference.clone(),
+                    receipt: wire::Material::new(
+                        format(),
+                        request.dispatch.binding_digest,
+                        b"accepted".to_vec(),
+                    )
+                    .unwrap(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let inspect = InspectOperation {
+        command_id: id(),
+        operation_id: selected.operation.id,
+        expected_revision: receipt.revision,
+        route: route(),
+        context: Vec::new(),
+    };
+    assert!(
+        store
+            .external_claim(
+                inspect.command_id,
+                inspect.operation_id,
+                "inspect",
+                wire::digest_bytes(b"inspect"),
+            )
+            .await
+            .unwrap()
+    );
+    let ready = wire::ReadyVersion {
+        reference,
+        target: weft_plugin_sdk::Target {
+            id: "file:task-42".into(),
+            display_name: "clip.mp4".into(),
+            version: "v1".into(),
+            size: Some(16),
+            ..Default::default()
+        },
+        observation: wire::Material::new(
+            format(),
+            request.dispatch.binding_digest,
+            b"ready".to_vec(),
+        )
+        .unwrap(),
+    };
+    let receipt = store
+        .external_inspected(
+            &inspect,
+            wire::InspectExternalResponse {
+                accepted: receipt.accepted.unwrap(),
+                outcome: wire::InspectExternalOutcome::Ready {
+                    version: ready.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let publish = PublishOperation {
+        command_id: id(),
+        operation_id: selected.operation.id,
+        expected_revision: receipt.revision,
+        ready_digest: wire::digest(&ready).unwrap(),
+        publication_scope: "delegated-scope".into(),
+        parent_item_id: None,
+        name: "clip.mp4".into(),
+        max_file_bytes: 16,
+        route: route(),
+        context: Vec::new(),
+    };
+    let alpha_view: trove_core::library::views::ProviderViewSpec = serde_json::from_value(
+        serde_json::json!({"id": "alpha", "short_code": "al", "layout": "creator_flat"}),
+    )
+    .unwrap();
+    let plan = store
+        .external_publication_plan(
+            &publish,
+            wire::digest_bytes(b"publish-delegated"),
+            Some(alpha_view.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.request.plugin_id, "trove.relay");
+    assert_eq!(plan.view, Some(alpha_view));
+    assert_eq!(
+        plan.owner,
+        Some(DelegatedPublicationOwner {
+            provider: "trove.alpha".into(),
+            source_key: Some("alpha:post:42".into()),
+            media_key: Some("share:abc123def456".into()),
+        })
+    );
+    check_offline(&store.connection).await.unwrap();
+    drop(store);
+    platform.close().await.unwrap();
+}

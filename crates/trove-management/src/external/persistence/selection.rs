@@ -51,6 +51,7 @@ impl ManagementStore {
             {
                 return Err(Error::Conflict);
             }
+            let _ = selection_delegated_owner(&input.selection, &b.provider.provider_id)?;
             // The originating provider's typed selection is an observation,
             // never payment authority. Its local owners must still exist.
             let origin = &input.selection.origin;

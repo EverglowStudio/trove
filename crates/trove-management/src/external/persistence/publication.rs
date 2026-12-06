@@ -71,10 +71,13 @@ impl ManagementStore {
                 }),
             };
             request.validate()?;
+            let selection: wire::SelectedMaterial = decode(&row.selection)?;
+            let owner = selection_delegated_owner(&selection, &row.provider)?;
             let plan = OperationPublication {
                 request,
                 ready,
                 view,
+                owner,
                 job: None,
                 proof: None,
                 completed: None,

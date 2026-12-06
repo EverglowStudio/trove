@@ -776,7 +776,7 @@ mod tests {
             min_headroom_bytes: 32 * GIB,
             max_shared_usage_bytes: 16 * GIB,
             safety_margin_bytes: 0,
-            default_reservation_bytes: 1 * GIB,
+            default_reservation_bytes: GIB,
             recheck_interval: Duration::from_secs(60),
         };
         let admission = ScratchAdmission::with_probe(probe.clone(), policy);
@@ -792,7 +792,7 @@ mod tests {
                 let pause = pause.clone();
                 let shutdown = shutdown.clone();
                 tokio::spawn(
-                    async move { admission.acquire(1 * GIB, &cancel, &pause, &shutdown).await },
+                    async move { admission.acquire(GIB, &cancel, &pause, &shutdown).await },
                 )
             };
             probe.wait_probes(before + 1).await;
@@ -891,8 +891,8 @@ mod tests {
             probe.released.1.notify_all();
         }
         // Yield to let the detached blocking task finish and confirm reserved_bytes stays 0.
-        let post = admission.try_acquire(1 * GIB).unwrap().unwrap();
-        assert_eq!(admission.reserved_bytes(), 1 * GIB);
+        let post = admission.try_acquire(GIB).unwrap().unwrap();
+        assert_eq!(admission.reserved_bytes(), GIB);
         drop(post);
         assert_eq!(admission.reserved_bytes(), 0);
     }
@@ -1071,7 +1071,7 @@ mod tests {
         // ScratchAdmission never admits new downloads when used_bytes is None.
         let probe = FakeProbe::new(200 * GIB, 500 * GIB, None);
         let admission = ScratchAdmission::with_probe(probe, ScratchPolicy::default());
-        assert!(admission.try_acquire(1 * GIB).unwrap().is_none());
+        assert!(admission.try_acquire(GIB).unwrap().is_none());
     }
 
     #[test]

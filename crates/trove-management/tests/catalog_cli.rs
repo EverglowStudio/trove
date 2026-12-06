@@ -113,7 +113,7 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
     assert_eq!(first_view_page["read_only"], true);
     assert_eq!(first_view_page["has_more"], false);
     let entry = &first_view_page["entries"][0];
-    assert_eq!(entry["name"], "other");
+    assert_eq!(entry["name"], "local");
     let lookup = cli(&socket, &["view-lookup"], Some(json!({
         "view":request["view"], "directory":request["directory"], "generation":request["generation"], "name":entry["name"]
     }))).await;

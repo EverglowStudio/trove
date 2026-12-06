@@ -9,12 +9,22 @@ impl Worker {
         input_digest: wire::Digest,
     ) -> Result<OperationReceipt> {
         let source = self.store.external_plan(input.operation_id).await?;
+        let selection: wire::SelectedMaterial = crate::external::codec::decode(&source.selection)?;
+        let delegated_owner =
+            crate::external::codec::selection_delegated_owner(&selection, &source.provider)?;
+        let (view_provider, view_artifact) = match delegated_owner.as_ref() {
+            Some(owner) if owner.provider != source.provider => (
+                owner.provider.as_str(),
+                selection.origin.provider.artifact.as_str(),
+            ),
+            _ => (source.provider.as_str(), source.artifact.as_str()),
+        };
         let view = self
             .plugins
             .lock()
             .await
-            .get(&source.provider)
-            .filter(|plugin| plugin.handle.manifest().artifact == source.artifact)
+            .get(view_provider)
+            .filter(|plugin| plugin.handle.manifest().artifact == view_artifact)
             .and_then(|plugin| plugin.metadata.view.clone());
         let mut plan = self
             .store
@@ -182,10 +192,15 @@ impl Worker {
                 let root = snapshot.root_target.as_deref().ok_or(Error::Schema)?;
                 if self.store.has_catalog() {
                     let library = self.store.library(&snapshot.request.space.workspace_id)?;
-                    Publications::new(&self.store, &self.platform, plan.view.clone())
-                        .drain(&library, self.ingest.jobs(), &snapshot.request)
-                        .await
-                        .map_err(ProjectionFailure::into_error)?;
+                    Publications::with_delegated_owner(
+                        &self.store,
+                        &self.platform,
+                        plan.view.clone(),
+                        plan.owner.clone(),
+                    )
+                    .drain(&library, self.ingest.jobs(), &snapshot.request)
+                    .await
+                    .map_err(ProjectionFailure::into_error)?;
                 }
                 let target = self.ingest.jobs().target(&key, root).await?;
                 plan.proof = Some(target);

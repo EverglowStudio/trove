@@ -143,6 +143,17 @@ pub struct Operations {
     pub next: Option<Uuid>,
 }
 
+/// Verified delegated catalog owner derived from a host-checked selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedPublicationOwner {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_key: Option<String>,
+}
+
 /// Original weft-ingest request and per-target proof, retained before compaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,6 +162,8 @@ pub struct OperationPublication {
     pub ready: wire::ReadyVersion,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<trove_core::library::views::ProviderViewSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<DelegatedPublicationOwner>,
     pub job: Option<weft_ingest::jobs::JobRecord>,
     pub proof: Option<weft_ingest::jobs::TargetSnapshot>,
     pub completed: Option<weft_ingest::jobs::CompletedJobReceipt>,

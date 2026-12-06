@@ -424,3 +424,519 @@ async fn reconnect(root: &Path, database: &str) {
     replica.close().await;
     server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_variant_representation_deletion_suppression_and_replica_reclamation_without_work_file_edge()
+ {
+    use trove_core::library::catalog::{
+        EXTERNAL_ID_PROPERTY,
+        facts::{IS_PREFERRED, VARIANT_KEY},
+        projection::PUBLICATION_MEMBER_NAMESPACE,
+    };
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let server_root = root.path().join("authority");
+    let replica_root = root.path().join("replica");
+    fs::create_dir(&server_root).unwrap();
+    fs::create_dir(&replica_root).unwrap();
+    let server_url = format!("sqlite:{}", root.path().join("primary.sqlite").display());
+    let local_url = format!("sqlite:{}", root.path().join("replica.sqlite").display());
+    let server = Node::open(&server_root, &server_url, true).await;
+    let (authority, listener) = Authority::bind().await;
+    let listener = authority.serve(&server, listener);
+    let node_id = server.owner.identity().to_owned();
+    let route = RouteConfig {
+        scope: peer_scope(),
+        target_node_id: node_id.clone(),
+        lan_pairing_id: authority.pairing().id,
+        cloud: None,
+        cached_lan_origins: Vec::new(),
+    };
+    let replica = Node::open_with_route(&replica_root, &local_url, true, Some(&route)).await;
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let space = scope.space();
+
+    let path_v1 = root.path().join("variant-orig.mp4");
+    let path_v2 = root.path().join("variant-1080p.mp4");
+    let bytes_v1 = b"multi-variant-original-stream-payload".to_vec();
+    let bytes_v2 = b"multi-variant-1080p-stream-payload-distinct".to_vec();
+    fs::write(&path_v1, &bytes_v1).unwrap();
+    fs::write(&path_v2, &bytes_v2).unwrap();
+    let manifest_v1 = server
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&path_v1)
+        .await
+        .unwrap();
+    let manifest_v2 = server
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&path_v2)
+        .await
+        .unwrap();
+    assert_eq!(
+        replica
+            .owner
+            .files()
+            .unwrap()
+            .import_file(&path_v1)
+            .await
+            .unwrap(),
+        manifest_v1
+    );
+    assert_eq!(
+        replica
+            .owner
+            .files()
+            .unwrap()
+            .import_file(&path_v2)
+            .await
+            .unwrap(),
+        manifest_v2
+    );
+
+    let file_v1 = ItemFile {
+        hash: manifest_v1.hash.clone(),
+        size: manifest_v1.size,
+        media_type: "video/mp4".into(),
+    };
+    let file_v2 = ItemFile {
+        hash: manifest_v2.hash.clone(),
+        size: manifest_v2.size,
+        media_type: "video/mp4".into(),
+    };
+    let member_key_a =
+        serde_json::to_string(&(PUBLICATION_MEMBER_NAMESPACE, "mv-member-a")).unwrap();
+    let member_key_b =
+        serde_json::to_string(&(PUBLICATION_MEMBER_NAMESPACE, "mv-member-b")).unwrap();
+
+    // Pure vNext graph with ZERO direct `WORK_FILE_RELATION` edges:
+    // - Work A -> Artifact A -> { File1 (variant_key="original", is_preferred=true),
+    //                             File2 (variant_key="1080p",    is_preferred=false) }
+    // - Unrelated Work B -> Artifact B -> File3 (same CAS hash as File1, isolated File item!)
+    let created = server
+        .platform
+        .item_mutate(
+            &space,
+            &id(),
+            None,
+            &[
+                ItemMutation::Create {
+                    temp_id: "work-a".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Work A".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "art-a".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "Artifact A".into(),
+                    properties: [
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (EXTERNAL_ID_PROPERTY.into(), member_key_a.clone().into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "file-orig".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "orig.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(file_v1.clone()),
+                },
+                ItemMutation::Create {
+                    temp_id: "file-1080p".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "1080p.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(file_v2.clone()),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work-a".into()),
+                    child: ItemRef::Temp("art-a".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rep-orig".into(),
+                    parent: ItemRef::Temp("art-a".into()),
+                    child: ItemRef::Temp("file-orig".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "orig.mp4".into(),
+                    properties: [
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rep-1080p".into(),
+                    parent: ItemRef::Temp("art-a".into()),
+                    child: ItemRef::Temp("file-1080p".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "1080p.mp4".into(),
+                    properties: [
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (VARIANT_KEY.into(), "1080p".into()),
+                        (IS_PREFERRED.into(), false.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Create {
+                    temp_id: "work-b".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![WORK_TYPE.into()],
+                    title: "Work B".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "art-b".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![ARTIFACT_TYPE.into()],
+                    title: "Artifact B".into(),
+                    properties: [
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (EXTERNAL_ID_PROPERTY.into(), member_key_b.clone().into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "file-b".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "b.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(file_v1.clone()),
+                },
+                ItemMutation::Link {
+                    temp_id: "wb".into(),
+                    parent: ItemRef::Temp("work-b".into()),
+                    child: ItemRef::Temp("art-b".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rep-b".into(),
+                    parent: ItemRef::Temp("art-b".into()),
+                    child: ItemRef::Temp("file-b".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "b.mp4".into(),
+                    properties: [
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let work_a = created.created_items["work-a"].clone();
+    let art_a = created.created_items["art-a"].clone();
+    let file_orig = created.created_items["file-orig"].clone();
+    let file_1080p = created.created_items["file-1080p"].clone();
+    let rep_orig = created.created_edges["rep-orig"].clone();
+    let rep_1080p = created.created_edges["rep-1080p"].clone();
+    let work_b = created.created_items["work-b"].clone();
+    let art_b = created.created_items["art-b"].clone();
+    let file_b = created.created_items["file-b"].clone();
+    let rep_b = created.created_edges["rep-b"].clone();
+
+    let connected =
+        RouteSession::open_fixed_with_item_sync(&replica.owner, route.clone(), authority.pairing())
+            .await
+            .unwrap();
+    let version = server
+        .owner
+        .item_state(space.clone())
+        .await
+        .unwrap()
+        .applied_version;
+    applied(&replica.owner, &scope, &version).await;
+
+    for (item_id, f) in [
+        (&file_orig, &file_v1),
+        (&file_1080p, &file_v2),
+        (&file_b, &file_v1),
+    ] {
+        for platform in [&server.platform, &replica.platform] {
+            platform
+                .item_record_file_fact(
+                    &space,
+                    item_id,
+                    &LocalFileFact {
+                        hash: f.hash.clone(),
+                        size: f.size,
+                        status: LocalFileStatus::Ready,
+                        verified_bytes: f.size,
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let make_trash_req = |work_id: &str,
+                          artifact_id: &str,
+                          binding_id: &str,
+                          file_id: &str,
+                          f: &ItemFile,
+                          name: &str| {
+        TrashMemberRequest {
+            workspace_id: WORKSPACE.into(),
+            command_id: id(),
+            member: Some(TrashMember {
+                work_id: work_id.into(),
+                artifact_id: artifact_id.into(),
+                binding_id: binding_id.into(),
+                file_id: file_id.into(),
+                file: Some(PublicationFile {
+                    hash: f.hash.clone(),
+                    size: f.size,
+                    media_type: f.media_type.clone(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .into(),
+            origin: Some(TrashOrigin {
+                view_version: 1,
+                name: name.into(),
+                parent_json: serde_json::to_vec(&DirectoryKey {
+                    library: space.clone(),
+                    view: DATE_TYPE_VIEW.into(),
+                    node: "fixture".into(),
+                    groups: Vec::new(),
+                })
+                .unwrap(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    };
+
+    let cache =
+        Arc::new(FileCache::open(replica_root.join("mv-cache"), CacheLimits::default()).unwrap());
+
+    // Step 1: Delete ONLY the secondary variant (`1080p`) of Artifact A.
+    // Artifact A, Work A, and primary variant (`original`) stay alive!
+    let del_1080p = server
+        .management
+        .store
+        .delete_member(
+            &server.platform,
+            &scope,
+            make_trash_req(
+                &work_a,
+                &art_a,
+                &rep_1080p,
+                &file_1080p,
+                &file_v2,
+                "1080p.mp4",
+            ),
+            || Ok(now_ms()? - RETENTION_MS),
+        )
+        .await
+        .unwrap();
+    assert!(
+        server
+            .platform
+            .item_get(&space, &work_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        server
+            .platform
+            .item_get(&space, &art_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .alive
+    );
+
+    let run1 = server.trigger().await;
+    server
+        .wait_for(run1, |row| row.state == RunState::Succeeded)
+        .await;
+    assert_eq!(
+        server.receipt(&del_1080p).await.state,
+        ReclamationState::Released
+    );
+    assert!(!named(server.cas.root(), "objects", &manifest_v2.hash).exists());
+    assert!(named(server.cas.root(), "objects", &manifest_v1.hash).exists());
+
+    let page1 = server
+        .management
+        .replica_reclamation_page(&scope, WORKSPACE, "")
+        .await
+        .unwrap();
+    let grant_v2 = page1
+        .grants
+        .iter()
+        .find(|g| g.trash_id == trash_id(&del_1080p))
+        .unwrap()
+        .clone();
+    applied(&replica.owner, &scope, &grant_v2.required_version).await;
+    let replica_v2 = replica
+        .management
+        .apply_replica_reclamation(
+            &node_id,
+            WORKSPACE,
+            grant_v2,
+            cache.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replica_v2.cas.state, ReclamationState::Released);
+    assert!(!named(replica.cas.root(), "objects", &manifest_v2.hash).exists());
+    assert!(named(replica.cas.root(), "objects", &manifest_v1.hash).exists());
+
+    // Step 2: Delete remaining `original` variant of Artifact A.
+    // Artifact A and Work A become hidden; deletion suppression blocks `member_key_a`;
+    // CAS bytes V1 MUST be retained because unrelated Work B still owns isolated `file_b`!
+    let del_orig = server
+        .management
+        .store
+        .delete_member(
+            &server.platform,
+            &scope,
+            make_trash_req(&work_a, &art_a, &rep_orig, &file_orig, &file_v1, "orig.mp4"),
+            || Ok(now_ms()? - RETENTION_MS),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !server
+            .platform
+            .item_get(&space, &art_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        !server
+            .platform
+            .item_get(&space, &work_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .alive
+    );
+    assert!(
+        ManagementStore::recently_deleted_excludes_publication_in_transaction(
+            &server.management.store.connection,
+            WORKSPACE,
+            &member_key_a,
+        )
+        .await
+        .unwrap()
+    );
+    let run2 = server.trigger().await;
+    server
+        .wait_for(run2, |row| row.state == RunState::Succeeded)
+        .await;
+    let retained_v1 = server.receipt(&del_orig).await;
+    assert_eq!(retained_v1.state, ReclamationState::Retained);
+    assert_eq!(retained_v1.reason, Some(RetainedBecause::OtherReference));
+    assert!(named(server.cas.root(), "objects", &manifest_v1.hash).exists());
+
+    // Step 3: Delete unrelated Work B's isolated `file_b` and expire it.
+    // Now BOTH isolated File items (`file_orig` and `file_b`) have all touching
+    // `trove:representation` edges hidden (with zero `WORK_FILE_RELATION` edges),
+    // so both authority AND replica cleanly reclaim CAS bytes V1!
+    let del_b = server
+        .management
+        .store
+        .delete_member(
+            &server.platform,
+            &scope,
+            make_trash_req(&work_b, &art_b, &rep_b, &file_b, &file_v1, "b.mp4"),
+            || Ok(now_ms()? - RETENTION_MS),
+        )
+        .await
+        .unwrap();
+    let run3 = server.trigger().await;
+    server
+        .wait_for(run3, |row| row.state == RunState::Succeeded)
+        .await;
+    assert_eq!(
+        server.receipt(&del_orig).await.state,
+        ReclamationState::Released
+    );
+    assert_eq!(
+        server.receipt(&del_b).await.state,
+        ReclamationState::Released
+    );
+    assert!(!named(server.cas.root(), "objects", &manifest_v1.hash).exists());
+
+    let page3 = server
+        .management
+        .replica_reclamation_page(&scope, WORKSPACE, "")
+        .await
+        .unwrap();
+    let grant_v1 = page3
+        .grants
+        .iter()
+        .find(|g| g.file.hash == manifest_v1.hash)
+        .unwrap()
+        .clone();
+    assert_eq!(grant_v1.files.len(), 2);
+    applied(&replica.owner, &scope, &grant_v1.required_version).await;
+    let replica_v1 = replica
+        .management
+        .apply_replica_reclamation(
+            &node_id,
+            WORKSPACE,
+            grant_v1,
+            cache.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replica_v1.cas.state, ReclamationState::Released);
+    assert!(!named(replica.cas.root(), "objects", &manifest_v1.hash).exists());
+
+    connected.close().await.unwrap();
+    listener.close().await;
+    cache.close().await.unwrap();
+    replica.close().await;
+    server.close().await;
+}

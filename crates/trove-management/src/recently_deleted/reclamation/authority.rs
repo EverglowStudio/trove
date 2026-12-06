@@ -256,14 +256,33 @@ impl ManagementStore {
                 return Ok(Proof::Retain(Keep::CoverageUnknown));
             }
             let source = &target.target.source;
-            let key = PublicationMetadata::target_member_external_id(
-                &target.plugin_id,
-                &source.id,
-                &source.public_metadata,
-            )
-            .and_then(|id| id.map(|id| id.key()).transpose())
-            .ok()
-            .flatten();
+            let delegated_owner = delegated_owner_for_job(tx, &target.job.key().command_id).await?;
+            let key = match (delegated_owner.as_ref(), object.file.as_ref()) {
+                (Some(owner), Some(file)) => {
+                    crate::runtime::scheduler::publications::resolve_target_publication(
+                        &target.plugin_id,
+                        Some(owner),
+                        source,
+                        file,
+                        None,
+                    )
+                    .ok()
+                    .and_then(|(provider, public)| {
+                        public
+                            .member_external_id(provider)
+                            .and_then(|id| id.key())
+                            .ok()
+                    })
+                }
+                _ => PublicationMetadata::target_member_external_id(
+                    &target.plugin_id,
+                    &source.id,
+                    &source.public_metadata,
+                )
+                .and_then(|id| id.map(|id| id.key()).transpose())
+                .ok()
+                .flatten(),
+            };
             if target.target_node != self.node_id
                 || !target.target.sealed
                 || !target.target.projected
@@ -321,4 +340,21 @@ impl ManagementStore {
             files: authorized,
         }))
     }
+}
+
+async fn delegated_owner_for_job(
+    tx: &DatabaseTransaction,
+    command_id: &str,
+) -> Result<Option<crate::external::DelegatedPublicationOwner>> {
+    let Some(row) = crate::external::entities::command::Entity::find_by_id(command_id.to_owned())
+        .one(tx)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(bytes) = row.publication.as_deref() else {
+        return Ok(None);
+    };
+    let plan: crate::external::OperationPublication = crate::external::codec::decode(bytes)?;
+    Ok(plan.owner)
 }

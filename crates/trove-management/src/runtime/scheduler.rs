@@ -1,5 +1,5 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
-pub(super) mod publications;
+pub(crate) mod publications;
 use super::*;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
@@ -87,6 +87,7 @@ async fn record_projection_error(
     Ok(())
 }
 
+#[derive(Debug)]
 pub(super) enum ProjectionFailure {
     InvalidEnvelope(Error),
     Retry(Error),

@@ -1,14 +1,70 @@
 use super::{
-    api::OperationReceipt,
+    api::{DelegatedPublicationOwner, OperationReceipt},
     entities::operation,
     facts,
     phase::{Phase, PhaseExt},
 };
-use crate::{Error, Result};
+use crate::{Error, Result, store};
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use trove_integration_protocol as wire;
 use uuid::Uuid;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionOwnerPayload {
+    provider: String,
+    #[serde(default)]
+    source_key: Option<String>,
+}
+
+pub(crate) fn valid_delegated_provider_id(provider: &str) -> Result<()> {
+    store::text(provider, 128)?;
+    if matches!(provider, "local" | "other" | "weft.local-import")
+        || provider.starts_with("trove:")
+        || !provider
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+    {
+        return Err(Error::Invalid("invalid delegated owner provider"));
+    }
+    Ok(())
+}
+
+/// Extract and strictly authorize an explicit delegated owner from a verified
+/// selection payload. Any `owner` declaration must match `selection.origin.provider`
+/// so arbitrary executing plugins cannot spoof unauthorized provider namespaces.
+pub(crate) fn selection_delegated_owner(
+    selection: &wire::SelectedMaterial,
+    executor_provider: &str,
+) -> Result<Option<DelegatedPublicationOwner>> {
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_slice::<serde_json::Value>(&selection.material.bytes)
+    else {
+        return Ok(None);
+    };
+    let Some(raw_owner) = map.get("owner") else {
+        return Ok(None);
+    };
+    let parsed: SelectionOwnerPayload = serde_json::from_value(raw_owner.clone())
+        .map_err(|_| Error::Invalid("invalid delegated selection owner"))?;
+    valid_delegated_provider_id(&parsed.provider)?;
+    if let Some(source_key) = &parsed.source_key {
+        store::text(source_key, 1024)?;
+    }
+    if parsed.provider != selection.origin.provider.provider_id {
+        return Err(Error::Conflict);
+    }
+    if parsed.provider == executor_provider && parsed.source_key.is_none() {
+        return Ok(None);
+    }
+    let media_key = (!selection.selected.key.is_empty()).then(|| selection.selected.key.clone());
+    Ok(Some(DelegatedPublicationOwner {
+        provider: parsed.provider,
+        source_key: parsed.source_key,
+        media_key,
+    }))
+}
 
 pub(crate) fn invalid(error: wire::Error) -> Error {
     Error::IntegrationProtocol(Arc::new(error))
@@ -64,6 +120,7 @@ pub(crate) fn validate_row(row: &operation::Model) -> Result<()> {
     if operation_ref(row)?.key != selection.selected {
         return Err(Error::Schema);
     }
+    selection_delegated_owner(&selection, &row.provider).map_err(|_| Error::Schema)?;
     let binding = &execution.binding;
     let descriptor: wire::Descriptor = decode(&row.descriptor)?;
     descriptor.validate().map_err(invalid)?;
@@ -204,6 +261,12 @@ pub(crate) fn validate_publication(
         &decode(&row.descriptor)?,
     )
     .map_err(invalid)?;
+    let selection: wire::SelectedMaterial = decode(&row.selection)?;
+    let expected_owner =
+        selection_delegated_owner(&selection, &row.provider).map_err(|_| Error::Schema)?;
+    if plan.owner != expected_owner {
+        return Err(Error::Schema);
+    }
     if plan.request.key.namespace != "trove"
         || plan.request.target_node != row.node_id
         || plan.request.plugin_id != row.provider

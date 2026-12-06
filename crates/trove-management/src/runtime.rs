@@ -537,6 +537,13 @@ impl Management {
             .filter_map(|plugin| plugin.metadata.view.clone())
             .collect()
     }
+    pub(crate) async fn provider_view(&self, provider_id: &str) -> Option<ProviderViewSpec> {
+        self.plugins
+            .lock()
+            .await
+            .get(provider_id)
+            .and_then(|plugin| plugin.metadata.view.clone())
+    }
     pub async fn plugins(&self) -> Plugins {
         self.registry.list().await
     }
