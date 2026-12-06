@@ -181,7 +181,9 @@ async fn read_at(
         let Some(item) = publication_item(tx, space, &id).await? else {
             return Ok(None);
         };
-        members.push(item.properties);
+        if item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE) {
+            members.push(item.properties);
+        }
     }
     Ok(Some(members))
 }

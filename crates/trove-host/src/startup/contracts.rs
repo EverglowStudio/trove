@@ -6,7 +6,7 @@ use std::{fs::OpenOptions, path::Path, time::Duration};
 use weft_storage::sea_orm::sea_query::Order;
 
 const WAIT: Duration = Duration::from_secs(30);
-const CURRENT_SCHEMA: i32 = 17;
+const CURRENT_SCHEMA: i32 = 18;
 
 fn config(root: &Path) -> Config {
     Config {
