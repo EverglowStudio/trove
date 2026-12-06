@@ -10,6 +10,17 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 
+/// Summary of a local source artifact's parent work and live representation
+/// bindings so callers (such as deletion-fence authorities) can check retained
+/// siblings or bindings before requesting retirement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPromotionSource {
+    pub artifact_id: String,
+    pub work_id: Option<String>,
+    pub binding_edge_ids: Vec<String>,
+    pub file_ids: Vec<String>,
+}
+
 /// Input for promoting a `local` logical member (`trove:artifact`) into a
 /// canonical provider entity inside one optimistic-concurrency transaction.
 pub struct PromotionRequest<'a> {
@@ -22,6 +33,15 @@ pub struct PromotionRequest<'a> {
     /// cleanly without reviving the deleted canonical member.
     pub target_deleted: bool,
     pub expected_version: ItemVersion,
+    /// Optional Work UUID retained by a prior member deletion for the same
+    /// canonical `SourceWorkKey`, reused instead of minting a duplicate Work.
+    pub retained_work_id: Option<&'a str>,
+    /// When `true`, caller knows a sibling Artifact of the local source Work is
+    /// still retained (e.g. in Recently Deleted), so the local Work must NOT be retired.
+    pub block_work_retirement: bool,
+    /// Binding edge IDs on the local source Artifact that are still retained in a
+    /// deletion fence; when non-empty, retirement of the source Artifact is blocked.
+    pub retained_source_bindings: BTreeSet<String>,
 }
 
 /// Deterministic outcome of `Catalog::promote_local_member`.
@@ -36,6 +56,8 @@ pub enum PromotionOutcome {
         artifact_id: String,
         retired_artifact_id: String,
         retired_work_id: Option<String>,
+        retired_binding_edge_ids: Vec<String>,
+        created_binding_edge_ids: Vec<String>,
     },
     /// Branch 3: target canonical Artifact already existed; unique variants,
     /// source locations, and user curation merged into it, and old local shell retired.
@@ -44,15 +66,55 @@ pub enum PromotionOutcome {
         artifact_id: String,
         retired_artifact_id: String,
         retired_work_id: Option<String>,
+        retired_binding_edge_ids: Vec<String>,
+        created_binding_edge_ids: Vec<String>,
         added_variants: Vec<String>,
         added_locations: usize,
     },
-    /// Evidence conflict (e.g. ambiguous canonical target or mismatched bytes
-    /// on the same `variant_key`); zero mutations applied.
+    /// Evidence conflict (e.g. ambiguous canonical target, mismatched bytes/files
+    /// on the same `variant_key`, conflicting curation, or retained bindings);
+    /// zero mutations applied.
     Conflict { reason: String },
 }
 
 impl Catalog<'_> {
+    /// Inspect a live local `trove:artifact` prior to promotion so callers can
+    /// verify deletion-fence preconditions for its parent Work and bindings.
+    pub async fn inspect_local_promotion_source(
+        &self,
+        source_artifact_id: &str,
+    ) -> Result<LocalPromotionSource, ConnectError> {
+        let source_artifact = self.library.get(source_artifact_id.to_owned()).await?;
+        validate_local_source_artifact(&source_artifact)?;
+        let source_reps = self
+            .children_all(source_artifact_id, ARTIFACT_FILE_RELATION)
+            .await?;
+        let source_parents = self
+            .parents_all(source_artifact_id, WORK_ARTIFACT_RELATION)
+            .await?;
+        let work_id = match source_parents.as_slice() {
+            [entry] => Some(entry.item.id.clone()),
+            _ => None,
+        };
+        let mut binding_edge_ids: Vec<String> = source_reps
+            .iter()
+            .filter_map(|entry| entry.edge.as_ref().map(|edge| edge.id.clone()))
+            .collect();
+        binding_edge_ids.sort();
+        let mut file_ids: Vec<String> = source_reps
+            .iter()
+            .map(|entry| entry.item.id.clone())
+            .collect();
+        file_ids.sort();
+        file_ids.dedup();
+        Ok(LocalPromotionSource {
+            artifact_id: source_artifact.summary.id,
+            work_id,
+            binding_edge_ids,
+            file_ids,
+        })
+    }
+
     /// Promote a local `trove:artifact` to a canonical provider identity using
     /// the 3-branch atomic protocol checked against `request.expected_version`.
     pub async fn promote_local_member(
@@ -73,17 +135,12 @@ impl Catalog<'_> {
             .library
             .get(request.source_artifact_id.to_owned())
             .await?;
-        if !source_artifact.summary.alive
-            || source_artifact.summary.kind != ItemContentKind::Metadata
-            || !source_artifact
-                .summary
-                .types
-                .iter()
-                .any(|ty| ty == ARTIFACT_TYPE)
-        {
-            return Err(ConnectError::invalid_argument(
-                "promotion source must be a live trove:artifact",
-            ));
+        validate_local_source_artifact(&source_artifact)?;
+
+        if !request.retained_source_bindings.is_empty() {
+            return Ok(PromotionOutcome::Conflict {
+                reason: "source artifact has retained bindings blocking retirement".into(),
+            });
         }
 
         // Load source artifact representations, source locations, tags, and parent work.
@@ -108,19 +165,48 @@ impl Catalog<'_> {
             [entry] => Some(self.library.get(entry.item.id.clone()).await?),
             _ => None,
         };
+        if let Some(work) = &source_work
+            && !is_trusted_local_item(work)
+        {
+            return Err(ConnectError::failed_precondition(
+                "promotion source work is not local",
+            ));
+        }
         let source_work_tags = if let Some(work) = &source_work {
             self.children_all(&work.summary.id, WORK_TAG_RELATION)
                 .await?
         } else {
             Vec::new()
         };
-        let retire_source_work = if let Some(work) = &source_work {
+        let retire_source_work = if request.block_work_retirement {
+            false
+        } else if let Some(work) = &source_work {
             let siblings = self
                 .children_all(&work.summary.id, WORK_ARTIFACT_RELATION)
                 .await?;
             siblings.len() == 1 && siblings[0].item.id == request.source_artifact_id
         } else {
             false
+        };
+
+        // Load optional caller-supplied retained Work for the target SourceWorkKey.
+        let retained_work = if let Some(retained_id) = request.retained_work_id {
+            let item = self.library.get(retained_id.to_owned()).await?;
+            let expected_key = request.metadata.0.work.external_id.key()?;
+            if !item.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                || item
+                    .properties
+                    .get(EXTERNAL_ID_PROPERTY)
+                    .and_then(Value::as_str)
+                    != Some(expected_key.as_str())
+            {
+                return Err(ConnectError::failed_precondition(
+                    "retained Work identity differs",
+                ));
+            }
+            Some(item)
+        } else {
+            None
         };
 
         // Lookup canonical target Artifact and Work.
@@ -151,6 +237,12 @@ impl Catalog<'_> {
             });
         }
 
+        let mut retired_binding_edge_ids: Vec<String> = source_reps
+            .iter()
+            .filter_map(|entry| entry.edge.as_ref().map(|edge| edge.id.clone()))
+            .collect();
+        retired_binding_edge_ids.sort();
+
         let primary_rep = source_reps
             .iter()
             .find(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred))
@@ -177,16 +269,34 @@ impl Catalog<'_> {
             let target_parents = self
                 .parents_all(&target_artifact.summary.id, WORK_ARTIFACT_RELATION)
                 .await?;
-            let target_work_id = target_works
+            let lookup_work_id = target_works
                 .entries
                 .first()
-                .map(|entry| entry.item.id.clone())
-                .or_else(|| target_parents.first().map(|entry| entry.item.id.clone()))
+                .map(|entry| entry.item.id.clone());
+            let parent_work_id = target_parents.first().map(|entry| entry.item.id.clone());
+            if let (Some(lookup_id), Some(parent_id)) = (&lookup_work_id, &parent_work_id)
+                && lookup_id != parent_id
+            {
+                return Ok(PromotionOutcome::Conflict {
+                    reason: "existing canonical artifact parent work conflicts with target work"
+                        .into(),
+                });
+            }
+            let target_work_id = lookup_work_id
+                .or(parent_work_id)
+                .or_else(|| retained_work.as_ref().map(|item| item.summary.id.clone()))
                 .ok_or_else(|| {
                     ConnectError::failed_precondition(
                         "existing canonical artifact has no parent work",
                     )
                 })?;
+            if let Some(retained) = &retained_work
+                && retained.summary.id != target_work_id
+            {
+                return Ok(PromotionOutcome::Conflict {
+                    reason: "retained work conflicts with existing canonical target work".into(),
+                });
+            }
             let target_work = self.library.get(target_work_id.clone()).await?;
             let target_reps = self
                 .children_all(&target_artifact.summary.id, ARTIFACT_FILE_RELATION)
@@ -202,7 +312,8 @@ impl Catalog<'_> {
                 .await?;
 
             // Map existing target variants by variant_key for conflict check.
-            let mut target_by_variant: BTreeMap<String, Option<(String, u64)>> = BTreeMap::new();
+            let mut merged_variants: BTreeMap<String, (String, Option<(String, u64)>)> =
+                BTreeMap::new();
             let mut target_has_preferred = false;
             for entry in &target_reps {
                 let Some(edge) = &entry.edge else {
@@ -212,18 +323,22 @@ impl Catalog<'_> {
                     target_has_preferred = true;
                 }
                 let file_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
-                target_by_variant.insert(edge_variant_key(edge).to_owned(), file_sig);
+                merged_variants.insert(
+                    edge_variant_key(edge).to_owned(),
+                    (entry.item.id.clone(), file_sig),
+                );
             }
 
             let mut mutations = Vec::new();
             let mut added_variants = Vec::new();
+            let mut created_binding_temps = Vec::new();
             for entry in &source_reps {
                 let Some(edge) = &entry.edge else {
                     continue;
                 };
                 let variant = edge_variant_key(edge);
                 let src_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
-                if let Some(existing_sig) = target_by_variant.get(variant) {
+                if let Some((existing_file_id, existing_sig)) = merged_variants.get(variant) {
                     if *existing_sig != src_sig {
                         return Ok(PromotionOutcome::Conflict {
                             reason: format!(
@@ -231,8 +346,13 @@ impl Catalog<'_> {
                             ),
                         });
                     }
+                    // Duplicate variant pointing to identical bytes is deduplicated cleanly;
+                    // if intra-source duplicate points to a distinct File with different bytes
+                    // it was rejected above.
+                    let _ = existing_file_id;
                     continue;
                 }
+                merged_variants.insert(variant.to_owned(), (entry.item.id.clone(), src_sig));
                 let mut props = edge.properties.clone();
                 props.insert(facts::VARIANT_KEY.into(), variant.into());
                 let make_preferred = !target_has_preferred && edge_is_preferred(edge);
@@ -240,8 +360,10 @@ impl Catalog<'_> {
                     target_has_preferred = true;
                 }
                 props.insert(facts::IS_PREFERRED.into(), make_preferred.into());
+                let temp_id = format!("promote-rep-{}", mutations.len());
+                created_binding_temps.push(temp_id.clone());
                 mutations.push(ItemMutation::Link {
-                    temp_id: format!("promote-rep-{}", mutations.len()),
+                    temp_id,
                     parent: ItemRef::Id(target_artifact.summary.id.clone()),
                     child: ItemRef::Id(entry.item.id.clone()),
                     relation: ARTIFACT_FILE_RELATION.into(),
@@ -284,10 +406,17 @@ impl Catalog<'_> {
                 added_locations += 1;
             }
 
-            // Merge user curation (rating100, user_note, tags) without overwriting existing values.
-            carry_curation_properties(&source_artifact, &target_artifact, &mut mutations);
-            if let Some(src_work) = &source_work {
-                carry_curation_properties(src_work, &target_work, &mut mutations);
+            // Merge user curation (rating100, user_note, tags), reporting non-empty conflicts.
+            if let Err(reason) =
+                carry_curation_properties(&source_artifact, &target_artifact, &mut mutations)
+            {
+                return Ok(PromotionOutcome::Conflict { reason });
+            }
+            if let Some(src_work) = &source_work
+                && let Err(reason) =
+                    carry_curation_properties(src_work, &target_work, &mut mutations)
+            {
+                return Ok(PromotionOutcome::Conflict { reason });
             }
             carry_tags(
                 &source_artifact_tags,
@@ -302,7 +431,13 @@ impl Catalog<'_> {
                 &mut mutations,
             );
 
-            // Retire old local artifact (and empty local work if sole member).
+            // Unlink retired local binding edges explicitly before deleting the local shell
+            // so retired bindings never pin File bytes as OtherReference.
+            for edge_id in &retired_binding_edge_ids {
+                mutations.push(ItemMutation::Unlink {
+                    edge_id: edge_id.clone(),
+                });
+            }
             mutations.push(ItemMutation::Delete {
                 item: ItemRef::Id(request.source_artifact_id.to_owned()),
             });
@@ -332,18 +467,75 @@ impl Catalog<'_> {
                     "promotion merge was not applied",
                 ));
             }
+            let mut created_binding_edge_ids: Vec<String> = created_binding_temps
+                .iter()
+                .filter_map(|temp| result.created_edges.get(temp).cloned())
+                .collect();
+            created_binding_edge_ids.sort();
             return Ok(PromotionOutcome::MergedIntoExisting {
                 work_id: target_work_id,
                 artifact_id: target_artifact.summary.id,
                 retired_artifact_id: request.source_artifact_id.to_owned(),
                 retired_work_id,
+                retired_binding_edge_ids,
+                created_binding_edge_ids,
                 added_variants,
                 added_locations,
             });
         }
 
-        // Branch 2: canonical target Artifact does not exist yet -> create canonical
-        // entities, carry representations/locations/curation, and retire old local shell.
+        // Branch 2: canonical target Artifact does not exist yet -> validate final
+        // `(variant_key -> file_id)` map and curation conflicts before creating
+        // canonical entities and retiring the old local shell.
+        let primary_variant = request
+            .metadata
+            .0
+            .media
+            .variant_key
+            .as_deref()
+            .unwrap_or(facts::DEFAULT_VARIANT_KEY);
+        let primary_sig = primary_file.as_ref().map(|f| (f.hash.clone(), f.size));
+        let mut final_variants: BTreeMap<String, (String, Option<(String, u64)>)> =
+            BTreeMap::from([(
+                primary_variant.to_owned(),
+                (primary_file_id.clone(), primary_sig),
+            )]);
+        let mut secondary_reps = Vec::new();
+        for entry in &source_reps {
+            let Some(edge) = &entry.edge else {
+                continue;
+            };
+            let variant = edge_variant_key(edge);
+            let sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
+            if let Some((existing_file_id, existing_sig)) = final_variants.get(variant) {
+                if *existing_file_id != entry.item.id || *existing_sig != sig {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason: format!(
+                            "conflicting file binding for variant '{variant}' during promotion"
+                        ),
+                    });
+                }
+                continue;
+            }
+            final_variants.insert(variant.to_owned(), (entry.item.id.clone(), sig));
+            secondary_reps.push((entry, edge));
+        }
+
+        let existing_target_work = if let Some(retained) = &retained_work {
+            if let Some(found) = target_works.entries.first()
+                && found.item.id != retained.summary.id
+            {
+                return Ok(PromotionOutcome::Conflict {
+                    reason: "retained work conflicts with live canonical work".into(),
+                });
+            }
+            Some(retained.clone())
+        } else if let Some(entry) = target_works.entries.first() {
+            Some(self.library.get(entry.item.id.clone()).await?)
+        } else {
+            None
+        };
+
         let mut mutations = self
             .publication_mutations(
                 request.provider,
@@ -355,36 +547,35 @@ impl Catalog<'_> {
                     view: request.view,
                 },
                 request.metadata,
-                None,
+                retained_work.as_ref(),
             )
             .await?;
 
-        let canonical_work_ref = match target_works.entries.first() {
-            Some(entry) => ItemRef::Id(entry.item.id.clone()),
+        let mut created_binding_temps: Vec<String> = mutations
+            .iter()
+            .filter_map(|mutation| match mutation {
+                ItemMutation::Link {
+                    temp_id, relation, ..
+                } if relation == ARTIFACT_FILE_RELATION => Some(temp_id.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let canonical_work_ref = match &existing_target_work {
+            Some(work) => ItemRef::Id(work.summary.id.clone()),
             None => ItemRef::Temp("work".into()),
         };
         let canonical_artifact_ref = ItemRef::Temp("artifact".into());
 
-        // Carry any additional representations (secondary variants) beyond the primary.
-        let primary_variant = request
-            .metadata
-            .0
-            .media
-            .variant_key
-            .as_deref()
-            .unwrap_or(facts::DEFAULT_VARIANT_KEY);
-        for entry in &source_reps {
-            let Some(edge) = &entry.edge else {
-                continue;
-            };
-            if entry.item.id == primary_file_id && edge_variant_key(edge) == primary_variant {
-                continue;
-            }
+        // Carry validated secondary representations onto the new canonical Artifact.
+        for (entry, edge) in secondary_reps {
             let mut props = edge.properties.clone();
             props.insert(facts::VARIANT_KEY.into(), edge_variant_key(edge).into());
             props.insert(facts::IS_PREFERRED.into(), false.into());
+            let temp_id = format!("promote-rep-{}", mutations.len());
+            created_binding_temps.push(temp_id.clone());
             mutations.push(ItemMutation::Link {
-                temp_id: format!("promote-rep-{}", mutations.len()),
+                temp_id,
                 parent: canonical_artifact_ref.clone(),
                 child: ItemRef::Id(entry.item.id.clone()),
                 relation: ARTIFACT_FILE_RELATION.into(),
@@ -421,9 +612,12 @@ impl Catalog<'_> {
         // Carry user curation properties & tags from local artifact/work.
         carry_curation_to_ref(&source_artifact, &canonical_artifact_ref, &mut mutations);
         if let Some(src_work) = &source_work {
-            if let Some(target_work_entry) = target_works.entries.first() {
-                let target_work = self.library.get(target_work_entry.item.id.clone()).await?;
-                carry_curation_properties(src_work, &target_work, &mut mutations);
+            if let Some(target_work) = &existing_target_work {
+                if let Err(reason) =
+                    carry_curation_properties(src_work, target_work, &mut mutations)
+                {
+                    return Ok(PromotionOutcome::Conflict { reason });
+                }
                 let target_tags = self
                     .children_all(&target_work.summary.id, WORK_TAG_RELATION)
                     .await?;
@@ -445,16 +639,20 @@ impl Catalog<'_> {
             &mut mutations,
         );
 
-        // Retire old local shell.
+        // Explicitly unlink retired local bindings before retiring the old local shell.
+        for edge_id in &retired_binding_edge_ids {
+            mutations.push(ItemMutation::Unlink {
+                edge_id: edge_id.clone(),
+            });
+        }
         mutations.push(ItemMutation::Delete {
             item: ItemRef::Id(request.source_artifact_id.to_owned()),
         });
         let retired_work_id = if retire_source_work
             && source_work.as_ref().is_some_and(|w| {
-                target_works
-                    .entries
-                    .first()
-                    .is_none_or(|tw| tw.item.id != w.summary.id)
+                existing_target_work
+                    .as_ref()
+                    .is_none_or(|tw| tw.summary.id != w.summary.id)
             }) {
             let id = source_work.as_ref().unwrap().summary.id.clone();
             mutations.push(ItemMutation::Delete {
@@ -478,8 +676,8 @@ impl Catalog<'_> {
             ));
         }
 
-        let work_id = match target_works.entries.first() {
-            Some(entry) => entry.item.id.clone(),
+        let work_id = match &existing_target_work {
+            Some(work) => work.summary.id.clone(),
             None => result
                 .created_items
                 .get("work")
@@ -492,25 +690,30 @@ impl Catalog<'_> {
             .cloned()
             .ok_or_else(|| ConnectError::internal("missing promoted artifact id"))?;
 
-        if let Some(long_body) = request.metadata.0.work.long_body() {
-            let body_id = if let Some(id) = result.created_items.get(WORK_BODY_TEMP_ID).cloned() {
-                id
-            } else {
-                self.find_work_body(&work_id)
-                    .await?
-                    .map(|item| item.summary.id)
-                    .ok_or_else(|| {
-                        ConnectError::failed_precondition("work body missing after promotion")
-                    })?
-            };
-            self.write_work_body_text(&body_id, long_body).await?;
-        }
+        let mut created_binding_edge_ids: Vec<String> = created_binding_temps
+            .iter()
+            .filter_map(|temp| result.created_edges.get(temp).cloned())
+            .collect();
+        created_binding_edge_ids.sort();
+
+        self.finalize_publication_body(
+            request.metadata,
+            Some(&work_id),
+            result
+                .created_items
+                .get(WORK_BODY_TEMP_ID)
+                .map(String::as_str),
+            &result.state.applied_version,
+        )
+        .await?;
 
         Ok(PromotionOutcome::CreatedCanonical {
             work_id,
             artifact_id,
             retired_artifact_id: request.source_artifact_id.to_owned(),
             retired_work_id,
+            retired_binding_edge_ids,
+            created_binding_edge_ids,
         })
     }
 
@@ -577,18 +780,93 @@ impl Catalog<'_> {
     }
 }
 
-fn carry_curation_properties(source: &Item, target: &Item, mutations: &mut Vec<ItemMutation>) {
+fn is_trusted_local_provider(value: &str) -> bool {
+    value == "local" || value == LOCAL_IMPORT_PROVIDER
+}
+
+fn is_trusted_local_item(item: &Item) -> bool {
+    if let Some(provider) = item
+        .properties
+        .get(facts::SOURCE_PROVIDER)
+        .and_then(Value::as_str)
+        && !is_trusted_local_provider(provider)
+    {
+        return false;
+    }
+    if let Some(provider) = item
+        .properties
+        .get(PUBLICATION_PROVIDER)
+        .and_then(Value::as_str)
+        && !is_trusted_local_provider(provider)
+    {
+        return false;
+    }
+    if let Some(ext_key) = item
+        .properties
+        .get(EXTERNAL_ID_PROPERTY)
+        .and_then(Value::as_str)
+        && let Ok((namespace, _)) = serde_json::from_str::<(String, String)>(ext_key)
+        && !is_trusted_local_provider(&namespace)
+        && namespace != PUBLICATION_MEMBER_NAMESPACE
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_local_source_artifact(source_artifact: &Item) -> Result<(), ConnectError> {
+    if !source_artifact.summary.alive
+        || source_artifact.summary.kind != ItemContentKind::Metadata
+        || !source_artifact
+            .summary
+            .types
+            .iter()
+            .any(|ty| ty == ARTIFACT_TYPE)
+    {
+        return Err(ConnectError::invalid_argument(
+            "promotion source must be a live trove:artifact",
+        ));
+    }
+    if !is_trusted_local_item(source_artifact) {
+        return Err(ConnectError::failed_precondition(
+            "promotion source artifact is not local",
+        ));
+    }
+    Ok(())
+}
+
+fn non_empty_curation_value<'a>(item: &'a Item, key: &str) -> Option<&'a Value> {
+    let value = item.properties.get(key)?;
+    match value {
+        Value::Null => None,
+        Value::String(text) if text.trim().is_empty() => None,
+        other => Some(other),
+    }
+}
+
+fn carry_curation_properties(
+    source: &Item,
+    target: &Item,
+    mutations: &mut Vec<ItemMutation>,
+) -> Result<(), String> {
     let mut changes = Vec::new();
     for key in [facts::RATING100, facts::USER_NOTE_PROPERTY] {
-        if !target.properties.contains_key(key)
-            && let Some(value) = source.properties.get(key)
-        {
-            changes.push(ItemPropertyMutation::MapSet {
-                path: Vec::new(),
-                key: key.into(),
-                value: ItemPropertyValue::Atomic(value.clone()),
-            });
+        let Some(src_value) = non_empty_curation_value(source, key) else {
+            continue;
+        };
+        if let Some(dst_value) = non_empty_curation_value(target, key) {
+            if src_value != dst_value {
+                return Err(format!(
+                    "conflicting curation property '{key}' during promotion"
+                ));
+            }
+            continue;
         }
+        changes.push(ItemPropertyMutation::MapSet {
+            path: Vec::new(),
+            key: key.into(),
+            value: ItemPropertyValue::Atomic(src_value.clone()),
+        });
     }
     if !changes.is_empty() {
         mutations.push(ItemMutation::EditProperties {
@@ -596,12 +874,13 @@ fn carry_curation_properties(source: &Item, target: &Item, mutations: &mut Vec<I
             mutations: changes,
         });
     }
+    Ok(())
 }
 
 fn carry_curation_to_ref(source: &Item, target: &ItemRef, mutations: &mut Vec<ItemMutation>) {
     let mut changes = Vec::new();
     for key in [facts::RATING100, facts::USER_NOTE_PROPERTY] {
-        if let Some(value) = source.properties.get(key) {
+        if let Some(value) = non_empty_curation_value(source, key) {
             changes.push(ItemPropertyMutation::MapSet {
                 path: Vec::new(),
                 key: key.into(),

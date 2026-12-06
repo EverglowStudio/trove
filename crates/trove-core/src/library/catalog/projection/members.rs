@@ -349,7 +349,7 @@ impl Catalog<'_> {
             Vec::new()
         };
 
-        let matching: Vec<_> = existing_entries
+        let mut matching: Vec<_> = existing_entries
             .iter()
             .filter(|entry| {
                 entry
@@ -359,130 +359,162 @@ impl Catalog<'_> {
             })
             .collect();
 
-        match matching.as_slice() {
-            [] => {
-                let any_preferred = existing_entries
-                    .iter()
-                    .any(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred));
-                let is_preferred = explicit_preferred.unwrap_or(!any_preferred);
-                if is_preferred {
-                    clear_other_preferred(&existing_entries, None, mutations);
-                }
+        if matching.is_empty() {
+            let any_preferred = existing_entries
+                .iter()
+                .any(|entry| entry.edge.as_ref().is_some_and(edge_is_preferred));
+            let is_preferred = explicit_preferred.unwrap_or(!any_preferred);
+            if is_preferred {
+                clear_other_preferred(
+                    &existing_entries,
+                    None,
+                    &std::collections::BTreeSet::new(),
+                    mutations,
+                );
+            }
+            assertion
+                .properties
+                .insert(facts::VARIANT_KEY.into(), variant_key.into());
+            assertion
+                .properties
+                .insert(facts::IS_PREFERRED.into(), is_preferred.into());
+            if let Some(ext) = ext {
                 assertion
                     .properties
-                    .insert(facts::VARIANT_KEY.into(), variant_key.into());
-                assertion
-                    .properties
-                    .insert(facts::IS_PREFERRED.into(), is_preferred.into());
-                if let Some(ext) = ext {
-                    assertion
-                        .properties
-                        .insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
-                }
-                let mut link_mutation = assertion_with_facts_mutation(
-                    format!("artifact-file-{}", mutations.len()),
-                    ARTIFACT_FILE_RELATION.into(),
-                    artifact,
-                    ItemRef::Id(file.summary.id.clone()),
-                    assertion,
-                    &facts,
-                )?;
-                if let ItemMutation::Link { name: label, .. } = &mut link_mutation {
-                    *label = name.into();
-                }
-                mutations.push(link_mutation);
-                Ok(())
+                    .insert(facts::EXT_PROPERTY.into(), Value::Object(ext.clone()));
             }
-            [entry] => {
-                let same_content = entry
-                    .item
-                    .file
-                    .as_ref()
-                    .zip(file.summary.file.as_ref())
-                    .is_some_and(|(a, b)| a.hash == b.hash && a.size == b.size);
-                if !same_content {
-                    return Err(ConnectError::failed_precondition(
-                        "publication member is already bound to different bytes",
-                    ));
-                }
-                let edge = entry
-                    .edge
-                    .as_ref()
-                    .ok_or_else(|| ConnectError::internal("missing publication binding"))?;
-                if edge.name != name {
-                    mutations.push(ItemMutation::SetEdgeName {
-                        edge_id: edge.id.clone(),
-                        name: name.into(),
-                    });
-                }
-                let is_preferred = explicit_preferred.unwrap_or_else(|| {
-                    edge.properties
-                        .get(facts::IS_PREFERRED)
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                });
-                if is_preferred {
-                    clear_other_preferred(&existing_entries, Some(edge.id.as_str()), mutations);
-                }
-                let mut properties = assertion.properties;
-                properties.insert(facts::VARIANT_KEY.into(), variant_key.into());
-                properties.insert(facts::IS_PREFERRED.into(), is_preferred.into());
-                properties.extend(facts::fact_properties(&facts)?);
-                let mut changes: Vec<_> = properties
-                    .into_iter()
-                    .filter(|(key, value)| edge.properties.get(key) != Some(value))
-                    .map(|(key, value)| ItemPropertyMutation::MapSet {
-                        path: Vec::new(),
-                        key,
-                        value: ItemPropertyValue::Atomic(value),
-                    })
-                    .collect();
-                if let Some(patch) = ext {
-                    let existing_ext = edge
-                        .properties
-                        .get(facts::EXT_PROPERTY)
-                        .and_then(Value::as_object);
-                    let mut merged = existing_ext.cloned().unwrap_or_default();
-                    let mut changed_ext = Vec::new();
-                    for (key, value) in patch {
-                        if merged.get(key) != Some(value) {
-                            merged.insert(key.clone(), value.clone());
-                            changed_ext.push((key.clone(), value.clone()));
-                        }
-                    }
-                    facts::validate_ext(&merged)?;
-                    if !changed_ext.is_empty() {
-                        if existing_ext.is_none() {
-                            changes.push(ItemPropertyMutation::MapSet {
-                                path: Vec::new(),
-                                key: facts::EXT_PROPERTY.into(),
-                                value: ItemPropertyValue::Json(Value::Object(merged)),
-                            });
-                        } else {
-                            let path =
-                                vec![ItemPropertyPathSegment::Key(facts::EXT_PROPERTY.into())];
-                            for (key, value) in changed_ext {
-                                changes.push(ItemPropertyMutation::MapSet {
-                                    path: path.clone(),
-                                    key,
-                                    value: ItemPropertyValue::Atomic(value),
-                                });
-                            }
-                        }
-                    }
-                }
-                if !changes.is_empty() {
-                    mutations.push(ItemMutation::EditEdgeProperties {
-                        edge_id: edge.id.clone(),
-                        mutations: changes,
-                    });
-                }
-                Ok(())
+            let mut link_mutation = assertion_with_facts_mutation(
+                format!("artifact-file-{}", mutations.len()),
+                ARTIFACT_FILE_RELATION.into(),
+                artifact,
+                ItemRef::Id(file.summary.id.clone()),
+                assertion,
+                &facts,
+            )?;
+            if let ItemMutation::Link { name: label, .. } = &mut link_mutation {
+                *label = name.into();
             }
-            _ => Err(ConnectError::failed_precondition(
-                "ambiguous publication binding",
-            )),
+            mutations.push(link_mutation);
+            return Ok(());
         }
+
+        // Verify all replica bindings for this `(artifact, variant_key)` agree on bytes.
+        for candidate in &matching {
+            let same_content = candidate
+                .item
+                .file
+                .as_ref()
+                .zip(file.summary.file.as_ref())
+                .is_some_and(|(a, b)| a.hash == b.hash && a.size == b.size);
+            if !same_content {
+                return Err(ConnectError::failed_precondition(
+                    "publication member is already bound to different bytes",
+                ));
+            }
+        }
+        // Deterministically elect the lowest edge ID as canonical and unlink any
+        // duplicate replica edges so concurrent appends converge cleanly.
+        matching.sort_by(|a, b| {
+            let ea = a.edge.as_ref().map(|e| e.id.as_str()).unwrap_or_default();
+            let eb = b.edge.as_ref().map(|e| e.id.as_str()).unwrap_or_default();
+            ea.cmp(eb).then_with(|| a.item.id.cmp(&b.item.id))
+        });
+        let entry = matching[0];
+        let edge = entry
+            .edge
+            .as_ref()
+            .ok_or_else(|| ConnectError::internal("missing publication binding"))?;
+        let mut unlinked_edges = std::collections::BTreeSet::new();
+        for duplicate in &matching[1..] {
+            let dup_edge = duplicate
+                .edge
+                .as_ref()
+                .ok_or_else(|| ConnectError::internal("missing duplicate publication binding"))?;
+            unlinked_edges.insert(dup_edge.id.as_str());
+            mutations.push(ItemMutation::Unlink {
+                edge_id: dup_edge.id.clone(),
+            });
+        }
+        if edge.name != name {
+            mutations.push(ItemMutation::SetEdgeName {
+                edge_id: edge.id.clone(),
+                name: name.into(),
+            });
+        }
+        let any_matching_preferred = matching
+            .iter()
+            .any(|candidate| candidate.edge.as_ref().is_some_and(edge_is_preferred));
+        let is_preferred = explicit_preferred.unwrap_or_else(|| {
+            if any_matching_preferred {
+                true
+            } else {
+                edge.properties
+                    .get(facts::IS_PREFERRED)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            }
+        });
+        if is_preferred {
+            clear_other_preferred(
+                &existing_entries,
+                Some(edge.id.as_str()),
+                &unlinked_edges,
+                mutations,
+            );
+        }
+        let mut properties = assertion.properties;
+        properties.insert(facts::VARIANT_KEY.into(), variant_key.into());
+        properties.insert(facts::IS_PREFERRED.into(), is_preferred.into());
+        properties.extend(facts::fact_properties(&facts)?);
+        let mut changes: Vec<_> = properties
+            .into_iter()
+            .filter(|(key, value)| edge.properties.get(key) != Some(value))
+            .map(|(key, value)| ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key,
+                value: ItemPropertyValue::Atomic(value),
+            })
+            .collect();
+        if let Some(patch) = ext {
+            let existing_ext = edge
+                .properties
+                .get(facts::EXT_PROPERTY)
+                .and_then(Value::as_object);
+            let mut merged = existing_ext.cloned().unwrap_or_default();
+            let mut changed_ext = Vec::new();
+            for (key, value) in patch {
+                if merged.get(key) != Some(value) {
+                    merged.insert(key.clone(), value.clone());
+                    changed_ext.push((key.clone(), value.clone()));
+                }
+            }
+            facts::validate_ext(&merged)?;
+            if !changed_ext.is_empty() {
+                if existing_ext.is_none() {
+                    changes.push(ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: facts::EXT_PROPERTY.into(),
+                        value: ItemPropertyValue::Json(Value::Object(merged)),
+                    });
+                } else {
+                    let path = vec![ItemPropertyPathSegment::Key(facts::EXT_PROPERTY.into())];
+                    for (key, value) in changed_ext {
+                        changes.push(ItemPropertyMutation::MapSet {
+                            path: path.clone(),
+                            key,
+                            value: ItemPropertyValue::Atomic(value),
+                        });
+                    }
+                }
+            }
+        }
+        if !changes.is_empty() {
+            mutations.push(ItemMutation::EditEdgeProperties {
+                edge_id: edge.id.clone(),
+                mutations: changes,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -503,13 +535,14 @@ pub(super) fn edge_is_preferred(edge: &crate::library::ItemEdge) -> bool {
 fn clear_other_preferred(
     entries: &[crate::library::ItemEntry],
     keep_edge_id: Option<&str>,
+    unlinked_edges: &std::collections::BTreeSet<&str>,
     mutations: &mut Vec<ItemMutation>,
 ) {
     for entry in entries {
         let Some(edge) = &entry.edge else {
             continue;
         };
-        if keep_edge_id == Some(edge.id.as_str()) {
+        if keep_edge_id == Some(edge.id.as_str()) || unlinked_edges.contains(edge.id.as_str()) {
             continue;
         }
         if edge_is_preferred(edge) {

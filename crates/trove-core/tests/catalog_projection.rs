@@ -1,10 +1,12 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "catalog_projection/hardening.rs"]
+mod hardening;
 #[path = "catalog_projection/retry.rs"]
 mod retry;
 
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 use tempfile::tempdir;
 use trove_core::library::{
     Library,
@@ -1182,6 +1184,9 @@ async fn atomic_three_branch_local_to_provider_promotion() {
             metadata: &metadata,
             view: None,
             target_deleted: true,
+            retained_work_id: None,
+            block_work_retirement: false,
+            retained_source_bindings: BTreeSet::new(),
             expected_version: version.clone(),
         })
         .await
@@ -1200,6 +1205,9 @@ async fn atomic_three_branch_local_to_provider_promotion() {
             metadata: &metadata,
             view: None,
             target_deleted: false,
+            retained_work_id: None,
+            block_work_retirement: false,
+            retained_source_bindings: BTreeSet::new(),
             expected_version: version.clone(),
         })
         .await
@@ -1209,6 +1217,8 @@ async fn atomic_three_branch_local_to_provider_promotion() {
         artifact_id: canonical_artifact,
         retired_artifact_id,
         retired_work_id,
+        retired_binding_edge_ids,
+        created_binding_edge_ids,
     } = created
     else {
         panic!("expected CreatedCanonical, got {created:?}");
@@ -1216,6 +1226,8 @@ async fn atomic_three_branch_local_to_provider_promotion() {
     assert_ne!(canonical_artifact, art_a);
     assert_eq!(retired_artifact_id, art_a);
     assert_eq!(retired_work_id.as_deref(), Some(work_a.as_str()));
+    assert_eq!(retired_binding_edge_ids.len(), 1);
+    assert_eq!(created_binding_edge_ids.len(), 1);
     assert!(!library.get(art_a.clone()).await.unwrap().summary.alive);
     assert!(!library.get(work_a).await.unwrap().summary.alive);
     assert!(
@@ -1240,6 +1252,9 @@ async fn atomic_three_branch_local_to_provider_promotion() {
                 metadata: &metadata,
                 view: None,
                 target_deleted: false,
+                retained_work_id: None,
+                block_work_retirement: false,
+                retained_source_bindings: BTreeSet::new(),
                 expected_version: version,
             })
             .await
@@ -1257,21 +1272,37 @@ async fn atomic_three_branch_local_to_provider_promotion() {
             metadata: &metadata,
             view: None,
             target_deleted: false,
+            retained_work_id: None,
+            block_work_retirement: false,
+            retained_source_bindings: BTreeSet::new(),
             expected_version: current,
         })
         .await
         .unwrap();
+    let PromotionOutcome::MergedIntoExisting {
+        work_id: merged_work,
+        artifact_id: merged_artifact,
+        retired_artifact_id: merged_retired_art,
+        retired_work_id: merged_retired_work,
+        added_variants,
+        added_locations,
+        retired_binding_edge_ids: merged_retired_edges,
+        created_binding_edge_ids: merged_created_edges,
+    } = merged
+    else {
+        panic!("expected MergedIntoExisting, got {merged:?}");
+    };
+    assert_eq!(merged_work, canonical_work);
+    assert_eq!(merged_artifact, canonical_artifact);
+    assert_eq!(merged_retired_art, art_b);
     assert_eq!(
-        merged,
-        PromotionOutcome::MergedIntoExisting {
-            work_id: canonical_work.clone(),
-            artifact_id: canonical_artifact.clone(),
-            retired_artifact_id: art_b.clone(),
-            retired_work_id: Some(seed.created_items["work-b"].clone()),
-            added_variants: vec!["1080p".into()],
-            added_locations: 1,
-        }
+        merged_retired_work.as_deref(),
+        Some(seed.created_items["work-b"].as_str())
     );
+    assert_eq!(added_variants, vec!["1080p".to_owned()]);
+    assert_eq!(added_locations, 1);
+    assert_eq!(merged_retired_edges.len(), 1);
+    assert_eq!(merged_created_edges.len(), 1);
     assert_eq!(
         edges(&library, &canonical_artifact, ARTIFACT_FILE_RELATION)
             .await

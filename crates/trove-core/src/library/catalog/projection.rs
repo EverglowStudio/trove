@@ -3,7 +3,7 @@ mod members;
 mod promote;
 
 pub use super::facts::{MAX_EXT_BYTES, MAX_SUMMARY_BYTES, SUMMARY_PROPERTY};
-pub use promote::{PromotionOutcome, PromotionRequest};
+pub use promote::{LocalPromotionSource, PromotionOutcome, PromotionRequest};
 
 use super::{
     facts::{self, FactOrigin, Facts, MediaKind, MediaRole, SourceFacts, TimeField, TimeInput},
@@ -28,7 +28,7 @@ const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control mes
 const MAX_SOURCE_REL_PATH_BYTES: usize = 4096;
 const MAX_SOURCE_REL_PATH_DEPTH: usize = 256;
 const MAX_SOURCE_ROOT_ID_BYTES: usize = 256;
-const WORK_BODY_TEMP_ID: &str = "work-body";
+pub const WORK_BODY_TEMP_ID: &str = "work-body";
 
 // Require a JSON object at each record boundary. Serde's derived struct
 // deserializer also accepts positional arrays, including for ExternalId.
@@ -167,6 +167,8 @@ struct PublicMedia {
     source_host: Option<String>,
     #[serde(default, deserialize_with = "present")]
     source_rel_path: Option<String>,
+    #[serde(skip)]
+    explicit_source_root_id: Option<String>,
     #[serde(default, deserialize_with = "present")]
     ext: Option<Map<String, Value>>,
 }
@@ -221,6 +223,136 @@ fn derive_source_host(source_host: Option<&str>, source_url: Option<&str>) -> Op
     }
     let parsed = url::Url::parse(source_url?).ok()?;
     parsed.host_str().map(str::to_ascii_lowercase)
+}
+
+/// Validate a canonical public `http`/`https` source URL and reject
+/// credential-bearing, userinfo-bearing, or signed/expiring download URLs.
+fn validate_public_source_url(raw: &str, field: &str) -> Result<(), ConnectError> {
+    nonempty(raw, 4096, field)?;
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| ConnectError::invalid_argument(format!("invalid {field}")))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must be a public http(s) URL without credentials"
+        )));
+    }
+    let mut has_expiry_param = false;
+    let mut has_signing_pair_param = false;
+    for (key, _) in parsed.query_pairs() {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "signature"
+                | "sig"
+                | "key-pair-id"
+                | "policy"
+                | "x-amz-signature"
+                | "x-amz-credential"
+                | "x-amz-security-token"
+                | "x-amz-expires"
+                | "x-goog-signature"
+                | "x-goog-credential"
+                | "x-oss-signature"
+                | "auth_key"
+                | "access_token"
+                | "token"
+                | "cookie"
+                | "expires"
+                | "session"
+                | "session_id"
+                | "sessionid"
+                | "auth"
+                | "authorization"
+                | "api_key"
+                | "apikey"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "jwt"
+                | "hdnea"
+                | "hdnts"
+        ) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain credentials or signed query parameters"
+            )));
+        }
+        if matches!(
+            lower.as_str(),
+            "exp"
+                | "expire"
+                | "e"
+                | "ttl"
+                | "validto"
+                | "valid_to"
+                | "validuntil"
+                | "valid_until"
+                | "deadline"
+        ) {
+            has_expiry_param = true;
+        }
+        if matches!(
+            lower.as_str(),
+            "key"
+                | "hash"
+                | "h"
+                | "sign"
+                | "s"
+                | "k"
+                | "st"
+                | "hmac"
+                | "md5"
+                | "digest"
+                | "verify"
+                | "sec"
+        ) {
+            has_signing_pair_param = true;
+        }
+    }
+    if has_expiry_param && has_signing_pair_param {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain expiring signed download parameters"
+        )));
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    for pattern in [
+        "~hmac=",
+        "~exp=",
+        "token=",
+        "expires=",
+        "signature=",
+        "x-amz-signature=",
+        "auth_key=",
+        "hdnea=",
+        "hdnts=",
+    ] {
+        if path_lower.contains(pattern) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain signed CDN path tokens"
+            )));
+        }
+    }
+    if let Some(fragment) = parsed.fragment() {
+        let frag_lower = fragment.to_ascii_lowercase();
+        for pattern in [
+            "access_token=",
+            "token=",
+            "signature=",
+            "cookie=",
+            "auth_key=",
+        ] {
+            if frag_lower.contains(pattern) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credential fragments"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl PublicationMetadata {
@@ -310,7 +442,7 @@ impl PublicationMetadata {
                 nonempty(alias, MAX_ITEM_TITLE_BYTES, "author alias")?;
             }
             if let Some(url) = &author.source_url {
-                nonempty(url, 4096, "author source url")?;
+                validate_public_source_url(url, "author source url")?;
             }
             if let Some(ext) = &author.ext {
                 facts::validate_ext(ext)?;
@@ -341,7 +473,7 @@ impl PublicationMetadata {
             nonempty(format, 32, "work body format")?;
         }
         if let Some(url) = &metadata.work.source_url {
-            nonempty(url, 4096, "work source url")?;
+            validate_public_source_url(url, "work source url")?;
         }
         if let Some(host) = &metadata.work.source_host {
             nonempty(host, 255, "work source host")?;
@@ -384,7 +516,7 @@ impl PublicationMetadata {
             }
         }
         if let Some(url) = &metadata.media.source_url {
-            nonempty(url, 4096, "media source url")?;
+            validate_public_source_url(url, "media source url")?;
         }
         if let Some(host) = &metadata.media.source_host {
             nonempty(host, 255, "media source host")?;
@@ -457,11 +589,55 @@ impl PublicationMetadata {
                 source_url: None,
                 source_host: None,
                 source_rel_path: None,
+                explicit_source_root_id: None,
                 ext: None,
             },
             tags: Vec::new(),
         })
     }
+
+    /// Attach verified local-import `(source_root_id, source_rel_path)` coordinates
+    /// without publishing absolute host filesystem paths.
+    pub fn with_source_location(
+        mut self,
+        root_id: Option<&str>,
+        rel_path: &str,
+    ) -> Result<Self, ConnectError> {
+        let normalized = normalize_local_source_rel_path(rel_path)?;
+        let validated_root = root_id.map(validate_source_root_id).transpose()?;
+        self.0.media.source_rel_path = Some(normalized.rel_path);
+        self.0.media.explicit_source_root_id = validated_root.map(str::to_owned);
+        Ok(self)
+    }
+}
+
+pub(super) fn validate_source_root_id(raw: &str) -> Result<&str, ConnectError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.split('/').any(|part| matches!(part, "." | ".."))
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(ConnectError::invalid_argument("invalid source root id"));
+    }
+    nonempty(trimmed, MAX_SOURCE_ROOT_ID_BYTES, "source root id")?;
+    Ok(trimmed)
+}
+
+pub(super) fn normalize_local_source_rel_path(
+    raw: &str,
+) -> Result<NormalizedSourcePath, ConnectError> {
+    if raw.starts_with('/')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+    {
+        return Err(ConnectError::invalid_argument(
+            "source relative path must not be an absolute host path",
+        ));
+    }
+    normalize_source_rel_path(raw)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -531,6 +707,9 @@ impl PublicMedia {
     }
 
     pub(super) fn source_root_id(&self) -> Result<Option<&str>, ConnectError> {
+        if let Some(root) = self.explicit_source_root_id.as_deref() {
+            return validate_source_root_id(root).map(Some);
+        }
         let Some(raw) = self
             .ext
             .as_ref()
@@ -543,8 +722,7 @@ impl PublicMedia {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        nonempty(trimmed, MAX_SOURCE_ROOT_ID_BYTES, "source root id")?;
-        Ok(Some(trimmed))
+        validate_source_root_id(trimmed).map(Some)
     }
 }
 
@@ -628,16 +806,33 @@ impl PublicWork {
         ))
     }
 
-    /// Return the full body text only when it exceeds `MAX_SUMMARY_BYTES` (2 KiB)
-    /// and therefore needs a lazy `trove:work_body` Text subitem.
-    fn long_body(&self) -> Option<&str> {
+    /// Return the full body text that requires a `trove:work_body` Text subitem:
+    /// - when `body` exceeds `MAX_SUMMARY_BYTES` (2 KiB), OR
+    /// - when both `summary` and a distinct non-empty `body` are supplied (even `<= 2 KiB`), OR
+    /// - when `body` is absent and `summary` exceeds `MAX_SUMMARY_BYTES`.
+    pub(super) fn body_document(&self) -> Option<&str> {
         if let Some(body) = self.body.as_deref() {
-            (body.len() > MAX_SUMMARY_BYTES).then_some(body)
+            if body.len() > MAX_SUMMARY_BYTES {
+                return Some(body);
+            }
+            if let Some(summary) = self.summary.as_deref()
+                && !body.is_empty()
+                && body != summary
+            {
+                return Some(body);
+            }
+            None
         } else if let Some(summary) = self.summary.as_deref() {
             (summary.len() > MAX_SUMMARY_BYTES).then_some(summary)
         } else {
             None
         }
+    }
+
+    /// True when the metadata envelope explicitly supplies replacement body or
+    /// summary text (as opposed to omitting both fields).
+    fn replaces_body_text(&self) -> bool {
+        self.body.is_some() || self.summary.is_some()
     }
 
     fn inline_summary(&self) -> Option<String> {
@@ -817,13 +1012,14 @@ impl Catalog<'_> {
             .publication_mutations(provider, file, public, None)
             .await?;
         let mut created_work_body = None;
-        if mutations.is_empty() {
+        let post_apply_version = if mutations.is_empty() {
             // Each query has its own snapshot. A no-op requires one consistent version.
             if self.library.state().await?.applied_version != version {
                 return Err(ConnectError::aborted(
                     "catalog changed while reading the publication",
                 ));
             }
+            version
         } else {
             // Weft binds command replay to the expected version and mutations.
             let payload = serde_json::to_vec(&(&version, &mutations))
@@ -839,15 +1035,48 @@ impl Catalog<'_> {
                 ));
             }
             created_work_body = result.created_items.get(WORK_BODY_TEMP_ID).cloned();
+            result.state.applied_version
+        };
+        self.finalize_publication_body(
+            public,
+            None,
+            created_work_body.as_deref(),
+            &post_apply_version,
+        )
+        .await
+    }
+
+    /// Write or verify a publication's `trove:work_body` text after applying its
+    /// graph mutations (shared with subscribed-member & retained-work projection).
+    ///
+    /// Fences the body write against `expected_graph_version` (the catalog version
+    /// immediately after the graph mutation batch) so a paused older publication
+    /// cannot overwrite a newer publication's body text.
+    pub async fn finalize_publication_body(
+        &self,
+        metadata: &PublicationMetadata,
+        work_id: Option<&str>,
+        created_work_body_id: Option<&str>,
+        expected_graph_version: &ItemVersion,
+    ) -> Result<(), ConnectError> {
+        let Some(body_text) = metadata.0.work.body_document() else {
+            return Ok(());
+        };
+        if self.library.state().await?.applied_version != *expected_graph_version {
+            return Err(ConnectError::aborted(
+                "catalog changed before finalizing publication work body",
+            ));
         }
-        if let Some(long_body) = public.0.work.long_body() {
-            let body_id = if let Some(id) = created_work_body {
-                id
+        let body_id = if let Some(id) = created_work_body_id {
+            id.to_owned()
+        } else {
+            let resolved_work_id = if let Some(id) = work_id {
+                id.to_owned()
             } else {
                 let works = self
                     .lookup(
                         Some(WORK_TYPE.into()),
-                        public.0.work.external_id.clone(),
+                        metadata.0.work.external_id.clone(),
                         String::new(),
                         2,
                     )
@@ -857,23 +1086,45 @@ impl Catalog<'_> {
                         "work missing after publication",
                     ));
                 };
-                self.find_work_body(&work.item.id)
-                    .await?
-                    .map(|item| item.summary.id)
-                    .ok_or_else(|| {
-                        ConnectError::failed_precondition("work body missing after publication")
-                    })?
+                work.item.id.clone()
             };
-            self.write_work_body_text(&body_id, long_body).await?;
+            self.find_work_body(&resolved_work_id)
+                .await?
+                .map(|item| item.summary.id)
+                .ok_or_else(|| {
+                    ConnectError::failed_precondition("work body missing after publication")
+                })?
+        };
+        let key = ItemBodyKey {
+            space: self.library.space(),
+            item_id: body_id.clone(),
+        };
+        let current = self.library.client.item_body_get(key).await?;
+        if self.library.state().await?.applied_version != *expected_graph_version {
+            return Err(ConnectError::aborted(
+                "catalog changed while reading publication work body",
+            ));
         }
-        Ok(())
+        if created_work_body_id.is_some()
+            && current
+                .text
+                .as_deref()
+                .is_some_and(|existing| !existing.is_empty() && existing != body_text)
+        {
+            return Err(ConnectError::aborted(
+                "newly created work body was concurrently modified",
+            ));
+        }
+        self.write_work_body_text(&body_id, body_text, Some(&current.state.applied_version))
+            .await
     }
 
-    /// Lazily create or update a `trove:work`'s body.
+    /// Lazily create, update, or retire a `trove:work`'s body.
     ///
     /// - When `text.len() <= MAX_SUMMARY_BYTES` (2 KiB): stores `text` inline
-    ///   in `trove:summary` on the `trove:work` Metadata item and creates no
-    ///   `trove:work_body` item. Returns `Ok(None)`.
+    ///   in `trove:summary` on the `trove:work` Metadata item and retires any
+    ///   obsolete `trove:has_body` -> `trove:work_body` item in the same batch.
+    ///   Returns `Ok(None)`.
     /// - When `text.len() > MAX_SUMMARY_BYTES`: stores a 2 KiB UTF-8 prefix in
     ///   `trove:summary`, lazily creates (or reuses) the single `trove:work_body`
     ///   (`ItemContentKind::Text`) linked via `trove:has_body`, and writes the
@@ -890,6 +1141,7 @@ impl Catalog<'_> {
         if let Some(format) = format {
             nonempty(format, 32, "work body format")?;
         }
+        let observed_version = self.library.state().await?.applied_version;
         let work = self.get(work_id.to_owned()).await?;
         if !work.summary.types.iter().any(|ty| ty == WORK_TYPE) {
             return Err(ConnectError::invalid_argument("item is not a trove:work"));
@@ -908,19 +1160,29 @@ impl Catalog<'_> {
                 value: Some(summary.into()),
             });
         }
+        let existing_body = self.find_work_body_with_edge(work_id).await?;
         if text.len() <= MAX_SUMMARY_BYTES {
+            if let Some((edge_id, body)) = existing_body {
+                mutations.push(ItemMutation::Unlink { edge_id });
+                mutations.push(ItemMutation::Delete {
+                    item: ItemRef::Id(body.summary.id),
+                });
+            }
             if !mutations.is_empty() {
-                let payload = serde_json::to_vec(&(work_id, &mutations))
+                let payload = serde_json::to_vec(&(&observed_version, work_id, &mutations))
                     .map_err(|_| ConnectError::internal("invalid work summary command"))?;
                 let cmd = format!("trove:catalog:work-summary:{}", blake3::hash(&payload));
-                self.library.apply(cmd, None, mutations).await?;
+                self.library
+                    .apply(cmd, Some(observed_version), mutations)
+                    .await?;
             }
             return Ok(None);
         }
-        let existing_body = self.find_work_body(work_id).await?;
-        let existing_id = existing_body.as_ref().map(|item| item.summary.id.clone());
+        let existing_id = existing_body
+            .as_ref()
+            .map(|(_, item)| item.summary.id.clone());
         match existing_body {
-            Some(body) => {
+            Some((_, body)) => {
                 if let Some(format) = format
                     && body
                         .properties
@@ -955,22 +1217,43 @@ impl Catalog<'_> {
                 )?);
             }
         }
-        let body_id = if !mutations.is_empty() {
-            let payload = serde_json::to_vec(&(work_id, &mutations))
+        let (body_id, post_apply_version) = if !mutations.is_empty() {
+            let payload = serde_json::to_vec(&(&observed_version, work_id, &mutations))
                 .map_err(|_| ConnectError::internal("invalid work body command"))?;
             let cmd = format!("trove:catalog:work-body-link:{}", blake3::hash(&payload));
-            let applied = self.library.apply(cmd, None, mutations).await?;
-            existing_id
+            let applied = self
+                .library
+                .apply(cmd, Some(observed_version), mutations)
+                .await?;
+            let id = existing_id
                 .or_else(|| applied.created_items.get(WORK_BODY_TEMP_ID).cloned())
-                .ok_or_else(|| ConnectError::internal("missing created work body item"))?
+                .ok_or_else(|| ConnectError::internal("missing created work body item"))?;
+            (id, applied.state.applied_version)
         } else {
-            existing_id.ok_or_else(|| ConnectError::internal("missing existing work body item"))?
+            let id = existing_id
+                .ok_or_else(|| ConnectError::internal("missing existing work body item"))?;
+            (id, observed_version)
         };
-        self.write_work_body_text(&body_id, text).await?;
+        if self.library.state().await?.applied_version != post_apply_version {
+            return Err(ConnectError::aborted(
+                "catalog changed before writing work body text",
+            ));
+        }
+        self.write_work_body_text(&body_id, text, None).await?;
         Ok(Some(body_id))
     }
 
     async fn find_work_body(&self, work_id: &str) -> Result<Option<Item>, ConnectError> {
+        Ok(self
+            .find_work_body_with_edge(work_id)
+            .await?
+            .map(|(_, item)| item))
+    }
+
+    async fn find_work_body_with_edge(
+        &self,
+        work_id: &str,
+    ) -> Result<Option<(String, Item)>, ConnectError> {
         let page = self
             .library
             .query(
@@ -992,7 +1275,15 @@ impl Catalog<'_> {
             .await?;
         match page.entries.as_slice() {
             [] => Ok(None),
-            [entry] => Ok(Some(self.library.get(entry.item.id.clone()).await?)),
+            [entry] => {
+                let edge_id = entry
+                    .edge
+                    .as_ref()
+                    .map(|edge| edge.id.clone())
+                    .ok_or_else(|| ConnectError::internal("missing has_body edge"))?;
+                let item = self.library.get(entry.item.id.clone()).await?;
+                Ok(Some((edge_id, item)))
+            }
             _ => Err(ConnectError::failed_precondition(
                 "work has multiple trove:work_body items",
             )),
@@ -1003,19 +1294,24 @@ impl Catalog<'_> {
         &self,
         body_item_id: &str,
         text: &str,
+        expected_body_version: Option<&ItemVersion>,
     ) -> Result<(), ConnectError> {
         let key = ItemBodyKey {
             space: self.library.space(),
             item_id: body_item_id.to_owned(),
         };
         let current = self.library.client.item_body_get(key.clone()).await?;
+        if let Some(expected) = expected_body_version
+            && current.state.applied_version != *expected
+        {
+            return Err(ConnectError::aborted("work body changed before write"));
+        }
         if current.text.as_deref() == Some(text) {
             return Ok(());
         }
-        let command_id = format!(
-            "trove:catalog:work-body:{}",
-            blake3::hash(format!("{body_item_id}\0{text}").as_bytes()).to_hex()
-        );
+        let payload = serde_json::to_vec(&(body_item_id, &current.state.applied_version, text))
+            .map_err(|_| ConnectError::internal("invalid work body edit command"))?;
+        let command_id = format!("trove:catalog:work-body:{}", blake3::hash(&payload));
         self.library
             .client
             .item_body_edit(EditItemBody {
@@ -1118,7 +1414,7 @@ impl Catalog<'_> {
             )
             .await?
         };
-        if public.work.long_body().is_some() {
+        if public.work.body_document().is_some() {
             let existing_body = match &work {
                 ItemRef::Id(work_id) => self.find_work_body(work_id).await?,
                 ItemRef::Temp(_) => None,
@@ -1156,6 +1452,14 @@ impl Catalog<'_> {
                     .await?;
                 }
             }
+        } else if public.work.replaces_body_text()
+            && let ItemRef::Id(work_id) = &work
+            && let Some((edge_id, body)) = self.find_work_body_with_edge(work_id).await?
+        {
+            mutations.push(ItemMutation::Unlink { edge_id });
+            mutations.push(ItemMutation::Delete {
+                item: ItemRef::Id(body.summary.id),
+            });
         }
         if let Some(author_ref) = author {
             let role = public
@@ -1468,6 +1772,49 @@ mod tests {
                 err.code,
                 ErrorCode::InvalidArgument,
                 "expected InvalidArgument for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_public_source_url_accepts_canonical_and_rejects_signed_or_credentialed_urls() {
+        for valid in [
+            "https://example.org/watch?v=abc123",
+            "https://example.org/view?viewkey=deadbeef01",
+            "https://example.org/item?id=42&page=2&lang=en",
+            "http://example.org/posts/2026/sample",
+            "https://example.org/series/12?key=public-lookup",
+        ] {
+            validate_public_source_url(valid, "source url")
+                .unwrap_or_else(|err| panic!("expected canonical URL {valid} to pass, got {err}"));
+        }
+        for rejected in [
+            "ftp://example.org/file.mp4",
+            "file:///Users/alice/video.mp4",
+            "javascript:alert(1)",
+            "https://user:secret@example.org/post/1",
+            "https://token@example.org/post/1",
+            "https://cdn.example.org/v.mp4?Signature=abc",
+            "https://cdn.example.org/v.mp4?X-Amz-Signature=deadbeef&X-Amz-Credential=foo",
+            "https://cdn.example.org/v.mp4?Key-Pair-Id=K123&Policy=eyJ",
+            "https://cdn.example.org/v.mp4?auth_key=12345-0-0-deadbeef",
+            "https://cdn.example.org/v.mp4?access_token=tok_123",
+            "https://cdn.example.org/v.mp4?token=abc",
+            "https://cdn.example.org/v.mp4?cookie=sid123",
+            "https://cdn.example.org/v.mp4?Expires=1700000000",
+            "https://cdn.example.org/v.mp4?sig=deadbeef",
+            "https://cdn.example.org/v.mp4?session=s1",
+            "https://cdn.example.org/v.mp4?exp=1700000000&hash=deadbeef",
+            "https://cdn.example.org/v.mp4?e=1700000000&key=deadbeef",
+            "https://cdn.example.org/~hmac=abcdef/v.mp4",
+            "https://cdn.example.org/hdnea=exp=123~hmac=abc/v.mp4",
+            "https://example.org/view#access_token=secret",
+        ] {
+            let err = validate_public_source_url(rejected, "source url").unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "expected InvalidArgument for {rejected:?}"
             );
         }
     }
