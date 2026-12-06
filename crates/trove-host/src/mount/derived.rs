@@ -2,9 +2,12 @@
 //! Acquisition, retirement, native publication and refresh belong to MountHost.
 use super::trash::Authority;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     collections::VecDeque,
     error::Error as _,
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
 use trove_core::library::views::{
@@ -41,12 +44,211 @@ const MAX_CACHED_ENTRIES: usize = 256;
 /// wide directories across concurrent views cannot blow host RSS.
 pub const MAX_PENDING_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CURSOR_BYTES: usize = 4096;
+const SPILL_BLOCK_ENTRIES: usize = 128;
+const SPILL_IO_BUFFER_BYTES: usize = 16 * 1024;
+
+struct SpillState {
+    file: std::fs::File,
+    byte_offset: u64,
+    next_entry: usize,
+}
+
+/// Generation-scoped anonymous spill file holding serialized `DerivedEntry` rows
+/// for directories that exceed `MAX_PENDING_PAGE_BYTES`. Unlinked immediately on
+/// creation via `tempfile::tempfile()` so disk space is reclaimed on drop or crash.
+struct SpilledDirectory {
+    len: usize,
+    /// Byte offset of every `SPILL_BLOCK_ENTRIES`-th record for O(1) block seeks.
+    block_offsets: Vec<u64>,
+    state: Mutex<SpillState>,
+}
+
+impl SpilledDirectory {
+    fn from_entries(entries: &[DerivedEntry]) -> CatalogResult<Self> {
+        let mut writer = SpillWriter::new()?;
+        for item in entries {
+            writer.push(item)?;
+        }
+        writer.finish()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            self.block_offsets
+                .len()
+                .saturating_mul(std::mem::size_of::<u64>()),
+        )
+    }
+
+    fn read_range(&self, start: usize, end: usize) -> CatalogResult<Vec<DerivedEntry>> {
+        if start > end || end > self.len {
+            return Err(CatalogError::Invalid);
+        }
+        if start == end {
+            return Ok(Vec::new());
+        }
+        let mut state = self.state.lock().map_err(|_| CatalogError::Conflict)?;
+        if state.next_entry != start {
+            let block = start / SPILL_BLOCK_ENTRIES;
+            let block_offset = *self
+                .block_offsets
+                .get(block)
+                .ok_or(CatalogError::Conflict)?;
+            state.byte_offset = block_offset;
+            state.next_entry = block * SPILL_BLOCK_ENTRIES;
+        }
+        let mut byte_offset = state.byte_offset;
+        let mut next_entry = state.next_entry;
+        state
+            .file
+            .seek(SeekFrom::Start(byte_offset))
+            .map_err(|_| CatalogError::Conflict)?;
+
+        let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, &mut state.file);
+
+        while next_entry < start {
+            let frame_len = read_spill_frame_len(&mut reader)?;
+            reader
+                .seek_relative(i64::from(frame_len))
+                .map_err(|_| CatalogError::Conflict)?;
+            byte_offset = byte_offset
+                .checked_add(4 + u64::from(frame_len))
+                .ok_or(CatalogError::Capacity)?;
+            next_entry += 1;
+        }
+
+        let mut out = Vec::with_capacity(end - start);
+        let mut buf = Vec::new();
+        while next_entry < end {
+            let frame_len = read_spill_frame_len(&mut reader)?;
+            buf.resize(frame_len as usize, 0);
+            reader
+                .read_exact(&mut buf)
+                .map_err(|_| CatalogError::Conflict)?;
+            let item: DerivedEntry =
+                serde_json::from_slice(&buf).map_err(|_| CatalogError::Conflict)?;
+            out.push(item);
+            byte_offset = byte_offset
+                .checked_add(4 + u64::from(frame_len))
+                .ok_or(CatalogError::Capacity)?;
+            next_entry += 1;
+        }
+        drop(reader);
+        state.byte_offset = byte_offset;
+        state.next_entry = next_entry;
+        Ok(out)
+    }
+}
+
+fn read_spill_frame_len(reader: &mut impl Read) -> CatalogResult<u32> {
+    let mut header = [0u8; 4];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| CatalogError::Conflict)?;
+    let len = u32::from_le_bytes(header);
+    if len as usize > MAX_DERIVED_PAGE_BYTES {
+        return Err(CatalogError::Conflict);
+    }
+    Ok(len)
+}
+
+struct SpillWriter {
+    writer: BufWriter<std::fs::File>,
+    bytes_written: u64,
+    entries_written: usize,
+    block_offsets: Vec<u64>,
+    scratch: Vec<u8>,
+}
+
+impl SpillWriter {
+    fn new() -> CatalogResult<Self> {
+        let file = tempfile::tempfile().map_err(|_| CatalogError::Conflict)?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(SPILL_IO_BUFFER_BYTES, file),
+            bytes_written: 0,
+            entries_written: 0,
+            block_offsets: Vec::new(),
+            scratch: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, item: &DerivedEntry) -> CatalogResult<()> {
+        if self.entries_written.is_multiple_of(SPILL_BLOCK_ENTRIES) {
+            self.block_offsets.push(self.bytes_written);
+        }
+        self.scratch.clear();
+        serde_json::to_writer(&mut self.scratch, item).map_err(|_| CatalogError::Invalid)?;
+        let len = u32::try_from(self.scratch.len()).map_err(|_| CatalogError::Capacity)?;
+        if len as usize > MAX_DERIVED_PAGE_BYTES {
+            return Err(CatalogError::Capacity);
+        }
+        self.writer
+            .write_all(&len.to_le_bytes())
+            .map_err(|_| CatalogError::Conflict)?;
+        self.writer
+            .write_all(&self.scratch)
+            .map_err(|_| CatalogError::Conflict)?;
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(4 + u64::from(len))
+            .ok_or(CatalogError::Capacity)?;
+        self.entries_written += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> CatalogResult<SpilledDirectory> {
+        self.writer.flush().map_err(|_| CatalogError::Conflict)?;
+        let mut file = self
+            .writer
+            .into_inner()
+            .map_err(|_| CatalogError::Conflict)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| CatalogError::Conflict)?;
+        Ok(SpilledDirectory {
+            len: self.entries_written,
+            block_offsets: self.block_offsets,
+            state: Mutex::new(SpillState {
+                file,
+                byte_offset: 0,
+                next_entry: 0,
+            }),
+        })
+    }
+}
+
+#[derive(Clone)]
+enum CachedEntries {
+    Memory(Arc<Vec<DerivedEntry>>),
+    Spilled(Arc<SpilledDirectory>),
+}
+
+impl CachedEntries {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(entries) => entries.len(),
+            Self::Spilled(spilled) => spilled.len,
+        }
+    }
+
+    fn is_spilled(&self) -> bool {
+        matches!(self, Self::Spilled(_))
+    }
+
+    #[cfg(test)]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Memory(a), Self::Memory(b)) => Arc::ptr_eq(a, b),
+            (Self::Spilled(a), Self::Spilled(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 struct CachedDirectory {
     generation_id: String,
     version: ViewGeneration,
     directory: DerivedDirectory,
-    entries: Arc<Vec<DerivedEntry>>,
+    entries: CachedEntries,
     bytes: usize,
 }
 
@@ -62,9 +264,30 @@ impl CachedDirectory {
             generation_id,
             version,
             directory,
-            entries,
+            entries: CachedEntries::Memory(entries),
             bytes,
         }
+    }
+
+    fn spilled(
+        generation_id: String,
+        version: ViewGeneration,
+        directory: DerivedDirectory,
+        spilled: Arc<SpilledDirectory>,
+    ) -> Self {
+        let bytes = cached_directory_overhead(&generation_id, &version, &directory)
+            .saturating_add(spilled.memory_bytes());
+        Self {
+            generation_id,
+            version,
+            directory,
+            entries: CachedEntries::Spilled(spilled),
+            bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -89,27 +312,88 @@ fn derived_entry_bytes(entry: &DerivedEntry) -> usize {
     std::mem::size_of::<DerivedEntry>() + entry.identity.len() + entry.name.len() + target
 }
 
+fn cached_directory_overhead(
+    generation_id: &str,
+    version: &ViewGeneration,
+    directory: &DerivedDirectory,
+) -> usize {
+    std::mem::size_of::<CachedDirectory>()
+        + generation_id.len()
+        + version.epoch.len()
+        + version.plan.len()
+        + directory.key.len()
+}
+
 fn cached_directory_bytes(
     generation_id: &str,
     version: &ViewGeneration,
     directory: &DerivedDirectory,
     entries: &[DerivedEntry],
 ) -> usize {
-    let overhead = std::mem::size_of::<CachedDirectory>()
-        + generation_id.len()
-        + version.epoch.len()
-        + version.plan.len()
-        + directory.key.len();
+    let overhead = cached_directory_overhead(generation_id, version, directory);
     entries.iter().fold(overhead, |acc, entry| {
         acc.saturating_add(derived_entry_bytes(entry))
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn materialize_for_cache(
+    raw: Vec<ViewEntry>,
+    key: &DirectoryKey,
+    offset: usize,
+    end: usize,
+    generation_id: String,
+    version: ViewGeneration,
+    directory: DerivedDirectory,
+    max_bytes: usize,
+) -> CatalogResult<(Vec<DerivedEntry>, CachedDirectory)> {
+    let overhead = cached_directory_overhead(&generation_id, &version, &directory);
+    let mut in_memory = Vec::new();
+    let mut in_memory_bytes = overhead;
+    let mut spill: Option<SpillWriter> = None;
+    let mut page_entries = Vec::with_capacity(end.saturating_sub(offset));
+
+    for (index, value) in raw.into_iter().enumerate() {
+        let item = entry(value, key)?;
+        if index >= offset && index < end {
+            page_entries.push(item.clone());
+        }
+        if let Some(writer) = &mut spill {
+            writer.push(&item)?;
+        } else {
+            let next_bytes = in_memory_bytes.saturating_add(derived_entry_bytes(&item));
+            if next_bytes > max_bytes {
+                let mut writer = SpillWriter::new()?;
+                for existing in in_memory.drain(..) {
+                    writer.push(&existing)?;
+                }
+                in_memory = Vec::new();
+                writer.push(&item)?;
+                spill = Some(writer);
+            } else {
+                in_memory_bytes = next_bytes;
+                in_memory.push(item);
+            }
+        }
+    }
+
+    let cached = match spill {
+        Some(writer) => CachedDirectory::spilled(
+            generation_id,
+            version,
+            directory,
+            Arc::new(writer.finish()?),
+        ),
+        None => CachedDirectory::new(generation_id, version, directory, Arc::new(in_memory)),
+    };
+    Ok((page_entries, cached))
+}
+
 struct PendingPages {
     ordinary: VecDeque<CachedDirectory>,
-    // One continuation can retain up to MAX_DIRECTORY_ENTRIES while staying
-    // within `max_bytes`. Ordinary child directories use their own budget
-    // during depth-first traversal.
+    // One continuation can retain up to MAX_DIRECTORY_ENTRIES (in memory within
+    // `max_bytes`, or spilled to an anonymous tempfile when exceeding `max_bytes`).
+    // Ordinary child directories use their own budget during depth-first traversal.
     oversized: Option<CachedDirectory>,
     max_directories: usize,
     max_entries: usize,
@@ -162,14 +446,23 @@ impl PendingPages {
         }
     }
 
-    fn insert(&mut self, directory: CachedDirectory) -> CatalogResult<()> {
-        // Never retain a single directory that alone exceeds the byte budget;
-        // subsequent pages cleanly re-materialize to keep host RSS bounded.
-        if directory.bytes > self.max_bytes {
-            return Ok(());
+    fn insert(&mut self, mut directory: CachedDirectory) -> CatalogResult<()> {
+        // Spill any single in-memory directory exceeding `max_bytes` so subsequent
+        // pages resume sequentially from the anonymous spill file without
+        // rematerializing or exceeding host RSS bounds.
+        if directory.bytes > self.max_bytes
+            && let CachedEntries::Memory(entries) = &directory.entries
+        {
+            let spilled = Arc::new(SpilledDirectory::from_entries(entries)?);
+            directory = CachedDirectory::spilled(
+                directory.generation_id,
+                directory.version,
+                directory.directory,
+                spilled,
+            );
         }
-        let len = directory.entries.len();
-        if len > self.max_entries {
+        let len = directory.len();
+        if directory.entries.is_spilled() || len > self.max_entries {
             let mut ordinary_bytes = self.ordinary_bytes();
             while ordinary_bytes.saturating_add(directory.bytes) > self.max_bytes {
                 let Some(oldest) = self.ordinary.pop_front() else {
@@ -184,7 +477,7 @@ impl PendingPages {
             + self
                 .ordinary
                 .iter()
-                .map(|row| row.entries.len())
+                .map(CachedDirectory::len)
                 .sum::<usize>();
         let mut total_bytes = self.total_bytes().saturating_add(directory.bytes);
         while self.ordinary.len() >= self.max_directories
@@ -192,7 +485,7 @@ impl PendingPages {
             || total_bytes > self.max_bytes
         {
             if let Some(oldest) = self.ordinary.pop_front() {
-                total_entries -= oldest.entries.len();
+                total_entries -= oldest.len();
                 total_bytes = total_bytes.saturating_sub(oldest.bytes);
             } else if let Some(oversized) = self.oversized.take() {
                 total_bytes = total_bytes.saturating_sub(oversized.bytes);
@@ -264,6 +557,8 @@ pub struct Namespace {
     pacer: Option<Arc<pacing::RefreshPacer>>,
     pub(super) recent_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
+    #[cfg(test)]
+    materializations: AtomicUsize,
 }
 
 struct PinnedViewReader<'a> {
@@ -296,7 +591,14 @@ impl Namespace {
             pacer: None,
             recent_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
+            #[cfg(test)]
+            materializations: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn materialization_count(&self) -> usize {
+        self.materializations.load(Ordering::Relaxed)
     }
 
     pub(super) fn with_pacer(mut self, pacer: Arc<pacing::RefreshPacer>) -> Self {
@@ -385,32 +687,76 @@ impl Namespace {
         let cached = cache()?
             .iter()
             .find(|row| matches(row))
-            .map(|row| Arc::clone(&row.entries));
+            .map(|row| row.entries.clone());
         let was_cached = cached.is_some();
-        let entries = match cached {
-            Some(entries) => {
+        let (page_entries, total, cache_candidate) = match cached {
+            Some(cached_entries) => {
                 views.check_read_state(&plan).await.map_err(catalog_error)?;
-                entries
+                let total = cached_entries.len();
+                if offset > total {
+                    return Err(CatalogError::Invalid);
+                }
+                let end = (offset + limit as usize).min(total);
+                let page_entries = match cached_entries {
+                    CachedEntries::Memory(entries) => entries[offset..end].to_vec(),
+                    CachedEntries::Spilled(spilled) => {
+                        tokio::task::spawn_blocking(move || spilled.read_range(offset, end))
+                            .await
+                            .map_err(|_| CatalogError::Conflict)??
+                    }
+                };
+                (page_entries, total, None)
             }
-            None => Arc::new(
-                Box::pin(views.materialize_directory(
+            None => {
+                #[cfg(test)]
+                self.materializations.fetch_add(1, Ordering::Relaxed);
+                let raw = Box::pin(views.materialize_directory(
                     &plan.definition.identity,
                     &key,
                     &plan.generation,
                     MAX_DIRECTORY_ENTRIES,
                 ))
                 .await
-                .map_err(catalog_error)?
-                .into_iter()
-                .map(|value| entry(value, &key))
-                .collect::<CatalogResult<Vec<_>>>()?,
-            ),
+                .map_err(catalog_error)?;
+                let total = raw.len();
+                if offset > total {
+                    return Err(CatalogError::Invalid);
+                }
+                let end = (offset + limit as usize).min(total);
+                if end == total {
+                    let page_entries = raw
+                        .into_iter()
+                        .skip(offset)
+                        .take(end - offset)
+                        .map(|value| entry(value, &key))
+                        .collect::<CatalogResult<Vec<_>>>()?;
+                    (page_entries, total, None)
+                } else {
+                    let max_bytes = cache()?.max_bytes;
+                    let generation_id = binding.generation_id.clone();
+                    let version = plan.generation.clone();
+                    let directory_clone = directory.clone();
+                    let key_clone = key.clone();
+                    let (page_entries, cached_dir) = tokio::task::spawn_blocking(move || {
+                        materialize_for_cache(
+                            raw,
+                            &key_clone,
+                            offset,
+                            end,
+                            generation_id,
+                            version,
+                            directory_clone,
+                            max_bytes,
+                        )
+                    })
+                    .await
+                    .map_err(|_| CatalogError::Conflict)??;
+                    (page_entries, total, Some(cached_dir))
+                }
+            }
         };
-        if offset > entries.len() {
-            return Err(CatalogError::Invalid);
-        }
-        let end = (offset + limit as usize).min(entries.len());
-        let has_more = end < entries.len();
+        let end = (offset + limit as usize).min(total);
+        let has_more = end < total;
         let through = if has_more {
             let offset = u32::try_from(end).map_err(|_| CatalogError::Capacity)?;
             serde_json::to_string(&PageCursor {
@@ -424,7 +770,7 @@ impl Namespace {
             String::new()
         };
         let result = DerivedPage {
-            entries: entries[offset..end].to_vec(),
+            entries: page_entries,
             through,
             has_more,
         };
@@ -443,13 +789,10 @@ impl Namespace {
         let mut cache = cache()?;
         if !has_more {
             cache.retain(|row| !matches(row));
-        } else if !cache.iter().any(matches) {
-            cache.insert(CachedDirectory::new(
-                binding.generation_id.clone(),
-                plan.generation,
-                directory.clone(),
-                entries,
-            ))?;
+        } else if !cache.iter().any(matches)
+            && let Some(cached_dir) = cache_candidate
+        {
+            cache.insert(cached_dir)?;
         }
         Ok(result)
     }

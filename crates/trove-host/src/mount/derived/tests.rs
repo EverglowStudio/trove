@@ -356,7 +356,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
     {
         let cache = ns.pending_pages.lock().unwrap();
         assert_eq!(cache.iter().count(), 1);
-        assert!(Arc::ptr_eq(&cache.ordinary[0].entries, &cached));
+        assert!(cache.ordinary[0].entries.ptr_eq(&cached));
     }
     let mut corrupted: PageCursor = serde_json::from_str(&first.through).unwrap();
     corrupted.offset -= 1;

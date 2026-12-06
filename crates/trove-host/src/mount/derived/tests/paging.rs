@@ -186,7 +186,28 @@ fn cached_entries(
         .find(|row| {
             row.generation_id == binding.generation_id && row.directory == binding.plan.root
         })
-        .map(|row| Arc::downgrade(&row.entries))
+        .and_then(|row| match &row.entries {
+            CachedEntries::Memory(entries) => Some(Arc::downgrade(entries)),
+            CachedEntries::Spilled(_) => None,
+        })
+}
+
+fn cached_spilled(
+    namespace: &Namespace,
+    binding: &DerivedBinding,
+) -> Option<Weak<SpilledDirectory>> {
+    namespace
+        .pending_pages
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row.generation_id == binding.generation_id && row.directory == binding.plan.root
+        })
+        .and_then(|row| match &row.entries {
+            CachedEntries::Spilled(spilled) => Some(Arc::downgrade(spilled)),
+            CachedEntries::Memory(_) => None,
+        })
 }
 
 fn title(index: usize) -> String {
@@ -270,27 +291,37 @@ fn pending_pages_enforces_byte_budget_with_fifo_eviction_and_oversized_cap() {
     assert!(small_limit_cache.oversized.is_some());
     assert!(small_limit_cache.total_bytes() <= max_bytes);
 
-    // A single directory larger than max_bytes is never retained so host RSS stays capped.
+    // A single directory larger than max_bytes spills to an anonymous tempfile so
+    // it remains resumable while keeping in-memory bytes strictly bounded.
     let huge = synthetic_cached_directory("huge", 32, 128);
     assert!(huge.bytes > max_bytes);
-    let before_bytes = small_limit_cache.total_bytes();
     small_limit_cache.insert(huge).unwrap();
-    assert_eq!(small_limit_cache.total_bytes(), before_bytes);
-    assert!(
-        !small_limit_cache
-            .iter()
-            .any(|row| row.directory.key == b"dir-huge")
-    );
+    assert!(small_limit_cache.total_bytes() <= max_bytes);
+    let spilled_row = small_limit_cache
+        .iter()
+        .find(|row| row.directory.key == b"dir-huge")
+        .expect("oversized directory must be retained as a spilled handle");
+    let CachedEntries::Spilled(spilled) = &spilled_row.entries else {
+        panic!("expected spilled entries for directory exceeding max_bytes");
+    };
+    assert_eq!(spilled.len, 32);
+    let head = spilled.read_range(0, 4).unwrap();
+    let tail = spilled.read_range(28, 32).unwrap();
+    let mid = spilled.read_range(10, 14).unwrap();
+    assert_eq!(head.len(), 4);
+    assert!(head[0].name.starts_with("huge-0000-"));
+    assert!(tail[3].name.starts_with("huge-0031-"));
+    assert!(mid[0].name.starts_with("huge-0010-"));
 }
 
 #[tokio::test]
-async fn wide_directory_exceeding_byte_budget_still_pages_to_completion_without_caching() {
+async fn wide_directory_exceeding_byte_budget_spills_and_materializes_exactly_once() {
     let temp = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", temp.path().join("budget.db").display());
     let owner = Owner::open(&db).await.unwrap();
     let library = Library::local(owner.clone(), "byte-budget-paging");
     library.catalog().initialize().await.unwrap();
-    let count = 200usize;
+    let count = 300usize;
     let mutations: Vec<_> = (0..count)
         .map(|index| ItemMutation::Create {
             temp_id: title(index),
@@ -305,39 +336,116 @@ async fn wide_directory_exceeding_byte_budget_still_pages_to_completion_without_
             }),
         })
         .collect();
+    let mut ids = BTreeMap::new();
     for chunk in mutations.chunks(64) {
-        library
-            .apply(uuid::Uuid::now_v7().to_string(), None, chunk.to_vec())
-            .await
-            .unwrap();
+        ids.extend(
+            library
+                .apply(uuid::Uuid::now_v7().to_string(), None, chunk.to_vec())
+                .await
+                .unwrap()
+                .created_items,
+        );
     }
     let namespace = Namespace::new(owner.clone());
-    // Set an explicit tiny byte budget smaller than the materialized 200-entry directory.
-    *namespace.pending_pages.lock().unwrap() = PendingPages::with_limits(16, 256, 512);
+    // Set an explicit tiny byte budget far smaller than the ~40 KiB in-memory
+    // materialization of 300 entries, forcing a spill to an anonymous tempfile.
+    let byte_budget = 1024;
+    *namespace.pending_pages.lock().unwrap() = PendingPages::with_limits(16, 256, byte_budget);
     let files = ItemPredicate::from(ItemFilter {
         types: vec![presets::FILE_RELATION.into()],
         properties: Vec::new(),
     });
     let bound = binding(&library, &namespace, files).await;
+    assert_eq!(namespace.materialization_count(), 0);
 
     let mut after = String::new();
     let mut collected = Vec::new();
     let mut pages = 0;
+    let mut first_cursor = String::new();
+    let mut spilled_handle: Option<Weak<SpilledDirectory>> = None;
     loop {
         let page = namespace
             .page(&bound, &bound.plan.root, &after, 64)
             .await
             .unwrap();
-        assert_eq!(namespace.pending_pages.lock().unwrap().total_bytes(), 0);
+        assert_eq!(
+            namespace.materialization_count(),
+            1,
+            "oversized spilled directory must materialize exactly once across all pages"
+        );
+        assert!(
+            namespace.pending_pages.lock().unwrap().total_bytes() <= byte_budget,
+            "in-memory pending pages must stay within byte budget while spilled"
+        );
+        if pages == 0 {
+            first_cursor = page.through.clone();
+            let weak = cached_spilled(&namespace, &bound)
+                .expect("first page must retain a spilled directory handle");
+            assert!(cached_entries(&namespace, &bound).is_none());
+            spilled_handle = Some(weak);
+        } else if page.has_more {
+            let current_weak = cached_spilled(&namespace, &bound)
+                .expect("continuation page must reuse the spilled directory handle");
+            assert!(spilled_handle.as_ref().unwrap().ptr_eq(&current_weak));
+        }
         collected.extend(page.entries.into_iter().map(|entry| entry.name));
         pages += 1;
+        if pages == 3 {
+            // Re-reading an earlier cursor mid-enumeration seeks within the same
+            // spill file without triggering rematerialization.
+            let replay = namespace
+                .page(&bound, &bound.plan.root, &first_cursor, 64)
+                .await
+                .unwrap();
+            assert_names(&replay, 64..128);
+            assert_eq!(namespace.materialization_count(), 1);
+        }
         if !page.has_more {
             break;
         }
         after = page.through;
     }
-    assert!(pages >= 4);
+    assert_eq!(pages, 5);
     assert_eq!(collected, (0..count).map(title).collect::<Vec<_>>());
+    assert_eq!(namespace.materialization_count(), 1);
+    assert!(
+        spilled_handle.unwrap().upgrade().is_none(),
+        "completing the final page must drop the spilled handle and release its fd"
+    );
+    assert_eq!(namespace.pending_pages.lock().unwrap().total_bytes(), 0);
+
+    // Invalidating the generation mid-enumeration drops the spilled handle cleanly.
+    let restarted = namespace
+        .page(&bound, &bound.plan.root, "", 64)
+        .await
+        .unwrap();
+    assert_eq!(namespace.materialization_count(), 2);
+    let stale_handle =
+        cached_spilled(&namespace, &bound).expect("restarted enumeration must spill");
+    library
+        .apply(
+            "invalidate-spilled-paging".into(),
+            None,
+            vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(ids[&title(0)].clone()),
+                title: "changed".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        namespace
+            .page(&bound, &bound.plan.root, &restarted.through, 64)
+            .await,
+        Err(CatalogError::StaleDirectory)
+    ));
+    assert_eq!(namespace.materialization_count(), 2);
+    assert!(
+        stale_handle.upgrade().is_none(),
+        "stale directory error must drop the spilled handle and release its fd"
+    );
+    assert_eq!(namespace.pending_pages.lock().unwrap().total_bytes(), 0);
+
     drop(namespace);
     drop(library);
     owner.close().await.unwrap();
