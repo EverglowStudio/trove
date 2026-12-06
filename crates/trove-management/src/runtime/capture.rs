@@ -745,6 +745,11 @@ async fn execute_inner(
     {
         return Err(Error::Conflict);
     }
+    if let Some(root) = binding.request.expected_root.as_ref() {
+        store
+            .reserve_publication_owner(ingest.jobs(), &binding.request, None, root)
+            .await?;
+    }
     let (tx, mut rx) = watch::channel(None);
     let retained = Arc::new(Preparation {
         input,

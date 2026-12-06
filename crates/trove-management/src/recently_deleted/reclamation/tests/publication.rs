@@ -259,6 +259,8 @@ async fn verify_owned_positions(node: &Node, root: &Path, scope: &TrashScope, ba
                 ..Default::default()
             },
             &metadata,
+            "original",
+            Some(&published.object.reference),
         ))
         .await
         .unwrap();

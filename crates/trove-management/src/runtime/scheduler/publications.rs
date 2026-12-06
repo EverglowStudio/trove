@@ -1,10 +1,14 @@
 use super::{ProjectionFailure, Result, storage, store};
-use crate::{Error, JobProgressStream, external::DelegatedPublicationOwner};
+use crate::{
+    Error, JobProgressStream,
+    external::DelegatedPublicationOwner,
+    recently_deleted::ownership::{LogicalFileOwner, target_variant_key},
+};
 use std::{collections::BTreeMap, collections::BTreeSet, time::Duration};
 use trove_core::library::{
     ItemFile, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, EXTERNAL_ID_PROPERTY, ExternalId,
+        ExternalId,
         normalize::normalize_mime,
         projection::{PublicationMetadata, PublishedFile},
     },
@@ -12,10 +16,6 @@ use trove_core::library::{
 };
 use weft_ingest::jobs::{
     JobRecord, JobSnapshot, JobState, JobStore, SourceTarget, SubmitJob, TargetCheckpoint,
-};
-use weft_storage::items::{
-    ItemError, ItemSpaceKey,
-    publication::{publication_edges_to, publication_item},
 };
 
 pub(in crate::runtime) struct Publications {
@@ -146,12 +146,14 @@ impl Publications {
                         continue;
                     }
                 };
-                let member_key = match public
-                    .member_external_id(effective_provider)
-                    .and_then(|id| id.key())
-                {
-                    Ok(key) => key,
-                    Err(error) => {
+                let (work_key, member_key) = match (
+                    public.work_external_id().key(),
+                    public
+                        .member_external_id(effective_provider)
+                        .and_then(|id| id.key()),
+                ) {
+                    (Ok(work_key), Ok(member_key)) => (work_key, member_key),
+                    (Err(error), _) | (_, Err(error)) => {
                         self.invalid.insert(
                             after.clone(),
                             super::super::subscriptions::catalog_error(error),
@@ -159,13 +161,22 @@ impl Publications {
                         continue;
                     }
                 };
-                if let Err(error) = ensure_isolated_file_ownership(
-                    &self.management,
-                    &library.space(),
-                    &receipt.object.item_id,
-                    &member_key,
-                )
-                .await
+                let variant_key = target_variant_key(&target.source.public_metadata);
+                let logical_owner = LogicalFileOwner {
+                    source_provider: effective_provider.to_owned(),
+                    work_key,
+                    member_key,
+                    variant_key: variant_key.clone(),
+                };
+                if let Err(error) = self
+                    .management
+                    .reserve_file_ownership(
+                        &library.space(),
+                        Some(&receipt.object.reference),
+                        &receipt.object.item_id,
+                        &logical_owner,
+                    )
+                    .await
                 {
                     if matches!(error, Error::Conflict) {
                         self.invalid.insert(after.clone(), error);
@@ -193,6 +204,8 @@ impl Publications {
                             effective_provider,
                             published,
                             &public,
+                            &variant_key,
+                            None,
                         )
                         .await
                 } else {
@@ -378,6 +391,13 @@ fn validate_public_metadata_namespaces(
                 "delegated publication work identity does not match verified selection owner",
             ));
         }
+        if let Some(expected_media_key) = owner.media_key.as_deref()
+            && parsed.media.external_id.value != expected_media_key
+        {
+            return Err(Error::Invalid(
+                "delegated publication media identity does not match verified selection owner",
+            ));
+        }
     } else {
         for ns in namespaces.into_iter().flatten() {
             if ns.starts_with("trove:") {
@@ -490,9 +510,12 @@ pub(crate) fn resolve_target_publication<'a>(
             let metadata = synthesize_delegated_metadata(owner, work_key, source, file)?;
             return Ok((effective_provider, metadata));
         }
+        let target_id = delegated_owner
+            .and_then(|owner| owner.media_key.as_deref())
+            .unwrap_or(&source.id);
         let metadata = PublicationMetadata::from_target(
             effective_provider,
-            &source.id,
+            target_id,
             &source.name,
             file,
             local_collection,
@@ -520,89 +543,63 @@ pub(crate) fn resolve_target_publication<'a>(
     Ok((effective_provider, metadata))
 }
 
-fn storage_item_error(error: ItemError) -> Error {
-    match error {
-        ItemError::NotFound => Error::NotFound,
-        ItemError::Conflict | ItemError::StaleVersion => Error::Conflict,
-        ItemError::InvalidKey | ItemError::InvalidMutation => Error::Invalid("catalog member"),
-        ItemError::Capacity => Error::Capacity,
-        ItemError::Database(cause) => Error::Database(cause),
-        _ => Error::Schema,
-    }
-}
-
-/// Enforce write-ownership isolation on `trove:file` items: unrelated logical
-/// members must never share one writable `File` item (CAS deduplicates bytes).
-async fn ensure_isolated_file_ownership(
-    management: &crate::ManagementStore,
-    space: &ItemSpaceKey,
-    file_item_id: &str,
-    member_external_key: &str,
-) -> Result<()> {
-    let tx = management.begin().await?;
-    let result = async {
-        let mut after: Option<String> = None;
-        loop {
-            let page = publication_edges_to(
-                &tx,
-                space,
-                file_item_id,
-                ARTIFACT_FILE_RELATION,
-                after.as_deref(),
-                store::MAX_PAGE,
-            )
-            .await
-            .map_err(storage_item_error)?;
-            let full = page.len() == store::MAX_PAGE as usize;
-            after = page.last().map(|edge| edge.id.clone());
-            for edge in page {
-                let parent = publication_item(&tx, space, &edge.parent)
-                    .await
-                    .map_err(storage_item_error)?;
-                let parent_key = parent
-                    .as_ref()
-                    .and_then(|item| item.properties.get(EXTERNAL_ID_PROPERTY))
-                    .and_then(serde_json::Value::as_str);
-                if parent_key == Some(member_external_key) {
-                    continue;
-                }
-                if edge.visible {
-                    return Err(Error::Conflict);
-                }
-                if !edge.alive
-                    && let Some(other_key) = parent_key
-                    && crate::ManagementStore::recently_deleted_excludes_publication_in_transaction(
-                        &tx,
-                        &space.workspace_id,
-                        other_key,
-                    )
-                    .await?
-                {
-                    return Err(Error::Conflict);
-                }
-            }
-            if !full {
-                return Ok(());
-            }
-        }
-    }
-    .await;
-    store::finish(tx, result).await
+/// Resolve and validate the canonical logical owner `(source_provider, work_key, member_key, variant_key)`
+/// BEFORE bytes are staged or committed to Weft's publication ledger.
+pub(crate) fn resolve_target_owner(
+    request_plugin_id: &str,
+    delegated_owner: Option<&DelegatedPublicationOwner>,
+    source: &SourceTarget,
+) -> Result<LogicalFileOwner> {
+    let placeholder = ItemFile {
+        hash: String::new(),
+        size: source.size.unwrap_or(0),
+        media_type: String::new(),
+    };
+    let (effective_provider, public) = resolve_target_publication(
+        request_plugin_id,
+        delegated_owner,
+        source,
+        &placeholder,
+        None,
+    )?;
+    let work_key = public
+        .work_external_id()
+        .key()
+        .map_err(super::super::subscriptions::catalog_error)?;
+    let member_key = public
+        .member_external_id(effective_provider)
+        .and_then(|id| id.key())
+        .map_err(super::super::subscriptions::catalog_error)?;
+    let variant_key = target_variant_key(&source.public_metadata);
+    Ok(LogicalFileOwner {
+        source_provider: effective_provider.to_owned(),
+        work_key,
+        member_key,
+        variant_key,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        api::{PublicationFile, TrashMember, TrashMemberRequest, TrashOrigin},
+        recently_deleted::{SUBSCRIBED_MEMBER_EXCLUSION, TrashScope},
+    };
     use std::sync::Arc;
     use trove_core::library::{
-        ItemQuery, ItemQueryScope,
+        ItemContentKind, ItemMutation, ItemQuery, ItemQueryScope,
         catalog::{
-            ARTIFACT_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
             facts::{IS_PREFERRED, SOURCE_PROVIDER, VARIANT_KEY},
         },
+        views::{DirectoryKey, presets::DATE_TYPE_VIEW},
     };
     use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
-    use weft_ingest::jobs::{JobKey, publish_job_target};
+    use weft_ingest::jobs::{
+        DiscoveryPage, IncrementalDiscovery, JobError, JobKey, publish_job_target,
+    };
+    use weft_storage::items::ItemSpaceKey;
 
     fn id() -> String {
         uuid::Uuid::now_v7().to_string()
@@ -863,8 +860,9 @@ mod tests {
                 && entry.edge.as_ref().unwrap().properties[IS_PREFERRED] == true
         }));
 
-        // 3. Anti-spoofing: delegated relay metadata claiming wrong namespace or wrong
-        //    work source_key must fail as InvalidEnvelope without creating records.
+        // 3. Anti-spoofing: delegated relay metadata claiming wrong namespace, wrong
+        //    work source_key, or wrong media_key within the same Work (cross-artifact
+        //    hijacking) must fail as InvalidEnvelope without creating records.
         for bad_meta in [
             serde_json::json!({
                 "work": { "external_id": { "namespace": "trove.victim", "value": "alpha:post:42" }, "title": "Spoof" },
@@ -873,6 +871,15 @@ mod tests {
             serde_json::json!({
                 "work": { "external_id": { "namespace": "trove.alpha", "value": "alpha:post:999" }, "title": "Wrong Work" },
                 "media": { "external_id": { "namespace": "trove.alpha", "value": "share:abc123def456" }, "name": "s.mp4", "kind": "video" }
+            }),
+            serde_json::json!({
+                "work": { "external_id": { "namespace": "trove.alpha", "value": "alpha:post:42" }, "title": "Same Work Hijack" },
+                "media": {
+                    "external_id": { "namespace": "trove.alpha", "value": "share:different-artifact" },
+                    "name": "hijack.mp4",
+                    "kind": "video",
+                    "is_preferred": true
+                }
             }),
         ] {
             let (bad_job, _) = harness
@@ -896,6 +903,24 @@ mod tests {
                 Err(ProjectionFailure::InvalidEnvelope(_))
             ));
         }
+        // Confirm the cross-artifact hijack attempt created no second Artifact on Work 42.
+        let post_hijack_artifacts = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work.summary.id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                8,
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_hijack_artifacts.entries.len(), 1);
+        assert_eq!(post_hijack_artifacts.entries[0].item.id, artifact_id);
 
         // 4. Anti-spoofing: non-delegated plugin claiming another `trove.*` namespace
         //    or reserved `trove:*` namespace is rejected.
@@ -952,27 +977,770 @@ mod tests {
             .await
             .unwrap();
 
-        let key_w1 = PublicationMetadata::parse(&meta_w1)
-            .unwrap()
-            .member_external_id("trove.alpha")
-            .unwrap()
-            .key()
-            .unwrap();
-        let key_w2 = PublicationMetadata::parse(&meta_w2)
-            .unwrap()
-            .member_external_id("trove.alpha")
-            .unwrap()
-            .key()
-            .unwrap();
+        let parsed_w1 = PublicationMetadata::parse(&meta_w1).unwrap();
+        let owner_w1 = LogicalFileOwner {
+            source_provider: "trove.alpha".into(),
+            work_key: parsed_w1.work_external_id().key().unwrap(),
+            member_key: parsed_w1
+                .member_external_id("trove.alpha")
+                .unwrap()
+                .key()
+                .unwrap(),
+            variant_key: "original".into(),
+        };
+        let parsed_w2 = PublicationMetadata::parse(&meta_w2).unwrap();
+        let owner_w2 = LogicalFileOwner {
+            source_provider: "trove.alpha".into(),
+            work_key: parsed_w2.work_external_id().key().unwrap(),
+            member_key: parsed_w2
+                .member_external_id("trove.alpha")
+                .unwrap()
+                .key()
+                .unwrap(),
+            variant_key: "original".into(),
+        };
         assert!(
-            ensure_isolated_file_ownership(&store, &space, &file_w1, &key_w1)
+            store
+                .reserve_file_ownership(&space, None, &file_w1, &owner_w1)
                 .await
                 .is_ok()
         );
         assert!(matches!(
-            ensure_isolated_file_ownership(&store, &space, &file_w1, &key_w2).await,
+            store
+                .reserve_file_ownership(&space, None, &file_w1, &owner_w2)
+                .await,
             Err(Error::Conflict)
         ));
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_set_file_ownership_guard_blocks_cross_member_byte_overwrite_and_concurrent_unbound_race()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("ownership.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let library = Library::local(owner.clone(), "ownership-ws");
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+
+        let shared_scope = format!("shared-scope-{}", id());
+        let meta_a = serde_json::to_vec(&serde_json::json!({
+            "work": { "external_id": { "namespace": "trove.alpha", "value": "post:a" }, "title": "Work A" },
+            "media": { "external_id": { "namespace": "trove.alpha", "value": "media:a" }, "name": "a.mp4", "kind": "video" }
+        }))
+        .unwrap();
+        let meta_b = serde_json::to_vec(&serde_json::json!({
+            "work": { "external_id": { "namespace": "trove.alpha", "value": "post:b" }, "title": "Work B" },
+            "media": { "external_id": { "namespace": "trove.alpha", "value": "media:b" }, "name": "b.mp4", "kind": "video" }
+        }))
+        .unwrap();
+
+        // 1. Publish Member A into `(shared_scope, target_id = "slot-1")` via incremental job.
+        let path_a = dir.path().join("a.mp4");
+        std::fs::write(&path_a, b"member-a-original-bytes").unwrap();
+        let man_a = files.import_file(&path_a).await.unwrap();
+        let file_a = ItemFile {
+            hash: man_a.hash.clone(),
+            size: man_a.size,
+            media_type: "video/mp4".into(),
+        };
+        let req_a = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: shared_scope.clone(),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "sub-root".into(),
+            incremental: Some(IncrementalDiscovery::Initial),
+            expected_root: None,
+            name: "sub".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(req_a.clone()).await.unwrap();
+        let claim_a = jobs
+            .claim(&req_a.key, &req_a.target_node, "w", 60_000)
+            .await
+            .unwrap()
+            .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+        let root_a = jobs
+            .record_root(
+                &claim_a,
+                SourceTarget {
+                    id: "sub-root".into(),
+                    name: "sub".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim_a, &root_a.key).await.unwrap();
+        jobs.prepare(&claim_a, &root_a.key, None).await.unwrap();
+        publish_job_target(&platform, &claim_a, &root_a.key)
+            .await
+            .unwrap();
+        let target_a = &jobs
+            .record_page(
+                &claim_a,
+                &root_a.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[SourceTarget {
+                        id: "slot-1".into(),
+                        name: "a.mp4".into(),
+                        version: "v1".into(),
+                        size: Some(file_a.size),
+                        directory: false,
+                        public_metadata: meta_a.clone(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()[0];
+        let stage_a = format!("{}.part", id());
+        jobs.pin_publication(&claim_a, &target_a.key).await.unwrap();
+        jobs.start_staging(&claim_a, &target_a.key, &stage_a)
+            .await
+            .unwrap();
+        jobs.progress(&claim_a, &target_a.key, &stage_a, file_a.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim_a, &target_a.key, Some(file_a.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&claim_a, &target_a.key, &file_a.hash, file_a.size)
+            .await
+            .unwrap();
+        let receipt_a = publish_job_target(&platform, &claim_a, &target_a.key)
+            .await
+            .unwrap();
+        jobs.complete(&claim_a).await.unwrap();
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req_a)
+            .await
+            .unwrap();
+
+        // 2. A second job reusing `(shared_scope, target_id = "slot-1")` with different bytes
+        //    for Member B MUST fail closed BEFORE `SetFile` replaces Member A's File bytes.
+        let path_b = dir.path().join("b.mp4");
+        std::fs::write(&path_b, b"member-b-hijack-replacement-bytes").unwrap();
+        let man_b = files.import_file(&path_b).await.unwrap();
+        let file_b = ItemFile {
+            hash: man_b.hash.clone(),
+            size: man_b.size,
+            media_type: "video/mp4".into(),
+        };
+        let hijack_source = SourceTarget {
+            id: "slot-1".into(),
+            // Keep the exact same filename so `weft-ingest`'s placement baseline matches;
+            // ONLY our pre-`SetFile` ownership guard can prevent cross-member byte replacement.
+            name: "a.mp4".into(),
+            version: "v2".into(),
+            size: Some(file_b.size),
+            directory: false,
+            public_metadata: meta_b.clone(),
+        };
+        let req_b = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: shared_scope.clone(),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "sub-root".into(),
+            incremental: Some(IncrementalDiscovery::Initial),
+            expected_root: None,
+            name: "sub".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        // Pre-ingest `reserve_publication_owner` gate (used by external/expected_root paths) fails closed.
+        assert!(matches!(
+            store
+                .reserve_publication_owner(&jobs, &req_b, None, &hijack_source)
+                .await,
+            Err(Error::Conflict)
+        ));
+        // Incremental `SUBSCRIBED_MEMBER_EXCLUSION` gate inside `publish_job_target` ALSO fails
+        // closed with `JobError::Conflict` before `SetFile` executes.
+        jobs.submit(req_b.clone()).await.unwrap();
+        let claim_b = jobs
+            .claim(&req_b.key, &req_b.target_node, "w", 60_000)
+            .await
+            .unwrap()
+            .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+        let root_b = jobs
+            .record_root(
+                &claim_b,
+                SourceTarget {
+                    id: "sub-root".into(),
+                    name: "sub".into(),
+                    version: "v2".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim_b, &root_b.key).await.unwrap();
+        jobs.prepare(&claim_b, &root_b.key, None).await.unwrap();
+        publish_job_target(&platform, &claim_b, &root_b.key)
+            .await
+            .unwrap();
+        let target_b = &jobs
+            .record_page(
+                &claim_b,
+                &root_b.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[hijack_source],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()[0];
+        let stage_b = format!("{}.part", id());
+        jobs.pin_publication(&claim_b, &target_b.key).await.unwrap();
+        jobs.start_staging(&claim_b, &target_b.key, &stage_b)
+            .await
+            .unwrap();
+        jobs.progress(&claim_b, &target_b.key, &stage_b, file_b.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim_b, &target_b.key, Some(file_b.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&claim_b, &target_b.key, &file_b.hash, file_b.size)
+            .await
+            .unwrap();
+        assert!(matches!(
+            publish_job_target(&platform, &claim_b, &target_b.key).await,
+            Err(JobError::Conflict)
+        ));
+        // Member A's File item MUST still hold Member A's original bytes untouched.
+        let file_a_after = library.get(receipt_a.object.item_id.clone()).await.unwrap();
+        assert_eq!(file_a_after.summary.file.as_ref(), Some(&file_a));
+
+        // 3. Concurrent reservation race on an unbound File item: strictly ONE logical owner wins.
+        let unbound_id = library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "u".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "unbound.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(file_b),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["u"]
+            .clone();
+        let parsed_a = PublicationMetadata::parse(&meta_a).unwrap();
+        let parsed_b = PublicationMetadata::parse(&meta_b).unwrap();
+        let owner_a = LogicalFileOwner {
+            source_provider: "trove.alpha".into(),
+            work_key: parsed_a.work_external_id().key().unwrap(),
+            member_key: parsed_a
+                .member_external_id("trove.alpha")
+                .unwrap()
+                .key()
+                .unwrap(),
+            variant_key: "original".into(),
+        };
+        let owner_b = LogicalFileOwner {
+            source_provider: "trove.alpha".into(),
+            work_key: parsed_b.work_external_id().key().unwrap(),
+            member_key: parsed_b
+                .member_external_id("trove.alpha")
+                .unwrap()
+                .key()
+                .unwrap(),
+            variant_key: "original".into(),
+        };
+        let (r1, r2) = tokio::join!(
+            store.reserve_file_ownership(&space, None, &unbound_id, &owner_a),
+            store.reserve_file_ownership(&space, None, &unbound_id, &owner_b),
+        );
+        assert_eq!(
+            [r1.is_ok(), r2.is_ok()]
+                .into_iter()
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
+        assert_eq!(
+            [
+                matches!(r1, Err(Error::Conflict)),
+                matches!(r2, Err(Error::Conflict))
+            ]
+            .into_iter()
+            .filter(|c| *c)
+            .count(),
+            1
+        );
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn secondary_variant_deletion_suppresses_only_deleted_variant_while_original_continues_updating()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("variant-suppression.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "variant-suppression-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+        library.catalog().initialize().await.unwrap();
+
+        let sub_scope = format!("sub-scope-{}", id());
+        let meta_variant = |title: &str, variant: &str, name: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "work": { "external_id": { "namespace": "trove.alpha", "value": "post:mv1" }, "title": title },
+                "media": {
+                    "external_id": { "namespace": "trove.alpha", "value": "media:mv1" },
+                    "name": name,
+                    "kind": "video",
+                    "mime": "video/mp4",
+                    "variant_key": variant,
+                    "is_preferred": variant == "original"
+                }
+            }))
+            .unwrap()
+        };
+
+        let import = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(format!("{}-{name}", id()));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        // Helper to publish one incremental target under `sub_scope` with `SUBSCRIBED_MEMBER_EXCLUSION`.
+        let publish_sub =
+            |target_id: &str, version: &str, name: &str, bytes: &[u8], meta: Vec<u8>| {
+                let p = import(name, bytes);
+                let sub_scope = sub_scope.clone();
+                let space = space.clone();
+                let target_id = target_id.to_owned();
+                let version = version.to_owned();
+                let name = name.to_owned();
+                let platform = platform.clone();
+                let files = &files;
+                let jobs = &jobs;
+                async move {
+                    let man = files.import_file(&p).await.unwrap();
+                    let f = ItemFile {
+                        hash: man.hash,
+                        size: man.size,
+                        media_type: "video/mp4".into(),
+                    };
+                    let req = SubmitJob {
+                        key: JobKey {
+                            namespace: "trove".into(),
+                            command_id: id(),
+                        },
+                        publication_scope: sub_scope,
+                        target_node: platform.identity().await.unwrap(),
+                        plugin_id: "trove.alpha".into(),
+                        artifact: "v1".into(),
+                        space,
+                        parent_item_id: None,
+                        source: "root".into(),
+                        incremental: Some(IncrementalDiscovery::Initial),
+                        expected_root: None,
+                        name: "sub".into(),
+                        max_file_bytes: 1024 * 1024,
+                    };
+                    jobs.submit(req.clone()).await.unwrap();
+                    let claim = jobs
+                        .claim(&req.key, &req.target_node, "w", 60_000)
+                        .await
+                        .unwrap()
+                        .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+                    let root = jobs
+                        .record_root(
+                            &claim,
+                            SourceTarget {
+                                id: "root".into(),
+                                name: "sub".into(),
+                                version: version.clone(),
+                                size: None,
+                                directory: true,
+                                public_metadata: Vec::new(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    jobs.pin_publication(&claim, &root.key).await.unwrap();
+                    jobs.prepare(&claim, &root.key, None).await.unwrap();
+                    publish_job_target(&platform, &claim, &root.key)
+                        .await
+                        .unwrap();
+                    let target = &jobs
+                        .record_page(
+                            &claim,
+                            &root.key,
+                            &[],
+                            DiscoveryPage {
+                                targets: &[SourceTarget {
+                                    id: target_id,
+                                    name: name.clone(),
+                                    version,
+                                    size: Some(f.size),
+                                    directory: false,
+                                    public_metadata: meta,
+                                }],
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap()[0];
+                    if jobs.exclude_if_needed(&claim, target).await.unwrap() {
+                        jobs.complete(&claim).await.unwrap();
+                        return (req, f, None);
+                    }
+                    let stage = format!("{}.part", id());
+                    jobs.pin_publication(&claim, &target.key).await.unwrap();
+                    jobs.start_staging(&claim, &target.key, &stage)
+                        .await
+                        .unwrap();
+                    jobs.progress(&claim, &target.key, &stage, f.size)
+                        .await
+                        .unwrap();
+                    jobs.prepare(&claim, &target.key, Some(f.clone()))
+                        .await
+                        .unwrap();
+                    jobs.sealed(&claim, &target.key, &f.hash, f.size)
+                        .await
+                        .unwrap();
+                    let receipt = publish_job_target(&platform, &claim, &target.key)
+                        .await
+                        .unwrap();
+                    jobs.complete(&claim).await.unwrap();
+                    (req, f, Some(receipt.object.item_id))
+                }
+            };
+
+        // 1. Publish both "original" and "1080p" onto the same Artifact.
+        let (req_orig, file_orig, orig_id) = publish_sub(
+            "t-orig",
+            "v1",
+            "clip.mp4",
+            b"orig-v1-bytes",
+            meta_variant("Clip V1", "original", "clip.mp4"),
+        )
+        .await;
+        let orig_id = orig_id.unwrap();
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req_orig)
+            .await
+            .unwrap();
+        let (req_1080, file_1080, id_1080) = publish_sub(
+            "t-1080",
+            "v1",
+            "clip-1080p.mp4",
+            b"1080p-v1-bytes",
+            meta_variant("Clip V1", "1080p", "clip-1080p.mp4"),
+        )
+        .await;
+        let id_1080 = id_1080.unwrap();
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req_1080)
+            .await
+            .unwrap();
+
+        let work_id = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "post:mv1".into(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let art_id = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let reps = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: art_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                8,
+            )
+            .await
+            .unwrap()
+            .entries;
+        assert_eq!(reps.len(), 2);
+        let binding_1080 = reps
+            .iter()
+            .find(|e| e.item.id == id_1080)
+            .unwrap()
+            .edge
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let binding_orig = reps
+            .iter()
+            .find(|e| e.item.id == orig_id)
+            .unwrap()
+            .edge
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+
+        // 2. Delete ONLY the secondary "1080p" representation (non-last binding).
+        let now = 1_796_227_200_000_i64;
+        let trash_1080 = store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work_id.clone(),
+                        artifact_id: art_id.clone(),
+                        binding_id: binding_1080,
+                        file_id: id_1080,
+                        file: Some(PublicationFile {
+                            hash: file_1080.hash.clone(),
+                            size: file_1080.size,
+                            media_type: file_1080.media_type.clone(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "clip-1080p.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(now),
+            )
+            .await
+            .unwrap();
+        assert!(library.get(art_id.clone()).await.unwrap().summary.alive);
+
+        // 3. Secondary "1080p" IS suppressed by SUBSCRIBED_MEMBER_EXCLUSION.
+        let (_, _, skipped_1080) = publish_sub(
+            "t-1080",
+            "v2",
+            "clip-1080p.mp4",
+            b"1080p-v2-bytes",
+            meta_variant("Clip V2", "1080p", "clip-1080p.mp4"),
+        )
+        .await;
+        assert!(skipped_1080.is_none());
+
+        // 4. Original variant CONTINUES updating cleanly (both while 1080p is RECOVERABLE and after EXPIRED).
+        let (req_orig_v2, file_orig_v2, orig_v2_id) = publish_sub(
+            "t-orig",
+            "v2",
+            "clip.mp4",
+            b"orig-v2-updated-bytes",
+            meta_variant("Clip V2 Updated", "original", "clip.mp4"),
+        )
+        .await;
+        assert_eq!(orig_v2_id.as_deref(), Some(orig_id.as_str()));
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req_orig_v2)
+            .await
+            .unwrap();
+        assert_eq!(
+            library.get(work_id.clone()).await.unwrap().summary.title,
+            "Clip V2 Updated"
+        );
+        assert_eq!(
+            library
+                .get(orig_id.clone())
+                .await
+                .unwrap()
+                .summary
+                .file
+                .as_ref(),
+            Some(&file_orig_v2)
+        );
+
+        // Expire the deleted 1080p entry; original MUST still update while 1080p remains suppressed.
+        let past_expiry = trash_1080.expires_at_ms + 1;
+        store
+            .expire_recently_deleted_at_for_test(past_expiry)
+            .await
+            .unwrap();
+        let (_, _, still_skipped_1080) = publish_sub(
+            "t-1080",
+            "v3",
+            "clip-1080p.mp4",
+            b"1080p-v3-bytes",
+            meta_variant("Clip V3", "1080p", "clip-1080p.mp4"),
+        )
+        .await;
+        assert!(still_skipped_1080.is_none());
+        let (req_orig_v3, file_orig_v3, orig_v3_id) = publish_sub(
+            "t-orig",
+            "v3",
+            "clip.mp4",
+            b"orig-v3-after-expiry-bytes",
+            meta_variant("Clip V3 After Expiry", "original", "clip.mp4"),
+        )
+        .await;
+        assert_eq!(orig_v3_id.as_deref(), Some(orig_id.as_str()));
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req_orig_v3)
+            .await
+            .unwrap();
+        assert_eq!(
+            library.get(work_id.clone()).await.unwrap().summary.title,
+            "Clip V3 After Expiry"
+        );
+        assert_ne!(file_orig.hash, file_orig_v3.hash);
+
+        // 5. Deleting the LAST remaining binding ("original") engages whole-member wildcard suppression,
+        //    suppressing "original", "1080p", AND any new variant ("4k").
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work_id.clone(),
+                        artifact_id: art_id.clone(),
+                        binding_id: binding_orig,
+                        file_id: orig_id,
+                        file: Some(PublicationFile {
+                            hash: file_orig_v3.hash.clone(),
+                            size: file_orig_v3.size,
+                            media_type: file_orig_v3.media_type.clone(),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "clip.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(past_expiry + 10),
+            )
+            .await
+            .unwrap();
+        assert!(!library.get(art_id).await.unwrap().summary.alive);
+        let (_, _, skipped_4k) = publish_sub(
+            "t-4k",
+            "v1",
+            "clip-4k.mp4",
+            b"4k-blocked-bytes",
+            meta_variant("Clip V4", "4k", "clip-4k.mp4"),
+        )
+        .await;
+        assert!(skipped_4k.is_none());
 
         drop((library, jobs, store));
         files.close().await.unwrap();

@@ -287,7 +287,7 @@ impl ManagementStore {
                 return Ok(Err(Keep::OtherReference));
             }
             for edge in edges {
-                if edge.alive || !proof.edges.contains(&edge_digest(edge)?) {
+                if edge.visible || !proof.edges.contains(&edge_digest(edge)?) {
                     return Ok(Err(Keep::OtherReference));
                 }
             }

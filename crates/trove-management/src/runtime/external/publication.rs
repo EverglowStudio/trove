@@ -33,6 +33,16 @@ impl Worker {
         if plan.completed.is_some() {
             return self.store.external_command(input.command_id).await;
         }
+        if let Some(root) = plan.request.expected_root.as_ref() {
+            self.store
+                .reserve_publication_owner(
+                    self.ingest.jobs(),
+                    &plan.request,
+                    plan.owner.as_ref(),
+                    root,
+                )
+                .await?;
+        }
         let key = plan.request.key.clone();
         let mut record = self.ingest.submit(plan.request.clone()).await?;
         if record.request_digest() != plan.request.digest()? {

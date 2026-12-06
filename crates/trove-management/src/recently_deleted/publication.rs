@@ -14,6 +14,7 @@ fn catalog(error: connectrpc::ConnectError) -> Error {
 }
 
 impl ManagementStore {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn project_subscribed_member(
         &self,
         platform: &weft_storage::Store,
@@ -21,29 +22,40 @@ impl ManagementStore {
         provider: &str,
         file: PublishedFile<'_>,
         public: &PublicationMetadata,
+        variant_key: &str,
+        reference: Option<&weft_ingest::jobs::PublicationRef>,
     ) -> Result<()> {
         let space = library.space();
         // A delete or restore that commits after these reads changes this graph version.
         let version = library.state().await.map_err(catalog)?.applied_version;
+        let work_key = public.work_external_id().key().map_err(catalog)?;
         let member = public
             .member_external_id(provider)
             .and_then(|id| id.key())
             .map_err(catalog)?;
-        if ManagementStore::recently_deleted_excludes_publication_in_transaction(
+        if ManagementStore::recently_deleted_excludes_variant_in_transaction(
             &self.connection,
             &space.workspace_id,
             &member,
+            variant_key,
         )
         .await?
         {
             return Ok(());
         }
+        if let Some(reference) = reference {
+            let owner = ownership::LogicalFileOwner {
+                source_provider: provider.to_owned(),
+                work_key: work_key.clone(),
+                member_key: member.clone(),
+                variant_key: variant_key.to_owned(),
+            };
+            self.reserve_file_ownership(&space, Some(reference), file.item_id, &owner)
+                .await?;
+        }
         let retained = entry::Entity::find()
             .filter(entry::Column::Workspace.eq(&space.workspace_id))
-            .filter(
-                entry::Column::SourceWorkKey
-                    .eq(public.work_external_id().key().map_err(catalog)?),
-            )
+            .filter(entry::Column::SourceWorkKey.eq(work_key))
             .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
             .one(&self.connection)
             .await?;
@@ -60,6 +72,15 @@ impl ManagementStore {
             .ok_or(Error::Schema)?
             .work_id;
         let work = library.get(work_id.clone()).await.map_err(catalog)?;
+        if work.summary.alive {
+            // The retained Work is already live (e.g. a sibling artifact or secondary variant
+            // was deleted), so standard projection updates it natively without touching hidden siblings.
+            return library
+                .catalog()
+                .project_metadata_at(provider, file, public, version)
+                .await
+                .map_err(catalog);
+        }
         let planned = library
             .catalog()
             .publication_mutations(provider, file, public, Some(&work))

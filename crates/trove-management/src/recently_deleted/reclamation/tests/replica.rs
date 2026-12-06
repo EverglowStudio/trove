@@ -940,3 +940,307 @@ async fn multi_variant_representation_deletion_suppression_and_replica_reclamati
     replica.close().await;
     server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoted_file_is_reclaimed_on_authority_and_replica_via_durable_promotion_receipt() {
+    use crate::recently_deleted::LocalPromotion;
+    use trove_core::library::{
+        ItemOrderTarget, ItemQuery, ItemQueryScope, Library,
+        catalog::{
+            ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, ExternalId, Record, WORK_ARTIFACT_RELATION,
+            WORK_TYPE,
+            facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, SOURCE_PROVIDER, VARIANT_KEY},
+            projection::{PromotionOutcome, PublicationMetadata},
+            record_mutation,
+        },
+        views::{DirectoryKey, presets::DATE_TYPE_VIEW},
+    };
+    use weft_core::items::ItemRef;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let server_root = root.path().join("server");
+    let replica_root = root.path().join("replica");
+    fs::create_dir_all(&server_root).unwrap();
+    fs::create_dir_all(&replica_root).unwrap();
+    let server_url = format!("sqlite:{}", server_root.join("server.sqlite").display());
+    let replica_url = format!("sqlite:{}", replica_root.join("replica.sqlite").display());
+    let server = Node::open(&server_root, &server_url, true).await;
+    let (authority, listener) = Authority::bind().await;
+    let listener = authority.serve(&server, listener);
+    let node_id = server.owner.identity().to_owned();
+    let route = RouteConfig {
+        scope: peer_scope(),
+        target_node_id: node_id.clone(),
+        lan_pairing_id: authority.pairing().id,
+        cloud: None,
+        cached_lan_origins: Vec::new(),
+    };
+    let replica = Node::open_with_route(&replica_root, &replica_url, true, Some(&route)).await;
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let space = scope.space();
+    let connected =
+        RouteSession::open_fixed_with_item_sync(&replica.owner, route.clone(), authority.pairing())
+            .await
+            .unwrap();
+
+    let library = Library::local(server.owner.clone(), WORKSPACE);
+    library.catalog().initialize().await.unwrap();
+
+    let src_path = root.path().join("promoted.mp4");
+    fs::write(&src_path, b"promoted-local-video-for-reclamation").unwrap();
+    let manifest = server
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&src_path)
+        .await
+        .unwrap();
+    let replica_manifest = replica
+        .owner
+        .files()
+        .unwrap()
+        .import_file(&src_path)
+        .await
+        .unwrap();
+    assert_eq!(manifest, replica_manifest);
+    let item_file = ItemFile {
+        hash: manifest.hash.clone(),
+        size: manifest.size,
+        media_type: "video/mp4".into(),
+    };
+
+    // 1. Seed a local shell (`local Work -> local Artifact -> File`).
+    let seeded = library
+        .apply(
+            id(),
+            None,
+            vec![
+                record_mutation(
+                    "work".into(),
+                    Record {
+                        type_id: WORK_TYPE.into(),
+                        title: "Local Clip".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "trove.local".into(),
+                            value: "local-work:reclaim".into(),
+                        }),
+                        properties: [(SOURCE_PROVIDER.into(), "local".into())].into(),
+                    },
+                )
+                .unwrap(),
+                record_mutation(
+                    "art".into(),
+                    Record {
+                        type_id: ARTIFACT_TYPE.into(),
+                        title: "promoted.mp4".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "trove.local".into(),
+                            value: "local-art:reclaim".into(),
+                        }),
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (MEDIA_KIND.into(), "video".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "promoted.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(item_file.clone()),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work".into()),
+                    child: ItemRef::Temp("art".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "rep".into(),
+                    parent: ItemRef::Temp("art".into()),
+                    child: ItemRef::Temp("file".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "promoted.mp4".into(),
+                    properties: [
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let local_art = seeded.created_items["art"].clone();
+    let file_id = seeded.created_items["file"].clone();
+
+    // 2. Promote local shell into canonical provider (retires local shell, persists durable promotion receipt).
+    let meta_bytes = serde_json::to_vec(&serde_json::json!({
+        "work": { "external_id": { "namespace": "trove.alpha", "value": "post:reclaim" }, "title": "Canonical Reclaim" },
+        "media": { "external_id": { "namespace": "trove.alpha", "value": "media:reclaim" }, "name": "promoted.mp4", "kind": "video" }
+    }))
+    .unwrap();
+    let meta = PublicationMetadata::parse(&meta_bytes).unwrap();
+    let outcome = server
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &local_art,
+            provider: "trove.alpha",
+            metadata: &meta,
+            view: None,
+        })
+        .await
+        .unwrap();
+    let PromotionOutcome::CreatedCanonical {
+        work_id: canon_work,
+        artifact_id: canon_art,
+        ..
+    } = outcome
+    else {
+        panic!("expected CreatedCanonical, got {outcome:?}");
+    };
+    let canon_binding = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: canon_art.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            4,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+
+    let version = library.state().await.unwrap().applied_version;
+    applied(&replica.owner, &scope, &version).await;
+    for platform in [&server.platform, &replica.platform] {
+        platform
+            .item_record_file_fact(
+                &space,
+                &file_id,
+                &LocalFileFact {
+                    hash: item_file.hash.clone(),
+                    size: item_file.size,
+                    status: LocalFileStatus::Ready,
+                    verified_bytes: item_file.size,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    // 3. Delete the promoted canonical member (already past retention) and run reclamation.
+    let del = server
+        .management
+        .store
+        .delete_member(
+            &server.platform,
+            &scope,
+            TrashMemberRequest {
+                workspace_id: WORKSPACE.into(),
+                command_id: id(),
+                member: Some(TrashMember {
+                    work_id: canon_work,
+                    artifact_id: canon_art,
+                    binding_id: canon_binding,
+                    file_id: file_id.clone(),
+                    file: Some(PublicationFile {
+                        hash: item_file.hash.clone(),
+                        size: item_file.size,
+                        media_type: item_file.media_type.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                origin: Some(TrashOrigin {
+                    view_version: 1,
+                    name: "promoted.mp4".into(),
+                    parent_json: serde_json::to_vec(&DirectoryKey {
+                        library: space.clone(),
+                        view: DATE_TYPE_VIEW.into(),
+                        node: "fixture".into(),
+                        groups: Vec::new(),
+                    })
+                    .unwrap(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            || Ok(now_ms()? - RETENTION_MS),
+        )
+        .await
+        .unwrap();
+
+    // Authority reclamation MUST recognize retired local binding via promotion receipt and release CAS!
+    let run = server.trigger().await;
+    server
+        .wait_for(run, |row| row.state == RunState::Succeeded)
+        .await;
+    assert_eq!(server.receipt(&del).await.state, ReclamationState::Released);
+    assert!(!named(server.cas.root(), "objects", &manifest.hash).exists());
+
+    // Replica reclamation MUST also settle and release the promoted File's CAS bytes!
+    let cache = Arc::new(
+        FileCache::open(replica_root.join("promo-cache"), CacheLimits::default()).unwrap(),
+    );
+    let page = server
+        .management
+        .replica_reclamation_page(&scope, WORKSPACE, "")
+        .await
+        .unwrap();
+    let grant = page
+        .grants
+        .iter()
+        .find(|g| g.trash_id == trash_id(&del))
+        .unwrap()
+        .clone();
+    applied(&replica.owner, &scope, &grant.required_version).await;
+    let replica_receipt = replica
+        .management
+        .apply_replica_reclamation(
+            &node_id,
+            WORKSPACE,
+            grant,
+            cache.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replica_receipt.cas.state, ReclamationState::Released);
+    assert!(!named(replica.cas.root(), "objects", &manifest.hash).exists());
+
+    drop(library);
+    connected.close().await.unwrap();
+    listener.close().await;
+    cache.close().await.unwrap();
+    replica.close().await;
+    server.close().await;
+}

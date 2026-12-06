@@ -474,15 +474,34 @@ impl Management {
                 let Some(receipt) = recorded.receipt else {
                     return Ok(PullAdmission::Acknowledge(None));
                 };
-                if let Some(identity) = recorded.source_identity
-                    && ManagementStore::recently_deleted_excludes_publication_in_transaction(
-                        &self.store.connection,
-                        &request.space.workspace_id,
+                if let Some(identity) = recorded.source_identity {
+                    let excluded = match crate::recently_deleted::ownership::parse_target_identity(
                         &identity,
-                    )
-                    .await?
-                {
-                    return Ok(PullAdmission::Acknowledge(Some(receipt)));
+                    ) {
+                        crate::recently_deleted::ownership::ParsedTargetIdentity::Owned {
+                            member_key,
+                            variant_key,
+                            ..
+                        }
+                        | crate::recently_deleted::ownership::ParsedTargetIdentity::LegacyMember {
+                            member_key,
+                            variant_key,
+                        } => {
+                            ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                                &self.store.connection,
+                                &request.space.workspace_id,
+                                &member_key,
+                                &variant_key,
+                            )
+                            .await?
+                        }
+                        crate::recently_deleted::ownership::ParsedTargetIdentity::Unparsed {
+                            ..
+                        } => false,
+                    };
+                    if excluded {
+                        return Ok(PullAdmission::Acknowledge(Some(receipt)));
+                    }
                 }
                 return Ok(PullAdmission::VerifyRecorded(receipt));
             }

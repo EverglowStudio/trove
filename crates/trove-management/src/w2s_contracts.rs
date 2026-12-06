@@ -440,7 +440,7 @@ async fn schema_v17_zero_ddl_check_offline_and_legacy_v17_db_compatibility() {
         .unwrap()
         .unwrap();
     let schema_version: i64 = version_row.try_get("", "schema_version").unwrap();
-    assert_eq!(schema_version, 17);
+    assert_eq!(schema_version, 18);
     let schema_before = sqlite_tables_and_columns(host.platform.connection()).await;
     assert!(schema_before.contains_key("trove_management_record"));
 

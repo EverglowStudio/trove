@@ -159,6 +159,7 @@ pub(crate) struct Candidate {
     member: TrashMember,
     file: ItemFile,
     source_member_key: Option<String>,
+    deleted_variant_key: Option<String>,
 }
 
 impl Candidate {
@@ -177,6 +178,7 @@ impl Candidate {
             file: file(&member).map_err(|_| Error::Schema)?,
             member,
             source_member_key: row.source_member_key.clone(),
+            deleted_variant_key: row.deleted_variant_key.clone(),
         })
     }
 

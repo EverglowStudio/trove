@@ -19,7 +19,7 @@ use trove_core::library::{
     views::{DirectoryKey, ProviderViewSpec, presets::DATE_TYPE_VIEW},
 };
 use trove_management::{
-    LocalPromotion, Management, ManagementStore, api::*, recently_deleted::TrashScope,
+    Error, LocalPromotion, Management, ManagementStore, api::*, recently_deleted::TrashScope,
 };
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
 use weft_host_logging::Logging;
@@ -697,14 +697,52 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
         version_after_create
     );
 
-    // Deleting the promoted canonical member engages Branch 1 suppression on subsequent retry.
+    // Deleting ONLY one variant while the sibling "preview" variant remains live records
+    // variant-scoped suppression (NOT whole-member suppression).
     let primary_binding = reps
-        .into_iter()
+        .iter()
         .find(|entry| entry.item.id == local.file_id)
         .unwrap()
         .edge
+        .as_ref()
         .unwrap()
-        .id;
+        .id
+        .clone();
+    let preview_entry = reps
+        .into_iter()
+        .find(|entry| entry.item.id != local.file_id)
+        .unwrap();
+    trash_member(
+        &fixture,
+        &library,
+        &scope,
+        TrashTarget {
+            work_id: work_id.clone(),
+            artifact_id: artifact_id.clone(),
+            binding_id: primary_binding,
+            file_id: local.file_id,
+            file: &orig,
+            name: "fresh.mp4",
+        },
+    )
+    .await;
+    let still_idempotent = fixture
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &local.artifact_id,
+            provider: PROVIDER,
+            metadata: &meta,
+            view: Some(&view),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        still_idempotent,
+        PromotionOutcome::MergedIntoExisting { .. }
+    ));
+
+    // Deleting the LAST remaining binding ("preview") engages whole-member Branch 1 suppression.
     trash_member(
         &fixture,
         &library,
@@ -712,10 +750,10 @@ async fn promote_local_member_branch2_creates_canonical_preserves_curation_and_i
         TrashTarget {
             work_id,
             artifact_id,
-            binding_id: primary_binding,
-            file_id: local.file_id,
-            file: &orig,
-            name: "fresh.mp4",
+            binding_id: preview_entry.edge.unwrap().id,
+            file_id: preview_entry.item.id,
+            file: &preview,
+            name: "preview-fresh.mp4",
         },
     )
     .await;
@@ -944,6 +982,421 @@ async fn promote_local_member_branch3_merges_dedups_variants_and_aborts_on_confl
             .summary
             .alive
     );
+
+    drop(library);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promote_local_member_rejects_unrecorded_trashed_source_even_when_target_bytes_match() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let fixture = PromotionFixture::open(temp.path()).await;
+    let library = fixture.library();
+    library.catalog().initialize().await.unwrap();
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let view = alpha_view();
+
+    let shared_file = fixture
+        .import_file(temp.path(), "same.mp4", b"same-bytes-independent")
+        .await;
+    let meta = canonical_metadata(
+        PROVIDER,
+        "alpha:post:indep",
+        "alpha:media:indep",
+        "Independent Canonical",
+        "same.mp4",
+    );
+    // Independently publish canonical target AND independently trash a local shell with identical bytes.
+    seed_canonical_publication(&library, &shared_file, "same.mp4", &meta, &view).await;
+    let local = seed_local_shell(
+        &library,
+        "Trashed-Local",
+        "inbox/same.mp4",
+        "original",
+        &shared_file,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let local_binding = children(&library, &local.artifact_id, ARTIFACT_FILE_RELATION).await[0]
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    trash_member(
+        &fixture,
+        &library,
+        &scope,
+        TrashTarget {
+            work_id: local.work_id,
+            artifact_id: local.artifact_id.clone(),
+            binding_id: local_binding,
+            file_id: local.file_id,
+            file: &shared_file,
+            name: "same.mp4",
+        },
+    )
+    .await;
+    assert!(
+        !library
+            .get(local.artifact_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+
+    // Without a durable promotion receipt, promoting a non-live source MUST fail cleanly.
+    let result = fixture
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &local.artifact_id,
+            provider: PROVIDER,
+            metadata: &meta,
+            view: Some(&view),
+        })
+        .await;
+    assert!(matches!(result, Err(Error::Conflict)));
+
+    drop(library);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promote_local_member_blocks_retirement_when_source_has_retained_deleted_binding_or_sibling()
+ {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let fixture = PromotionFixture::open(temp.path()).await;
+    let library = fixture.library();
+    library.catalog().initialize().await.unwrap();
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let view = alpha_view();
+
+    // Case 1: local Artifact has two variants ("original" + "preview") and "preview" is trashed.
+    let f1 = fixture
+        .import_file(temp.path(), "keep.mp4", b"local-keep-bytes")
+        .await;
+    let f2 = fixture
+        .import_file(temp.path(), "trashed-var.mp4", b"local-trashed-var-bytes")
+        .await;
+    let local = seed_local_shell(
+        &library,
+        "MultiVar",
+        "inbox/keep.mp4",
+        "original",
+        &f1,
+        None,
+        None,
+        Some(("preview", &f2)),
+    )
+    .await;
+    let preview_entry = children(&library, &local.artifact_id, ARTIFACT_FILE_RELATION)
+        .await
+        .into_iter()
+        .find(|e| e.item.id != local.file_id)
+        .unwrap();
+    trash_member(
+        &fixture,
+        &library,
+        &scope,
+        TrashTarget {
+            work_id: local.work_id.clone(),
+            artifact_id: local.artifact_id.clone(),
+            binding_id: preview_entry.edge.unwrap().id,
+            file_id: preview_entry.item.id,
+            file: &f2,
+            name: "trashed-var.mp4",
+        },
+    )
+    .await;
+
+    let meta1 = canonical_metadata(
+        PROVIDER,
+        "alpha:post:guard1",
+        "alpha:media:guard1",
+        "Guarded 1",
+        "keep.mp4",
+    );
+    let version_before = library.state().await.unwrap().applied_version;
+    let outcome = fixture
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &local.artifact_id,
+            provider: PROVIDER,
+            metadata: &meta1,
+            view: Some(&view),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PromotionOutcome::Conflict { .. }));
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        version_before
+    );
+    assert!(library.get(local.artifact_id).await.unwrap().summary.alive);
+
+    // Case 2: local Work has 2 sibling Artifacts (art_live + art_trashed) and art_trashed is deleted.
+    let f_live = fixture
+        .import_file(temp.path(), "sib-live.mp4", b"sib-live-bytes")
+        .await;
+    let f_dead = fixture
+        .import_file(temp.path(), "sib-dead.mp4", b"sib-dead-bytes")
+        .await;
+    let sib_shell = seed_local_shell(
+        &library,
+        "SibTag",
+        "inbox/sib-live.mp4",
+        "original",
+        &f_live,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let extra_sib = library
+        .apply(
+            id(),
+            None,
+            vec![
+                record_mutation(
+                    "sib-art".into(),
+                    Record {
+                        type_id: ARTIFACT_TYPE.into(),
+                        title: "sib-dead.mp4".into(),
+                        external_id: Some(ExternalId {
+                            namespace: "trove.local".into(),
+                            value: format!("art:{}", id()),
+                        }),
+                        properties: [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (MEDIA_KIND.into(), "video".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                    },
+                )
+                .unwrap(),
+                ItemMutation::Create {
+                    temp_id: "sib-file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "sib-dead.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(f_dead.clone()),
+                },
+                ItemMutation::Link {
+                    temp_id: "sib-wa".into(),
+                    parent: ItemRef::Id(sib_shell.work_id.clone()),
+                    child: ItemRef::Temp("sib-art".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "sib-rep".into(),
+                    parent: ItemRef::Temp("sib-art".into()),
+                    child: ItemRef::Temp("sib-file".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "sib-dead.mp4".into(),
+                    properties: [
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    trash_member(
+        &fixture,
+        &library,
+        &scope,
+        TrashTarget {
+            work_id: sib_shell.work_id.clone(),
+            artifact_id: extra_sib.created_items["sib-art"].clone(),
+            binding_id: extra_sib.created_edges["sib-rep"].clone(),
+            file_id: extra_sib.created_items["sib-file"].clone(),
+            file: &f_dead,
+            name: "sib-dead.mp4",
+        },
+    )
+    .await;
+
+    let meta2 = canonical_metadata(
+        PROVIDER,
+        "alpha:post:guard2",
+        "alpha:media:guard2",
+        "Guarded 2",
+        "sib-live.mp4",
+    );
+    let version_before2 = library.state().await.unwrap().applied_version;
+    let outcome2 = fixture
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &sib_shell.artifact_id,
+            provider: PROVIDER,
+            metadata: &meta2,
+            view: Some(&view),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome2, PromotionOutcome::Conflict { .. }));
+    assert_eq!(
+        library.state().await.unwrap().applied_version,
+        version_before2
+    );
+    assert!(library.get(sib_shell.work_id).await.unwrap().summary.alive);
+
+    drop(library);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promote_local_member_reuses_retained_canonical_work_uuid_from_recently_deleted() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let fixture = PromotionFixture::open(temp.path()).await;
+    let library = fixture.library();
+    library.catalog().initialize().await.unwrap();
+    let scope = TrashScope::library_owner(WORKSPACE).unwrap();
+    let view = alpha_view();
+
+    // Canonical Work W has Page 1 deleted into recently_deleted (hiding Work W).
+    let page1_file = fixture
+        .import_file(temp.path(), "page1.mp4", b"page-1-deleted-bytes")
+        .await;
+    let page1_meta = canonical_metadata(
+        PROVIDER,
+        "alpha:post:multi",
+        "alpha:media:page1",
+        "Multi Page Work",
+        "page1.mp4",
+    );
+    let (canonical_work_id, page1_art_id, page1_binding, page1_file_id) =
+        seed_canonical_publication(&library, &page1_file, "page1.mp4", &page1_meta, &view).await;
+    let trash_receipt = fixture
+        .management
+        .delete_member(
+            &scope,
+            TrashMemberRequest {
+                workspace_id: WORKSPACE.into(),
+                command_id: id(),
+                member: Some(TrashMember {
+                    work_id: canonical_work_id.clone(),
+                    artifact_id: page1_art_id.clone(),
+                    binding_id: page1_binding,
+                    file_id: page1_file_id,
+                    file: Some(PublicationFile {
+                        hash: page1_file.hash.clone(),
+                        size: page1_file.size,
+                        media_type: page1_file.media_type.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                origin: Some(TrashOrigin {
+                    view_version: 1,
+                    name: "page1.mp4".into(),
+                    parent_json: serde_json::to_vec(&DirectoryKey {
+                        library: library.space(),
+                        view: DATE_TYPE_VIEW.into(),
+                        node: "fixture".into(),
+                        groups: Vec::new(),
+                    })
+                    .unwrap(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !library
+            .get(canonical_work_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+
+    // Promote a local shell representing Page 2 of the SAME canonical Work W.
+    let page2_file = fixture
+        .import_file(temp.path(), "page2.mp4", b"page-2-live-bytes")
+        .await;
+    let local_p2 = seed_local_shell(
+        &library,
+        "Page2Tag",
+        "inbox/page2.mp4",
+        "original",
+        &page2_file,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let page2_meta = canonical_metadata(
+        PROVIDER,
+        "alpha:post:multi",
+        "alpha:media:page2",
+        "Multi Page Work",
+        "page2.mp4",
+    );
+    let promoted = fixture
+        .management
+        .promote_local_member(LocalPromotion {
+            workspace_id: WORKSPACE,
+            source_artifact_id: &local_p2.artifact_id,
+            provider: PROVIDER,
+            metadata: &page2_meta,
+            view: Some(&view),
+        })
+        .await
+        .unwrap();
+    let PromotionOutcome::CreatedCanonical {
+        work_id: promoted_work_id,
+        ..
+    } = promoted
+    else {
+        panic!("expected CreatedCanonical, got {promoted:?}");
+    };
+    // MUST reuse the EXACT canonical Work UUID while keeping Page 1 hidden and restorable!
+    assert_eq!(promoted_work_id, canonical_work_id);
+    assert!(
+        !library
+            .get(page1_art_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    fixture
+        .management
+        .restore_member(
+            &scope,
+            RestoreMemberRequest {
+                command_id: id(),
+                key: trash_receipt.key,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(library.get(page1_art_id).await.unwrap().summary.alive);
 
     drop(library);
     fixture.close().await;

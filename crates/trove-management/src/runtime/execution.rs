@@ -450,6 +450,11 @@ async fn run(
         )
         .await;
     }
+    if let Some(root) = binding.request.expected_root.as_ref() {
+        store
+            .reserve_publication_owner(ingest.jobs(), &binding.request, None, root)
+            .await?;
+    }
     let prepared = Arc::new(Preparation::new(
         store,
         routes,

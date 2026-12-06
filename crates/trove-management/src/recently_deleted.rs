@@ -1,6 +1,7 @@
 //! Authority, recovery deadlines and exact content obligations for Catalog members.
 mod directory;
 mod graph;
+pub(crate) mod ownership;
 mod promotion;
 mod publication;
 pub mod reclamation;
@@ -8,7 +9,7 @@ pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
 
-pub use promotion::LocalPromotion;
+pub use promotion::{LocalPromotion, TransferredBinding};
 
 use crate::{
     Error, Management, ManagementStore, Result,
@@ -250,6 +251,8 @@ fn decode_entry(row: &entry::Model) -> Result<RecentlyDeletedEntry> {
         || entry.display_name.is_some()
         || row.origin.is_some() != (row.state == RECOVERABLE)
         || row.display_name.is_some() != (row.state == RECOVERABLE)
+        || (row.source_variant_key.is_some() && row.source_member_key.is_none())
+        || (row.deleted_variant_key.is_some() != row.source_member_key.is_some())
     {
         return Err(Error::Schema);
     }
@@ -312,14 +315,67 @@ fn subscription_member_key(
     request: &weft_ingest::jobs::SubmitJob,
     source: &weft_ingest::jobs::SourceTarget,
 ) -> weft_ingest::jobs::JobResult<Option<String>> {
-    use trove_core::library::catalog::projection::PublicationMetadata;
-    PublicationMetadata::target_member_external_id(
-        &request.plugin_id,
-        &source.id,
-        &source.public_metadata,
-    )
-    .and_then(|id| id.map(|id| id.key()).transpose())
-    .map_err(|_| weft_ingest::jobs::JobError::Schema)
+    use trove_core::library::catalog::{
+        facts::DEFAULT_VARIANT_KEY, projection::PublicationMetadata,
+    };
+    let target_key = source.key();
+    let (work_key, member_key, variant_key) =
+        if source.public_metadata.is_empty() || request.plugin_id == "weft.local-import" {
+            let dummy = ItemFile {
+                hash: String::new(),
+                size: 0,
+                media_type: String::new(),
+            };
+            let meta = PublicationMetadata::from_file(
+                &request.plugin_id,
+                &source.id,
+                &source.name,
+                &dummy,
+                None,
+            );
+            let work_key = meta
+                .work_external_id()
+                .key()
+                .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+            let member_key = meta
+                .member_external_id(&request.plugin_id)
+                .and_then(|id| id.key())
+                .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+            (work_key, member_key, DEFAULT_VARIANT_KEY.to_owned())
+        } else {
+            match PublicationMetadata::parse(&source.public_metadata) {
+                Ok(meta) => {
+                    let work_key = meta
+                        .work_external_id()
+                        .key()
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+                    let member_key = meta
+                        .member_external_id(&request.plugin_id)
+                        .and_then(|id| id.key())
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema)?;
+                    let variant_key = ownership::target_variant_key(&source.public_metadata);
+                    (work_key, member_key, variant_key)
+                }
+                // Invalid envelopes still guard already-bound publication slots before `SetFile`.
+                Err(_) => {
+                    return ownership::encode_unparsed_target_identity(&target_key)
+                        .map(Some)
+                        .map_err(|_| weft_ingest::jobs::JobError::Schema);
+                }
+            }
+        };
+    ownership::encode_target_identity(&work_key, &member_key, &variant_key, &target_key)
+        .map(Some)
+        .map_err(|_| weft_ingest::jobs::JobError::Schema)
+}
+
+fn map_exclusion_error(error: Error) -> weft_ingest::jobs::JobError {
+    use weft_ingest::jobs::JobError;
+    match error {
+        Error::Database(cause) => JobError::Database(cause),
+        Error::Conflict => JobError::Conflict,
+        _ => JobError::Schema,
+    }
 }
 
 fn subscription_member_excluded<'a>(
@@ -327,18 +383,69 @@ fn subscription_member_excluded<'a>(
     request: &'a weft_ingest::jobs::SubmitJob,
     key: &'a str,
 ) -> futures::future::BoxFuture<'a, weft_ingest::jobs::JobResult<bool>> {
-    use weft_ingest::jobs::JobError;
     Box::pin(async move {
-        ManagementStore::recently_deleted_excludes_publication_in_transaction(
-            tx,
-            &request.space.workspace_id,
-            key,
-        )
-        .await
-        .map_err(|error| match error {
-            Error::Database(cause) => JobError::Database(cause),
-            _ => JobError::Schema,
-        })
+        match ownership::parse_target_identity(key) {
+            ownership::ParsedTargetIdentity::Unparsed { target_key } => {
+                let reference = weft_ingest::jobs::PublicationRef {
+                    namespace: request.key.namespace.clone(),
+                    publication_scope: request.publication_scope.clone(),
+                    target_key,
+                };
+                ManagementStore::ensure_unparsed_slot_unbound_in_transaction(tx, &reference)
+                    .await
+                    .map_err(map_exclusion_error)?;
+                Ok(false)
+            }
+            ownership::ParsedTargetIdentity::Owned {
+                work_key,
+                member_key,
+                variant_key,
+                target_key,
+            } => {
+                if ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                    tx,
+                    &request.space.workspace_id,
+                    &member_key,
+                    &variant_key,
+                )
+                .await
+                .map_err(map_exclusion_error)?
+                {
+                    return Ok(true);
+                }
+                let reference = weft_ingest::jobs::PublicationRef {
+                    namespace: request.key.namespace.clone(),
+                    publication_scope: request.publication_scope.clone(),
+                    target_key,
+                };
+                let owner = ownership::LogicalFileOwner {
+                    source_provider: request.plugin_id.clone(),
+                    work_key,
+                    member_key,
+                    variant_key,
+                };
+                ManagementStore::check_publication_owner_in_transaction(
+                    tx,
+                    &reference,
+                    &request.space.workspace_id,
+                    &owner,
+                )
+                .await
+                .map_err(map_exclusion_error)?;
+                Ok(false)
+            }
+            ownership::ParsedTargetIdentity::LegacyMember {
+                member_key,
+                variant_key,
+            } => ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                tx,
+                &request.space.workspace_id,
+                &member_key,
+                &variant_key,
+            )
+            .await
+            .map_err(map_exclusion_error),
+        }
     })
 }
 
@@ -348,6 +455,13 @@ impl ManagementStore {
     pub async fn expire_recently_deleted(&self) -> Result<u64> {
         let tx = self.begin().await?;
         let result = async { expire(&tx, None, now_ms()?).await }.await;
+        store::finish(tx, result).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn expire_recently_deleted_at_for_test(&self, now: i64) -> Result<u64> {
+        let tx = self.begin().await?;
+        let result = async { expire(&tx, None, now).await }.await;
         store::finish(tx, result).await
     }
 
@@ -368,7 +482,9 @@ impl ManagementStore {
             .is_some())
     }
 
-    /// Stable source member key, independent of the account, version or bytes.
+    /// Whole-member deletion suppression (`source_variant_key IS NULL`), independent of
+    /// account, version, or bytes. Single-variant deletions do not trigger whole-member
+    /// suppression while sibling variants remain live.
     pub async fn recently_deleted_excludes_publication_in_transaction(
         tx: &impl ConnectionTrait,
         workspace: &str,
@@ -379,6 +495,33 @@ impl ManagementStore {
             .column(entry::Column::TrashId)
             .filter(entry::Column::Workspace.eq(workspace))
             .filter(entry::Column::SourceMemberKey.eq(source_member_key))
+            .filter(entry::Column::SourceVariantKey.is_null())
+            .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+            .into_tuple::<String>()
+            .one(tx)
+            .await?
+            .is_some())
+    }
+
+    /// Representation-level deletion suppression: returns true if EITHER the whole
+    /// canonical member (`source_variant_key IS NULL`) OR the specific `variant_key`
+    /// has an active (`RECOVERABLE` or `EXPIRED`) deletion record.
+    pub async fn recently_deleted_excludes_variant_in_transaction(
+        tx: &impl ConnectionTrait,
+        workspace: &str,
+        source_member_key: &str,
+        variant_key: &str,
+    ) -> Result<bool> {
+        Ok(entry::Entity::find()
+            .select_only()
+            .column(entry::Column::TrashId)
+            .filter(entry::Column::Workspace.eq(workspace))
+            .filter(entry::Column::SourceMemberKey.eq(source_member_key))
+            .filter(
+                sea_orm::Condition::any()
+                    .add(entry::Column::SourceVariantKey.is_null())
+                    .add(entry::Column::SourceVariantKey.eq(variant_key)),
+            )
             .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
             .into_tuple::<String>()
             .one(tx)

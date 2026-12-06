@@ -19,7 +19,7 @@ use weft_storage::{
 };
 
 impl ManagementStore {
-    pub(super) async fn delete_member(
+    pub(crate) async fn delete_member(
         &self,
         platform: &Store,
         scope: &TrashScope,
@@ -47,8 +47,10 @@ impl ManagementStore {
             }
             let space = scope.space();
             let graph = Graph::lock(&tx, &space).await?;
-            let artifact = graph.require_member(&member, &version, true).await?;
+            let (artifact, binding) = graph.require_member(&member, &version, true).await?;
             let source_member_key = publication_member_key(&artifact);
+            let deleted_variant_key =
+                source_member_key.map(|_| ownership::edge_variant_key(&binding).to_owned());
             let source_work_key = graph
                 .item(&member.work_id)
                 .await?
@@ -57,9 +59,25 @@ impl ManagementStore {
                 .and_then(|value| value.as_str())
                 .map(str::to_owned);
             let trash_id = uuid::Uuid::now_v7().to_string();
-            let mut mutations = graph.hide_member(&member, &trash_id).await?;
+            let (mut mutations, has_live_sibling_binding) =
+                graph.hide_member(&member, &trash_id).await?;
+            let source_variant_key = if has_live_sibling_binding {
+                deleted_variant_key.clone()
+            } else {
+                None
+            };
             if let Some(key) = source_member_key {
-                mutations.extend(graph.source_mutations(&member, &version, key, true).await?);
+                mutations.extend(
+                    graph
+                        .source_mutations(
+                            &member,
+                            &version,
+                            key,
+                            deleted_variant_key.as_deref(),
+                            true,
+                        )
+                        .await?,
+                );
             }
             let change_head = graph
                 .apply(platform, &trash_id, "delete", &mutations)
@@ -99,6 +117,8 @@ impl ManagementStore {
                 state: Set(RECOVERABLE),
                 file_hash: Set(version.hash),
                 source_member_key: Set(source_member_key.map(str::to_owned)),
+                source_variant_key: Set(source_variant_key),
+                deleted_variant_key: Set(deleted_variant_key),
                 source_work_key: Set(source_work_key),
                 entry: Set(encode(&entry)?),
                 origin: Set(Some(encode(&origin)?)),
@@ -155,12 +175,16 @@ impl ManagementStore {
             let version = file(&member)?;
             let space = scope.space();
             let graph = Graph::lock(&tx, &space).await?;
-            graph.require_member(&member, &version, false).await?;
+            let (_, binding) = graph.require_member(&member, &version, false).await?;
             let mut mutations = graph.show_member(&member, &row.trash_id).await?;
             if let Some(key) = row.source_member_key.as_deref() {
+                let variant = row
+                    .deleted_variant_key
+                    .as_deref()
+                    .or_else(|| Some(ownership::edge_variant_key(&binding)));
                 mutations.extend(
                     graph
-                        .source_mutations(&member, &version, key, false)
+                        .source_mutations(&member, &version, key, variant, false)
                         .await?,
                 );
             }
@@ -229,7 +253,7 @@ impl<'a> Graph<'a> {
         member: &TrashMember,
         version: &ItemFile,
         visible: bool,
-    ) -> Result<Item> {
+    ) -> Result<(Item, ItemEdge)> {
         let work = self.item(&member.work_id).await?;
         let artifact = self.item(&member.artifact_id).await?;
         let file = self.item(&member.file_id).await?;
@@ -261,10 +285,14 @@ impl<'a> Graph<'a> {
         if !owns {
             return Err(Error::Conflict);
         }
-        Ok(artifact)
+        Ok((artifact, binding))
     }
 
-    async fn hide_member(&self, member: &TrashMember, trash_id: &str) -> Result<Vec<ItemMutation>> {
+    async fn hide_member(
+        &self,
+        member: &TrashMember,
+        trash_id: &str,
+    ) -> Result<(Vec<ItemMutation>, bool)> {
         let mut mutations = vec![hide_edge(&member.binding_id, trash_id, true)];
         let mut siblings = Siblings::default();
         for edge in self.edges(&member.work_id, WORK_ARTIFACT_RELATION).await? {
@@ -292,7 +320,7 @@ impl<'a> Graph<'a> {
         if !siblings.file {
             mutations.extend(self.alias_mutations(member, true).await?);
         }
-        Ok(mutations)
+        Ok((mutations, siblings.artifact))
     }
 
     async fn show_member(&self, member: &TrashMember, trash_id: &str) -> Result<Vec<ItemMutation>> {
@@ -326,18 +354,59 @@ impl<'a> Graph<'a> {
         member: &TrashMember,
         file: &ItemFile,
         key: &str,
+        variant_key: Option<&str>,
         hidden: bool,
     ) -> Result<Vec<ItemMutation>> {
-        let aliases = JobStore::managed_source_edges_in_transaction(
+        let mut identities = ManagementStore::source_identities_for_member_in_transaction(
             self.tx,
-            self.space,
-            &member.file_id,
-            file,
+            &self.space.workspace_id,
             key,
-            MAX_ITEM_MUTATIONS as u32,
+            variant_key,
         )
         .await?;
-        if hidden && !aliases.is_empty() && self.other_source_binding(member, key).await? {
+        for transferred in promotion::transferred_bindings_for_target_in_transaction(
+            self.tx,
+            &self.space.workspace_id,
+            &member.artifact_id,
+            &member.file_id,
+            file,
+        )
+        .await?
+        {
+            if let Some(old_key) = transferred.old_source_member_key.as_deref() {
+                identities.extend(
+                    ManagementStore::source_identities_for_member_in_transaction(
+                        self.tx,
+                        &self.space.workspace_id,
+                        old_key,
+                        Some(&transferred.variant_key),
+                    )
+                    .await?,
+                );
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut aliases = Vec::new();
+        for identity in identities {
+            for edge in JobStore::managed_source_edges_in_transaction(
+                self.tx,
+                self.space,
+                &member.file_id,
+                file,
+                &identity,
+                MAX_ITEM_MUTATIONS as u32,
+            )
+            .await?
+            {
+                if seen.insert(edge.id.clone()) {
+                    aliases.push(edge);
+                }
+            }
+        }
+        if hidden
+            && !aliases.is_empty()
+            && self.other_source_binding(member, key, variant_key).await?
+        {
             return Ok(Vec::new());
         }
         Ok(aliases
@@ -346,7 +415,12 @@ impl<'a> Graph<'a> {
             .collect())
     }
 
-    async fn other_source_binding(&self, member: &TrashMember, key: &str) -> Result<bool> {
+    async fn other_source_binding(
+        &self,
+        member: &TrashMember,
+        key: &str,
+        variant_key: Option<&str>,
+    ) -> Result<bool> {
         let mut after = None;
         loop {
             let page = publication_edges_to(
@@ -363,6 +437,8 @@ impl<'a> Graph<'a> {
                 if edge.visible
                     && edge.id != member.binding_id
                     && publication_member_key(&self.item(&edge.parent).await?) == Some(key)
+                    && variant_key
+                        .is_none_or(|variant| ownership::edge_variant_key(edge) == variant)
                 {
                     return Ok(true);
                 }

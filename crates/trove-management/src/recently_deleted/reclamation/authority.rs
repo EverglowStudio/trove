@@ -9,7 +9,7 @@ use weft_storage::{
     Store,
     items::{
         ItemContentKind, LocalFileStatus, MAX_ITEM_MUTATIONS,
-        publication::publication_edges_touching,
+        publication::{publication_edges_touching, publication_item},
     },
 };
 
@@ -124,6 +124,7 @@ impl ManagementStore {
         // Every known File must still denote the exact version covered by one
         // or more expired bindings. An unrelated tombstone is still a reference.
         let mut authorized = Vec::new();
+        let mut transferred_source_keys: BTreeSet<(ItemSpaceKey, String, String)> = BTreeSet::new();
         for reference in &items.items {
             let recognized: Vec<_> = members
                 .iter()
@@ -151,18 +152,69 @@ impl ManagementStore {
                 Err(ItemError::Capacity) => return Ok(Proof::Retain(Keep::CoverageUnknown)),
                 Err(error) => return Err(item_error(error)),
             };
+            let mut transferred = Vec::new();
+            for member in &recognized {
+                let bindings =
+                    super::super::promotion::transferred_bindings_for_target_in_transaction(
+                        tx,
+                        &reference.space.workspace_id,
+                        &member.member.artifact_id,
+                        &member.member.file_id,
+                        &member.file,
+                    )
+                    .await?;
+                for binding in bindings {
+                    if binding
+                        .target_binding_id
+                        .as_deref()
+                        .is_none_or(|id| id == member.member.binding_id)
+                    {
+                        if let Some(old_key) = binding.old_source_member_key.as_ref() {
+                            transferred_source_keys.insert((
+                                reference.space.clone(),
+                                member.member.file_id.clone(),
+                                old_key.clone(),
+                            ));
+                        }
+                        transferred.push(binding);
+                    }
+                }
+            }
             let mut source_edges = BTreeSet::new();
-            let source_keys: BTreeSet<_> = recognized
-                .iter()
-                .filter_map(|member| member.source_member_key.as_deref())
-                .collect();
-            for key in source_keys {
+            let mut source_identities = BTreeSet::new();
+            for member in &recognized {
+                if let Some(key) = member.source_member_key.as_deref() {
+                    source_identities.extend(
+                        ManagementStore::source_identities_for_member_in_transaction(
+                            tx,
+                            &reference.space.workspace_id,
+                            key,
+                            member.deleted_variant_key.as_deref(),
+                        )
+                        .await?,
+                    );
+                }
+            }
+            for binding in &transferred {
+                if let Some(old_key) = binding.old_source_member_key.as_deref() {
+                    source_identities.extend(
+                        ManagementStore::source_identities_for_member_in_transaction(
+                            tx,
+                            &reference.space.workspace_id,
+                            old_key,
+                            Some(&binding.variant_key),
+                        )
+                        .await?,
+                    );
+                }
+            }
+            for key in source_identities {
                 match JobStore::managed_source_edges_in_transaction(
                     tx,
                     &reference.space,
                     &reference.item.summary.id,
                     &recognized[0].file,
-                    key,
+                    &key,
                     MAX_ITEM_MUTATIONS as u32,
                 )
                 .await
@@ -172,8 +224,9 @@ impl ManagementStore {
                     Err(error) => return Err(error.into()),
                 }
             }
+            let mut dead_parents = std::collections::BTreeMap::new();
             for edge in &edges {
-                let known_hidden = !edge.alive
+                let mut known_hidden = !edge.alive
                     && (source_edges.contains(&edge.id)
                         || recognized.iter().any(|member| {
                             edge.child == member.member.file_id
@@ -183,6 +236,33 @@ impl ManagementStore {
                                     || (edge.relation == WORK_FILE_RELATION
                                         && edge.parent == member.member.work_id))
                         }));
+                if !known_hidden && !edge.visible {
+                    // Promoted Files carry retired local shell edges whose parent Artifact/Work
+                    // was deleted during promotion. Authorize only exact bindings recorded on
+                    // a durable promotion receipt when the retired parent is non-alive.
+                    let matches_transferred = transferred.iter().any(|binding| {
+                        edge.child == binding.file_id
+                            && ((edge.relation == ARTIFACT_FILE_RELATION
+                                && edge.parent == binding.old_artifact_id
+                                && edge.id == binding.old_binding_id)
+                                || (edge.relation == WORK_FILE_RELATION
+                                    && binding.old_work_id.as_deref()
+                                        == Some(edge.parent.as_str())))
+                    });
+                    if matches_transferred {
+                        let parent_dead = if let Some(&dead) = dead_parents.get(&edge.parent) {
+                            dead
+                        } else {
+                            let dead = publication_item(tx, &reference.space, &edge.parent)
+                                .await
+                                .map_err(item_error)?
+                                .is_some_and(|item| !item.summary.alive);
+                            dead_parents.insert(edge.parent.clone(), dead);
+                            dead
+                        };
+                        known_hidden = !edge.alive || parent_dead;
+                    }
+                }
                 if !known_hidden {
                     return Ok(Proof::Retain(Keep::OtherReference));
                 }
@@ -291,9 +371,14 @@ impl ManagementStore {
                     member.space == target.space
                         && member.member.file_id == object.item_id
                         && object.file.as_ref() == Some(&member.file)
-                        && key
-                            .as_ref()
-                            .is_some_and(|key| member.source_member_key.as_ref() == Some(key))
+                        && key.as_ref().is_some_and(|key| {
+                            member.source_member_key.as_ref() == Some(key)
+                                || transferred_source_keys.contains(&(
+                                    target.space.clone(),
+                                    object.item_id.clone(),
+                                    key.clone(),
+                                ))
+                        })
                 })
             {
                 return Ok(Proof::Retain(Keep::OtherReference));
