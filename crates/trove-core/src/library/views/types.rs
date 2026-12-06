@@ -123,6 +123,9 @@ pub struct Branch {
     /// Narrow date owners before reduction without changing publication's owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub date_sources: Vec<weft_core::items::ItemGroupConstraint>,
+    /// When `true`, apply only `self.predicate` without negating earlier branches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent: bool,
     pub next: Node,
 }
 
@@ -164,6 +167,10 @@ pub struct RepresentationPolicy {
     pub artifacts: String,
     pub files: String,
     pub order: Vec<ItemQueryOrder>,
+    /// Optional predicate narrowing the `Work -> Artifact` step (e.g. restricting
+    /// a `SourceTree` fallback arm to unlocated sibling Artifacts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_predicate: Option<ItemPredicate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1061,3 +1061,665 @@ async fn location_tree_pagination_fixture() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn source_tree_mixed_work_keeps_unlocated_sibling_without_duplicating_located_artifact() {
+    boxed_fixture(source_tree_mixed_work_fixture).await;
+}
+
+async fn source_tree_mixed_work_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!(
+        "sqlite:{}",
+        temp.path().join("mixed-source-tree.db").display()
+    );
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "mixed-source-tree");
+    initialize(&library).await;
+
+    let mut work_props = ItemProperties::new();
+    work_props.insert(SOURCE_PROVIDER.into(), serde_json::json!("local"));
+
+    let seed = library
+        .apply(
+            "seed-mixed-work".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "file-loc".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "located.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: "11".repeat(32),
+                        size: 100,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "file-unloc".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "unlocated.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: "22".repeat(32),
+                        size: 200,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+                item(
+                    "Mixed Work",
+                    work_props.clone(),
+                    vec![WORK_TYPE.into()],
+                    "w-mixed",
+                ),
+                item(
+                    "Located Only Work",
+                    work_props.clone(),
+                    vec![WORK_TYPE.into()],
+                    "w-only-loc",
+                ),
+                item(
+                    "Art Located",
+                    work_props.clone(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "a-loc",
+                ),
+                item(
+                    "Art Unlocated",
+                    work_props.clone(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "a-unloc",
+                ),
+                item(
+                    "Art Pure Loc",
+                    work_props.clone(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "a-pure",
+                ),
+                item(
+                    "located.mp4",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+                        (SOURCE_PARENT_DIR.into(), serde_json::json!("nested")),
+                        (
+                            SOURCE_REL_PATH.into(),
+                            serde_json::json!("nested/located.mp4"),
+                        ),
+                    ]
+                    .into(),
+                    vec![SOURCE_LOCATION_TYPE.into()],
+                    "l-mixed",
+                ),
+                item(
+                    "pure.mp4",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("local")),
+                        (SOURCE_PARENT_DIR.into(), serde_json::json!("nested")),
+                        (SOURCE_REL_PATH.into(), serde_json::json!("nested/pure.mp4")),
+                    ]
+                    .into(),
+                    vec![SOURCE_LOCATION_TYPE.into()],
+                    "l-pure",
+                ),
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+
+    let make_rep = |orig_name: &str| {
+        let mut props = fact_properties(&Facts {
+            media: Some(MediaFacts {
+                kind: MediaKind::Video,
+                mime: Some("video/mp4".into()),
+                role: MediaRole::Primary,
+                display_unit_ref: None,
+                page_ordinal: None,
+            }),
+            presentation: Some(PresentationFacts {
+                original_name: Some(orig_name.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        props.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+        props.insert(IS_PREFERRED.into(), serde_json::json!(true));
+        props
+    };
+
+    library
+        .apply(
+            "link-mixed-work".into(),
+            None,
+            vec![
+                link(
+                    "m1",
+                    &seed["w-mixed"],
+                    &seed["a-loc"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "m2",
+                    &seed["w-mixed"],
+                    &seed["a-unloc"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "m3",
+                    &seed["a-loc"],
+                    &seed["file-loc"],
+                    presets::FILE_RELATION,
+                    make_rep("located.mp4"),
+                ),
+                link(
+                    "m4",
+                    &seed["a-unloc"],
+                    &seed["file-unloc"],
+                    presets::FILE_RELATION,
+                    make_rep("unlocated.mp4"),
+                ),
+                link(
+                    "m5",
+                    &seed["a-loc"],
+                    &seed["l-mixed"],
+                    LOCATED_AT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "p1",
+                    &seed["w-only-loc"],
+                    &seed["a-pure"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "p2",
+                    &seed["a-pure"],
+                    &seed["file-loc"],
+                    presets::FILE_RELATION,
+                    make_rep("pure.mp4"),
+                ),
+                link(
+                    "p3",
+                    &seed["a-pure"],
+                    &seed["l-pure"],
+                    LOCATED_AT_RELATION,
+                    ItemProperties::new(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let views = library.views().unwrap();
+    let plan = views
+        .open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        })
+        .await
+        .unwrap();
+    let roots = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let local = directory(roots.entries.iter().find(|r| r.name == "local").unwrap());
+    let local_entries = page(&views, &plan, local.clone(), String::new(), 128)
+        .await
+        .entries;
+    let local_names: Vec<_> = local_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        local_names,
+        vec!["nested", "unknown-date Mixed Work"],
+        "located-only Work must not appear in works fallback, while mixed Work stays visible"
+    );
+
+    // LocationTree contains both located files.
+    let nested = directory(local_entries.iter().find(|e| e.name == "nested").unwrap());
+    let nested_entries = page(&views, &plan, nested, String::new(), 128)
+        .await
+        .entries;
+    let nested_names: Vec<_> = nested_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(nested_names, vec!["located.mp4", "pure.mp4"]);
+
+    // Mixed Work folder ONLY contains the unlocated sibling artifact (never duplicating located.mp4!).
+    let mixed_dir = directory(
+        local_entries
+            .iter()
+            .find(|e| e.name == "unknown-date Mixed Work")
+            .unwrap(),
+    );
+    let mixed_files = page(&views, &plan, mixed_dir, String::new(), 128)
+        .await
+        .entries;
+    let mixed_file_names: Vec<_> = mixed_files.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(mixed_file_names, vec!["unlocated.mp4"]);
+
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_file_leaf_cold_lookup_handles_uppercase_extension_and_surrounding_whitespace() {
+    boxed_fixture(work_file_leaf_lookup_fixture).await;
+}
+
+async fn work_file_leaf_lookup_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("work-file-leaf.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "work-file-leaf");
+    initialize(&library).await;
+
+    let provider = presets::ProviderViewSpec {
+        id: "tube".into(),
+        label: "Tube".into(),
+        short_code: Some("tb".into()),
+        layout: presets::NativeViewLayout::CreatorFlat,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    };
+
+    let seed = library
+        .apply(
+            "seed-wfl".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "raw.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: "33".repeat(32),
+                        size: 512,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+                item(
+                    "Creator One",
+                    [(SOURCE_PROVIDER.into(), serde_json::json!("tube"))].into(),
+                    vec![AUTHOR_TYPE.into(), PUBLIC_IDENTITY_TYPE.into()],
+                    "author",
+                ),
+                item(
+                    "  Clip.MP4  ",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("tube")),
+                        (MEDIA_KIND.into(), serde_json::json!("video")),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "work",
+                ),
+                item(
+                    "Art",
+                    [(SOURCE_PROVIDER.into(), serde_json::json!("tube"))].into(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "art",
+                ),
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+
+    let mut rep = fact_properties(&Facts {
+        media: Some(MediaFacts {
+            kind: MediaKind::Video,
+            mime: Some("video/mp4".into()),
+            role: MediaRole::Primary,
+            display_unit_ref: None,
+            page_ordinal: None,
+        }),
+        presentation: Some(PresentationFacts {
+            original_name: Some("raw.mp4".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    rep.insert(VARIANT_KEY.into(), serde_json::json!("original"));
+    rep.insert(IS_PREFERRED.into(), serde_json::json!(true));
+    let mut authored = ItemProperties::new();
+    authored.insert(ROLE_PROPERTY.into(), serde_json::json!("creator"));
+    library
+        .apply(
+            "link-wfl".into(),
+            None,
+            vec![
+                link(
+                    "au",
+                    &seed["author"],
+                    &seed["work"],
+                    AUTHORED_RELATION,
+                    authored,
+                ),
+                link(
+                    "wa",
+                    &seed["work"],
+                    &seed["art"],
+                    presets::ARTIFACT_RELATION,
+                    ItemProperties::new(),
+                ),
+                link(
+                    "af",
+                    &seed["art"],
+                    &seed["file"],
+                    presets::FILE_RELATION,
+                    rep,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let views = library
+        .views_with_providers(std::slice::from_ref(&provider))
+        .unwrap();
+    let plan = views
+        .open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        })
+        .await
+        .unwrap();
+    let roots = page(&views, &plan, plan.root.clone(), String::new(), 128).await;
+    let tube_dir = directory(roots.entries.iter().find(|e| e.name == "Tube").unwrap());
+    let creator_dir = directory(&readable::lookup(&views, &plan, tube_dir, "Creator One").await);
+
+    // Cold lookup resolves "  Clip.MP4  " rendered via `[Publication, WorkFileLeaf]`
+    // as "unknown-date Clip.mp4" without listing the directory first!
+    let found = readable::lookup(&views, &plan, creator_dir.clone(), "unknown-date Clip.mp4").await;
+    assert_eq!(found.name, "unknown-date Clip.mp4");
+    let listed = page(&views, &plan, creator_dir, String::new(), 128)
+        .await
+        .entries;
+    assert_eq!(listed, vec![found]);
+
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_id_native_view_emits_batched_group_mtimes_and_retained_partitions_keep_colliding_labels_and_undated_days()
+ {
+    boxed_fixture(custom_native_mtimes_and_partitions_fixture).await;
+}
+
+async fn custom_native_mtimes_and_partitions_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("custom-mtimes.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "custom-mtimes");
+    initialize(&library).await;
+
+    // Registered provider "alpha" has label "Shared", colliding with unregistered provider "Shared".
+    let alpha = presets::ProviderViewSpec {
+        id: "alpha".into(),
+        label: "Shared".into(),
+        short_code: Some("al".into()),
+        layout: presets::NativeViewLayout::CreatorWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    };
+
+    let day_early_ms = chrono::DateTime::parse_from_rfc3339("2026-05-01T10:00:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let day_late_ms = chrono::DateTime::parse_from_rfc3339("2026-06-15T14:30:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let expected_late_mtime =
+        trove_core::library::views::date_layout::calendar_mtime_ns(DateGroupKey::Day {
+            year: 2026,
+            month: 6,
+            day: 15,
+        })
+        .unwrap();
+    let expected_early_mtime =
+        trove_core::library::views::date_layout::calendar_mtime_ns(DateGroupKey::Day {
+            year: 2026,
+            month: 5,
+            day: 1,
+        })
+        .unwrap();
+
+    let seed = library
+        .apply(
+            "seed-custom-mtimes".into(),
+            None,
+            vec![
+                item(
+                    "Creator A",
+                    [(SOURCE_PROVIDER.into(), serde_json::json!("alpha"))].into(),
+                    vec![AUTHOR_TYPE.into(), PUBLIC_IDENTITY_TYPE.into()],
+                    "author-a",
+                ),
+                item(
+                    "Work Early",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("alpha")),
+                        (
+                            TimeField::Published.property().into(),
+                            serde_json::json!(day_early_ms),
+                        ),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-early",
+                ),
+                item(
+                    "Work Late",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("alpha")),
+                        (
+                            TimeField::Published.property().into(),
+                            serde_json::json!(day_late_ms),
+                        ),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-late",
+                ),
+                item(
+                    "Work Unregistered Shared",
+                    [
+                        (SOURCE_PROVIDER.into(), serde_json::json!("Shared")),
+                        (
+                            TimeField::Published.property().into(),
+                            serde_json::json!(day_early_ms),
+                        ),
+                    ]
+                    .into(),
+                    vec![WORK_TYPE.into()],
+                    "w-unreg",
+                ),
+                // Undated Artifact for retained_import_day_partitions regression (#22).
+                item(
+                    "Undated Art",
+                    [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
+                    vec![ARTIFACT_TYPE.into()],
+                    "art-undated",
+                ),
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+
+    let mut authored = ItemProperties::new();
+    authored.insert(ROLE_PROPERTY.into(), serde_json::json!("creator"));
+    library
+        .apply(
+            "link-custom-mtimes".into(),
+            None,
+            vec![
+                link(
+                    "au1",
+                    &seed["author-a"],
+                    &seed["w-early"],
+                    AUTHORED_RELATION,
+                    authored.clone(),
+                ),
+                link(
+                    "au2",
+                    &seed["author-a"],
+                    &seed["w-late"],
+                    AUTHORED_RELATION,
+                    authored,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // 1. Custom-ID saved native view still emits batched semantic mtimes for BOTH relation
+    //    groups (creators) AND property groups (unknown providers) (#24, #25).
+    let mut custom_def = presets::native_with_providers(std::slice::from_ref(&alpha));
+    custom_def.identity.id = "custom:native-clone".into();
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&custom_def.query)
+        .unwrap();
+    let saved_id = saved
+        .create(
+            "custom-native".into(),
+            None,
+            custom_def.clone(),
+            matching,
+            false,
+        )
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+    let custom_plan = saved.open(saved_id.clone()).await.unwrap();
+    let custom_roots = saved
+        .page(
+            saved_id.clone(),
+            ViewPageRequest {
+                view: custom_plan.definition.identity.clone(),
+                directory: custom_plan.root.clone(),
+                generation: Some(custom_plan.generation.clone()),
+                after: String::new(),
+                limit: 128,
+            },
+        )
+        .await
+        .unwrap()
+        .entries;
+
+    // Verify unknown provider "Shared" got exact semantic mtime via Tier 1B property batching!
+    let shared_entries: Vec<_> = custom_roots
+        .iter()
+        .filter(|entry| entry.name.starts_with("Shared"))
+        .collect();
+    assert_eq!(
+        shared_entries.len(),
+        2,
+        "both registered alpha (label=Shared) and unregistered Shared must appear, got {shared_entries:?}"
+    );
+    let alpha_entry = shared_entries
+        .iter()
+        .find(|entry| matches!(&entry.identity, EntryIdentity::Directory { key } if key.groups.iter().any(|g| matches!(&g.value, GroupValue::Branch { id } if id == "alpha"))))
+        .expect("registered alpha partition missing");
+    let unreg_entry = shared_entries
+        .iter()
+        .find(|entry| matches!(&entry.identity, EntryIdentity::Directory { key } if key.groups.iter().any(|g| matches!(&g.value, GroupValue::Scalar { value: ItemScalar::String(v) } if v == "Shared"))))
+        .expect("unregistered Shared partition missing");
+    assert_eq!(
+        unreg_entry.mtime_ns,
+        Some(expected_early_mtime),
+        "unknown provider in custom-ID native view must emit semantic mtime via property batching"
+    );
+
+    // Verify creator directory under alpha got exact latest semantic mtime (2026-06-15) via Tier 1A relation batching!
+    let alpha_dir = directory(alpha_entry);
+    let creators = saved
+        .page(
+            saved_id,
+            ViewPageRequest {
+                view: custom_plan.definition.identity.clone(),
+                directory: alpha_dir,
+                generation: Some(custom_plan.generation.clone()),
+                after: String::new(),
+                limit: 128,
+            },
+        )
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(creators.len(), 1);
+    assert_eq!(creators[0].name, "Creator A");
+    assert_eq!(
+        creators[0].mtime_ns,
+        Some(expected_late_mtime),
+        "creator relation group in custom-ID native view must emit latest semantic mtime via relation batching"
+    );
+
+    // 2. retained_native_partitions preserves BOTH colliding DirectoryKeys (registered alpha + unregistered Shared) (#21).
+    let views = library
+        .views_with_providers(std::slice::from_ref(&alpha))
+        .unwrap();
+    let native_plan = views
+        .open(&ViewRef {
+            id: presets::NATIVE_VIEW.into(),
+            version: 1,
+        })
+        .await
+        .unwrap();
+    let partitions = native_plan
+        .retained_native_partitions(&[
+            ItemProperties::from([(SOURCE_PROVIDER.into(), serde_json::json!("alpha"))]),
+            ItemProperties::from([(SOURCE_PROVIDER.into(), serde_json::json!("Shared"))]),
+        ])
+        .expect("retained_native_partitions must succeed");
+    assert_eq!(
+        partitions.root_entries.len(),
+        2,
+        "colliding registered/unregistered provider labels must both be retained"
+    );
+    assert_eq!(partitions.subtrees.len(), 2);
+
+    // 3. retained_import_day_partitions returns unknown-date for undated Artifacts (#22).
+    let date_views = library.views().unwrap();
+    let date_plan = date_views
+        .open(&ViewRef {
+            id: presets::DATE_TYPE_VIEW.into(),
+            version: presets::DATE_TYPE_VIEW_VERSION,
+        })
+        .await
+        .unwrap();
+    let undated_item = library.get(seed["art-undated"].clone()).await.unwrap();
+    let undated_partitions = date_plan
+        .retained_import_day_partitions(&[undated_item.properties])
+        .expect("undated artifact must retain unknown-date partition");
+    assert_eq!(undated_partitions.days.len(), 1);
+    assert_eq!(undated_partitions.days[0].name, "unknown-date");
+    assert_eq!(undated_partitions.days[0].mtime_ns, None);
+    assert_eq!(
+        undated_partitions.subtrees.len(),
+        2,
+        "undated artifact without media_kind must retain both video and other subtrees under unknown-date"
+    );
+
+    drop(date_views);
+    drop(views);
+    drop(library);
+    owner.close().await.unwrap();
+}

@@ -86,9 +86,7 @@ impl ViewPlan {
         let mut days = BTreeMap::new();
         let mut subtrees = BTreeMap::new();
         for properties in members {
-            let Some(key) = date_layout::retained_import_day(properties)? else {
-                continue;
-            };
+            let key = date_layout::retained_import_day(properties)?;
             let label = read::calendar_name(key);
             let mtime_ns = date_layout::calendar_mtime_ns(key);
             let day = plan::child_key(&self.root, calendar, GroupValue::Date { key }, next);
@@ -207,9 +205,13 @@ impl ViewPlan {
                     },
                     &branch.next,
                 );
-                subtrees.entry(label.clone()).or_insert_with(|| key.clone());
+                let dir_id = serde_json::to_string(&key).ok()?;
+                let map_key = (label.clone(), dir_id);
+                subtrees
+                    .entry(map_key.clone())
+                    .or_insert_with(|| key.clone());
                 root_entries
-                    .entry(label.clone())
+                    .entry(map_key)
                     .or_insert_with(|| directory_entry(key, label));
             } else {
                 let (value, label) = match provider {
@@ -223,9 +225,13 @@ impl ViewPlan {
                 };
                 let key =
                     plan::child_key(&unreg_parent, &unregistered_arm.next, value, unknown_next);
-                subtrees.entry(label.clone()).or_insert_with(|| key.clone());
+                let dir_id = serde_json::to_string(&key).ok()?;
+                let map_key = (label.clone(), dir_id);
+                subtrees
+                    .entry(map_key.clone())
+                    .or_insert_with(|| key.clone());
                 root_entries
-                    .entry(label.clone())
+                    .entry(map_key)
                     .or_insert_with(|| directory_entry(key, label));
             }
         }
@@ -425,27 +431,45 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let mut partitions = plan
             .retained_native_partitions(&all_properties)
             .ok_or_else(|| plan::invalid("unable to resolve native partitions"))?;
-        // Ensure unknown provider entries carry the same latest-member mtime as page/lookup.
-        let (_, root_selection) = self.resolve(&plan, &plan.root).await?;
-        for entry in &mut partitions.root_entries {
-            if let EntryIdentity::Directory { key } = &entry.identity
-                && let Some(GroupBinding {
-                    value: group_val @ (GroupValue::Scalar { .. } | GroupValue::Missing),
-                    ..
-                }) = key.groups.last()
-            {
-                let mtimes = self
-                    .reader
-                    .group_latest_mtimes(
-                        &root_selection,
-                        &Grouping::Property {
-                            source: DateSourceSelector::Unit,
-                            path: vec![SOURCE_PROVIDER.into()],
-                        },
-                        std::slice::from_ref(group_val),
-                    )
-                    .await?;
-                if let Ok(id) = serde_json::to_string(group_val) {
+        // Ensure unknown provider entries carry the same latest-member mtime as page/lookup
+        // using a single batched group_latest_mtimes call.
+        let unknown_values: Vec<GroupValue> = partitions
+            .root_entries
+            .iter()
+            .filter_map(|entry| {
+                let EntryIdentity::Directory { key } = &entry.identity else {
+                    return None;
+                };
+                match key.groups.last() {
+                    Some(GroupBinding {
+                        value: group_val @ (GroupValue::Scalar { .. } | GroupValue::Missing),
+                        ..
+                    }) => Some(group_val.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+        if !unknown_values.is_empty() {
+            let (_, root_selection) = self.resolve(&plan, &plan.root).await?;
+            let mtimes = self
+                .reader
+                .group_latest_mtimes(
+                    &root_selection,
+                    &Grouping::Property {
+                        source: DateSourceSelector::Unit,
+                        path: vec![SOURCE_PROVIDER.into()],
+                    },
+                    &unknown_values,
+                )
+                .await?;
+            for entry in &mut partitions.root_entries {
+                if let EntryIdentity::Directory { key } = &entry.identity
+                    && let Some(GroupBinding {
+                        value: group_val @ (GroupValue::Scalar { .. } | GroupValue::Missing),
+                        ..
+                    }) = key.groups.last()
+                    && let Ok(id) = serde_json::to_string(group_val)
+                {
                     entry.mtime_ns = mtimes.get(&id).copied();
                 }
             }
@@ -1518,7 +1542,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             (BTreeMap::new(), BTreeMap::new())
         };
-        let group_mtimes = if plan.definition.identity.id == presets::NATIVE_VIEW
+        let group_mtimes = if uses_semantic_group_mtimes(plan)
             && matches!(key, Grouping::Relation { .. } | Grouping::Property { .. })
             && !rows.is_empty()
         {
@@ -2186,8 +2210,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
 }
 
 /// First matching branch wins, even when caller predicates overlap.
+fn uses_semantic_group_mtimes(plan: &ViewPlan) -> bool {
+    !date_names::enabled(plan)
+        && plan.definition.unit == DateUnitSelector::Identity
+        && !plan.definition.dates.fields.is_empty()
+}
+
 fn branch_predicate(branches: &[Branch], index: usize) -> ItemPredicate {
     let mut predicate = branches[index].predicate.clone();
+    if branches[index].independent {
+        return predicate;
+    }
     // Apply De Morgan (`Not(b0) AND Not(b1) ...`) instead of `Not(Or(b0, b1, ...))`
     // so prior-branch exclusions flatten into the top-level `And` without adding
     // an extra predicate nesting level.

@@ -2,9 +2,9 @@ use super::*;
 use crate::library::catalog::facts::{DEFAULT_VARIANT_KEY, SOURCE_PROVIDER};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
-/// Maximum entries materialized in a single code-narrowed slice during `date-type`
-/// cold lookup or partial-page collision resolution.
-const DATE_SLICE_LIMIT: usize = 4096;
+/// Safety cap on identical colliding siblings sharing the exact same rendered
+/// base name inside one directory (unrelated siblings stream unboundedly).
+const MAX_IDENTICAL_BASE_COLLISIONS: usize = 65_536;
 
 /// Deterministic collision ordering key for `date-type` siblings:
 /// `(first_import_ms ASC, artifact_id ASC, variant_key ASC, identity ASC)`.
@@ -200,11 +200,41 @@ fn numbered(base: &str, number: u32, is_dir: bool) -> Result<String, ConnectErro
     ))
 }
 
-/// Extract `{code}` from `{code}.{scope} ...` when the name starts with a valid
-/// provider code prefix followed by `.`.
-fn extract_code_prefix(name: &str) -> Option<&str> {
-    let (code, _) = name.split_once('.')?;
-    if code.is_empty()
+/// Extract `{code}` from `{code}.{scope} ...` when the prefix unambiguously
+/// identifies a provider code. Matches the longest configured code first and
+/// refuses to split blindly at the first `.` when multiple dots make the code
+/// vs scope boundary ambiguous (e.g. unregistered dotted provider IDs).
+fn extract_code_prefix<'a>(
+    name: &'a str,
+    providers: &[presets::ProviderViewSpec],
+) -> Option<&'a str> {
+    let head = name.split([' ', '[']).next().unwrap_or(name);
+    let mut best_known: Option<usize> = None;
+    for candidate in ["lc", "unknown-source"].into_iter().chain(
+        providers
+            .iter()
+            .map(|spec| names::date_code_for_provider(Some(&spec.id), providers)),
+    ) {
+        if !candidate.is_empty()
+            && head.starts_with(candidate)
+            && head.as_bytes().get(candidate.len()) == Some(&b'.')
+            && best_known.is_none_or(|len| candidate.len() > len)
+        {
+            best_known = Some(candidate.len());
+        }
+    }
+    if let Some(len) = best_known {
+        let rest = &head[len + 1..];
+        if !rest.contains('.') {
+            return Some(&name[..len]);
+        }
+        // Additional dots in `head` could belong to an unregistered dotted
+        // provider sharing this prefix; avoid over-narrowing.
+        return None;
+    }
+    let (code, rest) = head.split_once('.')?;
+    if rest.contains('.')
+        || code.is_empty()
         || code.len() > 64
         || !code
             .bytes()
@@ -212,7 +242,95 @@ fn extract_code_prefix(name: &str) -> Option<&str> {
     {
         return None;
     }
-    Some(code)
+    Some(&name[..code.len()])
+}
+
+/// If `name` carries a canonical collision ordinal ` (N)` (`N >= 2`) immediately
+/// before its extension, return `(stem_prefix, extension, N)`.
+fn strip_collision_ordinal(name: &str, is_dir: bool) -> Option<(&str, &str, u32)> {
+    let (stem, extension) = split_date_extension(name, is_dir);
+    let inner = stem.strip_suffix(')')?;
+    let (prefix, digits) = inner.rsplit_once(" (")?;
+    if prefix.is_empty()
+        || digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let number: u32 = digits.parse().ok()?;
+    (number >= 2).then_some((prefix, extension, number))
+}
+
+fn normalized_literal(item: &ExecutedEntry) -> String {
+    if item.escaped {
+        unescape_to_literal(&item.entry.name)
+    } else {
+        item.entry.name.nfc().collect()
+    }
+}
+
+fn candidate_matches_base_prefix(
+    literal: &str,
+    is_dir: bool,
+    target_prefix: &str,
+    target_ext: &str,
+) -> bool {
+    let (stem, ext) = split_date_extension(literal, is_dir);
+    if ext != target_ext {
+        return false;
+    }
+    if stem == target_prefix {
+        return true;
+    }
+    // Bases near the 255-byte limit can have their stem truncated when ` (N)` is appended.
+    target_prefix.len() + target_ext.len() >= 235 && stem.starts_with(target_prefix)
+}
+
+enum ResolveTargets<'a> {
+    PageBases(&'a BTreeSet<String>),
+    LookupName(&'a str),
+}
+
+impl ResolveTargets<'_> {
+    fn wants_bucket(&self, literal: &str, is_dir: bool) -> bool {
+        match self {
+            Self::PageBases(bases) => bases.contains(literal),
+            Self::LookupName(name) => {
+                if literal == *name {
+                    return true;
+                }
+                if let Some((prefix, ext, _)) = strip_collision_ordinal(name, is_dir) {
+                    return candidate_matches_base_prefix(literal, is_dir, prefix, ext);
+                }
+                false
+            }
+        }
+    }
+
+    fn reserves_slot(&self, literal: &str, is_dir: bool) -> bool {
+        let Some((prefix, ext, _)) = strip_collision_ordinal(literal, is_dir) else {
+            return false;
+        };
+        match self {
+            Self::PageBases(bases) => bases
+                .iter()
+                .any(|base| candidate_matches_base_prefix(base, is_dir, prefix, ext)),
+            Self::LookupName(name) => {
+                if candidate_matches_base_prefix(name, is_dir, prefix, ext) {
+                    return true;
+                }
+                if let Some((lookup_prefix, lookup_ext, _)) = strip_collision_ordinal(name, is_dir)
+                {
+                    return lookup_ext == ext
+                        && (prefix == lookup_prefix
+                            || (prefix.len() + ext.len() >= 235
+                                && lookup_prefix.starts_with(prefix)));
+                }
+                false
+            }
+        }
+    }
 }
 
 fn provider_filter_for_code(
@@ -285,14 +403,16 @@ fn is_dynamic_date_node(node: &Node) -> bool {
 }
 
 impl<R: ViewRead> Views<'_, R> {
-    /// Materialize a code-narrowed (or directory-scoped) slice of a `date-type`
-    /// directory and run `assign_materialized` so partial `page` and cold `lookup`
-    /// produce 100% byte-identical names to `materialize_directory`.
-    pub(super) async fn date_resolved_slice(
+    /// Stream a code-narrowed (or directory-scoped) slice of a `date-type`
+    /// directory and resolve only the targeted collision buckets so arbitrarily
+    /// wide days (> 4,096 entries) resolve in bounded memory with names 100%
+    /// byte-identical to `assign_materialized`.
+    async fn date_resolve_targets(
         &self,
         context: DirectoryRead<'_>,
         selection: &Selection,
         code_prefix: Option<&str>,
+        targets: ResolveTargets<'_>,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
         let DirectoryRead {
             plan,
@@ -306,7 +426,8 @@ impl<R: ViewRead> Views<'_, R> {
         {
             slice_selection.narrow_units(filter);
         }
-        let mut entries = Vec::new();
+        let mut buckets = BTreeMap::<String, Vec<ExecutedEntry>>::new();
+        let mut occupied = BTreeSet::<String>::new();
         let mut after = String::new();
         loop {
             let (page, through, has_more) = self
@@ -319,10 +440,23 @@ impl<R: ViewRead> Views<'_, R> {
                     128,
                 )
                 .await?;
-            if entries.len() + page.len() > DATE_SLICE_LIMIT {
-                return Err(name_capacity());
+            for mut item in page {
+                let literal = normalized_literal(&item);
+                let is_dir = matches!(item.entry.target, ViewTarget::Directory { .. });
+                if targets.reserves_slot(&literal, is_dir) {
+                    occupied.insert(literal.clone());
+                }
+                if targets.wants_bucket(&literal, is_dir) {
+                    item.entry.name = literal.clone();
+                    item.escaped = false;
+                    occupied.insert(literal.clone());
+                    let bucket = buckets.entry(literal).or_default();
+                    if bucket.len() >= MAX_IDENTICAL_BASE_COLLISIONS {
+                        return Err(name_capacity());
+                    }
+                    bucket.push(item);
+                }
             }
-            entries.extend(page);
             if !has_more {
                 break;
             }
@@ -331,8 +465,37 @@ impl<R: ViewRead> Views<'_, R> {
             }
             after = through;
         }
-        assign_materialized(&mut entries)?;
-        Ok(entries.into_iter().map(|item| item.entry).collect())
+        let mut resolved = Vec::new();
+        for (base, mut items) in buckets {
+            if items.len() < 2 {
+                resolved.extend(items.into_iter().map(|item| item.entry));
+                continue;
+            }
+            let mut ordered = BTreeMap::new();
+            for (slot, item) in items.iter().enumerate() {
+                let key = match &item.collision_key {
+                    Some(key) => key.clone(),
+                    None => DateCollisionKey::for_entry(&item.entry)?,
+                };
+                if ordered.insert(key, slot).is_some() {
+                    return Err(plan::invalid("duplicate date directory entry identity"));
+                }
+            }
+            let mut number = 2u32;
+            for slot in ordered.into_values().skip(1) {
+                let is_dir = matches!(items[slot].entry.target, ViewTarget::Directory { .. });
+                loop {
+                    let candidate = numbered(&base, number, is_dir)?;
+                    number = number.checked_add(1).ok_or_else(name_capacity)?;
+                    if occupied.insert(candidate.clone()) {
+                        items[slot].entry.name = candidate;
+                        break;
+                    }
+                }
+            }
+            resolved.extend(items.into_iter().map(|item| item.entry));
+        }
+        Ok(resolved)
     }
 
     pub(super) async fn date_page_resolve(
@@ -345,26 +508,29 @@ impl<R: ViewRead> Views<'_, R> {
         if complete {
             return assign_materialized(executed);
         }
-        // Group entries by `{code}` prefix so each provider slice is materialized
+        // Group entries by `{code}` prefix so each provider slice is streamed
         // at most once per partial page.
-        let mut by_code = BTreeMap::<Option<String>, Vec<usize>>::new();
+        let mut by_code = BTreeMap::<Option<String>, (Vec<usize>, BTreeSet<String>)>::new();
         for (slot, item) in executed.iter().enumerate() {
-            let literal = if item.escaped {
-                unescape_to_literal(&item.entry.name)
-            } else {
-                item.entry.name.nfc().collect()
-            };
+            let literal = normalized_literal(item);
             let code = if is_dynamic_date_node(context.node) && !has_creator_group_arm(context.node)
             {
-                extract_code_prefix(&literal).map(str::to_owned)
+                extract_code_prefix(&literal, &context.plan.definition.providers).map(str::to_owned)
             } else {
                 None
             };
-            by_code.entry(code).or_default().push(slot);
+            let entry = by_code.entry(code).or_default();
+            entry.0.push(slot);
+            entry.1.insert(literal);
         }
-        for (code, slots) in by_code {
-            let resolved =
-                Box::pin(self.date_resolved_slice(context, selection, code.as_deref())).await?;
+        for (code, (slots, bases)) in by_code {
+            let resolved = Box::pin(self.date_resolve_targets(
+                context,
+                selection,
+                code.as_deref(),
+                ResolveTargets::PageBases(&bases),
+            ))
+            .await?;
             let by_id: BTreeMap<String, String> = resolved
                 .into_iter()
                 .map(|entry| Ok((identity_key(&entry)?, entry.name)))
@@ -446,11 +612,17 @@ impl<R: ViewRead> Views<'_, R> {
             _ => {}
         }
         let code = if is_dynamic_date_node(node) && !has_creator_group_arm(node) {
-            extract_code_prefix(name)
+            extract_code_prefix(name, &context.plan.definition.providers)
         } else {
             None
         };
-        let slice = Box::pin(self.date_resolved_slice(context, selection, code)).await?;
+        let slice = Box::pin(self.date_resolve_targets(
+            context,
+            selection,
+            code,
+            ResolveTargets::LookupName(name),
+        ))
+        .await?;
         Ok(slice.into_iter().find(|entry| entry.name == name))
     }
 }
@@ -585,5 +757,335 @@ mod tests {
             entries[0].entry.name,
             "px.artist [26-03-14 12.30] title (2)"
         );
+    }
+
+    #[test]
+    fn extract_code_prefix_handles_dotted_configured_and_unregistered_providers() {
+        let make_spec = |id: &str, label: &str, short_code: &str| presets::ProviderViewSpec {
+            id: id.into(),
+            label: label.into(),
+            short_code: Some(short_code.into()),
+            layout: presets::NativeViewLayout::CreatorWorks,
+            creator_role: None,
+            group_as_work_in_date_type: false,
+            date_keep_videos_flat: false,
+            date_source_label: None,
+            date_creator_split_at: None,
+        };
+        let providers = vec![
+            make_spec("org.feed", "Org Feed", "org.feed"),
+            make_spec("short", "Short", "sh"),
+        ];
+        // Simple configured code narrows cleanly.
+        assert_eq!(
+            extract_code_prefix("sh.alice [26-03-14 12.00] clip.mp4", &providers),
+            Some("sh")
+        );
+        // Dotted configured code matches longest configured code instead of truncating at first dot.
+        assert_eq!(
+            extract_code_prefix("org.feed.alice [26-03-14 12.00] clip.mp4", &providers),
+            Some("org.feed")
+        );
+        // Unregistered dotted provider (multiple dots with no configured code match) refuses to over-narrow.
+        assert_eq!(
+            extract_code_prefix(
+                "fixture.provider.alice [26-03-14 12.00] clip.mp4",
+                &providers
+            ),
+            None
+        );
+        // Built-in local code still narrows cleanly.
+        assert_eq!(
+            extract_code_prefix("lc.album [26-03-14 12.00] clip.mp4", &providers),
+            Some("lc")
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_date_resolver_handles_over_4096_entries_without_resource_exhausted() {
+        use crate::library::ItemQueryOrder;
+        use crate::library::views::names::{NameTemplate, NameToken};
+        use weft_core::items::{DateCount, DateMember, DateMemberPage, ItemReadVersion};
+
+        struct LargeDayStub {
+            total: usize,
+        }
+
+        impl ViewRead for LargeDayStub {
+            async fn occurrences(
+                &self,
+                _: Selection,
+                _: Vec<ItemQueryOrder>,
+                _: Option<FileNamePredicate>,
+                _: String,
+                _: u32,
+            ) -> Result<OccurrencePage, ConnectError> {
+                unimplemented!()
+            }
+            async fn state(&self) -> Result<ViewReadState, ConnectError> {
+                Ok(ViewReadState {
+                    space: crate::library::ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id: "large-day".into(),
+                    },
+                    version: ItemReadVersion {
+                        epoch: "epoch-1".into(),
+                        change_head: 1,
+                    },
+                })
+            }
+            async fn groups(
+                &self,
+                _: Selection,
+                _: Grouping,
+                _: Option<DateGroupKey>,
+                _: crate::library::ItemSortDirection,
+                _: String,
+                _: u32,
+            ) -> Result<GroupPage, ConnectError> {
+                unimplemented!()
+            }
+            async fn members(
+                &self,
+                _: Selection,
+                _: Vec<ItemQueryOrder>,
+                after: String,
+                limit: u32,
+            ) -> Result<DateMemberPage, ConnectError> {
+                let start: usize = if after.is_empty() {
+                    0
+                } else {
+                    after.parse().unwrap()
+                };
+                let end = (start + limit as usize).min(self.total);
+                let entries = (start..end)
+                    .map(|idx| {
+                        // Entries 4400, 4401, 4402 collide on the same base title; 4403 reserves " (2)".
+                        let title = match idx {
+                            4400..=4402 => "Repeated Title".to_owned(),
+                            4403 => "Repeated Title (2)".to_owned(),
+                            _ => format!("Unique Entry {idx:05}"),
+                        };
+                        DateMember {
+                            item: crate::library::ItemSummary {
+                                id: format!("00000000-0000-4000-8000-{idx:012}"),
+                                kind: crate::library::ItemContentKind::Metadata,
+                                types: vec![crate::library::catalog::WORK_TYPE.into()],
+                                title,
+                                file: None,
+                                alive: true,
+                            },
+                            field_used: None,
+                            family: None,
+                        }
+                    })
+                    .collect();
+                let has_more = end < self.total;
+                Ok(DateMemberPage {
+                    entries,
+                    through: if has_more {
+                        end.to_string()
+                    } else {
+                        String::new()
+                    },
+                    has_more,
+                })
+            }
+            async fn count(&self, _: Selection, _: u32) -> Result<DateCount, ConnectError> {
+                unimplemented!()
+            }
+            async fn properties(
+                &self,
+                owners: Vec<PropertyOwner>,
+                _: &ViewGeneration,
+            ) -> Result<Vec<PropertyRow>, ConnectError> {
+                Ok(owners
+                    .into_iter()
+                    .map(|owner| {
+                        let PropertyOwner::Item { ref id } = owner else {
+                            unreachable!()
+                        };
+                        let idx: i64 = id.rsplit('-').next().unwrap().parse().unwrap();
+                        let mut props = crate::library::ItemProperties::new();
+                        props.insert(SOURCE_PROVIDER.into(), serde_json::json!("local"));
+                        props.insert(
+                            crate::library::catalog::facts::TimeField::FirstImport
+                                .property()
+                                .into(),
+                            serde_json::json!(1_700_000_000_000_i64 + idx),
+                        );
+                        PropertyRow {
+                            owner,
+                            properties: props,
+                        }
+                    })
+                    .collect())
+            }
+            async fn creator_names(
+                &self,
+                _: &Selection,
+                owners: &[(String, String)],
+            ) -> Result<BTreeMap<String, Option<String>>, ConnectError> {
+                Ok(owners
+                    .iter()
+                    .map(|(id, _)| (id.clone(), Some("alice".into())))
+                    .collect())
+            }
+            async fn representations(
+                &self,
+                _: Selection,
+                _: RepresentationPolicy,
+                _: Option<FileNamePredicate>,
+                _: String,
+                _: u32,
+            ) -> Result<RepresentationPage, ConnectError> {
+                unimplemented!()
+            }
+            async fn bindings(
+                &self,
+                _: Selection,
+                _: BindingPolicy,
+                _: Option<FileNamePredicate>,
+                _: String,
+                _: u32,
+            ) -> Result<RepresentationPage, ConnectError> {
+                unimplemented!()
+            }
+            async fn source_tree(
+                &self,
+                _: Selection,
+                _: SourceTree,
+                _: Option<SourceTreePosition>,
+                _: Option<SourceTreeIdentity>,
+                _: String,
+                _: u32,
+            ) -> Result<SourceTreePage, ConnectError> {
+                unimplemented!()
+            }
+            async fn group_name_candidates(
+                &self,
+                _: Selection,
+                _: Grouping,
+                _: String,
+            ) -> Result<Vec<GroupRow>, ConnectError> {
+                unimplemented!()
+            }
+            async fn namespace_name_candidates(
+                &self,
+                _: Selection,
+                _: SourceTree,
+                _: String,
+            ) -> Result<Vec<SourceTreeRow>, ConnectError> {
+                unimplemented!()
+            }
+        }
+
+        let stub = LargeDayStub { total: 4_500 };
+        let query = QueryRef {
+            id: "large-day-query".into(),
+            version: 1,
+        };
+        let registry = QueryRegistry::new(vec![QuerySpec {
+            identity: query.clone(),
+            scope: crate::library::ItemQueryScope::All,
+            predicate: ItemPredicate::default().into(),
+            result_unit: ResultUnit::Work,
+        }])
+        .unwrap();
+        let mut definition = presets::date_type();
+        definition.query = query;
+        definition.unit = DateUnitSelector::Identity;
+        definition.order = Vec::new();
+        definition.tree = Node {
+            id: "large:works".into(),
+            operation: Operation::Members {
+                name: date_layout::work_template(),
+                open: MemberOpen::Directory {
+                    next: Box::new(Node {
+                        id: "large:files".into(),
+                        operation: Operation::ExpandWork {
+                            policy: presets::representations(),
+                            name: NameTemplate {
+                                tokens: vec![NameToken::WorkLeaf],
+                                separator: " ".into(),
+                            },
+                        },
+                    }),
+                },
+            },
+        };
+        let views = Views::new(&stub, registry, vec![definition.clone()]).unwrap();
+        let plan = views.open(&definition.identity).await.unwrap();
+
+        // Cold lookup at entry 4401/4402 (past the old 4,096 ceiling) succeeds and respects
+        // the literal "(2)" reservation at entry 4403!
+        let base_hit = views
+            .lookup(ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: "lc.alice Repeated Title".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .expect("entry 4400 must resolve");
+        assert_eq!(base_hit.name, "lc.alice Repeated Title");
+
+        let third_hit = views
+            .lookup(ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: "lc.alice Repeated Title (3)".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .expect("entry 4401 must skip reserved (2) and resolve as (3)");
+        assert_eq!(third_hit.name, "lc.alice Repeated Title (3)");
+
+        let fourth_hit = views
+            .lookup(ViewLookupRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: plan.generation.clone(),
+                name: "lc.alice Repeated Title (4)".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .expect("entry 4402 must resolve as (4)");
+        assert_eq!(fourth_hit.name, "lc.alice Repeated Title (4)");
+
+        // Partial page with `after = ""` and `limit = 5` streams all 4,500 entries unboundedly without ResourceExhausted.
+        let first_page = views
+            .page(ViewPageRequest {
+                view: definition.identity.clone(),
+                directory: plan.root.clone(),
+                generation: Some(plan.generation.clone()),
+                after: String::new(),
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert!(first_page.has_more);
+        assert_eq!(first_page.entries.len(), 5);
+        assert_eq!(first_page.entries[0].name, "lc.alice Unique Entry 00000");
+
+        // Follow continuation cursor to a second partial page (verifying cursor + streaming bucket resolution).
+        let second_page = views
+            .page(ViewPageRequest {
+                view: definition.identity,
+                directory: plan.root,
+                generation: Some(plan.generation),
+                after: first_page.through,
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert!(second_page.has_more);
+        assert_eq!(second_page.entries.len(), 5);
+        assert_eq!(second_page.entries[0].name, "lc.alice Unique Entry 00005");
     }
 }

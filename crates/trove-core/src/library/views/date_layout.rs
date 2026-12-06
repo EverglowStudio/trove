@@ -24,32 +24,60 @@ pub const DATE_SCOPE_MAX_BYTES: usize = 48;
 const RESERVED_PREFIX: &str = ".weft-publish-";
 
 /// Identify the import day partition of an Artifact from its retained properties.
-/// Prefers `LatestImport` (instant then civil day), falling back to `FirstImport`.
+/// Prefers `LatestImport` (instant then civil day), falling back to `FirstImport`,
+/// and returns `DateGroupKey::Unknown` for undated Artifacts so their `unknown-date`
+/// subtree is invalidated when deleted/hidden.
 /// Returns `None` if an existing scalar has an invalid type or range.
-pub(super) fn retained_import_day(
-    properties: &ItemProperties,
-) -> Option<Option<super::DateGroupKey>> {
+pub(super) fn retained_import_day(properties: &ItemProperties) -> Option<super::DateGroupKey> {
     for field in [TimeField::LatestImport, TimeField::FirstImport] {
         if let Some(value) = properties.get(field.property()) {
             let ms = value.as_i64()?;
             let date = utc_plus_8_date_from_ms(ms)?;
-            return Some(Some(super::DateGroupKey::Day {
+            return Some(super::DateGroupKey::Day {
                 year: i16::try_from(date.year()).ok()?,
                 month: u8::try_from(date.month()).ok()?,
                 day: u8::try_from(date.day()).ok()?,
-            }));
+            });
         }
         if let Some(value) = properties.get(field.civil_property()) {
             let days = value.as_i64()?;
             let date = civil_date(days)?;
-            return Some(Some(super::DateGroupKey::Day {
+            return Some(super::DateGroupKey::Day {
                 year: i16::try_from(date.year()).ok()?,
                 month: u8::try_from(date.month()).ok()?,
                 day: u8::try_from(date.day()).ok()?,
-            }));
+            });
         }
     }
-    Some(None)
+    Some(super::DateGroupKey::Unknown)
+}
+
+/// Resolve the UTC+8 calendar day mtime (nanoseconds since Unix epoch) of one
+/// unit directly from its hydrated properties using `fields` priority order.
+pub(super) fn properties_calendar_mtime_ns(
+    properties: &ItemProperties,
+    fields: &[super::DateField],
+) -> Option<i64> {
+    for field in fields {
+        if field.source != super::DateSourceSelector::Unit {
+            continue;
+        }
+        if let Some([instant_key]) = field.instant_path.as_deref()
+            && let Some(ms) = properties
+                .get(instant_key.as_str())
+                .and_then(|v| v.as_i64())
+            && let Some(date) = utc_plus_8_date_from_ms(ms)
+        {
+            return end_of_day_utc_plus_8_ns(date);
+        }
+        if let Some([civil_key]) = field.civil_path.as_deref()
+            && let Some(days) = properties.get(civil_key.as_str()).and_then(|v| v.as_i64())
+            && let Some(date) = civil_date(days)
+        {
+            return end_of_day_utc_plus_8_ns(date);
+        }
+    }
+    None
 }
 
 /// Deterministic semantic mtime (nanoseconds since Unix epoch) for calendar

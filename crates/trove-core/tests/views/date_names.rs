@@ -350,3 +350,145 @@ async fn listing_on_day(
     assert_eq!(entries, materialized);
     entries
 }
+
+#[tokio::test]
+async fn dotted_configured_and_unregistered_providers_resolve_in_date_type_page_and_lookup() {
+    boxed_fixture(dotted_provider_date_names_fixture).await;
+}
+
+async fn dotted_provider_date_names_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        temp.path().join("dotted-date-names.sqlite").display()
+    );
+    let owner = Owner::open(&url).await.unwrap();
+    let cas = temp.path().join("cas");
+    owner.attach_files(FileStore::open(&cas).unwrap()).unwrap();
+    let library = Library::local(owner.clone(), "dotted-date-names");
+    library.catalog().initialize().await.unwrap();
+
+    let dotted_spec = presets::ProviderViewSpec {
+        id: "org.feed".into(),
+        label: "Org Feed".into(),
+        short_code: Some("org.feed".into()),
+        layout: presets::NativeViewLayout::CreatorWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    };
+    let saved = library.saved_views();
+    saved.initialize().await.unwrap();
+    let definition = presets::date_type_with_providers(std::slice::from_ref(&dotted_spec));
+    let matching = presets::registry()
+        .unwrap()
+        .compile(&definition.query)
+        .unwrap();
+    let view = saved
+        .create("date-type-dotted".into(), None, definition, matching, true)
+        .await
+        .unwrap()
+        .created_items[saved::CREATED_VIEW]
+        .clone();
+
+    let input = temp.path().join("clip.bin");
+    std::fs::write(&input, b"dotted provider clip").unwrap();
+    let manifest = owner.files().unwrap().import_file(input).await.unwrap();
+    let file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "video/mp4".into(),
+    };
+    let import_ms = chrono::DateTime::parse_from_rfc3339("2026-07-10T10:00:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+
+    // 1. Registered provider with dotted code "org.feed".
+    publish_work(
+        &library,
+        &dotted_spec,
+        &file,
+        "dotted-reg-work",
+        "Configured Clip",
+        Some(import_ms),
+        "dotted-reg-media",
+        "configured.mp4",
+        import_ms,
+    )
+    .await;
+
+    // 2. Unregistered provider whose source_provider itself contains a dot ("fixture.unreg").
+    let unreg_file = library
+        .apply(
+            "file-unreg".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "unreg.mp4".into(),
+                file: Some(file.clone()),
+                properties: Default::default(),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["file"]
+        .clone();
+    let unreg_payload = json!({
+        "author": {
+            "external_id": { "namespace": "fixture.unreg", "value": "author/beta" },
+            "title": "BetaCreator"
+        },
+        "work": {
+            "external_id": { "namespace": "fixture.unreg", "value": "work/unreg-1" },
+            "title": "Unregistered Clip",
+            "published_at_ms": import_ms
+        },
+        "media": {
+            "external_id": { "namespace": "fixture.unreg", "value": "media/unreg-1" },
+            "name": "unreg.mp4",
+            "kind": "video",
+            "mime": "video/mp4"
+        }
+    });
+    let unreg_meta =
+        PublicationMetadata::parse(&serde_json::to_vec(&unreg_payload).unwrap()).unwrap();
+    library
+        .catalog()
+        .project_metadata(
+            "fixture.unreg",
+            PublishedFile {
+                item_id: &unreg_file,
+                file: Some(&file),
+                first_published_at_ms: Some(import_ms + 1_000),
+                view: None,
+                ..PublishedFile::default()
+            },
+            &unreg_meta,
+        )
+        .await
+        .unwrap();
+
+    // listing_on_day verifies limit=1 pagination AND cold lookup of every rendered name match materialized!
+    let entries = listing_on_day(&library, &view, &owner, "2026-07-10").await;
+    let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("org.feed.") && name.contains("Configured Clip")),
+        "expected dotted configured provider entry, got {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("fixture.unreg.") && name.contains("Unregistered Clip")),
+        "expected dotted unregistered provider entry, got {names:?}"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}

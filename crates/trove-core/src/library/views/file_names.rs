@@ -242,32 +242,54 @@ pub(super) fn candidates_with(
                 }
             }
             NameToken::WorkFileLeaf => {
+                let mut unit_titles = Vec::new();
                 if prefix {
-                    result.push(Candidate {
-                        unit: ItemPredicate::Title {
-                            value: value.clone(),
-                            prefix: true,
-                        },
-                        ..Candidate::default()
+                    unit_titles.push(ItemPredicate::Title {
+                        value: value.clone(),
+                        prefix: true,
                     });
                 } else {
-                    result.push(Candidate {
-                        unit: ItemPredicate::Title {
-                            value: value.clone(),
-                            prefix: false,
-                        },
-                        ..Candidate::default()
+                    unit_titles.push(ItemPredicate::Title {
+                        value: value.clone(),
+                        prefix: false,
+                    });
+                    unit_titles.push(ItemPredicate::Title {
+                        value: format!("{value} "),
+                        prefix: true,
                     });
                     if let Some((stem, _)) = date_layout::split_ascii_extension(&value) {
-                        result.push(Candidate {
-                            unit: ItemPredicate::Title {
-                                value: stem.to_owned(),
-                                prefix: false,
-                            },
-                            ..Candidate::default()
+                        unit_titles.push(ItemPredicate::Title {
+                            value: stem.to_owned(),
+                            prefix: false,
+                        });
+                        // Case-insensitive extension stripping (e.g. `Clip.MP4` -> `Clip.mp4`)
+                        // and trimmed trailing whitespace before extension or end.
+                        unit_titles.push(ItemPredicate::Title {
+                            value: format!("{stem}."),
+                            prefix: true,
+                        });
+                        unit_titles.push(ItemPredicate::Title {
+                            value: format!("{stem} "),
+                            prefix: true,
+                        });
+                        unit_titles.push(ItemPredicate::Title {
+                            value: format!("{stem}\t"),
+                            prefix: true,
                         });
                     }
                 }
+                // Trimmed leading whitespace on work titles (including whitespace-only
+                // titles falling back to original_name); final renderer verifies exact match.
+                for ws in [" ", "\t", "\n", "\r"] {
+                    unit_titles.push(ItemPredicate::Title {
+                        value: ws.into(),
+                        prefix: true,
+                    });
+                }
+                result.push(Candidate {
+                    unit: super::plan::predicate_or(unit_titles),
+                    ..Candidate::default()
+                });
                 let empty_title = ItemPredicate::Title {
                     value: String::new(),
                     prefix: false,

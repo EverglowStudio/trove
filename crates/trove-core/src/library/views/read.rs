@@ -3,6 +3,7 @@
 use super::backend::QueryRead;
 use super::*;
 use crate::library::{ItemPredicate, ItemProperties, ItemQuery, ItemQueryOrder, ItemSummary};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use weft_core::{
     ConnectError,
@@ -1018,14 +1019,16 @@ impl<R: QueryRead> ViewRead for R {
         after: String,
         limit: u32,
     ) -> Result<RepresentationPage, ConnectError> {
-        let steps = vec![
-            presets::step(
-                &policy.artifacts,
-                crate::library::ItemRelationDirection::Outgoing,
-                Default::default(),
-            ),
-            binding_step(&policy.files, &policy.roles)?,
-        ];
+        let mut artifact_step = presets::step(
+            &policy.artifacts,
+            crate::library::ItemRelationDirection::Outgoing,
+            Default::default(),
+        );
+        if let Some(predicate) = policy.artifact_predicate {
+            artifact_step.target_predicate =
+                plan::predicate_and(artifact_step.target_predicate, predicate);
+        }
+        let steps = vec![artifact_step, binding_step(&policy.files, &policy.roles)?];
         read_bindings(
             self,
             selection,
@@ -1497,43 +1500,134 @@ impl<R: QueryRead> ViewRead for R {
         groups: &[GroupValue],
     ) -> Result<std::collections::BTreeMap<String, i64>, ConnectError> {
         let mut out = std::collections::BTreeMap::new();
+        if groups.is_empty() || selection.groups.len() >= 8 {
+            return Ok(out);
+        }
         let selector = match selector(key) {
             Ok(sel) => sel,
             Err(_) => return Ok(out),
         };
-        for value in groups {
-            let Ok(group_key_val) = group_key(value) else {
-                continue;
-            };
-            let mut narrowed = selection.clone();
-            if narrowed.groups.len() >= 8 {
-                continue;
-            }
-            narrowed.groups.push(ItemGroupConstraint {
-                selector: selector.clone(),
-                key: group_key_val,
+        let mut resolved = std::collections::BTreeSet::new();
+        let is_utc_plus_8 = matches!(
+            &selection.dates.group_tz,
+            weft_core::items::DateTimeZone::Named { name } if name == date_layout::GROUP_TZ
+        ) || matches!(
+            selection.dates.group_tz,
+            weft_core::items::DateTimeZone::Fixed { seconds }
+                if i64::from(seconds) == date_layout::UTC_PLUS_8_SECS
+        );
+        let can_batch_unit_dates = !selection.is_composite()
+            && is_utc_plus_8
+            && !selection.dates.fields.is_empty()
+            && selection.dates.fields.iter().all(|field| {
+                field.source == DateSourceSelector::Unit
+                    && field.instant_path.as_deref().is_none_or(
+                        |path| matches!(path, [key] if HYDRATION_PATHS.contains(&key.as_str())),
+                    )
+                    && field.civil_path.as_deref().is_none_or(
+                        |path| matches!(path, [key] if HYDRATION_PATHS.contains(&key.as_str())),
+                    )
             });
-            let Ok(page) = Box::pin(self.groups(
-                narrowed,
-                Grouping::Calendar {
-                    granularity: DateGranularity::Day,
-                },
-                None,
-                crate::library::ItemSortDirection::Desc,
-                String::new(),
-                1,
-            ))
-            .await
-            else {
-                continue;
-            };
-            if let Some(GroupRow {
-                key: GroupValue::Date { key: day },
-                ..
-            }) = page.entries.first()
-                && let Some(mtime_ns) = date_layout::calendar_mtime_ns(*day)
-                && let Ok(identity) = serde_json::to_string(value)
-            {
+
+        if can_batch_unit_dates {
+            match key {
+                Grouping::Relation { steps } | Grouping::NamedRelation { steps, .. }
+                    if !steps.is_empty() =>
+                {
+                    let target_ids: Vec<String> = groups
+                        .iter()
+                        .filter_map(|value| match value {
+                            GroupValue::Item { id } => Some(id.clone()),
+                            _ => None,
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    if !target_ids.is_empty() && target_ids.len() <= 128 {
+                        batch_relation_group_mtimes(
+                            self,
+                            selection,
+                            steps,
+                            &target_ids,
+                            &mut out,
+                            &mut resolved,
+                        )
+                        .await?;
+                    }
+                }
+                Grouping::Property {
+                    source: DateSourceSelector::Unit,
+                    path,
+                } if path.len() == 1 && HYDRATION_PATHS.contains(&path[0].as_str()) => {
+                    batch_property_group_mtimes(
+                        self,
+                        selection,
+                        &path[0],
+                        groups,
+                        &mut out,
+                        &mut resolved,
+                    )
+                    .await?;
+                }
+                _ => {}
+            }
+        }
+
+        // Tier 2: bounded concurrent fallback for any unresolved groups (e.g.
+        // large groups exceeding the batch page cap, Missing alongside relations,
+        // or non-Unit date fields).
+        let remaining: Vec<GroupValue> = groups
+            .iter()
+            .filter(|value| {
+                serde_json::to_string(value)
+                    .map(|identity| !resolved.contains(&identity))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if !remaining.is_empty() {
+            let results = stream::iter(remaining)
+                .map(|value| {
+                    let selector = selector.clone();
+                    async move {
+                        let Ok(group_key_val) = group_key(&value) else {
+                            return None;
+                        };
+                        let mut narrowed = selection.clone();
+                        narrowed.groups.push(ItemGroupConstraint {
+                            selector,
+                            key: group_key_val,
+                        });
+                        let Ok(page) = Box::pin(self.groups(
+                            narrowed,
+                            Grouping::Calendar {
+                                granularity: DateGranularity::Day,
+                            },
+                            None,
+                            crate::library::ItemSortDirection::Desc,
+                            String::new(),
+                            1,
+                        ))
+                        .await
+                        else {
+                            return None;
+                        };
+                        let Some(GroupRow {
+                            key: GroupValue::Date { key: day },
+                            ..
+                        }) = page.entries.first()
+                        else {
+                            return None;
+                        };
+                        let mtime_ns = date_layout::calendar_mtime_ns(*day)?;
+                        let identity = serde_json::to_string(&value).ok()?;
+                        Some((identity, mtime_ns))
+                    }
+                })
+                .buffer_unordered(8)
+                .collect::<Vec<_>>()
+                .await;
+            for (identity, mtime_ns) in results.into_iter().flatten() {
                 out.insert(identity, mtime_ns);
             }
         }
@@ -1562,6 +1656,282 @@ impl<R: QueryRead> ViewRead for R {
     ) -> Result<Vec<LocationTreeRow>, ConnectError> {
         read_location_lookup(self, selection, tree, components, base, name, providers).await
     }
+}
+
+async fn hydrate_unit_properties<R: QueryRead>(
+    library: &R,
+    unit_ids: &std::collections::BTreeSet<String>,
+    generation: &ViewGeneration,
+) -> Result<std::collections::BTreeMap<String, ItemProperties>, ConnectError> {
+    let mut out = std::collections::BTreeMap::new();
+    if unit_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<String> = unit_ids.iter().cloned().collect();
+    for chunk in ids.chunks(128) {
+        let rows = library
+            .properties(
+                chunk
+                    .iter()
+                    .map(|id| PropertyOwner::Item { id: id.clone() })
+                    .collect(),
+                generation,
+            )
+            .await?;
+        for row in rows {
+            if let PropertyOwner::Item { id } = row.owner {
+                out.insert(id, row.properties);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn batch_relation_group_mtimes<R: QueryRead>(
+    library: &R,
+    selection: &Selection,
+    steps: &[DateRelationStep],
+    target_ids: &[String],
+    out: &mut std::collections::BTreeMap<String, i64>,
+    resolved: &mut std::collections::BTreeSet<String>,
+) -> Result<(), ConnectError> {
+    const MAX_PAGES: usize = 4;
+    let mut narrowed_steps = steps.to_vec();
+    let Some(last) = narrowed_steps.last_mut() else {
+        return Ok(());
+    };
+    last.target_predicate = plan::predicate_and(
+        last.target_predicate.clone(),
+        ItemPredicate::Ids {
+            ids: target_ids.to_vec(),
+        },
+    );
+    let mut group_units: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut unit_ids = std::collections::BTreeSet::new();
+    let mut after = String::new();
+    let mut exceeded = false;
+    for page_idx in 0..MAX_PAGES {
+        let page = library
+            .assertions_raw(SelectionAssertions {
+                space: library.space(),
+                request: ItemAssertionRequest {
+                    selection: selection.assertion_selection(narrowed_steps.clone())?,
+                    order: Vec::new(),
+                    identity: None,
+                    after,
+                    limit: 128,
+                },
+            })
+            .await?;
+        check_version(
+            &selection.generation,
+            &page.version.epoch,
+            page.version.change_head,
+        )?;
+        for row in page.entries {
+            unit_ids.insert(row.unit_id.clone());
+            group_units
+                .entry(row.item.id)
+                .or_default()
+                .push(row.unit_id);
+        }
+        if !page.has_more || page.through.is_empty() {
+            break;
+        }
+        if page_idx + 1 == MAX_PAGES {
+            exceeded = true;
+            break;
+        }
+        after = page.through;
+    }
+    if exceeded {
+        return Ok(());
+    }
+    let hydrated = hydrate_unit_properties(library, &unit_ids, &selection.generation).await?;
+    let unit_mtimes: std::collections::BTreeMap<&str, i64> = hydrated
+        .iter()
+        .filter_map(|(id, props)| {
+            date_layout::properties_calendar_mtime_ns(props, &selection.dates.fields)
+                .map(|mtime| (id.as_str(), mtime))
+        })
+        .collect();
+    for target_id in target_ids {
+        let Ok(identity) = serde_json::to_string(&GroupValue::Item {
+            id: target_id.clone(),
+        }) else {
+            continue;
+        };
+        if let Some(mtime_ns) = group_units
+            .get(target_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|uid| unit_mtimes.get(uid.as_str()).copied())
+            .max()
+        {
+            out.insert(identity.clone(), mtime_ns);
+        }
+        resolved.insert(identity);
+    }
+    Ok(())
+}
+
+async fn batch_property_group_mtimes<R: QueryRead>(
+    library: &R,
+    selection: &Selection,
+    property: &str,
+    groups: &[GroupValue],
+    out: &mut std::collections::BTreeMap<String, i64>,
+    resolved: &mut std::collections::BTreeSet<String>,
+) -> Result<(), ConnectError> {
+    use crate::library::{
+        ItemFilter, ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState, ItemScalar,
+    };
+    const MAX_PAGES: usize = 4;
+    let mut predicates = Vec::new();
+    let mut batch_identities = Vec::new();
+    let mut requested_identities = std::collections::BTreeSet::new();
+    let mut has_integer_key = false;
+    let mut has_unsigned_key = false;
+    for value in groups {
+        let pred = match value {
+            GroupValue::Scalar {
+                value:
+                    scalar @ (ItemScalar::String(_)
+                    | ItemScalar::Bool(_)
+                    | ItemScalar::Integer(_)
+                    | ItemScalar::Unsigned(_)),
+            } => {
+                if matches!(scalar, ItemScalar::Integer(_)) {
+                    has_integer_key = true;
+                }
+                if matches!(scalar, ItemScalar::Unsigned(_)) {
+                    has_unsigned_key = true;
+                }
+                ItemFilter {
+                    types: Vec::new(),
+                    properties: vec![ItemPropertyFilter {
+                        path: vec![property.to_owned()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: scalar.clone(),
+                    }],
+                }
+                .into()
+            }
+            GroupValue::Missing => ItemPredicate::PropertyState {
+                property: property.to_owned(),
+                state: ItemPropertyState::Missing,
+            },
+            _ => continue,
+        };
+        let Ok(identity) = serde_json::to_string(value) else {
+            continue;
+        };
+        if requested_identities.insert(identity.clone()) {
+            predicates.push(pred);
+            batch_identities.push((identity, value.clone()));
+        }
+    }
+    if predicates.is_empty() || predicates.len() > 64 {
+        return Ok(());
+    }
+    let mut narrowed = selection.clone();
+    narrowed.narrow_units(plan::predicate_or(predicates));
+    let mut unit_ids = std::collections::BTreeSet::new();
+    let mut after = String::new();
+    let mut exceeded = false;
+    for page_idx in 0..MAX_PAGES {
+        let page = library
+            .members_raw(SelectionMembers {
+                space: library.space(),
+                request: ItemSelectionMemberRequest {
+                    scope: narrowed.scope()?,
+                    order: Vec::new(),
+                    after,
+                    limit: 128,
+                },
+            })
+            .await?;
+        check_version(
+            &selection.generation,
+            &page.version.epoch,
+            page.version.change_head,
+        )?;
+        for entry in page.entries {
+            unit_ids.insert(entry.id);
+        }
+        if !page.has_more || page.through.is_empty() {
+            break;
+        }
+        if page_idx + 1 == MAX_PAGES {
+            exceeded = true;
+            break;
+        }
+        after = page.through;
+    }
+    if exceeded {
+        return Ok(());
+    }
+    let hydrated = hydrate_unit_properties(library, &unit_ids, &selection.generation).await?;
+    let mut group_mtimes: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    let mut saw_null = false;
+    for uid in &unit_ids {
+        let Some(props) = hydrated.get(uid) else {
+            continue;
+        };
+        let Some(mtime_ns) =
+            date_layout::properties_calendar_mtime_ns(props, &selection.dates.fields)
+        else {
+            continue;
+        };
+        let candidate = match props.get(property) {
+            None => Some(GroupValue::Missing),
+            Some(serde_json::Value::Null) => {
+                saw_null = true;
+                None
+            }
+            Some(serde_json::Value::String(s)) => Some(GroupValue::Scalar {
+                value: ItemScalar::String(s.clone()),
+            }),
+            Some(serde_json::Value::Bool(b)) => Some(GroupValue::Scalar {
+                value: ItemScalar::Bool(*b),
+            }),
+            Some(serde_json::Value::Number(n)) => {
+                if has_integer_key && let Some(v) = n.as_i64() {
+                    Some(GroupValue::Scalar {
+                        value: ItemScalar::Integer(v),
+                    })
+                } else if has_unsigned_key && let Some(v) = n.as_u64() {
+                    Some(GroupValue::Scalar {
+                        value: ItemScalar::Unsigned(v),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(gv) = candidate
+            && let Ok(identity) = serde_json::to_string(&gv)
+            && requested_identities.contains(&identity)
+        {
+            group_mtimes
+                .entry(identity)
+                .and_modify(|current| *current = (*current).max(mtime_ns))
+                .or_insert(mtime_ns);
+        }
+    }
+    for (identity, gv) in batch_identities {
+        if saw_null && gv == GroupValue::Missing {
+            continue;
+        }
+        if let Some(mtime_ns) = group_mtimes.get(&identity).copied() {
+            out.insert(identity.clone(), mtime_ns);
+        }
+        resolved.insert(identity);
+    }
+    Ok(())
 }
 
 pub(super) fn direct_binding_step(
@@ -1961,52 +2331,73 @@ fn dir_eq_predicate(path: &[String], dir: &str) -> ItemPredicate {
     .into()
 }
 
-async fn exact_parent_dir_exists<R: QueryRead>(
+async fn existing_exact_parent_dirs<R: QueryRead>(
     library: &R,
     selection: &Selection,
     location_steps: &[DateRelationStep],
     parent_dir_path: &[String],
-    target_dir: &str,
-) -> Result<bool, ConnectError> {
-    let mut steps = location_steps.to_vec();
-    let last = steps
-        .last_mut()
-        .ok_or_else(|| plan::invalid("empty location path"))?;
-    last.target_predicate = plan::predicate_and(
-        last.target_predicate.clone(),
-        dir_eq_predicate(parent_dir_path, target_dir),
-    );
-    let page = library
-        .groups_raw(SelectionGroups {
-            space: library.space(),
-            request: ItemGroupRequest {
-                scope: selection.scope()?,
-                selector: ItemGroupSelector::Property {
-                    source: DateSourceSelector::Related {
-                        steps,
-                        owner: weft_core::items::DateSourceOwner::Target,
+    targets: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>, ConnectError> {
+    const BATCH_LIMIT: usize = 64;
+    let mut existing = std::collections::BTreeSet::new();
+    if targets.is_empty() {
+        return Ok(existing);
+    }
+    let all_targets: Vec<&String> = targets.iter().collect();
+    for chunk in all_targets.chunks(BATCH_LIMIT) {
+        let mut steps = location_steps.to_vec();
+        let last = steps
+            .last_mut()
+            .ok_or_else(|| plan::invalid("empty location path"))?;
+        let chunk_predicate = plan::predicate_or(
+            chunk
+                .iter()
+                .map(|dir| dir_eq_predicate(parent_dir_path, dir))
+                .collect(),
+        );
+        last.target_predicate = plan::predicate_and(last.target_predicate.clone(), chunk_predicate);
+        let mut after = String::new();
+        loop {
+            let page = library
+                .groups_raw(SelectionGroups {
+                    space: library.space(),
+                    request: ItemGroupRequest {
+                        scope: selection.scope()?,
+                        selector: ItemGroupSelector::Property {
+                            source: DateSourceSelector::Related {
+                                steps: steps.clone(),
+                                owner: weft_core::items::DateSourceOwner::Target,
+                            },
+                            path: parent_dir_path.to_vec(),
+                        },
+                        direction: crate::library::ItemSortDirection::Asc,
+                        after,
+                        // +1 absorbs ItemGroupKey::Missing when non-matching units exist.
+                        limit: (chunk.len() + 1).min(128) as u32,
                     },
-                    path: parent_dir_path.to_vec(),
-                },
-                direction: crate::library::ItemSortDirection::Asc,
-                after: String::new(),
-                limit: 2,
-            },
-        })
-        .await?;
-    check_version(
-        &selection.generation,
-        &page.version.epoch,
-        page.version.change_head,
-    )?;
-    Ok(page.entries.iter().any(|entry| {
-        matches!(
-            entry,
-            ItemGroupKey::Scalar {
-                value: crate::library::ItemScalar::String(value)
-            } if value == target_dir
-        )
-    }))
+                })
+                .await?;
+            check_version(
+                &selection.generation,
+                &page.version.epoch,
+                page.version.change_head,
+            )?;
+            for entry in page.entries {
+                if let ItemGroupKey::Scalar {
+                    value: crate::library::ItemScalar::String(value),
+                } = entry
+                    && targets.contains(&value)
+                {
+                    existing.insert(value);
+                }
+            }
+            if !page.has_more || page.through.is_empty() {
+                break;
+            }
+            after = page.through;
+        }
+    }
+    Ok(existing)
 }
 
 async fn read_location_children<R: QueryRead>(
@@ -2084,8 +2475,9 @@ async fn read_location_children<R: QueryRead>(
                 };
                 break;
             }
-            let mut last_raw: Option<String> = None;
-            let mut last_jump: Option<String> = None;
+            let mut parsed = Vec::with_capacity(page.entries.len());
+            let mut exact_on_page = std::collections::BTreeSet::new();
+            let mut candidate_exact_checks = std::collections::BTreeSet::new();
             for key in page.entries {
                 let ItemGroupKey::Scalar {
                     value: crate::library::ItemScalar::String(p),
@@ -2101,35 +2493,51 @@ async fn read_location_children<R: QueryRead>(
                     continue;
                 };
                 let (child, has_nested) = match rest.split_once('/') {
-                    Some((child, _)) => (child, true),
-                    None => (rest, false),
+                    Some((child, _)) => (child.to_owned(), true),
+                    None => (rest.to_owned(), false),
                 };
                 if child.is_empty() {
                     continue;
                 }
                 let full_child = if dir.is_empty() {
-                    child.to_owned()
+                    child.clone()
                 } else {
                     format!("{dir}/{child}")
                 };
-                let already_emitted = seen_children.contains(child)
-                    || (has_nested
-                        && had_initial_after
-                        && exact_parent_dir_exists(
-                            library,
-                            &selection,
-                            &location_steps,
-                            &tree.parent_dir_path,
-                            &full_child,
-                        )
-                        .await?);
+                if !has_nested {
+                    exact_on_page.insert(full_child.clone());
+                } else if had_initial_after
+                    && !seen_children.contains(&child)
+                    && !exact_on_page.contains(&full_child)
+                {
+                    candidate_exact_checks.insert(full_child.clone());
+                }
+                parsed.push((p, child, full_child, has_nested));
+            }
+            let existing_exact = if candidate_exact_checks.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                existing_exact_parent_dirs(
+                    library,
+                    &selection,
+                    &location_steps,
+                    &tree.parent_dir_path,
+                    &candidate_exact_checks,
+                )
+                .await?
+            };
+            let mut last_raw: Option<String> = None;
+            let mut last_jump: Option<String> = None;
+            for (p, child, full_child, has_nested) in parsed {
+                let already_emitted = seen_children.contains(&child)
+                    || (has_nested && had_initial_after && existing_exact.contains(&full_child));
                 if !already_emitted {
-                    seen_children.insert(child.to_owned());
+                    seen_children.insert(child.clone());
                     let mut child_components = components.clone();
-                    child_components.push(child.to_owned());
+                    child_components.push(child.clone());
                     entries.push(LocationTreeRow::Directory {
                         components: child_components,
-                        name: child.to_owned(),
+                        name: child,
                     });
                     if entries.len() == limit as usize {
                         let next_cursor = if has_nested {

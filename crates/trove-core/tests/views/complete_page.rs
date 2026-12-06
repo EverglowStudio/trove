@@ -390,6 +390,7 @@ async fn only_complete_first_page_numbers_flat_branch_members_without_candidate_
         id: label.into(),
         label: label.into(),
         date_sources: vec![],
+        independent: false,
         predicate: ItemPredicate::Ids {
             ids: selected.into_iter().map(id).collect(),
         },
@@ -541,6 +542,7 @@ fn rated_views(spy: &MemberSpy) -> Views<'_, MemberSpy> {
                     label: "video".into(),
                     predicate: videos.clone(),
                     date_sources: vec![],
+                    independent: false,
                     next: files("rated:videos", NameToken::OriginalName),
                 },
                 Branch {
@@ -550,6 +552,7 @@ fn rated_views(spy: &MemberSpy) -> Views<'_, MemberSpy> {
                         predicate: Box::new(videos),
                     },
                     date_sources: vec![],
+                    independent: false,
                     next: Node {
                         id: "rated:galleries".into(),
                         operation: Operation::Members {

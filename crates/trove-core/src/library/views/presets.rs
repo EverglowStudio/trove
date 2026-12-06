@@ -559,6 +559,7 @@ pub fn representations() -> RepresentationPolicy {
             path: vec![PAGE_ORDINAL.into()],
             direction: ItemSortDirection::Asc,
         }],
+        artifact_predicate: None,
     }
 }
 
@@ -616,6 +617,30 @@ fn source_tree_node(prefix: &str) -> Node {
             target_predicate: Box::new(ItemPredicate::default()),
         }),
     };
+    let unlocated_artifact = ItemPredicate::Not {
+        predicate: Box::new(ItemPredicate::Exists {
+            relation: LOCATED_AT_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::default(),
+            target_predicate: Box::new(ItemPredicate::default()),
+        }),
+    };
+    let has_unlocated = ItemPredicate::Exists {
+        relation: ARTIFACT_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: Box::new(unlocated_artifact.clone()),
+    };
+    let unlocated_or_empty = plan::predicate_or(vec![
+        has_unlocated,
+        ItemPredicate::Not {
+            predicate: Box::new(has_location.clone()),
+        },
+    ]);
+    let unlocated_policy = RepresentationPolicy {
+        artifact_predicate: Some(unlocated_artifact),
+        ..representations()
+    };
     node(
         &format!("{prefix}:source_tree"),
         Operation::Branch {
@@ -626,6 +651,7 @@ fn source_tree_node(prefix: &str) -> Node {
                     label: "locations".into(),
                     predicate: has_location,
                     date_sources: Vec::new(),
+                    independent: false,
                     next: node(
                         &format!("{prefix}:locations"),
                         Operation::LocationTree {
@@ -637,9 +663,14 @@ fn source_tree_node(prefix: &str) -> Node {
                 Branch {
                     id: "works".into(),
                     label: "works".into(),
-                    predicate: ItemPredicate::default(),
+                    predicate: unlocated_or_empty,
                     date_sources: Vec::new(),
-                    next: work_members(&format!("{prefix}:works"), false),
+                    independent: true,
+                    next: work_members_with_policy(
+                        &format!("{prefix}:works"),
+                        false,
+                        unlocated_policy,
+                    ),
                 },
             ],
         },
@@ -681,6 +712,7 @@ fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
                             label: "works".into(),
                             predicate: has_non_video,
                             date_sources: Vec::new(),
+                            independent: false,
                             next: work_members(&format!("{provider}:works"), false),
                         },
                         Branch {
@@ -688,6 +720,7 @@ fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
                             label: "flat-video".into(),
                             predicate: has_video,
                             date_sources: Vec::new(),
+                            independent: false,
                             next: node(
                                 &format!("{provider}:videos"),
                                 Operation::ExpandWork {
@@ -704,6 +737,7 @@ fn creator_media_hybrid_node(provider: &str, role: &str) -> Node {
                             label: "other-works".into(),
                             predicate: ItemPredicate::default(),
                             date_sources: Vec::new(),
+                            independent: false,
                             next: work_members(&format!("{provider}:other_works"), false),
                         },
                     ],
@@ -748,6 +782,7 @@ fn channel_date_flat_node(provider: &str, role: &str) -> Node {
                     label: "collections".into(),
                     predicate: has_collection,
                     date_sources: Vec::new(),
+                    independent: false,
                     next: node(
                         &format!("{provider}:collections"),
                         Operation::Group {
@@ -762,6 +797,7 @@ fn channel_date_flat_node(provider: &str, role: &str) -> Node {
                     label: "creators".into(),
                     predicate: ItemPredicate::default(),
                     date_sources: Vec::new(),
+                    independent: false,
                     next: node(
                         &format!("{provider}:creators"),
                         Operation::OptionalLevel {
@@ -835,6 +871,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
             label,
             predicate,
             date_sources: vec![provider_dates(provider)],
+            independent: false,
             next,
         });
     }
@@ -846,6 +883,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
         label: "local".into(),
         predicate: local_predicate,
         date_sources: vec![provider_dates("local")],
+        independent: false,
         next: source_tree_node("local"),
     });
 
@@ -865,6 +903,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
                         label: "registered".into(),
                         predicate: plan::predicate_or(registered_predicates),
                         date_sources: Vec::new(),
+                        independent: false,
                         next: node(
                             "native:providers",
                             Operation::Branch {
@@ -878,6 +917,7 @@ pub fn native_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinition {
                         label: "unregistered".into(),
                         predicate: ItemPredicate::default(),
                         date_sources: Vec::new(),
+                        independent: false,
                         next: node(
                             "native:unknown_providers",
                             Operation::Group {
@@ -1049,6 +1089,7 @@ fn date_creator_branches(providers: &[ProviderViewSpec], type_group: &str) -> Ve
                 label: spec.effective_label().into(),
                 predicate: plan::predicate_and(property(SOURCE_PROVIDER, &spec.id), has_creator),
                 date_sources: Vec::new(),
+                independent: false,
                 next: tree,
             })
         })
@@ -1061,6 +1102,7 @@ fn flat_files(type_group: &str, id: &str, predicate: ItemPredicate) -> Branch {
         label: id.into(),
         predicate,
         date_sources: Vec::new(),
+        independent: false,
         next: date_type_flat_files(
             &format!("date_type:{type_group}:{id}"),
             date_layout::flat_template(),
@@ -1106,6 +1148,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
         other_branches.push(Branch {
             id: "work".into(),
             date_sources: Vec::new(),
+            independent: false,
             label: "works".into(),
             predicate: plan::predicate_or(work_predicates),
             next: node(
@@ -1156,6 +1199,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                             Branch {
                                 id: "video".into(),
                                 date_sources: Vec::new(),
+                                independent: false,
                                 label: "video".into(),
                                 predicate: video,
                                 next: video_files,
@@ -1163,6 +1207,7 @@ pub fn date_type_with_providers(providers: &[ProviderViewSpec]) -> ViewDefinitio
                             Branch {
                                 id: "other".into(),
                                 date_sources: Vec::new(),
+                                independent: false,
                                 label: "other".into(),
                                 predicate: ItemPredicate::default(),
                                 next: node(
@@ -1210,6 +1255,10 @@ fn definition(id: &str, providers: Vec<ProviderViewSpec>, tree: Node) -> ViewDef
 }
 
 fn work_members(id: &str, code_creator: bool) -> Node {
+    work_members_with_policy(id, code_creator, representations())
+}
+
+fn work_members_with_policy(id: &str, code_creator: bool, policy: RepresentationPolicy) -> Node {
     let tokens = if code_creator {
         vec![
             NameToken::ProviderCode,
@@ -1228,7 +1277,7 @@ fn work_members(id: &str, code_creator: bool) -> Node {
                 next: Box::new(node(
                     &format!("{id}:files"),
                     Operation::ExpandWork {
-                        policy: representations(),
+                        policy,
                         name: template(vec![NameToken::WorkLeaf]),
                     },
                 )),

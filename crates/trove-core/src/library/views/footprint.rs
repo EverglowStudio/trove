@@ -306,6 +306,9 @@ impl ViewFootprint {
                 self.name(name);
                 self.relations
                     .extend([policy.artifacts.clone(), policy.files.clone()]);
+                if let Some(predicate) = &policy.artifact_predicate {
+                    self.predicate(predicate);
+                }
                 self.orders(&policy.order);
                 self.reads_files = true;
             }
